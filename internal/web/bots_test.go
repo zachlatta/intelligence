@@ -3,7 +3,6 @@ package web
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"maps"
 	"net/http"
 	"strings"
@@ -39,13 +38,6 @@ func scopedBotToken(t *testing.T, h http.Handler, account int64, scope, value st
 		t.Fatal(err)
 	}
 	return raw
-}
-
-func decodeBotBody(t *testing.T, body []byte, v any) {
-	t.Helper()
-	if err := json.Unmarshal(body, v); err != nil {
-		t.Fatalf("decode %s: %v", body, err)
-	}
 }
 
 // TestBotAPIOwnerTokensAndHostTurns: the owner makes and changes bots in a browser; an agent

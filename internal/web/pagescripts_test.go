@@ -1,9 +1,8 @@
 package web
 
 import (
+	"io/fs"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -19,7 +18,7 @@ var (
 // type="application/json" data islands are allowed in templates, and no inline on* handlers).
 func TestTemplatesHaveNoExecutableInlineScripts(t *testing.T) {
 	t.Parallel()
-	paths, err := filepath.Glob("*.html")
+	paths, err := fs.Glob(sourceFiles, "*.html")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +26,7 @@ func TestTemplatesHaveNoExecutableInlineScripts(t *testing.T) {
 		t.Fatal("no HTML templates found")
 	}
 	for _, p := range paths {
-		raw, err := os.ReadFile(p)
+		raw, err := sourceFiles.ReadFile(p)
 		if err != nil {
 			t.Fatal(err)
 		}

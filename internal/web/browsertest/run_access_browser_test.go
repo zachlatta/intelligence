@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"errors"
@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
 // TestRunAccessBrowser runs testdata/run_access_browser.py against a V2 run's page in headless
-// Chromium with throwaway data (seedRunAccess), at a desktop and a narrow width: it approves a
+// Chromium with throwaway data (webtest.SeedRunAccess), at a desktop and a narrow width: it approves a
 // waiting approval, grants an exact command after its review, revokes it, checks an ended run
 // offers nothing to decide, that the panel never overflows a phone's width and that no notice
 // repeats the command, and saves run-access.png in RUN_ACCESS_BROWSER_OUT (What's New uses it).
@@ -25,9 +27,9 @@ func TestRunAccessBrowser(t *testing.T) {
 		t.Skip("uv not available")
 	}
 	h, d := dbServer(t)
-	f := seedRunAccess(t, h, d)
-	srv := serve(t, h)
-	c := h.(*testServer).cookie
+	f := webtest.SeedRunAccess(t, h, d)
+	srv := webtest.Serve(t, h)
+	c := h.Cookie
 	script := filepath.Join("testdata", "run_access_browser.py")
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value, out, f.Live, f.Ended)
 	cmd.Env = os.Environ()

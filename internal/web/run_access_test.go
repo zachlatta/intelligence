@@ -2,8 +2,6 @@ package web
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -11,125 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
-	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// runAccessFixture is throwaway access state for the run page's Access panel: a live V2 run, an
-// ended V2 run and a V1 run of one workflow, the account's PDW and a declared proxy secret, the
-// approvals the broker asked for (one waiting of each, and one each approved, denied, used and
-// left pending when its run ended), an SSH target with a removed one beside it, and grants and
-// sessions in every state.
-type runAccessFixture struct {
-	Live, Ended, V1                                 string
-	PDWApproval, ProxyApproval                      string
-	Approved, Denied, Used, EndedApproval           string
-	Target, RemovedTarget                           string
-	LiveGrant, ExpiredGrant, RevokedGrant, RunGrant string
-}
-
-// syntheticHostKey is a fresh OpenSSH public host key line, to pin on a synthetic target.
-func syntheticHostKey(t *testing.T) string {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	k, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))
-}
-
-// seedRunAccess seeds h's account with a runAccessFixture. Every value is invented.
-func seedRunAccess(t *testing.T, h http.Handler, d dbtest.DB) runAccessFixture {
-	t.Helper()
-	ctx := t.Context()
-	acct := h.(*testServer).fixture.acct
-	sendReport(t, h, wfReport())
-	wf := createWorkflow(t, h, workflow.Starting)
-	var f runAccessFixture
-	f.Live = startRun(t, h, wf, "Rotate the example web certificates")
-	f.Ended = startRun(t, h, wf, "Earlier certificate check")
-	f.V1 = startRun(t, h, wf, "A V1 run")
-	exec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := d.Owner.Exec(ctx, q, args...); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	scan := func(dst *string, q string, args ...any) {
-		t.Helper()
-		if err := d.Owner.QueryRow(ctx, q, args...).Scan(dst); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	exec(`UPDATE workflow_runs SET runtime = 'container', status = 'running', title = 'Rotate certificates' WHERE id = $1`, f.Live)
-	exec(`UPDATE workflow_runs SET runtime = 'container', status = 'running', title = 'Check certificates' WHERE id = $1`, f.Ended)
-	exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, f.V1)
-
-	var pdw, proxy string
-	scan(&pdw, `INSERT INTO secret_catalog (account_id, name, engine, delivery_default, sensitivity, approval, created_by)
-		VALUES ($1, 'pdw', 'pdw', 'proxy', 'high', 'per_run', 'someone') RETURNING id::text`, acct.ID)
-	scan(&proxy, `INSERT INTO secret_catalog (account_id, name, vault_item_id, delivery_default, proxy_rule, sensitivity, approval, created_by)
-		VALUES ($1, 'example/STATUS_API_KEY', 'item-1', 'proxy', '{"host":"api.example.com","header":"Authorization","template":"Bearer {{value}}"}', 'spend', 'per_use', 'someone') RETURNING id::text`, acct.ID)
-	// Live grants: PDW account-wide with no access pinned (write, unless the run asks for read);
-	// the proxy secret account-wide as requested, and for this workflow pinned to exec_env, a
-	// delivery into the container.
-	exec(`INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, granted_by) VALUES ($1, $2, 'account_default', '', 'someone')`, acct.ID, pdw)
-	exec(`INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, granted_by) VALUES ($1, $2, 'account_default', '', 'someone')`, acct.ID, proxy)
-	exec(`INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, granted_by) VALUES ($1, $2, 'workflow', $3, 'exec_env', 'someone')`, acct.ID, proxy, wf)
-	for _, run := range []string{f.Live, f.Ended} {
-		exec(`INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why, access) VALUES ($1, $2, 'pdw', 'proxy', 'workflow', 'The workflow declares pdw: read.', 'read')`, acct.ID, run)
-		exec(`INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why) VALUES ($1, $2, 'example/STATUS_API_KEY', 'proxy', 'workflow', 'The workflow declares it.')`, acct.ID, run)
-	}
-	approval := func(dst *string, catalog, run, scope, why string) {
-		t.Helper()
-		scan(dst, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate, requested_at)
-			VALUES ($1, $2, $3, $4, $5, CASE WHEN $4 = 'per_use' THEN 'under $0.01' ELSE '' END, now() - interval '3 minutes') RETURNING id::text`, acct.ID, catalog, run, scope, why)
-	}
-	approval(&f.PDWApproval, pdw, f.Live, "per_run", "PDW for this run")
-	approval(&f.ProxyApproval, proxy, f.Live, "per_use", "check the status page")
-	approval(&f.Approved, proxy, f.Ended, "per_run", "")
-	exec(`UPDATE secret_approvals SET scope = 'per_use', status = 'approved', decided_at = now() - interval '50 minutes', decided_by = 'someone', used_at = now() - interval '49 minutes' WHERE id = $1`, f.Approved)
-	f.Used = f.Approved
-	approval(&f.Approved, pdw, f.Ended, "per_run", "")
-	exec(`UPDATE secret_approvals SET status = 'approved', decided_at = now() - interval '55 minutes', decided_by = 'someone' WHERE id = $1`, f.Approved)
-	approval(&f.Denied, proxy, f.Ended, "per_use", "list invoices")
-	exec(`UPDATE secret_approvals SET status = 'denied', decided_at = now() - interval '45 minutes', decided_by = 'someone' WHERE id = $1`, f.Denied)
-	approval(&f.EndedApproval, proxy, f.Ended, "per_use", "one more call")
-
-	key := syntheticHostKey(t)
-	scan(&f.Target, `INSERT INTO ssh_targets (account_id, name, address, port, login, principal, host_keys, max_session, created_by)
-		VALUES ($1, 'web-1', 'web-1.example.com', 22, 'ops', 'intelligence-web-1', ARRAY[$2], interval '1 hour', 'someone') RETURNING id::text`, acct.ID, key)
-	scan(&f.RemovedTarget, `INSERT INTO ssh_targets (account_id, name, address, port, login, principal, host_keys, max_session, created_by, disabled_at)
-		VALUES ($1, 'old-db', 'old-db.example.com', 2222, 'ops', 'intelligence-old-db', ARRAY[$2], interval '1 hour', 'someone', now() - interval '1 day') RETURNING id::text`, acct.ID, key)
-	grant := func(dst *string, run, command string, ago, lasts time.Duration) {
-		t.Helper()
-		scan(dst, `INSERT INTO ssh_grants (account_id, run_id, target_id, command, reason, granted_by, granted_at, expires_at)
-			VALUES ($1, $2, $3, nullif($4, ''), 'certificate rotation', 'someone', now() - make_interval(secs => $5), now() - make_interval(secs => $5) + make_interval(secs => $6)) RETURNING id::text`,
-			acct.ID, run, f.Target, command, ago.Seconds(), lasts.Seconds())
-	}
-	grant(&f.LiveGrant, f.Live, "systemctl status web", 5*time.Minute, 30*time.Minute)
-	grant(&f.ExpiredGrant, f.Live, "", 2*time.Hour, 15*time.Minute)
-	grant(&f.RevokedGrant, f.Live, "systemctl reload web", 20*time.Minute, time.Hour)
-	exec(`UPDATE ssh_grants SET revoked_at = now() - interval '10 minutes', revoked_by = 'someone', revoke_reason = 'manual' WHERE id = $1`, f.RevokedGrant)
-	grant(&f.RunGrant, f.Ended, "uptime", 40*time.Minute, time.Hour)
-	exec(`INSERT INTO ssh_sessions (account_id, grant_id, run_id, target_id, host, command_match, command_bytes, cert_serial, started_at, expires_at, ended_at, end_reason, exit_status)
-		VALUES ($1, $2, $3, $4, 'host-1', 'pinned', 20, '7', now() - interval '4 minutes', now() + interval '20 minutes', now() - interval '4 minutes' + interval '2 seconds', 'exit', 0)`,
-		acct.ID, f.LiveGrant, f.Live, f.Target)
-	exec(`INSERT INTO ssh_sessions (account_id, grant_id, run_id, target_id, host, command_match, command_bytes, cert_serial, started_at, expires_at)
-		VALUES ($1, $2, $3, $4, 'host-1', 'pinned', 20, '8', now() - interval '1 minute', now() + interval '20 minutes')`,
-		acct.ID, f.LiveGrant, f.Live, f.Target)
-
-	// The earlier run ends: its pending approval is left as asked (run_ended), its grant revoked.
-	exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = now() - interval '30 minutes' WHERE id = $1`, f.Ended)
-	return f
-}
 
 // The Access panel is a V2 run's: its page has the panel's mount, with the run it is for, while a
 // V1 run's page and an embedded run page have none.

@@ -1,91 +1,15 @@
 package web
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
-	"encoding/pem"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
-
-// synthHostKey is a fresh synthetic OpenSSH public host key line and its SHA256 fingerprint.
-func synthHostKey(t *testing.T) (line, fingerprint string) {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pk, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk))), ssh.FingerprintSHA256(pk)
-}
-
-// synthPrivateKey is a fresh synthetic OpenSSH private key, PEM.
-func synthPrivateKey(t *testing.T) string {
-	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, err := ssh.MarshalPrivateKey(priv, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(pem.EncodeToMemory(block))
-}
-
-func jsonString(t *testing.T, v any) string {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
-// sshTarget is the synthetic target name with hostKey pinned (with a comment), as a page sends it.
-func sshTarget(name, hostKey string) secretbroker.SSHTarget {
-	return secretbroker.SSHTarget{Name: name, Address: name + ".example.com", Port: 2222, Login: "ops",
-		Principal: "intelligence-target-" + name, HostKeys: []string{hostKey + " root@" + name}, MaxSessionSeconds: 1800}
-}
-
-// reviewDigest is the digest of target's review, as POST /api/ssh-targets/review answers it.
-func reviewDigest(t *testing.T, target secretbroker.SSHTarget) string {
-	t.Helper()
-	r, err := secretbroker.ReviewSSHTarget(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r.Digest()
-}
-
-// sshTargetBodyOf is a registration request for target: the owner's confirmation, the reviewed
-// digest and fingerprints.
-func sshTargetBodyOf(t *testing.T, target secretbroker.SSHTarget, verified bool, digest string, fingerprints ...string) string {
-	t.Helper()
-	return jsonString(t, map[string]any{
-		"name": target.Name, "address": target.Address, "port": target.Port, "login": target.Login, "principal": target.Principal,
-		"host_keys": target.HostKeys, "max_session_seconds": target.MaxSessionSeconds,
-		"host_keys_verified": verified, "review_digest": digest, "fingerprints": fingerprints,
-	})
-}
-
-// sshTargetBody is a confirmed registration request for a synthetic target, as reviewed.
-func sshTargetBody(t *testing.T, name, hostKey string, fingerprint string) string {
-	t.Helper()
-	target := sshTarget(name, hostKey)
-	return sshTargetBodyOf(t, target, true, reviewDigest(t, target), fingerprint)
-}
 
 func sshCount(t *testing.T, d dbtest.DB, query string, args ...any) int {
 	t.Helper()
@@ -94,23 +18,6 @@ func sshCount(t *testing.T, d dbtest.DB, query string, args ...any) int {
 		t.Fatal(err)
 	}
 	return n
-}
-
-// sshTestRun is a live V2 container run of the fixture's account.
-func sshTestRun(t *testing.T, d dbtest.DB, account int64) string {
-	t.Helper()
-	var wf, run string
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'ops', 1, now(), now()) RETURNING id::text`, account).Scan(&wf); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, account); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
-		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, account, wf).Scan(&run); err != nil {
-		t.Fatal(err)
-	}
-	return run
 }
 
 // The review route shows exactly what registering would store, fingerprints included, and stores

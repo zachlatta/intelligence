@@ -12,7 +12,7 @@ import { EngineContext } from "./bots_next/ui.tsx";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 
-// The Needs you list's logic. testdata/bots_next_browser.py tests the list itself.
+// The Needs you list's logic. browsertest/testdata/bots_next_browser.py tests the list itself.
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();

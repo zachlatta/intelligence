@@ -21,6 +21,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -782,10 +783,7 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := &testServer{Handler: g.h.Handler, srv: g.h.srv, d: g.h.d, fixture: &fixture{
-		acct:   otherAcct,
-		cookie: sessionFor(t, g.h.store, otherAcct),
-	}}
+	other := newTestServer(g.h.Handler, g.h.srv, g.h.d, fixtureOf(webtest.NewFixture(t, g.h.store, otherAcct)))
 	code2, res2 := sqlPost(t, other, q(`SELECT run_id::text FROM run_container_cleanups`))
 	if code2 != http.StatusOK || len(res2.Rows) != 0 {
 		t.Fatalf("account 2 sql on run_container_cleanups: code=%d rows=%v, want 0 rows (RLS isolation)", code2, res2.Rows)

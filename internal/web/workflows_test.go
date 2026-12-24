@@ -19,16 +19,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// wfReport is host-1 with one repository, /w/app (its workspaces' project root).
-func wfReport() hostclient.Report {
-	rep := sampleReport
-	rep.StartRetryKeys = true
-	rep.Paseo.Workspaces = append([]hostclient.Workspace(nil), sampleReport.Paseo.Workspaces...)
-	rep.Paseo.Workspaces[0].ProjectRoot = "/w/app"
-	rep.Paseo.Providers = workflowCatalog()
-	return rep
-}
-
 // catalogWith is rep with provider (when its catalog lacks it) offering the starting workflow's
 // models, so a run whose agents use provider can start on rep's host.
 func catalogWith(rep hostclient.Report, provider string) hostclient.Report {
@@ -40,72 +30,6 @@ func catalogWith(rep hostclient.Report, provider string) hostclient.Report {
 	rep.Paseo.Providers = append(append([]hostclient.Provider(nil), rep.Paseo.Providers...), hostclient.Provider{Name: provider, Available: true,
 		Models: []hostclient.Model{{ID: workflow.Starting.Orchestrator.Model}, {ID: workflow.Starting.Project.Model}}})
 	return rep
-}
-
-// workflowCatalog is a provider catalog with every model the workflow tests' agents use: a host
-// must report a run's models to start it.
-func workflowCatalog() []hostclient.Provider {
-	models := func(ids ...string) []hostclient.Model {
-		out := make([]hostclient.Model, len(ids))
-		for i, id := range ids {
-			out[i] = hostclient.Model{ID: id}
-		}
-		return out
-	}
-	return []hostclient.Provider{
-		{Name: "claude", Available: true, Models: models("claude-opus-5-6", "claude-opus-5-5", "opus", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-opus-4-6")},
-		{Name: "antigravity", Available: true, Models: models("gemini-4-neon-medium", "gemini-4-neon-xhigh", "claude-opus-5-5-medium", "claude-opus-5-5")},
-		{Name: "codex", Available: true, Models: models("gpt-6.2-sol", "gpt-5.4")},
-		{Name: "copilot"},
-	}
-}
-
-// wfBody is a workflow request for d, on host-1 unless d names a host.
-func wfBody(t *testing.T, name string, d workflow.Definition) string {
-	t.Helper()
-	if d.Host == "" {
-		d.Host = "host-1"
-	}
-	b, err := json.Marshal(map[string]any{"name": name, "description": "for a test", "definition": d})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
-// createWorkflow makes the starting workflow (or d) and returns its id.
-func createWorkflow(t *testing.T, h http.Handler, d workflow.Definition) string {
-	t.Helper()
-	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, "Task from Intelligence", d), sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST /api/workflows = %d %s", rec.Code, rec.Body)
-	}
-	var out struct {
-		ID      string `json:"id"`
-		Version int    `json:"version"`
-	}
-	json.Unmarshal(rec.Body.Bytes(), &out)
-	if out.ID == "" || out.Version != 1 {
-		t.Fatalf("created = %s", rec.Body)
-	}
-	return out.ID
-}
-
-func startRun(t *testing.T, h http.Handler, wf, input string) string {
-	t.Helper()
-	body, _ := json.Marshal(map[string]string{"workflowId": wf, "input": input})
-	rec := call(t, h, http.MethodPost, "/api/workflow-runs", string(body), sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST /api/workflow-runs = %d %s", rec.Code, rec.Body)
-	}
-	var out struct {
-		ID string `json:"id"`
-	}
-	json.Unmarshal(rec.Body.Bytes(), &out)
-	if rec.Header().Get("Location") != "/workflow-runs/"+out.ID {
-		t.Errorf("location = %q", rec.Header().Get("Location"))
-	}
-	return out.ID
 }
 
 // move is what `intelligence workflow` sends, with host's key.

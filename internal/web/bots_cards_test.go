@@ -2,10 +2,8 @@ package web
 
 import (
 	"bufio"
-	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -24,50 +22,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-func seedCardTestTargets(t *testing.T, ts *testServer, accountID int64) (proposalID, signoffRunID, scheduleID, tokenID string) {
-	t.Helper()
-	ctx := t.Context()
-	var wfID string
-	if err := ts.d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, description, version, created_at, updated_at)
-		VALUES ($1, 'Factory Task', '', 1, now(), now()) RETURNING id::text`, accountID).Scan(&wfID); err != nil {
-		t.Fatal(err)
-	}
-	def := `{"steps":[{"title":"Human sign-off","kind":"signoff"}]}`
-	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at)
-		VALUES ($1, $2::uuid, 1, $3::jsonb, now())`, accountID, wfID, def); err != nil {
-		t.Fatal(err)
-	}
-	if err := ts.d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, operation, workflow_id, summary, input, proposer, before_state, expires_at, created_at)
-		SELECT $1, 'run', w.id, 'Ship docs update', 'Update README', 'bot',
-		       jsonb_build_object('name', w.name, 'description', w.description, 'version', w.version, 'isDefault', w.is_default, 'deleted', w.deleted_at IS NOT NULL, 'definition', v.definition),
-		       now() + interval '1 day', now()
-		FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-		WHERE w.id = $2::uuid RETURNING id::text`, accountID, wfID).Scan(&proposalID); err != nil {
-		t.Fatal(err)
-	}
-	if err := ts.d.Owner.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
-		VALUES ($1, $2::uuid, 1, 'host-1', 'Deploy release', 'Ship v1', 0, 'waiting', now(), now()) RETURNING id::text`, accountID, wfID).Scan(&signoffRunID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at)
-		VALUES ($1, $2::uuid, 'ask', 0, 'Ready to sign off?', now())`, accountID, signoffRunID); err != nil {
-		t.Fatal(err)
-	}
-	if err := ts.d.Owner.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, cron, timezone, status, created_by, updated_by, source, created_at, updated_at)
-		VALUES ($1, $2::uuid, 'Morning sweep', 'Check queue', '0 8 * * *', 'UTC', 'pending_approval', 'host:host-1', 'host:host-1', 'host', now(), now()) RETURNING id::text`, accountID, wfID).Scan(&scheduleID); err != nil {
-		t.Fatal(err)
-	}
-	if err := ts.d.Owner.QueryRow(ctx, `INSERT INTO agent_approval_tokens
-		(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
-		VALUES ($1, 'host-1', 'ag-1', 'Approve routine deploys', 'all', '', ARRAY['approve'], 3600, $2, now() + interval '1 hour', now())
-		RETURNING id::text`, accountID, "claim-"+wfID).Scan(&tokenID); err != nil {
-		t.Fatal(err)
-	}
-	return proposalID, signoffRunID, scheduleID, tokenID
-}
 
 func insertTestToolCall(t *testing.T, ts *testServer, host, agentID string, seq int, item any) {
 	t.Helper()
@@ -447,98 +404,6 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 	}
 }
 
-const botChatMCPAppBrowserEnv = "BOT_CHAT_MCP_APP_BROWSER"
-
-func botChatMCPAppBrowserRequired(val string) bool {
-	switch strings.ToLower(strings.TrimSpace(val)) {
-	case "", "0", "false", "no", "off":
-		return false
-	default:
-		return true
-	}
-}
-
-type uvPlaywrightRunner struct {
-	uvBin   string
-	env     []string
-	require bool
-}
-
-func (r uvPlaywrightRunner) bin() (string, error) {
-	uvBin := r.uvBin
-	if uvBin == "" {
-		uvBin = "uv"
-	}
-	return exec.LookPath(uvBin)
-}
-
-func (r uvPlaywrightRunner) cmdEnv() []string {
-	if r.env != nil {
-		return r.env
-	}
-	return os.Environ()
-}
-
-// check verifies uv and an offline-cached Playwright package are available without
-// downloading anything from PyPI or fetching Python.
-func (r uvPlaywrightRunner) check(ctx context.Context) (skipped bool, reason string, err error) {
-	uvPath, err := r.bin()
-	if err != nil {
-		if r.require {
-			return false, "", fmt.Errorf("uv not available (%s set): %w", botChatMCPAppBrowserEnv, err)
-		}
-		return true, "uv not available", nil
-	}
-	probe := exec.CommandContext(ctx, uvPath, "run", "--offline", "--no-python-downloads", "--with", "playwright", "python", "-c", "import playwright")
-	probe.Env = r.cmdEnv()
-	out, err := probe.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if r.require {
-			return false, msg, fmt.Errorf("playwright not cached offline for uv (%s set; provision with 'uv run --with playwright playwright install chromium'): %w\n%s",
-				botChatMCPAppBrowserEnv, err, msg)
-		}
-		return true, fmt.Sprintf("playwright not cached offline for uv: %s", msg), nil
-	}
-	return false, "", nil
-}
-
-// runDriver runs script under uv offline with Playwright. Exit 77 skips unless require is set;
-// any other non-zero exit always fails so broken approvals or drivers are never hidden.
-func (r uvPlaywrightRunner) runDriver(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
-	uvPath, err := r.bin()
-	if err != nil {
-		if r.require {
-			return false, "", fmt.Errorf("uv not available (%s set): %w", botChatMCPAppBrowserEnv, err)
-		}
-		return true, "uv not available", nil
-	}
-	cmdArgs := append([]string{"run", "--offline", "--no-python-downloads", "--with", "playwright", "python", script}, args...)
-	cmd := exec.CommandContext(ctx, uvPath, cmdArgs...)
-	cmd.Env = r.cmdEnv()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			msg := strings.TrimSpace(string(out))
-			if r.require {
-				return false, string(out), fmt.Errorf("playwright/chromium unavailable (%s set; provision with 'uv run --with playwright playwright install chromium'): %s",
-					botChatMCPAppBrowserEnv, msg)
-			}
-			return true, fmt.Sprintf("playwright/chromium unavailable: %s", msg), nil
-		}
-		return false, string(out), fmt.Errorf("bot chat MCP app browser test failed: %w\n%s", err, out)
-	}
-	return false, string(out), nil
-}
-
-func (r uvPlaywrightRunner) run(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
-	if skipped, reason, err := r.check(ctx); err != nil || skipped {
-		return skipped, reason, err
-	}
-	return r.runDriver(ctx, script, args...)
-}
-
 // TestBotChatMCPAppApprovalBrowser runs testdata/bot_chat_mcp_app_browser.py in headless Chromium
 // against a local test server to verify same-origin and cross-origin inline MCP App approval in
 // Bot Chat. It always runs uv offline so clean or disconnected environments skip without
@@ -547,8 +412,8 @@ func (r uvPlaywrightRunner) run(ctx context.Context, script string, args ...stri
 // "uv run --with playwright playwright install chromium").
 func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	t.Parallel()
-	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
-	if skipped, reason, err := runner.check(t.Context()); err != nil {
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	} else if skipped {
 		t.Skip(reason)
@@ -613,7 +478,7 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	tokSame := seedBotWithAgentToken("chief-same")
 	tokCross := seedBotWithAgentToken("chief-cross")
 
-	skipped, out, err := runner.runDriver(t.Context(),
+	skipped, out, err := runner.RunDriver(t.Context(),
 		filepath.Join("testdata", "bot_chat_mcp_app_browser.py"), baseIP, baseHost, "someone", testPassword)
 	if err != nil {
 		t.Fatal(err)
@@ -637,8 +502,8 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 // recovery, and /workflow-proposals unaffected.
 func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	t.Parallel()
-	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
-	if skipped, reason, err := runner.check(t.Context()); err != nil {
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	} else if skipped {
 		t.Skip(reason)
@@ -652,7 +517,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 	})
 	ts := h.(*testServer)
-	watched := watchServer(t, anon(h))
+	watched := webtest.WatchServer(t, anon(h))
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
 	srv.Start()
 	t.Cleanup(srv.Close)
@@ -862,7 +727,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
 		args = append(args, shotDir)
 	}
-	skipped, out, err := runner.runWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), args...)
+	skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -878,8 +743,8 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 // nothing scrolls sideways, and the sign-off's secrets are given in the chat.
 func TestBotChatSecretSignoffBrowser(t *testing.T) {
 	t.Parallel()
-	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
-	if skipped, reason, err := runner.check(t.Context()); err != nil {
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	} else if skipped {
 		t.Skip(reason)
@@ -894,7 +759,7 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 		c.SecretBox = testSecretBox(t)
 	})
 	ts := h.(*testServer)
-	watched := watchServer(t, anon(h))
+	watched := webtest.WatchServer(t, anon(h))
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
 	srv.Start()
 	t.Cleanup(srv.Close)
@@ -936,7 +801,7 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
 	}
 
-	skipped, out, err := runner.runWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
+	skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
 		baseURL, "someone", testPassword, slotToken, slotPEM, os.Getenv("APPROVAL_CARDS_SHOT_OUT"))
 	if err != nil {
 		t.Fatal(err)
@@ -981,8 +846,8 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {
 			{"true", true},
 			{"yes", true},
 		} {
-			if got := botChatMCPAppBrowserRequired(tc.in); got != tc.want {
-				t.Errorf("botChatMCPAppBrowserRequired(%q) = %v, want %v", tc.in, got, tc.want)
+			if got := webtest.BrowserRequired(tc.in); got != tc.want {
+				t.Errorf("webtest.BrowserRequired(%q) = %v, want %v", tc.in, got, tc.want)
 			}
 		}
 	})
@@ -1002,7 +867,7 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {
 		}
 
 		// Ordinary run: skips cleanly without downloading when Playwright is not cached offline.
-		skipped, out, err := (uvPlaywrightRunner{env: env}).run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
+		skipped, out, err := (webtest.PlaywrightRunner{Env: env}).Run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
 		if err != nil {
 			t.Fatalf("optional clean-home run returned error: %v (out=%q)", err, out)
 		}
@@ -1011,7 +876,7 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {
 		}
 
 		// Explicitly requested run: fails meaningfully instead of skipping silently.
-		skipped, out, err = (uvPlaywrightRunner{env: env, require: true}).run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
+		skipped, out, err = (webtest.PlaywrightRunner{Env: env, Require: true}).Run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
 		if skipped {
 			t.Fatalf("required clean-home run skipped = true, want false (out=%q)", out)
 		}
@@ -1023,11 +888,11 @@ func TestBotChatMCPAppBrowserRunner(t *testing.T) {
 	t.Run("missing_uv", func(t *testing.T) {
 		t.Parallel()
 		missing := filepath.Join(t.TempDir(), "no-such-uv")
-		skipped, _, err := (uvPlaywrightRunner{uvBin: missing}).run(t.Context(), "driver.py")
+		skipped, _, err := (webtest.PlaywrightRunner{UVBin: missing}).Run(t.Context(), "driver.py")
 		if err != nil || !skipped {
 			t.Fatalf("optional missing uv: skipped=%v err=%v, want skipped=true err=nil", skipped, err)
 		}
-		skipped, _, err = (uvPlaywrightRunner{uvBin: missing, require: true}).run(t.Context(), "driver.py")
+		skipped, _, err = (webtest.PlaywrightRunner{UVBin: missing, Require: true}).Run(t.Context(), "driver.py")
 		if skipped || err == nil {
 			t.Fatalf("required missing uv: skipped=%v err=%v, want skipped=false err!=nil", skipped, err)
 		}
@@ -1080,7 +945,7 @@ exit %d
 	t.Run("working_browser_path", func(t *testing.T) {
 		t.Parallel()
 		uvBin, logFile := writeStubUV(t, 0)
-		skipped, out, err := (uvPlaywrightRunner{uvBin: uvBin, require: true}).run(
+		skipped, out, err := (webtest.PlaywrightRunner{UVBin: uvBin, Require: true}).Run(
 			t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"),
 			"http://127.0.0.1:12345", "http://localhost:12345", "someone", "test-pass",
 		)
@@ -1106,11 +971,11 @@ exit %d
 	t.Run("chromium_unavailable_exit_77", func(t *testing.T) {
 		t.Parallel()
 		uvBin, _ := writeStubUV(t, 77)
-		skipped, _, err := (uvPlaywrightRunner{uvBin: uvBin}).run(t.Context(), "driver.py")
+		skipped, _, err := (webtest.PlaywrightRunner{UVBin: uvBin}).Run(t.Context(), "driver.py")
 		if err != nil || !skipped {
 			t.Fatalf("optional exit 77: skipped=%v err=%v, want skipped=true err=nil", skipped, err)
 		}
-		skipped, _, err = (uvPlaywrightRunner{uvBin: uvBin, require: true}).run(t.Context(), "driver.py")
+		skipped, _, err = (webtest.PlaywrightRunner{UVBin: uvBin, Require: true}).Run(t.Context(), "driver.py")
 		if skipped || err == nil {
 			t.Fatalf("required exit 77: skipped=%v err=%v, want skipped=false err!=nil", skipped, err)
 		}
@@ -1120,7 +985,7 @@ exit %d
 		t.Parallel()
 		uvBin, _ := writeStubUV(t, 1)
 		for _, require := range []bool{false, true} {
-			skipped, _, err := (uvPlaywrightRunner{uvBin: uvBin, require: require}).run(t.Context(), "driver.py")
+			skipped, _, err := (webtest.PlaywrightRunner{UVBin: uvBin, Require: require}).Run(t.Context(), "driver.py")
 			if skipped || err == nil {
 				t.Fatalf("require=%v exit 1: skipped=%v err=%v, want skipped=false err!=nil", require, skipped, err)
 			}
@@ -1377,8 +1242,8 @@ func waitingCardServer(t *testing.T) *waitingCardSeeder {
 // decision from the database (testdata/bot_chat_waiting_cards_browser.py says what else it checks).
 func TestBotChatWaitingCardsBrowser(t *testing.T) {
 	t.Parallel()
-	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
-	if skipped, reason, err := runner.check(t.Context()); err != nil {
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	} else if skipped {
 		t.Skip(reason)
@@ -1425,7 +1290,7 @@ func TestBotChatWaitingCardsBrowser(t *testing.T) {
 	if err := os.WriteFile(planFile, plan, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bot_chat_waiting_cards_browser.py"), s.baseURL, "someone", testPassword, planFile)
+	skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bot_chat_waiting_cards_browser.py"), s.baseURL, "someone", testPassword, planFile)
 	if skipped {
 		t.Skip(out)
 	}

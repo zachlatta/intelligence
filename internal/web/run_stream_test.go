@@ -172,7 +172,7 @@ func TestRunPageStreamSendsTheRunItsMovesAndEveryAgentsTranscript(t *testing.T) 
 	}
 
 	// The running test finishes: the builder's last block comes again, from its first entry.
-	if err := demo.replace(t.Context(), "build-live", time.Now(), demoTool("Bash", "completed", map[string]any{"type": "shell", "command": "go test ./internal/payments/...", "output": "ok  \texample/shop/internal/payments\t0.4s", "exitCode": 0})); err != nil {
+	if err := demo.Replace(t.Context(), "build-live", time.Now(), demoTool("Bash", "completed", map[string]any{"type": "shell", "command": "go test ./internal/payments/...", "output": "ok  \texample/shop/internal/payments\t0.4s", "exitCode": 0})); err != nil {
 		t.Fatal(err)
 	}
 	f := log.read(t, r, func(f sseFrame) bool { return f.Event == "blocks" })
@@ -278,7 +278,7 @@ func TestRunPageStreamSendsOnlyTheTailOfALongTranscript(t *testing.T) {
 	for i := range items {
 		items[i] = demoText("assistant_message", "line "+strings.Repeat("x", i%7))
 	}
-	if err := demo.add(ctx, "plan-live", time.Now(), items...); err != nil {
+	if err := demo.Add(ctx, "plan-live", time.Now(), items...); err != nil {
 		t.Fatal(err)
 	}
 	srv := serve(t, h)
@@ -286,7 +286,7 @@ func TestRunPageStreamSendsOnlyTheTailOfALongTranscript(t *testing.T) {
 	var log runStreamLog
 	log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
 	plan := log.blocksFor(t, "plan-live")
-	if len(plan) != 1 || !plan[0].Truncated || len(plan[0].Blocks) != runStreamTail || plan[0].From != demo.seq["plan-live"]-runStreamTail+1 {
+	if len(plan) != 1 || !plan[0].Truncated || len(plan[0].Blocks) != runStreamTail || plan[0].From != demo.Seq["plan-live"]-runStreamTail+1 {
 		t.Fatalf("plan blocks: %d events, truncated=%v, %d blocks, from %d", len(plan), plan[0].Truncated, len(plan[0].Blocks), plan[0].From)
 	}
 	if orch := log.blocksFor(t, "orch-live"); len(orch) != 1 || orch[0].Truncated {

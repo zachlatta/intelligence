@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"errors"
@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/web"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -27,12 +29,12 @@ func TestDevboxTeardownDeadlineBrowser(t *testing.T) {
 	}
 	d := dbtest.New(t)
 	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+	h := newServer(t, d, func(c *web.Config) {
 		c.QueueInterval = time.Hour
 		c.Now = func() time.Time { return now }
 	})
-	sendReport(t, h, wfReport())
-	wf := createWorkflow(t, h, workflow.Starting)
+	webtest.SendReport(t, h, webtest.WorkflowReport())
+	wf := webtest.CreateWorkflow(t, h, workflow.Starting)
 
 	var accountID int64
 	if err := d.Owner.QueryRow(t.Context(), `SELECT account_id FROM host_keys WHERE host = 'host-1'`).Scan(&accountID); err != nil {
@@ -47,7 +49,7 @@ func TestDevboxTeardownDeadlineBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r1 := startRun(t, h, wf, "Fix invoice cache invalidation")
+	r1 := webtest.StartRun(t, h, wf, "Fix invoice cache invalidation")
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET host = 'devbox-20261215-a1b2c3', status = 'waiting', step = 4,
 		note = 'Tests pass on the burst devbox. Ready to merge — should we enable the cache flag on deploy?' WHERE id = $1`, r1); err != nil {
 		t.Fatal(err)
@@ -57,7 +59,7 @@ func TestDevboxTeardownDeadlineBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r2 := startRun(t, h, wf, "Refresh weekly metrics export")
+	r2 := webtest.StartRun(t, h, wf, "Refresh weekly metrics export")
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'waiting', step = 2,
 		note = 'Should the CSV export include archived accounts or active accounts only?' WHERE id = $1`, r2); err != nil {
 		t.Fatal(err)
@@ -67,8 +69,8 @@ func TestDevboxTeardownDeadlineBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := serve(t, h)
-	c := h.cookie
+	srv := webtest.Serve(t, h)
+	c := h.Cookie
 	script := filepath.Join("testdata", "devbox_deadline_browser.py")
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value, out)
 	cmd.Env = os.Environ()

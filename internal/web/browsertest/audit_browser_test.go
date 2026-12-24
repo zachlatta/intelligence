@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"errors"
@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
 // TestAuditBrowser drives the audit log page and the host removal dialog in headless Chromium, as
@@ -17,17 +19,16 @@ func TestAuditBrowser(t *testing.T) {
 		t.Skip("uv not available")
 	}
 	h, d := dbServer(t)
-	ts := h.(*testServer)
-	sendReport(t, h, sampleReport)
+	webtest.SendReport(t, h, webtest.SampleReport)
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO transcripts (host, agent_id, epoch, synced_at)
 		SELECT 'host-1', 'agent-' || n, 'e1', now() FROM generate_series(1, 12) n`); err != nil {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("a-very-long-host-name-", 6)
-	addAudit(t, d, ts.acct.ID, 1, "browser", ts.acct.Username, "host.remove", "host", long, "done", `{"host":"`+long+`"}`, `{"transcripts":312}`, "Chrome on Mac")
+	webtest.AddAudit(t, d, h.Account.ID, 1, "browser", h.Account.Username, "host.remove", "host", long, "done", `{"host":"`+long+`"}`, `{"transcripts":312}`, "Chrome on Mac")
 
-	srv := serve(t, h)
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "audit_browser.py"), srv.URL, ts.cookie.Name, ts.cookie.Value)
+	srv := webtest.Serve(t, h)
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "audit_browser.py"), srv.URL, h.Cookie.Name, h.Cookie.Value)
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()
 	if err != nil {

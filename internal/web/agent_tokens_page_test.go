@@ -11,6 +11,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -439,7 +440,8 @@ func TestAgentTokenWordsLeaveStandingRulesToTheOwner(t *testing.T) {
 // page does an actor read as the server records it.
 func TestAgentTokenEveryUseLinksToItsToken(t *testing.T) {
 	t.Parallel()
-	h, d := agentTokensDemo(t)
+	h, d := dbServer(t)
+	webtest.SeedAgentTokens(t, h, d)
 	var tokens []string
 	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg(token_id::text ORDER BY at DESC, id DESC) FROM agent_approval_token_uses`).Scan(&tokens); err != nil {
 		t.Fatal(err)

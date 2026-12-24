@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"errors"
@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -25,25 +26,25 @@ func TestStandingInputsBrowser(t *testing.T) {
 		t.Skip("uv not available")
 	}
 	h, _ := dbServer(t)
-	sendReport(t, h, wfReport())
-	key := keyOf(t, h, "host-1")
+	webtest.SendReport(t, h, webtest.WorkflowReport())
+	key := webtest.KeyOf(t, h, "host-1")
 	d := workflow.Starting
 	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
-	wf := createWorkflow(t, h, d)
+	wf := webtest.CreateWorkflow(t, h, d)
 
-	if rec := call(t, h, http.MethodPost, "/api/workflow-standing-inputs",
+	if rec := webtest.Call(t, h, http.MethodPost, "/api/workflow-standing-inputs",
 		`{"text":"Proceed without asking unless blocked; skip staging checks for docs-only updates.","expires":"24h","workflowId":"`+wf+`","repo":"/w/app"}`,
-		sameOriginFetch); rec.Code != http.StatusCreated {
+		webtest.SameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("create active standing input = %d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, h, http.MethodPost, "/api/workflow-standing-inputs",
+	if rec := webtest.Call(t, h, http.MethodPost, "/api/workflow-standing-inputs",
 		`{"text":"Routine test-env resets are approved during the sprint.","expires":"12h","repo":"/w/app"}`,
 		map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/json", workflow.AgentHeader: "helper-agent"}); rec.Code != http.StatusCreated {
 		t.Fatalf("propose pending standing input = %d %s", rec.Code, rec.Body)
 	}
 
-	srv := serve(t, h)
-	c := h.(*testServer).cookie
+	srv := webtest.Serve(t, h)
+	c := h.Cookie
 	script := filepath.Join("testdata", "standing_inputs_browser.py")
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value, out)
 	cmd.Env = os.Environ()

@@ -13,30 +13,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// fakeAssemblyAI is AssemblyAI's token endpoint: it checks the key and the request, and hands out tok.
-func fakeAssemblyAI(t *testing.T, key, tok string) *httptest.Server {
-	t.Helper()
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.Header.Get("Authorization") != key {
-			http.Error(w, `{"error":"Invalid API key"}`, http.StatusUnauthorized)
-			return
-		}
-		var body struct {
-			Product    string `json:"product"`
-			Expires    int    `json:"expires_in_seconds"`
-			MaxSession int    `json:"max_session_duration_seconds"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Product != "streaming" ||
-			body.Expires < 1 || body.Expires > 600 || body.MaxSession < 60 || body.MaxSession > 10800 {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"token": tok, "expires_in_seconds": body.Expires})
-	}))
-	t.Cleanup(s.Close)
-	return s
-}
-
 func dictationServer(t *testing.T, key, tokenURL string) http.Handler {
 	t.Helper()
 	d := dbtest.New(t)

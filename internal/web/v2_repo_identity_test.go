@@ -6,42 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/runner"
-	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-// fakeSecretRequests is the secret broker's Evaluate, recording what each run asked for.
-type fakeSecretRequests struct {
-	mu   sync.Mutex
-	reqs map[string][]secretbroker.Requested // by run
-	acct []int64
-}
-
-func (f *fakeSecretRequests) Evaluate(_ context.Context, account int64, o secretbroker.Owner, reqs []secretbroker.Requested) ([]secretbroker.Decision, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.reqs == nil {
-		f.reqs = map[string][]secretbroker.Requested{}
-	}
-	f.reqs[o.RunID] = append(f.reqs[o.RunID], reqs...)
-	f.acct = append(f.acct, account)
-	var out []secretbroker.Decision
-	for _, r := range reqs {
-		out = append(out, secretbroker.Decision{Name: r.Name, Status: "ungranted"})
-	}
-	return out, nil
-}
-
-func (f *fakeSecretRequests) of(run string) []secretbroker.Requested {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.reqs[run]
-}
 
 // v2RunRepo is a run's repository as the container clones it and as the secret broker authorizes
 // it ("" for NULL).
@@ -295,7 +265,7 @@ func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 	early := g.start(withPDW, "Read the warehouse")
 	g.pass()
 	g.deliver()
-	if got := f.of(early); len(got) != 0 {
+	if got := f.Of(early); len(got) != 0 {
 		t.Fatalf("with no pdw catalog entry the run asked for %+v", got)
 	}
 
@@ -309,12 +279,12 @@ func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 	g.pass()
 	g.deliver()
 	for _, r := range []string{run, def} {
-		got := f.of(r)
+		got := f.Of(r)
 		if len(got) != 1 || got[0].Name != "example/pdw" || got[0].Access != "read" || got[0].Source != "workflow" {
 			t.Fatalf("the PDW run asked for %+v, want example/pdw read from its workflow", got)
 		}
 	}
-	if got := f.of(plain); len(got) != 0 {
+	if got := f.Of(plain); len(got) != 0 {
 		t.Fatalf("a workflow that opts out of pdw asked for %+v", got)
 	}
 }
@@ -332,7 +302,7 @@ func TestV2AdmissionRequestsDeclaredSecrets(t *testing.T) {
 	run := g.start(wf, "Refund the order")
 	g.pass()
 	g.deliver()
-	got := f.of(run)
+	got := f.Of(run)
 	if len(got) != 2 || got[0].Name != "example/STRIPE_KEY" || got[1].Name != "example/APIFY_TOKEN" ||
 		got[0].Source != "workflow" || got[0].Delivery != "proxy" {
 		t.Fatalf("the run asked for %+v, want both declared secrets by proxy from its workflow", got)
@@ -352,7 +322,7 @@ func TestV2AdmissionRequestsDeclaredSecrets(t *testing.T) {
 	g.deliver()
 	names := func(r string) string {
 		var n []string
-		for _, q := range f.of(r) {
+		for _, q := range f.Of(r) {
 			n = append(n, q.Name+":"+q.Access+q.Delivery)
 		}
 		return strings.Join(n, ",")

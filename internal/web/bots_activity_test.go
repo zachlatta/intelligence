@@ -34,8 +34,8 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	demo := &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
-	if err := demo.add(ctx, "bot-agent", time.Now(),
+	demo := &runPageDemo{Host: "host-1", Reg: fleet.New(d.Owner), Seq: map[string]int{}}
+	if err := demo.Add(ctx, "bot-agent", time.Now(),
 		demoText("assistant_message", "An answer from an earlier turn."),
 		demoTool("Read", "completed", map[string]any{"type": "read", "filePath": "MEMORY.md"}),
 		demoTool("Bash", "completed", map[string]any{"type": "shell", "command": "intelligence sql 'SELECT 1'"}),
@@ -70,7 +70,7 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 	}
 
 	// The reply grows: the stream sends it again.
-	if err := demo.replace(ctx, "bot-agent", time.Now(), demoText("assistant_message", "Looking at the example launch now. Two items are due.")); err != nil {
+	if err := demo.Replace(ctx, "bot-agent", time.Now(), demoText("assistant_message", "Looking at the example launch now. Two items are due.")); err != nil {
 		t.Fatal(err)
 	}
 	grown := decodeFrame[botStreamActivity](t, log.read(t, r, func(f sseFrame) bool {
@@ -81,7 +81,7 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 	}
 
 	// A step after it: those were words on the way, and say what it is doing. No command shows.
-	if err := demo.add(ctx, "bot-agent", time.Now(), demoTool("Bash", "running", map[string]any{"type": "shell", "command": "intelligence sql 'SELECT secret'"}),
+	if err := demo.Add(ctx, "bot-agent", time.Now(), demoTool("Bash", "running", map[string]any{"type": "shell", "command": "intelligence sql 'SELECT secret'"}),
 		demoTool("Bash", "running", map[string]any{"type": "shell", "command": "intelligence sql 'SELECT secret again'"})); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 	}
 	// A long answer stays while a last step runs.
 	long := "Two items are due.\n\nThe first is the example launch review."
-	if err := demo.add(ctx, "bot-agent", time.Now(), demoText("assistant_message", long), demoTool("Read", "running", map[string]any{"type": "read", "filePath": "MEMORY.md"})); err != nil {
+	if err := demo.Add(ctx, "bot-agent", time.Now(), demoText("assistant_message", long), demoTool("Read", "running", map[string]any{"type": "read", "filePath": "MEMORY.md"})); err != nil {
 		t.Fatal(err)
 	}
 	kept := decodeFrame[botStreamActivity](t, log.read(t, r, func(f sseFrame) bool {

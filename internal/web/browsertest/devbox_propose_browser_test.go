@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"errors"
@@ -10,6 +10,8 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/web"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
 // TestDevboxProposeBrowser runs testdata/devbox_propose_browser.py against /hosts#devboxes in
@@ -39,12 +41,12 @@ func TestDevboxProposeBrowser(t *testing.T) {
 	}
 	rec := &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, MonthlyBudgetUSD: 40}
 	det := &devbox.Detector{DB: d.Owner, Reconciler: rec}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+	h := newServer(t, d, func(c *web.Config) {
 		c.DevboxReconciler = rec
 		c.DevboxDetector = det
 	})
-	srv := serve(t, h)
-	c := h.cookie
+	srv := webtest.Serve(t, h)
+	c := h.Cookie
 	script := filepath.Join("testdata", "devbox_propose_browser.py")
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value, out)
 	cmd.Env = os.Environ()

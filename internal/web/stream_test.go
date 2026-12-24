@@ -15,65 +15,45 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/usage"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
-// rawHost is a host's end of the stream, driven frame by frame.
+// rawHost is a host's end of the stream, driven frame by frame; with local set, of an app driven
+// synchronously, without a connection.
 type rawHost struct {
+	*webtest.Host
+	conn  *websocket.Conn
+	hello hostclient.Hello
+
+	t        *testing.T
 	local    *app
 	streamID string
-	commands []hostclient.Command
-	t        *testing.T
-	conn     *websocket.Conn
-	hello    hostclient.Hello
-	next     uint64
 }
 
-// streamWait bounds each wait on a host stream: the hello, an ack, a command. It only ends a
-// wait that would fail anyway, so it is generous: under -race, with every package's tests
-// sharing the machine and Postgres, the hello's three queries can take more than a few seconds.
-const streamWait = 30 * time.Second
-
-func wsURL(srv *httptest.Server, host string) string {
-	return "ws" + strings.TrimPrefix(srv.URL, "http") + hostclient.StreamPath(host)
+func newRawHost(t *testing.T, b *webtest.Host) *rawHost {
+	return &rawHost{Host: b, t: t, conn: b.Conn, hello: b.Hello}
 }
 
-// dialStream opens host's stream to h with token; the response is the refusal when err is set.
+// dialStream opens host's stream to srv with token; the response is the refusal when err is set.
 func dialStream(t *testing.T, srv *httptest.Server, host, token string) (*rawHost, *http.Response, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), streamWait)
-	defer cancel()
-	hdr := http.Header{}
-	if token != "" {
-		hdr.Set("Authorization", "Bearer "+token)
-	}
-	conn, resp, err := websocket.Dial(ctx, wsURL(srv, host), &websocket.DialOptions{HTTPHeader: hdr})
+	b, resp, err := webtest.DialStream(t, srv, host, token)
 	if err != nil {
 		return nil, resp, err
 	}
-	conn.SetReadLimit(hostclient.MaxFrame)
-	t.Cleanup(func() { conn.CloseNow() })
-	f, err := hostclient.ReadFrame(ctx, conn)
-	if err != nil || f.Type != hostclient.HelloFrame {
-		t.Fatalf("hello = %+v, %v", f, err)
-	}
-	return &rawHost{t: t, conn: conn, hello: *f.Hello}, resp, nil
-}
-
-func serve(t *testing.T, h http.Handler) *httptest.Server {
-	ensureChanges(h)
-	srv := httptest.NewServer(h)
-	t.Cleanup(srv.Close)
-	return srv
+	return newRawHost(t, b), resp, nil
 }
 
 func openStream(t *testing.T, h http.Handler, host string) *rawHost {
 	t.Helper()
-	ensureChanges(h)
-	b, _, err := dialStream(t, serve(t, h), host, keyOf(t, h, host))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
+	return newRawHost(t, webtest.OpenStream(t, h, host))
+}
+
+// sendReport sends rep on its host's stream, which stays open (so the host is online), and fails
+// the test unless it is stored.
+func sendReport(t *testing.T, h http.Handler, rep hostclient.Report) *rawHost {
+	t.Helper()
+	return newRawHost(t, webtest.SendReport(t, h, rep))
 }
 
 // call sends f and returns its ack, retaining commands that arrive before it.
@@ -82,61 +62,25 @@ func (b *rawHost) call(f hostclient.Frame) hostclient.Frame {
 	if b.local != nil {
 		return receive(b.t.Context(), b.local, "host-1", b.streamID, f)
 	}
-	b.next++
-	f.ID = b.next
-	ctx, cancel := context.WithTimeout(context.Background(), streamWait)
-	defer cancel()
-	if err := hostclient.WriteFrame(ctx, b.conn, f); err != nil {
-		b.t.Fatal(err)
-	}
-	for {
-		got, err := hostclient.ReadFrame(ctx, b.conn)
-		if err != nil {
-			b.t.Fatalf("waiting for the ack of %s: %v", f.Type, err)
-		}
-		if got.Type == hostclient.AckFrame {
-			if got.ID != f.ID {
-				b.t.Fatalf("ack %d, want %d", got.ID, f.ID)
-			}
-			return got
-		}
-		if got.Type == hostclient.CommandFrame {
-			b.commands = append(b.commands, *got.Command)
-		}
-	}
+	return b.Call(f)
 }
 
 // command reads frames until a command arrives.
 func (b *rawHost) command() hostclient.Command {
 	b.t.Helper()
-	if b.local != nil && len(b.commands) == 0 {
+	if b.local != nil && len(b.Commands) == 0 {
 		cmds, err := b.local.reg.Claim(b.t.Context(), "host-1", fleet.ClaimOptions{StreamID: b.streamID, RetryReady: true}, b.local.cfg.Now())
 		if err != nil {
 			b.t.Fatal(err)
 		}
 		for _, c := range cmds {
-			b.commands = append(b.commands, c.Wire())
+			b.Commands = append(b.Commands, c.Wire())
 		}
-		if len(b.commands) == 0 {
+		if len(b.Commands) == 0 {
 			b.t.Fatal("expected a queued command after synchronous reconciliation")
 		}
 	}
-	if len(b.commands) > 0 {
-		c := b.commands[0]
-		b.commands = b.commands[1:]
-		return c
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), streamWait)
-	defer cancel()
-	for {
-		f, err := hostclient.ReadFrame(ctx, b.conn)
-		if err != nil {
-			b.t.Fatalf("waiting for a command: %v", err)
-		}
-		if f.Type == hostclient.CommandFrame {
-			return *f.Command
-		}
-	}
+	return b.Command()
 }
 
 func TestReplacementStreamWaitsForRetryKeySupport(t *testing.T) {
@@ -175,17 +119,6 @@ func TestReplacementStreamWaitsForRetryKeySupport(t *testing.T) {
 	if !got["queued"] || !got["sent"] {
 		t.Fatalf("replacement did not receive both retries: %v", got)
 	}
-}
-
-// sendReport sends rep on its host's stream, which stays open (so the host is online), and fails
-// the test unless it is stored.
-func sendReport(t *testing.T, h http.Handler, rep hostclient.Report) *rawHost {
-	t.Helper()
-	b := openStream(t, h, rep.Name)
-	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
-		t.Fatalf("report refused: %s", ack.Error)
-	}
-	return b
 }
 
 // sendBatch sends a transcript batch on its host's stream and returns the ack.

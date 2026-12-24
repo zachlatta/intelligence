@@ -128,7 +128,7 @@ func checkHandlersUseSharedRequireJSON(filename, src string) []string {
 
 func TestHandlersUseSharedRequireJSON(t *testing.T) {
 	t.Parallel()
-	files, err := os.ReadDir(".")
+	files, err := sourceFiles.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestHandlersUseSharedRequireJSON(t *testing.T) {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		b, err := os.ReadFile(name)
+		b, err := sourceFiles.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}

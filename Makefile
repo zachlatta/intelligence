@@ -24,7 +24,7 @@ GO_TEST_FLAGS = -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -paral
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerBrowserTestsGetTheirPreload|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
+LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestWebTestsDoNotListTheirOwnDirectory|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerBrowserTestsGetTheirPreload|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
 # The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
 LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
@@ -38,7 +38,7 @@ test:
 # suite only on larger hosts. Make waits for both and propagates either failure.
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
 # Start long packages first, as in the image build. Go deduplicates ./... .
-TEST_PACKAGES := ./internal/web ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
+TEST_PACKAGES := ./internal/web ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
 BUN := $(shell command -v bun 2>/dev/null)
 # Share one frozen, script-free install prerequisite across test-race and test-checks when Bun is
 # present so neither job starts before happy-dom and TypeScript are installed, and -j2 never runs

@@ -60,7 +60,7 @@ func contrastRatio(t *testing.T, a, b string) float64 {
 
 // TestBotsContrast computes the contrast of what the Bots pages draw with, from the style sheets
 // they load (ui.css, then bots_next.css over it), in both modes and on every surface each colour
-// sits on. testdata/bots_next_browser.py's "contrast" part measures the drawn page itself.
+// sits on. browsertest/testdata/bots_next_browser.py's "contrast" part measures the drawn page itself.
 func TestBotsContrast(t *testing.T) {
 	t.Parallel()
 	const darkMode = "@media (prefers-color-scheme: dark)"

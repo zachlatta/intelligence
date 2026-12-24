@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"errors"
@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/web"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
 // TestProxySecretsBrowser runs testdata/proxy_secrets_browser.py against /proxy-secrets in
@@ -34,11 +36,11 @@ func TestProxySecretsBrowser(t *testing.T) {
 		t.Run(vp.name, func(t *testing.T) {
 			t.Parallel()
 			d := dbtest.New(t)
-			h := newServer(t, d, d.Owner, "v", func(c *Config) {
+			h := newServer(t, d, func(c *web.Config) {
 				c.QueueInterval = time.Hour
-				c.SecretRequests = &fakeSecretRequests{}
+				c.SecretRequests = &webtest.FakeSecretRequests{}
 			})
-			acct := h.fixture.acct
+			acct := h.Account
 			for _, wf := range []struct{ name, def string }{
 				{"Billing sync", `{"runtime":"v2","secrets":["acme/BILLING_API"],"project":{"mode":"fixed","directory":"https://github.com/acme/billing"},"steps":[]}`},
 				{"Triage any repo", `{"runtime":"v2","steps":[]}`},
@@ -51,8 +53,8 @@ func TestProxySecretsBrowser(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			srv := serve(t, h)
-			c := h.cookie
+			srv := webtest.Serve(t, h)
+			c := h.Cookie
 			cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "proxy_secrets_browser.py"),
 				srv.URL, c.Name, c.Value, out, vp.name, vp.size)
 			cmd.Env = os.Environ()

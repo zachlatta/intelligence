@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"encoding/json"
@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -28,12 +29,12 @@ func TestProposalReviewBrowser(t *testing.T) {
 		t.Skip("uv not available")
 	}
 	h, d := dbServer(t)
-	sendReport(t, h, wfReport())
-	hostKey := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
+	webtest.SendReport(t, h, webtest.WorkflowReport())
+	hostKey := map[string]string{"Authorization": "Bearer " + webtest.KeyOf(t, h, "host-1")}
 	propose := func(body map[string]any) string {
 		t.Helper()
 		b, _ := json.Marshal(body)
-		r := call(t, anon(h), "POST", "/api/workflow-proposals", string(b), hostKey)
+		r := webtest.Call(t, webtest.Anon(h), "POST", "/api/workflow-proposals", string(b), hostKey)
 		if r.Code != 201 {
 			t.Fatalf("propose: %d %s", r.Code, r.Body)
 		}
@@ -43,7 +44,7 @@ func TestProposalReviewBrowser(t *testing.T) {
 	}
 	decide := func(id, action string) {
 		t.Helper()
-		if r := call(t, h, "POST", "/api/workflow-proposals/"+id+"/"+action, `{}`, sameOriginFetch); r.Code != 200 {
+		if r := webtest.Call(t, h, "POST", "/api/workflow-proposals/"+id+"/"+action, `{}`, webtest.SameOriginFetch); r.Code != 200 {
 			t.Fatalf("%s: %d %s", action, r.Code, r.Body)
 		}
 	}
@@ -60,7 +61,7 @@ func TestProposalReviewBrowser(t *testing.T) {
 		return b
 	}
 	create := func(name string) string {
-		r := call(t, h, "POST", "/api/workflows", string(wfJSON(name, "Builds a small feature and reviews it.", def)), sameOriginFetch)
+		r := webtest.Call(t, h, "POST", "/api/workflows", string(wfJSON(name, "Builds a small feature and reviews it.", def)), webtest.SameOriginFetch)
 		if r.Code != 201 {
 			t.Fatalf("create workflow: %d %s", r.Code, r.Body)
 		}
@@ -78,7 +79,7 @@ func TestProposalReviewBrowser(t *testing.T) {
 		"input": brief, "proposedBy": "planning agent", "host": "host-1", "repo": "/w/app"})
 	ask := func(id, text string) {
 		b, _ := json.Marshal(map[string]string{"text": text})
-		if r := call(t, h, "POST", "/api/workflow-proposals/"+id+"/comments", string(b), sameOriginFetch); r.Code != 201 {
+		if r := webtest.Call(t, h, "POST", "/api/workflow-proposals/"+id+"/comments", string(b), webtest.SameOriginFetch); r.Code != 201 {
 			t.Fatalf("ask: %d %s", r.Code, r.Body)
 		}
 	}
@@ -104,8 +105,8 @@ func TestProposalReviewBrowser(t *testing.T) {
 	applied := propose(map[string]any{"operation": "update", "workflowId": digest, "baseVersion": 1, "summary": "Describe the nightly digest", "workflow": digestState})
 	decide(applied, "approve")
 
-	srv := serve(t, h)
-	c := h.(*testServer).cookie
+	srv := webtest.Serve(t, h)
+	c := h.Cookie
 	script := filepath.Join("testdata", "proposal_review_browser.py")
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value, out,
 		"run=/workflow-proposals/"+run, "update=/workflow-proposals/"+update, "list=/workflow-proposals")

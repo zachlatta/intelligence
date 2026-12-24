@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"fmt"
@@ -9,13 +9,14 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // TestWorkflowMapBrowser seeds throwaway unfinished runs, proposals and dependencies, serves the
 // app and runs WORKFLOW_MAP_SCRIPT (a browser driver) against /workflows, for the What's New
 // demo and reviews: WORKFLOW_MAP_SCRIPT=driver.py WORKFLOW_MAP_OUT=dir go test -run
-// TestWorkflowMapBrowser ./internal/web. The script gets the URL, the session cookie's name and
+// TestWorkflowMapBrowser ./internal/web/browsertest. The script gets the URL, the session cookie's name and
 // value, and the output directory.
 func TestWorkflowMapBrowser(t *testing.T) {
 	t.Parallel()
@@ -24,13 +25,13 @@ func TestWorkflowMapBrowser(t *testing.T) {
 		t.Skip("WORKFLOW_MAP_SCRIPT not set")
 	}
 	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v")
-	stream := openStream(t, h, "host-1")
-	rep := wfReport()
-	if ack := stream.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+	h := newServer(t, d)
+	stream := webtest.OpenStream(t, h, "host-1")
+	rep := webtest.WorkflowReport()
+	if ack := stream.Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	_ = enrollPushTestHost(t, h, h.cookie, "host-2")
+	_ = webtest.EnrollHost(t, h, h.Cookie, "host-2")
 
 	def := workflow.Starting
 	def.Host = "host-1"
@@ -43,7 +44,7 @@ func TestWorkflowMapBrowser(t *testing.T) {
 		{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."},
 		{ID: "land", Kind: workflow.KindStep, Title: "Land on main", Instructions: "Land."},
 	}
-	wfID := createWorkflow(t, h, def)
+	wfID := webtest.CreateWorkflow(t, h, def)
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflows SET name = 'Factory Task' WHERE id = $1`, wfID); err != nil {
 		t.Fatal(err)
 	}
@@ -129,12 +130,12 @@ func TestWorkflowMapBrowser(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET orchestrator_id = 'orchestrator-' || left(id::text, 8) WHERE status = $1`, workflow.Waiting); err != nil {
 		t.Fatal(err)
 	}
-	srv := serve(t, h)
+	srv := webtest.Serve(t, h)
 	out := os.Getenv("WORKFLOW_MAP_OUT")
 	if out == "" {
 		out = t.TempDir()
 	}
-	cmd := exec.CommandContext(ctx, "python3", script, srv.URL, h.cookie.Name, h.cookie.Value, out)
+	cmd := exec.CommandContext(ctx, "python3", script, srv.URL, h.Cookie.Name, h.Cookie.Value, out)
 	b, err := cmd.CombinedOutput()
 	fmt.Println(string(b))
 	if err != nil {

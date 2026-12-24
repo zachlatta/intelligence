@@ -8661,6 +8661,12 @@ development host, type-checking and Bun browser tests remain optional; CI and th
 require them.
 The race suite starts long packages first and includes every package matched by `./...`.
 
+The tests that drive pages in headless Chromium through uv and Playwright and live in a
+`*_browser_test.go` file are a package of their own, `internal/web/browsertest`, with their drivers in
+its `testdata`: after a change to one, `make test` runs that package again and takes `internal/web`'s
+result from Go's test cache. What the two packages' tests share (a signed-in test server, a host's
+stream, throwaway data, the Playwright runner) is in `internal/web/webtest`.
+
 The headless Chromium tests of the Bots pages (`TestBotsNextBrowser`, `TestChannelsBrowser`,
 `TestBotChatApprovalCardsBrowser`, `TestBotChatSecretSignoffBrowser`) must not depend on machine load. In
 their Python drivers, use assertions for visible text, focus or completed requests (`expect`,

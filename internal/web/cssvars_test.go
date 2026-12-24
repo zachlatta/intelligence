@@ -2,7 +2,6 @@ package web
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -13,7 +12,7 @@ import (
 
 func webAssetsByExt(t *testing.T, exts ...string) map[string]string {
 	t.Helper()
-	files, err := os.ReadDir(".")
+	files, err := sourceFiles.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +24,7 @@ func webAssetsByExt(t *testing.T, exts ...string) map[string]string {
 		name := f.Name()
 		for _, ext := range exts {
 			if strings.HasSuffix(name, ext) {
-				b, err := os.ReadFile(name)
+				b, err := sourceFiles.ReadFile(name)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -79,7 +78,7 @@ func TestEveryCSSVariableIsDefined(t *testing.T) {
 // button moved to --link).
 func TestEverySharedCSSVariableIsRead(t *testing.T) {
 	t.Parallel()
-	files, err := os.ReadDir(".")
+	files, err := sourceFiles.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +89,7 @@ func TestEverySharedCSSVariableIsRead(t *testing.T) {
 			strings.HasSuffix(name, ".js") || strings.HasSuffix(name, ".go")) {
 			continue
 		}
-		b, err := os.ReadFile(name)
+		b, err := sourceFiles.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}

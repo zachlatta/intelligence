@@ -1,16 +1,12 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
-	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -184,45 +180,6 @@ func assertNoLeak(t *testing.T, d dbtest.DB, runID string, extra map[string]stri
 				t.Errorf("secret %q leaked into %s", needle, where)
 			}
 		}
-	}
-}
-
-var (
-	logTapMu sync.Mutex
-	logTaps  = map[*bytes.Buffer]struct{}{}
-)
-
-type logTapWriter struct{}
-
-func (logTapWriter) Write(p []byte) (int, error) {
-	logTapMu.Lock()
-	for b := range logTaps {
-		b.Write(p)
-	}
-	logTapMu.Unlock()
-	return os.Stderr.Write(p)
-}
-
-func init() {
-	log.SetOutput(logTapWriter{})
-}
-
-// captureServerLog returns what the server logs from now on, until the test ends.
-func captureServerLog(t *testing.T) func() string {
-	t.Helper()
-	var logs bytes.Buffer
-	logTapMu.Lock()
-	logTaps[&logs] = struct{}{}
-	logTapMu.Unlock()
-	t.Cleanup(func() {
-		logTapMu.Lock()
-		delete(logTaps, &logs)
-		logTapMu.Unlock()
-	})
-	return func() string {
-		logTapMu.Lock()
-		defer logTapMu.Unlock()
-		return logs.String()
 	}
 }
 

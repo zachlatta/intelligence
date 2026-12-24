@@ -15,63 +15,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// triageSkill is chief's own skill: a SKILL.md in its skills directory.
-var triageSkill = hostclient.BotSkillsDir + "/triage/SKILL.md"
-
-// seedBotPages makes the throwaway bots the bot page tests read: chief (primary, with a living
-// page, a memory note, a skill, a routine with a gate-skipped and a fired slot, and a short chat),
-// helper (paused) and gone (archived).
-func seedBotPages(t *testing.T, h http.Handler) bot.Bot {
-	t.Helper()
-	ts := h.(*testServer)
-	create := func(body string) bot.Bot {
-		t.Helper()
-		rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch)
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("create %s = %d %s", body, rec.Code, rec.Body)
-		}
-		var b bot.Bot
-		decodeBotBody(t, rec.Body.Bytes(), &b)
-		return b
-	}
-	chief := create(`{"slug":"chief","name":"Chief","emoji":"🧭","role":"Keeps the week on track.","template":"chief-of-staff","primary":true,
-		"provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`)
-	create(`{"slug":"helper","name":"Helper","emoji":"🛠️","provider":"codex","model":"gpt-6","bgProvider":"codex","bgModel":"gpt-6-mini","runtime":"container"}`)
-	create(`{"slug":"gone","name":"Gone bot","provider":"codex","model":"gpt-6","bgProvider":"codex","bgModel":"gpt-6-mini"}`)
-	for _, c := range []struct{ method, path, body string }{
-		{http.MethodPut, "/api/bots/helper", `{"status":"paused"}`},
-		{http.MethodDelete, "/api/bots/gone", ``},
-		{http.MethodPut, "/api/bots/chief/files", `{"path":"pages/weekly-plan.md","content":"# Weekly plan\n\n- **Ship** the example launch\n- Review <script>alert(1)</script> notes\n"}`},
-		{http.MethodPut, "/api/bots/chief/files", `{"path":"memory/2026-12-20.md","content":"Example owner prefers short notes."}`},
-		{http.MethodPut, "/api/bots/chief/files", `{"path":"` + triageSkill + `","content":"# Triage\n\nSort the inbox by urgency."}`},
-		{http.MethodPost, "/api/bots/chief/messages", `{"text":"What needs me **today**?"}`},
-	} {
-		if rec := call(t, h, c.method, c.path, c.body, sameOriginFetch); rec.Code >= 300 {
-			t.Fatalf("%s %s = %d %s", c.method, c.path, rec.Code, rec.Body)
-		}
-	}
-	rec := call(t, h, http.MethodPost, "/api/bots/chief/routines", `{"name":"Morning sweep","instructions":"Check the example queue.","cron":"0 7 * * *","tz":"UTC","gateCommand":"test -s queue.txt"}`, sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("routine = %d %s", rec.Code, rec.Body)
-	}
-	var routine bot.Routine
-	decodeBotBody(t, rec.Body.Bytes(), &routine)
-	ctx := t.Context()
-	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, gate_summary, fired_by, at)
-		VALUES ($1, $2, $3, 'scheduled', now() - interval '1 day', 'gate_skipped', '', 'Queue empty: nothing to do', 'scheduler', now() - interval '1 day'),
-		       ($1, $2, $3, 'scheduled', now() - interval '2 days', 'gate_failed', 'gate timed out', '', 'scheduler', now() - interval '2 days')`,
-		ts.acct.ID, chief.ID, routine.ID); err != nil {
-		t.Fatal(err)
-	}
-	// the bot answers in its thread, as a turn's host would
-	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-		VALUES ($1, $2, $3, 'bot', 'bot', 'turn:x', 'Two things: the **example launch** review and a reply to the vendor.', now())`,
-		ts.acct.ID, chief.ID, chief.DefaultThreadID); err != nil {
-		t.Fatal(err)
-	}
-	return chief
-}
-
 // TestBotsRosterListsTheAccountsBots: the app starts from the account's bots, read through its own
 // role: the primary first, each with its emoji, state, newest message and unread count, then the
 // paused and archived ones; and the presets its New bot form offers.
@@ -224,8 +167,8 @@ func TestBotStreamSendsMessagesTurnsAndTheRunningAgent(t *testing.T) {
 	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	demo := &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
-	if err := demo.add(ctx, "bot-agent", time.Now(), demoText("assistant_message", "Looking at the example launch checklist."),
+	demo := &runPageDemo{Host: "host-1", Reg: fleet.New(d.Owner), Seq: map[string]int{}}
+	if err := demo.Add(ctx, "bot-agent", time.Now(), demoText("assistant_message", "Looking at the example launch checklist."),
 		demoTool("Bash", "running", map[string]any{"type": "shell", "command": "cat pages/weekly-plan.md"})); err != nil {
 		t.Fatal(err)
 	}

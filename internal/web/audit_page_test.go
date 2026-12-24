@@ -9,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 var (
@@ -30,16 +28,6 @@ func auditSays(t *testing.T, h http.Handler, path string) []string {
 		says = append(says, strings.Join(strings.Fields(html.UnescapeString(tagRe.ReplaceAllString(m[1], ""))), " "))
 	}
 	return says
-}
-
-func addAudit(t *testing.T, d dbtest.DB, account int64, minutesAgo int, actorKind, actorID, action, objectType, objectID, result, summary, deleted, device string) {
-	t.Helper()
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO audit_events
-		(account_id, created_at, actor_kind, actor_id, action, object_type, object_id, result, summary, deleted_counts, device)
-		VALUES ($1, now() - $2 * interval '1 minute', $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb, $11)`,
-		account, minutesAgo, actorKind, actorID, action, objectType, objectID, result, summary, deleted, device); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestAuditPageSaysWhatHappenedNewestFirst(t *testing.T) {

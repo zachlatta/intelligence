@@ -11,6 +11,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -35,9 +36,9 @@ func TestHostCallKeepsCommandsBeforeAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
-	b := &rawHost{t: t, conn: conn}
+	b := newRawHost(t, webtest.NewHost(t, conn, hostclient.Hello{}))
 	b.call(hostclient.Frame{Type: hostclient.ReportFrame})
-	if len(b.commands) != 1 {
+	if len(b.Commands) != 1 {
 		t.Fatal("report acknowledgment discarded a continuation command")
 	}
 	if c := b.command(); c.ID != "queued" {
@@ -55,7 +56,9 @@ func newStallServer(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, mods .
 	}
 	f := fixtureFor(t, d)
 	local := &app{cfg: cfg, store: f.store, reg: fleet.New(p), wf: workflow.NewEngine(p, cfg.Now)}
-	return &testServer{Handler: newHandler(cfg, false), d: d, fixture: f, local: local}
+	ts := newTestServer(newHandler(cfg, false), nil, d, f)
+	ts.local = local
+	return ts
 }
 
 func stallReport(t *testing.T, h http.Handler, rep hostclient.Report) *rawHost {
@@ -66,7 +69,7 @@ func stallReport(t *testing.T, h http.Handler, rep hostclient.Report) *rawHost {
 	if err := ts.local.reg.Attach(t.Context(), rep.Name, id, ts.local.cfg.Now()); err != nil {
 		t.Fatal(err)
 	}
-	b := &rawHost{t: t, local: ts.local, streamID: id}
+	b := &rawHost{t: t, local: ts.local, streamID: id, Host: webtest.NewHost(t, nil, hostclient.Hello{})}
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}

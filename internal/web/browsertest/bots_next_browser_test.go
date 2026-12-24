@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"cmp"
@@ -26,6 +26,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/web"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -34,13 +36,12 @@ import (
 type botsNextDemo struct {
 	URL, CookieName, CookieValue string
 
-	h          http.Handler
-	ts         *testServer
+	h          *testServer
 	d          dbtest.DB
 	srv        *httptest.Server
-	watched    *watchedServer // what srv serves, demo itself
+	watched    *webtest.WatchedServer // what srv serves, demo itself
 	hostKey    string
-	transcript *runPageDemo
+	transcript *webtest.RunPageDemo
 	workflow   string // that bots propose runs of
 	outliner   *fakeOutliner
 
@@ -62,13 +63,13 @@ type botsNextDemo struct {
 
 const botsNextAgents = 12
 
-// newBotsNextDemo seeds seedBotPages' bots and Scout: Chief's main thread has 40 older messages and
+// newBotsNextDemo seeds webtest.SeedBotPages' bots and Scout: Chief's main thread has 40 older messages and
 // Scout's an MCP App.
 func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	t.Helper()
 	demo := &botsNextDemo{}
 	// Its address is known from the start, and it serves once the demo is complete.
-	demo.watched = watchServer(t, demo)
+	demo.watched = webtest.WatchServer(t, demo)
 	demo.srv = httptest.NewUnstartedServer(demo.watched)
 	demo.conns = map[net.Conn]struct{}{}
 	demo.srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, demoConn{}, c) }
@@ -97,54 +98,57 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	}
 	demo.URL = "http://" + demo.srv.Listener.Addr().String()
 	demo.outliner = newFakeOutliner(t, demo.URL)
-	aai := fakeAssemblyAI(t, "throwaway", "temp-token")
-	h, d := dbServerWithPublicURL(t, demo.URL, func(c *Config) {
+	aai := webtest.FakeAssemblyAI(t, "throwaway", "temp-token")
+	d := dbtest.New(t)
+	h := newServer(t, d, func(c *web.Config) {
+		c.Version, c.PublicURL = "test", demo.URL
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 		c.AssemblyAIKey, c.AssemblyAITokenURL = "throwaway", aai.URL
 		c.OutlinerURL = cmp.Or(os.Getenv("BOTS_NEXT_OUTLINER"), demo.outliner.URL)
 	})
-	ts := h.(*testServer)
 	ctx := t.Context()
-	chief := seedBotPages(t, h)
-	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"scout","name":"Scout","emoji":"🔭","role":"Watches the example feeds.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	chief := webtest.SeedBotPages(t, h)
+	rec := webtest.Call(t, h, http.MethodPost, "/api/bots", `{"slug":"scout","name":"Scout","emoji":"🔭","role":"Watches the example feeds.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, webtest.SameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("scout = %d %s", rec.Code, rec.Body)
 	}
 	var scout bot.Bot
-	decodeBotBody(t, rec.Body.Bytes(), &scout)
+	webtest.Decode(t, rec.Body.Bytes(), &scout)
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		SELECT $1, $2, $3, CASE WHEN n % 2 = 0 THEN 'bot' ELSE 'user' END, CASE WHEN n % 2 = 0 THEN 'bot' ELSE 'owner' END, 'seed',
 			CASE WHEN n % 2 = 0 THEN 'Answer ' || n || E'. The example launch has three parts.\n\n- Draft the notes\n- Check the dates\n- Tell the vendor\n\nNothing else is due today.' ELSE 'Question ' || n END,
 			now() + n * interval '1 second' - interval '2 hours'
-		FROM generate_series(1, 40) n`, ts.acct.ID, chief.ID, chief.DefaultThreadID); err != nil {
+		FROM generate_series(1, 40) n`, h.Account.ID, chief.ID, chief.DefaultThreadID); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+	_, _, _, tokID := webtest.SeedCardTestTargets(t, h, h.Account.ID)
 	if _, err := d.Owner.Exec(ctx, `WITH m AS (INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 			VALUES ($1, $2, $3, 'bot', 'bot', 'seed', 'Please review this example token request.', now() - interval '1 hour') RETURNING *)
 		INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
 		SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', 'show_agent_token', $4::jsonb FROM m`,
-		ts.acct.ID, scout.ID, scout.DefaultThreadID, `{"id":"`+tokID+`","agentTokenURL":"`+demo.URL+`/agent-tokens#token-`+tokID+`"}`); err != nil {
+		h.Account.ID, scout.ID, scout.DefaultThreadID, `{"id":"`+tokID+`","agentTokenURL":"`+demo.URL+`/agent-tokens#token-`+tokID+`"}`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE bot_id = $1`, chief.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO model_groups (account_id, name, token, token_aliases) VALUES ($1, 'Another group', 'another_model', '{}'), ($1, 'S Tier', 's_tier_model', '{frontier_models_model}')`, ts.acct.ID); err != nil {
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO model_groups (account_id, name, token, token_aliases) VALUES ($1, 'Another group', 'another_model', '{}'), ($1, 'S Tier', 's_tier_model', '{frontier_models_model}')`, h.Account.ID); err != nil {
 		t.Fatal(err)
 	}
-	report := wfReport()
+	report := webtest.WorkflowReport()
 	for i := 1; i <= botsNextAgents; i++ {
 		report.Paseo.Agents = append(report.Paseo.Agents, hostclient.Agent{ID: fmt.Sprintf("bot-agent-%d", i), WorkspaceID: "w-docs", Cwd: "/w/docs",
 			Title: "Bot", Provider: "claude", Model: "claude-opus-5-5", Status: "running", CreatedAt: time.Now()})
 	}
-	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
+	if ack := webtest.OpenStream(t, h, "host-1").Call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	demo.CookieName, demo.CookieValue = ts.cookie.Name, ts.cookie.Value
-	demo.h, demo.ts, demo.d, demo.hostKey = h, ts, d, keyOf(t, h, "host-1")
-	demo.workflow = fixedWorkflow(t, h)
-	demo.transcript = &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
+	demo.CookieName, demo.CookieValue = h.Cookie.Name, h.Cookie.Value
+	demo.h, demo.d, demo.hostKey = h, d, webtest.KeyOf(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	demo.workflow = webtest.CreateWorkflow(t, h, def)
+	demo.transcript = &webtest.RunPageDemo{Host: "host-1", Reg: fleet.New(d.Owner), Seq: map[string]int{}}
 	demo.srv.Start()
 	return demo
 }
@@ -190,7 +194,7 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if demo.lose.Add(-1) >= 0 {
-			anon(demo.h).ServeHTTP(httptest.NewRecorder(), r)
+			webtest.Anon(demo.h).ServeHTTP(httptest.NewRecorder(), r)
 			panic(http.ErrAbortHandler)
 		}
 	}
@@ -206,7 +210,7 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		demo.navHits[r.URL.Path]++
 		demo.hitsMu.Unlock()
 	}
-	anon(demo.h).ServeHTTP(w, r)
+	webtest.Anon(demo.h).ServeHTTP(w, r)
 }
 
 // serveDeployed answers for the app's script, styles and static page as a server would that has another version
@@ -220,7 +224,7 @@ func (demo *botsNextDemo) serveDeployed(w http.ResponseWriter, r *http.Request, 
 	if r.URL.Path != "/bots-shell" && added[r.URL.Path] == "" {
 		return false
 	}
-	want := r.URL.Query().Get(shellQuery)
+	want := r.URL.Query().Get("shell")
 	if want != "" && want != hash(r.URL.Path) {
 		http.Error(w, "another version of this file is served now", http.StatusNotFound)
 		return true
@@ -230,7 +234,7 @@ func (demo *botsNextDemo) serveDeployed(w http.ResponseWriter, r *http.Request, 
 	plain.Header.Del("Accept-Encoding")
 	plain.Header.Del("If-None-Match")
 	plain.URL.RawQuery = ""
-	anon(demo.h).ServeHTTP(rec, plain)
+	webtest.Anon(demo.h).ServeHTTP(rec, plain)
 	body := rec.Body.String()
 	if r.URL.Path == "/bots-shell" {
 		for name := range added {
@@ -252,7 +256,7 @@ var bootScript = regexp.MustCompile(`(<script type="application/json" id="bots-n
 func (demo *botsNextDemo) oldPage(w http.ResponseWriter, r *http.Request) {
 	rec := httptest.NewRecorder()
 	r.Header.Del("Accept-Encoding") // its page is rewritten below, so not gzipped
-	anon(demo.h).ServeHTTP(rec, r)
+	webtest.Anon(demo.h).ServeHTTP(rec, r)
 	page := bootScript.ReplaceAllFunc(rec.Body.Bytes(), func(m []byte) []byte {
 		parts := bootScript.FindSubmatch(m)
 		var boot struct {
@@ -289,7 +293,7 @@ func (demo *botsNextDemo) asHost(ctx context.Context, path string, body any) err
 		return err
 	}
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(string(b)))
-	for name, value := range hostJSON(demo.hostKey) {
+	for name, value := range webtest.HostJSON(demo.hostKey) {
 		req.Header.Set(name, value)
 	}
 	if turn, ok := strings.CutPrefix(path, "/api/bot-turns/"); ok { // the turn's own agent runs it
@@ -300,7 +304,7 @@ func (demo *botsNextDemo) asHost(ctx context.Context, path string, body any) err
 		req.Header.Set(workflow.AgentHeader, agent)
 	}
 	rec := httptest.NewRecorder()
-	anon(demo.h).ServeHTTP(rec, req)
+	webtest.Anon(demo.h).ServeHTTP(rec, req)
 	if rec.Code/100 != 2 {
 		return fmt.Errorf("%d %s", rec.Code, rec.Body)
 	}
@@ -322,7 +326,7 @@ func (demo *botsNextDemo) cut(ctx context.Context) error {
 		_ = c.Close()
 	}
 	for wait := time.NewTicker(5 * time.Millisecond); ; {
-		held := demo.watched.held()
+		held := demo.watched.Held()
 		if held == "" {
 			wait.Stop()
 			return nil
@@ -346,7 +350,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		if _, err := db.Exec(ctx, fleet.NotifySQL, fleet.BotTopic(botID)); err != nil {
 			return err
 		}
-		_, err := db.Exec(ctx, fleet.NotifySQL, fleet.BotsTopic(demo.ts.acct.ID))
+		_, err := db.Exec(ctx, fleet.NotifySQL, fleet.BotsTopic(demo.h.Account.ID))
 		return err
 	}
 	switch action {
@@ -363,11 +367,11 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		demo.deployed.Store(number("version"))
 		return "", nil
 	case "other": // another account signs in: its session cookie
-		acct, err := demo.ts.store.Create(ctx, "other", "a long enough password")
+		acct, err := demo.h.Store.Create(ctx, "other", "a long enough password")
 		if err != nil {
 			return "", err
 		}
-		token, _, err := demo.ts.store.StartSession(ctx, acct, accounts.SessionMetadata{})
+		token, _, err := demo.h.Store.StartSession(ctx, acct, accounts.SessionMetadata{})
 		return token, err
 	case "oldpages": // whether Bots pages are an older version's
 		demo.oldPages.Store(v("on") != "")
@@ -381,12 +385,12 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		}
 		return strconv.Itoa(demo.navHits[v("path")]), nil
 	case "held": // the requests that have not ended
-		return demo.watched.held(), nil
+		return demo.watched.Held(), nil
 	case "outliner": // whether the Outliner can be reached
 		demo.outliner.down.Store(v("down") != "")
 		return demo.outliner.URL, nil
 	case "pass": // the engine's next pass, which nothing here runs by itself
-		return "", demo.ts.srv.botEngine.Pass(ctx)
+		return "", demo.h.app.PassBots(ctx)
 	case "posts": // how the next posted messages fare
 		demo.slow.Store(number("slow"))
 		demo.refuse.Store(number("refuse"))
@@ -410,7 +414,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		if err := db.QueryRow(ctx, `SELECT agent_id, bot_id::text FROM bot_turns WHERE id = $1`, v("turn")).Scan(&agent, &botID); err != nil {
 			return "", err
 		}
-		item := demoText(cmp.Or(v("kind"), "assistant_message"), v("text"))
+		item := webtest.DemoText(cmp.Or(v("kind"), "assistant_message"), v("text"))
 		if strings.HasSuffix(action, "tool") {
 			detail := map[string]any{"type": "shell", "command": v("text")}
 			if raw := v("detail"); raw != "" { // any other call, or what a command answered
@@ -419,13 +423,13 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 					return "", err
 				}
 			}
-			item = demoTool(cmp.Or(v("name"), "Bash"), v("status"), detail)
+			item = webtest.DemoTool(cmp.Or(v("name"), "Bash"), v("status"), detail)
 		}
 		var err error
 		if strings.HasPrefix(action, "re") {
-			err = demo.transcript.replace(ctx, agent, time.Now(), item)
+			err = demo.transcript.Replace(ctx, agent, time.Now(), item)
 		} else {
-			err = demo.transcript.add(ctx, agent, time.Now(), item)
+			err = demo.transcript.Add(ctx, agent, time.Now(), item)
 		}
 		return "", err
 	case "mcp": // the turn's agent called a tool of an MCP server, which answered result
@@ -439,7 +443,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		if err != nil {
 			return "", err
 		}
-		return "", demo.transcript.add(ctx, agent, time.Now(), string(item))
+		return "", demo.transcript.Add(ctx, agent, time.Now(), string(item))
 	case "reply": // the turn posts its reply, as intelligence bot reply does
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/reply", map[string]string{"text": v("text")})
 	case "host": // the turn's agent runs another of intelligence bot's commands: delegate, notify
@@ -487,9 +491,9 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/api/bots/"+botID+"/files", strings.NewReader(string(body)))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
-		req.AddCookie(demo.ts.cookie)
+		req.AddCookie(demo.h.Cookie)
 		rec := httptest.NewRecorder()
-		anon(demo.h).ServeHTTP(rec, req)
+		webtest.Anon(demo.h).ServeHTTP(rec, req)
 		if rec.Code >= 300 {
 			return "", fmt.Errorf("%d %s", rec.Code, rec.Body)
 		}
@@ -503,8 +507,8 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 // TestBotChatMCPAppApprovalBrowser is (BOT_CHAT_MCP_APP_BROWSER=1).
 func TestBotsNextBrowser(t *testing.T) {
 	t.Parallel()
-	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
-	if skipped, reason, err := runner.check(t.Context()); err != nil {
+	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
+	if skipped, reason, err := runner.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	} else if skipped {
 		t.Skip(reason)
@@ -513,7 +517,7 @@ func TestBotsNextBrowser(t *testing.T) {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
-			skipped, out, err := runner.runWatched(t.Context(), demo.watched, filepath.Join("testdata", "bots_next_browser.py"),
+			skipped, out, err := runner.RunWatched(t.Context(), demo.watched, filepath.Join("testdata", "bots_next_browser.py"),
 				demo.URL, demo.CookieName, demo.CookieValue, part)
 			if err != nil {
 				t.Fatal(err)
@@ -528,7 +532,7 @@ func TestBotsNextBrowser(t *testing.T) {
 
 // TestBotsNextScript serves the same throwaway bots to BOTS_NEXT_SCRIPT (a Python browser driver),
 // for the What's New demo, measurements and reviews: BOTS_NEXT_SCRIPT=driver.py BOTS_NEXT_OUT=dir
-// go test -run TestBotsNextScript ./internal/web. The script gets the URL, the session cookie's
+// go test -run TestBotsNextScript ./internal/web/browsertest. The script gets the URL, the session cookie's
 // name and value, and the output directory. BOTS_NEXT_ADDR is where it serves (any free port unless
 // set) and BOTS_NEXT_OUTLINER the origin of an Outliner to use instead of the stand-in.
 func TestBotsNextScript(t *testing.T) {
@@ -542,7 +546,7 @@ func TestBotsNextScript(t *testing.T) {
 		out = t.TempDir()
 	}
 	demo := newBotsNextDemo(t)
-	_, log, err := uvPlaywrightRunner{require: true}.runDriver(t.Context(), script, demo.URL, demo.CookieName, demo.CookieValue, out)
+	_, log, err := webtest.PlaywrightRunner{Require: true}.RunDriver(t.Context(), script, demo.URL, demo.CookieName, demo.CookieValue, out)
 	if err != nil {
 		t.Fatal(err)
 	}

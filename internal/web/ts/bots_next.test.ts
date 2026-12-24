@@ -22,7 +22,7 @@ import { LocalText } from "./bots_next/ui.tsx";
 import { followViewport, touchOnly } from "./bots_next/viewport.ts";
 import { cadenceText, everyText, firingLabel, groupFiles, routineRow } from "./bots_next/workspace_data.ts";
 
-// The Bots app's logic (ts/bots_next/). testdata/bots_next_browser.py tests the app itself.
+// The Bots app's logic (ts/bots_next/). browsertest/testdata/bots_next_browser.py tests the app itself.
 
 const msg = (id: number, over: Partial<BotStreamMessage> = {}): BotStreamMessage =>
   ({ id, threadId: "th-1", role: "bot", originClass: "bot", html: `<p>${id}</p>`, turnId: "", createdAt: "2026-12-21T10:00:00Z", ...over }) as BotStreamMessage;

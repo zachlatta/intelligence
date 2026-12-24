@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -27,22 +26,6 @@ func needOf(rows []needsYouRow, id string) *needsYouRow {
 		return &rows[i]
 	}
 	return nil
-}
-
-func needsExec(t *testing.T, d dbtest.DB, sql string, args ...any) {
-	t.Helper()
-	if _, err := d.Owner.Exec(t.Context(), sql, args...); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func needsValue[T any](t *testing.T, d dbtest.DB, sql string, args ...any) T {
-	t.Helper()
-	var v T
-	if err := d.Owner.QueryRow(t.Context(), sql, args...).Scan(&v); err != nil {
-		t.Fatal(err)
-	}
-	return v
 }
 
 // needsProposal has host key's agent propose a run of wf, and is the proposal's id.

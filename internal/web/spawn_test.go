@@ -15,27 +15,6 @@ import (
 
 const newAgentPath = "/hosts/host-1/workspaces/w-app/agents/new"
 
-// call makes one request with a JSON body (if any), extra headers and cookies.
-func call(t *testing.T, h http.Handler, method, path, body string, header map[string]string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range header {
-		req.Header.Set(k, v)
-	}
-	for _, c := range cookies {
-		req.AddCookie(c)
-	}
-	signedIn(h, req)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
-
-var sameOriginFetch = map[string]string{"Sec-Fetch-Site": "same-origin"}
-
 // signInAs signs the test account in through the session API and returns its cookie.
 func signInAs(t *testing.T, h http.Handler) *http.Cookie {
 	t.Helper()

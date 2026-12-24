@@ -230,34 +230,6 @@ func TestPushSubscriptionsAPIAndTestNotification(t *testing.T) {
 	}
 }
 
-func enrollPushTestHost(t *testing.T, h http.Handler, c *http.Cookie, host string) string {
-	t.Helper()
-	rec := call(t, h, http.MethodPost, "/api/host-enrollments", `{"host":"`+host+`"}`,
-		map[string]string{"Content-Type": "application/json"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("enroll %s: %d %s", host, rec.Code, rec.Body.String())
-	}
-	var e struct{ ID, Code, Secret string }
-	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
-		t.Fatal(err)
-	}
-	claim := call(t, h, http.MethodPost, "/api/host-enrollments/claim", `{"code":"`+e.Code+`"}`,
-		map[string]string{"Content-Type": "application/json"}, c)
-	if claim.Code != http.StatusOK {
-		t.Fatalf("claim %s: %d %s", host, claim.Code, claim.Body.String())
-	}
-	keyRec := call(t, h, http.MethodPost, "/api/host-enrollments/"+e.ID+"/key", "",
-		map[string]string{"Authorization": "Bearer " + e.Secret})
-	if keyRec.Code != http.StatusOK {
-		t.Fatalf("collect key %s: %d %s", host, keyRec.Code, keyRec.Body.String())
-	}
-	var k struct{ Key string }
-	if err := json.Unmarshal(keyRec.Body.Bytes(), &k); err != nil || k.Key == "" {
-		t.Fatalf("key %s: %+v err=%v", host, k, err)
-	}
-	return k.Key
-}
-
 func TestWorkflowAskAndFailSendWebPushNotifications(t *testing.T) {
 	t.Parallel()
 	pubB64, privB64, err := webpush.GenerateVAPIDKeys()

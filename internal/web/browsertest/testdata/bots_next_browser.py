@@ -25,6 +25,7 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))  # internal/web/testdata
 from browser_help import DRAWN, LIMIT_MS, drawn, eventually, pictures, still  # noqa: E402
 
 base, cookie_name, cookie_value, part = sys.argv[1:5]

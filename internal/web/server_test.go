@@ -137,8 +137,6 @@ func TestShortVersionLeavesShortValuesAlone(t *testing.T) {
 	}
 }
 
-var t0 = time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
-
 // dbServer is a server on its own test database, with an account signed in (testServer).
 func dbServer(t *testing.T) (http.Handler, dbtest.DB) {
 	t.Helper()
@@ -173,26 +171,6 @@ func post(t *testing.T, h http.Handler, path, token string, body []byte) *httpte
 	h.ServeHTTP(rec, req)
 	return rec
 }
-
-var sampleReport = hostclient.Report{Name: "host-1", CollectedAt: t0, Version: "c1", Paseo: hostclient.PaseoStatus{
-	Connected: true, Version: "0.15.3", Hostname: "host-1", PID: 3029, Listen: "0.0.0.0:6767",
-	Providers: []hostclient.Provider{{Name: "claude", Available: true}, {Name: "copilot"}},
-	Workspaces: []hostclient.Workspace{
-		{ID: "w-app", Name: "Login fix", Kind: "worktree", Status: "running", Directory: "/w/app-login", Project: "example/app",
-			Branch: "fix-login", Dirty: true, Additions: 12, Deletions: 3},
-		{ID: "w-docs", Name: "Docs", Kind: "directory", Status: "done", Directory: "/w/docs", Project: "docs"},
-		{ID: "w-idle", Name: "Quiet checkout", Kind: "local_checkout", Status: "done", Directory: "/w/quiet"},
-	},
-	Agents: []hostclient.Agent{
-		{ID: "a1000000-0000-4000-8000-000000000001", WorkspaceID: "w-app", Title: "Fix the <b>login</b> page", Provider: "claude",
-			Model: "claude-opus-5-5", Thinking: "medium", Status: "running", Cwd: "/w/app-login", CreatedAt: t0.Add(-time.Hour)},
-		{ID: "a2000000-0000-4000-8000-000000000002", WorkspaceID: "w-docs", Title: "Write notes", Provider: "codex",
-			Model: "gpt-6.1-sol", Thinking: "high", Status: "idle", Cwd: "/w/docs", CreatedAt: t0.Add(-2 * time.Hour)},
-		{ID: "a3000000-0000-4000-8000-000000000003", WorkspaceID: "w-app", Title: "Audit", Provider: "claude",
-			Model: "claude-opus-5-5", Thinking: "medium", Status: "idle", Cwd: "/w/app-login", CreatedAt: t0.Add(-3 * time.Hour),
-			RequiresAttention: true, AttentionReason: "finished"},
-	},
-}}
 
 func TestReportedHostIsListedInTheAPIAndOnTheHomePage(t *testing.T) {
 	t.Parallel()

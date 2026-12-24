@@ -6,7 +6,6 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -510,7 +509,7 @@ func evalRoutePattern(e ast.Expr, known map[string][]string) []string {
 
 func TestEveryChangingRouteIsAuditedOrExempt(t *testing.T) {
 	t.Parallel()
-	entries, err := os.ReadDir(".")
+	entries, err := sourceFiles.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +519,7 @@ func TestEveryChangingRouteIsAuditedOrExempt(t *testing.T) {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		b, err := os.ReadFile(name)
+		b, err := sourceFiles.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}

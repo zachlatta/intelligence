@@ -1,4 +1,4 @@
-package web
+package browsertest
 
 import (
 	"encoding/json"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 )
 
 // TestSSHTargetsBrowser runs testdata/ssh_targets_browser.py against /ssh-targets in headless
@@ -30,21 +32,21 @@ func TestSSHTargetsBrowser(t *testing.T) {
 		t.Run(viewport, func(t *testing.T) {
 			t.Parallel()
 			h, d := dbServer(t)
-			acct := h.(*testServer).fixture.acct
+			acct := h.Account
 			if viewport == "desktop" {
 				if _, err := d.Owner.Exec(t.Context(), `INSERT INTO secret_broker_roots (account_id, name, sealed) VALUES ($1, 'ssh_user_ca', '\x00'::bytea)`, acct.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
-			dbKey, dbFP := synthHostKey(t)
+			dbKey, dbFP := webtest.SynthHostKey(t)
 			var target, grant struct{ ID string }
-			rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "db-1", dbKey, dbFP), sameOriginFetch)
+			rec := webtest.Call(t, h, http.MethodPost, "/api/ssh-targets", webtest.SSHTargetBody(t, "db-1", dbKey, dbFP), webtest.SameOriginFetch)
 			if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &target) != nil {
 				t.Fatalf("db-1: %d %s", rec.Code, rec.Body)
 			}
-			run := sshTestRun(t, d, acct.ID)
+			run := webtest.SSHTestRun(t, d, acct.ID)
 			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-			rec = call(t, h, http.MethodPost, "/api/ssh-grants", `{"run_id":"`+run+`","target":"db-1","reason":"synthetic","expires_at":"`+exp+`"}`, sameOriginFetch)
+			rec = webtest.Call(t, h, http.MethodPost, "/api/ssh-grants", `{"run_id":"`+run+`","target":"db-1","reason":"synthetic","expires_at":"`+exp+`"}`, webtest.SameOriginFetch)
 			if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &grant) != nil {
 				t.Fatalf("grant: %d %s", rec.Code, rec.Body)
 			}
@@ -53,12 +55,12 @@ func TestSSHTargetsBrowser(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			hostKey, fp := synthHostKey(t)
-			srv := serve(t, h)
-			c := h.(*testServer).cookie
+			hostKey, fp := webtest.SynthHostKey(t)
+			srv := webtest.Serve(t, h)
+			c := h.Cookie
 			cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "ssh_targets_browser.py"),
 				srv.URL, c.Name, c.Value, out, viewport)
-			cmd.Env = append(os.Environ(), "SSH_BROWSER_HOST_KEY="+hostKey, "SSH_BROWSER_FINGERPRINT="+fp, "SSH_BROWSER_PRIVATE_KEY="+synthPrivateKey(t))
+			cmd.Env = append(os.Environ(), "SSH_BROWSER_HOST_KEY="+hostKey, "SSH_BROWSER_FINGERPRINT="+fp, "SSH_BROWSER_PRIVATE_KEY="+webtest.SynthPrivateKey(t))
 			b, err := cmd.CombinedOutput()
 			if err != nil {
 				var exitErr *exec.ExitError
@@ -74,10 +76,10 @@ func TestSSHTargetsBrowser(t *testing.T) {
 				state != "revoked" || reason != "target_disabled" {
 				t.Fatalf("db-1's grant after removal: %q %q %v", state, reason, err)
 			}
-			if n := sshCount(t, d, `SELECT count(*) FROM ssh_targets WHERE name = 'web-1'`); n != 2 {
+			if n := webtest.Value[int](t, d, `SELECT count(*) FROM ssh_targets WHERE name = 'web-1'`); n != 2 {
 				t.Fatalf("web-1 rows = %d, want the removed one and the one registered again", n)
 			}
-			if n := sshCount(t, d, `SELECT count(*) FROM ssh_targets WHERE name = 'web-1' AND disabled_at IS NULL`); n != 1 {
+			if n := webtest.Value[int](t, d, `SELECT count(*) FROM ssh_targets WHERE name = 'web-1' AND disabled_at IS NULL`); n != 1 {
 				t.Fatalf("live web-1 rows = %d", n)
 			}
 		})

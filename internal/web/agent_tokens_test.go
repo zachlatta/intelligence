@@ -34,10 +34,6 @@ func agentTokenSignoffWorkflow(t *testing.T, h http.Handler, repo string) string
 	})
 }
 
-func hostJSON(key string) map[string]string {
-	return map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/json", workflow.AgentHeader: "agent-helper"}
-}
-
 func tokenJSON(token string) map[string]string {
 	return map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json", workflow.AgentHeader: "agent-helper"}
 }

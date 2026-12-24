@@ -9,15 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/secretbox"
-	"github.com/zachlatta/intelligence/internal/timing"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -31,128 +29,44 @@ type testServer struct {
 	d dbtest.DB
 	*fixture
 
-	changesOnce sync.Once
-	mailOnce    sync.Once
+	shared   *webtest.Server
+	mailOnce sync.Once
 }
 
-// fixture is one test database's account, shared by every server instance on it: "someone",
-// signed in, with a key for each host a test streams as.
+// newTestServer is h, the handler of srv (nil when the test drives local instead), with f's account
+// signed in.
+func newTestServer(h http.Handler, srv *app, d dbtest.DB, f *fixture) *testServer {
+	shared := &webtest.Server{Handler: h, DB: d, Fixture: f.shared}
+	if srv != nil {
+		shared.Changes = func() { srv.changes.Run(srv.cfg.Context) }
+	}
+	return &testServer{Handler: h, srv: srv, d: d, fixture: f, shared: shared}
+}
+
+// TestServer is s as webtest's helpers take it.
+func (s *testServer) TestServer() *webtest.Server { return s.shared }
+
+// fixture is a webtest.Fixture by the names this package's tests use.
 type fixture struct {
+	shared *webtest.Fixture
 	store  *accounts.Store
 	acct   accounts.Account
 	cookie *http.Cookie
-
-	mu   sync.Mutex
-	keys map[string]string
 }
-
-var fixtures sync.Map // database name -> *fixture
-
-const testPassword = "a test password"
-
-// testPasswordHash caches one real argon2id hash of testPassword so parallel tests do not
-// each allocate 19 MiB (plus race-detector shadow memory) just to create the default "someone"
-// fixture account. createFixtureAccount mirrors accounts.Store.Create's insert with that hash.
-var (
-	testPasswordHashOnce sync.Once
-	testPasswordHash     string
-	testPasswordHashErr  error
-)
 
 func fixtureFor(t *testing.T, d dbtest.DB) *fixture {
 	t.Helper()
-	if f, ok := fixtures.Load(d.Name); ok {
-		return f.(*fixture)
-	}
-	roles := db.NewAccountRoles(d.Owner, d.Readonly)
-	t.Cleanup(roles.Close)
-	f := &fixture{store: accounts.New(d.Owner, roles), keys: map[string]string{}}
-	ctx := context.Background()
-	var created accounts.Account
-	createdInOnce := false
-	testPasswordHashOnce.Do(func() {
-		created, testPasswordHashErr = f.store.Create(ctx, "someone", testPassword)
-		if testPasswordHashErr != nil {
-			return
-		}
-		createdInOnce = true
-		testPasswordHashErr = d.Owner.QueryRow(ctx, "SELECT password_hash FROM accounts WHERE id = $1", created.ID).Scan(&testPasswordHash)
-	})
-	if testPasswordHashErr != nil {
-		t.Fatal(testPasswordHashErr)
-	}
-	if createdInOnce {
-		f.acct = created
-	} else {
-		f.acct = createFixtureAccount(t, d.Owner, roles, "someone", testPasswordHash)
-	}
-	f.cookie = sessionFor(t, f.store, f.acct)
-	fixtures.Store(d.Name, f)
-	t.Cleanup(func() { fixtures.Delete(d.Name) })
-	return f
+	return fixtureOf(webtest.FixtureFor(t, d))
 }
 
-func createFixtureAccount(t *testing.T, p *pgxpool.Pool, roles *db.AccountRoles, username, hash string) accounts.Account {
-	t.Helper()
-	ctx := context.Background()
-	a := accounts.Account{Username: username}
-	err := pgx.BeginFunc(ctx, p, func(tx pgx.Tx) error {
-		var err error
-		if err := tx.QueryRow(ctx, "SELECT nextval(pg_get_serial_sequence('accounts', 'id'))").Scan(&a.ID); err != nil {
-			return err
-		}
-		if a.Role, err = roles.RoleName(a.ID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name, created_at, password_changed_at)
-			VALUES ($1, $2, $3, $4, now(), now())`, a.ID, a.Username, hash, a.Role); err != nil {
-			return err
-		}
-		return roles.Ensure(ctx, tx, a.Role)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a
-}
-
-func sessionFor(t *testing.T, s *accounts.Store, a accounts.Account) *http.Cookie {
-	t.Helper()
-	tok, _, err := s.StartSession(context.Background(), a, accounts.SessionMetadata{CreatedFromPath: "/login"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &http.Cookie{Name: sessionCookie, Value: tok}
-}
-
-// joinHost adds host to account a through the enrollment flow, and returns its key.
-func joinHost(t *testing.T, s *accounts.Store, a accounts.Account, host string) string {
-	t.Helper()
-	ctx := context.Background()
-	e, err := s.Enroll(ctx, host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Claim(ctx, a, e.Code); err != nil {
-		t.Fatal(err)
-	}
-	key, _, err := s.Collect(ctx, e.ID, e.Secret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return key
+func fixtureOf(f *webtest.Fixture) *fixture {
+	return &fixture{shared: f, store: f.Store, acct: f.Account, cookie: f.Cookie}
 }
 
 // keyFor is host's key in the fixture's account, joining it the first time.
 func (f *fixture) keyFor(t *testing.T, host string) string {
 	t.Helper()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if k, ok := f.keys[host]; ok {
-		return k
-	}
-	f.keys[host] = joinHost(t, f.store, f.acct, host)
-	return f.keys[host]
+	return f.shared.HostKey(t, host)
 }
 
 // newServer is a server instance on d's database through p, at version v, with d's account.
@@ -164,20 +78,13 @@ func newServer(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, mod ...func
 	for _, m := range mod {
 		m(&cfg)
 	}
-	if cfg.Timing == nil {
-		// Avoid allocating a 10,000-slot (~800 KiB) request-timing channel and background
-		// flush/prune loop on every test server that does not inspect http_requests.
-		cfg.Timing = timing.New(p, 64)
-	}
-	h, a := newHandlerApp(cfg, false)
-	return &testServer{Handler: h, srv: a, d: d, fixture: fixtureFor(t, d)}
+	a := NewTestApp(cfg)
+	return newTestServer(a.Handler, a.app, d, fixtureFor(t, d))
 }
 
 func ensureChanges(h http.Handler) {
-	if ts, ok := h.(*testServer); ok && ts.srv != nil {
-		ts.changesOnce.Do(func() {
-			go ts.srv.changes.Run(ts.srv.cfg.Context)
-		})
+	if ts, ok := h.(*testServer); ok {
+		ts.shared.StartChanges()
 	}
 }
 
@@ -193,35 +100,9 @@ func ensureMail(h http.Handler) {
 	}
 }
 
-// extraAccount creates an additional account in d reusing the cached testPasswordHash so tests
-// do not re-run argon2id (19 MiB x 2 passes) per test.
-func extraAccount(t *testing.T, d dbtest.DB, username string) accounts.Account {
-	t.Helper()
-	// Ensure testPasswordHash is initialized via fixtureFor.
-	_ = fixtureFor(t, d)
-	roles := db.NewAccountRoles(d.Owner, d.Readonly)
-	t.Cleanup(roles.Close)
-	return createFixtureAccount(t, d.Owner, roles, username, testPasswordHash)
-}
-
 func extraAccountFor(t *testing.T, h http.Handler, username string) accounts.Account {
 	t.Helper()
 	return extraAccount(t, h.(*testServer).d, username)
-}
-
-// anon is h with no one signed in.
-func anon(h http.Handler) http.Handler {
-	if ts, ok := h.(*testServer); ok {
-		return ts.Handler
-	}
-	return h
-}
-
-// signedIn adds the fixture's session cookie to req when h is a test server and req has none.
-func signedIn(h http.Handler, req *http.Request) {
-	if ts, ok := h.(*testServer); ok && req.Header.Get("Cookie") == "" {
-		req.AddCookie(ts.cookie)
-	}
 }
 
 func TestFixtureForReusesPasswordHash(t *testing.T) {
@@ -318,13 +199,4 @@ func TestWorkflowReconcilersHandleCanceledContext(t *testing.T) {
 		wg.Go(func() { fn(rctx) })
 	}
 	wg.Wait()
-}
-
-func keyOf(t *testing.T, h http.Handler, host string) string {
-	t.Helper()
-	ts, ok := h.(*testServer)
-	if !ok {
-		t.Fatal("not a test server")
-	}
-	return ts.keyFor(t, host)
 }

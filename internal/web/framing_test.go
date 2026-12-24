@@ -5,7 +5,6 @@ import (
 	"go/parser"
 	"go/token"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 
@@ -17,7 +16,7 @@ import (
 func pageRoutes(t *testing.T) (routes []string, missed int) {
 	t.Helper()
 	fset := token.NewFileSet()
-	entries, err := os.ReadDir(".")
+	entries, err := sourceFiles.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}

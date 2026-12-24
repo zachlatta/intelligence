@@ -29,10 +29,10 @@ func botWorkDemo(t *testing.T) (h *testServer, turn string, add func(items ...st
 	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	demo := &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
+	demo := &runPageDemo{Host: "host-1", Reg: fleet.New(d.Owner), Seq: map[string]int{}}
 	add = func(items ...string) {
 		t.Helper()
-		if err := demo.add(t.Context(), "bot-agent", time.Now(), items...); err != nil {
+		if err := demo.Add(t.Context(), "bot-agent", time.Now(), items...); err != nil {
 			t.Fatal(err)
 		}
 	}

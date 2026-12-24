@@ -108,6 +108,29 @@ func TestNoTestWritesScratchInsideTheRepository(t *testing.T) {
 	}
 }
 
+// Go's test cache keys a listed directory on the modification time of each entry, subdirectories
+// too, so an internal/web test that lists its own directory runs the package's tests again after any
+// save in internal/web/browsertest. They read sourceFiles, an embed.FS, instead.
+func TestWebTestsDoNotListTheirOwnDirectory(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob("../../internal/web/*_test.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("found no internal/web tests: %v", err)
+	}
+	lists := regexp.MustCompile(`(?:ReadDir|WalkDir|Walk|DirFS)\("\."|Glob\("[^"/]*\*[^"/]*"\)`)
+	for _, name := range files {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(src), "\n") {
+			if lists.MatchString(line) && !strings.Contains(line, "sourceFiles") {
+				t.Errorf("%s:%d lists internal/web itself; use sourceFiles: %s", filepath.Base(name), i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
 // make lint runs the lint-tagged tests by name (LINT_TESTS); one left off that list never runs.
 func TestMakeLintRunsEveryLintTest(t *testing.T) {
 	t.Parallel()
@@ -221,13 +244,15 @@ func TestNoServerFormattedClockTimes(t *testing.T) {
 	// notifications, read on the phone in NOTIFY_TIME_ZONE (the banner formats its own times in the browser);
 	// owner_time.go tells a bot, in its prompt, the time in the zone the owner's own browser reported;
 	// sessionnotice.go writes phone notifications in that zone
+	// watched.go is a browser test's, whose failure output has the driver's times beside the server's
 	allowed := map[string]bool{
 		filepath.Join("..", "web", "localtime.go"):       true,
 		filepath.Join("..", "hostclient", "keys.go"):     true,
 		filepath.Join("..", "hostwatch", "hostwatch.go"): true,
 		filepath.Join("..", "bot", "owner_time.go"):      true,
 
-		filepath.Join("..", "devbox", "sessionnotice.go"): true,
+		filepath.Join("..", "devbox", "sessionnotice.go"):   true,
+		filepath.Join("..", "web", "webtest", "watched.go"): true,
 	}
 	for _, root := range []string{"..", filepath.Join("..", "..", "cmd")} {
 		err := filepath.WalkDir(root, func(f string, d os.DirEntry, err error) error {
