@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -45,7 +46,8 @@ const (
 // capitalised; or, with none, the input's first line. Leading YAML frontmatter (--- ... ---) is
 // stripped so machine headers like a schema line never become the title; an explicit
 // title or subject field in frontmatter wins, and structured Contract Check/Fix bodies derive a
-// concise readable title. Image attachment references ([attachment:<uuid>]) name nothing and are
+// concise readable title. The lines a brief opens with to say where its work is ("Repo: /w/app") are
+// left out (skipPlace). Image attachment references ([attachment:<uuid>]) name nothing and are
 // left out; an input of images alone is named "Attached image" or "<n> attached images".
 func taskName(input string) string {
 	input = voiceMemoTaskInput(input)
@@ -64,7 +66,11 @@ func taskName(input string) string {
 	}
 	images := len(attachment.Reference.FindAllString(input, -1))
 	input = attachment.Reference.ReplaceAllString(input, "")
+	input, place := skipPlace(input)
 	words := taskWords(input)
+	if len(words) == 0 && place != "" && images == 0 {
+		return "Work in " + place
+	}
 	if len(words) == 0 {
 		switch {
 		case strings.TrimSpace(input) != "" || images == 0:
@@ -81,6 +87,44 @@ func taskName(input string) string {
 		task = string(unicode.ToUpper(r)) + task[n:]
 	}
 	return task
+}
+
+var (
+	// repoPlace is a line that says which repository the work is in: a path, a URL or owner/name, with
+	// any notes in brackets. What follows them on the line is its last group.
+	repoPlace = regexp.MustCompile("(?i)^[-*_\\s]*(?:repo|repository)[*_]*\\s*:[*_]*\\s*(`[^`]*/[^`]*`|(?:~|[\\w.:@-]*)/[^\\s(),;`]+)(?:\\s*\\([^)]*\\))*(.*)$")
+	// hostPlace is one that says its host, branch or directory, and nothing else: one word, with any
+	// notes in brackets.
+	hostPlace = regexp.MustCompile(`(?i)^[-*_\s]*(?:host|branch|base branch|worktree|directory|working directory)[*_]*\s*:[*_]*\s*\S+(?:\s*\([^)]*\))*\s*[.,;]?\s*$`)
+)
+
+// skipPlace is input without the lines it opens with that say where the work is and not what it is,
+// and the name of the repository they give ("" when they give none, and input is then as it was). The
+// rest of a repository's line is the task when it opens a request ("Repo: /w/app. Fix the login
+// page") or nothing follows it; else it is a working note ("Fetch origin/main first").
+func skipPlace(input string) (rest, repo string) {
+	body, said := input, ""
+	for {
+		line, after, _ := strings.Cut(strings.TrimLeft(body, " \t\r\n"), "\n")
+		line = strings.TrimSpace(line)
+		if m := repoPlace.FindStringSubmatch(line); m != nil {
+			repo = strings.TrimSuffix(path.Base(strings.Trim(m[1], "`./")), ".git")
+			said = strings.TrimSpace(strings.TrimLeft(m[2], " \t.,;:-–—"))
+			if sentences := splitSentences(strings.Fields(said)); len(sentences) > 0 && request(sentences[0]) {
+				return said, repo
+			}
+		} else if !hostPlace.MatchString(line) {
+			break
+		}
+		body = after
+	}
+	switch {
+	case repo == "":
+		return input, ""
+	case len(taskWords(body)) == 0:
+		return said, repo
+	}
+	return body, repo
 }
 
 var (

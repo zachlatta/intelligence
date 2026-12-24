@@ -4040,6 +4040,11 @@ with. A run:
    - lines that are only a heading or a label (`Task:`, `## Goal`, `TASK (from Zach):`), email
      header lines (`From:`, `To:`, `Date:`, as under an email-started run's subject), and the
      Markdown marker opening a line (`#`, `-`, `1.`);
+   - the lines it opens with that say where the work is, not what it is: `Repo:` or `Repository:`
+     with a path, a URL or `owner/name`, and `Host:`, `Branch:`, `Worktree:` or `Directory:` with one
+     word, each with any notes in brackets. The rest of a repository's line stays when it opens a
+     request (“Repo: /w/app. Fix the login page”) or nothing follows it. A brief that says only
+     where is “Work in app”; “Repo: add a LICENSE file” is a task and stays whole;
    - image attachment references (`[attachment:<uuid>]`, see Attachments); a task of images alone
      is named “Attached image” or “2 attached images”;
    - sentences that are only a greeting, alone or with a name and a mark (“Hi!”, “Hey Claude,”,
