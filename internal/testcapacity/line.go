@@ -188,6 +188,20 @@ func describe(l line, suites []ticket, me string) string {
 	return b.String()
 }
 
+// WaitingForSuite returns the processes that wait in dir's line for the full-suite lock. One whose
+// suite runs, or that only waits for a slot with the lock in hand, is not among them.
+func WaitingForSuite(dir string) map[int]bool {
+	l, err := readLine(dir)
+	if err != nil {
+		return nil
+	}
+	pids := map[int]bool{}
+	for _, t := range l.inPhase(kindSuite, phaseWait) {
+		pids[t.PID] = true
+	}
+	return pids
+}
+
 func (w *waiter) reportLine(l line, suites []ticket, ahead int, waitsFor string) {
 	head := "nobody is ahead"
 	if ahead > 0 {

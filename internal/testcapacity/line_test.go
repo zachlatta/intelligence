@@ -505,6 +505,9 @@ func TestPackagesShareTheSlotsBesideASuite(t *testing.T) {
 	s := h.command("s")
 	s.wantSaid("a slot")
 	h.stays("start p1, start p2")
+	if pids := WaitingForSuite(h.locks); len(pids) != 0 {
+		t.Errorf("s has the full-suite lock, and %v wait for it", pids)
+	}
 	h.end("p1", 0)
 	h.wantLog("start p1, start p2, end p1, start s")
 	h.stays("start p1, start p2, end p1, start s")
@@ -530,12 +533,46 @@ func TestStatusPrintsTheLine(t *testing.T) {
 	}
 	h.command("a")
 	h.wantLog("start a")
-	h.command("b").wantSaid("nobody is ahead")
+	b := h.command("b")
+	b.wantSaid("nobody is ahead")
 	s := h.start("ask", []string{"--status"}, helperEnv+"="+asCommand)
 	s.wantExit(0)
 	s.wantSaid("running now: ", "worktrees/a", "1. ", "worktrees/b")
 	h.end("a", 0)
 	h.end("b", 0)
+	b.wantExit(0)
+}
+
+// Only a suite that waits for the full-suite lock is waiting for it: not the one that runs, and not
+// a single package that waits for a slot.
+func TestWaitingForSuiteNamesTheWaitingProcesses(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	h.serverDown()
+	if pids := WaitingForSuite(filepath.Join(h.locks, "none")); len(pids) != 0 {
+		t.Errorf("without a line: %v wait", pids)
+	}
+	a := h.command("a")
+	h.wantLog("start a")
+	h.pkg("p1")
+	h.wantLog("start a, start p1")
+	p2 := h.pkg("p2")
+	p2.wantSaid("waiting for test capacity")
+	b := h.command("b")
+	b.wantSaid("waiting for the full-suite lock")
+	if pids := WaitingForSuite(h.locks); len(pids) != 1 || !pids[b.Process.Pid] {
+		t.Errorf("%v wait for the lock, want only b (%d); a (%d) runs", pids, b.Process.Pid, a.Process.Pid)
+	}
+	p2.Process.Kill() // or it might take a's slot before b
+	<-p2.done
+	h.end("a", 0)
+	h.wantLog("start a, start p1, end a, start b")
+	if pids := WaitingForSuite(h.locks); len(pids) != 0 {
+		t.Errorf("b runs, and %v wait for the lock", pids)
+	}
+	h.end("b", 0)
+	h.end("p1", 0)
+	b.wantExit(0)
 }
 
 // The whole chain agents run: an old wrapper, make's shell, the script, go run, the command. The

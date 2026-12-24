@@ -27,6 +27,8 @@ type AgentMinute struct {
 	MemMax       uint64    `json:"memMax"`
 	ProcessesMax int       `json:"processesMax"`
 	Execs        *uint64   `json:"execs,omitempty"` // programs started (the probe only)
+	// WaitsForTests: a command of its was in the host's line for the full-suite lock at the last walk.
+	WaitsForTests bool `json:"waitsForTests,omitempty"`
 }
 
 // ProbeStatus says whether the host's eBPF probe answers.
@@ -71,6 +73,7 @@ func (c *Collector) addWalk(_ time.Time, w map[string]AgentProcs) {
 		cur.Processes = max(cur.Processes, a.Processes)
 		cur.Mem = max(cur.Mem, a.Mem)
 		cur.CPUTicks += a.CPUTicks
+		cur.WaitsForTests = a.WaitsForTests
 		c.walks[id] = cur
 	}
 }
@@ -95,7 +98,7 @@ func (c *Collector) finish(m time.Time, snap *probe.Snapshot, probeErr error) Re
 	}
 	for id, w := range c.walks {
 		a := get(id)
-		a.MemMax, a.ProcessesMax = w.Mem, w.Processes
+		a.MemMax, a.ProcessesMax, a.WaitsForTests = w.Mem, w.Processes, w.WaitsForTests
 	}
 	switch {
 	case snap != nil:

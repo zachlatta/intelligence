@@ -716,6 +716,7 @@ type runRow struct {
 	RetriedFrom, RetriedTo                                               string
 	APIKeyID, APIKeyName, TaskSummary                                    string
 	ResumeQueuedAt                                                       *time.Time
+	Woken                                                                bool // back in the queue for a notice (the run it waited on ended or landed), not an answer
 	// AgentTokenID and AgentTokenAgent: the agent approval token an agent launched the run with,
 	// and that agent's PASEO_AGENT_ID.
 	AgentTokenID, AgentTokenAgent string
@@ -729,6 +730,14 @@ type runRow struct {
 }
 
 func (r runRow) ResumeQueued() bool { return r.ResumeQueuedAt != nil }
+
+// ResumedBy is what put a run back in its queue: "answered" or "woken".
+func (r runRow) ResumedBy() string {
+	if r.Woken {
+		return "woken"
+	}
+	return "answered"
+}
 
 // EffectiveQueuePriorityReason is why this run goes (or went) first in its host's queue.
 func (r runRow) EffectiveQueuePriorityReason() string {
@@ -815,7 +824,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce(r.api_key_id::text, ''),
  coalesce(ak.name, ''), r.task_summary,
  coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline'),
- r.resume_queued_at, r.reconnect_wait_due_at,
+ r.resume_queued_at, coalesce((SELECT e.kind = 'message' FROM workflow_run_events e WHERE e.id = r.resume_event_id), false), r.reconnect_wait_due_at,
  coalesce(r.agent_token_id::text, ''),
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
@@ -843,7 +852,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt, &r.ActivitySupersededBy)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.Woken, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt, &r.ActivitySupersededBy)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
@@ -908,16 +917,17 @@ func (r runRow) Where() string {
 }
 
 // InLine says where a queued run is in its host's queue: "2nd in line for host-1",
-// or "answered — first in queue for host-1" for an answered run back in the queue.
+// or "answered — first in queue for host-1" for an answered run back in the queue ("woken" for one
+// that waited on another run).
 func (r runRow) InLine() string {
 	if r.ResumeQueued() {
 		if r.Position == 1 {
-			return "answered — first in queue for " + r.Host
+			return r.ResumedBy() + " — first in queue for " + r.Host
 		}
 		if r.Position > 1 {
-			return "answered — " + ordinal(r.Position) + " in line for " + r.Host
+			return r.ResumedBy() + " — " + ordinal(r.Position) + " in line for " + r.Host
 		}
-		return "answered — queued for room on " + r.Host
+		return r.ResumedBy() + " — queued for room on " + r.Host
 	}
 	if r.Position < 1 {
 		return "queued for room on " + r.Host

@@ -60,12 +60,12 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 			if a.AgentID == "" {
 				continue
 			}
-			b.Queue(`INSERT INTO agent_minutes (host, agent_id, minute, cpu_seconds, cpu_source, mem_max, processes_max, execs)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			b.Queue(`INSERT INTO agent_minutes (host, agent_id, minute, cpu_seconds, cpu_source, mem_max, processes_max, execs, waits_for_tests)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				ON CONFLICT (host, agent_id, minute) DO UPDATE SET cpu_seconds = EXCLUDED.cpu_seconds,
 				cpu_source = EXCLUDED.cpu_source, mem_max = EXCLUDED.mem_max, processes_max = EXCLUDED.processes_max,
-				execs = EXCLUDED.execs`,
-				host, a.AgentID, a.Minute, a.CPUSeconds, a.CPUSource, int64(a.MemMax), a.ProcessesMax, i64(a.Execs))
+				execs = EXCLUDED.execs, waits_for_tests = EXCLUDED.waits_for_tests`,
+				host, a.AgentID, a.Minute, a.CPUSeconds, a.CPUSource, int64(a.MemMax), a.ProcessesMax, i64(a.Execs), a.WaitsForTests)
 		}
 		for _, o := range rep.OOMs {
 			b.Queue(`INSERT INTO oom_kills (host, at, pid, comm, agent_id, anon_rss, file_rss, shmem_rss)

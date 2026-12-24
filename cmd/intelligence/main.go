@@ -63,6 +63,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/sshaccess"
 	"github.com/zachlatta/intelligence/internal/streams"
 	"github.com/zachlatta/intelligence/internal/subbroker"
+	"github.com/zachlatta/intelligence/internal/testcapacity"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/usage"
 	"github.com/zachlatta/intelligence/internal/voicememo"
@@ -1140,7 +1141,7 @@ func runHost(ctx context.Context) error {
 	}
 	b.Resources = &resources.Collector{
 		Reader:           &resources.Reader{Home: home},
-		Walker:           &resources.AgentWalker{},
+		Walker:           &resources.AgentWalker{TestLine: func() map[int]bool { return testcapacity.WaitingForSuite(testcapacity.Dir(os.Getenv)) }},
 		ProbeSocket:      probeSocket,
 		ProbeUnsupported: probeUnsupported,
 	}

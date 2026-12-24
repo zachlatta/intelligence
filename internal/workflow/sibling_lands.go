@@ -298,11 +298,19 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 			// a run waiting on this one (status --waiting-on, as a refused ask about its claim says)
 			// stops waiting with the notice, so the stall watchdog watches it again, and one paused for
 			// it goes on
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = '', paused_at = NULL WHERE id::text = $1 AND lower(btrim(activity_waiting_on)) = $2`, s.id, n.runID); err != nil {
+			r, err := e.lockQueueAndRun(ctx, tx, n.account, s.id)
+			if err != nil {
 				return err
 			}
-			if s.landing {
+			waited, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = '', paused_at = NULL WHERE id::text = $1 AND lower(btrim(activity_waiting_on)) = $2`, s.id, n.runID)
+			if err != nil {
+				return err
+			}
+			if s.landing && r.Status == Waiting {
 				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text)
+			}
+			if waited.RowsAffected() > 0 {
+				return e.wakeRun(ctx, tx, r, what, text)
 			}
 			return e.MessageTx(ctx, tx, n.account, s.id, what, text)
 		})

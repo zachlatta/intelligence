@@ -5770,8 +5770,9 @@ should the new run's peak meet the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks 
 the runs going), `WORKFLOW_QUEUE_LOAD_PER_CPU` (1.5), or `WORKFLOW_QUEUE_MIN_DISK_FREE` (default
 `10GiB`; `0` or `off` turns it off: the host's freshest root filesystem or capacity `DiskOf` free
 space must stay at or above this floor, otherwise runs queue with `"<host> is low on disk: 1.8 GiB
-free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back to back, and a burst
-starts as many as fit: at 10% CPU, 7 of 10 runs started at once (about 80%), and the rest queue
+free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back
+to back for as long as all their peaks fit at once, and light runs as many as fit; past that, heavy
+runs start one at a time (Many runs at once, below), and the rest queue
 until the host has made them and a newer minute shows their load. The reason says it in plain words: “host-1 is near
 capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%)”, or “over
 100%” when the projection is past all of it.
@@ -5865,6 +5866,46 @@ Project selection is recorded before a capacity wait. `queued_at_creation` disti
 initial submission from a run that already started finding its project and later requeued;
 its initial Started event is only shown as Submitted for an initial queue.
 
+**Many runs at once.** A run takes from a few minutes to more than half an hour to reach its peak, so
+runs that arrive together while a host looks free all grow later, together. The limits above see
+that too late. A **heavy** start (`internal/workflow/burst.go`) is therefore held to three more
+checks. A run is heavy when it needs more than a light run's 1.5 GiB, no schedule started it and its
+workflow is not measured light (below). Scheduled, light and measured-light runs never wait at these
+checks, nor behind a run that only these checks keep waiting; neither do runs that skip the queue.
+
+- **The two largest peaks.** Its own peak must fit beside the two largest peaks still to come, not
+  only the largest, under `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%). A peak counts until its run ends,
+  however long ago it started. Two is measured: the memory of all the runs going grows about as much
+  in a quarter of an hour with many runs going as with a few, and the two largest peaks nearly always
+  cover it, the largest alone two times in three. Keeping every peak free would leave a calm host
+  half empty.
+- **One at a time.** While another heavy run has started and no minute shows it yet, the next waits
+  (“heavy runs start one at a time, each once a minute's measurement shows the one before it”),
+  unless every run could be at its peak at once with memory below `WORKFLOW_QUEUE_MEM_PCT` (80%).
+- **Not while the host is short of memory.** A minute is tight when programs waited for memory in 10%
+  or more of its worst ten seconds (`host_minutes.psi_mem_some`; not on macOS), or when swap in use
+  grew by 8% of the host's memory within five minutes. Two tight minutes within five hold heavy
+  starts, and five minutes in a row without one release them, so a single spike neither closes nor
+  opens the queue. How full swap is does not count: pages swapped out long ago stay out.
+
+With no run going, none of the three holds a run: waiting would free nothing. They hold only starts,
+and never stop, park or slow down a run that is going.
+
+**Runs that wait give their room back.** These keep no room for a peak to come; the memory they do
+use is in the measured minute and still counts:
+
+- a run waiting on Zach, or parked for a sign-off (`waiting`, `parked_signoff`);
+- a run that waits on another live run (`status --waiting-on <run id>`; any other text after
+  `--waiting-on` keeps its room). Its agents are left as they are. When the other run ends or lands,
+  Intelligence wakes it: with room it is told at once and goes on, counted as starting; without, it
+  goes back in the host's queue as an answered run does (tier 5, or 3 when it is landing; its page
+  says “Woken by the run it waited on”), and is told once it has room. One whose host does not show
+  it idle, or that has a command in the line for the full-suite lock, is only told, never queued:
+  what it has going on goes on. So is one a schedule started;
+- runs whose commands wait for the host's full-suite lock (Test capacity, below). One suite runs at a time, so all of those in the line keep room for one peak, the largest
+  of theirs. The host reads the line itself and reports it (`agent_minutes.waits_for_tests`, Linux
+  hosts); nothing is guessed from what an agent writes.
+
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over
 the minutes they were measured in, and the workflow's estimate is the p95 (`p95_cores`) across its
@@ -5933,7 +5974,8 @@ below).
 A run also queues while an earlier run in its host's queue can start now (it goes first), or while
 an earlier run would have room but for the runs that started after it: the queue then holds for that
 run (“2 runs queued on host-1 ahead of it; the queue holds for "…", which needs the room runs
-started after it are using”), so lighter runs cannot keep a heavy one waiting for ever; it starts
+started after it are using”; one that only the checks of heavy starts keep waiting holds only other
+heavy runs), so lighter runs cannot keep a heavy one waiting for ever; it starts
 when they end. Otherwise a run that fits starts ahead of earlier runs that the runs older than them
 are holding (a heavy run that cannot fit beside another heavy run): until 2026-11-16 the queue was
 strictly in order, and one heavy run at its head held seven runs needing 1 GiB each for hours. A
@@ -5978,8 +6020,8 @@ else from `created_at`):
 3. `approved_signoff`, `landing` or `watch`: runs whose sign-off was approved, that are landing, or
    whose change landed.
 4. `scheduled`: runs a schedule started.
-5. `resumed`: runs that began and are back in the queue (answered, home from a devbox, or a
-   start retry once an agent or workspace of theirs exists).
+5. `resumed`: runs that began and are back in the queue (answered, woken by the run they waited on,
+   home from a devbox, or a start retry once an agent or workspace of theirs exists).
 6. `normal`: new runs.
 
 Tiers 3 to 6 all start only with room on the host (above). `workflow_run_queue_priority` adds each
@@ -9012,7 +9054,8 @@ its suite inherit the lock descriptors, so a killed wrapper frees the lock only 
 processes are gone. Lock files must not be deleted while suites run. These local process leases are
 independent of workflow admission and application state. They supplement the existing CPU, memory
 and load admission limits; they do not alter those thresholds, FIFO reservations or startup retry
-limits, and do not start an admission-waiting run. Test subprocesses inherit the agent environment,
+limits, and do not start an admission-waiting run. The queue does read who waits in the line: those
+runs keep room for one peak between them (The run queue, above). Test subprocesses inherit the agent environment,
 so normal host resource reports still charge their work to that agent and admission continues to
 observe that load.
 

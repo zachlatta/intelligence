@@ -70,6 +70,16 @@ type Limits struct {
 	// a resumed or normal (tier 5/6) run is waiting in the queue before the oldest waiting
 	// tier-5/6 run gets a fairness turn ahead of the next scheduled run (0 disables fairness promotion).
 	ScheduledBurstCap int
+	// The rest hold only heavy starts (capacity.heavy): never a scheduled run, a light one or one
+	// measured light. Zero turns each off. See burst.go.
+	//
+	// HeavyMemPeaks is MemPeaks for a heavy start.
+	HeavyMemPeaks int
+	// SpaceHeavyStarts lets one heavy run start at a time: the next waits until a minute shows it.
+	SpaceHeavyStarts bool
+	// A minute is short of memory when programs waited for memory PressurePct of its worst ten
+	// seconds, or when swap grew by SwapGrowthPct of the host's memory within pressureWindow.
+	PressurePct, SwapGrowthPct float64
 }
 
 type overrideFlags struct {
@@ -197,6 +207,10 @@ func DefaultLimits() Limits {
 		LightRunMaxUsedPct:   65,
 		ReplaceAfter:         30 * time.Minute,
 		ScheduledBurstCap:    3,
+		HeavyMemPeaks:        2,
+		SpaceHeavyStarts:     true,
+		PressurePct:          10,
+		SwapGrowthPct:        8,
 	}
 }
 
@@ -236,9 +250,13 @@ type hostRun struct {
 	ID       string
 	Workflow string
 	Created  time.Time
-	// Active runs take room: admitted, not waiting for Zach, not finished, and not on a failed or
-	// expired launch (unless its retry is pending, which keeps the room it needs).
+	// Active runs take room: admitted, not waiting, not finished, and not on a failed or expired
+	// launch (unless its retry is pending, which keeps the room it needs). A Waiting run waits for
+	// Zach (an ask or a sign-off), or on another live run (runWaitsSQL).
 	Active, Waiting bool
+	// InTestLine: one of its agents' commands waited for the host's full-suite lock in the newest
+	// minute, as the host read it from the line itself (agent_minutes.waits_for_tests).
+	InTestLine bool
 	// Starting: the newest minute cannot show its load yet; Reserving: starting, or a start retry
 	// is pending, so its start still takes memory.
 	Starting, Reserving bool
@@ -246,6 +264,11 @@ type hostRun struct {
 	// ParkedResident is the newest-minute memory of agents actually parked by a succeeded
 	// park_agents command while this run is waiting. Only this portion is released from usedBytes.
 	ParkedResident int64
+}
+
+// before says whether r came before k.
+func (r hostRun) before(k candidate) bool {
+	return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
 }
 
 // capacity is what a host holds, read once per decision while holding its queue lock: its newest
@@ -266,6 +289,7 @@ type capacity struct {
 	m        minute
 	cores    map[string]float64 // the measured CPU of each workflow with enough history (loadWorkflowCores)
 	runs     []hostRun
+	short    bool // the host is short of memory (memoryShort)
 }
 
 // loadActiveRuns loads active workflow runs on host when telemetry is open so MaxConcurrentRuns
@@ -404,6 +428,9 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	if c.cores, err = loadWorkflowCores(ctx, tx, host, workflowID); err != nil {
 		return nil, err
 	}
+	if c.short, err = memoryShort(ctx, tx, host, c.m.At, l); err != nil {
+		return nil, err
+	}
 	// Starting: from a run's launch for as long as it finds its project (its orchestrator is still
 	// to come), and then until the host reports its start command (launch_command: the workspace and
 	// orchestrator) done and that minute began after it. A failed or expired attempt keeps its room
@@ -413,18 +440,18 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	// Resident: its agents' memory in this exact minute. Runs that ended since the minute began
 	// are read too: the minute still shows their memory.
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.workflow_id::text, r.created_at,
-			r.status NOT IN ($3, $4, $5, $6, $7, $9, $10) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
-			r.status = $6,
+			r.status NOT IN ($3, $4, $5, $6, $7, $9, $10, $11) AND NOT `+runWaitsSQL+` AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
+			r.status IN ($6, $11) OR `+runWaitsSQL+`,
 			r.start_retry_at IS NULL AND (
 				(r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2)
 				OR (r.launched_at IS NOT NULL AND (r.launched_at >= $2 OR r.status = $8 OR (c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2))))
 			),
 			r.start_retry_at IS NOT NULL,
-			r.estimated_memory_bytes, resident.bytes, parked.bytes
+			r.estimated_memory_bytes, resident.bytes, parked.bytes, resident.in_test_line
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
 		LEFT JOIN commands pc ON pc.id = r.park_command
 		LEFT JOIN LATERAL (
-			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes
+			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes, coalesce(bool_or(m.waits_for_tests), false) AS in_test_line
 			FROM (SELECT agent_id FROM workflow_run_agents WHERE run_id = r.id
 				UNION SELECT r.orchestrator_id WHERE r.orchestrator_id <> ''
 				UNION SELECT r.project_agent_id WHERE r.project_agent_id <> '') members
@@ -439,14 +466,14 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		) parked ON true
 		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5, $9, $10) OR r.finished_at >= $2)
 		ORDER BY r.created_at, r.id`,
-		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked)
+		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked, ParkedSignoff)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var r hostRun
 		var retry bool
-		if err := rows.Scan(&r.ID, &r.Workflow, &r.Created, &r.Active, &r.Waiting, &r.Starting, &retry, &r.Estimate, &r.Resident, &r.ParkedResident); err != nil {
+		if err := rows.Scan(&r.ID, &r.Workflow, &r.Created, &r.Active, &r.Waiting, &r.Starting, &retry, &r.Estimate, &r.Resident, &r.ParkedResident, &r.InTestLine); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -467,11 +494,13 @@ type candidate struct {
 	Source   string
 	Workflow string
 	Repo     string
+	// Scheduled: a schedule started it. It never waits at the checks of heavy starts.
+	Scheduled bool
 }
 
 // candidate is r asking for room, in the queue since created.
 func (r run) candidate(created time.Time) candidate {
-	return candidate{ID: r.ID, Created: created, Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Workflow: r.WorkflowID, Repo: r.Repo}
+	return candidate{ID: r.ID, Created: created, Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Workflow: r.WorkflowID, Repo: r.Repo, Scheduled: r.Scheduled}
 }
 
 // fits says why c's host has no room for k, or "" if it has. With alone, it counts only the runs
@@ -513,7 +542,20 @@ func (c *capacity) fits(k candidate, alone bool) string {
 // the default CPU and load limits, which are there to hold builds. A small memory estimate does not
 // make a run measured light (a finder's is 1 GiB, and a build may follow). It obeys every other
 // limit, the host's own CPU and load overrides and reserved CPUs included.
+//
+// A heavy start then passes the checks of its own (heavyWait).
 func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReason string) {
+	if blockReason, admitReason = c.fitsLimits(k, alone); blockReason != "" {
+		return blockReason, ""
+	}
+	if why := c.heavyWait(k, alone); why != "" {
+		return c.host + " is near capacity: " + why, ""
+	}
+	return "", admitReason
+}
+
+// fitsLimits is fitsDecision by the limits every run is held to.
+func (c *capacity) fitsLimits(k candidate, alone bool) (blockReason, admitReason string) {
 	if c.away != "" {
 		return c.away, ""
 	}
@@ -664,25 +706,23 @@ type projection struct {
 	counted         int       // how many peaks othersPeak sums
 	cpu, load       float64   // what the runs still starting, and k, add to CPU % and load per CPU (charge)
 	with            string    // those runs, in words
-	peaks           []float64 // every going run's peak to come, largest first
+	peaks           []float64 // every going run's peak to come, largest first (one for the test line)
 }
 
 // peak is the memory k's own peak and the counted peaks of the runs going may yet take.
 func (p projection) peak() float64 { return p.kHeadroom - p.kStart + p.othersPeak }
 
 func (c *capacity) project(k candidate, alone bool) projection {
-	before := func(r hostRun) bool {
-		return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
-	}
 	p := projection{used: float64(c.m.MemTotal - c.m.MemMin)}
 	p.cpu, p.load = c.charge(k.Workflow)
 	var ownResident float64
+	linePeak := -1.0 // the largest peak to come of the runs in the test line; below 0 without one
 	for _, r := range c.runs {
 		if r.ID == k.ID {
 			ownResident = float64(r.Resident)
 			continue
 		}
-		if alone && k.ID != "" && !before(r) {
+		if alone && k.ID != "" && !r.before(k) {
 			p.used -= float64(r.Resident) // the minute's memory of a run after k
 			continue
 		}
@@ -708,7 +748,15 @@ func (c *capacity) project(k candidate, alone bool) projection {
 			p.starts += start
 			headroom -= start
 		}
+		if r.InTestLine {
+			// One suite runs at a time, so of those in its line one peak comes next, not all of them.
+			linePeak = max(linePeak, headroom)
+			continue
+		}
 		p.peaks = append(p.peaks, headroom)
+	}
+	if linePeak >= 0 {
+		p.peaks = append(p.peaks, linePeak)
 	}
 	p.kHeadroom = max(float64(k.Memory)-ownResident, 0)
 	p.kStart = min(p.kHeadroom, float64(finderMemory))
@@ -1041,7 +1089,12 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	if err != nil {
 		return "", "", err
 	}
-	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo}
+	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo, Scheduled: scheduledStart(ctx)}
+	if candidateID != "" {
+		if err := tx.QueryRow(ctx, "SELECT schedule_id IS NOT NULL FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Scheduled); err != nil {
+			return "", "", err
+		}
+	}
 	queue, created, ranks, err := queuedRuns(ctx, tx, host)
 	if err != nil {
 		return "", "", err
@@ -1093,7 +1146,7 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 		if c.fits(qk, false) == "" {
 			return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "")
 		}
-		if mayHold[i] && c.fits(qk, true) == "" {
+		if mayHold[i] && c.holdsFor(qk, k) {
 			return logDecision(heldFor(len(ahead), host, q), "")
 		}
 	}
@@ -1271,6 +1324,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	var why, admitReason, priorityReason string
 	var holding *run // a run ahead that only the runs after it keep waiting
 	holdsFrom := 0   // the first tier it holds
+	var holdingK candidate
 	passed := 0
 	for i := range queue {
 		r := queue[i]
@@ -1351,7 +1405,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			pick, why, admitReason, priorityReason = &r, "immediate priority, ahead of the queue", "immediate priority", PriorityReasonImmediate
 			break
 		}
-		if holding != nil && rk.Tier >= holdsFrom {
+		if holding != nil && rk.Tier >= holdsFrom && c.holdsFor(holdingK, k) {
 			reasons[r.ID] = heldFor(i, host, *holding)
 			continue
 		}
@@ -1361,8 +1415,9 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		if reason != "" {
 			reasons[r.ID] = reason
 			passed++
-			if c.fits(k, true) == "" {
-				holding, holdsFrom = &queue[i], rk.ownTier()
+			// One that holds only other heavy starts gives way to one that holds every run.
+			if c.fits(k, true) == "" && (holding == nil || !c.holdsEvery(holdingK)) {
+				holding, holdingK, holdsFrom = &queue[i], k, rk.ownTier()
 			}
 			continue
 		}

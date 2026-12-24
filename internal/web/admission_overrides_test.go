@@ -296,6 +296,7 @@ func TestRealAdmissionDecisionsEmitLogs(t *testing.T) {
 	now := clock.Now()
 	hostMinuteWithSize(t, b, now.Add(-time.Minute), 8, 20, 32*g, 24*g)
 	_ = startRun(t, h, wfImm, "Immediate admit")
+	startedOrchestrator(t, b, "orch-immediate") // the next heavy run waits while this one starts
 
 	// 2) Set override (reserved 4 GiB) and tight memory -> normal run queues (decision=queue),
 	//    another busy minute holds it in startNext (decision=hold), and clearing the override
