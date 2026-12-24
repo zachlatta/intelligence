@@ -139,8 +139,7 @@ describe("in a page", () => {
     const kept = watch(f);
     shows(f);
     come([msg(1), msg(2, { turnId: "t0", cards: [card("a1", A)] })]);
-    // the reader taps in the card, which their browser counts as theirs
-    Object.defineProperty(navigator, "userActivation", { value: { isActive: true }, configurable: true });
+    // the reader goes into the card
     f.tabIndex = 0;
     f.focus();
     window.dispatchEvent(new Event("blur"));

@@ -3704,19 +3704,9 @@ def outliner(browser):
         cards = card_of(app)
         expect(cards).to_have_count(1)
         card = cards.first
-        app.box.fill("Half a")
-        app.box.press("End")  # a key of the reader's, which fill has none of
         card.scroll_into_view_if_needed()  # it loads once it is seen
         expect(card).to_have_attribute("data-state", "shown")
         frame = card.locator("iframe")
-        # signed out it takes the focus for its password: what the reader writes to the bot stays out of it
-        ask = frame.content_frame.get_by_label("Password")
-        expect(ask).to_be_visible()
-        app.page.wait_for_timeout(200)  # it asks and takes it at once
-        eventually(lambda: app.box.evaluate("b => document.activeElement === b"), "the box has the focus again")
-        app.page.keyboard.type(" thought")
-        expect(app.box).to_have_value("Half a thought")
-        expect(ask).to_have_value("")
         check([frame.get_attribute("sandbox"), frame.get_attribute("src")] == ["allow-scripts allow-forms allow-same-origin", url], "the frame is not as it must be")
         inside = frame.content_frame
         # its own sign-in holds in the frame
@@ -3740,8 +3730,8 @@ def outliner(browser):
     inside = frame.content_frame
     words = inside.get_by_label("New wording")
     card.first.scroll_into_view_if_needed()
-    expect(inside.get_by_label("Password")).to_be_visible()
-    app.page.wait_for_timeout(50)  # it gave the focus back
+    inside.get_by_role("button", name="Sign in").click()  # the list, below, then asks for nothing
+    expect(inside.locator("#signed")).to_have_text("Signed in")
     words.click()
     words.fill("The example gate closes at nine")
     real = frame.element_handle().content_frame()
@@ -3814,6 +3804,57 @@ def outliner(browser):
     card_of(app).last.get_by_role("button", name="Try again").click()
     expect(card_of(app).last).to_have_attribute("data-state", "shown")
     app.done()
+
+
+def outliner_password(browser):
+    """What the reader types in a card stays in it: a password typed there just after they wrote to the bot never reaches the message box or the bot."""
+    chief = main_thread("chief")
+    control("outliner")
+    api("POST", "/api/bots/chief/messages", {"text": "Propose the example contract"})
+    turn = control("start", thread=chief)
+    propose(turn, 1)
+    control("reply", turn=turn, text="I proposed it.")
+    control("finish", turn=turn, status="succeeded")
+
+    def middle(locator):
+        expect(locator).to_be_visible()
+        box = locator.bounding_box()
+        return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+    for name, screen, start in [("desktop", {}, f"{ROOT}/scout"), ("phone", PHONE, ROOT)]:
+        secret = f"example-secret-{name}"
+        # The first visit reads what is new, the second finds where things are. The third has only raw input
+        # between its start and its end: a browser takes Playwright's locators and evaluate for the reader's
+        # own acts, which hides what the page does with the focus.
+        for visit in ["read", "look", "type"]:
+            app = App(browser, start, **screen)
+            card = card_of(app).first
+            field = card.locator("iframe").content_frame.get_by_label("Password")
+            press = app.page.touchscreen.tap if screen else app.page.mouse.click
+            if visit != "type":
+                row = middle(app.page.locator("[data-roster] a[href='/bots/chief']:visible").first)  # a phone has it above the list
+                press(*row)
+                if visit == "read":
+                    card.scroll_into_view_if_needed()
+                expect(field).to_be_visible()
+                app.page.wait_for_timeout(1500)  # the chat is where it stays, and what is new is read
+                password, box = middle(field), middle(app.box)
+                app.ctx.close()
+                continue
+            app.page.wait_for_timeout(5500)  # nothing of the harness counts as the reader's any more
+            press(*row)
+            app.page.wait_for_timeout(1700)  # the card has loaded and asks for the password
+            press(*box)
+            app.page.keyboard.type("hi ")
+            press(*password)
+            app.page.wait_for_timeout(100)
+            app.page.keyboard.type(secret)
+            app.page.keyboard.press("Enter")
+            app.page.wait_for_timeout(500)
+            got = {"message box": app.box.input_value(), "password field": field.input_value(),
+                   "messages": sql(f"SELECT body FROM bot_messages WHERE body LIKE '%{secret}%' OR body LIKE 'hi%'")}
+            check(got == {"message box": "hi ", "password field": secret, "messages": []}, f"{name}: the password went astray: {got}")
+            app.done()
 
 
 def card_of(app):

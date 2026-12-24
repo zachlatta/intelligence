@@ -2780,8 +2780,9 @@ all there is.
   decided.
 - **One card for a proposal in a chat**, at its newest place, and one for the list. A card the owner has
   used stays where it is and as it is, with what was typed in it, while messages arrive; the newer
-  place links to it. A signed-out card gives back the focus it takes when it loads, so what is being
-  written to the bot does not go on in its password field.
+  place links to it. A signed-out card takes the focus for its password field when it loads, and the page
+  never moves the focus out of a card: it cannot tell that from a click in one, and on a wrong guess a
+  password typed there would go to the bot.
 - **Open in Outliner** is under every card. When the frame does not load, or the phone is offline, a
   line says so, with **Try again**; it also loads by itself once the phone is back online.
 

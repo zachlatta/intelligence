@@ -501,11 +501,6 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
 const OUTLINER_CARD_PATH = /^\/proposals\/(?:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/)?card$/;
 /** A card that has loaded and said nothing for this long is a browser's error page. */
 const OUTLINER_QUIET_MS = 5000;
-/** So long after it has loaded a card may still ask to sign in, and take the focus for its password field. */
-const OUTLINER_SETTLE_MS = 3000;
-/** So long a browser counts a tap or a key as the reader's (navigator.userActivation.isActive). */
-const ACTIVATION_MS = 5000;
-const ACTS = ["keydown", "mousedown", "pointerup"]; // a touch that scrolls ends in none of them, and is no tap
 
 /** isOutlinerCardURL allows only origin's two card pages, written exactly so; origin is the server's setting, "" for none. */
 export function isOutlinerCardURL(raw: string, origin: string): boolean {
@@ -528,7 +523,6 @@ export interface OutlinerFrameOptions {
 export interface OutlinerFrame {
   iframe: HTMLIFrameElement;
   quiet: number;
-  settle: number;
   retry(): void;
   destroy(): void;
 }
@@ -555,9 +549,6 @@ export function mountOutlinerCard(url: string, origin: string, opts: OutlinerFra
   let state: OutlinerCardState = "loading";
   let heard = false; // from the page loaded last
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let settling = true; // the page loaded last may take the focus unasked
-  let settled: ReturnType<typeof setTimeout> | undefined;
-  let last: HTMLElement | null = null; // what has the focus here, or had it until the card took it
   const show = (next: OutlinerCardState): void => {
     if (next === state) return;
     state = next;
@@ -565,9 +556,7 @@ export function mountOutlinerCard(url: string, origin: string, opts: OutlinerFra
   };
   const load = (): void => {
     heard = false;
-    settling = true;
     clearTimeout(timer);
-    clearTimeout(settled);
     iframe.src = url;
   };
   const self = { of: OUTLINER_CARD_PATH.exec(url.slice(origin.length))?.[1] ?? "", used: false, load };
@@ -602,35 +591,15 @@ export function mountOutlinerCard(url: string, origin: string, opts: OutlinerFra
       }
     }
   };
-  let acted = -Infinity; // when the reader last tapped or typed in this page
-  const onAct = (): void => void (acted = performance.now());
-  const onFocusIn = (ev: Event): void => {
-    if (ev.target !== iframe) last = ev.target as HTMLElement;
-  };
-  const onFocusOut = (): void => void setTimeout(() => {
-    if (doc.activeElement === doc.body) last = null;
-  });
-  // A tap in the frame counts here too, though no event tells of it: so one that is not of this page.
-  const tapped = (): boolean => win.navigator.userActivation?.isActive === true && performance.now() - acted > ACTIVATION_MS;
-  // A page hears of a click in a frame of another origin only by losing its focus to it. A card that asks
-  // to sign in takes the focus too, once, when it has loaded: that goes back where it was, or what the
-  // reader is writing to the bot would go on in the card's password field. Not during the blur event: then
-  // the page shows the focus back in its place, while the keys still go to the card.
+  // A page hears of a click in a frame of another origin only by losing its focus to it. It cannot tell that
+  // from a card that takes the focus itself, as one that asks to sign in does. So it never moves the focus
+  // back: on a wrong guess the password the reader types in the card would go in the message to the bot.
   const onFocus = (): void => void setTimeout(() => {
-    if (doc.activeElement !== iframe) return;
-    if (settling && !tapped()) {
-      settling = false;
-      if (last?.isConnected) last.focus({ preventScroll: true });
-      else iframe.blur();
-      return;
-    }
-    if (self.used) return;
+    if (self.used || doc.activeElement !== iframe) return;
     self.used = true;
     opts.onUsed?.();
   });
   const onLoad = (): void => {
-    clearTimeout(settled);
-    settled = setTimeout(() => void (settling = false), frame.settle);
     clearTimeout(timer);
     if (!heard) timer = setTimeout(() => show("failed"), frame.quiet);
   };
@@ -645,15 +614,10 @@ export function mountOutlinerCard(url: string, origin: string, opts: OutlinerFra
   const frame: OutlinerFrame = {
     iframe,
     quiet: OUTLINER_QUIET_MS,
-    settle: OUTLINER_SETTLE_MS,
     retry,
     destroy(): void {
       clearTimeout(timer);
-      clearTimeout(settled);
       outlinerFrames.delete(self);
-      doc.removeEventListener("focusin", onFocusIn);
-      doc.removeEventListener("focusout", onFocusOut);
-      for (const t of ACTS) doc.removeEventListener(t, onAct, true);
       win.removeEventListener("message", onMessage);
       win.removeEventListener("blur", onFocus);
       win.removeEventListener("online", onOnline);
@@ -661,10 +625,6 @@ export function mountOutlinerCard(url: string, origin: string, opts: OutlinerFra
   };
   outlinerFrames.add(self);
   iframe.addEventListener("load", onLoad);
-  if (doc.activeElement !== doc.body) last = doc.activeElement as HTMLElement | null;
-  doc.addEventListener("focusin", onFocusIn);
-  doc.addEventListener("focusout", onFocusOut);
-  for (const t of ACTS) doc.addEventListener(t, onAct, true);
   win.addEventListener("message", onMessage);
   win.addEventListener("blur", onFocus);
   win.addEventListener("online", onOnline);

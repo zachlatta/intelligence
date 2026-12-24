@@ -139,48 +139,26 @@ describe("the frame", () => {
     await new Promise((r) => setTimeout(r, 5));
   };
 
-  test("a card that takes the focus as it loads gives it back, once, and is not in use by that", async () => {
+  test("the page never takes the focus from a card, however soon after the reader wrote here", async () => {
     const doc = win.document;
     const box = doc.body.appendChild(doc.createElement("textarea"));
+    let back = 0;
     const { frame, used } = mount();
-    const button = doc.body.appendChild(doc.createElement("button"));
-    button.focus();
-    box.focus(); // from one thing here to another
-    await new Promise((r) => setTimeout(r, 5));
-    await enter(frame);
-    expect([doc.activeElement === box, used()]).toEqual([true, 0]);
-    await enter(frame); // the reader's own tap
-    expect([doc.activeElement === frame.iframe, used()]).toEqual([true, 1]);
     box.focus();
-    box.blur();
-    await new Promise((r) => setTimeout(r, 5));
-    frame.retry();
-    await enter(frame); // with nothing to give it back to
-    expect(doc.activeElement === doc.body).toBe(true);
-  });
-
-  test("the reader's tap in a card that has just loaded is theirs, unless they were just writing here", async () => {
-    const doc = win.document;
-    const box = doc.body.appendChild(doc.createElement("textarea"));
-    const active = { isActive: true };
-    Object.defineProperty(win.navigator, "userActivation", { value: active, configurable: true });
-    box.focus();
-    const tapped = mount();
-    await enter(tapped.frame);
-    expect([doc.activeElement === tapped.frame.iframe, tapped.used()]).toEqual([true, 1]);
-    box.focus();
-    const grabbed = mount();
+    box.focus = () => void back++;
+    frame.iframe.blur = () => void back++;
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
-    await enter(grabbed.frame);
-    expect([doc.activeElement === box, grabbed.used()]).toEqual([true, 0]);
+    frame.iframe.dispatchEvent(new Event("load"));
+    await enter(frame); // a click in its password field, or its own doing: the page cannot tell
+    expect([doc.activeElement === frame.iframe, back, used()]).toEqual([true, 0, 1]);
+    frame.retry();
+    await enter(frame);
+    expect([doc.activeElement === frame.iframe, back]).toEqual([true, 0]);
   });
 
   test("a change refreshes the other cards that show it, but for one in use", async () => {
     const [a, list, other, busy] = [mount(ONE), mount(LIST), mount(`${OUTLINER}/proposals/${OTHER}/card`), mount(LIST)];
     const loads = [a, list, other, busy].map((c) => watchSrc(c.frame));
-    busy.frame.settle = 0;
-    busy.frame.iframe.dispatchEvent(new Event("load"));
-    await new Promise((r) => setTimeout(r, 5));
     await enter(busy.frame);
     expect([busy.used(), list.used()]).toEqual([1, 0]);
     for (const bad of [changed("x"), changed(ID, "decided"), { jsonrpc: "2.0", method: "outliner/proposal-changed" }]) a.say(bad);
