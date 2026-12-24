@@ -25,7 +25,8 @@ const botProfileUsage = `  intelligence bot profile get [--turn <id>] [--json]
   intelligence bot profile write [--turn <id>] --content <text>|@<file>|- --expect <sha256>|new --reason <why>
       [--evidence-message <message id>] [--note <id>[,...]]      (replaces it all: to edit, merge or remove lines)
   intelligence bot profile note [--turn <id>] --dismiss <id>[,...]      (a note that does not belong there)
-  In any other bot's turn, to pass on what the owner told it for every bot:
+  In another bot's turn that answers just the owner, to pass on what they told it for every bot (--owner-message names an
+  earlier message of theirs to that bot):
   intelligence bot profile note [--turn <id>] --text <line> [--owner-message <message id>]
   As the owner only (no token or key may; /bots, About you, does it too). The file holds the value of the
   intelligence_session cookie of a signed-in browser (or set INTELLIGENCE_SESSION_COOKIE):

@@ -5355,8 +5355,11 @@ owner in a `USER.md`; one a bot has stays its own.
   never the owner's, nor is the opening message of a goal it made. The server cannot tell
   whether the change says what the message says: each version keeps the message, and the History shows it.
 - *Other bots pass it on*: `intelligence bot profile note --text <line>` leaves a note
-  (`bot_owner_profile_notes`) that rests on the owner's message in that turn, or on one to that same bot that
-  `--owner-message <id>` names. It wakes and tells nobody; the same note is kept once, and 20 of a bot's wait at
+  (`bot_owner_profile_notes`), only in a chat turn whose every message is the owner's. It rests on their last message
+  there, or on an earlier one to that same bot that `--owner-message <id>` names. Any other turn (one the primary bot or
+  another delegated, a routine, a goal's round, a topic in Channels, an agent's message, or the owner's joined by one) is
+  refused (403), whatever message it names: otherwise a page the primary bot read could have it ask another bot for
+  the very note it then adds. It wakes and tells nobody; the same note is kept once, and 20 of a bot's wait at
   most (429). Each turn of the primary bot is given the 10 oldest, with the owner's words, and adds them (`--note`) or drops
   them (`profile note --dismiss <id>`). With no primary bot, or one on the legacy prompt, a note is refused (409),
   and the bot tells the owner where to write it themselves.
@@ -5987,7 +5990,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?}`, or `{"withdraw"}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
-| `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`? (a pending note is needed unless the turn answers only the owner), and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?). 403 when it does not rest on the owner's own words (About you, above) |
+| `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`? (a pending note is needed unless the turn answers only the owner), and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?), in a turn that answers only the owner. 403 when it does not rest on the owner's own words (About you, above) |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |

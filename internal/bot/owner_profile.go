@@ -146,9 +146,11 @@ func (s *Store) DismissProfileNotes(ctx context.Context, c TurnCaller, ids []int
 	})
 }
 
-// AddProfileNote passes text on to the primary bot, from another bot in the turn c runs. It
-// rests on the owner's message ownerMessage to that bot, or, when that is 0, on the last one of a turn that
-// answers only the owner. Passing the same on twice keeps one note. It wakes nobody.
+// AddProfileNote passes text on to the primary bot, from another bot in the turn c runs, which must
+// answer only the owner: in any other, whoever wrote what the bot follows could have it name an old message
+// of theirs, and a note lets the primary bot change About you. It rests on the turn's last message, or on
+// ownerMessage, when that is not 0: an earlier one of the owner's to that bot. Passing the same on twice keeps
+// one note. It wakes nobody.
 func (s *Store) AddProfileNote(ctx context.Context, c TurnCaller, text string, ownerMessage int64) (ProfileNote, error) {
 	text, err := profileLine("the note", text, maxProfileNote)
 	if err != nil {
@@ -159,18 +161,19 @@ func (s *Store) AddProfileNote(ctx context.Context, c TurnCaller, text string, o
 		if b.Primary {
 			return bad("you are the primary bot: add it yourself with `intelligence bot profile append`")
 		}
+		last, err := onlyOwnerTx(ctx, tx, t)
+		if err != nil {
+			return err
+		}
+		if last == 0 {
+			return forbidden("only what the owner says is passed on, in a turn that answers just them, and this one does not: leave it for a turn where they say it to you")
+		}
+		out.OwnerMessageID = last
 		if ownerMessage != 0 {
 			if err := ownerSaidTx(ctx, tx, c.Account, ownerMessage, b.ID); err != nil {
 				return err
 			}
 			out.OwnerMessageID = ownerMessage
-		} else if last, err := onlyOwnerTx(ctx, tx, t); err != nil {
-			return err
-		} else {
-			out.OwnerMessageID = last
-		}
-		if out.OwnerMessageID == 0 {
-			return forbidden("only what the owner said is passed on, and this turn does not answer just them: name their message to you with --owner-message <bot_messages.id>")
 		}
 		steward, err := hasStewardTx(ctx, tx, c.Account)
 		if err != nil {
