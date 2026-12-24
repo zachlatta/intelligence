@@ -17,7 +17,7 @@ func TestPromptIntroAndTurnHeaderLinesAreFixed(t *testing.T) {
 	persist := "\nYou persist across turns. Your working directory is your own bot directory: your files are there, " +
 		"and edits you make to SOUL.md, AGENTS.md, USER.md, MEMORY.md, memory/*.md, " + hostclient.BotSkillPath("<name>") + ", pages/*.md and " +
 		"state/*.json are saved back to your files when the turn ends. Nothing else in it is kept.\n"
-	for _, kind := range []string{"message", "goal", "routine", "heartbeat"} {
+	for _, kind := range []string{"message", "goal", "routine", "heartbeat", KindReflect} {
 		for name, in := range map[string]PromptInput{
 			"as the bot runs by default": {Bot: Bot{Runtime: RuntimePaseo}},
 			"several turns at once": {Bot: Bot{Runtime: RuntimePaseo, MaxTurns: 3},

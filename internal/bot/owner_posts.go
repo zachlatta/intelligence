@@ -330,7 +330,7 @@ func (s *Store) PassAnswerOn(ctx context.Context, account int64, host, turnID, i
 	if !uuidRe.MatchString(id) {
 		return Notified{}, ErrNotFound
 	}
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		if err := lockPostTopicTx(ctx, tx, account, id); err != nil {
 			return err
 		}

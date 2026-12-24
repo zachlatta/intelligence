@@ -26,6 +26,7 @@ const (
 	ActionBotRoutineRun    = "bot_routine_run"
 	ActionBotTurnCancel    = "bot_turn_cancel"
 	ActionBotTurnRetry     = "bot_turn_retry"
+	ActionBotReflect       = "bot_reflect"
 	// ActionBotGateTest runs a routine's saved gate command once to see what it says (TestGate).
 	ActionBotGateTest = "bot_gate_test"
 	// ActionBotGateTestCommand runs a gate command of the caller's own once: as much as adding a
@@ -42,7 +43,7 @@ const (
 // a bot takes create; editing a bot, its files or routines (including the primary bot)
 // takes bot_edit; archiving a bot takes bot_delete and
 // bringing one back bot_unarchive, neither of which gives the other; talking to it and running its routines takes
-// launch or input.
+// launch or input, and having it reflect input or bot_edit.
 var TokenGrants = map[string][]string{
 	ActionBotCreate:          {"create"},
 	ActionBotUpdate:          {"bot_edit"},
@@ -58,6 +59,7 @@ var TokenGrants = map[string][]string{
 	ActionBotRoutineRun:      {"launch", "input"},
 	ActionBotTurnCancel:      {"launch", "input"},
 	ActionBotTurnRetry:       {"launch", "input"},
+	ActionBotReflect:         {"input", "bot_edit"},
 	ActionBotGateTest:        {"launch", "input"},
 	ActionBotGateTestCommand: {"create", "bot_edit"},
 }

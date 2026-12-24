@@ -230,11 +230,14 @@ func (s *Store) HostTurn(ctx context.Context, account int64, host, id string) (T
 }
 
 // turnActor is the turn as the author of what it writes: a chat or goal turn's are the bot's, a
-// routine's or heartbeat's the routine's.
+// reflection's the reflection's, a routine's or heartbeat's the routine's.
 func turnActor(t Turn) Actor {
-	origin := OriginBot
-	if t.Kind != "message" && t.Kind != "goal" {
-		origin = OriginRoutine
+	origin := OriginRoutine
+	switch t.Kind {
+	case "message", "goal":
+		origin = OriginBot
+	case KindReflect:
+		origin = OriginReflect
 	}
 	return Actor{Name: "turn:" + t.ID, Origin: origin, TurnID: t.ID}
 }
@@ -261,7 +264,7 @@ func (s *Store) reply(ctx context.Context, account int64, host, turnID, text str
 	}
 	var out Message
 	var refusal error
-	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		if t.Kind == KindComms {
 			if ack { // the topic would take it for what the bot said
 				return conflict("a topic's turn posts no ack: go on, and answer in the topic")
@@ -364,11 +367,7 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 			return err
 		}
 		if status == TurnSucceeded {
-			if t.RoutineID == nil {
-				return nil
-			}
-			_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, *t.RoutineID)
-			return err
+			return turnSucceededTx(ctx, tx, *t, now)
 		}
 		t.Replied = t.Replied || t.Held // posted as its status changed
 		p, err := finishFailedRetryNoticeTx(ctx, tx, account, *t, errText, false, now)
@@ -529,7 +528,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	var out Notified
 	var b Bot
 	var formattedTitle, formattedBody, noticeURL string
-	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
 			return err
@@ -758,7 +757,7 @@ func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, tu
 		return DelegateResult{}, err
 	}
 	var res DelegateResult
-	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		src, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil {
 			return err

@@ -191,6 +191,19 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	if a.AllowEmergencyNotices != b.AllowEmergencyNotices {
 		add("Emergency notices", emergStr(a.AllowEmergencyNotices), emergStr(b.AllowEmergencyNotices))
 	}
+	// a snapshot from before these settings says nothing of them
+	if a.ReflectEnabled != nil || b.ReflectEnabled != nil {
+		reflects := func(s *bot.BotSnapshot) string {
+			switch {
+			case s.ReflectEnabled == nil:
+				return ""
+			case *s.ReflectEnabled:
+				return "yes, at most every " + strconv.Itoa(s.ReflectEveryHours) + " hours"
+			}
+			return "no (at most every " + strconv.Itoa(s.ReflectEveryHours) + " hours when on)"
+		}
+		add("Reflects by itself", reflects(a), reflects(b))
+	}
 	quietStr := func(q *bot.QuietHours) string {
 		if q == nil || *q == (bot.QuietHours{}) {
 			return ""

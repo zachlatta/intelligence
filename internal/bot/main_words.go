@@ -195,7 +195,7 @@ func backgroundWorkTx(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([
 				(SELECT left(m.body, 1000) FROM comms_messages m WHERE m.turn_id = t.id AND m.sender_type = 'bot' ORDER BY m.id DESC LIMIT 1), t.summary) END,
 			CASE WHEN t.outcome = 'no_change' THEN coalesce((SELECT left(m.body, 200) FROM bot_messages m WHERE m.id = t.asked_message_id), '') ELSE '' END, count(*) OVER ()
 		FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE t.bot_id = $1 AND NOT (t.thread_id = $2::uuid) AND t.finished_at > $3 AND t.status IN ('succeeded', 'failed') AND (t.outcome <> 'no_change' OR t.asked_message_id IS NOT NULL AND t.goal_id IS NULL)
+		WHERE t.bot_id = $1 AND NOT (t.thread_id = $2::uuid) AND t.kind <> 'reflect' AND t.finished_at > $3 AND t.status IN ('succeeded', 'failed') AND (t.outcome <> 'no_change' OR t.asked_message_id IS NOT NULL AND t.goal_id IS NULL)
 		ORDER BY t.finished_at DESC LIMIT $4`, b.ID, b.DefaultThreadID, since, workLines)
 	if err != nil {
 		return nil, 0, err

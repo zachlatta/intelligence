@@ -148,6 +148,8 @@ type PromptInput struct {
 	NoSteward         bool           // no primary bot keeps About you up to date (another bot's turn)
 	ProfileNotes      []ProfileNote  // what other bots passed on for it, for the primary bot to add
 	ProfileNotesMore  int            // how many more of them wait
+
+	Reflect *ReflectDigest // a reflection's: what happened since the last one
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -369,6 +371,8 @@ approved (yours alone, across turns); never ask for create.
 		}
 	}
 	switch {
+	case tr.Kind == KindReflect:
+		in.writeReflection(&t)
 	case in.Goal != nil:
 		g := in.Goal
 		round := tr.GoalRound

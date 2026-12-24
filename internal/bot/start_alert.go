@@ -29,6 +29,9 @@ const (
 
 // noHostTx notes that turn t waits because no host can take it: since when, and why.
 func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) error {
+	if t.Kind == KindReflect { // nobody waits for it
+		return nil
+	}
 	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = $2, error = CASE WHEN error = '' THEN $3 ELSE error END
 		WHERE id = $1 AND start_delayed_since IS NULL`, t.ID, now, couldNotStart+ErrNoHost.Msg)
 	if err != nil || tag.RowsAffected() == 0 {
@@ -101,7 +104,8 @@ func passOutageTx(ctx context.Context, tx pgx.Tx, bot string, itself bool, now t
 // delayedSQL is what has been unable to start since before $1 (as of $2), and the owner may not
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
-// a host can run it is not known until then. A goal's round counts while it holds a message.
+// a host can run it is not known until then. A goal's round counts while it holds a message, and a
+// reflection never: nobody waits for it.
 const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread,
 			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic FROM bot_turns t
@@ -109,7 +113,7 @@ const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.
 		     OR t.status = 'failed' AND t.start_failed AND t.start_delayed_since <= $1 AND t.finished_at > $2::timestamptz - interval '1 day'
 		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
 		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))
-		   AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
+		   AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
 		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false FROM bot_routines r
 		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL

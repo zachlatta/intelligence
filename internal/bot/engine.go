@@ -801,6 +801,12 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				}
 			}
 		}
+		if t.Kind == KindReflect {
+			args.IsolatedSession = true // it takes no session, and leaves none to go on with
+			if in.Reflect, err = loadReflectDigest(ctx, tx, b); err != nil {
+				return nil, err
+			}
+		}
 		// Inject open goals into every turn's prompt to prevent duplicate self-created goals.
 		ogRows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
 			WHERE account_id = $1 AND bot_id = $2::uuid AND status IN ('active', 'auditing', 'needs_input', 'queued', 'paused')
@@ -923,8 +929,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// Whether the turn may continue prevAgent, if its host, provider and model stay the same.
 		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed
 		in.Provider = args.Provider
-		if in.Other, err = loadOtherSide(ctx, tx, b, t, lane, false, nil, now, now, now); err != nil {
-			return nil, err
+		if t.Kind != KindReflect { // which works for neither side, and has the owner's words in its digest
+			if in.Other, err = loadOtherSide(ctx, tx, b, t, lane, false, nil, now, now, now); err != nil {
+				return nil, err
+			}
 		}
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
@@ -1118,7 +1126,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		var mainSeen any
-		if b.OwnerMain {
+		if b.OwnerMain && t.Kind != KindReflect { // tellRunning leaves a turn without it alone
 			if mainSeen, err = newestMainTx(ctx, tx, b); err != nil {
 				return nil, err
 			}
@@ -1666,10 +1674,8 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', outcome = $2, finished_at = $3 WHERE id = $1`, t.ID, outcome, now); err != nil {
 			return nil, err
 		}
-		if t.RoutineID != nil {
-			if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, *t.RoutineID); err != nil {
-				return nil, err
-			}
+		if err := turnSucceededTx(ctx, tx, t, now); err != nil {
+			return nil, err
 		}
 		return nil, publish(ctx, tx, account, t.BotID)
 	})
@@ -1706,8 +1712,9 @@ func needsAnswer(t Turn) bool {
 
 // takeFinalAnswer reads the last assistant_message t's agent wrote after the turn began
 // (transcript_seq): a provider/API error returns ("", errMsg, nil) without posting; a routine's
-// HEARTBEAT_OK or NO_REPLY is outcome no_change and posts nothing; any other text is posted to t's
-// thread as the bot's reply (outcome replied). No answer: ("", "", nil).
+// HEARTBEAT_OK or NO_REPLY is outcome no_change and posts nothing; a reflection's text is its summary and
+// is not posted either; any other text is posted to t's thread as the bot's reply (outcome replied). No
+// answer: ("", "", nil).
 func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (outcome, providerErr string, err error) {
 	var seq int
 	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
@@ -1722,6 +1729,10 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 	text = strings.TrimSpace(text)
 	if msg, ok := DetectProviderError(t.Provider, text); ok {
 		return "", msg, nil
+	}
+	if t.Kind == KindReflect {
+		outcome, err := keepReflectionTx(ctx, tx, t, text)
+		return outcome, "", err
 	}
 	quiet, err := keepsQuietTx(ctx, tx, t, text)
 	if err != nil {
@@ -1888,7 +1899,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			return nil, nil
 		}
 		var out []pending
-		if t.Status == TurnSucceeded && needsAnswer(t) {
+		if t.Status == TurnSucceeded && needsAnswer(t) && t.Kind != KindReflect { // a reflection that ended itself has no more to say
 			// it ended itself (intelligence bot done) without replying: its final answer is read
 			// as finalize reads it, once the transcript has had Settle to arrive
 			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {

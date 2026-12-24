@@ -40,6 +40,14 @@ func (f *engineFixture) beforeMigration(suffix string) {
 	f.t.Fatalf("no migration ends in %s", suffix)
 }
 
+// migrate runs the migrations that are left, as a deploy does.
+func (f *engineFixture) migrate() {
+	f.t.Helper()
+	if err := db.Migrate(f.ctx, f.d.Owner); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 // Upgrading changes no bot that is there: its first turn after it goes on with the session it had, on
 // the prompt it had byte for byte (the golden one), though About you is written by then. A bot
 // made afterwards has the new prompt and the rules, and so has the old one once its owner says so.
@@ -85,9 +93,7 @@ func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 		SELECT $1, $2, id, 'message', 'succeeded', true, 'replied', 'host-1', 'agent-before', 'claude', 'claude-opus-5-5', 'paseo', $3, $4, $4, $5, $5, $5, $5, $5
 		FROM bot_threads WHERE bot_id = $2`, f.ann, botID, rulesHash, base, f.clock.Now().Add(-time.Minute))
 
-	if err := db.Migrate(f.ctx, d.Owner); err != nil {
-		t.Fatal(err)
-	}
+	f.migrate()
 
 	legacy := func(slug string) bool {
 		t.Helper()

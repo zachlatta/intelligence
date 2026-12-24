@@ -249,6 +249,8 @@ export interface BotSpec {
   allowEmergencyNotices: boolean;
   maxTurns?: number;
   quietHours?: BotQuietHours | null;
+  reflectEnabled?: boolean | null;
+  reflectEveryHours?: number | null;
   files: Record<string, string>;
 }
 
@@ -279,6 +281,8 @@ export interface BotPatch {
   allowEmergencyNotices?: boolean | null;
   quietHours?: BotQuietHours | null;
   commsWakesEnabled?: boolean | null;
+  reflectEnabled?: boolean | null;
+  reflectEveryHours?: number | null;
 }
 
 export interface Bot {
@@ -313,6 +317,9 @@ export interface Bot {
   allowEmergencyNotices: boolean;
   backgroundThreadId?: string;
   commsWakesEnabled: boolean;
+  reflectEnabled: boolean;
+  reflectEveryHours: number;
+  lastReflectedAt?: string;
   quietHours: unknown;
   createdBy: string;
   createdByAgentTokenId?: string | null;
@@ -470,6 +477,11 @@ export interface BotOwnerProfileRevertRequest {
 
 export interface BotRunResponse {
   turnId: string;
+}
+
+export interface BotReflectResponse {
+  turnId: string;
+  queued: boolean;
 }
 
 export interface BotGateTestRequest {

@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-learn-in-the-background",
+    "released": "2026-12-24",
+    "title": "Bots learn from use by themselves",
+    "summary": "A bot can now go over your recent chats, corrections and its own failures in the background, and tidy its memory and skills, so you repeat yourself less. It runs at most once a day, only after you used the bot, and never posts or notifies you. New bots do it from the start. For a bot you already have, open its Settings in Bots (/bots) and tick Learn in the background. There you can also choose how often, see what it last changed, and press Reflect now.",
+    "media": "bots-learn-in-the-background.png",
+    "mediaAlt": "A bot's Settings on a local instance with throwaway data: Learn in the background is ticked, at most every 24 hours, with a Reflect now button and a line saying when it last reflected and what it changed."
+  },
+  {
     "id": "bot-reply-details",
     "released": "2026-12-24",
     "title": "Bots answer short, with the details one tap away",
