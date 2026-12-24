@@ -467,6 +467,30 @@
   function modelTokenChips(groups) {
     return `<div class="model-token-chips" data-model-token-chips><p class="meta">Model groups · <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p><div class="vars">${groups.map((g) => `<button type="button" data-var="${esc2(V(g.token))}" title="${esc2(g.name)}">${esc2(V(g.token))}</button>`).join("")}</div></div>`;
   }
+  function modelGroups() {
+    const live = window.modelGroups?.groups() || [];
+    return live.length ? live : data.modelGroups || [];
+  }
+  function agentModel(o, groups) {
+    if (o.modelGroup)
+      return `model group ${groups.find((g) => g.token === o.modelGroup)?.name || o.modelGroup}`;
+    return [o.provider, o.model, o.thinking, o.serviceTier].filter(Boolean).join(" · ");
+  }
+  function setAgentModel(o, token) {
+    delete o.modelGroup;
+    delete o.model;
+    delete o.thinking;
+    delete o.serviceTier;
+    o.provider = token ? "" : "claude";
+    if (token)
+      o.modelGroup = token;
+  }
+  function agentModelSelect(o, pre, groups) {
+    const list = [["", "A fixed model"], ...groups.map((g) => [g.token, `Model group: ${g.name}`])];
+    if (o.modelGroup && !groups.some((g) => g.token === o.modelGroup))
+      list.push([o.modelGroup, `${o.modelGroup} (no such group)`]);
+    return `<label>Runs on</label><select data-agent-model="${pre}">${opts(list, o.modelGroup || "")}</select>${o.modelGroup ? `<p class="hint">Each time it starts, it gets the group's best model with quota on the run's host. With none, the run waits and starts by itself when quota returns. <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p>` : ""}`;
+  }
   var KIND = { step: "Step", gate: "Gate", signoff: "Sign-off" };
   var KIND_DESC = {
     step: "Instructions to the orchestrator. It moves on when it decides the step is done.",
@@ -557,7 +581,7 @@
     const p = d.project;
     const o = d.orchestrator;
     const card = (id, kind, ttl, body) => `<div class="node fixed click${sel === id ? " sel" : ""}" data-id="${id}"><div class="nh"><div><div class="kind">${kind}</div><div class="ttl">${ttl}</div></div></div><div class="nb">${body}</div></div>`;
-    return card("__trigger", "Trigger", (d.trigger === "task" ? "Task in Intelligence" : d.trigger === "email" ? "Email" : d.trigger === "voice_memo" ? "Voice memo" : "By hand") + (d.apiTrigger ? " + API" : ""), (d.trigger === "task" ? "A task submitted on the Workflows page. It becomes " + V("input") + "." : d.trigger === "email" ? esc2(emailSummary(d.email)) + (mailbox ? ` to <b>${esc2(mailbox)}</b>` : "") + ". The email becomes " + V("input") + "." : d.trigger === "voice_memo" ? "A new PDW recording matching the filter. The first 1000 transcript characters become " + V("input") + " with instructions for fetching the full transcript." : "Someone presses Run and types what it should do.") + (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") + (isV2(d) ? ` Runs in its own V2 container on <b class="mono">${esc2(d.host || "any container host")}</b>.` : ` Runs on <b class="mono">${esc2(d.host || "no host yet")}</b>.`) + ` Priority: <b>${esc2(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`) + `<div class="link"></div>` + card("__project", "Before the orchestrator", "Find the project", p.mode === "fixed" ? `Always ${esc2(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc2(p.directory)}</span>.` : p.mode === "map" ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.` : `An agent (${esc2(p.provider)}${p.model ? " · " + esc2(p.model) : ""}) picks one of the host's repositories, or none. Then the worktree is made.`) + `<div class="link"></div>` + card("__orch", "In the worktree", "Orchestrator", `${esc2(o.provider)}${o.model ? " · " + esc2(o.model) : ""}${o.thinking ? " · " + esc2(o.thinking) : ""}${o.serviceTier ? " · " + esc2(o.serviceTier) : ""}. ` + "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.") + `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`;
+    return card("__trigger", "Trigger", (d.trigger === "task" ? "Task in Intelligence" : d.trigger === "email" ? "Email" : d.trigger === "voice_memo" ? "Voice memo" : "By hand") + (d.apiTrigger ? " + API" : ""), (d.trigger === "task" ? "A task submitted on the Workflows page. It becomes " + V("input") + "." : d.trigger === "email" ? esc2(emailSummary(d.email)) + (mailbox ? ` to <b>${esc2(mailbox)}</b>` : "") + ". The email becomes " + V("input") + "." : d.trigger === "voice_memo" ? "A new PDW recording matching the filter. The first 1000 transcript characters become " + V("input") + " with instructions for fetching the full transcript." : "Someone presses Run and types what it should do.") + (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") + (isV2(d) ? ` Runs in its own V2 container on <b class="mono">${esc2(d.host || "any container host")}</b>.` : ` Runs on <b class="mono">${esc2(d.host || "no host yet")}</b>.`) + ` Priority: <b>${esc2(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`) + `<div class="link"></div>` + card("__project", "Before the orchestrator", "Find the project", p.mode === "fixed" ? `Always ${esc2(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc2(p.directory)}</span>.` : p.mode === "map" ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.` : `An agent (${esc2(agentModel(p, modelGroups()))}) picks one of the host's repositories, or none. Then the worktree is made.`) + `<div class="link"></div>` + card("__orch", "In the worktree", "Orchestrator", `Runs on ${esc2(agentModel(o, modelGroups()))}. ` + "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.") + `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`;
   }
   function stepCards() {
     return def().steps.map((s, i) => `<div class="node click k-${s.kind}${sel === s.id ? " sel" : ""}" data-id="${esc2(s.id)}" draggable="true">
@@ -784,7 +808,10 @@
     const chips = `<div class="vars">${["input", "repo", "branch", "run"].map(V).map((v) => `<button type="button" data-var="${v}">${v}</button>`).join("")}</div>`;
     const agentFields = (o, pre) => {
       const ag = (o.provider || "").trim() === "antigravity";
-      return `<div class="fields">
+      const choose = agentModelSelect(o, pre, modelGroups());
+      if (o.modelGroup)
+        return choose;
+      return `${choose}<div class="fields">
       <div><label>Provider</label><input data-${pre}="provider" value="${esc2(o.provider)}" list="providers"></div>
       <div><label>Model</label><input data-${pre}="model" value="${esc2(o.model)}" placeholder="provider default"></div>
       <div><label>Thinking</label><select data-${pre}="thinking"${ag ? " disabled" : ""}>${ag ? `<option value="">in model ID</option>` : opts(THINKING.map((t) => [t, t || "default"]), o.thinking || "")}</select></div>
@@ -857,7 +884,7 @@
     <p class="hint mono">id: ${esc2(s.id)} · <code>intelligence workflow back ${esc2(s.id)}</code> returns here</p>
     <label>Kind</label><select data-s="kind">${opts(Object.entries(KIND), s.kind)}</select>
     ${s.kind === "signoff" ? `<label class="check" style="margin-top:.7rem"><input type="checkbox" data-s="requireHumanSignoff"${s.requireHumanSignoff ? " checked" : ""}> Require explicit browser sign-off approval (blocks API/email/plain-text replies and skips)</label>` : ""}
-    <label>Instructions to the orchestrator</label><textarea data-s="instructions" class="prompt">${esc2(s.instructions)}</textarea>${chips}${modelTokenChips(window.modelGroups?.groups() || [])}
+    <label>Instructions to the orchestrator</label><textarea data-s="instructions" class="prompt">${esc2(s.instructions)}</textarea>${chips}${modelTokenChips(modelGroups())}
     <p class="hint">${s.kind === "gate" ? "Say what to check and which step to send work back to." : s.kind === "signoff" ? "Say when to skip it, and what the note should hold. Zach replies on the run's page; his reply goes to the orchestrator." : "Say when the step is done."}</p>`);
   }
   function render() {
@@ -1065,6 +1092,13 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
     const modelGroupsButton = $("#inspector [data-model-groups-open]");
     if (modelGroupsButton)
       modelGroupsButton.onclick = () => window.modelGroups?.open();
+    const agentModelEl = $("#inspector [data-agent-model]");
+    if (agentModelEl) {
+      agentModelEl.onchange = () => {
+        setAgentModel(agentModelEl.dataset.agentModel === "p" ? def().project : def().orchestrator, agentModelEl.value);
+        markDirty(true);
+      };
+    }
     bindAPIKeys();
     bindRuntime();
     mountPDWAccess($("#pdw-access"), wf.id);
@@ -1160,6 +1194,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
             const p = obj;
             if (el.value === "map") {
               delete p.directory;
+              delete p.modelGroup;
               delete p.provider;
               delete p.model;
               delete p.thinking;
@@ -1171,6 +1206,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
               delete p.routes;
               delete p.treeSource;
               if (el.value === "fixed") {
+                delete p.modelGroup;
                 delete p.provider;
                 delete p.model;
                 delete p.thinking;
@@ -1178,7 +1214,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
                 delete p.instructions;
               } else {
                 delete p.directory;
-                if (!p.provider)
+                if (!p.provider && !p.modelGroup)
                   p.provider = "claude";
                 if (!p.instructions)
                   p.instructions = "";

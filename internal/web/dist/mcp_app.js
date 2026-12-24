@@ -470,6 +470,9 @@ ORDER BY created_at DESC, id LIMIT 1`;
   var SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
        s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
        s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason, s.runs_may_end,
+       CASE WHEN s.pending_model IS NOT NULL THEN jsonb_build_object('modelGroup', s.orchestrator_model_group,
+         'provider', s.orchestrator_provider, 'model', s.orchestrator_model, 'thinking', s.orchestrator_thinking) END AS model_now,
+       s.pending_model, (SELECT jsonb_object_agg(g.token, g.name) FROM model_groups g WHERE g.deleted_at IS NULL) AS group_names,
        floor(extract(epoch from s.updated_at) * 1000000)::bigint::text AS version_us,
        coalesce(
          (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
@@ -772,7 +775,7 @@ WHERE t.id = '$ID' LIMIT 1`;
   }
   function scheduleNeedsApproval(s) {
     const st = str(s.status);
-    return st === "pending_approval" || st === "paused" && !s.approved_at;
+    return modelAsked(s) !== "" || st === "pending_approval" || st === "paused" && !s.approved_at;
   }
   var CRON_DAYS = {
     "*": "daily",
@@ -812,6 +815,22 @@ WHERE t.id = '$ID' LIMIT 1`;
         return `${days} at ${pad(f[1])}:${pad(f[0])}`;
     }
     return cron ? "cron " + cron : "";
+  }
+  function modelText(v, names) {
+    const m = parseJsonVal(v);
+    if (!isObj(m))
+      return "";
+    const group = str(m.modelGroup);
+    if (group) {
+      const named = parseJsonVal(names);
+      return "model group " + (isObj(named) && str(named[group]) || group);
+    }
+    if (!str(m.provider))
+      return "the workflow's own model";
+    return [str(m.provider), str(m.model), str(m.thinking) ? str(m.thinking) + " thinking" : ""].filter(Boolean).join(" · ");
+  }
+  function modelAsked(s) {
+    return modelText(s.pending_model, s.group_names);
   }
   function schedulePlace(s) {
     const host = str(s.host);
@@ -1189,6 +1208,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       return [str(s.effective_status) || "Unknown", "muted"];
     }
     if (t.kind === "schedule") {
+      if (modelAsked(s))
+        return ["New model waiting for your approval", "warn"];
       switch (str(s.status)) {
         case "pending_approval":
           return ["Waiting for your approval", "warn"];
@@ -1736,6 +1757,12 @@ WHERE t.id = '$ID' LIMIT 1`;
       const tz = !str(d.run_at) ? str(d.timezone) : "";
       const whenText = cad && tz && !cad.includes(tz) ? cad + " (" + tz + ")" : cad;
       const exp = localShortTime(d.expires_at);
+      const asked = modelAsked(d);
+      if (asked) {
+        const facts = [["Now", modelText(d.model_now, d.group_names)], ["Asked for", asked], ["Runs", whenText + ", unchanged until you approve"]];
+        const by = parseJsonVal(d.pending_model);
+        return { sentence: (isObj(by) && str(by.by) || "An agent") + " wants another model for " + (str(d.name) || wf) + ".", facts, closedFacts: facts, hasFoldedSubstance: false, subject: str(d.name) || wf };
+      }
       const sentence = who + " wants to schedule " + wf + (whenText ? " " + whenText : "") + ".";
       const facts = [];
       if (str(d.name) && str(d.name) !== wf)
@@ -2610,6 +2637,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (state.details)
         field(meta, "Runs on", schedulePlace(d));
       field(meta, "Repo", str(d.repo));
+      if (modelAsked(d))
+        field(meta, "Model", modelText(d.model_now, d.group_names) + " → " + modelAsked(d));
       const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", str(d.expires_at) ? "until " + new Date(str(d.expires_at)).toLocaleString() : ""];
       field(meta, "Limit", limits.filter(Boolean).join(" · "));
       if (d.runs_may_end === true)

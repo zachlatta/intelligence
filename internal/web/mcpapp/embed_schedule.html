@@ -31,7 +31,7 @@
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .NeedsApproval}}
   <div class="row">
-    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if .Staged}}Approving lets its agent start it: it stays paused until its host resumes it.{{else}}Approving lets it start a run at each slot.{{end}}</p>
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if .ModelAsked}}Approving changes only its model. It keeps running on the current one until then.{{else if .Staged}}Approving lets its agent start it: it stays paused until its host resumes it.{{else}}Approving lets it start a run at each slot.{{end}}</p>
   </div>
   <section class="substance" aria-label="Schedule details">
     <div class="substance-head">
@@ -45,7 +45,7 @@
       {{if .Limits}}<dt>Limit</dt><dd>{{.Limits}}</dd>{{end}}
       <dt>Ending</dt><dd>{{if .RunsMayEnd}}a V2 run it started may end this schedule{{else}}its V2 runs may not end it{{end}}</dd>
       <dt>Overlap</dt><dd>{{.Overlap}}</dd>
-      {{if .Orchestrator}}<dt>Model</dt><dd>{{.Orchestrator}}</dd>{{end}}
+      {{if .Orchestrator}}<dt>Model</dt><dd>{{.Orchestrator}}{{if .ModelAsked}} → <strong>{{.ModelAsked}}</strong>{{end}}</dd>{{end}}
       <dt>From</dt><dd><span class="mono">{{.CreatedBy}}</span>{{if ne .UpdatedBy .CreatedBy}} · changed by <span class="mono">{{.UpdatedBy}}</span>{{end}}{{if .Source}} · <span class="mono">{{.Source}}</span>{{end}}</dd>
     </dl>
     <pre class="substance-pre" aria-label="Input each run gets">{{.Input}}{{if .InputTruncated}}

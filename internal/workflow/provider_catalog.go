@@ -15,20 +15,27 @@ import (
 )
 
 // modelNeed is a provider (and model, "" for its default) an agent a run starts must have on its
-// host: the plan's orchestrator, and its project finder while the run has no project.
-type modelNeed struct{ Provider, Model, Who string }
+// host: the plan's orchestrator, and its project finder while the run has no project. With Group (a
+// model group's token, of Account's) it is any model of that group that is eligible there.
+type modelNeed struct {
+	Provider, Model, Who, Group string
+	Account                     int64
+	InContainer                 bool // a V2 run's: its container's own daemon starts it
+}
 
 // modelNeeds are what a host needs to start a run of d: its orchestrator, and with finder its
-// project finder (a matched project not chosen yet).
-func (d Definition) modelNeeds(finder bool) []modelNeed {
+// project finder (a matched project not chosen yet). account owns their model groups.
+func (d Definition) modelNeeds(account int64, finder bool) []modelNeed {
 	var needs []modelNeed
-	if p := strings.TrimSpace(d.Orchestrator.Provider); p != "" {
-		needs = append(needs, modelNeed{Provider: p, Model: strings.TrimSpace(d.Orchestrator.Model), Who: "orchestrator"})
-	}
-	if finder && d.Project.Mode == ProjectMatch {
-		if p := strings.TrimSpace(d.Project.Provider); p != "" {
-			needs = append(needs, modelNeed{Provider: p, Model: strings.TrimSpace(d.Project.Model), Who: "project finder"})
+	need := func(who, group, provider, model string) {
+		n := modelNeed{Provider: strings.TrimSpace(provider), Model: strings.TrimSpace(model), Who: who, Group: groupRef(group), Account: account}
+		if n.Provider != "" || n.Group != "" {
+			needs = append(needs, n)
 		}
+	}
+	need(roleOrchestrator, d.Orchestrator.ModelGroup, d.Orchestrator.Provider, d.Orchestrator.Model)
+	if finder && d.Project.Mode == ProjectMatch {
+		need(roleProjectFinder, d.Project.ModelGroup, d.Project.Provider, d.Project.Model)
 	}
 	return needs
 }
@@ -39,17 +46,48 @@ func runModelNeeds(r run) []modelNeed {
 	if r.ResumeQueuedAt != nil || r.ContinuedRun != "" && r.Orchestrator != "" {
 		return nil
 	}
-	return r.Def.normalized().modelNeeds(!r.ProjectSelected)
+	return r.Def.normalized().modelNeeds(r.Account, !r.ProjectSelected)
+}
+
+// startingNeed is what the agent r is starting needs: its project finder or its orchestrator.
+func (r run) startingNeed() (modelNeed, bool) {
+	who := roleOrchestrator
+	if r.Status == FindingProject {
+		who = roleProjectFinder
+	}
+	for _, n := range r.Def.normalized().modelNeeds(r.Account, r.Status == FindingProject) {
+		if n.Who == who {
+			return n, true
+		}
+	}
+	return modelNeed{}, false
 }
 
 // catalogReason says why host cannot start an agent of needs ("" when it can): its daemon refused
 // the provider (host_provider_refusals, until the daemon restarts or reports that provider
 // differently), its reported provider catalog (provider_models) lacks the model, or it has
-// reported no catalog yet (a fresh host, before its daemon lists its providers).
+// reported no catalog yet (a fresh host, before its daemon lists its providers). A need for a model
+// group is a host with an eligible model of it.
 func catalogReason(ctx context.Context, tx pgx.Tx, host string, needs []modelNeed) (string, error) {
 	if len(needs) == 0 {
 		return "", nil
 	}
+	for _, n := range needs {
+		if n.Group == "" {
+			if why, err := hostModelReason(ctx, tx, host, n); err != nil || why != "" {
+				return why, err
+			}
+			continue
+		}
+		if g, err := groupOnHost(ctx, tx, host, n); err != nil || g.why != "" {
+			return g.why, err
+		}
+	}
+	return "", nil
+}
+
+// hostModelReason is catalogReason for one provider and model.
+func hostModelReason(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (string, error) {
 	// A provider the deployment disables (provider_plan_settings) is refused at launch, failing the
 	// run at once (DisabledProviderError): no host is waited for.
 	disabled, err := fleet.DisabledProviders(ctx, tx)
@@ -60,33 +98,32 @@ func catalogReason(ctx context.Context, tx pgx.Tx, host string, needs []modelNee
 	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM hosts WHERE name = $1)", host).Scan(&known); err != nil || !known {
 		return "", err // a host that has never reported is refused where the run is made (ErrUnknownHost)
 	}
-	for _, n := range needs {
-		if plans.IsDisabled(disabled, n.Provider) {
-			continue
-		}
-		var refusal *string
-		var listed, catalog bool
-		err := tx.QueryRow(ctx, `SELECT
-			(SELECT f.error FROM host_provider_refusals f JOIN hosts h ON h.name = f.host
-				WHERE f.host = $1 AND f.provider = $2 AND `+refusalStands+`),
-			EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1 AND p.provider = $2 AND ($3 = '' OR p.id = $3)),
-			EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1)`, host, n.Provider, n.Model).Scan(&refusal, &listed, &catalog)
-		if err != nil {
-			return "", err
-		}
-		if refusal != nil {
-			return fmt.Sprintf("%s refused provider %s for this run's %s (%s): waiting for a host that has it", host, n.Provider, n.Who, oneLine(*refusal)), nil
-		}
-		what := "provider " + n.Provider
-		if n.Model != "" {
-			what = fmt.Sprintf("provider %s model %s", n.Provider, n.Model)
-		}
-		if !catalog {
-			return fmt.Sprintf("%s has not reported its providers yet, so it cannot show it has %s, which this run's %s uses: waiting for a host that has it", host, what, n.Who), nil
-		}
-		if !listed {
-			return fmt.Sprintf("%s does not report %s, which this run's %s uses: waiting for a host that has it", host, what, n.Who), nil
-		}
+	if plans.IsDisabled(disabled, n.Provider) {
+		return "", nil
+	}
+	who := roleWords(n.Who)
+	var refusal *string
+	var listed, catalog bool
+	err = tx.QueryRow(ctx, `SELECT
+		(SELECT f.error FROM host_provider_refusals f JOIN hosts h ON h.name = f.host
+			WHERE f.host = $1 AND f.provider = $2 AND `+refusalStands+`),
+		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1 AND p.provider = $2 AND ($3 = '' OR p.id = $3)),
+		EXISTS (SELECT 1 FROM provider_models p WHERE p.host = $1)`, host, n.Provider, n.Model).Scan(&refusal, &listed, &catalog)
+	if err != nil {
+		return "", err
+	}
+	if refusal != nil {
+		return fmt.Sprintf("%s refused provider %s for this run's %s (%s): waiting for a host that has it", host, n.Provider, who, oneLine(*refusal)), nil
+	}
+	what := "provider " + n.Provider
+	if n.Model != "" {
+		what = fmt.Sprintf("provider %s model %s", n.Provider, n.Model)
+	}
+	if !catalog {
+		return fmt.Sprintf("%s has not reported its providers yet, so it cannot show it has %s, which this run's %s uses: waiting for a host that has it", host, what, who), nil
+	}
+	if !listed {
+		return fmt.Sprintf("%s does not report %s, which this run's %s uses: waiting for a host that has it", host, what, who), nil
 	}
 	return "", nil
 }
@@ -148,13 +185,24 @@ func recordProviderRefusal(ctx context.Context, tx pgx.Tx, host, provider, msg s
 // said so: missingProvider): a retry there cannot help, so there is none. The refusal is
 // remembered for the host. A run for host auto goes back into the queue, which places it on
 // another host that can run its models (replaceQueued, even when it was started by hand); with no such host, or on a named host,
-// handled is false and msg is the one-line reason the caller fails the run with. The caller holds
+// handled is false and msg is the one-line reason the caller fails the run with (empty when the
+// agent's model group has another model for that host: the caller retries). The caller holds
 // the host's queue lock and r's row.
 func (e *Engine) providerRefused(ctx context.Context, tx pgx.Tx, r run, provider, what, startErr, workspaceID string, at time.Time) (handled bool, msg string, _ error) {
 	if err := recordProviderRefusal(ctx, tx, r.Host, provider, startErr, at); err != nil {
 		return true, "", err
 	}
 	refused := fmt.Sprintf("%s: %s refused provider %s (%s)", what, r.Host, provider, oneLine(startErr))
+	// A model group may have another member the host can start, now or when its quota returns.
+	if n, ok := r.startingNeed(); ok && n.Group != "" {
+		g, err := groupOnHost(ctx, tx, r.Host, n)
+		if err != nil {
+			return true, "", err
+		}
+		if g.why == "" || g.members > 0 {
+			return false, "", nil
+		}
+	}
 	if !r.HostAuto {
 		return false, refused + "; not retried: install or enable it there, or run this on another host", nil
 	}

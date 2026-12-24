@@ -11,7 +11,7 @@ import (
 
 // A model-only variant is a workflow that follows another one, its source (workflows.variant_of):
 // it runs the source's current host, priority, project, orchestrator instructions and steps, and
-// keeps only its own orchestrator agent (provider, model, thinking, speed) and its own trigger
+// keeps only its own orchestrator agent (model group, or provider, model, thinking, speed) and its own trigger
 // (trigger, API trigger, email or voice memo filter), so it can have its own email address. Each
 // save of the source saves its variants again, in the same transaction, so a change to the source
 // reaches every variant as a new version of it. A variant cannot itself have variants.
@@ -32,6 +32,7 @@ func (v Definition) AsVariantOf(source Definition) Definition { //nolint:staticc
 		m := *v.VoiceMemo
 		d.VoiceMemo = &m
 	}
+	d.Orchestrator.ModelGroup = v.Orchestrator.ModelGroup
 	d.Orchestrator.Provider = v.Orchestrator.Provider
 	d.Orchestrator.Model = v.Orchestrator.Model
 	d.Orchestrator.Thinking = v.Orchestrator.Thinking

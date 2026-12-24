@@ -1,5 +1,13 @@
 [
   {
+    "id": "orchestrator-model-groups",
+    "released": "2026-12-24",
+    "title": "Orchestrators, project finders and schedules can use a model group",
+    "summary": "In a workflow, the Orchestrator and Find the project cards now have Runs on: a fixed model, or one of your model groups. Each start gets the group's best model with quota; with none, the run waits and starts by itself when quota returns. Schedules can use a group too. When an agent asks for a new model on a schedule you approved, the schedule keeps running on its current model, and Schedules lists the change with Approve, Approve all and Keep current.",
+    "media": "orchestrator-model-groups.png",
+    "mediaAlt": "The Schedules page on a local instance with throwaway data: a card titled New models waiting for your approval lists three schedules, each with the model it uses now and the model group asked for, with Approve and Keep current buttons on each and Approve all 3 above them."
+  },
+  {
     "id": "bot-routine-too-late-after",
     "released": "2026-12-24",
     "title": "Say when a one-time bot routine is too late to run",

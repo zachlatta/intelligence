@@ -1184,6 +1184,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil || len(queue) == 0 {
 		return false, err
 	}
+	ctx = withCandidateMemo(ctx)
 	// The last check before anything starts on a burst devbox: a run that may not use it goes home.
 	held := map[string]string{}
 	box, err := IsDevbox(ctx, tx, host)
@@ -1288,8 +1289,26 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			}
 			if reason != "" {
 				reasons[r.ID] = reason
-				continue
 			}
+		}
+		// Nor one whose orchestrator's or finder's model group has nothing eligible here, a due retry
+		// included: it asks its group again.
+		if r.StartRetryAt == nil || !e.Now().Before(*r.StartRetryAt) {
+			reason, err := e.checkStartModels(ctx, tx, r)
+			if err != nil {
+				return false, err
+			}
+			if reason != "" {
+				reasons[r.ID] = reason
+				if r.StartRetryAt != nil {
+					if err := e.holdRetryForModel(ctx, tx, r, reason, e.Now()); err != nil {
+						return false, err
+					}
+				}
+			}
+		}
+		if reasons[r.ID] != "" {
+			continue
 		}
 		// Never start an unlaunched run on an ephemeral devbox whose remaining lifetime before
 		// teardown is shorter than the workflow's typical run duration.
@@ -1460,9 +1479,14 @@ func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admi
 
 // startAttempt rolls back partial startup writes (including model allocations) in a
 // savepoint. A disabled subscription ends this run in the outer transaction, freeing
-// its place in the queue. Other errors still roll back the caller's transaction.
+// its place in the queue; one whose model group has nothing eligible goes back in the queue to wait
+// for it (holdForModel). Other errors still roll back the caller's transaction.
 func (e *Engine) startAttempt(ctx context.Context, tx pgx.Tx, r run, attempt func(pgx.Tx) error) (bool, error) {
 	err := pgx.BeginFunc(ctx, tx, attempt)
+	var noModel *noModelError
+	if errors.As(err, &noModel) {
+		return true, e.holdForModel(ctx, tx, r, noModel)
+	}
 	var disabled *fleet.DisabledProviderError
 	if !errors.As(err, &disabled) {
 		return false, err
@@ -1559,6 +1583,16 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 			}
 		}
 		if r.StartRetryAt != nil {
+			for _, n := range runModelNeeds(r) {
+				if n.Group == "" {
+					continue
+				}
+				if g, err := groupOnHost(ctx, tx, host, n); err != nil {
+					return err
+				} else if g.why != "" {
+					return conflict("%s", g.why)
+				}
+			}
 			return e.startRetryNow(ctx, tx, r)
 		}
 		// Remembered, so that its project selection and any start retry skip the queue too.

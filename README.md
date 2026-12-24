@@ -75,9 +75,10 @@ One binary, with these commands:
 - `intelligence schedule ls|show|create|update|pause|resume|run|delete|end`: workflow schedules
   (Workflow schedules, below). `create --workflow <id or name> --name <name> --input <text>|@<file>|-`
   with `--cron '<expr>' [--tz <zone>]`, `--every <duration>` or `--at <RFC 3339>`, and optionally
-  `--host`, `--repo`, `--provider/--model/--thinking`, `--overlap`, `--queue-priority`, `--catch-up`,
+  `--host`, `--repo`, `--model-group <token>` or `--provider/--model/--thinking`, `--overlap`, `--queue-priority`, `--catch-up`,
   `--max-runs`, `--expires-at` or `--expires-in`, and `--runs-may-end`. It reaches the server with the host's key:
-  what it makes or changes waits for approval in a browser; pause and delete take effect at once.
+  what it makes or changes waits for approval in a browser (an approved schedule whose model alone
+  changes keeps firing meanwhile); pause and delete take effect at once.
   `end <id> [--why <text>]` works only inside a V2 run, for the schedule that started it (Ending
   from a run, below).
 - `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
@@ -276,7 +277,8 @@ The hierarchy is hosts > workspaces > agents:
   policy, limits, status and next slot), `workflow_schedule_firings` (each slot it fired, skipped,
   missed or was refused, and the run it started; manual runs too) and the view
   `workflow_schedule_status` (each schedule with its workflow, newest firing, newest run and
-  counts). `workflow_runs.schedule_id` names the schedule that started a run.
+  counts, the model its runs use, and `pending_model`, a new one waiting for approval).
+  `workflow_runs.schedule_id` names the schedule that started a run.
   `workflow_schedules.revision` is the schedule's version and
   `workflow_schedule_firings.schedule_revision` the one a slot fired;
   `workflow_schedule_end_requests` has every V2 run's request to end its schedule, granted or
@@ -2985,7 +2987,7 @@ or a run's sign-off inline in the chat:
 - **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
   the token's account) returns `id`, `name`, `status`, `needsApproval` (`pending_approval`, or a
-  staged schedule `paused` with `approved_at` NULL), `scheduleURL` (`/schedules/{id}`) and, while it
+  staged schedule `paused` with `approved_at` NULL, or one with a new model waiting, `pending_model`), `scheduleURL` (`/schedules/{id}`) and, while it
   needs approval and `PUBLIC_URL` is configured, a presigned `embedURL`
   (`<PUBLIC_URL>/embed/workflow-schedules/{id}?token=...`). The card then shows the schedule (its
   workflow, cadence in words, placement, limits, who made or changed it and the input each run
@@ -3432,11 +3434,20 @@ Ending from a run (below) says.
   resumes it when it chooses, so a cutover from another scheduler starts it on the minute. In an
   MCP Apps chat such as T3 Code, `show_schedule` shows a schedule waiting for approval with an
   inline Approve that approves only the version shown (Inline review cards, above).
-- **Model.** `provider` and `model` (with `thinking`) override the workflow's orchestrator for the
-  schedule's runs, as Start with another model does.
+- **Model.** `modelGroup` (a model group's token: Model groups, below), or `provider` and `model`
+  (with `thinking`), replaces the workflow's orchestrator model for the schedule's runs. Either
+  replaces the other; none is the workflow's own. A group is asked at each run.
+- **A new model misses no slot.** When a host key changes only the model of an approved schedule,
+  the schedule stays as it is, firing with its approved model, and the change waits beside it
+  (`workflow_schedules.pending_model`). `/schedules` lists every such change with what each uses now
+  and what was asked for, and approves one, or all it lists at once; **Keep current**
+  (`POST .../keep-model`) turns one down. An approval names the version shown (`{"version"}`, the
+  schedule's `updated_at` in microseconds), so a model asked for since is refused with `412`. Any
+  other change with a host key, alone or with the model, still stops the schedule until it is
+  approved.
 
 `POST /api/workflow-schedules` with `{"workflowId", "name", "input", "cron", "timezone"}` (or
-`"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"provider"`, `"model"`,
+`"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"modelGroup"` or `"provider"`, `"model"`,
 `"thinking"`, `"overlap"`, `"queuePriority"` (`scheduled`, the default, or `normal`: The queue's order, below), `"catchUp"`, `"maxRuns"`, `"expiresAt"`, `"source"`, `"paused"`) makes
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
 names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
@@ -3467,7 +3478,8 @@ stay. It cannot delete, make, change, pause, resume or run a schedule.
   schedule is approved, allows it and is still the version that fired. Missing or ambiguous evidence
   is a refusal.
 - **Versions.** A database trigger counts `workflow_schedules.revision`: every edit, approval, pause
-  and resume makes a new version; a firing and an end do not. So a run from before an edit, or from
+  and resume makes a new version; a firing, an end and a change of model that waits for approval do
+  not. So a run from before an edit, or from
   before the owner allowed it, is refused (`schedule_changed`), and so is one that ended a schedule
   the owner has since resumed. A firing from before versions were kept has none (`unknown_version`).
 - **Races and retries.** An end and a slot take the schedule's row in turn. A slot that fires first
@@ -3703,9 +3715,9 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   providers, routes and credentials of any V2 run. A run that waits on others is routed when it is
   released, by the outline read then, so an outline that changed while it waited fails it there.
   A schedule's run of such a workflow is refused, as V1's is: its input's commit is fixed.
-- **Per-run model.** A schedule's `provider`, `model` and `thinking` (and a retry of a run that
-  had them) are kept on the run (`workflow_runs.orchestrator_provider`, `orchestrator_model`,
-  `orchestrator_thinking`) as in V1: its container may call that provider, and its orchestrator
+- **Per-run model.** A schedule's `modelGroup`, or `provider`, `model` and `thinking` (and a retry of
+  a run that had them) are kept on the run (`workflow_runs.orchestrator_model_group`,
+  `orchestrator_provider`, `orchestrator_model`, `orchestrator_thinking`) as in V1: its container may call that provider, and its orchestrator
   starts with that model and thinking, whenever it is placed.
 - **Dependencies.** A V2 run or run proposal takes `dependsOn` and `dependencyCondition` as V1's
   do (a schedule's `overlap: queue` too). Its run is `waiting_dependency` with no host: its pool
@@ -3793,7 +3805,10 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   its host to switch login (`switch_login`): the host's own agents keep theirs. A wait for a model
   group's quota (`workflow_model_waits`) stays open through `waiting_gateway`, `waiting_quota` and
   `waiting_budget`, and when the group has an eligible model again and the run is `running` with
-  its container `ready`, the orchestrator in that container gets one message to go on.
+  its container `ready`, the orchestrator in that container gets one message to go on. A project
+  finder or orchestrator on a model group is given its model when its container is ready; with none
+  eligible the run waits there (`starting` or `finding_project`, with a `model_wait` event) and that
+  agent starts within a minute of quota's return.
 - **Instructions.** A V2 run's orchestrator and workers are told what V2 does, in every step's
   message, saved workflows (Factory Task) included (`internal/workflow/v2_instructions.go`). V1's
   push rules (push the rebased commits straight to main; report the push with `landed`) are
@@ -4298,7 +4313,8 @@ the provider's models when the plan names none) and, while a matched project is 
 project finder's; and its daemon has not refused that provider (`host_provider_refusals`). A host
 that has not reported its catalog yet (a fresh devbox, before its daemon lists its providers) has
 none of them. A provider the deployment disables (`provider_plan_settings`) is not waited for: the
-start refuses it and fails the run. Host auto passes such a host over; a run on a named one waits
+start refuses it and fails the run. An agent on a model group needs a host where the group has an
+eligible model (Model groups, below). Host auto passes such a host over; a run on a named one waits
 there with a queue reason that names the host and the missing provider (or says the host has not
 reported its providers yet), and starts once the host reports it; one nobody pinned moves to a host
 that has them, as from a full host (Overflow, above). A start error that
@@ -5574,8 +5590,28 @@ new one does (saved workflows, runs in progress, `suggest`, the API, MCP and bot
 can take it. Migration `20261224T1733` did so for A Tier (`a_tier_model`, was `a_tier_models_model`)
 and S Tier (`s_tier_model`, was `frontier_models_model`). Empty groups are marked until
 models are added. Each member selects a catalog model, thinking level, login and observed quota
-pool. Unmetered entries can be saved disabled until usage is available. The finder and
-orchestrator keep their explicit models.
+pool. Unmetered entries can be saved disabled until usage is available.
+
+**The orchestrator and the project finder** start on a fixed model or a model group: **Runs on** in
+the editor, `modelGroup` (the group's token) in the definition's `orchestrator` and `project`,
+instead of `provider`, `model`, `thinking` and `serviceTier`. A schedule can give its runs'
+orchestrators a group too (Workflow schedules, above). `internal/workflow/start_models.go`:
+
+- The group is asked each time that agent starts (a start retry and a new V2 container included) for
+  its best eligible model on the run's host that the host's daemon has not refused. The answer is a
+  suggestion like a step's, charged to its quota pool, with `workflow_model_suggestions.role`
+  `orchestrator` or `project_finder`; the run page says which model each got. The agent keeps that
+  model for the whole run.
+- With nothing eligible the agent is not started and nobody is asked. A V1 run waits in its host's
+  queue, saying which models it cannot have and why, even when started by hand or at immediate
+  priority; a run that may go elsewhere goes to a host where the group has a model. A due start retry
+  waits the same way, unspent. The host is asked to switch its Claude login when that helps. The
+  wait is a `workflow_model_waits` row of the same `role`, so a long one counts toward the host's
+  quota alert. A run waiting this way is no reason to propose a devbox: a box shares the quota.
+- When a host refuses the provider the group gave, the start is retried there with another model of
+  the group, if it has one.
+- A question on a proposal is answered with the group's model for the host that answers.
+- A group an orchestrator, finder or schedule uses cannot be deleted.
 
 On step entry, each token expands to a compact recommendation; one appended note per group
 holds the reason, meter time and launch settings. Suggestions favor quota likely to go unused before
@@ -5641,7 +5677,7 @@ rankings and history through SQL (`model_groups`, `model_group_members`, `model_
   turn keeps its session's model or runs the bot's preferred one (Bots, Execution, below).
 
 Each is recorded in `workflow_model_suggestions` with no `run_id` or `step`, the ranked `host` and
-`requested_by` (`host:<name>`, `session`, `mcp:<token id>` or `bot:<bot id>`; a run's own are `run`), and holds
+`requested_by` (`host:<name>`, `session`, `mcp:<token id>`, `bot:<bot id>` or `proposal:<proposal id>`; a run's own are `run`), and holds
 back its quota pool exactly like a run's suggestion, so ask once per agent launched. It writes no
 run event, opens no model-quota wait and never queues a login switch.
 

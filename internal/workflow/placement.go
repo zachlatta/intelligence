@@ -394,7 +394,7 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	}
 	// Only a host that can run the plan's models; with none, the run queues on one of the others,
 	// saying which provider is missing, until one can.
-	needs := d.modelNeeds(d.Project.Mode == ProjectMatch && explicitRepo == "")
+	needs := d.modelNeeds(account, d.Project.Mode == ProjectMatch && explicitRepo == "")
 	capable, err := capableHosts(ctx, tx, hosts, needs)
 	if err != nil {
 		return "", err
@@ -668,6 +668,7 @@ func moverWords(ctx context.Context) string {
 // whose maker is unknown (host_named NULL) is moved once, after waiting there longer than
 // Limits.ReplaceAfter. Running runs are never moved.
 func (e *Engine) replaceQueued(ctx context.Context) error {
+	ctx = withCandidateMemo(ctx)
 	wait := e.Limits.ReplaceAfter
 	now := e.Now()
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r

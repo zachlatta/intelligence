@@ -102,9 +102,10 @@ type Spec struct {
 	WorkflowID    string     `json:"workflowId"`
 	Name          string     `json:"name"`
 	Input         string     `json:"input"`
-	Host          string     `json:"host,omitempty"`     // "" (the workflow's), auto, or a host
-	Repo          string     `json:"repo,omitempty"`     // explicit repository for a match-project workflow
-	Provider      string     `json:"provider,omitempty"` // orchestrator override, with Model
+	Host          string     `json:"host,omitempty"`       // "" (the workflow's), auto, or a host
+	Repo          string     `json:"repo,omitempty"`       // explicit repository for a match-project workflow
+	ModelGroup    string     `json:"modelGroup,omitempty"` // orchestrator override: a model group's token, instead of Provider and Model
+	Provider      string     `json:"provider,omitempty"`   // orchestrator override, with Model
 	Model         string     `json:"model,omitempty"`
 	Thinking      string     `json:"thinking,omitempty"`
 	Cron          string     `json:"cron,omitempty"`          // one cadence: cron (with timezone), every or at
@@ -129,6 +130,7 @@ type Patch struct {
 	Input         *string    `json:"input,omitempty"`
 	Host          *string    `json:"host,omitempty"`
 	Repo          *string    `json:"repo,omitempty"`
+	ModelGroup    *string    `json:"modelGroup,omitempty"` // clears provider, model and thinking, as they clear it
 	Provider      *string    `json:"provider,omitempty"`
 	Model         *string    `json:"model,omitempty"`
 	Thinking      *string    `json:"thinking,omitempty"`
@@ -145,6 +147,79 @@ type Patch struct {
 	RunsMayEnd    *bool      `json:"runsMayEnd,omitempty"`
 }
 
+// onlyModel says p changes the model its runs use and nothing else.
+func (p Patch) onlyModel() bool {
+	if p.ModelGroup == nil && p.Provider == nil && p.Model == nil && p.Thinking == nil {
+		return false
+	}
+	p.ModelGroup, p.Provider, p.Model, p.Thinking = nil, nil, nil, nil
+	return p == Patch{}
+}
+
+// Model is what a schedule's runs' orchestrators start on: a provider and model, or a model group
+// (its token); none of them is the workflow's own.
+type Model struct {
+	ModelGroup string `json:"modelGroup"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Thinking   string `json:"thinking"`
+}
+
+// Text is m in words, with the names of the model groups by token (nil: tokens as they are).
+func (m Model) Text(names map[string]string) string {
+	switch {
+	case m.ModelGroup != "" && names[m.ModelGroup] != "":
+		return "model group " + names[m.ModelGroup]
+	case m.ModelGroup != "":
+		return "model group " + m.ModelGroup
+	case m.Provider == "":
+		return "the workflow's own model"
+	case m.Thinking != "":
+		return m.Provider + " · " + m.Model + " · " + m.Thinking + " thinking"
+	}
+	return m.Provider + " · " + m.Model
+}
+
+// apply is m with what p changes. Naming a group drops the fixed model, and naming a provider or
+// model drops the group.
+func (m Model) apply(p Patch) (Model, error) {
+	fixed := false
+	for _, f := range []*string{p.Provider, p.Model, p.Thinking} {
+		fixed = fixed || f != nil && strings.TrimSpace(*f) != ""
+	}
+	if p.ModelGroup != nil {
+		m.ModelGroup = groupToken(*p.ModelGroup)
+		if m.ModelGroup != "" {
+			if fixed {
+				return m, bad("give a modelGroup or a provider, model and thinking, not both")
+			}
+			return Model{ModelGroup: m.ModelGroup}, nil
+		}
+	}
+	if fixed {
+		m.ModelGroup = ""
+	}
+	for dst, v := range map[*string]*string{&m.Provider: p.Provider, &m.Model: p.Model, &m.Thinking: p.Thinking} {
+		if v != nil {
+			*dst = strings.TrimSpace(*v)
+		}
+	}
+	return m, nil
+}
+
+// groupToken is the token s names a model group by, written alone or as {{token}}.
+func groupToken(s string) string {
+	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "{{"), "}}"))
+}
+
+// ModelChange is a change of only the model that a host key asked for on an approved schedule, which
+// fires on with its approved model until a browser approves the change.
+type ModelChange struct {
+	Model
+	By string    `json:"by"`
+	At time.Time `json:"at"`
+}
+
 // Schedule is a workflow_schedules row; exactly one of Cron, EverySeconds and RunAt is set.
 type Schedule struct {
 	ID             string     `json:"id"`
@@ -154,6 +229,7 @@ type Schedule struct {
 	Input          string     `json:"input"`
 	Host           string     `json:"host"`
 	Repo           string     `json:"repo"`
+	ModelGroup     string     `json:"modelGroup"`
 	Provider       string     `json:"provider"`
 	Model          string     `json:"model"`
 	Thinking       string     `json:"thinking"`
@@ -182,19 +258,38 @@ type Schedule struct {
 	UpdatedAt      time.Time  `json:"updatedAt"`
 	RunsMayEnd     bool       `json:"runsMayEnd"`
 	Revision       int        `json:"revision"` // counted by the database (workflow_schedules_count_revision)
+	// PendingModel is a change of its model waiting for approval while it fires on without it.
+	PendingModel *ModelChange `json:"pendingModel"`
 }
+
+func (s Schedule) Uses() Model { return Model{s.ModelGroup, s.Provider, s.Model, s.Thinking} }
+
+func (s *Schedule) use(m Model) {
+	s.ModelGroup, s.Provider, s.Model, s.Thinking = m.ModelGroup, m.Provider, m.Model, m.Thinking
+}
+
+// NeedsApproval: a host key made or changed s and no browser has approved it since: it fires nothing,
+// or (PendingModel) fires on as it was approved.
+func (s Schedule) NeedsApproval() bool {
+	return s.Status == StatusPendingApproval || s.Status == StatusPaused && s.ApprovedAt == nil || s.PendingModel != nil
+}
+
+// Version names s as it is read now, for an approval of it (ApproveSeen): updated_at in microseconds.
+func (s Schedule) Version() string { return strconv.FormatInt(s.UpdatedAt.UnixMicro(), 10) }
 
 const scheduleColumns = `id::text, account_id, workflow_id::text, name, input, host, repo, orchestrator_provider, orchestrator_model,
 	orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, queue_priority, catch_up_seconds, max_runs, expires_at, status,
 	next_fire_at, fired_count, last_fired_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at,
-	approved_by, source, created_at, updated_at, runs_may_end, revision`
+	approved_by, source, created_at, updated_at, runs_may_end, revision,
+	orchestrator_model_group, pending_model`
 
 func scanSchedule(row pgx.Row) (Schedule, error) {
 	var s Schedule
 	err := row.Scan(&s.ID, &s.Account, &s.WorkflowID, &s.Name, &s.Input, &s.Host, &s.Repo, &s.Provider, &s.Model,
 		&s.Thinking, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt, &s.Overlap, &s.QueuePriority, &s.CatchUpSeconds, &s.MaxRuns, &s.ExpiresAt,
 		&s.Status, &s.NextFireAt, &s.FiredCount, &s.LastFiredAt, &s.PausedAt, &s.EndedAt, &s.EndReason, &s.CreatedBy,
-		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt, &s.RunsMayEnd, &s.Revision)
+		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt, &s.RunsMayEnd, &s.Revision,
+		&s.ModelGroup, &s.PendingModel)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}
@@ -435,6 +530,14 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 	if sc.Thinking != "" && sc.Provider == "" {
 		return bad("thinking needs an orchestrator provider and model")
 	}
+	if sc.ModelGroup != "" {
+		if sc.Provider != "" {
+			return bad("give a modelGroup or a provider, model and thinking, not both")
+		}
+		if err := workflow.CheckModelGroup(ctx, q, account, "schedule", sc.ModelGroup); err != nil {
+			return bad("%v", err)
+		}
+	}
 	switch sc.Overlap {
 	case "":
 		sc.Overlap = OverlapSkip
@@ -506,6 +609,7 @@ func activate(sc *Schedule, now time.Time) {
 }
 
 func end(sc *Schedule, now time.Time, reason string) {
+	sc.PendingModel = nil
 	sc.Status, sc.NextFireAt, sc.EndReason = StatusEnded, nil, reason
 	sc.EndedAt = &now
 }
@@ -516,7 +620,7 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 	now := s.now()
 	sc := Schedule{
 		WorkflowID: strings.TrimSpace(spec.WorkflowID), Name: spec.Name, Input: spec.Input, Host: spec.Host, Repo: spec.Repo,
-		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, Cron: strings.TrimSpace(spec.Cron),
+		ModelGroup: groupToken(spec.ModelGroup), Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, Cron: strings.TrimSpace(spec.Cron),
 		Timezone: strings.TrimSpace(spec.Timezone), RunAt: spec.At, Overlap: strings.TrimSpace(spec.Overlap),
 		QueuePriority:  strings.TrimSpace(spec.QueuePriority),
 		CatchUpSeconds: int(DefaultCatchUp / time.Second), MaxRuns: spec.MaxRuns, ExpiresAt: spec.ExpiresAt,
@@ -561,12 +665,12 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, host, repo, orchestrator_provider,
 			orchestrator_model, orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, queue_priority, catch_up_seconds, max_runs, expires_at,
-			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at, runs_may_end)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $24, $25, $26, $27, $28, $28, $29)
+			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at, runs_may_end, orchestrator_model_group)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $24, $25, $26, $27, $28, $28, $29, $30)
 			RETURNING id::text`,
 			account, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
 			sc.EverySeconds, sc.RunAt, sc.Overlap, sc.QueuePriority, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt, sc.PausedAt,
-			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now, sc.RunsMayEnd).Scan(&id); err != nil {
+			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now, sc.RunsMayEnd, sc.ModelGroup).Scan(&id); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -600,12 +704,13 @@ func save(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
 		orchestrator_provider = $7, orchestrator_model = $8, orchestrator_thinking = $9, cron = $10, timezone = $11, every_seconds = $12,
 		run_at = $13, overlap = $14, queue_priority = $15, catch_up_seconds = $16, max_runs = $17, expires_at = $18, status = $19, next_fire_at = $20,
 		paused_at = $21, ended_at = $22, end_reason = $23, updated_by = $24, approved_at = $25, approved_by = $26, source = $27,
-		fired_count = $28, last_fired_at = $29, updated_at = $30, runs_may_end = $31
+		fired_count = $28, last_fired_at = $29, updated_at = $30, runs_may_end = $31,
+		orchestrator_model_group = $32, pending_model = $33
 		WHERE id = $1`,
 		sc.ID, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
 		sc.EverySeconds, sc.RunAt, sc.Overlap, sc.QueuePriority, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt,
 		sc.PausedAt, sc.EndedAt, sc.EndReason, sc.UpdatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, sc.FiredCount,
-		sc.LastFiredAt, now, sc.RunsMayEnd)
+		sc.LastFiredAt, now, sc.RunsMayEnd, sc.ModelGroup, sc.PendingModel)
 	return err
 }
 
@@ -625,7 +730,9 @@ func (s *Service) change(ctx context.Context, account int64, id string, fn func(
 }
 
 // Update applies p. A browser's change keeps the schedule's status (an active one's next slot
-// is worked out again); a host key's sends it back for approval.
+// is worked out again); a host key's sends it back for approval, firing nothing until then. But a
+// host key's change of only the model, on a schedule that was approved, waits beside it
+// (PendingModel) while it fires on as approved, so a change of model misses no slot.
 func (s *Service) Update(ctx context.Context, account int64, actor Actor, id string, p Patch) error {
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		before := *sc
@@ -639,9 +746,23 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		set(&sc.Input, p.Input)
 		set(&sc.Host, p.Host)
 		set(&sc.Repo, p.Repo)
-		set(&sc.Provider, p.Provider)
-		set(&sc.Model, p.Model)
-		set(&sc.Thinking, p.Thinking)
+		approved := sc.ApprovedAt != nil && (sc.Status == StatusActive || sc.Status == StatusPaused)
+		if !actor.Browser && approved && p.onlyModel() {
+			return s.askModel(ctx, tx, account, actor, sc, p, now)
+		}
+		if sc.PendingModel != nil && !actor.Browser {
+			// All of it waits for approval now, the model asked for before too.
+			sc.use(sc.PendingModel.Model)
+			sc.PendingModel = nil
+		}
+		uses, err := sc.Uses().apply(p)
+		if err != nil {
+			return err
+		}
+		if uses != sc.Uses() {
+			sc.PendingModel = nil // the owner chose a model since
+		}
+		sc.use(uses)
 		set(&sc.Overlap, p.Overlap)
 		set(&sc.QueuePriority, p.QueuePriority)
 		set(&sc.Source, p.Source)
@@ -725,11 +846,55 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 	})
 }
 
+// askModel keeps the model p asks for as sc's change waiting for approval; one back to what sc uses
+// already ends the wait.
+func (s *Service) askModel(ctx context.Context, tx pgx.Tx, account int64, actor Actor, sc *Schedule, p Patch, now time.Time) error {
+	before := sc.PendingModel
+	base := sc.Uses()
+	if before != nil {
+		base = before.Model
+	}
+	want, err := base.apply(p)
+	if err != nil {
+		return err
+	}
+	changed := *sc
+	changed.use(want)
+	if err := s.check(ctx, tx, account, &changed, now); err != nil {
+		return err
+	}
+	want = changed.Uses()
+	sc.PendingModel = nil
+	if want != sc.Uses() {
+		sc.PendingModel = &ModelChange{Model: want, By: actor.label(), At: now.Truncate(time.Microsecond)} // as updated_at keeps it
+	}
+	return s.auditModel(ctx, tx, *sc, "workflow_schedule.ask_model", sc.Uses(), want, now)
+}
+
+func (s *Service) auditModel(ctx context.Context, tx pgx.Tx, sc Schedule, action string, from, to Model, now time.Time) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(sc.Account), Action: action, ObjectType: "workflow_schedule", ObjectID: sc.ID,
+		Summary: map[string]any{"name": sc.Name, "before": from.Text(nil), "after": to.Text(nil)},
+	})
+}
+
+// KeepModel drops the change of model waiting for approval: the schedule stays as approved. Anyone may.
+func (s *Service) KeepModel(ctx context.Context, account int64, actor Actor, id string) error {
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
+		if sc.PendingModel == nil {
+			return nil
+		}
+		asked := sc.PendingModel.Model
+		sc.PendingModel, sc.UpdatedBy = nil, actor.label()
+		return s.auditModel(ctx, tx, *sc, "workflow_schedule.keep_model", asked, sc.Uses(), now)
+	})
+}
+
 // auditState is what of sc its audit rows show. Its input and source are only ever named.
 func auditState(sc Schedule) map[string]any {
 	return map[string]any{
 		"name": sc.Name, "workflow_id": sc.WorkflowID, "status": sc.Status, "cadence": sc.Cadence(), "host": sc.Host, "repo": sc.Repo,
-		"provider": sc.Provider, "model": sc.Model, "thinking": sc.Thinking, "overlap": sc.Overlap, "queue_priority": sc.QueuePriority,
+		"model_group": sc.ModelGroup, "provider": sc.Provider, "model": sc.Model, "thinking": sc.Thinking, "overlap": sc.Overlap, "queue_priority": sc.QueuePriority,
 		"catch_up_seconds": sc.CatchUpSeconds, "max_runs": sc.MaxRuns, "expires_at": sc.ExpiresAt, "runs_may_end": sc.RunsMayEnd,
 	}
 }
@@ -806,7 +971,9 @@ func (s *Service) Approve(ctx context.Context, account int64, actor Actor, id st
 
 // ApproveSeen approves the schedule only as the approver saw it: seen is the updated_at of the
 // version they read. A schedule changed since (an agent's host key edited it, say) is refused
-// (412, Stale), so a click on an old view never approves what the approver did not read.
+// (412, Stale), so a click on an old view never approves what the approver did not read. A change of
+// model waits on a schedule that goes on firing, which moves updated_at: it is refused only when
+// the change was asked for since.
 func (s *Service) ApproveSeen(ctx context.Context, account int64, actor Actor, id string, seen time.Time) error {
 	return s.approve(ctx, account, actor, id, &seen)
 }
@@ -816,10 +983,23 @@ func (s *Service) approve(ctx context.Context, account int64, actor Actor, id st
 		return forbidden("only a signed-in browser approves a schedule")
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		if seen != nil && !sc.UpdatedAt.Equal(*seen) {
+		if seen != nil && !sc.UpdatedAt.Equal(*seen) && (sc.PendingModel == nil || sc.PendingModel.At.After(*seen)) {
 			return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
 		}
 		beforeStatus := sc.Status
+		if sc.PendingModel != nil {
+			// Checked again: its group may be gone since.
+			from := sc.Uses()
+			sc.use(sc.PendingModel.Model)
+			sc.PendingModel, sc.UpdatedBy = nil, actor.label()
+			if sc.ModelGroup != "" {
+				if err := workflow.CheckModelGroup(ctx, tx, account, "schedule", sc.ModelGroup); err != nil {
+					return conflict("%v", err)
+				}
+			}
+			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+			return s.auditModel(ctx, tx, *sc, "workflow_schedule.approve_model", from, sc.Uses(), now)
+		}
 		if sc.Status != StatusPendingApproval {
 			// A paused one (a host made it paused, or paused it while it waited) stays paused.
 			if sc.ApprovedAt == nil {
@@ -977,7 +1157,7 @@ func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now t
 		run, startErr = s.Engine.StartScheduledRunTx(spCtx, sp, sc.Account, workflow.ScheduledRun{
 			ScheduleID: sc.ID, QueuePriority: sc.QueuePriority, WorkflowID: sc.WorkflowID, Title: sc.Name, Host: sc.Host, Repo: sc.Repo,
 			Input:     func(v2 bool) string { return runInput(sc, slot, kind, v2) },
-			Override:  workflow.OrchestratorOverride{Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
+			Override:  workflow.OrchestratorOverride{Group: sc.ModelGroup, Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
 			DependsOn: deps, RequestedAt: slot,
 		})
 		return startErr

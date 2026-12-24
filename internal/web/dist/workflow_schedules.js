@@ -24,23 +24,48 @@
     return res;
   }
   var base = "/api/workflow-schedules/";
-  async function act(action, id) {
+  async function act(action, id, version = "") {
     const path = base + encodeURIComponent(id);
     if (action === "delete") {
       await api("DELETE", path);
       return "";
     }
-    const res = await api("POST", path + "/" + action, {});
+    const res = await api("POST", path + "/" + action, version ? { version } : {});
     if (action === "run") {
       const { runId } = await res.json();
       return runId ?? "";
     }
     return "";
   }
+  async function approveModels(button) {
+    const waiting = [...document.querySelectorAll("#model-changes button[data-ws-action=approve]")];
+    button.disabled = true;
+    const failed = [];
+    for (const [i, b] of waiting.entries()) {
+      say(`Approving ${i + 1} of ${waiting.length}…`);
+      try {
+        await act("approve", b.dataset.schedule ?? "", b.dataset.version);
+        b.closest("tr")?.remove();
+      } catch (err) {
+        failed.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (!failed.length) {
+      location.reload();
+      return;
+    }
+    button.disabled = false;
+    say(`${failed.length} of ${waiting.length} not approved: ${failed.join("; ")}`, true);
+  }
   document.addEventListener("click", async (e) => {
     const target = e.target;
     if (!(target instanceof Element))
       return;
+    const all = target.closest("button[data-ws-approve-models]");
+    if (all) {
+      approveModels(all);
+      return;
+    }
     const b = target.closest("button[data-ws-action]");
     if (!b)
       return;
@@ -53,7 +78,7 @@
     });
     say("Sending…");
     try {
-      const run = await act(action, b.dataset.schedule ?? "");
+      const run = await act(action, b.dataset.schedule ?? "", b.dataset.version);
       if (run)
         location.href = "/workflow-runs/" + run;
       else if (action === "delete" && document.querySelector("main[data-page=wfschedule]"))
@@ -87,9 +112,7 @@
       input: form.elements.namedItem("input")?.value ?? "",
       host: field(form, "host"),
       repo: field(form, "repo"),
-      provider: field(form, "provider"),
-      model: field(form, "model"),
-      thinking: field(form, "thinking"),
+      ...field(form, "modelGroup") ? { modelGroup: field(form, "modelGroup"), provider: "", model: "", thinking: "" } : { modelGroup: "", provider: field(form, "provider"), model: field(form, "model"), thinking: field(form, "thinking") },
       overlap: field(form, "overlap") || "skip",
       queuePriority: field(form, "queuePriority") || "scheduled"
     };
@@ -121,7 +144,7 @@
     else if (patch)
       body.expiresAt = "";
     if (!patch) {
-      for (const k of ["host", "repo", "provider", "model", "thinking"])
+      for (const k of ["host", "repo", "modelGroup", "provider", "model", "thinking"])
         if (body[k] === "")
           delete body[k];
     }
@@ -133,7 +156,11 @@
       form.querySelectorAll("[data-cadence]").forEach((el) => {
         el.hidden = el.dataset.cadence !== kind;
       });
+      const fixed = form.querySelector("[data-fixed-model]");
+      if (fixed)
+        fixed.hidden = field(form, "modelGroup") !== "";
     };
+    form.querySelector("[name=modelGroup]")?.addEventListener("change", show);
     form.querySelectorAll("[name=cadence]").forEach((r) => r.addEventListener("change", show));
     show();
     form.querySelectorAll("input[data-utc]").forEach((el) => {

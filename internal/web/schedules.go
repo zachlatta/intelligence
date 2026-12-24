@@ -87,7 +87,7 @@ func schedulesPage(cfg Config, v viewer) http.HandlerFunc {
 			groups = append(groups, g)
 		}
 		renderSchedules(w, "schedules", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Hosts": groups,
-			"Count": len(list), "CommandSQL": scheduleCommandSQL, "WorkflowSchedules": workflowSchedules, "Pending": pending})
+			"Count": len(list), "CommandSQL": scheduleCommandSQL, "WorkflowSchedules": workflowSchedules, "Pending": pending, "WaitingModels": waitingModels(workflowSchedules)})
 	}
 }
 

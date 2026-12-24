@@ -53,16 +53,21 @@ func suggestPollCommand(runID, token string, exclude []string) string {
 	return cmd
 }
 
-// openModelWait records that r is waiting for an eligible model in group/token (honoring exclude)
-// and marks its activity as waiting on "model quota". Repeated polls keep the original since timestamp.
-func (e *Engine) openModelWait(ctx context.Context, tx pgx.Tx, r run, step int, groupID, token string, exclude []string) error {
+// openModelWaitFor records that r is waiting for an eligible model in group/token (honoring exclude),
+// for its agent of role or, with none, for a step's worker, and marks its activity as waiting on
+// "model quota". Repeated polls keep the original since timestamp.
+func (e *Engine) openModelWaitFor(ctx context.Context, tx pgx.Tx, r run, step int, role, groupID, token string, exclude []string) error {
 	now := e.Now()
 	exclude = cleanExclude(exclude)
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_model_waits (account_id, run_id, host, step, group_id, token, exclude, since, last_checked_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_model_waits (account_id, run_id, host, step, group_id, token, exclude, since, last_checked_at, role)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
 		ON CONFLICT (run_id) WHERE resolved_at IS NULL
-		DO UPDATE SET step = EXCLUDED.step, group_id = EXCLUDED.group_id, token = EXCLUDED.token, exclude = EXCLUDED.exclude, last_checked_at = EXCLUDED.last_checked_at`,
-		r.Account, r.ID, r.Host, step, groupID, token, exclude, now); err != nil {
+		DO UPDATE SET host = EXCLUDED.host, role = EXCLUDED.role, step = EXCLUDED.step, group_id = EXCLUDED.group_id, token = EXCLUDED.token, exclude = EXCLUDED.exclude, last_checked_at = EXCLUDED.last_checked_at`,
+		r.Account, r.ID, r.Host, step, groupID, token, exclude, now, role); err != nil {
+		return err
+	}
+	if role != "" { // no agent of its own has started: its queue reason says what it waits for
+		_, err := tx.Exec(ctx, "UPDATE workflow_runs SET activity_waiting_on = $2 WHERE id = $1", r.ID, ModelQuotaWaitingOn)
 		return err
 	}
 	// Set from the stored status, not r: callers such as fillModels at run start hold a run
@@ -99,7 +104,7 @@ func hasOpenModelWait(ctx context.Context, tx pgx.Tx, runID string) (bool, error
 // an active model-availability block (an open workflow_model_waits row, or a failed model suggestion
 // on the current step with no subsequent successful suggestion from that group).
 func blockedModelToken(ctx context.Context, tx pgx.Tx, r run) (groupID, token string, exclude []string, ok bool, err error) {
-	err = tx.QueryRow(ctx, `SELECT group_id::text, token, exclude FROM workflow_model_waits WHERE run_id = $1 AND resolved_at IS NULL`, r.ID).Scan(&groupID, &token, &exclude)
+	err = tx.QueryRow(ctx, `SELECT group_id::text, token, exclude FROM workflow_model_waits WHERE run_id = $1 AND role = '' AND resolved_at IS NULL`, r.ID).Scan(&groupID, &token, &exclude)
 	if err == nil {
 		return groupID, token, cleanExclude(exclude), true, nil
 	}
@@ -111,10 +116,10 @@ func blockedModelToken(ctx context.Context, tx pgx.Tx, r run) (groupID, token st
 		            WHEN jsonb_typeof(s.snapshot->'excluded') = 'array' THEN ARRAY(SELECT jsonb_array_elements_text(s.snapshot->'excluded'))
 		            ELSE '{}'::text[] END
 		FROM workflow_model_suggestions s
-		WHERE s.run_id = $1 AND s.step = $2 AND s.provider IS NULL
+		WHERE s.run_id = $1 AND s.step = $2 AND s.role = '' AND s.provider IS NULL
 		  AND NOT EXISTS (
 		      SELECT 1 FROM workflow_model_suggestions ok
-		      WHERE ok.run_id = s.run_id AND ok.step = s.step AND ok.group_id = s.group_id
+		      WHERE ok.run_id = s.run_id AND ok.step = s.step AND ok.group_id = s.group_id AND ok.role = ''
 		        AND ok.provider IS NOT NULL AND ok.created_at >= s.created_at
 		  )
 		ORDER BY s.created_at DESC LIMIT 1`, r.ID, r.Step).Scan(&groupID, &token, &exclude)
@@ -170,8 +175,12 @@ func (e *Engine) ReconcileModelWaits(ctx context.Context) error {
 		SET resolved_at = $1, resolved_reason = 'finished'
 		FROM workflow_runs r
 		WHERE r.id = w.run_id AND w.resolved_at IS NULL
-		  AND r.status NOT IN ('running', 'waiting', 'stalled', $2, $3, $4)`, e.Now(), WaitingGateway, WaitingQuota, WaitingBudget); err != nil {
+		  AND CASE WHEN w.role = '' THEN r.status NOT IN ('running', 'waiting', 'stalled', $2, $3, $4)
+		      ELSE r.status NOT IN ('queued', 'finding_project', 'starting') END`, e.Now(), WaitingGateway, WaitingQuota, WaitingBudget); err != nil {
 		failures = append(failures, fmt.Errorf("cleanup model waits: %w", err))
+	}
+	if err := e.startWaitingContainers(ctx); err != nil {
+		failures = append(failures, err)
 	}
 	if err := e.resumeModelWaits(ctx); err != nil {
 		failures = append(failures, err)
@@ -189,7 +198,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT w.run_id::text
 		FROM workflow_model_waits w
 		JOIN workflow_runs r ON r.id = w.run_id
-		WHERE w.resolved_at IS NULL
+		WHERE w.resolved_at IS NULL AND w.role = ''
 		  AND (r.runtime = 'paseo' OR (r.runtime = 'container' AND EXISTS (
 		      SELECT 1 FROM run_containers rc WHERE rc.run_id = r.id AND rc.host = r.host AND rc.phase = 'ready')))
 		  AND r.status = 'running'
@@ -219,7 +228,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 			}
 			var groupID, token string
 			var exclude []string
-			err = tx.QueryRow(ctx, `SELECT group_id::text, token, exclude FROM workflow_model_waits WHERE run_id = $1 AND resolved_at IS NULL`, r.ID).Scan(&groupID, &token, &exclude)
+			err = tx.QueryRow(ctx, `SELECT group_id::text, token, exclude FROM workflow_model_waits WHERE run_id = $1 AND role = '' AND resolved_at IS NULL`, r.ID).Scan(&groupID, &token, &exclude)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -432,7 +441,7 @@ func (e *Engine) reconcileModelQuotaAlerts(ctx context.Context) error {
 			      JOIN workflow_runs r ON r.id = w.run_id
 			      WHERE w.account_id = a.account_id AND w.host = a.host
 			        AND w.resolved_at IS NULL
-			        AND r.status IN ('running', 'waiting', 'stalled')
+			        AND (r.status IN ('running', 'waiting', 'stalled') OR w.role <> '' AND r.status IN ('queued', 'finding_project', 'starting'))
 			  )`, now); err != nil {
 			return err
 		}
@@ -441,7 +450,8 @@ func (e *Engine) reconcileModelQuotaAlerts(ctx context.Context) error {
 				SELECT w.account_id, w.host, w.run_id, w.token, w.since
 				FROM workflow_model_waits w
 				JOIN workflow_runs r ON r.id = w.run_id
-				WHERE w.resolved_at IS NULL AND r.status IN ('running', 'waiting', 'stalled')
+				WHERE w.resolved_at IS NULL
+				  AND (r.status IN ('running', 'waiting', 'stalled') OR w.role <> '' AND r.status IN ('queued', 'finding_project', 'starting'))
 			), grouped AS (
 				SELECT account_id, host,
 				       min(since) AS since,

@@ -205,3 +205,27 @@ func TestScheduleCLIUpdateTakesAZoneAloneAndSaysWhatItDid(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduleCLIAsksForAModelGroup(t *testing.T) {
+	t.Parallel()
+	srv, calls, getenv := scheduleCLIServer(t)
+	const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	run := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if code := ScheduleCLI(context.Background(), append([]string{"update", id}, args...), getenv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, errBuf.String())
+		}
+		return out.String()
+	}
+	if out := run("--model-group", "everyday_model"); !strings.Contains(out, "keeps firing with its current model") {
+		t.Errorf("a change of only the model says %q", out)
+	}
+	if out := run("--model-group", "everyday_model", "--overlap", "queue"); strings.Contains(out, "keeps firing") {
+		t.Errorf("a change of more than the model says %q", out)
+	}
+	cs := calls()
+	if len(cs) != 2 || cs[0].method != http.MethodPut || cs[0].body["modelGroup"] != "everyday_model" || len(cs[0].body) != 1 {
+		t.Fatalf("calls %+v", cs)
+	}
+}

@@ -156,11 +156,11 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason,
 		created_at, updated_at, repo, requested_repo, project_selected, queued_at_creation, requested_at, answer_expected, priority, host_chosen,
-		host_auto, runtime, repo_url, orchestrator_provider, orchestrator_model, orchestrator_thinking)
-		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) RETURNING id::text`,
+		host_auto, runtime, repo_url, orchestrator_provider, orchestrator_model, orchestrator_thinking, orchestrator_model_group)
+		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING id::text`,
 		account, workflowID, version, title, summary, input, status, now, repo, explicitRepo, selected, !waits, requestedAt, answerExpected,
 		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer, repoURLColumn(repo),
-		ov.Provider, ov.Model, ov.Thinking).Scan(&id); err != nil {
+		ov.Provider, ov.Model, ov.Thinking, ov.Group).Scan(&id); err != nil {
 		return "", err
 	}
 	if waits {
@@ -670,10 +670,7 @@ func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, 
 		}
 		// The project finder when the run has no repository yet; else (or after the finder chose
 		// one, or when the run was placed again) the orchestrator.
-		if !r.ProjectSelected {
-			return e.startFinder(ctx, tx, r)
-		}
-		return e.startOrchestrator(ctx, tx, r, r.Repo)
+		return e.startInContainer(ctx, tx, r)
 	case hostclient.CreateAgentKind:
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET project_agent_id = $2, pending_command = NULL, error = '', updated_at = $3 WHERE id = $1`,
 			r.ID, res.AgentID, at); err != nil {
@@ -732,7 +729,7 @@ func (e *Engine) containerProject(ctx context.Context, tx pgx.Tx, r run, choice 
 		if err := e.archiveFinder(ctx, tx, r); err != nil {
 			return "", err
 		}
-		if err := e.startOrchestrator(ctx, tx, r, ""); err != nil {
+		if err := e.startInContainer(ctx, tx, r); err != nil {
 			return "", err
 		}
 		return "Project selected: none. The orchestrator starts in this container. Stop now: end your turn.", nil

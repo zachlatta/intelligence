@@ -29,6 +29,42 @@ type wsRow struct {
 	FiredCount                                                                                     int
 	RunsMayEnd                                                                                     bool
 	Live, Started, Skipped, Missed, Refused                                                        int64
+	Uses                                                                                           schedule.Model
+	PendingModel                                                                                   *schedule.ModelChange
+	UpdatedAt                                                                                      time.Time
+	ModelNow, ModelAsked                                                                           string // Uses and PendingModel, in words
+}
+
+// Version is what an approval of it as shown names (scheduleVersion).
+func (r wsRow) Version() string { return scheduleVersion(r.UpdatedAt) }
+
+// waitingModels are the schedules of rows with a change of model waiting for approval.
+func waitingModels(rows []wsRow) []wsRow {
+	var out []wsRow
+	for _, r := range rows {
+		if r.PendingModel != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// modelGroupNames are the names of the account's model groups by their tokens.
+func modelGroupNames(groups []namedOption) map[string]string {
+	names := map[string]string{}
+	for _, g := range groups {
+		names[g.ID] = g.Name
+	}
+	return names
+}
+
+// readModelGroups are the account's model groups: each one's token and name.
+func readModelGroups(ctx context.Context, p *pgxpool.Pool) ([]namedOption, error) {
+	rows, err := p.Query(ctx, "SELECT token, name FROM model_groups WHERE deleted_at IS NULL ORDER BY lower(name), id")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[namedOption])
 }
 
 // Cadence is when it runs, in words.
@@ -37,19 +73,36 @@ func (r wsRow) Cadence() string { return schedule.CadenceText(r.Cron, r.EverySec
 func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error) {
 	rows, err := p.Query(ctx, `SELECT id::text, name, status, workflow_id::text, workflow_name, cron, timezone, every_seconds, run_at,
 		host, repo, overlap, queue_priority, next_fire_at, last_fired_at, fired_count, coalesce(last_outcome, ''), coalesce(last_run_id::text, ''),
-		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason, approved_at, runs_may_end
+		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason, approved_at, runs_may_end,
+		orchestrator_model_group, orchestrator_provider, orchestrator_model, orchestrator_thinking, pending_model, updated_at
 		FROM workflow_schedule_status
 		ORDER BY CASE WHEN status = 'pending_approval' OR approved_at IS NULL AND status = 'paused' THEN 0 ELSE CASE status WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END END, next_fire_at NULLS LAST, name`)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (wsRow, error) {
+	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (wsRow, error) {
 		var s wsRow
 		err := r.Scan(&s.ID, &s.Name, &s.Status, &s.WorkflowID, &s.WorkflowName, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt,
 			&s.Host, &s.Repo, &s.Overlap, &s.QueuePriority, &s.NextFireAt, &s.LastFiredAt, &s.FiredCount, &s.LastOutcome, &s.LastRunID,
-			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason, &s.ApprovedAt, &s.RunsMayEnd)
+			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason, &s.ApprovedAt, &s.RunsMayEnd,
+			&s.Uses.ModelGroup, &s.Uses.Provider, &s.Uses.Model, &s.Uses.Thinking, &s.PendingModel, &s.UpdatedAt)
 		return s, err
 	})
+	if err != nil {
+		return nil, err
+	}
+	groups, err := readModelGroups(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	names := modelGroupNames(groups)
+	for i := range list {
+		list[i].ModelNow = list[i].Uses.Text(names)
+		if list[i].PendingModel != nil {
+			list[i].ModelAsked = list[i].PendingModel.Text(names)
+		}
+	}
+	return list, nil
 }
 
 // wsFiring is one row of a schedule's firing history.
@@ -93,32 +146,32 @@ func readEndRequests(ctx context.Context, p *pgxpool.Pool, id string) ([]wsEndRe
 
 type namedOption struct{ ID, Name string }
 
-// scheduleChoices are what a schedule form offers: the account's workflows, hosts (no
+// scheduleChoices are what a schedule form offers: the account's workflows, model groups, hosts (no
 // burst devbox: a schedule may not use one) and repositories.
-func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows []namedOption, hosts, repos []string, err error) {
+func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows, groups []namedOption, hosts, repos []string, err error) {
 	rows, err := p.Query(ctx, "SELECT id::text, name FROM workflows WHERE deleted_at IS NULL ORDER BY lower(name), id")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	if workflows, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (namedOption, error) {
-		var o namedOption
-		return o, r.Scan(&o.ID, &o.Name)
-	}); err != nil {
-		return nil, nil, nil, err
+	if workflows, err = pgx.CollectRows(rows, pgx.RowToStructByPos[namedOption]); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if groups, err = readModelGroups(ctx, p); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	rows, err = p.Query(ctx, "SELECT name FROM host_status WHERE NOT archived AND NOT ephemeral ORDER BY name")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if hosts, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	rows, err = p.Query(ctx, "SELECT DISTINCT directory FROM host_repositories ORDER BY directory")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	repos, err = pgx.CollectRows(rows, pgx.RowTo[string])
-	return workflows, hosts, repos, err
+	return workflows, groups, hosts, repos, err
 }
 
 // runScheduleRef is the schedule that started a run, for its page.
@@ -162,7 +215,7 @@ func workflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		workflows, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
+		workflows, groups, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -173,19 +226,25 @@ func workflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
 				workflowName = o.Name
 			}
 		}
-		renderSchedules(w, "wfschedule", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "S": s, "WorkflowName": workflowName,
+		names := modelGroupNames(groups)
+		asked := ""
+		if s.PendingModel != nil {
+			asked = s.PendingModel.Text(names)
+		}
+		renderSchedules(w, "wfschedule", map[string]any{"Groups": groups, "ModelNow": s.Uses().Text(names), "ModelAsked": asked,
+			"Version": cfg.Version, "Now": cfg.Now(), "S": s, "WorkflowName": workflowName,
 			"Firings": firings, "EndRequests": endRequests, "Workflows": workflows, "Hosts": hosts, "Repos": repos, "Dictation": dictationPath(cfg)})
 	}
 }
 
 func newWorkflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		workflows, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
+		workflows, groups, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		renderSchedules(w, "newwfschedule", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": workflows,
+		renderSchedules(w, "newwfschedule", map[string]any{"Groups": groups, "Version": cfg.Version, "Now": cfg.Now(), "Workflows": workflows,
 			"Hosts": hosts, "Repos": repos, "Chosen": r.URL.Query().Get("workflow"), "Dictation": dictationPath(cfg)})
 	}
 }

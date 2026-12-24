@@ -65,4 +65,30 @@ describe("workflows_editor.ts", () => {
     expect(pdwOpts()).toContain('<option value="" selected>Default (as PDW settings say)</option>');
     expect(pdwOpts("read").match(/ selected/g)).toHaveLength(1);
   });
+
+  test("agent model choice", () => {
+    const helpers = editorSlice("const escMap", "const vars =") + "\n" + editorSlice("const opts =", "const tierSelect");
+    const { agentModel, setAgentModel, agentModelSelect } = runScript(helpers + "\n" + editorSlice("function agentModel(", "const KIND"), {}, [
+      "agentModel",
+      "setAgentModel",
+      "agentModelSelect",
+    ]) as {
+      agentModel: (o: object, groups: object[]) => string;
+      setAgentModel: (o: object, token: string) => void;
+      agentModelSelect: (o: object, pre: string, groups: object[]) => string;
+    };
+    const groups = [{ name: "Frontier <best>", token: "frontier_model" }];
+    const agent = { provider: "codex", model: "sol", thinking: "high", serviceTier: "priority", instructions: "Run it." };
+    expect(agentModel(agent, groups)).toBe("codex · sol · high · priority");
+    expect(agentModelSelect(agent, "o", groups)).toContain('<option value="" selected>A fixed model</option>');
+
+    // One replaces the other, and the instructions stay.
+    setAgentModel(agent, "frontier_model");
+    expect(agent as object).toEqual({ modelGroup: "frontier_model", provider: "", instructions: "Run it." });
+    expect(agentModel(agent, groups)).toBe("model group Frontier <best>");
+    expect(agentModelSelect(agent, "o", groups)).toContain('<option value="frontier_model" selected>Model group: Frontier &lt;best&gt;</option>');
+    expect(agentModelSelect(agent, "o", [])).toContain("no such group");
+    setAgentModel(agent, "");
+    expect(agent as object).toEqual({ provider: "claude", instructions: "Run it." });
+  });
 });
