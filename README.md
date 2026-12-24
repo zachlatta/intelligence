@@ -215,8 +215,11 @@ The hierarchy is hosts > workspaces > agents:
   a minute per account, with as much again for callers who are not signed in, so failed sign-ins never
   hide what an account's own callers were refused; the next row says how many were left out
   (`left_out_before`). A refusal of a caller nobody could name is on no account's log, except a failed
-  sign-in to an existing account. A command sent to a host is recorded with who sent it, its kind and
-  the ids it acts on (`host.command`), never what it says.
+  sign-in to an existing account. Some refusals are not recorded: a bad key on the host stream, a
+  wrong secret when a joining host collects its key, a credential that a bot's, the owner rules' or an
+  approval link's route does not take, a sign-out from another site, and what a host with a good key
+  is refused on a run's moves, answers and secrets. A command sent to a host is recorded with who sent
+  it, its kind and the ids it acts on (`host.command`), never what it says.
   What the server does by itself is recorded as `server`: a routine it pauses, lets go on or ends
   (`bot_routine.auto_*`; not a one-time routine's own single run), a schedule that ends
   (`workflow_schedule.auto_end`), a devbox's host key and archiving, and its cleanups.

@@ -430,4 +430,4 @@ SELECT
     ''::text AS client_addr
 FROM gateway_budget_events e;
 
-COMMENT ON VIEW audit_log IS 'Every change and refused attempt in the account: audit_events and the other event tables (source names each), in one shape; an account reads only its own. actor_kind is that of audit_events, or unknown for an act older than its table''s caller column';
+COMMENT ON VIEW audit_log IS 'Changes and refused attempts in the account (README says which refusals are left out): audit_events and the other event tables (source names each), in one shape; an account reads only its own. actor_kind is that of audit_events, or unknown for an act older than its table''s caller column';
