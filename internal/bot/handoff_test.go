@@ -23,6 +23,12 @@ func TestRedactSecrets(t *testing.T) {
 			mustKeep: []string{handoffRedactedMarker},
 		},
 		{
+			name:     "bare bot device alert key",
+			in:       "using ibak_" + strings.Repeat("K", 43) + " for alerts",
+			mustHide: []string{"ibak_", strings.Repeat("K", 43)},
+			mustKeep: []string{"using " + handoffRedactedMarker + " for alerts"},
+		},
+		{
 			name:     "provider and github tokens",
 			in:       "sk-" + "ant-api03-" + strings.Repeat("a", 28) + " " + "ghp_" + strings.Repeat("b", 32) + " " + "xoxb-" + "1234567890-" + "abcdef",
 			mustHide: []string{"sk-" + "ant-", "ghp_", "xoxb-"},

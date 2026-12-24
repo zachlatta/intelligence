@@ -86,6 +86,7 @@ test("Device alert keys: create shows key once, dismiss hides it, and revoke upd
   await settle();
   await settle();
   expect(host.querySelector("[data-alert-keys-empty]")?.textContent).toContain("No device alert keys yet.");
+  expect(host.querySelector("[data-alert-keys]")?.textContent).toContain("Archiving this bot permanently revokes its alert keys");
 
   // Fill form and create key.
   const devInput = host.querySelector<HTMLInputElement>("#alert-key-device")!;

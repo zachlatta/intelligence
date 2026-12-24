@@ -47,7 +47,7 @@ var secretRedactRules = []redactRule{
 		repl: handoffRedactedMarker,
 	},
 	{ // intelligence_or_pdw_key
-		re:   regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|imcp_|iwfk_|isql_)[A-Za-z0-9_-]{43,}|\b(?:irt_|igt_)[A-Za-z0-9_-]{43,}`),
+		re:   regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|ibak_|imcp_|iwfk_|isql_)[A-Za-z0-9_-]{43,}|\b(?:irt_|igt_)[A-Za-z0-9_-]{43,}`),
 		repl: handoffRedactedMarker,
 	},
 	{ // provider_or_cloud_key

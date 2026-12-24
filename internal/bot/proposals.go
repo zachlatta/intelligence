@@ -518,6 +518,10 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		WHERE bot_id = $1 AND status = 'pending'`, botID, now, actorName); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET revoked_at = $3
+		WHERE account_id = $1 AND bot_id = $2 AND revoked_at IS NULL`, account, botID, now); err != nil {
+		return nil, err
+	}
 	if err := publish(ctx, tx, account, botID); err != nil {
 		return nil, err
 	}

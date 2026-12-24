@@ -5461,7 +5461,8 @@ trusted device send plain-text alerts to the owner's phone under a bot even when
 offline, the owner creates a scoped `ibak_` key in that bot's **Settings** tab (`/bots/<slug>#settings`,
 `POST /api/bots/{id}/alert-keys`) and revokes it there (`POST /api/bots/{id}/alert-keys/{keyId}/revoke`).
 Only the owner's browser session can create or revoke one (host keys, agent approval tokens,
-workflow API keys and SQL tokens are refused). Only the SHA-256 hash and prefix are stored
+workflow API keys and SQL tokens are refused). Archiving a bot permanently revokes its alert keys
+in the same transaction; undoing the archive does not restore them. Only the SHA-256 hash and prefix are stored
 (`bot_alert_keys`, listed without hashes via `bot_alert_key_status`), and every key requires an
 expiry (up to 365 days). The key is accepted only on `POST /api/bot-alerts` with `Authorization: Bearer <key>` and JSON
 `{"id","title","body","urgency"}` (`urgency` strictly `"normal"` or `"urgent"`; plain text only,
@@ -5469,7 +5470,10 @@ no links, bare domains, emails, markup, or hidden control/format/separator chara
 fields; per-key burst and hourly rate limits: 5 per 5 minutes and 20 per hour). Unknown, expired,
 revoked and wrong-kind credentials all receive the same 401 response. The bot's `notify_policy` and
 `quiet_hours` apply through the same rules as bot turns: when held back, the endpoint answers 409
-without storing a delivery or consuming `id` or rate-limit quota. Accepted alerts write a
+with JSON `{"error":"...","code":"held_back"}` without storing a delivery or consuming `id` or
+rate-limit quota, so a caller can tell a held-back alert apart from auth errors. A device whose
+next step depends on acceptance must send `"urgency": "urgent"`, since quiet hours hold back
+`"normal"` alerts while never holding back `"urgent"` alerts. Accepted alerts write a
 `notification_events` row (`kind = 'bot_alert'`, `conversation_id = 'bot-<bot id>'`,
 `url = '/bots/<slug>'`, device name in the title), notify SSE phone clients, and dispatch Web Push
 under a detached context without starting any turn or workflow run; repeating `id` (including

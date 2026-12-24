@@ -108,6 +108,9 @@ export function AlertKeys({ bot }: { bot: BotRosterRow }): ReactNode {
         <p className="meta mt-0.5">
           Let one trusted device send plain-text alerts to your phone under this bot, even when every host is offline. It cannot read anything, start turns, or open any other endpoint.
         </p>
+        <p className="meta mt-1">
+          Archiving this bot permanently revokes its alert keys; undoing archive does not restore them.
+        </p>
       </div>
 
       {!bot.archived && (

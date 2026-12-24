@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -323,7 +325,7 @@ func TestDeviceAlertValidationRateLimitExpiryRevocationAndArchivedBot(t *testing
 		t.Fatalf("revoked key err = %v, want ErrAlertKeyInvalid", err)
 	}
 
-	// Archived/deleted bot: active key refused cleanly, creating new key refused.
+	// Archiving a bot revokes its alert keys in the same transaction; creating a new key is refused.
 	key2, err := f.s.CreateAlertKey(f.ctx, f.ann, b.ID, "active-before-archive", f.clock.Now().Add(24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -331,11 +333,306 @@ func TestDeviceAlertValidationRateLimitExpiryRevocationAndArchivedBot(t *testing
 	if err := f.s.Delete(f.ctx, f.ann, Owner("ann"), b.ID); err != nil {
 		t.Fatalf("archive bot: %v", err)
 	}
-	if _, err := f.s.AuthenticateAlertKey(f.ctx, key2.Key); !errors.Is(err, ErrAlertBotUnavailable) {
-		t.Fatalf("archived bot key err = %v, want ErrAlertBotUnavailable", err)
+	if _, err := f.s.AuthenticateAlertKey(f.ctx, key2.Key); !errors.Is(err, ErrAlertKeyInvalid) {
+		t.Fatalf("archived bot key err = %v, want ErrAlertKeyInvalid (revoked on archive)", err)
 	}
 	if _, err := f.s.CreateAlertKey(f.ctx, f.ann, b.ID, "after-archive", f.clock.Now().Add(24*time.Hour)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("CreateAlertKey on archived bot = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeviceAlertArchiveAndUndoKeepsKeysRevoked(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	b, err := f.s.Create(f.ctx, f.ann, Owner("ann"), Spec{
+		Name: "Ops Watch", Slug: "ops-watch",
+		Provider: "claude", Model: "m", BGProvider: "claude", BGModel: "m", Runtime: RuntimePaseo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := f.s.CreateAlertKey(f.ctx, f.ann, b.ID, "garage-ups", f.clock.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var before, proposed, after []byte
+	if err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+		var err error
+		_, before, proposed, err = f.s.PrepareProposalTx(f.ctx, tx, f.ann, "bot_delete", b.ID, "", nil)
+		if err != nil {
+			return err
+		}
+		var stale bool
+		_, after, stale, err = f.s.ApplyProposalTx(f.ctx, tx, f.ann, "account:ann", "bot_delete", b.ID, before, proposed)
+		if err != nil {
+			return err
+		}
+		if stale {
+			return errors.New("unexpected stale proposal")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("apply bot_delete proposal: %v", err)
+	}
+
+	if _, err := f.s.AuthenticateAlertKey(f.ctx, key.Key); !errors.Is(err, ErrAlertKeyInvalid) {
+		t.Fatalf("after archive AuthenticateAlertKey = %v, want ErrAlertKeyInvalid", err)
+	}
+
+	// Undo the archive: the bot is live again, but its old alert key stays permanently revoked.
+	if err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+		_, err := f.s.UndoProposalTx(f.ctx, tx, f.ann, "account:ann", "bot_delete", b.ID, before, after)
+		return err
+	}); err != nil {
+		t.Fatalf("undo bot_delete proposal: %v", err)
+	}
+	if _, err := f.s.Get(f.ctx, f.ann, b.ID); err != nil {
+		t.Fatalf("bot not restored after undo: %v", err)
+	}
+	if _, err := f.s.AuthenticateAlertKey(f.ctx, key.Key); !errors.Is(err, ErrAlertKeyInvalid) {
+		t.Fatalf("after undo archive AuthenticateAlertKey = %v, want ErrAlertKeyInvalid", err)
+	}
+	// Even a cached AlertKeyAuth from before archive must fail SendDeviceAlert with ErrAlertKeyInvalid.
+	if _, err := f.s.SendDeviceAlert(f.ctx, AlertKeyAuth{
+		AccountID: f.ann, KeyID: key.ID, BotID: b.ID, BotSlug: b.Slug, BotName: b.Name, DeviceName: key.DeviceName,
+	}, DeviceAlertRequest{
+		ID: "after-undo", Title: "Test", Body: "Should stay revoked.", Urgency: UrgencyUrgent,
+	}); !errors.Is(err, ErrAlertKeyInvalid) {
+		t.Fatalf("after undo archive SendDeviceAlert = %v, want ErrAlertKeyInvalid", err)
+	}
+}
+
+func TestDeviceAlertConcurrentRevokeAndSend(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	b, err := f.s.Create(f.ctx, f.ann, Owner("ann"), Spec{
+		Name: "Ops Watch", Slug: "ops-watch",
+		Provider: "claude", Model: "m", BGProvider: "claude", BGModel: "m", Runtime: RuntimePaseo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run multiple rounds of concurrent SendDeviceAlert and RevokeAlertKey to catch lock-order deadlocks.
+	for round := range 8 {
+		key, err := f.s.CreateAlertKey(f.ctx, f.ann, b.ID, fmt.Sprintf("device-%d", round), f.clock.Now().Add(24*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth, err := f.s.AuthenticateAlertKey(f.ctx, key.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		const senders = 4
+		sendErrs := make([]error, senders)
+		var revokeOK bool
+		var revokeErr error
+
+		for i := range senders {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, sendErrs[idx] = f.s.SendDeviceAlert(f.ctx, auth, DeviceAlertRequest{
+					ID:      fmt.Sprintf("r%d-s%d", round, idx),
+					Title:   "Concurrent check",
+					Body:    "Checking lock ordering.",
+					Urgency: UrgencyNormal,
+				})
+			}(i)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			revokeOK, revokeErr = f.s.RevokeAlertKey(f.ctx, f.ann, b.ID, key.ID)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if revokeErr != nil || !revokeOK {
+			t.Fatalf("round %d RevokeAlertKey: ok=%v err=%v", round, revokeOK, revokeErr)
+		}
+		for i, serr := range sendErrs {
+			if serr != nil && !errors.Is(serr, ErrAlertKeyInvalid) {
+				t.Fatalf("round %d sender %d unexpected error: %v", round, i, serr)
+			}
+		}
+
+		// After revoke has committed, every subsequent alert and auth MUST fail with ErrAlertKeyInvalid.
+		if _, err := f.s.AuthenticateAlertKey(f.ctx, key.Key); !errors.Is(err, ErrAlertKeyInvalid) {
+			t.Fatalf("round %d post-revoke auth = %v, want ErrAlertKeyInvalid", round, err)
+		}
+		if _, err := f.s.SendDeviceAlert(f.ctx, auth, DeviceAlertRequest{
+			ID: fmt.Sprintf("r%d-after", round), Title: "Late alert", Body: "Must fail.", Urgency: UrgencyUrgent,
+		}); !errors.Is(err, ErrAlertKeyInvalid) {
+			t.Fatalf("round %d post-revoke send = %v, want ErrAlertKeyInvalid", round, err)
+		}
+	}
+}
+
+func TestDeviceAlertConcurrentArchiveAndSendNoDeadlock(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	// Multiple rounds of concurrent SendDeviceAlert and Delete (archiveBot) must never deadlock (40P01).
+	for round := range 8 {
+		b, err := f.s.Create(f.ctx, f.ann, Owner("ann"), Spec{
+			Name: fmt.Sprintf("Ops Watch %d", round), Slug: fmt.Sprintf("ops-watch-arch-%d", round),
+			Provider: "claude", Model: "m", BGProvider: "claude", BGModel: "m", Runtime: RuntimePaseo,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := f.s.CreateAlertKey(f.ctx, f.ann, b.ID, fmt.Sprintf("ups-%d", round), f.clock.Now().Add(24*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth, err := f.s.AuthenticateAlertKey(f.ctx, key.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		const senders = 4
+		sendErrs := make([]error, senders)
+		var archiveErr error
+
+		for i := range senders {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, sendErrs[idx] = f.s.SendDeviceAlert(f.ctx, auth, DeviceAlertRequest{
+					ID:      fmt.Sprintf("arch-r%d-s%d", round, idx),
+					Title:   "Concurrent archive check",
+					Body:    "Checking lock ordering against archiveBot.",
+					Urgency: UrgencyUrgent,
+				})
+			}(i)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			archiveErr = f.s.Delete(f.ctx, f.ann, Owner("ann"), b.ID)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if archiveErr != nil {
+			t.Fatalf("round %d archive error (possible deadlock): %v", round, archiveErr)
+		}
+		for i, serr := range sendErrs {
+			if serr != nil && !errors.Is(serr, ErrAlertKeyInvalid) && !errors.Is(serr, ErrAlertBotUnavailable) {
+				t.Fatalf("round %d sender %d unexpected error (possible deadlock): %v", round, i, serr)
+			}
+		}
+		if _, err := f.s.AuthenticateAlertKey(f.ctx, key.Key); !errors.Is(err, ErrAlertKeyInvalid) {
+			t.Fatalf("round %d post-archive auth = %v, want ErrAlertKeyInvalid", round, err)
+		}
+	}
+}
+
+func TestDeviceAlertConcurrentCreateArchiveAndUndoLeavesNoLiveKey(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	// Multiple rounds of concurrent CreateAlertKey and bot_delete proposal apply, followed by undo,
+	// must never leave an active key that authenticates after undo.
+	for round := range 8 {
+		b, err := f.s.Create(f.ctx, f.ann, Owner("ann"), Spec{
+			Name: fmt.Sprintf("Ops Watch C%d", round), Slug: fmt.Sprintf("ops-watch-create-%d", round),
+			Provider: "claude", Model: "m", BGProvider: "claude", BGModel: "m", Runtime: RuntimePaseo,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Prepare the bot_delete proposal snapshot before racing ApplyProposalTx against CreateAlertKey.
+		var before, proposed []byte
+		if err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+			var perr error
+			_, before, proposed, perr = f.s.PrepareProposalTx(f.ctx, tx, f.ann, "bot_delete", b.ID, "", nil)
+			return perr
+		}); err != nil {
+			t.Fatalf("round %d prepare bot_delete: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		const creators = 4
+		createdKeys := make([]AlertKey, creators)
+		createErrs := make([]error, creators)
+		var after []byte
+		var applyErr error
+
+		for i := range creators {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				createdKeys[idx], createErrs[idx] = f.s.CreateAlertKey(
+					f.ctx, f.ann, b.ID, fmt.Sprintf("dev-%d-%d", round, idx), f.clock.Now().Add(24*time.Hour),
+				)
+			}(i)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			applyErr = pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+				var stale bool
+				var err error
+				_, after, stale, err = f.s.ApplyProposalTx(f.ctx, tx, f.ann, "account:ann", "bot_delete", b.ID, before, proposed)
+				if err != nil {
+					return err
+				}
+				if stale {
+					return errors.New("unexpected stale proposal")
+				}
+				return nil
+			})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if applyErr != nil {
+			t.Fatalf("round %d apply bot_delete: %v", round, applyErr)
+		}
+		for i, cerr := range createErrs {
+			if cerr != nil && !errors.Is(cerr, ErrNotFound) {
+				t.Fatalf("round %d creator %d unexpected error: %v", round, i, cerr)
+			}
+		}
+
+		// Undo the archive so the bot is live again.
+		if err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
+			_, err := f.s.UndoProposalTx(f.ctx, tx, f.ann, "account:ann", "bot_delete", b.ID, before, after)
+			return err
+		}); err != nil {
+			t.Fatalf("round %d undo bot_delete: %v", round, err)
+		}
+
+		// Every key created during the race MUST have been revoked by archiveBot and stay invalid after undo.
+		for i, k := range createdKeys {
+			if k.Key == "" {
+				continue
+			}
+			if _, err := f.s.AuthenticateAlertKey(f.ctx, k.Key); !errors.Is(err, ErrAlertKeyInvalid) {
+				t.Fatalf("round %d creator %d key survived archive+undo: err=%v, want ErrAlertKeyInvalid", round, i, err)
+			}
+		}
 	}
 }
 

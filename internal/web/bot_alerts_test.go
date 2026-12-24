@@ -301,29 +301,35 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 		t.Fatalf("harmless prose rejected: %d %s", proseRec.Code, proseRec.Body)
 	}
 
-	// 5b. Notify policy and quiet hours enforced with 409 without consuming id or rate-limit quota.
+	// 5b. Notify policy and quiet hours enforced with 409 and fixed machine-readable code "held_back"
+	// without consuming id or rate-limit quota.
+	assertHeldBack := func(label string, r *httptest.ResponseRecorder) {
+		t.Helper()
+		if r.Code != http.StatusConflict {
+			t.Fatalf("%s = %d %s, want 409", label, r.Code, r.Body)
+		}
+		var body map[string]string
+		decodeBotBody(t, r.Body.Bytes(), &body)
+		if body["code"] != bot.AlertHeldBackCode || body["error"] == "" {
+			t.Fatalf("%s body = %s, want code=%q and non-empty error", label, r.Body, bot.AlertHeldBackCode)
+		}
+	}
 	// Clock is 03:00 UTC; configure quiet hours 02:00-04:00 UTC.
 	if r := call(t, h, http.MethodPut, "/api/bots/"+b.ID, `{"quietHours":{"start":"02:00","end":"04:00","tz":"UTC"}}`, sameOriginFetch); r.Code != http.StatusOK {
 		t.Fatalf("set quiet hours: %d %s", r.Code, r.Body)
 	}
-	if r := call(t, anon(h), http.MethodPost, "/api/bot-alerts",
-		`{"id":"qh-normal","title":"Check","body":"Routine.","urgency":"normal"}`, alertHeaders); r.Code != http.StatusConflict {
-		t.Fatalf("quiet hours normal = %d %s, want 409", r.Code, r.Body)
-	}
+	assertHeldBack("quiet hours normal", call(t, anon(h), http.MethodPost, "/api/bot-alerts",
+		`{"id":"qh-normal","title":"Check","body":"Routine.","urgency":"normal"}`, alertHeaders))
 	if r := call(t, h, http.MethodPut, "/api/bots/"+b.ID, `{"notifyPolicy":"urgent_only","quietHours":{"start":"","end":"","tz":""}}`, sameOriginFetch); r.Code != http.StatusOK {
 		t.Fatalf("set urgent_only: %d %s", r.Code, r.Body)
 	}
-	if r := call(t, anon(h), http.MethodPost, "/api/bot-alerts",
-		`{"id":"qh-normal","title":"Check","body":"Routine.","urgency":"normal"}`, alertHeaders); r.Code != http.StatusConflict {
-		t.Fatalf("urgent_only normal = %d %s, want 409", r.Code, r.Body)
-	}
+	assertHeldBack("urgent_only normal", call(t, anon(h), http.MethodPost, "/api/bot-alerts",
+		`{"id":"qh-normal","title":"Check","body":"Routine.","urgency":"normal"}`, alertHeaders))
 	if r := call(t, h, http.MethodPut, "/api/bots/"+b.ID, `{"notifyPolicy":"none"}`, sameOriginFetch); r.Code != http.StatusOK {
 		t.Fatalf("set none policy: %d %s", r.Code, r.Body)
 	}
-	if r := call(t, anon(h), http.MethodPost, "/api/bot-alerts",
-		`{"id":"qh-urgent","title":"Power lost","body":"Battery.","urgency":"urgent"}`, alertHeaders); r.Code != http.StatusConflict {
-		t.Fatalf("none policy urgent = %d %s, want 409", r.Code, r.Body)
-	}
+	assertHeldBack("none policy urgent", call(t, anon(h), http.MethodPost, "/api/bot-alerts",
+		`{"id":"qh-urgent","title":"Power lost","body":"Battery.","urgency":"urgent"}`, alertHeaders))
 	if r := call(t, h, http.MethodPut, "/api/bots/"+b.ID, `{"notifyPolicy":"all"}`, sameOriginFetch); r.Code != http.StatusOK {
 		t.Fatalf("restore all policy: %d %s", r.Code, r.Body)
 	}
@@ -468,29 +474,60 @@ func TestBotDeviceAlertEndToEndAndIsolation(t *testing.T) {
 		"Authorization": "Bearer " + agentTok, "Content-Type": "application/json",
 	}))
 
-	// 11. Archived and soft-deleted bot: active key refused cleanly (403); new key creation refused (404).
+	// 11. Archiving a bot revokes its alert keys in the same transaction; undoing the archive
+	//     does NOT restore them (old key still receives the identical plain 401 refusal).
 	liveKey := issueBotAlertKey(t, h, b.ID, `{"deviceName":"rack-2","ttlDays":30}`)
-	if delRec := call(t, h, http.MethodDelete, "/api/bots/"+b.ID, "", sameOriginFetch); delRec.Code != http.StatusOK {
-		t.Fatalf("archive bot = %d %s", delRec.Code, delRec.Body)
+	mcpTok, err := ts.store.CreateMCPToken(ctx, ts.acct)
+	if err != nil {
+		t.Fatal(err)
 	}
-	archRec := call(t, anon(h), http.MethodPost, "/api/bot-alerts", validAlert, map[string]string{
-		"Authorization": "Bearer " + liveKey.Key, "Content-Type": "application/json",
+	delPropRaw := mcpOK(t, h, mcpTok.Token, "propose_mutation", map[string]any{
+		"operation": "bot_delete",
+		"botId":     b.ID,
+		"summary":   "Archive Ops Watch",
 	})
-	if archRec.Code != http.StatusForbidden {
-		t.Fatalf("archived bot alert = %d %s, want 403", archRec.Code, archRec.Body)
+	var delProp struct {
+		ID string `json:"id"`
 	}
+	decodeBotBody(t, []byte(delPropRaw), &delProp)
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+delProp.ID+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("approve bot_delete = %d %s", r.Code, r.Body)
+	}
+	// Archived bot's key was revoked -> identical plain 401 (not 403), and creating new key is 404.
+	checkSameRefusal("archived-bot-revoked-key", call(t, anon(h), http.MethodPost, "/api/bot-alerts", validAlert, map[string]string{
+		"Authorization": "Bearer " + liveKey.Key, "Content-Type": "application/json",
+	}))
 	if r := call(t, h, http.MethodPost, "/api/bots/"+b.ID+"/alert-keys", `{"deviceName":"late"}`, sameOriginFetch); r.Code != http.StatusNotFound {
 		t.Fatalf("create key on archived bot = %d %s, want 404", r.Code, r.Body)
 	}
-	// Soft-deleted bot also refused cleanly.
-	if _, err := d.Owner.Exec(ctx, `UPDATE bots SET deleted_at = now() WHERE id = $1`, b.ID); err != nil {
+	// Undo the archive -> bot is live again, but old key STILL gets the identical plain 401 refusal.
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+delProp.ID+"/undo", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("undo bot_delete = %d %s", r.Code, r.Body)
+	}
+	checkSameRefusal("undo-archive-still-revoked-key", call(t, anon(h), http.MethodPost, "/api/bot-alerts", validAlert, map[string]string{
+		"Authorization": "Bearer " + liveKey.Key, "Content-Type": "application/json",
+	}))
+
+	// Direct DELETE /api/bots/{id} also revokes live keys immediately.
+	liveKey2 := issueBotAlertKey(t, h, b.ID, `{"deviceName":"rack-3","ttlDays":30}`)
+	if delRec := call(t, h, http.MethodDelete, "/api/bots/"+b.ID, "", sameOriginFetch); delRec.Code != http.StatusOK {
+		t.Fatalf("archive bot = %d %s", delRec.Code, delRec.Body)
+	}
+	checkSameRefusal("delete-bot-revoked-key", call(t, anon(h), http.MethodPost, "/api/bot-alerts", validAlert, map[string]string{
+		"Authorization": "Bearer " + liveKey2.Key, "Content-Type": "application/json",
+	}))
+
+	// Defense-in-depth: an unrevoked key on a soft-deleted bot row is refused cleanly with 403.
+	b2 := createAlertTestBot(t, h, "ops-watch-2", "Ops Watch 2")
+	unrevokedKey := issueBotAlertKey(t, h, b2.ID, `{"deviceName":"rack-4","ttlDays":30}`)
+	if _, err := d.Owner.Exec(ctx, `UPDATE bots SET status = 'archived', deleted_at = now() WHERE id = $1`, b2.ID); err != nil {
 		t.Fatal(err)
 	}
 	delBotRec := call(t, anon(h), http.MethodPost, "/api/bot-alerts", validAlert, map[string]string{
-		"Authorization": "Bearer " + liveKey.Key, "Content-Type": "application/json",
+		"Authorization": "Bearer " + unrevokedKey.Key, "Content-Type": "application/json",
 	})
 	if delBotRec.Code != http.StatusForbidden {
-		t.Fatalf("deleted bot alert = %d %s, want 403", delBotRec.Code, delBotRec.Body)
+		t.Fatalf("soft-deleted bot with unrevoked key = %d %s, want 403", delBotRec.Code, delBotRec.Body)
 	}
 
 	// 12. Verify raw key never appears in database tables/views.

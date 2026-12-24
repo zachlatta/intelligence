@@ -130,6 +130,7 @@ func (a *app) postBotDeviceAlert(w http.ResponseWriter, r *http.Request) {
 	res, err := a.bots.SendDeviceAlert(r.Context(), auth, req)
 	if err != nil {
 		var rl *bot.AlertRateLimitError
+		var hb *bot.AlertHeldBackError
 		var be *bot.Error
 		switch {
 		case errors.Is(err, bot.ErrAlertKeyInvalid):
@@ -140,6 +141,11 @@ func (a *app) postBotDeviceAlert(w http.ResponseWriter, r *http.Request) {
 			secs := max(1, int(math.Ceil(rl.RetryAfter.Seconds())))
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			apiError(w, http.StatusTooManyRequests, rl.Error())
+		case errors.As(err, &hb):
+			writeJSONStatus(w, http.StatusConflict, map[string]string{
+				"error": hb.Error(),
+				"code":  bot.AlertHeldBackCode,
+			})
 		case errors.As(err, &be):
 			apiError(w, be.Status, be.Msg)
 		default:

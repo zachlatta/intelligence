@@ -52,6 +52,18 @@ type AlertRateLimitError struct {
 
 func (e *AlertRateLimitError) Error() string { return "rate limit exceeded" }
 
+// AlertHeldBackCode is the fixed machine-readable code returned in 409 Conflict JSON responses
+// when a bot's notify policy or quiet hours suppress a device alert.
+const AlertHeldBackCode = "held_back"
+
+// AlertHeldBackError signals that a bot's notify policy or quiet hours suppressed an alert
+// without storing it or consuming the caller's idempotency key or rate-limit quota.
+type AlertHeldBackError struct {
+	Reason string
+}
+
+func (e *AlertHeldBackError) Error() string { return e.Reason }
+
 // AlertKey represents a bot device alert credential. Key is populated only on creation.
 type AlertKey struct {
 	ID         string     `json:"id"`
@@ -264,7 +276,7 @@ func (s *Store) CreateAlertKey(ctx context.Context, account int64, botRef, devic
 		ExpiresAt:  expiresAt,
 	}
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, botRef, false)
+		b, err := loadBot(ctx, tx, account, botRef, true)
 		if err != nil {
 			return err
 		}
@@ -287,7 +299,7 @@ func (s *Store) RevokeAlertKey(ctx context.Context, account int64, botRef, keyID
 	}
 	var revoked bool
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, botRef, true)
+		b, err := loadBot(ctx, tx, account, botRef, false)
 		if err != nil {
 			return err
 		}
@@ -347,8 +359,12 @@ func (s *Store) AuthenticateAlertKey(ctx context.Context, rawKey string) (AlertK
 // without starting any turn or workflow run and without needing any online host.
 //
 // The bot's notify_policy and quiet_hours apply through the same noticeHeldBackReason rules as
-// bot turns; when held back, SendDeviceAlert returns a 409 *Error without storing a delivery or
-// consuming the idempotency key or rate-limit quota.
+// bot turns; when held back, SendDeviceAlert returns *AlertHeldBackError (409 Conflict with
+// machine-readable code "held_back") without storing a delivery or consuming the idempotency key
+// or rate-limit quota. A device whose next step depends on acceptance must send urgency "urgent",
+// because quiet hours hold back "normal" alerts while never holding back "urgent" alerts.
+// Archiving a bot permanently revokes its alert keys in the same transaction; undoing archive
+// does not restore them.
 //
 // A nil error guarantees that notification_events and bot_alert_deliveries are committed in
 // Postgres and Postgres NOTIFY has woken live SSE clients (with Last-Event-ID catch-up), and that
@@ -375,6 +391,15 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 		noticeURL      string
 	)
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		// Lock bots FOR KEY SHARE before locking bot_alert_keys FOR UPDATE so lock ordering
+		// matches archiveBot (bots -> bot_alert_keys) and avoids 40P01 deadlocks on concurrent archive.
+		var botLocked int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM bots WHERE id = $1 AND account_id = $2 FOR KEY SHARE`,
+			auth.BotID, auth.AccountID).Scan(&botLocked); errors.Is(err, pgx.ErrNoRows) {
+			return ErrAlertKeyInvalid
+		} else if err != nil {
+			return err
+		}
 		var (
 			deviceName      string
 			expiresAt       time.Time
@@ -443,7 +468,7 @@ func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req Devi
 
 		// Enforce the bot's notify_policy and quiet_hours without consuming id or rate-limit quota.
 		if reason := noticeHeldBackReason(botNotifyPolicy, botQuietHours, urgency, now); reason != "" {
-			return &Error{Status: 409, Msg: reason}
+			return &AlertHeldBackError{Reason: reason}
 		}
 
 		// Per-key durable rate limits (burst + hourly).
