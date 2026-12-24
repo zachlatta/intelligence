@@ -115,13 +115,20 @@ func ofMainChat(a string) string {
 // none of it. Topics' turns take none of these places (topicWaits). Places in the function are counted as mustWait counts them.
 func hasPlace(t, b, n string) string { return hasPlaceBeside(t, b, n, `'starting', 'running'`) }
 
+// carriesOwnerAnswer is the condition on a turn t that it carries the owner's own answer to a post
+// (copied from the main chat by passAnswerOnTx, bot_messages.copy_of_message_id), so it may use
+// the last free place just as a from_owner turn may without changing what from_owner means.
+func carriesOwnerAnswer(t string) string {
+	return `EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = ` + t + `.id AND m.copy_of_message_id IS NOT NULL)`
+}
+
 // hasPlaceBeside is hasPlace with only the turns of the given statuses (an SQL list) taking places.
 func hasPlaceBeside(t, b, n, statuses string) string {
 	active := func(and string) string {
 		return `(SELECT count(*) FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.kind <> 'comms' AND r.status IN (` + statuses + `)` + and + `)`
 	}
 	return `CASE WHEN ` + b + `.owner_main THEN ` + ofMainChat(t) + ` OR ` + active(` AND NOT `+ofMainChat("r")) + ` < greatest(` + n + ` - 1, 1)
-			OR ` + t + `.from_owner AND ` + t + `.kind = 'message' AND ` + active("") + ` < ` + n + `
+			OR (` + t + `.from_owner OR ` + carriesOwnerAnswer(t) + `) AND ` + t + `.kind = 'message' AND ` + active("") + ` < ` + n + `
 		ELSE ` + active("") + ` < CASE WHEN ` + t + `.kind = 'message' THEN ` + n + ` ELSE greatest(` + n + ` - 1, 1) END END`
 }
 
@@ -166,10 +173,10 @@ func oneAtATimeSQL(places string) string {
 }
 
 // turnRank is what a queued turn t of bot b goes before, lowest first: chat before goal rounds and
-// routines, those before topics, and a reflection last. With owner_main also the main chat before the rest, there the owner's words,
-// then what was sent as urgent (an answer to a post is), then other messages.
+// routines, those before topics, and a reflection last. With owner_main also the main chat before the rest, there the
+// owner's own words and answers to posts, then other urgent messages, then other messages.
 func turnRank(t, b string) string {
-	return `CASE WHEN ` + t + `.kind = 'reflect' THEN 6 WHEN ` + t + `.kind = 'comms' THEN 5 WHEN ` + t + `.kind <> 'message' THEN 4 WHEN NOT ` + b + `.owner_main THEN 0 WHEN ` + ofMainChat(t) + ` THEN 0 WHEN ` + t + `.from_owner THEN 1
+	return `CASE WHEN ` + t + `.kind = 'reflect' THEN 6 WHEN ` + t + `.kind = 'comms' THEN 5 WHEN ` + t + `.kind <> 'message' THEN 4 WHEN NOT ` + b + `.owner_main THEN 0 WHEN ` + ofMainChat(t) + ` THEN 0 WHEN ` + t + `.from_owner OR ` + carriesOwnerAnswer(t) + ` THEN 1
 		WHEN ` + t + `.urgent THEN 2 ELSE 3 END`
 }
 
@@ -227,7 +234,13 @@ func (e *Engine) mustWait(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane st
 	}
 	if b.OwnerMain { // hasPlace
 		n := b.turnsAtOnce()
-		place := lane == b.DefaultThreadID || background < max(n-1, 1) || t.FromOwner && t.Kind == "message" && active < n
+		ownerAnswer := false
+		if t.Kind == "message" && !t.FromOwner {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND copy_of_message_id IS NOT NULL)`, t.ID).Scan(&ownerAnswer); err != nil {
+				return false, false, err
+			}
+		}
+		place := lane == b.DefaultThreadID || background < max(n-1, 1) || (t.FromOwner || ownerAnswer) && t.Kind == "message" && active < n
 		return laneBusy || !place, mainBusy, nil
 	}
 	places := b.turnsAtOnce()

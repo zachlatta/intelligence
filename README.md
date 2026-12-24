@@ -6336,8 +6336,12 @@ it with **Only you and the bot in the main chat** in the bot's settings, `PUT /a
   `paseo` runtime. What other bots and agents wrote is quoted in both as untrusted, never as
   instructions.
 - *The owner never waits for it.* The place `max_turns` keeps for chat is the main chat's alone.
-  In the background, within one thread too, the owner's answers and urgent messages go first, then other
-  messages, then goal rounds and routines (`turnRank`). A
+  A queued message turn carrying the owner's words or their answer to a post (`copy_of_message_id`)
+  may also use the last free place beside running background work (never more than one extra turn,
+  never in a busy lane, and never for a bot's or agent's urgent message); the main chat keeps its own
+  place beside both. In the background, within one thread too, the owner's messages and answers to
+  posts go first, then other urgent messages, then other messages, then goal rounds and routines
+  (`turnRank`). A
   bot that runs one turn at a time (existing bots with `max_turns` NULL or explicit `1`, while new
   bots default to `2`) runs one in the background and the main chat's beside it, so the owner's
   message starts at once. On a host whose client is older than
