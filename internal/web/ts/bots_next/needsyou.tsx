@@ -747,7 +747,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
     <>
       <span className="flex items-center gap-2">
         <span data-asker className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-fg">
-          {n.askerKind === "claimed" ? `${n.askerClaimed || n.asker} (claimed)` : n.asker}
+          {n.askerKind === "claimed" ? `${(!n.botId && n.askerClaimed) || n.asker} (claimed)` : n.asker}
         </span>
         <time dateTime={n.askedAt} title={`Waits for ${wait.long}`} aria-label={`waits for ${wait.long}`} className="shrink-0 text-[12.5px] tabular-nums text-muted">{wait.short}</time>
       </span>

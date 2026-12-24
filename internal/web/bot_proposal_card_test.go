@@ -116,6 +116,36 @@ func TestBotUpdateRunNamedByAStrangerIsOnlyClaimed(t *testing.T) {
 	}
 }
 
+// Every agent that works for a run is the run asking: its orchestrator, its project finder, a step's
+// agent, the orchestrator's own sub-agents and whoever else is in its workspace; only on its host.
+func TestProposalAskerIsTheRunOfAnyOfItsAgents(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	runID := askedRun(t, h, host, keyOf(t, h, "host-1"), fixedWorkflow(t, h), "Upgrade garden bots", "orch")
+	needsExec(t, d, `UPDATE workflow_runs SET orchestrator_id = 'orch', project_agent_id = 'finder', workspace_id = 'ws-run' WHERE id = $1`, runID)
+	needsExec(t, d, `INSERT INTO workflow_run_step_agents (run_id, account_id, step, agent_id) SELECT id, account_id, 0, 'stepper' FROM workflow_runs WHERE id = $1`, runID)
+	needsExec(t, d, `INSERT INTO workspaces (host, id) VALUES ('host-1', 'ws-run'), ('host-1', 'ws-else')`)
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, parent_id) VALUES ('host-1', 'child', 'ws-else', 'orch'), ('host-1', 'neighbour', 'ws-run', ''), ('host-1', 'other', 'ws-else', '')`)
+	asker := func(host, agent string) string {
+		t.Helper()
+		return needsValue[string](t, d, `SELECT asker_key FROM proposal_asker((SELECT account_id FROM workflow_runs WHERE id = $1), 'host:' || $2::text, $3, '', '', now())`, runID, host, agent)
+	}
+	for _, agent := range []string{"orch", "finder", "stepper", "child", "neighbour"} {
+		if got := asker("host-1", agent); got != "run:"+runID {
+			t.Errorf("%s asks as %q, want the run", agent, got)
+		}
+		if got := asker("host-2", agent); strings.HasPrefix(got, "run:") {
+			t.Errorf("%s on another host asks as %q", agent, got)
+		}
+	}
+	for _, agent := range []string{"other", ""} {
+		if got := asker("host-1", agent); strings.HasPrefix(got, "run:") {
+			t.Errorf("agent %q asks as %q, want no run", agent, got)
+		}
+	}
+}
+
 // One bot's reason is never shown as the reason for all: what the group shares is said once, and
 // reasons that differ or are missing are said bot by bot.
 func TestBotUpdateGroupReasonsThatDifferAreSaidPerBot(t *testing.T) {

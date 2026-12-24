@@ -91,15 +91,13 @@ func TestBotUpdateGroupEightEqualAreOneRowAndOneCount(t *testing.T) {
 
 	slugs := []string{"fern", "maple", "clover", "cedar", "willow", "birch", "sage", "moss"}
 	emojis := []string{"🌿", "🍁", "🍀", "🌲", "🌾", "🌳", "🪴", "🌱"}
-	propIDs := make([]string, 0, len(slugs))
 	for i, slug := range slugs {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
 		createLegacyBotForTest(t, h, slug, name, emojis[i], true)
-		id := proposeBotUpdateForTest(t, h, key, slug,
+		proposeBotUpdateForTest(t, h, key, slug,
 			fmt.Sprintf("Move %s onto the new skills prompt and shared standing rules", name),
 			map[string]any{"legacyPrompt": false},
 			nil, nil)
-		propIDs = append(propIDs, id)
 	}
 
 	if n := needsValue[int](t, d, `SELECT count(*) FROM needs_you WHERE NOT older`); n != 1 {
@@ -135,7 +133,6 @@ func TestBotUpdateGroupEightEqualAreOneRowAndOneCount(t *testing.T) {
 	if row.AskerKind != "unknown" || row.AskerVerified || row.AskerHost != "host-1" {
 		t.Errorf("asker = kind:%q verified:%v host:%q, want unknown/false/host-1", row.AskerKind, row.AskerVerified, row.AskerHost)
 	}
-	_ = propIDs
 }
 
 // Proof #2: approving a group with one bot left out changes exactly the others, leaves the unticked

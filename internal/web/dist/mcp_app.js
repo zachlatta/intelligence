@@ -404,7 +404,7 @@
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
-CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, wp.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
 LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
 LEFT JOIN LATERAL (
   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self

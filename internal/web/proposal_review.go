@@ -265,6 +265,14 @@ func (p proposalView) IsGroup() bool {
 	return p.Pending && p.Operation == "bot_update" && len(p.GroupMembers) > 1
 }
 
+// setGroup gives p the bots of its group; g is nil when p is in none.
+func (p *proposalView) setGroup(g *needsYouBotUpdate) {
+	if g == nil {
+		return
+	}
+	p.GroupMembers, p.GroupCount, p.OwnerOnly, p.Whys = g.Members, len(g.Members), g.OwnerOnly, groupReasons(g.Members)
+}
+
 func (m needsYouBotMember) AdviceVerdictLabel() string {
 	return bot.AdviceVerdictLabel(m.AdviceVerdict)
 }
@@ -451,9 +459,11 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END,
  CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_key, '') ELSE '' END,
  CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_count, 1) ELSE 1 END
- FROM workflow_proposal_status p
- LEFT JOIN workflow_proposals wp_raw ON wp_raw.id = p.id
- CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, wp_raw.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+-- the 200 are chosen first, so who asked is looked up only for them
+ FROM (SELECT * FROM workflow_proposal_status s
+   WHERE ($1='' OR s.id::text=$1) AND ($2='' OR s.workflow_id::text=$2)
+   ORDER BY (s.effective_status='pending') DESC,s.created_at DESC,s.id LIMIT 200) p
+ CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
  LEFT JOIN bot_update_proposal_groups bg ON p.operation = 'bot_update' AND p.effective_status = 'pending' AND bg.proposal_id = p.id
  LEFT JOIN LATERAL (
    SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
@@ -461,8 +471,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
    WHERE p.effective_status='pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
    ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
  ) adv ON true
- WHERE ($1='' OR p.id::text=$1) AND ($2='' OR p.workflow_id::text=$2)
- ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`, id, wid)
+ ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id`, id, wid)
 	if err != nil {
 		return nil, err
 	}
@@ -617,14 +626,12 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 				return
 			}
 			if ps[0].Operation == "bot_update" && ps[0].GroupKey != "" {
-				if groups, gerr := readBotUpdateGroupsByKey(r.Context(), v.pool, []string{ps[0].GroupKey}); gerr == nil {
-					if g := groups[ps[0].GroupKey]; g != nil {
-						ps[0].GroupMembers = g.Members
-						ps[0].GroupCount = len(g.Members)
-						ps[0].OwnerOnly = g.OwnerOnly
-						ps[0].Whys = groupReasons(g.Members)
-					}
+				groups, err := readBotUpdateGroupsByKey(r.Context(), v.pool, []string{ps[0].GroupKey})
+				if err != nil {
+					http.Error(w, err.Error(), 500)
+					return
 				}
+				ps[0].setGroup(groups[ps[0].GroupKey])
 			}
 		}
 		ps[0].Dictation = dictationPath(cfg)
@@ -664,17 +671,14 @@ func proposalsPage(v viewer) http.HandlerFunc {
 			}
 			ps = collapsed
 			if len(groupKeys) > 0 {
-				if groups, gerr := readBotUpdateGroupsByKey(r.Context(), v.pool, groupKeys); gerr == nil {
-					for i := range ps {
-						if ps[i].Pending && ps[i].Operation == "bot_update" {
-							if g := groups[ps[i].GroupKey]; g != nil {
-								ps[i].GroupMembers = g.Members
-								ps[i].GroupCount = len(g.Members)
-								ps[i].OwnerOnly = g.OwnerOnly
-								ps[i].Whys = groupReasons(g.Members)
-							}
-						}
-					}
+				// without its members a collapsed row would hide the other bots' requests
+				groups, err := readBotUpdateGroupsByKey(r.Context(), v.pool, groupKeys)
+				if err != nil {
+					http.Error(w, err.Error(), 500)
+					return
+				}
+				for i := range ps {
+					ps[i].setGroup(groups[ps[i].GroupKey])
 				}
 			}
 			ids := make([]string, len(ps))

@@ -121,6 +121,12 @@ func TestBotsHomeSpeed(t *testing.T) {
 			bytes = rec.Body.Len()
 		})
 		t.Logf("%s: GET /bots: %d bytes", size.name, bytes)
+		// who asked is looked up for each row it lists, never for every proposal there ever was
+		measure("GET /workflow-proposals", func() {
+			if rec := get(t, h, "/workflow-proposals", nil); rec.Code != http.StatusOK {
+				t.Fatal(rec.Code)
+			}
+		})
 		measure("roster read", func() {
 			if _, err := readBotRoster(t.Context(), pool); err != nil {
 				t.Fatal(err)

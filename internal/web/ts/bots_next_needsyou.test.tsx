@@ -398,4 +398,13 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     expect(row("p1").querySelector("[data-asker-note]")?.textContent).toContain("Run named by the filer, not verified · host-1");
     expect(row("p2").querySelector("[data-asker-claimed]")).toBeNull();
   });
+
+  test("a run request names the bot its filer only claims to be, not the words that claim it", () => {
+    renderNeeds([
+      need("r1", { botId: "bot-1", asker: "Fern", askerKind: "claimed", askerVerified: false, askerClaimed: "bot/fern turn aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" }),
+      need("r2", { asker: "An agent", askerKind: "claimed", askerVerified: false, askerClaimed: "Run: Upgrade garden bots" }),
+    ]);
+    expect(container.querySelector('[data-need-id="r1"] [data-asker]')?.textContent).toBe("Fern (claimed)");
+    expect(container.querySelector('[data-need-id="r2"] [data-asker]')?.textContent).toBe("Run: Upgrade garden bots (claimed)");
+  });
 });

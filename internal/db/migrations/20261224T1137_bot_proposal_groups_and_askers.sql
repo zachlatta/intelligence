@@ -287,12 +287,17 @@ $$;
 
 COMMENT ON FUNCTION bot_setting_effects(jsonb) IS 'Server-authored plain-word effects for every changed setting in a bot_update_diff array';
 
+-- proposal_asker finds the runs an agent works for by these.
+CREATE INDEX workflow_runs_orchestrator ON workflow_runs (host, orchestrator_id) WHERE orchestrator_id <> '';
+CREATE INDEX workflow_runs_project_agent ON workflow_runs (host, project_agent_id) WHERE project_agent_id <> '';
+CREATE INDEX workflow_runs_workspace ON workflow_runs (host, workspace_id) WHERE workspace_id <> '';
+CREATE INDEX workflow_run_step_agents_agent ON workflow_run_step_agents (agent_id);
+
 -- Resolve who asked for a proposal as well as the server can verify it, without treating a
 -- self-claimed proposed_by label as proof.
 CREATE OR REPLACE FUNCTION proposal_asker(
     account bigint,
     proposer text,
-    owner_bot uuid,
     filed_by_agent text,
     proposed_by text,
     run_ref text,
@@ -313,6 +318,25 @@ WITH ctx AS MATERIALIZED (
            btrim(coalesce(proposal_asker.proposed_by, '')) AS claimed_name,
            CASE WHEN btrim(coalesce(proposal_asker.run_ref, '')) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
                 THEN lower(btrim(proposal_asker.run_ref))::uuid END AS parsed_run_id
+), filer_runs AS (
+    -- The runs the filing agent works for. Each arm is one index lookup: a page of proposals asks
+    -- this for each, and one condition with ORs reads every run of the host each time.
+    SELECT r.id FROM ctx JOIN workflow_runs r ON r.host = ctx.host_name AND r.orchestrator_id = ctx.agent_id
+    WHERE ctx.host_name <> '' AND r.orchestrator_id <> ''
+    UNION
+    SELECT r.id FROM ctx JOIN workflow_runs r ON r.host = ctx.host_name AND r.project_agent_id = ctx.agent_id
+    WHERE ctx.host_name <> '' AND r.project_agent_id <> ''
+    UNION
+    SELECT sa.run_id FROM ctx JOIN workflow_run_step_agents sa ON sa.agent_id = ctx.agent_id
+    WHERE ctx.host_name <> ''
+    UNION
+    SELECT r.id FROM ctx JOIN agents a ON a.host = ctx.host_name AND a.id = ctx.agent_id
+    JOIN workflow_runs r ON r.host = a.host AND r.orchestrator_id = a.parent_id
+    WHERE ctx.agent_id <> '' AND r.orchestrator_id <> ''
+    UNION
+    SELECT r.id FROM ctx JOIN agents a ON a.host = ctx.host_name AND a.id = ctx.agent_id
+    JOIN workflow_runs r ON r.host = a.host AND r.workspace_id = a.workspace_id
+    WHERE ctx.agent_id <> '' AND r.workspace_id <> ''
 ), candidates AS (
     -- 1. Verified bot turn via server-observed X-Paseo-Agent-Id on the filing host.
     (SELECT 1 AS prio, 'bot'::text AS kind, b.name AS name, true AS verified, b.id AS bot_id, NULL::uuid AS run_id,
@@ -320,7 +344,7 @@ WITH ctx AS MATERIALIZED (
      FROM ctx
      JOIN bot_turns bt ON bt.account_id = proposal_asker.account
          AND ctx.host_name <> '' AND bt.host = ctx.host_name
-         AND ctx.agent_id <> '' AND bt.agent_id = ctx.agent_id
+         AND bt.agent_id <> '' AND bt.agent_id = ctx.agent_id
          AND bt.created_at <= proposal_asker.asked_at
      JOIN bots b ON b.id = bt.bot_id AND b.account_id = proposal_asker.account
      ORDER BY bt.created_at DESC
@@ -330,16 +354,8 @@ WITH ctx AS MATERIALIZED (
     (SELECT 2, 'run', coalesce(nullif(btrim(r.task_summary), ''), r.title), true, NULL::uuid, r.id,
             'run:' || r.id::text
      FROM ctx
-     JOIN workflow_runs r ON r.account_id = proposal_asker.account
-     WHERE ctx.agent_id <> '' AND ctx.host_name <> '' AND r.host = ctx.host_name
-       AND (
-           r.orchestrator_id = ctx.agent_id
-           OR r.project_agent_id = ctx.agent_id
-           OR EXISTS (SELECT 1 FROM workflow_run_step_agents sa WHERE sa.run_id = r.id AND sa.agent_id = ctx.agent_id)
-           OR EXISTS (SELECT 1 FROM agents a WHERE a.host = ctx.host_name AND a.id = ctx.agent_id
-                      AND ((r.orchestrator_id <> '' AND a.parent_id = r.orchestrator_id)
-                           OR (r.workspace_id <> '' AND a.workspace_id = r.workspace_id)))
-       )
+     JOIN filer_runs f ON true
+     JOIN workflow_runs r ON r.id = f.id AND r.host = ctx.host_name AND r.account_id = proposal_asker.account
      ORDER BY r.created_at DESC
      LIMIT 1)
     UNION ALL
@@ -376,7 +392,7 @@ ORDER BY c.prio
 LIMIT 1
 $$;
 
-COMMENT ON FUNCTION proposal_asker(bigint, text, uuid, text, text, text, timestamptz) IS 'Resolves who asked for a proposal: verified bot, workflow run, or host-reported agent session title of the agent that filed; otherwise claimed (a run it names by run_id, or proposed_by, never as proof) or unknown (host + time only), plus canonical asker_key for grouping';
+COMMENT ON FUNCTION proposal_asker(bigint, text, text, text, text, timestamptz) IS 'Resolves who asked for a proposal: verified bot, workflow run, or host-reported agent session title of the agent that filed; otherwise claimed (a run it names by run_id, or proposed_by, never as proof) or unknown (host + time only), plus canonical asker_key for grouping';
 
 -- Append reason to workflow_proposal_status (preserving all existing columns in exact order).
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
@@ -456,7 +472,7 @@ WITH pending_updates AS (
     FROM workflow_proposals p
     JOIN workflow_proposal_status e ON e.id = p.id
     LEFT JOIN bots b ON b.id = p.bot_id
-    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
     LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) kb ON true
     CROSS JOIN LATERAL (SELECT bot_update_diff(p.before_state, p.proposed_state) AS val) diff
     LEFT JOIN LATERAL (
@@ -628,7 +644,7 @@ FROM (
            ARRAY[p.id]::uuid[]
     FROM workflow_proposals p
     JOIN workflow_proposal_status e ON e.id = p.id
-    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
     LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
     WHERE p.status = 'pending' AND p.operation <> 'bot_update' AND e.effective_status = 'pending'
     UNION ALL
