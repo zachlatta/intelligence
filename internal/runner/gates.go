@@ -502,6 +502,9 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 		}
 	}
 	failed := false
+	if o := setUpChecks(ctx, env, repo, sha, scratch+"-setup"); o != nil {
+		failed, res.Checks = true, append(res.Checks, *o)
+	}
 	for _, c := range ordered {
 		o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
 		if !failed {
@@ -592,7 +595,7 @@ const GateResultName = "result.json"
 // ReadGateResult reads a `runner gate` result from dir.
 func ReadGateResult(dir string) (GateResult, error) {
 	var r GateResult
-	b, err := os.ReadFile(filepath.Join(dir, GateResultName))
+	b, err := readGuest(dir, GateResultName)
 	if err != nil {
 		return r, err
 	}

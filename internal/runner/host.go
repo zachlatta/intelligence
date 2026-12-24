@@ -57,6 +57,7 @@ type HostConfig struct {
 	ReadyTimeout       time.Duration // clone, restore and Paseo start; default 30 minutes
 	Heartbeat          time.Duration // the run credential's heartbeat and renewal check; default a minute
 	RenewBefore        time.Duration // renew a credential or gateway token this long before it ends; default an hour
+	TryStop            time.Duration // how long a run's end waits for its environment try to remove itself, before it removes the try; default a minute
 	StopGrace          time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
 	SessionSyncTimeout time.Duration // pre-transition session metadata sync cap; default 3 seconds
 	// TranscriptDir is where the agents' session files are copied out of each run's container (at
@@ -263,7 +264,9 @@ type run struct {
 	// tries is the run's `intelligence environment try` (environment_try.go), and try the one this
 	// is the container of, nil for a run's own.
 	tries tryState
-	try   *envTry
+	// checking holds the services a repair run's checks have for now (checkEnvironmentFor): one at a time.
+	checking chan struct{}
+	try      *envTry
 }
 
 // Manager keeps one container per run on this host; each run's state is also on disk (run.json),
@@ -279,6 +282,8 @@ type Manager struct {
 	// starts serializes, per run, what a start does to the run's containers, network, directory
 	// and place in runs (all but its wait for ready) with other generations' and the removal.
 	starts map[string]*sync.Mutex
+	// drops has a slot for each run directory whose try is being removed (dropTry).
+	drops map[string]chan struct{}
 	// asked is the newest generation of each run whose start this host was asked for (before its
 	// credential is minted); removedThrough is, for each run removed here, the newest one asked
 	// for when it was: a start of that generation or older that was in flight stands down.
@@ -314,7 +319,7 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 	for _, d := range []struct {
 		v   *time.Duration
 		def time.Duration
-	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}} {
+	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}, {&cfg.TryStop, time.Minute}} {
 		if *d.v <= 0 {
 			*d.v = d.def
 		}
@@ -583,7 +588,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	report := func(phase, detail, head, restored string) { reportWith(ctx, phase, detail, head, restored) }
 	report(PhaseCreating, "", "", "")
-	r := &run{st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs}}
+	r := &run{checking: make(chan struct{}, 1), st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs}}
 	fail := func(err error) (CreateResult, error) {
 		lock() // no newer generation's start acts on the run while this one tears down
 		if r.removed.Load() {
@@ -890,7 +895,7 @@ func (m *Manager) load(runID string) (*run, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &run{dir: dir}
+	r := &run{dir: dir, checking: make(chan struct{}, 1)}
 	if err := json.Unmarshal(b, &r.st); err != nil || r.st.RunID != runID {
 		return nil, errors.New("the run's run.json is not this run's")
 	}
@@ -1028,8 +1033,8 @@ func (m *Manager) download(ctx context.Context, url, to string, size int64, sum 
 	return nil
 }
 
-func (m *Manager) upload(ctx context.Context, url, from string, size int64) error {
-	f, err := os.Open(from)
+func (m *Manager) upload(ctx context.Context, url, dir, name string, size int64) error {
+	f, err := openGuest(dir, name)
 	if err != nil {
 		return err
 	}
@@ -1131,7 +1136,7 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 		if name == "" {
 			continue
 		}
-		if err := m.upload(ctx, f.URL, filepath.Join(dir, name), f.Bytes); err != nil {
+		if err := m.upload(ctx, f.URL, dir, name, f.Bytes); err != nil {
 			return CheckpointResult{}, err
 		}
 	}
@@ -1174,7 +1179,12 @@ func (m *Manager) Gate(ctx context.Context, runID, sha string, reviewed []string
 	if len(ok) > 0 {
 		vars = append(vars, GateReviewedEnv+"="+strings.Join(ok, ","))
 	}
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, r.checkEnv()...)))
+	env, done, err := m.checkEnvironmentFor(ctx, r, sha)
+	if err != nil {
+		return GateResult{}, err
+	}
+	defer done()
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, env...)))
 	if err != nil {
 		return GateResult{}, err
 	}
@@ -1217,7 +1227,12 @@ func (m *Manager) Verify(ctx context.Context, runID, sha, base string) (VerifyRe
 		argv = append(argv, "--base", base)
 	}
 	argv = append(argv, "--out", filepath.Join(IODir, name))
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, r.checkEnv()))
+	env, done, err := m.checkEnvironmentFor(ctx, r, sha)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	defer done()
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, env))
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -1568,7 +1583,7 @@ func (m *Manager) detachRun(r *run) {
 		delete(m.runs, r.st.RunID)
 	}
 	m.mu.Unlock()
-	stopRun(r)
+	m.stopRun(r)
 }
 
 // detach forgets the run: its renewal loop, agent socket and Paseo connection stop.
@@ -1580,12 +1595,14 @@ func (m *Manager) detach(runID string) {
 	if r == nil {
 		return
 	}
-	stopRun(r)
+	m.stopRun(r)
 }
 
 // stopRun stops what r holds on this host: its renewal loop, agent socket and Paseo connection.
-func stopRun(r *run) {
-	r.tries.stop()
+func (m *Manager) stopRun(r *run) {
+	if !r.tries.stop(m.cfg.TryStop) {
+		m.cfg.Logf("runner: run %s: its environment try did not stop in %s: going on without it", r.st.RunID, m.cfg.TryStop)
+	}
 	if r.cancel != nil {
 		r.cancel()
 		<-r.done
@@ -1617,7 +1634,7 @@ func (m *Manager) Paseo(ctx context.Context, runID string) (*paseo.Client, error
 		}
 	}
 	ioDir := filepath.Join(r.dir, "io")
-	cred, err := os.ReadFile(filepath.Join(ioDir, PaseoCredName))
+	cred, err := readGuest(ioDir, PaseoCredName)
 	if err != nil {
 		return nil, err
 	}
@@ -1854,6 +1871,9 @@ func (m *Manager) Resume(ctx context.Context) error {
 		}
 		if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err != nil || !ok {
 			continue
+		}
+		if r.repairs() {
+			m.dropCheckServices(ctx, r) // of checks the last host client was running
 		}
 		if err := m.serveAgentSock(r); err != nil {
 			errs = append(errs, err)

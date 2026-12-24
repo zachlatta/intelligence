@@ -298,6 +298,11 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 	checkEnv := withEnv(env, "INTELLIGENCE_GATE_SHA="+landed, "INTELLIGENCE_LAND_BASE="+base, "INTELLIGENCE_LAND_RANGE="+res.Range)
 	if need && len(required) > 0 {
 		res.Rechecked = true
+		if o := setUpChecks(ctx, env, repo, landed, scratch+"-setup"); o != nil {
+			res.Checks = append(res.Checks, *o)
+			res.Outcome, res.Detail = LandChecksFailed, "the environment of the required checks could not be set up"
+			return false, nil
+		}
 		out, ok := runCheckList(ctx, checkEnv, scratch, required)
 		res.Checks = append(res.Checks, out...)
 		if !ok {
@@ -654,7 +659,7 @@ func landDeadline(v string) (time.Time, bool) {
 // ReadLandResult reads a `runner land` result from dir.
 func ReadLandResult(dir string) (LandResult, error) {
 	var r LandResult
-	b, err := os.ReadFile(filepath.Join(dir, LandResultName))
+	b, err := readGuest(dir, LandResultName)
 	if err != nil {
 		return r, err
 	}

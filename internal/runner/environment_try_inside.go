@@ -99,7 +99,7 @@ func writeTryCommit(ctx context.Context, env []string, repo, base, sha, out stri
 	if err := packObjects(ctx, env, repo, history, filepath.Join(out, tryHistoryName), "--revs", "--filter=blob:none"); err != nil {
 		return tc, err
 	}
-	tree, err := gitBytes(ctx, env, repo, "ls-tree", "-r", "-z", sha)
+	tree, err := gitBytes(ctx, env, repo, "ls-tree", "--full-tree", "-r", "-z", sha)
 	if err != nil {
 		return tc, err
 	}
@@ -242,16 +242,17 @@ const LandEnvironmentEnv = "INTELLIGENCE_LAND_ENVIRONMENT"
 // puts back a file that was there before.
 const landAnyEnvironment = "any"
 
-// untriedEnvironment is why landed, commit sha rebased on base, may not land for its environment file:
-// it changes the file, and tried is not the changed file's fingerprint. "" when it may, as it may
-// when it removes the file.
+// untriedEnvironment is why landed, what commit sha is on base, may not land for its environment file:
+// it changes the file, and is not the very commit that passed a try with it (tried is the passed
+// file's fingerprint). A rebased commit is another one, whatever its file says: what the setup runs
+// may have changed under it. "" when it may, as it may when it removes the file.
 func untriedEnvironment(ctx context.Context, env []string, repo, base, landed, sha, tried string) (string, error) {
 	if tried == landAnyEnvironment {
 		return "", nil
 	}
 	env = asPushed(env)
 	entry := func(commit string) (string, error) {
-		return git(ctx, env, repo, "ls-tree", commit, "--", EnvironmentFile)
+		return git(ctx, env, repo, "ls-tree", "--full-tree", commit, "--", EnvironmentFile)
 	}
 	was, err := entry(base)
 	if err != nil {
@@ -270,9 +271,12 @@ func untriedEnvironment(ctx context.Context, env []string, repo, base, landed, s
 		return "", err
 	case tried == "":
 		return fmt.Sprintf("it changes %s, and no passing try of %s is recorded for this run%s", EnvironmentFile, short(sha), how), nil
+	case landed != sha:
+		return fmt.Sprintf("it changes %s, and the base branch moved: what would land is %s rebased on %s, a commit no try has passed. "+
+			"Rebase on the latest base branch (git fetch origin, then git rebase), run `intelligence environment try` on the rebased commit, then land that",
+			EnvironmentFile, short(sha), short(base)), nil
 	case EnvironmentFingerprint(found.Source) != tried:
-		return fmt.Sprintf("rebased on the base branch, %s is no longer the file that passed a try at %s (the branch changed it too): "+
-			"rebase on the base branch, try the new commit with `intelligence environment try`, then land it", EnvironmentFile, short(sha)), nil
+		return fmt.Sprintf("%s at %s is not the file that passed its try%s", EnvironmentFile, short(sha), how), nil
 	}
 	return "", nil
 }

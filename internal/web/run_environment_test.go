@@ -21,6 +21,13 @@ type serviceE2EEngine struct {
 	*fakeEngine
 	smu      sync.Mutex
 	services map[string]runner.ServiceSpec
+	ever     []string // every one started, in order
+}
+
+func (e *serviceE2EEngine) started() []string {
+	e.smu.Lock()
+	defer e.smu.Unlock()
+	return slices.Clone(e.ever)
 }
 
 func (e *serviceE2EEngine) PullPublic(context.Context, string) error { return nil }
@@ -35,6 +42,7 @@ func (e *serviceE2EEngine) RunService(_ context.Context, s runner.ServiceSpec) e
 	e.smu.Lock()
 	defer e.smu.Unlock()
 	e.services[s.Name()] = s
+	e.ever = append(e.ever, s.Name())
 	return nil
 }
 

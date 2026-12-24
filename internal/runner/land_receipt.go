@@ -376,6 +376,11 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		return finish(started, notRun("the land's out directory: "+err.Error())), nil
 	}
+	env, checksOver, err := m.checkEnvironmentFor(ctx, r, q.Sha)
+	if err != nil {
+		return finish(started, notRun("the environment of the land's checks: "+redactOutput(err.Error()))), nil
+	}
+	defer checksOver()
 	token := filepath.Join(out, LandTokenName)
 	defer func() { _ = os.Remove(token) }()
 	if strings.HasPrefix(r.st.Repo, "https://") {
@@ -417,7 +422,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		argv = append(argv, "--attested", q.Attested)
 	}
 	argv = append(argv, "--out", filepath.Join(IODir, name))
-	ex, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, r.checkEnv()...)))
+	ex, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, env...)))
 	_ = os.Remove(token)
 	uncertain := func(why string) LandResult {
 		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,

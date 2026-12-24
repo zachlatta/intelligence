@@ -410,7 +410,7 @@ func writeFileAtomic(name string, b []byte, mode os.FileMode) error {
 // ReadStatus reads a run's status file in its io directory.
 func ReadStatus(ioDir string) (Status, error) {
 	var s Status
-	b, err := os.ReadFile(filepath.Join(ioDir, StatusName))
+	b, err := readGuest(ioDir, StatusName)
 	if err != nil {
 		return s, err
 	}
@@ -862,7 +862,7 @@ func fileOf(name string) (*File, error) {
 // ReadMeta reads a checkpoint's meta.json from dir.
 func ReadMeta(dir string) (Meta, error) {
 	var m Meta
-	b, err := os.ReadFile(filepath.Join(dir, MetaName))
+	b, err := readGuest(dir, MetaName)
 	if err != nil {
 		return m, err
 	}

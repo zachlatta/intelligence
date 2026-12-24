@@ -3,12 +3,15 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -412,7 +415,7 @@ func TestATryThatCouldNotBeRemovedIsRemovedLater(t *testing.T) {
 	g.nw.mu.Lock()
 	g.nw.removeErr = nil
 	g.nw.mu.Unlock()
-	r.tries.stop()
+	r.tries.stop(time.Minute)
 	g.assertGone(t)
 }
 
@@ -553,5 +556,166 @@ func TestATrySurvivesARenewedCredential(t *testing.T) {
 	waitFor(t, "new token", func() bool { return exists(name) })
 	if tok, err := readGateway(filepath.Dir(name)); err != nil || tok.Token != "igt_setup" {
 		t.Errorf("%+v %v", tok, err)
+	}
+}
+
+// A setup makes its container's status a FIFO, or a link to a device or a file of the host's. The host neither
+// waits on it nor reads it, and the try ends when its run does, removed.
+func TestATrysStatusThatIsNoFile(t *testing.T) {
+	t.Parallel()
+	outside := filepath.Join(t.TempDir(), "status")
+	if err := os.WriteFile(outside, []byte(`{"phase":"ready"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, spoil := range map[string]string{
+		"a FIFO":                  "mkfifo \"$TEST_IO/status\"; mv -f \"$TEST_IO/status\" \"$TEST_IO/" + StatusName + "\"",
+		"a link to a device":      "ln -sf /dev/zero \"$TEST_IO/" + StatusName + "\"",
+		"a link to a host's file": "ln -sf " + outside + " \"$TEST_IO/" + StatusName + "\"",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, how := range []string{"limit", "removal"} {
+				g := newTryRig(t, map[string]string{})
+				if how == "limit" {
+					g.srv.mu.Lock()
+					g.srv.tryTime = 4
+					g.srv.mu.Unlock()
+				}
+				commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./spoil]\n", "spoil": spoil + "\ntouch $HOME/began\nsleep 60\n"})
+				end := askLater(g, commit)
+				waitFor(t, "spoiled status", func() bool { return exists(filepath.Join(g.dir, tryDirName, "work", "home", "began")) })
+				if _, err := ReadStatus(filepath.Join(g.dir, tryDirName, "io")); err == nil {
+					t.Error("the host read it")
+				}
+				if how == "removal" {
+					time.Sleep(300 * time.Millisecond) // the host has met it by now
+					began := time.Now()
+					if _, err := g.m.Remove(t.Context(), startRun, false); err != nil {
+						t.Fatal(err)
+					}
+					if took := time.Since(began); took > 30*time.Second {
+						t.Errorf("the removal took %s", took)
+					}
+				}
+				if res := <-end; res != nil && res.Result == TryPassed {
+					t.Errorf("%+v", res)
+				}
+				g.assertGone(t)
+				if got := g.srv.tried()[0].Result; got != TryFailed && got != TryInterrupted {
+					t.Errorf("recorded %q", got)
+				}
+			}
+		})
+	}
+}
+
+func askLater(g *tryRig, commit string) <-chan *TryResult {
+	out := make(chan *TryResult, 1)
+	go func() {
+		_, _, res := g.ask(context.Background(), commit)
+		out <- res
+	}()
+	return out
+}
+
+// Whatever a container puts in place of a result or a checkpoint's file, the host reads files only, of
+// its io directory, and no more of one than a result can be.
+func TestTheHostReadsOnlyFilesOfAGuests(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	io := filepath.Join(base, "io")
+	writeFiles(t, base, map[string]string{"host/" + MetaName: `{"head":"` + strings.Repeat("a", 40) + `"}`, "io/gate/x": ""})
+	if err := os.Symlink(filepath.Join(base, "host"), filepath.Join(io, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	big, err := os.Create(filepath.Join(io, StatusName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(big.Truncate(maxGuestFile+1), big.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadMeta(filepath.Join(io, "linked")); err == nil {
+		t.Error("read through a linked directory")
+	}
+	if _, err := ReadStatus(io); err == nil || !strings.Contains(err.Error(), "over 32 MiB") {
+		t.Errorf("a file with no end: %v", err)
+	}
+	for _, name := range []string{GateResultName, LandResultName, VerifyResultName, MetaName, BundleName} {
+		if err := syscall.Mkfifo(filepath.Join(io, "gate", name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(io, "gate")
+	_, e1 := ReadGateResult(dir)
+	_, e2 := ReadLandResult(dir)
+	_, e3 := ReadVerifyResult(dir)
+	_, e4 := ReadMeta(dir)
+	e5 := (&Manager{}).upload(t.Context(), "http://127.0.0.1:0", dir, BundleName, 1)
+	for i, err := range []error{e1, e2, e3, e4, e5} {
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Errorf("%d: a FIFO: %v", i, err)
+		}
+	}
+}
+
+// A try whose goroutine does not end holds up its run's end for a bounded time, and what it made is removed.
+func TestAStuckTryDoesNotHoldUpItsRun(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	g.m.cfg.TryStop = 50 * time.Millisecond
+	id := "feed0000-0000-4000-8000-00000000c0de"
+	writeFiles(t, filepath.Join(g.dir, tryDirName), map[string]string{tryRecordName: `{"id":"` + id + `"}`, "work/x": ""})
+	g.eng.startEngine.mu.Lock()
+	g.eng.running["ir-feed00000000-g0"] = true
+	g.eng.startEngine.mu.Unlock()
+	if _, err := g.nw.Create(t.Context(), id, g.cfg.Policy); err != nil {
+		t.Fatal(err)
+	}
+	r := g.m.get(startRun)
+	r.tries.mu.Lock()
+	r.tries.cur = &envTry{cancel: func() {}, done: make(chan struct{})} // never closed
+	r.tries.mu.Unlock()
+	if _, err := g.m.Remove(t.Context(), startRun, false); err != nil {
+		t.Fatal(err)
+	}
+	g.assertGone(t)
+	if exists(g.dir) {
+		t.Error("the run's directory stays")
+	}
+}
+
+// However much a setup makes of its container's status, what the server is told is within what it takes.
+func TestATrysReportIsBounded(t *testing.T) {
+	t.Parallel()
+	try := &envTry{more: make(chan struct{})}
+	now := time.Now()
+	for range 200 {
+		for _, p := range []string{PhaseSetup, "forged\x00", PhaseCheck, strings.Repeat("x", 1<<20)} {
+			try.began(p, now)
+		}
+	}
+	try.began("", now)
+	if len(try.phases) > maxTryPhases || len(try.updates) > maxTryPhases {
+		t.Errorf("%d phases, %d lines", len(try.phases), len(try.updates))
+	}
+	for _, p := range try.phases {
+		if !tryPhases[p.Phase] {
+			t.Errorf("phase %.20q", p.Phase)
+		}
+	}
+	var got struct {
+		Error  string
+		Phases []TryPhase
+	}
+	hs := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { _ = json.NewDecoder(r.Body).Decode(&got) }))
+	t.Cleanup(hs.Close)
+	a := api{server: hs.URL, key: func() (string, error) { return "hk", nil }, client: hs.Client()}
+	if err := a.finishTry(t.Context(), &run{st: state{RunID: startRun}}, "x", TryResult{Result: TryError, Error: "\x00" + strings.Repeat("é", 20<<10),
+		Phases: make([]TryPhase, 50)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Error) > maxTryError || strings.ContainsRune(got.Error, 0) || len(got.Phases) != maxTryPhases {
+		t.Errorf("sent %d bytes and %d phases", len(got.Error), len(got.Phases))
 	}
 }
