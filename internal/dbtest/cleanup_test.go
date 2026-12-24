@@ -2,6 +2,8 @@ package dbtest
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -12,6 +14,29 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/db"
 )
+
+// inventedHash is a migration version of this test's alone: another checkout may run the same test on
+// the shared server at the same time.
+func inventedHash() string { return fmt.Sprintf("deadbeef%04x", rand.IntN(1<<16)) }
+
+// waitHeld waits until exactly n slots of version hash are held. Postgres lets go of a closed
+// connection's locks a moment later.
+func waitHeld(t *testing.T, admin *pgx.Conn, hash string, n int) {
+	t.Helper()
+	var held int
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if err := admin.QueryRow(context.Background(), `SELECT count(*) FROM pg_locks
+			WHERE locktype = 'advisory' AND objsubid = 2 AND classid = $1::int::oid`, slotClassFor(hash)).Scan(&held); err != nil {
+			t.Fatal(err)
+		}
+		if held == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d slots of %s are held, want %d", held, hash, n)
+		}
+	}
+}
 
 // cleanupServer is an admin connection to the test server and a check of which databases of an
 // invented migration version are on it. Whatever the test leaves of that version goes at its end.
@@ -84,7 +109,7 @@ func slotWorks(t *testing.T, sp *slotPool, s *slot) {
 // the next full suite had no space for its own.
 func TestCleanupLeavesAnotherVersionOnlyItsSlotInUse(t *testing.T) {
 	t.Parallel()
-	const hash = "deadbeef0003"
+	hash := inventedHash()
 	base, admin, databases := cleanupServer(t, hash)
 
 	ended, running := newSlotPool(base, hash), newSlotPool(base, hash)
@@ -95,6 +120,7 @@ func TestCleanupLeavesAnotherVersionOnlyItsSlotInUse(t *testing.T) {
 	}
 	held := mustAcquire(t, running)
 	ended.closeAll()
+	waitHeld(t, admin, hash, 1)
 
 	dropStaleVersions(context.Background(), admin, db.MigrationHash())
 	want := []string{held.name, "tmpl_" + hash}
@@ -105,6 +131,7 @@ func TestCleanupLeavesAnotherVersionOnlyItsSlotInUse(t *testing.T) {
 	slotWorks(t, running, mustAcquire(t, running)) // its template still makes new ones
 
 	running.closeAll()
+	waitHeld(t, admin, hash, 0)
 	dropStaleVersions(context.Background(), admin, db.MigrationHash())
 	if got := databases(); len(got) > 0 {
 		t.Errorf("databases left once nobody uses the version: %v", got)
@@ -114,7 +141,7 @@ func TestCleanupLeavesAnotherVersionOnlyItsSlotInUse(t *testing.T) {
 func TestASlotBeingDroppedCannotBeClaimed(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	const hash = "deadbeef0004"
+	hash := inventedHash()
 	base, admin, databases := cleanupServer(t, hash)
 	first := newSlotPool(base, hash)
 	t.Cleanup(first.closeAll)
@@ -135,6 +162,7 @@ func TestASlotBeingDroppedCannotBeClaimed(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.closeAll()
+	waitHeld(t, admin, hash, 0)
 	cleaner, err := pgx.Connect(ctx, base)
 	if err != nil {
 		t.Fatal(err)
@@ -175,20 +203,28 @@ func TestASlotBeingDroppedCannotBeClaimed(t *testing.T) {
 	if got := databases(); slices.ContainsFunc(got, func(name string) bool { return strings.HasPrefix(name, "s_") }) {
 		t.Errorf("slot databases left: %v", got)
 	}
-	next.nextHint = 0
-	again := mustAcquire(t, next)
-	if again.id != dropped.id {
-		t.Errorf("claimed slot %d once the drop was over, want %d again", again.id, dropped.id)
+	// Another test's cleanup may still be looking at the slot, which holds its lock for a moment.
+	for deadline := time.Now().Add(20 * time.Second); id != dropped.id; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("slot %d cannot be claimed again once its drop is over", dropped.id)
+		}
+		next.nextHint = 0
+		if id, err = next.claimSlotIDLocked(ctx, admin); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.Exec(ctx, "SELECT pg_advisory_unlock($1::int, $2::int)", next.slotClass, id); err != nil {
+			t.Fatal(err)
+		}
 	}
-	slotWorks(t, next, again)
+	slotWorks(t, next, mustAcquire(t, next))
 }
 
 // Every test process cleaned only as it started, and not at all while another one was cleaning, so
 // what a run left behind meanwhile stayed until the space was gone.
 func TestMakingADatabaseClearsWhatOtherVersionsLeftSinceTheProcessStarted(t *testing.T) {
 	t.Parallel()
-	const hash = "deadbeef0005"
-	base, _, databases := cleanupServer(t, hash)
+	hash := inventedHash()
+	base, admin, databases := cleanupServer(t, hash)
 	mine := newSlotPool(base, db.MigrationHash())
 	t.Cleanup(mine.closeAll)
 	mustAcquire(t, mine)
@@ -196,6 +232,7 @@ func TestMakingADatabaseClearsWhatOtherVersionsLeftSinceTheProcessStarted(t *tes
 	other := newSlotPool(base, hash)
 	mustAcquire(t, other)
 	other.closeAll()
+	waitHeld(t, admin, hash, 0)
 
 	mine.adminMu.Lock()
 	mine.nextHint = 500 // an id no other test process has a database for

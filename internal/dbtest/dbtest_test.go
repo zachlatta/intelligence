@@ -376,8 +376,8 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 	defer admin.Close(ctx)
 
 	// Two synthetic 12-hex-char hashes distinct from db.MigrationHash().
-	idleHash := "deadbeef0001"
-	busyHash := "deadbeef0002"
+	idleHash := inventedHash()
+	busyHash := inventedHash()
 	if idleHash == db.MigrationHash() || busyHash == db.MigrationHash() {
 		t.Fatal("synthetic test hash collided with MigrationHash")
 	}

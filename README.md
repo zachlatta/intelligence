@@ -8116,6 +8116,15 @@ changed). Nothing in a reset is DDL, so the tests' backends keep their cached pl
 makes a database, `dbtest` drops what other migration versions no longer use: each slot no process
 holds (under the slot's own lock, so nobody claims it meanwhile), and a version's template and roles
 once none of its slots is held. So the warm container never fills up with what other runs left.
+The slots in use can still want more than its 4 GB: a full suite holds up to 72 (about 28 MB each),
+and each test run beside it one per test at once, on whatever migrations its branch has. So `dbtest`
+asks the server how much of its disk is free, and makes a database only while 512 MB stay free (an
+eighth of a smaller disk), for what the running tests and the write-ahead log still write. Without
+that room, or when Postgres says its disk is full (SQLSTATE 53100), it drops every slot nobody
+holds, of its own version too, and otherwise the test waits: for a slot another test of its process
+gives back, or for another run to end. A run without any slot needs only half the reserve, so each
+one gets on. After five minutes the test fails and says how much was free. Checkouts older than this
+do not wait, and can still fill the disk.
 
 Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
 server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -198,6 +199,9 @@ func newSlotPool(base, hash string) *slotPool {
 		slotClass:   slotClassFor(hash),
 		byName:      make(map[string]*slot),
 		byReadonly:  make(map[*pgxpool.Pool]*slot),
+		disk:        diskOf,
+		patience:    spacePatience,
+		freed:       make(chan struct{}, 1),
 	}
 }
 
@@ -323,6 +327,10 @@ type slotPool struct {
 	byReadonly map[*pgxpool.Pool]*slot
 	all        []*slot
 
+	disk     func(context.Context, *pgx.Conn) (diskSpace, bool)
+	patience time.Duration // how long acquire waits for room on the disk
+	freed    chan struct{} // a database given back while a test waits for room
+
 	adminMu  sync.Mutex
 	admin    *pgx.Conn
 	nextHint int32
@@ -419,6 +427,9 @@ func (sp *slotPool) buildTemplateLocked(ctx context.Context, admin *pgx.Conn) er
 		return err
 	}
 
+	if err := sp.makeRoom(ctx, admin, true); err != nil {
+		return err
+	}
 	// One name per version, under its lock: what a killed build left is this build's to replace.
 	tmpName := sp.tmplName + buildSuffix
 	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{tmpName}.Sanitize()+" WITH (FORCE)"); err != nil {
@@ -497,7 +508,8 @@ func isHex12(s string) bool {
 // with no slot in use. It runs before every CREATE DATABASE, not once per process, so the server
 // holds this version and the slots in use, whatever ended meanwhile, and a full suite never runs
 // out of space for what other runs left. It waits for another process's cleanup, whose space this
-// one needs too. A database it cannot drop is left for the next cleanup.
+// one needs too. A database it cannot drop is left for the next cleanup. With no keepHash it does
+// the same to every version.
 func dropStaleVersions(ctx context.Context, admin *pgx.Conn, keepHash string) {
 	stale := func() map[string][]string {
 		rows, err := admin.Query(ctx, `SELECT datname::text FROM pg_database WHERE datname LIKE 'tmpl\_%' OR datname LIKE 's\_%'
@@ -534,13 +546,16 @@ func dropStaleVersions(ctx context.Context, admin *pgx.Conn, keepHash string) {
 	}
 }
 
-// dropIdleSlot drops slot id of version hash unless a process holds it. It holds the slot's own
+// dropIdleSlot drops slot id of version hash unless a process holds it, this one included: a session
+// can take a lock it already has once more, so what it holds itself is looked up first. It holds the slot's own
 // lock meanwhile, so nobody claims a database that is going. The lock alone says whether a slot is
 // in use: a process that has ended is connected for a moment longer, and the drop cuts that.
 func dropIdleSlot(ctx context.Context, admin *pgx.Conn, hash string, id int32) {
 	class := slotClassFor(hash)
 	var idle bool
-	if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::int, $2::int)", class, id).Scan(&idle); err != nil || !idle {
+	if err := admin.QueryRow(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2
+			AND classid = $1::int::oid AND objid = $2::int::oid AND pid = pg_backend_pid())
+		THEN false ELSE pg_try_advisory_lock($1::int, $2::int) END`, class, id).Scan(&idle); err != nil || !idle {
 		return
 	}
 	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1::int, $2::int)", class, id) //nolint:errcheck
@@ -724,18 +739,9 @@ func (sp *slotPool) claimSlotIDLocked(ctx context.Context, admin *pgx.Conn) (int
 	return 0, errors.New("exhausted dbtest slot IDs")
 }
 
-func (sp *slotPool) acquire(ctx context.Context) (*slot, error) {
-	// Fast path: pop an already-warm, clean slot from this process's free list.
-	sp.mu.Lock()
-	if n := len(sp.free); n > 0 {
-		s := sp.free[n-1]
-		sp.free = sp.free[:n-1]
-		sp.mu.Unlock()
-		return s, nil
-	}
-	sp.mu.Unlock()
-
-	// Cold path: claim a cluster-wide slot ID and attach to (or create) its database.
+// open claims a cluster-wide slot ID and attaches to its database, or makes it. An error leaves
+// neither. urgent is makeRoom's.
+func (sp *slotPool) open(ctx context.Context, urgent bool) (_ *slot, err error) {
 	sp.adminMu.Lock()
 	admin, err := sp.adminConnLocked(ctx)
 	if err != nil {
@@ -759,11 +765,19 @@ func (sp *slotPool) acquire(ctx context.Context) (*slot, error) {
 			coalesce((SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1), '')`,
 		name, role).Scan(&dbExists, &roleExists, &savedFP)
 	sp.adminMu.Unlock()
+	defer func() {
+		if err != nil {
+			sp.giveUp(id, name, role)
+		}
+	}()
 	if err != nil {
 		return nil, err
 	}
+	sp.mu.Lock()
+	urgent = urgent || len(sp.byName) == 0
+	sp.mu.Unlock()
 
-	s, err := sp.initSlot(ctx, id, name, role, pass, dbExists, roleExists, savedFP)
+	s, err := sp.initSlot(ctx, id, name, role, pass, dbExists, roleExists, savedFP, urgent)
 	if err != nil {
 		return nil, err
 	}
@@ -774,6 +788,21 @@ func (sp *slotPool) acquire(ctx context.Context) (*slot, error) {
 	sp.all = append(sp.all, s)
 	sp.mu.Unlock()
 	return s, nil
+}
+
+// giveUp drops what is left of a slot that could not be opened, and its claim. The next claim
+// starts from the first ID again: a slot another process has left there needs no room.
+func (sp *slotPool) giveUp(id int32, name, role string) {
+	ctx := context.Background()
+	sp.adminMu.Lock()
+	defer sp.adminMu.Unlock()
+	admin, err := sp.adminConnLocked(ctx)
+	if err != nil {
+		return
+	}
+	dropSlotDB(ctx, admin, name, role)
+	_, _ = admin.Exec(ctx, "SELECT pg_advisory_unlock($1::int, $2::int)", sp.slotClass, id)
+	sp.nextHint = 0
 }
 
 // Get implements db.AccountPoolCache, returning a warm per-slot account-role pool if cached.
@@ -813,7 +842,7 @@ func (sp *slotPool) Put(readonly *pgxpool.Pool, role string, pool *pgxpool.Pool)
 	return true
 }
 
-func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass string, dbExists, roleExists bool, savedFP string) (*slot, error) {
+func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass string, dbExists, roleExists bool, savedFP string, urgent bool) (*slot, error) {
 	ownerURL, err := withDB(sp.base, name, "", "")
 	if err != nil {
 		return nil, err
@@ -871,8 +900,14 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 	if err == nil {
 		dropStaleVersions(ctx, admin, sp.hash)
 		err = sp.withTemplateLocked(ctx, admin, func() error {
+			if err := sp.makeRoom(ctx, admin, urgent); err != nil {
+				return err
+			}
 			_, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
 				" TEMPLATE "+pgx.Identifier{sp.tmplName}.Sanitize()+" STRATEGY FILE_COPY")
+			if outOfSpace(err) {
+				dropUnheld(ctx, admin) // for the next try
+			}
 			return err
 		})
 	}
@@ -1176,6 +1211,7 @@ func (sp *slotPool) release(s *slot) {
 		sp.mu.Lock()
 		sp.free = append(sp.free, s)
 		sp.mu.Unlock()
+		sp.gaveBack()
 		return
 	}
 
@@ -1196,6 +1232,7 @@ func (sp *slotPool) release(s *slot) {
 		_, _ = admin.Exec(ctx, "SELECT pg_advisory_unlock($1::int, $2::int)", sp.slotClass, s.id)
 	}
 	sp.adminMu.Unlock()
+	sp.gaveBack()
 }
 
 func dropSlotDB(ctx context.Context, admin *pgx.Conn, name, role string) {
