@@ -60,8 +60,8 @@ SELECT b.id,
        b.deleted_at,
        (SELECT count(*) FROM bot_files f WHERE f.bot_id = b.id) AS files,
        (SELECT count(*) FROM bot_threads th WHERE th.bot_id = b.id AND th.archived_at IS NULL) AS threads,
-       (SELECT max(th.last_message_at) FROM bot_threads th WHERE th.bot_id = b.id AND (th.is_default OR NOT b.owner_main)) AS last_message_at,
-       (SELECT count(*) FROM bot_turns t WHERE t.bot_id = b.id AND t.status = 'queued') AS queued_turns,
+       (SELECT max(th.last_message_at) FROM bot_threads th WHERE th.bot_id = b.id AND (th.is_default OR NOT b.owner_main) AND th.topic_id IS NULL) AS last_message_at,
+       (SELECT count(*) FROM bot_turns t WHERE t.bot_id = b.id AND t.status = 'queued' AND t.kind <> 'comms') AS queued_turns,
        a.id AS active_turn_id,
        a.status AS active_turn_status,
        a.host AS active_turn_host,
@@ -87,7 +87,7 @@ SELECT b.id,
        g.max_rounds AS active_goal_max_rounds,
        (SELECT count(*) FROM bot_goals og
         WHERE og.bot_id = b.id AND og.status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')) AS open_goals,
-       (SELECT count(*) FROM bot_turns t WHERE t.bot_id = b.id AND t.status IN ('starting', 'running')) AS active_turns,
+       (SELECT count(*) FROM bot_turns t WHERE t.bot_id = b.id AND t.status IN ('starting', 'running') AND t.kind <> 'comms') AS active_turns,
        g.thread_id AS active_goal_thread_id,
        b.max_turns,
        m.from_owner AS last_message_from_owner,
@@ -102,7 +102,7 @@ SELECT b.id,
        b.owner_main,
        (SELECT th.id FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background) AS background_thread_id,
        (SELECT count(*) FROM bot_turns t JOIN bot_threads th ON th.id = t.thread_id
-        WHERE t.bot_id = b.id AND t.status IN ('starting', 'running') AND NOT (th.is_default AND t.lane_id = th.id)) AS background_turns,
+        WHERE t.bot_id = b.id AND t.status IN ('starting', 'running') AND NOT (th.is_default AND t.lane_id = th.id) AND t.kind <> 'comms') AS background_turns,
        (SELECT count(*) FROM bot_turns t JOIN bot_threads th ON th.id = t.thread_id
         WHERE t.bot_id = b.id AND t.status = 'queued' AND th.is_default AND t.lane_id = th.id) AS main_queued_turns,
        (SELECT t.status FROM bot_turns t JOIN bot_threads th ON th.id = t.thread_id
@@ -112,7 +112,7 @@ SELECT b.id,
 FROM bots b
 LEFT JOIN LATERAL (
     SELECT t.id, t.status, t.host, t.agent_id FROM bot_turns t JOIN bot_threads th ON th.id = t.thread_id
-    WHERE t.bot_id = b.id AND t.status IN ('starting', 'running')
+    WHERE t.bot_id = b.id AND t.status IN ('starting', 'running') AND t.kind <> 'comms'
     ORDER BY (th.is_default AND t.lane_id = th.id) DESC, t.kind = 'message' DESC, t.created_at, t.id
     LIMIT 1
 ) a ON true
@@ -129,7 +129,9 @@ LEFT JOIN LATERAL (
             ORDER BY l.n LIMIT 1) AS preview
     FROM (SELECT * FROM bot_messages n WHERE n.id = CASE
               WHEN b.owner_main THEN (SELECT max(o.id) FROM bot_messages o WHERE o.thread_id = (SELECT th.id FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default))
-              ELSE (SELECT max(o.id) FROM bot_messages o WHERE o.bot_id = b.id) END) x
+              ELSE (SELECT o.id FROM bot_messages o WHERE o.bot_id = b.id
+                        AND NOT EXISTS (SELECT 1 FROM bot_threads h WHERE h.id = o.thread_id AND h.topic_id IS NOT NULL)
+                    ORDER BY o.id DESC LIMIT 1) END) x
     JOIN bot_message_senders s ON s.message_id = x.id
 ) m ON true
 LEFT JOIN model_groups fg ON fg.id = b.model_group_id
