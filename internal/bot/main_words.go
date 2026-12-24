@@ -375,6 +375,7 @@ func (in PromptInput) backgroundRules() string {
 		if in.Other.AskedOf != "" {
 			return b.String()
 		}
+		b.WriteString("One post for one thing they asked for; a second only when it changes something for them.\n")
 	}
 	if in.Bot.Primary && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.answerTo != 0 }) {
 		b.WriteString("With that answer you may ask another bot for the next step (`intelligence bot delegate`). Its answer wakes you as this one did, and the owner is told nothing until then: " +

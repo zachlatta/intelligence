@@ -484,7 +484,7 @@ func TestADecisionIsAnsweredInTheMainChat(t *testing.T) {
 		t.Error("the main chat has a turn for an answer that went on")
 	}
 	f.wantChat("main chat", b.DefaultThreadID, "bot bot: **Book the hall?**\n\n40 for Friday. I would.", "user owner: Yes, but only till ten",
-		"bot bot: **Book the band?**\n\n200.", "bot bot: Booked till ten.")
+		"bot bot: **Book the band?**\n\n200.", "bot bot: **Booked till ten.**")
 	m := f.does(f.post1("helper", owner, NewMessage{Text: "What is next?"}).TurnID, "agent-main", "The band.")
 	has(t, "the main chat's prompt", m.Prompt, "Yes, but only till ten")
 	f.pass()
@@ -495,7 +495,7 @@ func TestADecisionIsAnsweredInTheMainChat(t *testing.T) {
 		t.Error("nor told")
 	}
 	// what came of the answer is brought to the owner too
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND asked_message_id = $1 AND body = 'Booked till ten.'`, ans.ID); n != 1 {
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND asked_message_id = $1 AND title = 'Booked till ten.'`, ans.ID); n != 1 {
 		t.Error("the owner does not hear what came of their answer")
 	}
 
@@ -613,7 +613,7 @@ func TestWhatTheOwnerAskedForComesBack(t *testing.T) {
 		f.clock.Add(time.Minute)
 		f.pass()
 	}
-	f.wantChat("A's main chat", a.DefaultThreadID, "user owner: When does the museum open on Friday?", "bot bot: Scout is looking.", "bot bot: The museum opens at ten on Friday.")
+	f.wantChat("A's main chat", a.DefaultThreadID, "user owner: When does the museum open on Friday?", "bot bot: Scout is looking.", "bot bot: **The museum opens at ten on Friday.**")
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'asked' AND asked_message_id = $2`, a.ID, asked.ID); n != 1 {
 		t.Errorf("%d posts, want one linked to the owner's message", n)
 	}
@@ -780,7 +780,7 @@ func TestTheEndOfARunComesBack(t *testing.T) {
 		t.Fatalf("background = %q", got)
 	}
 	f.does(f.queued(b.BackgroundThreadID), "agent-bg", "The page works again.")
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE asked_message_id = $1 AND body = 'The page works again.'`, m.ID); n != 1 {
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE asked_message_id = $1 AND title = 'The page works again.'`, m.ID); n != 1 {
 		t.Errorf("%d posts", n)
 	}
 }
@@ -899,7 +899,7 @@ func TestTheMainChatKnowsItsRoutinesPosts(t *testing.T) {
 	f.clock.Add(time.Hour)
 	f.pass()
 	f.does(f.routineTurn(once.ID), "agent-r2", "Call the baker.")
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND body = 'Call the baker.'`); n != 1 {
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND title = 'Call the baker.'`); n != 1 {
 		t.Errorf("%d reminders reached the owner", n)
 	}
 }

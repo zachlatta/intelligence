@@ -65,7 +65,7 @@ type botStreamPost struct {
 	Title     string         `json:"title"`
 	About     []botStreamRef `json:"about"`              // the background messages it is about
 	Topic     string         `json:"topic,omitempty"`    // the page of the topic in Channels it comes from
-	Asked     *botStreamRef  `json:"asked,omitempty"`    // the owner's message it is the outcome of
+	Asked     *botStreamRef  `json:"asked,omitempty"`    // the owner's message it is the outcome of; its text is the title of the post they answered with it, if any
 	AnswerID  int64          `json:"answerId,omitempty"` // the owner's answer, in the main chat
 	// Request is what a decision is about, when that waits for the owner by itself: its row of Needs you, with
 	// its own buttons, settles it.
@@ -422,7 +422,7 @@ func readBotBackground(ctx context.Context, v viewer, id string) (*botStreamBack
 // readBotPosts is the posts p that where names, with the messages they link to.
 func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]botStreamPost, error) {
 	rows, err := v.pool.Query(ctx, `SELECT p.id::text, coalesce(p.message_id, 0), p.reason, p.status, p.title, coalesce(p.answer_message_id, 0),
-			coalesce(a.id, 0), coalesce(a.thread_id::text, ''), coalesce(left(a.body, 1000), ''),
+			coalesce(a.id, 0), coalesce(a.thread_id::text, ''), CASE WHEN a.id IS NULL THEN '' ELSE left(`+bot.PostAskedWords+`, 1000) END,
 			coalesce((SELECT jsonb_agg(jsonb_build_object('id', m.id, 'threadId', m.thread_id, 'text', left(m.body, 1000)) ORDER BY m.id)
 				FROM bot_messages m WHERE m.id = ANY(p.about_message_ids)), '[]'),
 			coalesce((SELECT '/bots/channels/' || c.slug || '/' || o.id FROM bot_threads h JOIN comms_topics o ON o.id = h.topic_id

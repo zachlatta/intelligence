@@ -52,7 +52,7 @@ func TestAnAnswerIsNoRequestSoTheNextStepCanBeHandedOn(t *testing.T) {
 				f.clock.Add(time.Minute)
 				f.pass()
 			}
-			f.wantChat("A's main chat", a.DefaultThreadID, "user owner: What would the boathouse cost on Friday?", "bot bot: Scout is looking.", "bot bot: Free on Friday, for 120.")
+			f.wantChat("A's main chat", a.DefaultThreadID, "user owner: What would the boathouse cost on Friday?", "bot bot: Scout is looking.", "bot bot: **Free on Friday, for 120.**")
 			if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE asked_message_id = $1`, asked.ID); n != 1 {
 				t.Errorf("the owner got %d posts, want one", n)
 			}

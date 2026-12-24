@@ -5513,7 +5513,9 @@ cannot have it (400), as its two sides would share the checkout. With it on:
 - *What the owner asked for comes back.* The id of their message (`asked_message_id`) goes along
   with what a turn hands on: a message to another bot, a goal, a one-time routine, a workflow run. The
   turn that hears the outcome is told what they asked (`bot_turns.reports`), and its answer is posted as
-  `asked` unless it posted one itself or kept quiet. For each run the bot started for them, Intelligence
+  `asked` unless it posted one itself or kept quiet. That post's title is the answer's own first sentence
+  (`answerPost`), and beside it is what they asked, or, when that was an answer to a post or a word or three right after
+  one, that post's title. For each run the bot started for them, Intelligence
   says once in the background that it ended (`bot_run_outcomes`).
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
   handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they

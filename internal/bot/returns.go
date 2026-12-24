@@ -285,17 +285,16 @@ func askedBotHearsTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 	return hears, err
 }
 
-// askedPostTx posts text as the outcome of what the owner asked b for in p.Asked, and tells them.
+// askedPostTx posts text as the outcome of what the owner asked b for in p.Asked, and tells them. With no
+// title, text is turn t's final answer, whose first sentence is the title (answerPost).
 func askedPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, p ownerPost, text string, now time.Time) (*pending, error) {
 	p.Reason, p.TurnID = ReasonAsked, t.ID
+	text = clipText(text, maxReportRunes)
 	if p.Title == "" {
-		var asked string
-		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM bot_messages WHERE id = $1), '')`, p.Asked).Scan(&asked); err != nil {
-			return nil, err
-		}
-		p.Title = "You asked: " + clipText(oneLineText(neutralizeAttachments(asked)), 120)
+		p.Title, p.Body, text = answerPost(text)
+	} else {
+		p.Body = text
 	}
-	p.Body = clipText(text, maxReportRunes)
 	p, err := newPostTx(ctx, tx, b, p, text, now)
 	if err != nil {
 		return nil, err

@@ -194,7 +194,7 @@ func TestWhatReachedNobodyFirstWakesTheBotTheOwnerAsked(t *testing.T) {
 					f.later(silentAfter * 2)
 				}
 				f.want("in the end", posts, 1)
-				if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE body = 'It leaves from platform 3.' AND reason = 'asked' AND asked_message_id = $1`, f.asked.ID); n != posts {
+				if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE title = 'It leaves from platform 3.' AND reason = 'asked' AND asked_message_id = $1`, f.asked.ID); n != posts {
 					t.Errorf("%d posts with its words", n)
 				}
 			})
@@ -218,7 +218,7 @@ func TestTheRecoveryAsksForNoFilesAgain(t *testing.T) {
 	a := f.does(f.heard(), "agent-a-again", "It leaves from platform 3.")
 	has(t, "the prompt", asks(a.Prompt), askedAndUntold, "Platform 3, see")
 	hasNot(t, "the prompt", asks(a.Prompt), gone)
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE body = 'It leaves from platform 3.' AND asked_message_id = $1`, f.asked.ID); n != 1 {
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE title = 'It leaves from platform 3.' AND asked_message_id = $1`, f.asked.ID); n != 1 {
 		t.Errorf("%d posts with its words, want 1", n)
 	}
 	f.later(silentAfter * 2)
