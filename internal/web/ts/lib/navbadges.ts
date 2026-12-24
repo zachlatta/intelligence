@@ -6,18 +6,24 @@ export const PROPOSALS_QUERY = "SELECT count(*) FROM workflow_proposal_status WH
 export const BOTS_UNREAD_QUERY = "SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0";
 export const NEEDS_YOU_QUERY = "SELECT count(*) FROM needs_you WHERE NOT older";
 
+/** A count whose connection was lost is asked for again after each of these (ms): a phone that changes networks drops it. */
+const AGAIN_MS = [500, 1000, 2000];
+
 interface SQLResponse {
   rows?: unknown[][];
 }
 
-async function count(fetchFn: typeof fetch, query: string): Promise<number | null> {
+async function count(fetchFn: typeof fetch, query: string, again: number[]): Promise<number | null> {
   try {
     const r = await fetchFn("/api/sql?q=" + encodeURIComponent(query));
     if (!r.ok) return null;
     const data = (await r.json()) as SQLResponse;
     return Number(data.rows?.[0]?.[0] || 0);
   } catch {
-    return null;
+    const [ms, ...rest] = again;
+    if (ms === undefined) return null;
+    await new Promise((done) => setTimeout(done, ms));
+    return count(fetchFn, query, rest);
   }
 }
 
@@ -52,8 +58,9 @@ export function followBotsBadge(needs: number, unread: number): void {
 }
 
 /** showNavBadges fills the menu's proposal and bot counts; a failed read leaves them as they are. */
-export async function showNavBadges(fetchFn: typeof fetch = fetch): Promise<void> {
-  const [proposals, bots, needs] = await Promise.all([count(fetchFn, PROPOSALS_QUERY), count(fetchFn, BOTS_UNREAD_QUERY), count(fetchFn, NEEDS_YOU_QUERY)]);
+export async function showNavBadges(fetchFn: typeof fetch = fetch, again = AGAIN_MS): Promise<void> {
+  const read = (query: string): Promise<number | null> => count(fetchFn, query, again);
+  const [proposals, bots, needs] = await Promise.all([read(PROPOSALS_QUERY), read(BOTS_UNREAD_QUERY), read(NEEDS_YOU_QUERY)]);
   if (proposals !== null) {
     show("proposals-count", "nav-sw-proposals", proposals, (n) => n + " pending " + (n === 1 ? "proposal" : "proposals"),
       (n) => "Proposals, " + n + " pending");

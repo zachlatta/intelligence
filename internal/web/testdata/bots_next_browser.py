@@ -2220,9 +2220,21 @@ def addresses(browser):
 
     # other pages' menu goes to Bots, and counts what needs the reader, else what is unread in it
     control("say", thread=chief, text="News from Chief")
+    lost = []  # each count's first read, as when the network changes while the page loads
+
+    def lose(route):
+        if route.request.url in lost:
+            route.continue_()
+        else:
+            lost.append(route.request.url)
+            route.abort("connectionreset")
+    counts = re.compile(r"/api/sql\?q=SELECT%20count")
+    app.page.route(counts, lose)
     app.page.goto(base + "/workflows")
     n = sql("SELECT count(*) FROM needs_you WHERE NOT older")[0][0]
     expect(app.page.locator("#nav-sw-bots")).to_have_attribute("title", f"{n} things need you")
+    check(len(lost) == 3, f"lost {lost}")
+    app.page.unroute(counts)
     settle_all()
     app.page.goto(base + "/workflows")
     expect(app.page.locator("#nav-sw-bots")).to_have_attribute("title", "1 bot with unread messages")

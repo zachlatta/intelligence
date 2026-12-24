@@ -3,7 +3,8 @@
   var PROPOSALS_QUERY = "SELECT count(*) FROM workflow_proposal_status WHERE effective_status='pending'";
   var BOTS_UNREAD_QUERY = "SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0";
   var NEEDS_YOU_QUERY = "SELECT count(*) FROM needs_you WHERE NOT older";
-  async function count(fetchFn, query) {
+  var AGAIN_MS = [500, 1000, 2000];
+  async function count(fetchFn, query, again) {
     try {
       const r = await fetchFn("/api/sql?q=" + encodeURIComponent(query));
       if (!r.ok)
@@ -11,7 +12,11 @@
       const data = await r.json();
       return Number(data.rows?.[0]?.[0] || 0);
     } catch {
-      return null;
+      const [ms, ...rest] = again;
+      if (ms === undefined)
+        return null;
+      await new Promise((done) => setTimeout(done, ms));
+      return count(fetchFn, query, rest);
     }
   }
   function show(menuCount, switcher, n, title, aria) {
@@ -34,8 +39,9 @@
       show("bots-unread", "nav-sw-bots", unread, (n) => n + " " + (n === 1 ? "bot" : "bots") + " with unread messages", (n) => "Bots, " + n + " with unread messages");
     }
   }
-  async function showNavBadges(fetchFn = fetch) {
-    const [proposals, bots, needs] = await Promise.all([count(fetchFn, PROPOSALS_QUERY), count(fetchFn, BOTS_UNREAD_QUERY), count(fetchFn, NEEDS_YOU_QUERY)]);
+  async function showNavBadges(fetchFn = fetch, again = AGAIN_MS) {
+    const read = (query) => count(fetchFn, query, again);
+    const [proposals, bots, needs] = await Promise.all([read(PROPOSALS_QUERY), read(BOTS_UNREAD_QUERY), read(NEEDS_YOU_QUERY)]);
     if (proposals !== null) {
       show("proposals-count", "nav-sw-proposals", proposals, (n) => n + " pending " + (n === 1 ? "proposal" : "proposals"), (n) => "Proposals, " + n + " pending");
     }
