@@ -237,7 +237,7 @@ func TestFinishContainerProviderErrorFailsAndRetries(t *testing.T) {
 	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bot_turns SET status = 'running', runtime = 'container', host = 'host-1', provider = 'antigravity', model = 'model-a', agent_id = 'agent-c1' WHERE id = $1`, m.TurnID); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", m.TurnID, "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n", "")
+	turn, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", m.TurnID, hostclient.BotContainerFinish{Answer: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestFinishContainerAgentErrorStatusExtractsRealErrorAndRetries(t *testing.T
 	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bot_turns SET status = 'running', runtime = 'container', host = 'host-1', provider = 'antigravity', model = 'model-a', agent_id = 'agent-c1' WHERE id = $1`, m.TurnID); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", m.TurnID, "[System Error] API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.", "its agent error")
+	turn, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", m.TurnID, hostclient.BotContainerFinish{Answer: "[System Error] API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.", Error: "its agent error"})
 	if err != nil {
 		t.Fatal(err)
 	}

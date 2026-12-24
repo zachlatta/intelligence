@@ -179,7 +179,7 @@ func TestReplySentBackIsPostedWhenTheTurnEnds(t *testing.T) {
 		}, TurnFailed},
 		"its container ends": {func(t *testing.T, f *engineFixture, turn string) {
 			f.exec(`UPDATE bot_turns SET runtime = 'container' WHERE id = $1`, turn)
-			_, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", turn, "I will leave it at that.", "")
+			_, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", turn, hostclient.BotContainerFinish{Answer: "I will leave it at that."})
 			must(t, err)
 		}, TurnSucceeded},
 		"an older server ends it": {func(_ *testing.T, f *engineFixture, turn string) {

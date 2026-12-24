@@ -1752,6 +1752,15 @@ func needsFinalCheck(t Turn) bool {
 	return true
 }
 
+// clipReply is an agent's final text as a reply: trimmed, and cut to what a message holds.
+func clipReply(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > maxMessageBytes {
+		return strings.ToValidUTF8(s[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+	}
+	return s
+}
+
 // normalizeReplyText collapses all Unicode whitespace runs (spaces, tabs, line breaks) into single
 // spaces so dedup ignores spacing and line-break differences.
 func normalizeReplyText(s string) string {
@@ -1940,9 +1949,7 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		if text == "" || isQuiet(text) {
 			return "", "", nil
 		}
-		if len(text) > maxMessageBytes {
-			text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
-		}
+		text = clipReply(text)
 		dup, err := alreadyPostedInTurnTx(ctx, tx, t.ID, text)
 		if err != nil || dup {
 			return "", "", err
@@ -1961,9 +1968,7 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		case text == "":
 			return "", "", nil
 		}
-		if len(text) > maxMessageBytes {
-			text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
-		}
+		text = clipReply(text)
 		if t.Kind == KindComms {
 			return "replied", "", finalAnswerInTopicTx(ctx, tx, account, t, text, now)
 		}

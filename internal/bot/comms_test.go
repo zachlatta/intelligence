@@ -1122,7 +1122,7 @@ func TestAContainerTurnAnswersInItsTopic(t *testing.T) {
 	if _, err := f.s.HostPostTopic(f.ctx, f.ann, "box-1", id, CommsPost{Topic: p.Topic.ID, Text: "Looking."}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", id, "All good. @beta-bot go on", ""); err != nil {
+	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", id, hostclient.BotContainerFinish{Answer: "All good. @beta-bot go on"}); err != nil {
 		t.Fatal(err)
 	}
 	f.pass()

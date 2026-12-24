@@ -16,6 +16,11 @@ func timelineEntry(t *testing.T, seq int, item map[string]any) paseo.TimelineEnt
 	return paseo.TimelineEntry{SeqStart: seq, SeqEnd: seq, Item: b}
 }
 
+// lastAnswer is what a container turn's host sends as its agent's last words.
+func lastAnswer(entries []paseo.TimelineEntry) string {
+	return SummarizeContainerTimeline(entries, "").Answer
+}
+
 func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 	t.Parallel()
 	replyTool := func(seq int, cmd string) paseo.TimelineEntry {

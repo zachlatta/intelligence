@@ -6838,8 +6838,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   timeline in transcript order, extracts the last `assistant_message` written after the turn's
   last `intelligence bot reply` tool call along with reply-call counts, and posts `POST
   /api/bot-turns/{id}/finish`. The server matches those counts against the turn's recorded replies
-  (failing safe if a recorded reply cannot be placed) and posts the final answer unless the turn kept
-  quiet, the answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn
+  (failing safe if a recorded reply cannot be placed, or if a host's older client sent no counts) and
+  posts the final answer unless the turn kept quiet, the answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn
   posted (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,
   and duplicate `finish` calls are no-ops). An
