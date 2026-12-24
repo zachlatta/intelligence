@@ -38,7 +38,9 @@ time he allows (README, Agent approval tokens).
                                 repositories. create makes new workflows and non-primary bots.
                                 bot_edit edits any bot (model/model group, runtime, primary, PDW
                                 capabilities, files, routines) and requires --scope all.
-                                bot_delete archives/deletes bots and requires --scope all. All asked
+                                bot_delete archives/deletes bots and requires --scope all.
+                                bot_unarchive brings archived bots back, which bot_delete does not
+                                allow, and requires --scope all. All asked
                                 actions start checked in Zach's review; he may uncheck any. --repo names
                                 exactly one repository: . is this checkout's path (what a V1 run's selected checkout matches), origin its remote
                                 as host/owner/name (what a V2 run's repository URL matches); a bare
