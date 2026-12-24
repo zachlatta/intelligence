@@ -108,7 +108,7 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE bot_id = $1`, chief.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Another group', 'another_model'), ($1, 'Frontier Models', 'frontier_models_model')`, ts.acct.ID); err != nil {
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO model_groups (account_id, name, token, token_aliases) VALUES ($1, 'Another group', 'another_model', '{}'), ($1, 'S Tier', 's_tier_model', '{frontier_models_model}')`, ts.acct.ID); err != nil {
 		t.Fatal(err)
 	}
 	report := wfReport()

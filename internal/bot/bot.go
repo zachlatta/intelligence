@@ -491,16 +491,16 @@ func checkModel(what, provider, model, thinking string, grouped bool) error {
 	return nil
 }
 
-// resolveModelGroup is the id and name of the account's live model group ref names: its token
-// (with or without {{ }}), its name (ignoring case) or its id. An empty ref is no group.
+// resolveModelGroup is the id and name of the account's live model group ref names: its token, or
+// one it had before (with or without {{ }}), its name (ignoring case) or its id. An empty ref is no group.
 func resolveModelGroup(ctx context.Context, q querier, account int64, ref string) (id, name string, err error) {
 	ref = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(ref), "{{"), "}}"))
 	if ref == "" {
 		return "", "", nil
 	}
 	err = q.QueryRow(ctx, `SELECT id::text, name FROM model_groups
-		WHERE account_id = $1 AND deleted_at IS NULL AND (token = $2 OR lower(name) = lower($2) OR id::text = lower($2))
-		ORDER BY (token = $2) DESC, (id::text = lower($2)) DESC LIMIT 1`, account, ref).Scan(&id, &name)
+		WHERE account_id = $1 AND deleted_at IS NULL AND (token = $2 OR $2 = ANY(token_aliases) OR lower(name) = lower($2) OR id::text = lower($2))
+		ORDER BY (token = $2 OR $2 = ANY(token_aliases)) DESC, (id::text = lower($2)) DESC LIMIT 1`, account, ref).Scan(&id, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", bad("no model group %q in this account: give a group's token, name or id (read model_groups)", ref)
 	}

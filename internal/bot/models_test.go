@@ -2,6 +2,7 @@ package bot
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -55,6 +56,16 @@ func TestBotModelGroups(t *testing.T) {
 	}
 	if b.ModelGroupID != opus || b.BGModelGroupID != frontier || b.Provider != "claude" || b.Model != "claude-opus-5-5" || b.BGModel != "claude-haiku-5-5" {
 		t.Fatalf("mixed bot = %+v", b)
+	}
+
+	// An ID the group had before its token changed still names it.
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE model_groups SET token = 's_tier_model', token_aliases = ARRAY[token] WHERE id = $1`, frontier); err != nil {
+		t.Fatal(err)
+	}
+	for i, ref := range []string{"frontier_models_model", "{{frontier_models_model}}", "s_tier_model"} {
+		if old, err := f.s.Create(f.ctx, f.ann, owner, Spec{Slug: fmt.Sprintf("tier-%d", i), Name: "Tier", ModelGroup: ref}); err != nil || old.ModelGroupID != frontier {
+			t.Fatalf("bot on %s = %+v (%v)", ref, old, err)
+		}
 	}
 
 	// The SQL view names both groups.

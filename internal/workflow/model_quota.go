@@ -96,7 +96,7 @@ func hasOpenModelWait(ctx context.Context, tx pgx.Tx, runID string) (bool, error
 
 // blockedModelToken returns the group ID, token, and excluded routes for r's current step if r has
 // an active model-availability block (an open workflow_model_waits row, or a failed model suggestion
-// on the current step with no subsequent successful suggestion for that token).
+// on the current step with no subsequent successful suggestion from that group).
 func blockedModelToken(ctx context.Context, tx pgx.Tx, r run) (groupID, token string, exclude []string, ok bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT group_id::text, token, exclude FROM workflow_model_waits WHERE run_id = $1 AND resolved_at IS NULL`, r.ID).Scan(&groupID, &token, &exclude)
 	if err == nil {
@@ -113,7 +113,7 @@ func blockedModelToken(ctx context.Context, tx pgx.Tx, r run) (groupID, token st
 		WHERE s.run_id = $1 AND s.step = $2 AND s.provider IS NULL
 		  AND NOT EXISTS (
 		      SELECT 1 FROM workflow_model_suggestions ok
-		      WHERE ok.run_id = s.run_id AND ok.step = s.step AND ok.token = s.token
+		      WHERE ok.run_id = s.run_id AND ok.step = s.step AND ok.group_id = s.group_id
 		        AND ok.provider IS NOT NULL AND ok.created_at >= s.created_at
 		  )
 		ORDER BY s.created_at DESC LIMIT 1`, r.ID, r.Step).Scan(&groupID, &token, &exclude)

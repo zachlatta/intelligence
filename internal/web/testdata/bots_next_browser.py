@@ -899,7 +899,7 @@ def workspace(browser):
     # its own model first, a group as the backup, and what the fields say once opened again
     first = form.get_by_label(re.compile("^Use first \\("))
     check(first.input_value() == "group", "a bot prefers its model unasked")
-    form.get_by_label(re.compile("^Foreground model group")).select_option(label="Frontier Models")
+    form.get_by_label(re.compile("^Foreground model group")).select_option(label="S Tier")
     first.select_option("model")
     form.get_by_role("button", name="Save settings").click()
     eventually(lambda: sql("SELECT prefer_model, bg_prefer_model FROM bots WHERE slug = 'chief'")[0] == [True, False], "the preference was not saved")
@@ -954,7 +954,7 @@ def creating(browser):
     form.get_by_label("Name", exact=True).fill("Gardener")
     expect(slug).to_have_value("gardener")
     group = form.get_by_label(re.compile("^Foreground model group"))
-    check(group.evaluate("s => s.selectedOptions[0].textContent") == "Frontier Models", f"Frontier Models is not chosen: {group.inner_text()}")
+    check(group.evaluate("s => s.selectedOptions[0].textContent") == "S Tier", f"S Tier is not chosen: {group.inner_text()}")
     expect(form.get_by_label(re.compile("^Turns at once"))).to_have_value("2")
     form.get_by_label("Emoji").fill("🌱")
     form.get_by_role("button", name="Create bot").click()

@@ -5523,8 +5523,12 @@ SELECT outcome, why, count(*) FROM land_checks GROUP BY 1, 2 ORDER BY 3 DESC;
 #### Model groups
 
 Plans and Workflows share a model group editor. Each group generates a token, such as
-`{{frontier_model}}`, that can be copied or inserted into a step's instructions. Renames keep
-the token; active names are unique per account, ignoring case. Empty groups are marked until
+`{{s_tier_model}}`, that can be copied or inserted into a step's instructions. Renames keep
+the token; active names are unique per account, ignoring case. When a migration changes a group's
+token, the old one stays in `model_groups.token_aliases` and still names the group everywhere the
+new one does (saved workflows, runs in progress, `suggest`, the API, MCP and bots), and no new group
+can take it. Migration `20261224T1733` did so for A Tier (`a_tier_model`, was `a_tier_models_model`)
+and S Tier (`s_tier_model`, was `frontier_models_model`). Empty groups are marked until
 models are added. Each member selects a catalog model, thinking level, login and observed quota
 pool. Unmetered entries can be saved disabled until usage is available. The finder and
 orchestrator keep their explicit models.
@@ -5556,7 +5560,7 @@ is pending and hand out nothing for it. A host gets at most one switch request p
 15 minutes, which also keeps groups preferring different logins from flapping; a login with an
 open login incident is never switched to. Groups affect future suggestions, not delivered ones.
 Before another worker, refresh with
-`intelligence workflow suggest --run <id> frontier_model` (`--exclude provider/model` skips a route).
+`intelligence workflow suggest --run <id> s_tier_model` (`--exclude provider/model` skips a route).
 Queued runs allocate when they launch; startup retries rebuild the prompt with fresh suggestions.
 Direct edits and proposal approvals validate group tokens before saving a workflow.
 
@@ -5574,9 +5578,10 @@ rankings and history through SQL (`model_groups`, `model_group_members`, `model_
 
 **Suggestions outside a run.** Any agent outside a run can ask a group for a model to launch:
 
-- CLI, with the host's key: `intelligence workflow suggest frontier_models_model` (no `--run`).
-  The group is its token (with or without `{{ }}`), its name (ignoring case) or its id. It ranks
-  this host's candidates unless `--host <host>` names another of the account's hosts;
+- CLI, with the host's key: `intelligence workflow suggest s_tier_model` (no `--run`).
+  The group is its token (or one it had before; with or without `{{ }}`), its name (ignoring case)
+  or its id. It ranks this host's candidates unless `--host <host>` names another of the account's
+  hosts;
   `--exclude provider/model,...` skips routes and `--json` prints the whole choice. Inside a V2
   run's container, whose agent socket forwards only that run's own routes, it is refused with a
   plain error: agents there ask with `suggest --run <run id> <group_token>`.
@@ -6887,8 +6892,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   over 7 days old), or, when none does, how many bots have unread messages. On an open `/bots` the count follows the roster's stream. New bot opens a form: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
-  (each a model group from `model_groups`, Frontier Models preselected for the foreground, and an
-  optional fixed `provider/model` offered from `provider_models`; with both, **Use first** says which
+  (each a model group from `model_groups`, S Tier, once Frontier Models, preselected for the
+  foreground, and an optional fixed `provider/model` offered from `provider_models`; with both, **Use first** says which
   runs first and which is the backup; a background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
   /api/bots`.
 - **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or

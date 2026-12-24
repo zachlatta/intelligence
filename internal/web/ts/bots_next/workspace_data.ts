@@ -254,8 +254,8 @@ export function alertKeyRow(r: unknown[]): AlertKeyRow {
   };
 }
 
-// What the bot forms offer.
-export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY token = 'frontier_models_model' DESC, lower(name), token`;
+// What the bot forms offer. The first group is a new bot's foreground: S Tier, once Frontier Models.
+export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY 'frontier_models_model' = ANY(token || token_aliases) DESC, lower(name), token`;
 export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDER BY name`;
 export const MODELS_QUERY = `SELECT DISTINCT ON (p.provider, p.id) p.provider || '/' || p.id, p.provider || ' · ' || coalesce(nullif(p.label, ''), p.id)
 FROM provider_models p WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = p.provider AND NOT ps.enabled)

@@ -74,7 +74,7 @@ The agents of a workflow run move it with these, on the run's host:
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
   suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
                                        outside a run: a model from a model group (its token, such as
-                                       frontier_models_model, its name or its id) for an agent to launch, with its
+                                       s_tier_model, its name or its id) for an agent to launch, with its
                                        launch settings; ranks this host's candidates unless --host names another.
                                        Not inside a V2 run's container: there, use suggest --run <id> <group_token>
   claim     --run <id> <link or name>      claim a deliverable before building; refused, naming the run, when a live run holds it
@@ -268,7 +268,7 @@ func parseGroupSuggestCLI(args []string) (string, []byte, bool, error) {
 		rest = fs.Args()[1:]
 	}
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
-		return "", nil, false, errors.New("suggest needs one model group: its token (frontier_models_model), name or id; add --run <id> inside a run")
+		return "", nil, false, errors.New("suggest needs one model group: its token (s_tier_model), name or id; add --run <id> inside a run")
 	}
 	body, _ := json.Marshal(ModelRequest{Group: pos[0], Host: *host, Exclude: strings.FieldsFunc(*exclude, func(r rune) bool { return r == ',' })})
 	return "/api/model-suggestions", body, *asJSON, nil

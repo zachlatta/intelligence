@@ -16,7 +16,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// ModelGroup is a shared allowlist. Token is immutable, including after a rename.
+// ModelGroup is a shared allowlist. Token stays when Name changes. A migration that changes a token
+// keeps the old one in model_groups.token_aliases, which still names the group (modelGroupByToken).
 type ModelGroup struct {
 	ID       string        `json:"id"`
 	Name     string        `json:"name"`
@@ -87,7 +88,7 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 					g.Token = fmt.Sprintf("%s_%d_model", base, n)
 				}
 				var taken bool
-				if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM model_groups WHERE account_id=$1 AND token=$2)", account, g.Token).Scan(&taken); err != nil {
+				if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM model_groups WHERE account_id=$1 AND (token=$2 OR $2=ANY(token_aliases)))", account, g.Token).Scan(&taken); err != nil {
 					return err
 				}
 				if !taken {
@@ -253,16 +254,18 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 		if err := lockModels(ctx, tx, account); err != nil {
 			return err
 		}
-		var token, name string
-		if err := tx.QueryRow(ctx, "SELECT token, name FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL", id, account).Scan(&token, &name); errors.Is(err, pgx.ErrNoRows) {
+		var tokens []string
+		var name string
+		if err := tx.QueryRow(ctx, "SELECT token || token_aliases, name FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL", id, account).Scan(&tokens, &name); errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		} else if err != nil {
 			return err
 		}
 		var used bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_versions v WHERE v.account_id=$1 AND position($2 in v.definition::text)>0
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_versions v WHERE v.account_id=$1
+    AND EXISTS(SELECT 1 FROM unnest($2::text[]) t WHERE position('{{'||t||'}}' in v.definition::text)>0)
     AND (EXISTS(SELECT 1 FROM workflows w WHERE w.id=v.workflow_id AND w.version=v.version AND w.deleted_at IS NULL)
-      OR EXISTS(SELECT 1 FROM workflow_runs r WHERE r.workflow_id=v.workflow_id AND r.version=v.version AND r.finished_at IS NULL)))`, account, "{{"+token+"}}").Scan(&used); err != nil {
+      OR EXISTS(SELECT 1 FROM workflow_runs r WHERE r.workflow_id=v.workflow_id AND r.version=v.version AND r.finished_at IS NULL)))`, account, tokens).Scan(&used); err != nil {
 			return err
 		}
 		if used {
@@ -290,17 +293,23 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 	})
 }
 
+// modelGroupByToken is the account's live group that token names, now or before its token changed
+// (token_aliases); pgx.ErrNoRows if none. SaveModelGroup never gives a group another's old token.
+func modelGroupByToken(ctx context.Context, tx pgx.Tx, account int64, token string) (id string, revision int, err error) {
+	err = tx.QueryRow(ctx, `SELECT id::text,revision FROM model_groups
+        WHERE account_id=$1 AND (token=$2 OR $2=ANY(token_aliases)) AND deleted_at IS NULL`, account, token).Scan(&id, &revision)
+	return id, revision, err
+}
+
 // The caller holds the account row, as do group deletion and all workflow persistence paths.
 // Run delivery only takes the model lock, so it can expand while holding a host's queue lock.
 func validateModelTokens(ctx context.Context, tx pgx.Tx, account int64, d Definition) error {
 	for _, s := range d.Steps {
 		for _, m := range groupToken.FindAllStringSubmatch(s.Instructions, -1) {
-			var exists bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM model_groups WHERE account_id=$1 AND token=$2 AND deleted_at IS NULL)", account, m[1]).Scan(&exists); err != nil {
-				return err
-			}
-			if !exists {
+			if _, _, err := modelGroupByToken(ctx, tx, account, m[1]); errors.Is(err, pgx.ErrNoRows) {
 				return bad("unknown model token %s in step %s", m[0], s.Title)
+			} else if err != nil {
+				return err
 			}
 		}
 	}
@@ -308,24 +317,27 @@ func validateModelTokens(ctx context.Context, tx pgx.Tx, account int64, d Defini
 }
 
 // fillModels operates on saved instructions before user input is interpolated. A token
-// in task text is literal; repeated tokens in one delivery share a single allocation.
+// in task text is literal; a group's tokens in one delivery, old or new, share a single allocation.
 func (e *Engine) fillModels(ctx context.Context, tx pgx.Tx, r run, step int) (Definition, error) {
 	d := r.Def
 	d.Steps = append([]Step(nil), d.Steps...)
 	text := d.Steps[step].Instructions
-	seen := map[string]bool{}
+	suggested := map[string]modelSuggestion{} // by group id
 	var notes []string
 	for _, m := range groupToken.FindAllStringSubmatch(text, -1) {
-		if seen[m[1]] {
-			continue
-		}
-		seen[m[1]] = true
-		msg, err := e.suggestModel(ctx, tx, r, step, m[1], nil)
-		if err != nil {
+		group, _, err := modelGroupByToken(ctx, tx, r.Account, m[1])
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) { // suggestModel names an unknown token
 			return d, err
 		}
+		msg, ok := suggested[group]
+		if !ok {
+			if msg, err = e.suggestModel(ctx, tx, r, step, m[1], nil); err != nil {
+				return d, err
+			}
+			suggested[group] = msg
+			notes = append(notes, "- "+m[1]+": "+msg.Note)
+		}
 		text = strings.ReplaceAll(text, m[0], msg.Inline)
-		notes = append(notes, "- "+m[1]+": "+msg.Note)
 	}
 	if len(notes) > 0 {
 		text += "\n\nModel suggestions:\n" + strings.Join(notes, "\n")
@@ -352,9 +364,8 @@ func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, t
 	if err := lockModels(ctx, tx, r.Account); err != nil {
 		return modelSuggestion{}, err
 	}
-	var group string
-	var revision int
-	if err := tx.QueryRow(ctx, "SELECT id::text,revision FROM model_groups WHERE account_id=$1 AND token=$2 AND deleted_at IS NULL", r.Account, token).Scan(&group, &revision); errors.Is(err, pgx.ErrNoRows) {
+	group, revision, err := modelGroupByToken(ctx, tx, r.Account, token)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return modelSuggestion{}, bad("unknown model token %s", token)
 	} else if err != nil {
 		return modelSuggestion{}, err

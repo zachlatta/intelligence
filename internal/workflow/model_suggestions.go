@@ -14,7 +14,7 @@ import (
 // ModelRequest asks a model group for a model outside a workflow run (POST
 // /api/model-suggestions, `intelligence workflow suggest <group>`, MCP suggest_model).
 type ModelRequest struct {
-	// Group is the group's token (frontier_models_model, with or without {{ }}), its name
+	// Group is the group's token (s_tier_model, or one it had before, with or without {{ }}), its name
 	// (ignoring case) or its id.
 	Group string `json:"group"`
 	// Host ranks that host's candidates; empty means the best candidate on any of the account's hosts.
@@ -140,7 +140,7 @@ func (e *Engine) SuggestGroupModelTx(ctx context.Context, tx pgx.Tx, account int
 	host := strings.TrimSpace(req.Host)
 	exclude := cleanExclude(req.Exclude)
 	if ref == "" {
-		return ModelChoice{}, bad("group is required: a model group's token (such as frontier_models_model), name or id")
+		return ModelChoice{}, bad("group is required: a model group's token (such as s_tier_model), name or id")
 	}
 	if requestedBy == "" || requestedBy == "run" {
 		return ModelChoice{}, errors.New("suggestion outside a run needs its requester")
@@ -161,8 +161,8 @@ func (e *Engine) SuggestGroupModelTx(ctx context.Context, tx pgx.Tx, account int
 		}
 		var revision int
 		err := tx.QueryRow(ctx, `SELECT id::text, name, token, revision FROM model_groups
-            WHERE account_id=$1 AND deleted_at IS NULL AND (token=$2 OR lower(name)=lower($2) OR id::text=lower($2))
-            ORDER BY (token=$2) DESC, (id::text=lower($2)) DESC LIMIT 1`, account, ref).Scan(&choice.GroupID, &choice.Group, &choice.Token, &revision)
+            WHERE account_id=$1 AND deleted_at IS NULL AND (token=$2 OR $2=ANY(token_aliases) OR lower(name)=lower($2) OR id::text=lower($2))
+            ORDER BY (token=$2 OR $2=ANY(token_aliases)) DESC, (id::text=lower($2)) DESC LIMIT 1`, account, ref).Scan(&choice.GroupID, &choice.Group, &choice.Token, &revision)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return bad("no model group %q in this account: give a group's token, name or id (read model_groups)", ref)
 		} else if err != nil {
