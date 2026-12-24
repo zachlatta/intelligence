@@ -134,6 +134,29 @@ class App:
     def scroller(self, js):
         return self.chat.locator("[data-chat]").evaluate(js)
 
+    def card_settled(self):
+        """Waits until the card in Scout's chat is as tall as what is in it. Until then it grows, and moves what is
+        below it: a press aimed there lands in the card, and one of this chat's buttons does nothing."""
+        outer = self.chat.locator("iframe.mcp-app-frame")
+        card = outer.content_frame
+        inner = card.locator("iframe.embed-frame:not(.pending)")
+        panel = inner.content_frame
+        expect(panel.get_by_role("button", name="Approve")).to_be_visible()
+        given, needs = "e => parseFloat(e.style.height)", "e => Math.ceil(e.getBoundingClientRect().height)"
+        eventually(lambda: inner.evaluate(given) == panel.locator("html").evaluate(needs)
+                   and outer.evaluate(given) == card.locator("html").evaluate(needs), "the card has its height")
+
+    def styled(self):
+        """Waits until the page has its style sheets: the rules of one that did not come cannot be read."""
+        self.page.wait_for_function("""() => [...document.querySelectorAll('link[rel=stylesheet]')].every(l => { try { return l.sheet.cssRules.length; } catch { return false; } })""")
+
+    def measure(self):
+        """What MEASURE sees, once nothing fades or slides in any more (what goes on for ever, as .breathe does, is let be)."""
+        self.styled()
+        self.page.wait_for_timeout(200)
+        return self.page.wait_for_function(f"""() => !document.getAnimations().some(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity)
+            && ({MEASURE})()""").json_value()
+
     def done(self):
         check(not self.errors, f"page errors: {self.errors}")
         check(self.page.evaluate("window.samePage === true"), "the page was loaded again")
@@ -1125,6 +1148,7 @@ def tabs(browser):
     check(b.box.input_value() == "A draft in tab B", f"tab B's draft became {b.box.input_value()!r}")
 
     # what one tab is still sending is not another's failure
+    b.page.close()  # HTTP/1.1, as here, has six connections for a browser's tabs: two streams each, and what a third loads
     control("posts", slow=2500)
     a.box.fill("")
     a.send("Slowly from tab A")
@@ -1139,7 +1163,6 @@ def tabs(browser):
 
     # once its tab is closed, an unsent message waits for the next one opened
     a.page.close()
-    c.page.close()  # HTTP/1.1, as here, has six connections for a browser's tabs: two streams each
     d = second(f"{ROOT}/chief")
     failed = d.row("Failed in tab A")
     expect(failed.locator("[data-out=failed]")).to_be_visible()
@@ -1460,6 +1483,7 @@ def senders(browser):
         check(app.row("Mine to say").evaluate(sides) == "right", "the owner's message is not on their side")
         fold = app.chat.locator("[data-fold]")
         expect(fold.locator("[data-fold-who]")).to_have_text("Chief")
+        app.card_settled()
         fold.locator("button").click()
         other = app.chat.locator("[data-from=other]").filter(has_text="Chief has a request")
         expect(other).to_have_count(1)
@@ -2209,8 +2233,7 @@ def contrast(browser):
             where = f"{scheme} {'phone' if screen else 'desktop'}"
 
             def look(what):
-                app.page.wait_for_timeout(200)
-                got = app.page.evaluate(MEASURE)
+                got = app.measure()
                 check(len(got["text"]) > 3, f"{where} {what}: only {len(got['text'])} texts seen")
                 low = [t for t in got["text"] if t[0] < (15 if t[4] else 4.5)] + [["border", *b] for b in got["borders"] if b[0] < 3]
                 check(not low, f"{where} {what}: too little contrast: {low[:12]}")
@@ -2219,6 +2242,7 @@ def contrast(browser):
             expect(app.row("Asked of Scout").locator("[data-start]")).to_be_visible()
             expect(app.chat.locator("[data-fold]")).to_be_visible()
             expect(app.chat.locator("[data-next]")).to_be_visible()
+            app.card_settled()
             app.chat.locator("[data-turn-failed] summary").click()
             got = look("a chat")
             check(max(got["page"]) <= 12 if scheme == "dark" else min(got["page"]) >= 240, f"{where}: the page is {got['page']}")
@@ -2276,12 +2300,18 @@ def contrast(browser):
     control("sql", q="INSERT INTO login_incidents (host, provider, login, reason, source, opened_at, last_seen_at) VALUES ('host-1', 'codex', 'sam@example.com', 'login_expired', 'transcript', now(), now())")
     for scheme, screen in [("dark", PHONE), ("dark", {}), ("light", PHONE)]:
         app = App(browser, ROOT, color_scheme=scheme, **screen)
+        lost = []  # its own style sheet, the first time, as when the network changes while the page loads
+        app.page.route("**/bots_next.css", lambda route: route.continue_() if lost else (lost.append(route.request.url), route.abort("connectionreset")))
+        app.page.reload(wait_until="domcontentloaded")
+        app.page.evaluate("window.samePage = true")
         notice = app.page.locator(".login-alert")
         expect(notice).to_contain_text("sam@example.com")
+        app.styled()
+        check(len(lost) == 1, f"lost {lost}")
         app.page.wait_for_timeout(300)
         a, b, c = (app.page.locator(x).bounding_box() for x in [".login-alerts", ".nav-sw-btn", "[data-roster] input"])
         check(a["y"] + a["height"] <= b["y"] and abs((b["y"] + b["height"] / 2) - (c["y"] + c["height"] / 2)) < 2, f"the notice {a}, the page switcher {b} and the search box {c} are out of place")
-        got = app.page.evaluate(MEASURE)
+        got = app.measure()
         low = [t for t in got["text"] if t[0] < 4.5] + [b for b in got["borders"] if b[0] < 3]
         check(not low, f"the notice, {scheme}: too little contrast: {low}")
         app.open("scout") if not screen else app.roster("scout").tap()

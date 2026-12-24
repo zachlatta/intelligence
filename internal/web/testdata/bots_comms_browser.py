@@ -6,7 +6,7 @@ import json
 import sys
 
 sys.dont_write_bytecode = True
-from bots_next_browser import MEASURE, OUT, PHONE, App, api, check, control, eventually, expect, main_thread, run, sql  # noqa: E402
+from bots_next_browser import OUT, PHONE, App, api, check, control, eventually, expect, main_thread, run, sql  # noqa: E402
 
 CHANNELS = "/bots/channels"
 SMALL = """() => [...document.querySelectorAll('#bots-next button, #bots-next a, #bots-next summary, #bots-next textarea, .topbar button')]
@@ -346,6 +346,7 @@ def posts(browser):
     page = app.page
     post = app.chat.locator("[data-post=urgent]")
     expect(post).to_contain_text("The source goes away tonight")
+    app.card_settled()
     shot(app, "desktop-topic-post")
     post.get_by_role("button", name="Reply").click()
     box = app.chat.locator("textarea").first
@@ -394,8 +395,7 @@ def contrast(browser):
             for path in ["", f"/engineering/{ids['late']}", f"/general/{ids['waits']}", f"/general/{ids['done']}"]:
                 app = open_app(browser, CHANNELS + path, color_scheme=scheme, **screen)
                 expect(app.page.locator("[data-thread] article" if path else "[data-rail] ul a:visible").first).to_be_visible()
-                app.page.wait_for_timeout(200)
-                got = app.page.evaluate(MEASURE)
+                got = app.measure()
                 low = [t for t in got["text"] if t[0] < (15 if t[4] and "@" not in t[3] else 4.5)] + [["border", *b] for b in got["borders"] if b[0] < 3]
                 check(len(got["text"]) > 5 and not low, f"{scheme} {screen and 'phone'} {path}: too little contrast: {low[:12]} of {len(got['text'])}")
                 app.done()
