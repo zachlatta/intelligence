@@ -3769,7 +3769,7 @@ proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposa
 **Host auto.** The host can also be `"auto"` (on `POST /api/workflow-runs`, a run proposal's
 `"host"`, MCP `propose_mutation`, or **Any host with room** in the New task Host menu). The queue then places the run
 (`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
-minute), not draining or away, that reports the run's repository (a fixed project's directory, an
+minute), not draining, away or a devbox still being set up, that reports the run's repository (a fixed project's directory, an
 explicit repo, a mapped route's directory, or a leading `Repo:` line; a matched project with none
 needs none, and its finder picks one of that host's) and that passes its own admission check (The
 run queue and Per-host admission overrides, below: room, or for an immediate run its hard
@@ -3838,6 +3838,9 @@ guessed from a task's text.
   queue (a `home` host move) instead.
 - Demand and clones follow it too: a box is proposed only for queued runs it could take, naming only their
   repositories, and a ready box clones only for them. A clone gives a run no access.
+- A box takes nothing until it is ready (`devbox_instances.state`). It connects before its readiness
+  checks have passed; until then no path places, moves or starts a run there. A run already on it
+  goes on if it is running, and waits if it is queued.
 - A person may still put a run on a box by name. Launching (`POST /api/workflow-runs`), moving and
   approving there answer 409 with what the box lacks until the request says `"acceptNoLogins": true`;
   the pages show the warning beside the choice and send it. An agent token cannot accept it, so only

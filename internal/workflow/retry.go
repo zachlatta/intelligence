@@ -318,11 +318,11 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	return moved, err == nil, err
 }
 
-// A draining or archived host takes no retries, and an intermittent host is ready only while available at at
+// A draining or archived host takes no retries, nor does a burst devbox before it is ready, and an intermittent host is ready only while available at at
 // (host_availability), so a retry does not go to a draining devbox or a laptop on a dark wake.
 func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (bool, error) {
 	var ready bool
-	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND host_availability(h, $2) <> 'provisioning'
 			AND CASE WHEN h.intermittent THEN host_availability(h, $2) = 'available' ELSE s.online END
 			AND s.connected AND h.start_retry_keys
 		FROM host_status s JOIN hosts h USING (name) WHERE name=$1`, host, at).Scan(&ready)

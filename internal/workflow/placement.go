@@ -201,6 +201,9 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 		if err == nil {
 			reporting, err = allowedHosts(ctx, tx, reporting, r.work(repos))
 		}
+		if err == nil {
+			reporting, err = e.withoutUnreadyBoxes(ctx, tx, reporting)
+		}
 		if err != nil || len(reporting) == 0 || slices.Contains(reporting, r.Host) {
 			return r, err
 		}
@@ -251,6 +254,16 @@ func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, w devboxWork) ([]
 		}
 	}
 	return allowedHosts(ctx, tx, out, w)
+}
+
+// withoutUnreadyBoxes are hosts less the burst devboxes still being set up, which take no work yet
+// (as hostAway says of a connected one).
+func (e *Engine) withoutUnreadyBoxes(ctx context.Context, tx pgx.Tx, hosts []string) ([]string, error) {
+	rows, err := tx.Query(ctx, "SELECT h.name FROM hosts h WHERE h.name = ANY($1::text[]) AND host_availability(h, $2) <> 'provisioning' ORDER BY h.name", hosts, e.Now())
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func noEligibleHost(repos []string) error {

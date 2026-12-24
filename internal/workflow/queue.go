@@ -1594,8 +1594,8 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 }
 
 // hostAway says why host takes no new work now ("" when it can): it is archived (hosts.archived_at,
-// an old host put away), it is draining ahead of teardown
-// (hosts.draining), or it comes and goes (hosts.intermittent) and is not available at the engine's
+// an old host put away), it is draining ahead of teardown (hosts.draining), it is a burst devbox
+// whose readiness checks have not passed (devbox_instances.state), or it comes and goes (hosts.intermittent) and is not available at the engine's
 // clock (host_availability, the function host_status.available reads): away while it holds no
 // stream, returning while it has been back under a minute or has not measured itself in the last
 // three. An ordinary non-draining host is never away here: its capacity says when it waits.
@@ -1616,6 +1616,9 @@ func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, 
 	}
 	if draining {
 		return fmt.Sprintf("%s is draining ahead of teardown and takes no new work", host), nil
+	}
+	if availability == "provisioning" {
+		return fmt.Sprintf("%s is still being set up: it takes work once its readiness checks pass", host), nil
 	}
 	if !intermittent || availability == "available" {
 		return "", nil
