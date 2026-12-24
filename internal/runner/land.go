@@ -623,10 +623,11 @@ func landDeadline(v string) (time.Time, bool) {
 	return time.Unix(n, 0), true
 }
 
-// ReadLandResult reads a `runner land` result from dir.
+// ReadLandResult reads a `runner land` result from dir without following symlinks or reading
+// non-regular or oversized files.
 func ReadLandResult(dir string) (LandResult, error) {
 	var r LandResult
-	b, err := os.ReadFile(filepath.Join(dir, LandResultName))
+	b, err := readResultFileSafe(dir, LandResultName)
 	if err != nil {
 		return r, err
 	}

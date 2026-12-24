@@ -151,7 +151,7 @@ func newProcHost(t *testing.T, repo, shimScript string) *procHost {
 	t.Cleanup(func() {
 		entries, _ := os.ReadDir(ioDir)
 		for _, e := range entries {
-			if pid, ok := readAttemptInt(filepath.Join(ioDir, e.Name(), attemptPIDFile)); ok && pid > 1 {
+			if pid, err := readAttemptIntIn(ioDir, e.Name(), attemptPIDFile); err == nil && pid > 1 {
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 			}
 		}
@@ -286,12 +286,12 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 
 	// Attempt directory must still exist on disk and process must still be alive.
 	outDir := filepath.Join(h.ioDir, "gate-"+attemptTestCmd1)
-	pid, ok := readAttemptInt(filepath.Join(outDir, attemptPIDFile))
-	if !ok || pid <= 1 {
-		t.Fatalf("pid file missing or invalid after cancel: ok=%v pid=%d", ok, pid)
+	pid, err := readAttemptIntIn(h.ioDir, "gate-"+attemptTestCmd1, attemptPIDFile)
+	if err != nil || pid <= 1 {
+		t.Fatalf("pid file missing or invalid after cancel: err=%v pid=%d", err, pid)
 	}
-	if alive, err := h.m.attemptAlive(t.Context(), attemptTestCont, pid, attemptMarker(attemptKindGate, attemptTestCmd1)); err != nil || !alive {
-		t.Fatalf("container process died on host cancel: alive=%v err=%v", alive, err)
+	if st, err := h.m.attemptAlive(t.Context(), attemptTestCont, pid, attemptMarker(attemptKindGate, attemptTestCmd1)); err != nil || st != attemptAliveYes {
+		t.Fatalf("container process died on host cancel: st=%v err=%v", st, err)
 	}
 
 	// Restarted host runs Resume (must keep live attempt) and redelivers the same cmdID.
@@ -727,13 +727,17 @@ esac
 			}
 
 			oldOut := filepath.Join(h.ioDir, "gate-"+attemptTestCmd1)
-			oldPID, ok := readAttemptInt(filepath.Join(oldOut, attemptPIDFile))
-			if !ok || oldPID <= 1 {
-				t.Fatalf("missing old pid: %v %d", ok, oldPID)
+			oldPID, err := readAttemptIntIn(h.ioDir, "gate-"+attemptTestCmd1, attemptPIDFile)
+			if err != nil || oldPID <= 1 {
+				t.Fatalf("missing old pid: %v %d", err, oldPID)
 			}
-			childPID, ok := readAttemptInt(childPIDFile)
-			if !ok || childPID <= 1 {
-				t.Fatalf("missing child pid: %v %d", ok, childPID)
+			childB, err := os.ReadFile(childPIDFile)
+			if err != nil {
+				t.Fatalf("missing child pid: %v", err)
+			}
+			childPID, err := strconv.Atoi(strings.TrimSpace(string(childB)))
+			if err != nil || childPID <= 1 {
+				t.Fatalf("bad child pid: %v %d", err, childPID)
 			}
 
 			// Start cmd2 on a restarted Manager: it must terminate cmd1's process group before running.
@@ -742,7 +746,7 @@ esac
 			if err != nil || !res.Passed() {
 				t.Fatalf("cmd2 Gate: %+v %v", res, err)
 			}
-			if alive, _ := h.m.attemptAlive(t.Context(), attemptTestCont, oldPID, attemptMarker(attemptKindGate, attemptTestCmd1)); alive {
+			if st, _ := h.m.attemptAlive(t.Context(), attemptTestCont, oldPID, attemptMarker(attemptKindGate, attemptTestCmd1)); st == attemptAliveYes {
 				t.Fatalf("prior attempt pid %d is still alive after cmd2 ran", oldPID)
 			}
 			// Child in the prior process group must also be gone.

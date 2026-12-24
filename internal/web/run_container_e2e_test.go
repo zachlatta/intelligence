@@ -242,9 +242,9 @@ func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []st
 			_, alive := f.attempts[key]
 			f.mu.Unlock()
 			if alive {
-				return runner.ExecResult{ExitCode: 0}, nil
+				return runner.ExecResult{ExitCode: 0, Output: "alive\n"}, nil
 			}
-			return runner.ExecResult{ExitCode: 1}, nil
+			return runner.ExecResult{ExitCode: 0, Output: "dead\n"}, nil
 		case "intelligence-attempt-signal":
 			if len(argv) < 7 {
 				return runner.ExecResult{}, nil

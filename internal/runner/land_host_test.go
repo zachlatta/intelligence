@@ -40,7 +40,7 @@ func (e *landEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (E
 	if len(argv) >= 4 && argv[0] == "sh" && argv[1] == "-c" {
 		switch argv[3] {
 		case attemptArg0Alive:
-			return ExecResult{ExitCode: 1}, nil
+			return ExecResult{ExitCode: 0, Output: "dead\n"}, nil
 		case attemptArg0Signal:
 			return ExecResult{}, nil
 		case attemptArg0Launch:

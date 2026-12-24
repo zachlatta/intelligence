@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Tracked container attempts for run_container_gate, run_container_land, and run_container_verify.
@@ -45,6 +49,9 @@ const (
 	defaultAttemptStopGrace = 5 * time.Second
 	defaultAttemptOrphanTTL = 24 * time.Hour
 	attemptStartTimeout     = 10 * time.Second
+
+	maxAttemptIntBytes    = 64      // pid and exit files hold a single decimal integer
+	maxAttemptResultBytes = 4 << 20 // 4 MiB bound on result.json / land.json / verify.json
 )
 
 var commandIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -54,6 +61,10 @@ var commandIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // and containing no ".." sequence.
 func ValidCommandID(id string) bool {
 	return commandIDRE.MatchString(id) && !strings.Contains(id, "..")
+}
+
+func validDirEntryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
 }
 
 // makeScratchDir creates a unique private scratch directory beside base (<base>-*) and returns
@@ -149,22 +160,28 @@ else
   sh -c "$inner" "$marker" "$dir" "$@" </dev/null >/dev/null 2>&1 &
 fi`
 
-// attemptAliveScript exits 0 only if pid (>1, not self) is a live non-zombie process group leader
-// whose /proc/<pid>/cmdline contains the exact attempt marker.
-const attemptAliveScript = `set -eu
-pid="$1"
+// attemptAliveScript prints an explicit "alive" or "dead" sentinel on stdout and exits 0.
+// Any Docker CLI/OCI failure (missing sentinel, non-zero exit, error) is treated by the host as
+// unknown rather than dead, preventing transient exec failures from triggering duplicate starts
+// or deleting live attempts.
+const attemptAliveScript = `pid="$1"
 marker="$2"
-case "$pid" in ''|*[!0-9]*) exit 1;; esac
-[ "$pid" -gt 1 ] || exit 1
-[ "$pid" != "$$" ] || exit 1
-[ -r "/proc/$pid/stat" ] && [ -r "/proc/$pid/cmdline" ] || exit 1
-rest=$(sed 's/.*) //' "/proc/$pid/stat")
+dead() { printf 'dead\n'; exit 0; }
+case "$pid" in ''|*[!0-9]*) dead;; esac
+[ "$pid" -gt 1 ] || dead
+[ "$pid" != "$$" ] || dead
+[ -r "/proc/$pid/stat" ] && [ -r "/proc/$pid/cmdline" ] || dead
+rest=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null) || dead
 state=$(printf '%s\n' "$rest" | cut -d' ' -f1)
 pgrp=$(printf '%s\n' "$rest" | cut -d' ' -f3)
-[ "$state" != "Z" ] || exit 1
-[ "$pgrp" = "$pid" ] || exit 1
-tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fx -- "$marker" >/dev/null 2>&1 || exit 1
-kill -0 "$pid" 2>/dev/null`
+[ "$state" != "Z" ] || dead
+[ "$pgrp" = "$pid" ] || dead
+tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fx -- "$marker" >/dev/null 2>&1 || dead
+if kill -0 "$pid" 2>/dev/null; then
+  printf 'alive\n'
+  exit 0
+fi
+dead`
 
 // attemptSignalScript sends TERM or KILL to process group -<pgrp> only after verifying pid (>1,
 // not self, not zombie, pgrp == pid, pgrp != caller's pgrp) matches the exact attempt marker in
@@ -202,6 +219,14 @@ type attemptOutcome struct {
 	Output   string
 }
 
+type aliveState int
+
+const (
+	attemptAliveUnknown aliveState = iota
+	attemptAliveYes
+	attemptAliveNo
+)
+
 type attemptState int
 
 const (
@@ -209,16 +234,17 @@ const (
 	attemptStateRunning
 	attemptStateFinished
 	attemptStateDead
+	attemptStateUnknown
 )
 
-var errAttemptDied = errors.New("the container attempt exited without recording its status")
+var (
+	errAttemptDied       = errors.New("the container attempt exited without recording its status")
+	errAttemptSuperseded = errors.New("the container attempt was superseded by a newer command")
+	errNotRegularFile    = errors.New("not a regular file")
+)
 
 func attemptDirName(kind, cmdID string) string { return kind + "-" + cmdID }
 func attemptMarker(kind, cmdID string) string  { return "intelligence-attempt:" + kind + ":" + cmdID }
-
-func attemptIODir(r *run, kind, cmdID string) string {
-	return filepath.Join(r.dir, "io", attemptDirName(kind, cmdID))
-}
 
 func attemptContainerDir(kind, cmdID string) string {
 	return filepath.Join(IODir, attemptDirName(kind, cmdID))
@@ -253,6 +279,279 @@ func (m *Manager) attemptOrphanTTL() time.Duration {
 	return defaultAttemptOrphanTTL
 }
 
+// openAttemptSubRootFrom opens dirName inside ioRoot while refusing symlinks and non-directories,
+// verifying via O_NOFOLLOW|O_DIRECTORY + os.SameFile that the pinned *os.Root refers to the
+// exact non-symlink directory entry.
+func openAttemptSubRootFrom(ioRoot *os.Root, dirName string) (*os.Root, os.FileInfo, error) {
+	if !validDirEntryName(dirName) {
+		return nil, nil, errors.New("invalid attempt directory name")
+	}
+	dirFD, err := ioRoot.OpenFile(dirName, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi1, err := dirFD.Stat()
+	_ = dirFD.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	subRoot, err := ioRoot.OpenRoot(dirName)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi2, err := subRoot.Stat(".")
+	if err != nil || !os.SameFile(fi1, fi2) {
+		_ = subRoot.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errors.New("attempt directory was swapped")
+	}
+	return subRoot, fi1, nil
+}
+
+func openAttemptSubRoot(ioDir, dirName string) (*os.Root, func(), error) {
+	ioRoot, err := os.OpenRoot(ioDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	subRoot, _, err := openAttemptSubRootFrom(ioRoot, dirName)
+	if err != nil {
+		_ = ioRoot.Close()
+		return nil, nil, err
+	}
+	return subRoot, func() {
+		_ = subRoot.Close()
+		_ = ioRoot.Close()
+	}, nil
+}
+
+// verifyAttemptDirUnchanged confirms dirName inside ioRoot is still the same non-symlink directory
+// (matching dev/ino via os.SameFile) as want.
+func verifyAttemptDirUnchanged(ioRoot *os.Root, dirName string, want os.FileInfo) error {
+	dirFD, err := ioRoot.OpenFile(dirName, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dirFD.Close() }()
+	fi, err := dirFD.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(fi, want) {
+		return errors.New("attempt directory was swapped")
+	}
+	return nil
+}
+
+// prepareAttemptDir safely removes any existing entry at dirName inside ioDir (unlinking a
+// symlink without following it), creates a fresh 0700 directory via mkdirat, and returns both
+// roots and the directory's FileInfo for pre-launch swap verification.
+func prepareAttemptDir(ioDir, dirName string) (ioRoot, subRoot *os.Root, info os.FileInfo, err error) {
+	if !validDirEntryName(dirName) {
+		return nil, nil, nil, errors.New("invalid attempt directory name")
+	}
+	ioRoot, err = os.OpenRoot(ioDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if fi, lerr := ioRoot.Lstat(dirName); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			_ = ioRoot.Remove(dirName)
+		} else {
+			_ = ioRoot.RemoveAll(dirName)
+		}
+	}
+	if err = ioRoot.Mkdir(dirName, 0o700); err != nil {
+		_ = ioRoot.Close()
+		return nil, nil, nil, err
+	}
+	subRoot, info, err = openAttemptSubRootFrom(ioRoot, dirName)
+	if err != nil {
+		_ = ioRoot.RemoveAll(dirName)
+		_ = ioRoot.Close()
+		return nil, nil, nil, err
+	}
+	return ioRoot, subRoot, info, nil
+}
+
+func openRootRegularFile(root *os.Root, name string) (*os.File, os.FileInfo, error) {
+	if !validDirEntryName(name) {
+		return nil, nil, errors.New("invalid attempt file name")
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errNotRegularFile
+	}
+	return f, fi, nil
+}
+
+func readRootFileBounded(root *os.Root, name string, limit int64) ([]byte, error) {
+	f, fi, err := openRootRegularFile(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if fi.Size() > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
+	}
+	return b, nil
+}
+
+func readRootTailFile(root *os.Root, name string, maxBytes int64) string {
+	f, fi, err := openRootRegularFile(root, name)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	if fi.Size() <= 0 {
+		return ""
+	}
+	if fi.Size() > maxBytes {
+		if _, err := f.Seek(fi.Size()-maxBytes, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func writeRootFileAtomic(root *os.Root, name string, b []byte, perm os.FileMode) error {
+	if !validDirEntryName(name) {
+		return errors.New("invalid attempt file name")
+	}
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmp := ".tmp-" + hex.EncodeToString(nonce[:])
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, perm)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := root.Rename(tmp, name); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// readResultFileSafe reads a runner result JSON file (result.json / land.json / verify.json)
+// without following symlinks on either the attempt directory or the file itself, refusing
+// non-regular files (FIFOs, directories, devices) and bounding the read to maxAttemptResultBytes.
+func readResultFileSafe(dir, fileName string) ([]byte, error) {
+	clean := filepath.Clean(dir)
+	subRoot, closeRoot, err := openAttemptSubRoot(filepath.Dir(clean), filepath.Base(clean))
+	if err != nil {
+		return nil, err
+	}
+	defer closeRoot()
+	return readRootFileBounded(subRoot, fileName, maxAttemptResultBytes)
+}
+
+func readAttemptIntIn(ioDir, dirName, fileName string) (int, error) {
+	subRoot, closeRoot, err := openAttemptSubRoot(ioDir, dirName)
+	if err != nil {
+		return 0, err
+	}
+	defer closeRoot()
+	b, err := readRootFileBounded(subRoot, fileName, maxAttemptIntBytes)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+func readAttemptOutcomeIn(ioDir, dirName string) (attemptOutcome, bool) {
+	subRoot, closeRoot, err := openAttemptSubRoot(ioDir, dirName)
+	if err != nil {
+		return attemptOutcome{}, false
+	}
+	defer closeRoot()
+	b, err := readRootFileBounded(subRoot, attemptExitFile, maxAttemptIntBytes)
+	if err != nil {
+		return attemptOutcome{}, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return attemptOutcome{}, false
+	}
+	return attemptOutcome{ExitCode: code, Output: readRootTailFile(subRoot, attemptLogFile, maxExecOutput)}, true
+}
+
+func attemptDirExistsNoFollow(ioDir, dirName string) bool {
+	ioRoot, err := os.OpenRoot(ioDir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = ioRoot.Close() }()
+	fi, err := ioRoot.Lstat(dirName)
+	return err == nil && fi != nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir()
+}
+
+// removeAttemptToken removes LandTokenName inside ioDir/dirName only when dirName is a verified
+// non-symlink directory inside ioDir. Never follows symlinks.
+func removeAttemptToken(ioDir, dirName string) {
+	subRoot, closeRoot, err := openAttemptSubRoot(ioDir, dirName)
+	if err != nil {
+		return
+	}
+	defer closeRoot()
+	_ = subRoot.Remove(LandTokenName)
+}
+
+// removeAttemptDirSafe removes dirName inside ioDir without following symlinks. If dirName was
+// replaced with a symlink, only the symlink itself is unlinked and its target is untouched.
+func removeAttemptDirSafe(ioDir, dirName string, isLand bool) {
+	if !validDirEntryName(dirName) {
+		return
+	}
+	ioRoot, err := os.OpenRoot(ioDir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = ioRoot.Close() }()
+	fi, err := ioRoot.Lstat(dirName)
+	if err != nil {
+		return
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		_ = ioRoot.Remove(dirName)
+		return
+	}
+	if isLand {
+		if subRoot, _, err := openAttemptSubRootFrom(ioRoot, dirName); err == nil {
+			_ = subRoot.Remove(LandTokenName)
+			_ = subRoot.Close()
+		}
+	}
+	_ = ioRoot.RemoveAll(dirName)
+}
+
 func readAttemptMeta(path string) (attemptMeta, error) {
 	var meta attemptMeta
 	b, err := os.ReadFile(path)
@@ -278,67 +577,41 @@ func writeAttemptMeta(path string, meta attemptMeta) error {
 	return writeFileAtomic(path, b, 0o600)
 }
 
-func readAttemptInt(path string) (int, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-func readTailFile(path string, maxBytes int64) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil || fi.Size() <= 0 {
-		return ""
-	}
-	if fi.Size() > maxBytes {
-		if _, err := f.Seek(fi.Size()-maxBytes, io.SeekStart); err != nil {
-			return ""
-		}
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
-		return ""
-	}
-	return string(b)
-}
-
-func readAttemptOutcome(out string) (attemptOutcome, bool) {
-	code, ok := readAttemptInt(filepath.Join(out, attemptExitFile))
-	if !ok {
-		return attemptOutcome{}, false
-	}
-	return attemptOutcome{ExitCode: code, Output: readTailFile(filepath.Join(out, attemptLogFile), maxExecOutput)}, true
-}
-
-func (m *Manager) attemptAlive(ctx context.Context, container string, pid int, marker string) (bool, error) {
+func (m *Manager) attemptAlive(ctx context.Context, container string, pid int, marker string) (aliveState, error) {
 	if pid <= 1 {
-		return false, nil
+		return attemptAliveNo, nil
 	}
 	res, err := m.cfg.Engine.Exec(ctx, container, m.cfg.User, WorkDir,
 		[]string{"sh", "-c", attemptAliveScript, attemptArg0Alive, strconv.Itoa(pid), marker})
 	if err != nil {
-		return false, err
+		return attemptAliveUnknown, err
 	}
-	return res.ExitCode == 0, nil
+	if res.ExitCode != 0 {
+		return attemptAliveUnknown, fmt.Errorf("liveness probe failed (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 5))
+	}
+	switch strings.TrimSpace(res.Output) {
+	case "alive":
+		return attemptAliveYes, nil
+	case "dead":
+		return attemptAliveNo, nil
+	default:
+		return attemptAliveUnknown, fmt.Errorf("liveness probe returned unexpected output: %q", lastLines(Redact(res.Output), 5))
+	}
 }
 
 func (m *Manager) signalAttempt(ctx context.Context, container string, pid int, marker, sig string) error {
 	if pid <= 1 || (sig != "TERM" && sig != "KILL") {
 		return nil
 	}
-	_, err := m.cfg.Engine.Exec(ctx, container, m.cfg.User, WorkDir,
+	res, err := m.cfg.Engine.Exec(ctx, container, m.cfg.User, WorkDir,
 		[]string{"sh", "-c", attemptSignalScript, attemptArg0Signal, strconv.Itoa(pid), marker, sig})
-	return err
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("signaling attempt failed (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 5))
+	}
+	return nil
 }
 
 func (m *Manager) launchAttempt(ctx context.Context, r *run, kind, cmdID string, argv []string) error {
@@ -358,14 +631,14 @@ func (m *Manager) launchAttempt(ctx context.Context, r *run, kind, cmdID string,
 
 // waitAttemptStarted waits briefly after launch for either the supervisor's pid or exit file to
 // appear on disk before the per-kind lock is released.
-func (m *Manager) waitAttemptStarted(ctx context.Context, out string) error {
+func (m *Manager) waitAttemptStarted(ctx context.Context, ioDir, dirName string) error {
 	deadline := time.Now().Add(attemptStartTimeout)
 	poll := min(25*time.Millisecond, m.attemptPoll())
 	for {
-		if _, ok := readAttemptInt(filepath.Join(out, attemptExitFile)); ok {
+		if _, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
 			return nil
 		}
-		if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
+		if pid, err := readAttemptIntIn(ioDir, dirName, attemptPIDFile); err == nil && pid > 1 {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -382,55 +655,106 @@ func (m *Manager) waitAttemptStarted(ctx context.Context, out string) error {
 }
 
 func (m *Manager) inspectAttempt(ctx context.Context, r *run, kind, cmdID, sha string) (attemptState, attemptMeta, attemptOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return attemptStateUnknown, attemptMeta{}, attemptOutcome{}, err
+	}
 	meta, err := readAttemptMeta(attemptMetaPath(r, kind, cmdID))
 	if err != nil || meta.Kind != kind || meta.CommandID != cmdID || meta.Container != r.st.Container || meta.Sha != sha {
 		return attemptStateNone, attemptMeta{}, attemptOutcome{}, nil
 	}
-	out := attemptIODir(r, kind, cmdID)
-	if outcome, ok := readAttemptOutcome(out); ok {
+	ioDir := filepath.Join(r.dir, "io")
+	dirName := attemptDirName(kind, cmdID)
+	if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
 		return attemptStateFinished, meta, outcome, nil
 	}
-	if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
-		alive, err := m.attemptAlive(ctx, r.st.Container, pid, attemptMarker(kind, cmdID))
-		if err != nil {
-			return attemptStateNone, meta, attemptOutcome{}, err
-		}
-		if alive {
+	pid, perr := readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+	switch {
+	case perr == nil && pid > 1:
+		st, aerr := m.attemptAlive(ctx, r.st.Container, pid, attemptMarker(kind, cmdID))
+		switch st {
+		case attemptAliveYes:
 			return attemptStateRunning, meta, attemptOutcome{}, nil
+		case attemptAliveNo:
+			if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+				return attemptStateFinished, meta, outcome, nil
+			}
+			return attemptStateDead, meta, attemptOutcome{}, nil
+		case attemptAliveUnknown:
+			if ctx.Err() != nil {
+				return attemptStateUnknown, meta, attemptOutcome{}, ctx.Err()
+			}
+			if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+				return attemptStateFinished, meta, outcome, nil
+			}
+			if running, rerr := m.cfg.Engine.Running(ctx, r.st.Container); rerr == nil && !running {
+				if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+					return attemptStateFinished, meta, outcome, nil
+				}
+				return attemptStateDead, meta, attemptOutcome{}, nil
+			}
+			return attemptStateUnknown, meta, attemptOutcome{}, aerr
 		}
-		// Re-check exit in case the process exited right as liveness was queried.
-		if outcome, ok := readAttemptOutcome(out); ok {
-			return attemptStateFinished, meta, outcome, nil
-		}
+	case perr == nil:
+		return attemptStateDead, meta, attemptOutcome{}, nil
+	case errors.Is(perr, os.ErrNotExist):
+		return attemptStateDead, meta, attemptOutcome{}, nil
+	default:
+		// Unreadable/tampered pid file (symlink, FIFO, directory, oversized): never assume dead.
+		return attemptStateUnknown, meta, attemptOutcome{}, perr
 	}
 	return attemptStateDead, meta, attemptOutcome{}, nil
 }
 
 // waitAttempt waits until out/exit appears, ctx ends (leaving out intact on disk for rejoin),
-// or the container process exits abnormally without writing out/exit.
-func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, out string) (attemptOutcome, error) {
+// a newer command supersedes this attempt, or the container process is confirmed dead without
+// writing out/exit. Transient liveness probe failures never mark a live attempt dead.
+func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, dirName string) (attemptOutcome, error) {
 	poll := m.attemptPoll()
 	const livenessTicks = 10
 	ticks := 0
+	ioDir := filepath.Join(r.dir, "io")
+	metaPath := attemptMetaPath(r, meta.Kind, meta.CommandID)
 	marker := attemptMarker(meta.Kind, meta.CommandID)
 	for {
-		if outcome, ok := readAttemptOutcome(out); ok {
+		if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
 			return outcome, nil
 		}
+		_, merr := os.Lstat(metaPath)
+		if errors.Is(merr, os.ErrNotExist) || !attemptDirExistsNoFollow(ioDir, dirName) {
+			if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+				return outcome, nil
+			}
+			return attemptOutcome{}, errAttemptSuperseded
+		}
 		if ticks++; ticks%livenessTicks == 0 {
-			if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
-				alive, err := m.attemptAlive(ctx, r.st.Container, pid, marker)
-				if err == nil && !alive {
-					if outcome, ok := readAttemptOutcome(out); ok {
+			pid, perr := readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+			if perr == nil && pid > 1 {
+				st, _ := m.attemptAlive(ctx, r.st.Container, pid, marker)
+				switch st {
+				case attemptAliveNo:
+					if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+						return outcome, nil
+					}
+					return attemptOutcome{}, errAttemptDied
+				case attemptAliveUnknown:
+					// Transient exec failure: only report death if Docker confirms container stopped.
+					if ctx.Err() == nil {
+						if running, rerr := m.cfg.Engine.Running(ctx, r.st.Container); rerr == nil && !running {
+							if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+								return outcome, nil
+							}
+							return attemptOutcome{}, errAttemptDied
+						}
+					}
+				case attemptAliveYes:
+				}
+			} else if errors.Is(perr, os.ErrNotExist) {
+				if running, rerr := m.cfg.Engine.Running(ctx, r.st.Container); rerr == nil && !running {
+					if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
 						return outcome, nil
 					}
 					return attemptOutcome{}, errAttemptDied
 				}
-			} else if running, err := m.cfg.Engine.Running(ctx, r.st.Container); err == nil && !running {
-				if outcome, ok := readAttemptOutcome(out); ok {
-					return outcome, nil
-				}
-				return attemptOutcome{}, errAttemptDied
 			}
 		}
 		t := time.NewTimer(poll)
@@ -443,61 +767,117 @@ func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, out
 	}
 }
 
-func (m *Manager) terminateAttempt(ctx context.Context, r *run, kind, cmdID, priorOut string) error {
-	if _, ok := readAttemptOutcome(priorOut); !ok && ValidCommandID(cmdID) {
-		if pid, ok := readAttemptInt(filepath.Join(priorOut, attemptPIDFile)); ok && pid > 1 {
-			marker := attemptMarker(kind, cmdID)
-			alive, err := m.attemptAlive(ctx, r.st.Container, pid, marker)
-			if err == nil && alive {
-				_ = m.signalAttempt(ctx, r.st.Container, pid, marker, "TERM")
-				graceEnd := time.Now().Add(m.attemptStopGrace())
-				poll := m.attemptPoll()
-				for alive && time.Now().Before(graceEnd) {
-					if _, ok := readAttemptOutcome(priorOut); ok {
-						alive = false
-						break
-					}
-					t := time.NewTimer(poll)
-					select {
-					case <-ctx.Done():
-						t.Stop()
-						return ctx.Err()
-					case <-t.C:
-					}
-					if a, aerr := m.attemptAlive(ctx, r.st.Container, pid, marker); aerr == nil && !a {
-						alive = false
-					}
-				}
-				if alive {
-					_ = m.signalAttempt(ctx, r.st.Container, pid, marker, "KILL")
-					killEnd := time.Now().Add(5 * time.Second)
-					for alive && time.Now().Before(killEnd) {
-						if _, ok := readAttemptOutcome(priorOut); ok {
-							break
-						}
-						t := time.NewTimer(poll)
-						select {
-						case <-ctx.Done():
-							t.Stop()
-							return ctx.Err()
-						case <-t.C:
-						}
-						if a, aerr := m.attemptAlive(ctx, r.st.Container, pid, marker); aerr == nil && !a {
-							break
-						}
-					}
-				}
-			}
+// terminateAttempt stops a prior attempt's process group cleanly and removes its state ONLY once
+// death is confirmed. On probe/signal failures or if the process survives SIGKILL, it returns an
+// error and keeps the prior attempt's record and I/O dir intact so nothing starts alongside it.
+func (m *Manager) terminateAttempt(ctx context.Context, r *run, kind, cmdID, dirName string) error {
+	ioDir := filepath.Join(r.dir, "io")
+	isLand := kind == attemptKindLand
+	clean := func() {
+		removeAttemptDirSafe(ioDir, dirName, isLand)
+		if ValidCommandID(cmdID) {
+			_ = os.Remove(attemptMetaPath(r, kind, cmdID))
 		}
 	}
-	if kind == attemptKindLand {
-		_ = os.Remove(filepath.Join(priorOut, LandTokenName))
+	if _, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+		clean()
+		return nil
 	}
-	_ = os.RemoveAll(priorOut)
-	if ValidCommandID(cmdID) {
-		_ = os.Remove(attemptMetaPath(r, kind, cmdID))
+	if !ValidCommandID(cmdID) {
+		clean()
+		return nil
 	}
-	return nil
+	pid, perr := readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+	switch {
+	case errors.Is(perr, os.ErrNotExist):
+		clean()
+		return nil
+	case perr != nil:
+		// If a tracked attempt's pid file is tampered/unreadable while the container is running,
+		// fail closed rather than launching a duplicate alongside an unknown process.
+		if _, merr := readAttemptMeta(attemptMetaPath(r, kind, cmdID)); merr == nil {
+			if running, rerr := m.cfg.Engine.Running(ctx, r.st.Container); rerr != nil || running {
+				return fmt.Errorf("reading prior %s attempt %s pid: %w", kind, cmdID, perr)
+			}
+		}
+		clean()
+		return nil
+	case pid <= 1:
+		// Never signal PID <= 1; not a valid tracked process group.
+		clean()
+		return nil
+	}
+
+	marker := attemptMarker(kind, cmdID)
+	confirmedDead := func() (aliveState, error) {
+		if _, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+			return attemptAliveNo, nil
+		}
+		st, err := m.attemptAlive(ctx, r.st.Container, pid, marker)
+		if st == attemptAliveUnknown && ctx.Err() == nil {
+			if running, rerr := m.cfg.Engine.Running(ctx, r.st.Container); rerr == nil && !running {
+				return attemptAliveNo, nil
+			}
+		}
+		return st, err
+	}
+
+	st, aerr := confirmedDead()
+	switch st {
+	case attemptAliveNo:
+		clean()
+		return nil
+	case attemptAliveUnknown:
+		return fmt.Errorf("checking prior %s attempt %s: %w", kind, cmdID, aerr)
+	case attemptAliveYes:
+	}
+
+	if err := m.signalAttempt(ctx, r.st.Container, pid, marker, "TERM"); err != nil {
+		return fmt.Errorf("sending SIGTERM to prior %s attempt %s: %w", kind, cmdID, err)
+	}
+	poll := m.attemptPoll()
+	graceEnd := time.Now().Add(m.attemptStopGrace())
+	for time.Now().Before(graceEnd) {
+		if st, _ := confirmedDead(); st == attemptAliveNo {
+			clean()
+			return nil
+		}
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	if st, _ := confirmedDead(); st == attemptAliveNo {
+		clean()
+		return nil
+	}
+
+	if err := m.signalAttempt(ctx, r.st.Container, pid, marker, "KILL"); err != nil {
+		return fmt.Errorf("sending SIGKILL to prior %s attempt %s: %w", kind, cmdID, err)
+	}
+	killWait := min(5*time.Second, max(m.attemptStopGrace(), 500*time.Millisecond))
+	killEnd := time.Now().Add(killWait)
+	for time.Now().Before(killEnd) {
+		if st, _ := confirmedDead(); st == attemptAliveNo {
+			clean()
+			return nil
+		}
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	if st, _ := confirmedDead(); st == attemptAliveNo {
+		clean()
+		return nil
+	}
+	return fmt.Errorf("prior %s attempt %s did not exit after SIGKILL", kind, cmdID)
 }
 
 // stopPriorAttempts finds any leftover attempt for the same run and operation kind with a
@@ -529,8 +909,7 @@ func (m *Manager) stopPriorAttempts(ctx context.Context, r *run, kind, keepCmdID
 		}
 	}
 	for _, otherID := range ids {
-		priorOut := filepath.Join(r.dir, "io", prefix+otherID)
-		if err := m.terminateAttempt(ctx, r, kind, otherID, priorOut); err != nil {
+		if err := m.terminateAttempt(ctx, r, kind, otherID, prefix+otherID); err != nil {
 			return err
 		}
 	}
@@ -538,19 +917,18 @@ func (m *Manager) stopPriorAttempts(ctx context.Context, r *run, kind, keepCmdID
 }
 
 func cleanupAttempt(r *run, kind, cmdID string) {
-	out := attemptIODir(r, kind, cmdID)
-	if kind == attemptKindLand {
-		_ = os.Remove(filepath.Join(out, LandTokenName))
-	}
-	_ = os.RemoveAll(out)
+	removeAttemptDirSafe(filepath.Join(r.dir, "io"), attemptDirName(kind, cmdID), kind == attemptKindLand)
 	_ = os.Remove(attemptMetaPath(r, kind, cmdID))
 }
 
 // runTrackedAttempt executes or rejoins an idempotent tracked attempt (gate or verify) for cmdID.
-// When ctx is canceled, out and its metadata are preserved on disk so a restarted host can rejoin;
-// otherwise the returned cleanup func removes them after the caller reads the result file.
+// When ctx is canceled or liveness is unknown, out and its metadata are preserved on disk so a
+// restarted host can rejoin; otherwise the returned cleanup func removes them after the caller
+// reads the result file.
 func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sha string, argv []string) (attemptOutcome, string, func(), error) {
-	out := attemptIODir(r, kind, cmdID)
+	ioDir := filepath.Join(r.dir, "io")
+	dirName := attemptDirName(kind, cmdID)
+	out := filepath.Join(ioDir, dirName)
 	cleanup := func() { cleanupAttempt(r, kind, cmdID) }
 
 	unlock, err := lockFile(ctx, attemptLockPath(r, kind))
@@ -567,7 +945,10 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 	defer release()
 
 	st, meta, outcome, err := m.inspectAttempt(ctx, r, kind, cmdID, sha)
-	if err != nil {
+	if err != nil || st == attemptStateUnknown {
+		if err == nil {
+			err = errors.New("could not determine container attempt state")
+		}
 		return attemptOutcome{}, "", nil, err
 	}
 	switch st {
@@ -576,9 +957,9 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 		return outcome, out, cleanup, nil
 	case attemptStateRunning:
 		release()
-		outcome, err := m.waitAttempt(ctx, r, meta, out)
+		outcome, err := m.waitAttempt(ctx, r, meta, dirName)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !errors.Is(err, errAttemptSuperseded) {
 				cleanup()
 			}
 			return attemptOutcome{}, "", nil, err
@@ -588,18 +969,28 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 		cleanup()
 	case attemptStateNone:
 		// Launch a new attempt below.
+	case attemptStateUnknown:
+		return attemptOutcome{}, "", nil, errors.New("could not determine container attempt state")
 	}
 
 	if err := m.stopPriorAttempts(ctx, r, kind, cmdID); err != nil {
 		return attemptOutcome{}, "", nil, err
 	}
-	_ = os.RemoveAll(out)
-	if err := os.MkdirAll(out, 0o700); err != nil {
+	ioRoot, subRoot, dirInfo, err := prepareAttemptDir(ioDir, dirName)
+	if err != nil {
 		return attemptOutcome{}, "", nil, err
 	}
+	_ = subRoot.Close()
+	if err := verifyAttemptDirUnchanged(ioRoot, dirName, dirInfo); err != nil {
+		_ = ioRoot.Close()
+		removeAttemptDirSafe(ioDir, dirName, false)
+		return attemptOutcome{}, "", nil, err
+	}
+	_ = ioRoot.Close()
+
 	meta = attemptMeta{Kind: kind, CommandID: cmdID, Container: r.st.Container, Sha: sha, StartedAt: m.now().UTC()}
 	if err := writeAttemptMeta(attemptMetaPath(r, kind, cmdID), meta); err != nil {
-		_ = os.RemoveAll(out)
+		removeAttemptDirSafe(ioDir, dirName, false)
 		return attemptOutcome{}, "", nil, err
 	}
 	if err := m.launchAttempt(ctx, r, kind, cmdID, argv); err != nil {
@@ -608,7 +999,7 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 		}
 		return attemptOutcome{}, "", nil, err
 	}
-	if err := m.waitAttemptStarted(ctx, out); err != nil {
+	if err := m.waitAttemptStarted(ctx, ioDir, dirName); err != nil {
 		if ctx.Err() == nil {
 			cleanup()
 		}
@@ -616,9 +1007,9 @@ func (m *Manager) runTrackedAttempt(ctx context.Context, r *run, kind, cmdID, sh
 	}
 	release()
 
-	outcome, err = m.waitAttempt(ctx, r, meta, out)
+	outcome, err = m.waitAttempt(ctx, r, meta, dirName)
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !errors.Is(err, errAttemptSuperseded) {
 			cleanup()
 		}
 		return attemptOutcome{}, "", nil, err
@@ -636,15 +1027,15 @@ func isAttemptPrefix(name string) (kind, suffix string, ok bool) {
 }
 
 // pruneRunAttempts removes stale orphaned attempt directories and metadata on startup (Resume)
-// while preserving active in-container attempts and recently finished results awaiting redelivery.
-// For any already-finished land attempt, LandTokenName is deleted immediately.
+// while preserving active in-container attempts, attempts whose liveness probe failed/was unknown,
+// and recently finished results awaiting redelivery. Uses root-confined non-following opens/Lstat
+// so container-controlled symlinks or FIFOs can never escape io/ or hang Resume.
 func (m *Manager) pruneRunAttempts(ctx context.Context, r *run, containerRunning bool) {
 	now := m.now().UTC()
 	ttl := m.attemptOrphanTTL()
 	ioDir := filepath.Join(r.dir, "io")
 	attDir := filepath.Join(r.dir, attemptsDirName)
 
-	// Collect all attempt (kind, suffix) entries from both io/ and attempts/.
 	type key struct{ kind, suffix string }
 	keys := map[key]bool{}
 	if entries, err := os.ReadDir(ioDir); err == nil {
@@ -664,54 +1055,102 @@ func (m *Manager) pruneRunAttempts(ctx context.Context, r *run, containerRunning
 		}
 	}
 
+	ioRoot, ioRootErr := os.OpenRoot(ioDir)
+	if ioRootErr == nil {
+		defer func() { _ = ioRoot.Close() }()
+	}
+
 	for k := range keys {
-		out := filepath.Join(ioDir, k.kind+"-"+k.suffix)
-		metaPath := filepath.Join(attDir, k.kind+"-"+k.suffix+".json")
+		dirName := k.kind + "-" + k.suffix
+		metaPath := filepath.Join(attDir, dirName+".json")
+		isLand := k.kind == attemptKindLand
+
+		// If the io/ entry itself is a symlink (container tamper), unlink only the symlink.
+		if ioRootErr == nil {
+			if lfi, lerr := ioRoot.Lstat(dirName); lerr == nil && (lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir()) {
+				_ = ioRoot.Remove(dirName)
+				_ = os.Remove(metaPath)
+				continue
+			}
+		}
+
 		meta, merr := readAttemptMeta(metaPath)
 		wrongContainer := merr != nil || meta.Kind != k.kind || meta.CommandID != k.suffix || meta.Container != r.st.Container
 		if wrongContainer {
-			if k.kind == attemptKindLand {
-				_ = os.Remove(filepath.Join(out, LandTokenName))
-			}
-			_ = os.RemoveAll(out)
+			removeAttemptDirSafe(ioDir, dirName, isLand)
 			_ = os.Remove(metaPath)
 			continue
 		}
-		exitPath := filepath.Join(out, attemptExitFile)
-		if fi, err := os.Stat(exitPath); err == nil {
-			if k.kind == attemptKindLand {
-				_ = os.Remove(filepath.Join(out, LandTokenName))
+
+		var subRoot *os.Root
+		if ioRootErr == nil {
+			sr, _, serr := openAttemptSubRootFrom(ioRoot, dirName)
+			if serr == nil {
+				subRoot = sr
 			}
+		}
+		hasRegularExit := func() (os.FileInfo, bool) {
+			if subRoot == nil {
+				return nil, false
+			}
+			fi, err := subRoot.Lstat(attemptExitFile)
+			if err != nil || !fi.Mode().IsRegular() {
+				return nil, false
+			}
+			return fi, true
+		}
+
+		if fi, ok := hasRegularExit(); ok {
+			if isLand {
+				_ = subRoot.Remove(LandTokenName)
+			}
+			_ = subRoot.Close()
 			if now.Sub(fi.ModTime()) > ttl {
-				_ = os.RemoveAll(out)
+				removeAttemptDirSafe(ioDir, dirName, isLand)
 				_ = os.Remove(metaPath)
 			}
 			continue
 		}
-		// No exit file yet: if the container is running and the process is alive, keep it for rejoin.
+
 		if containerRunning {
-			if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
-				if alive, err := m.attemptAlive(ctx, r.st.Container, pid, attemptMarker(k.kind, k.suffix)); err == nil && alive {
-					continue
-				}
-				if _, err := os.Stat(exitPath); err == nil {
-					if k.kind == attemptKindLand {
-						_ = os.Remove(filepath.Join(out, LandTokenName))
+			pid, perr := readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+			if perr == nil && pid > 1 {
+				st, _ := m.attemptAlive(ctx, r.st.Container, pid, attemptMarker(k.kind, k.suffix))
+				if st != attemptAliveNo {
+					// Live OR unknown liveness: never delete state or land token.
+					if subRoot != nil {
+						_ = subRoot.Close()
 					}
 					continue
 				}
+				if _, ok := hasRegularExit(); ok {
+					if isLand && subRoot != nil {
+						_ = subRoot.Remove(LandTokenName)
+					}
+					if subRoot != nil {
+						_ = subRoot.Close()
+					}
+					continue
+				}
+			} else if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+				// Non-regular/tampered pid file (e.g. FIFO/symlink): never block and never delete blindly.
+				if subRoot != nil {
+					_ = subRoot.Close()
+				}
+				continue
 			}
 		}
-		// Dead without exit (or container stopped): clean up the orphan and any leftover land token.
-		if k.kind == attemptKindLand {
-			_ = os.Remove(filepath.Join(out, LandTokenName))
+
+		if subRoot != nil {
+			_ = subRoot.Close()
 		}
-		_ = os.RemoveAll(out)
+		removeAttemptDirSafe(ioDir, dirName, isLand)
 		_ = os.Remove(metaPath)
 	}
 }
 
-// scrubLandTokens removes any LandTokenName files under dir/io (for teardown / stopped containers).
+// scrubLandTokens removes LandTokenName inside each verified non-symlink land-* directory under
+// dir/io without following symlinks.
 func scrubLandTokens(dir string) {
 	ioDir := filepath.Join(dir, "io")
 	entries, err := os.ReadDir(ioDir)
@@ -720,7 +1159,7 @@ func scrubLandTokens(dir string) {
 	}
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), attemptKindLand+"-") {
-			_ = os.Remove(filepath.Join(ioDir, e.Name(), LandTokenName))
+			removeAttemptToken(ioDir, e.Name())
 		}
 	}
 }

@@ -325,9 +325,10 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	}
 	defer unlock()
 	path := landRecordPath(dir, q.RequestID)
-	out := attemptIODir(r, attemptKindLand, q.CommandID)
-	legacyOut := filepath.Join(r.dir, "io", fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha))
-	token := filepath.Join(out, LandTokenName)
+	ioDir := filepath.Join(r.dir, "io")
+	dirName := attemptDirName(attemptKindLand, q.CommandID)
+	out := filepath.Join(ioDir, dirName)
+	legacyDirName := fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha)
 	finish := func(started time.Time, res LandResult) LandResult {
 		rb := b
 		if res.Branch != "" {
@@ -341,7 +342,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		return res
 	}
 	finishOutcome := func(started time.Time, outcome attemptOutcome, replayed bool) LandResult {
-		_ = os.Remove(token)
+		removeAttemptToken(ioDir, dirName)
 		l, lerr := ReadLandResult(out)
 		cleanupAttempt(r, attemptKindLand, q.CommandID)
 		uncertain := func(why string) LandResult {
@@ -374,6 +375,52 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return res
 	}
+	// checkLandMaybeInFlight performs a fresh liveness probe after a launch/wait error and returns
+	// true unless death is positively confirmed. Unknown or live state keeps InFlight=true and
+	// preserves the attempt dir/token so we never release the land lease early or kill live work.
+	checkLandMaybeInFlight := func(started time.Time, werr error, replayed bool, verb string) (LandResult, error) {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
+		}
+		if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+			return finishOutcome(started, outcome, replayed), nil
+		}
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		inFlight := true
+		pid, perr := readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+		if perr == nil && pid > 1 {
+			st, _ := m.attemptAlive(cctx, r.st.Container, pid, attemptMarker(attemptKindLand, q.CommandID))
+			switch st {
+			case attemptAliveNo:
+				if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+					return finishOutcome(started, outcome, replayed), nil
+				}
+				inFlight = false
+			case attemptAliveUnknown:
+				if running, rerr := m.cfg.Engine.Running(cctx, r.st.Container); rerr == nil && !running {
+					if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+						return finishOutcome(started, outcome, replayed), nil
+					}
+					inFlight = false
+				}
+			case attemptAliveYes:
+			}
+		} else {
+			if running, rerr := m.cfg.Engine.Running(cctx, r.st.Container); rerr == nil && !running {
+				if outcome, ok := readAttemptOutcomeIn(ioDir, dirName); ok {
+					return finishOutcome(started, outcome, replayed), nil
+				}
+				inFlight = false
+			}
+		}
+		if !inFlight {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
+		}
+		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: inFlight,
+			Detail: verb + " (" + Redact(werr.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}
+		return finish(started, res), nil
+	}
 	rec, rerr := readLandRecord(path)
 	switch {
 	case rerr != nil && !errors.Is(rerr, os.ErrNotExist):
@@ -397,57 +444,49 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		// completed or is still running so a host restart rejoins it without minting a new token
 		// or running a duplicate land.
 		st, meta, outcome, ierr := m.inspectAttempt(ctx, r, attemptKindLand, q.CommandID, q.Sha)
-		if ierr != nil {
+		if ierr != nil || st == attemptStateUnknown {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return LandResult{}, ctx.Err()
 			}
-		} else {
-			switch st {
-			case attemptStateFinished:
-				return finishOutcome(rec.StartedAt, outcome, q.Redelivery), nil
-			case attemptStateRunning:
-				outcome, werr := m.waitAttempt(ctx, r, meta, out)
-				if werr == nil {
-					return finishOutcome(rec.StartedAt, outcome, q.Redelivery), nil
-				}
-				if errors.Is(ctx.Err(), context.Canceled) {
-					return LandResult{}, ctx.Err()
-				}
-				_ = os.Remove(token)
-				alive := false
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
-						cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-						a, aerr := m.attemptAlive(cctx, r.st.Container, pid, attemptMarker(attemptKindLand, q.CommandID))
-						cancel()
-						alive = aerr == nil && a
-					}
-				}
-				if !alive {
-					cleanupAttempt(r, attemptKindLand, q.CommandID)
-				}
-				res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: alive,
-					Detail: "rejoining the land in the container failed (" + Redact(werr.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}
-				return finish(rec.StartedAt, res), nil
-			case attemptStateNone, attemptStateDead:
-				// Fall through to uncertain below without re-running.
+			why := "could not verify whether the land is still running"
+			if ierr != nil {
+				why = Redact(ierr.Error())
 			}
+			res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: true,
+				Detail: "rejoining the land in the container failed (" + why + "): the land may have pushed and may still be running. Nothing ran again"}
+			return finish(rec.StartedAt, res), nil
 		}
-		// No tracked attempt (older host or container process died without recording exit): its
-		// runner may have pushed. Say so, run nothing, and leave no credential behind.
-		_ = os.Remove(token)
-		_ = os.Remove(filepath.Join(legacyOut, LandTokenName))
-		cleanupAttempt(r, attemptKindLand, q.CommandID)
-		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: true,
-			Detail: fmt.Sprintf("an earlier delivery of this land started on this host at %s and its outcome was never recorded: "+
-				"it may have pushed, and may still be running. Nothing ran again", rec.StartedAt.UTC().Format(time.RFC3339))}
-		return finish(rec.StartedAt, res), nil
+		switch st {
+		case attemptStateFinished:
+			return finishOutcome(rec.StartedAt, outcome, q.Redelivery), nil
+		case attemptStateRunning:
+			outcome, werr := m.waitAttempt(ctx, r, meta, dirName)
+			if werr == nil {
+				return finishOutcome(rec.StartedAt, outcome, q.Redelivery), nil
+			}
+			return checkLandMaybeInFlight(rec.StartedAt, werr, q.Redelivery, "rejoining the land in the container failed")
+		case attemptStateDead:
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
+			res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: false,
+				Detail: fmt.Sprintf("an earlier delivery of this land started on this host at %s and exited without recording its outcome: "+
+					"it may have pushed, and nothing ran again", rec.StartedAt.UTC().Format(time.RFC3339))}
+			return finish(rec.StartedAt, res), nil
+		case attemptStateNone, attemptStateUnknown:
+			// Older host or untracked delivery: leave no credential behind, run nothing.
+			removeAttemptToken(ioDir, dirName)
+			removeAttemptToken(ioDir, legacyDirName)
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
+			res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: true,
+				Detail: fmt.Sprintf("an earlier delivery of this land started on this host at %s and its outcome was never recorded: "+
+					"it may have pushed, and may still be running. Nothing ran again", rec.StartedAt.UTC().Format(time.RFC3339))}
+			return finish(rec.StartedAt, res), nil
+		}
 	}
 	if q.Redelivery {
 		// No receipt, yet the server sent it before: the first delivery's receipt is gone (or it
 		// never reached this host, which nothing here can tell apart). Record that, run nothing.
-		_ = os.Remove(token)
-		_ = os.Remove(filepath.Join(legacyOut, LandTokenName))
+		removeAttemptToken(ioDir, dirName)
+		removeAttemptToken(ioDir, legacyDirName)
 		now := time.Now().UTC()
 		return finish(now, lost("this host has no receipt of it", true)), nil
 	}
@@ -476,42 +515,63 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return finish(started, notRun("stopping a prior land attempt: "+Redact(err.Error()))), nil
 	}
-	_ = os.RemoveAll(out)
-	if err := os.MkdirAll(out, 0o700); err != nil {
-		return finish(started, notRun("the land's out directory: "+err.Error())), nil
-	}
-	meta := attemptMeta{Kind: attemptKindLand, CommandID: q.CommandID, Container: r.st.Container, Sha: q.Sha, StartedAt: m.now().UTC()}
-	if err := writeAttemptMeta(attemptMetaPath(r, attemptKindLand, q.CommandID), meta); err != nil {
-		_ = os.RemoveAll(out)
-		return finish(started, notRun("the land's attempt metadata: "+err.Error())), nil
-	}
+	// Derive the land token and marshal approval BEFORE creating io/land-<cmdID> so the container
+	// has no window to swap out the directory during the network round-trip.
+	var tokenBytes []byte
 	if strings.HasPrefix(r.st.Repo, "https://") {
 		g, err := m.api.deriveLandToken(ctx, r.st.Root, r.st.Container, LandTokenTTL)
 		if err != nil {
-			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land token: "+Redact(err.Error()))), nil
 		}
-		tb, err := json.Marshal(g)
+		tokenBytes, err = json.Marshal(g)
 		if err != nil {
-			cleanupAttempt(r, attemptKindLand, q.CommandID)
-			return finish(started, notRun("the land token: "+err.Error())), nil
-		}
-		if err := writeFileAtomic(token, tb, 0o600); err != nil {
-			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land token: "+err.Error())), nil
 		}
 	}
+	var approvalBytes []byte
 	if q.Approval != nil {
-		ab, err := json.Marshal(q.Approval)
+		var err error
+		approvalBytes, err = json.Marshal(q.Approval)
 		if err != nil {
-			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land's approval: "+err.Error())), nil
 		}
-		if err := writeFileAtomic(filepath.Join(out, LandApprovalName), ab, 0o600); err != nil {
+	}
+	ioRoot, subRoot, dirInfo, err := prepareAttemptDir(ioDir, dirName)
+	if err != nil {
+		return finish(started, notRun("the land's out directory: "+err.Error())), nil
+	}
+	closeRoots := func() {
+		_ = subRoot.Close()
+		_ = ioRoot.Close()
+	}
+	meta := attemptMeta{Kind: attemptKindLand, CommandID: q.CommandID, Container: r.st.Container, Sha: q.Sha, StartedAt: m.now().UTC()}
+	if err := writeAttemptMeta(attemptMetaPath(r, attemptKindLand, q.CommandID), meta); err != nil {
+		closeRoots()
+		removeAttemptDirSafe(ioDir, dirName, true)
+		return finish(started, notRun("the land's attempt metadata: "+err.Error())), nil
+	}
+	if len(tokenBytes) > 0 {
+		if err := writeRootFileAtomic(subRoot, LandTokenName, tokenBytes, 0o600); err != nil {
+			closeRoots()
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
+			return finish(started, notRun("the land token: "+err.Error())), nil
+		}
+	}
+	if len(approvalBytes) > 0 {
+		if err := writeRootFileAtomic(subRoot, LandApprovalName, approvalBytes, 0o600); err != nil {
+			_ = subRoot.Remove(LandTokenName)
+			closeRoots()
 			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land's approval: "+err.Error())), nil
 		}
 	}
+	if err := verifyAttemptDirUnchanged(ioRoot, dirName, dirInfo); err != nil {
+		_ = subRoot.Remove(LandTokenName)
+		closeRoots()
+		cleanupAttempt(r, attemptKindLand, q.CommandID)
+		return finish(started, notRun("the land's out directory was tampered with: "+err.Error())), nil
+	}
+	closeRoots()
 	argv := []string{"intelligence", "runner", "land", "--sha", q.Sha}
 	var vars []string
 	if dl, ok := ctx.Deadline(); ok {
@@ -522,42 +582,15 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	}
 	argv = append(argv, "--out", attemptContainerDir(attemptKindLand, q.CommandID))
 	if err := m.launchAttempt(ctx, r, attemptKindLand, q.CommandID, withVars(argv, append(vars, r.checkEnv()...))); err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return LandResult{}, ctx.Err()
-		}
-		cleanupAttempt(r, attemptKindLand, q.CommandID)
-		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
-			Detail: "running the land in the container failed (" + Redact(err.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}), nil
+		return checkLandMaybeInFlight(started, err, false, "running the land in the container failed")
 	}
-	if err := m.waitAttemptStarted(ctx, out); err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return LandResult{}, ctx.Err()
-		}
-		cleanupAttempt(r, attemptKindLand, q.CommandID)
-		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
-			Detail: "running the land in the container failed (" + Redact(err.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}), nil
+	if err := m.waitAttemptStarted(ctx, ioDir, dirName); err != nil {
+		return checkLandMaybeInFlight(started, err, false, "running the land in the container failed")
 	}
 	releaseKind()
-	outcome, err := m.waitAttempt(ctx, r, meta, out)
+	outcome, err := m.waitAttempt(ctx, r, meta, dirName)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return LandResult{}, ctx.Err()
-		}
-		_ = os.Remove(token)
-		alive := false
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
-				cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				a, aerr := m.attemptAlive(cctx, r.st.Container, pid, attemptMarker(attemptKindLand, q.CommandID))
-				cancel()
-				alive = aerr == nil && a
-			}
-		}
-		if !alive {
-			cleanupAttempt(r, attemptKindLand, q.CommandID)
-		}
-		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: alive,
-			Detail: "running the land in the container failed (" + Redact(err.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}), nil
+		return checkLandMaybeInFlight(started, err, false, "running the land in the container failed")
 	}
 	return finishOutcome(started, outcome, false), nil
 }

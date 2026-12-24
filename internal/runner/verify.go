@@ -534,10 +534,11 @@ func gitInput(ctx context.Context, env []string, dir, stdin string, args ...stri
 	return strings.TrimSpace(out.String()), nil
 }
 
-// ReadVerifyResult reads a `runner verify` result from dir.
+// ReadVerifyResult reads a `runner verify` result from dir without following symlinks or reading
+// non-regular or oversized files.
 func ReadVerifyResult(dir string) (VerifyResult, error) {
 	var r VerifyResult
-	b, err := os.ReadFile(filepath.Join(dir, VerifyResultName))
+	b, err := readResultFileSafe(dir, VerifyResultName)
 	if err != nil {
 		return r, err
 	}

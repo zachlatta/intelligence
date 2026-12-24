@@ -579,10 +579,11 @@ func (t *tailBuffer) String() string {
 // GateResultName is the result `runner gate` writes in its out directory.
 const GateResultName = "result.json"
 
-// ReadGateResult reads a `runner gate` result from dir.
+// ReadGateResult reads a `runner gate` result from dir without following symlinks or reading
+// non-regular or oversized files.
 func ReadGateResult(dir string) (GateResult, error) {
 	var r GateResult
-	b, err := os.ReadFile(filepath.Join(dir, GateResultName))
+	b, err := readResultFileSafe(dir, GateResultName)
 	if err != nil {
 		return r, err
 	}
