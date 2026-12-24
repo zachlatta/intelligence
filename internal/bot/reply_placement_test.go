@@ -33,7 +33,6 @@ func printedReply(t *testing.T, m Message) string {
 	return string(b) + "\n"
 }
 
-// items are the transcript entries of steps.
 func (p *placedTurn) items(steps []placementStep) []map[string]any {
 	p.f.t.Helper()
 	fill := []string{"{back}", p.back}
