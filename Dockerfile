@@ -18,7 +18,7 @@ FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a4203
 WORKDIR /src
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts
-COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json ./
+COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json bunfig.toml ./
 COPY scripts/typecheck.mjs scripts/build-web.mjs scripts/
 COPY internal/web internal/web
 RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test internal/web/ts && touch /typecheck-passed

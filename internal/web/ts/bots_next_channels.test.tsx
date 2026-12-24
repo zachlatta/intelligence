@@ -82,6 +82,13 @@ describe("the Channels view", () => {
     await new Promise((r) => setTimeout(r, 0));
     flushSync(() => {});
   };
+  const until = async (what: string, ready: () => boolean): Promise<void> => {
+    const end = Date.now() + 3000;
+    while (!ready()) {
+      if (Date.now() > end) throw new Error(`waited 3 s for ${what}`);
+      await new Promise((r) => setTimeout(r, 1));
+    }
+  };
   const open = (path: string, needs: NeedsYouRow[] = []): void => {
     dom = installDom({ html: "<main id=root></main>", url: `https://intelligence.test${path}` });
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
@@ -162,7 +169,7 @@ describe("the Channels view", () => {
     expect(box.value).toBe("ask @alpha-bot ");
     answer = () => ({ topic: t, messageId: 9, wakes: [{ bot: "alpha-bot", status: "refused", reason: "its topic wakes are off" }], notice: "", unknown: [] });
     await click("[data-topic-box] button[type=submit]");
-    await new Promise((r) => setTimeout(r, 5));
+    await until("the reply to be sent: an empty box and the server's notice", () => box.value === "" && engine.store.get().toast !== null);
     expect(calls.at(-1)).toEqual({ method: "POST", path: "/api/comms/topics/t-1/messages", body: { text: "ask @alpha-bot" } });
     expect(box.value).toBe("");
     expect(engine.store.get().toast?.text).toContain("@alpha-bot was not woken");

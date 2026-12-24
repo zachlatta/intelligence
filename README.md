@@ -7085,6 +7085,8 @@ Browser script behaviour tests are `internal/web/ts/*.test.ts`, run by `bun test
 [happy-dom](https://github.com/capricorn86/happy-dom) pages (`internal/web/ts/testutil/`). They
 load the committed `dist/` bundles, the `.ts` sources or the remaining `.js` files. The page
 templates hold no inline scripts, so no test reads a script out of a template.
+Run it from the repo root: `bunfig.toml` there loads React DOM with a page present before any test file,
+so the tests pass in whatever order the files run.
 The Go tests that cover the same behaviour call them with `runBunTest`, which skips where Bun is
 missing except under `CI` or `INTELLIGENCE_REQUIRE_BUN`. The image build runs them in its
 `typecheck` stage, so its Go test stage needs no Bun or Node. No Go test evaluates a browser

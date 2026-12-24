@@ -465,6 +465,12 @@ describe("bots_next haptics", () => {
     await settle();
     expect(played).toEqual([]);
 
+    // End the session: it waits up to 8 s for its last words, and would write them to a page that is
+    // gone, in the middle of another test.
+    activeWs!.onmessage?.({ data: JSON.stringify({ type: "Termination" }) });
+    await settle();
+    expect(host.querySelector<HTMLElement>(".dictation")!.hidden).toBe(true);
+
     flushSync(() => root.unmount());
   });
 

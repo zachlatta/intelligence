@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { installDom, loadTSModule } from "./testutil/dom.ts";
 
 async function runInZone(zone: string): Promise<[string, string][]> {
-  const prevTZ = process.env.TZ;
+  // The zone in use, not the variable: bun test runs on UTC with TZ unset, and unsetting TZ again
+  // would leave every later test on the machine's own zone.
+  const prevZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const prevLang = process.env.LANG;
   const prevLC = process.env.LC_ALL;
   process.env.TZ = zone;
@@ -31,8 +33,7 @@ async function runInZone(zone: string): Promise<[string, string][]> {
     });
   } finally {
     await dom.cleanup();
-    if (prevTZ === undefined) delete process.env.TZ;
-    else process.env.TZ = prevTZ;
+    process.env.TZ = prevZone;
     if (prevLang === undefined) delete process.env.LANG;
     else process.env.LANG = prevLang;
     if (prevLC === undefined) delete process.env.LC_ALL;

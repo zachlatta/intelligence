@@ -91,6 +91,18 @@ func TestDockerTestStageMountsTheSource(t *testing.T) {
 	}
 }
 
+// The typecheck stage runs the browser tests with bunfig.toml, whose preload loads React with a page
+// present. Without it they still run, and pass or fail by the order the files are listed in.
+func TestDockerBrowserTestsGetTheirPreload(t *testing.T) {
+	t.Parallel()
+	stage := dockerStage(t, "typecheck")
+	config := regexp.MustCompile(`(?m)^COPY [^\n]*\bbunfig\.toml\b`).FindStringIndex(stage)
+	tests := strings.Index(stage, "bun test ")
+	if config == nil || tests < config[0] {
+		t.Error("the typecheck stage does not copy bunfig.toml before it runs bun test")
+	}
+}
+
 // The type check gates the test stage, and so the image, but runs beside the Go tests rather than
 // before them: the stage takes its marker after the tests' RUN.
 func TestDockerTypeCheckRunsBesideTheTests(t *testing.T) {

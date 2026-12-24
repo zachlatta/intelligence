@@ -541,6 +541,7 @@ describe("dictation.js large bar", () => {
       expect(lvl).toBeGreaterThan(0.1);
     } finally {
       Date.now = realNow;
+      t.btn("cancel").click(); // or its timer runs on after its page is gone
       await t.dom.cleanup();
     }
   });

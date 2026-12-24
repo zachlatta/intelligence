@@ -1,0 +1,3 @@
+# `bun test` runs from the repo root (make test-web, CI, the image build's typecheck stage).
+[test]
+preload = ["./internal/web/ts/testutil/react_dom.ts"]
