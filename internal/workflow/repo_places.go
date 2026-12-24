@@ -2,8 +2,13 @@ package workflow
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // Two hosts often keep one project in different folders (/srv/dev/example/app and
@@ -16,66 +21,98 @@ import (
 // for whichever of the account's hosts do, when they agree on what it is.
 type repoRef struct{ host, dir string }
 
-// repoPlaces is the repositories an account's hosts report: host, then directory, then the GitHub
-// repository its origin names ("" when it has no origin, or one elsewhere).
-type repoPlaces map[string]map[string]string
+// repoFolder is a directory a host reports: the GitHub repository its origin names ("" when it has no
+// origin, or one elsewhere), and whether it is aside: not the host's folder for that repository, but a
+// worktree of it or a folder inside a checkout. Paseo lists any folder an agent worked in as a git
+// project, and git gives one inside a run's worktree the worktree's origin; it is no second copy.
+type repoFolder struct {
+	repository string
+	aside      bool
+}
 
+// repoPlaces is the directories an account's hosts report: host, then directory.
+type repoPlaces map[string]map[string]repoFolder
+
+// loadRepoPlaces reads them. A folder is aside when git on its host said it is not the top of its own
+// clone (hosts.projects[].checkout), or, of a host whose client is too old to say or whose git did not
+// answer, when it is, or is inside, the directory of one of the host's worktree workspaces. Its origin
+// is kept either way: it is what keeps another repository's run out of it (on).
 func loadRepoPlaces(ctx context.Context, q repoQuerier, account int64) (repoPlaces, error) {
-	rows, err := q.Query(ctx, `SELECT hr.host, hr.directory, github_repository(max(hr.origin_url))
-		FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
-		WHERE k.account_id = $1 GROUP BY hr.host, hr.directory`, account)
+	rows, err := q.Query(ctx, `WITH folders AS (
+			SELECT hr.host, hr.directory, github_repository(max(hr.origin_url)) AS repository
+			FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
+			WHERE k.account_id = $1 GROUP BY hr.host, hr.directory
+		), said AS (
+			SELECT h.name AS host, p ->> 'directory' AS directory, max(p ->> 'checkout') AS checkout
+			FROM hosts h CROSS JOIN LATERAL jsonb_array_elements(h.projects) p
+			WHERE coalesce(p ->> 'checkout', '') <> '' GROUP BY 1, 2
+		)
+		SELECT f.host, f.directory, f.repository,
+			CASE WHEN s.checkout IS NOT NULL THEN s.checkout <> $2
+			ELSE f.repository <> '' AND EXISTS (SELECT 1 FROM workspaces w WHERE w.host = f.host AND w.kind = 'worktree' AND w.directory <> ''
+				AND (f.directory = w.directory OR starts_with(f.directory, w.directory || '/'))) END
+		FROM folders f LEFT JOIN said s ON s.host = f.host AND s.directory = f.directory`, account, hostclient.CheckoutOwn)
 	if err != nil {
 		return nil, err
 	}
 	p := repoPlaces{}
-	var host, dir, repository string
-	_, err = pgx.ForEachRow(rows, []any{&host, &dir, &repository}, func() error {
+	var host, dir string
+	var folder repoFolder
+	_, err = pgx.ForEachRow(rows, []any{&host, &dir, &folder.repository, &folder.aside}, func() error {
 		if p[host] == nil {
-			p[host] = map[string]string{}
+			p[host] = map[string]repoFolder{}
 		}
-		p[host][dir] = repository
+		p[host][dir] = folder
 		return nil
 	})
 	return p, err
 }
 
+// folders are host's own folders for repository, by name: its clones, not those aside.
 func (p repoPlaces) folders(host, repository string) (dirs []string) {
-	for dir, r := range p[host] {
-		if r == repository {
+	for dir, f := range p[host] {
+		if f.repository == repository && !f.aside {
 			dirs = append(dirs, dir)
 		}
 	}
+	slices.Sort(dirs)
 	return dirs
 }
 
-// identity is the GitHub repository ref is, and whether each host that says so keeps it in one
-// folder only. It is "" when no origin is known, or when hosts that report the directory disagree.
-func (p repoPlaces) identity(ref repoRef) (repository string, single bool) {
-	sources := []string{ref.host}
-	if _, ok := p[ref.host][ref.dir]; !ok {
-		sources = nil
-		for host, dirs := range p {
-			if _, ok := dirs[ref.dir]; ok {
-				sources = append(sources, host)
-			}
+// sources are the hosts that say what ref is, by name: its own, or when that does not report the
+// directory, every host that does.
+func (p repoPlaces) sources(ref repoRef) (hosts []string) {
+	if _, ok := p[ref.host][ref.dir]; ok {
+		return []string{ref.host}
+	}
+	for host, dirs := range p {
+		if _, ok := dirs[ref.dir]; ok {
+			hosts = append(hosts, host)
 		}
 	}
+	slices.Sort(hosts)
+	return hosts
+}
+
+// identity is the GitHub repository ref is, and whether it is the one folder of it on each host that
+// says so. It is "" when no origin is known, or when hosts that report the directory disagree.
+func (p repoPlaces) identity(ref repoRef) (repository string, single bool) {
 	single = true
-	for i, host := range sources {
-		r := p[host][ref.dir]
+	for i, host := range p.sources(ref) {
+		r := p[host][ref.dir].repository
 		if r == "" || i > 0 && r != repository {
 			return "", false
 		}
 		repository = r
-		single = single && len(p.folders(host, r)) == 1
+		single = single && slices.Equal(p.folders(host, r), []string{ref.dir})
 	}
 	return repository, single
 }
 
 // on is host's own directory for the project ref names, and whether host has it: the one folder of
-// the same GitHub repository there. It never guesses: with no known origin, or two folders of the
-// repository on either host, only the exact path counts, and never when its origin is another
-// repository's.
+// the same GitHub repository there. It never guesses: with no known origin, two folders of the
+// repository on either host, or a ref that is itself aside, only the exact path counts, and never
+// when the folder there is aside or its origin is another repository's.
 func (p repoPlaces) on(host string, ref repoRef) (string, bool) {
 	there, reported := p[host][ref.dir]
 	if reported && host == ref.host {
@@ -87,7 +124,46 @@ func (p repoPlaces) on(host string, ref repoRef) (string, bool) {
 			return dirs[0], true
 		}
 	}
-	return ref.dir, reported && (repository == "" || there == "" || there == repository)
+	return ref.dir, reported && !there.aside && (repository == "" || there.repository == "" || there.repository == repository)
+}
+
+// unclear says why host, which has clones of every one of refs, still cannot take them: which of
+// several folders is the project is not clear on one side or the other, and on does not guess. It
+// names those folders. It is "" for a host that can take them, or that lacks one.
+func (p repoPlaces) unclear(host string, refs []repoRef) string {
+	var why []string
+	add := func(s string) {
+		if !slices.Contains(why, s) {
+			why = append(why, s)
+		}
+	}
+	for _, ref := range refs {
+		if _, ok := p.on(host, ref); ok {
+			continue
+		}
+		repository, _ := p.identity(ref)
+		there := p.folders(host, repository)
+		if repository == "" || len(there) == 0 {
+			return ""
+		}
+		several := func(host string, dirs []string) {
+			if len(dirs) > 1 {
+				add(fmt.Sprintf("%s is in %d folders on %s (%s)", repository, len(dirs), host, strings.Join(dirs, ", ")))
+			}
+		}
+		for _, source := range p.sources(ref) {
+			if p[source][ref.dir].aside {
+				add(fmt.Sprintf("%s on %s is a worktree or a folder inside a checkout of %s, not a clone of its own", ref.dir, source, repository))
+				continue
+			}
+			several(source, p.folders(source, repository))
+		}
+		several(host, there)
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return host + " cannot take it: which folder is its project is unclear, as " + strings.Join(why, " and ")
 }
 
 // named is on for a directory someone named for a run on host: host's own directory by that name

@@ -1224,6 +1224,24 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil {
 		return false, err
 	}
+	// reasonFor adds to why a run waits here what keeps it from another host, when that is only that its
+	// project is unclear: nothing else says so, and it waits until someone clears it up.
+	accounts := map[int64]repoPlaces{}
+	reasonFor := func(r run, reason string) (string, error) {
+		places, ok := accounts[r.Account]
+		if !ok {
+			var err error
+			if places, err = loadRepoPlaces(ctx, tx, r.Account); err != nil {
+				return "", err
+			}
+			accounts[r.Account] = places
+		}
+		kept, err := e.keptByUnclearProject(ctx, tx, r, places)
+		if err != nil || kept == "" {
+			return reason, err
+		}
+		return reason + "; " + kept, nil
+	}
 	if c.away != "" {
 		// Nothing starts on a host that is away, not even a run started by hand or at immediate
 		// priority, nor a start retry: it all waits, in its order, for the host to come back.
@@ -1231,8 +1249,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			if r.Status != Queued {
 				continue
 			}
-			e.logAdmission(host, r.ID, "hold", c.away, c.overrides.logSummary())
-			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, c.away); err != nil {
+			reason, err := reasonFor(r, c.away)
+			if err != nil {
+				return false, err
+			}
+			e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, reason); err != nil {
 				return false, err
 			}
 		}
@@ -1331,9 +1353,16 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		}
 		break
 	}
-	for id, reason := range reasons {
-		e.logAdmission(host, id, "hold", reason, c.overrides.logSummary())
-		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", id, reason); err != nil {
+	for _, r := range queue {
+		reason := reasons[r.ID]
+		if reason == "" {
+			continue
+		}
+		if reason, err = reasonFor(r, reason); err != nil {
+			return false, err
+		}
+		e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, reason); err != nil {
 			return false, err
 		}
 	}

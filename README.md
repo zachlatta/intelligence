@@ -423,7 +423,9 @@ The hierarchy is hosts > workspaces > agents:
 - `schema_migrations`.
 - `hosts.projects`: Paseo's registered project catalog, including projects with no workspaces.
   `host_repositories` combines its git projects with workspaces' repository roots for older hosts.
-  Workflow project matching and the fixed-project picker both read this view.
+  Workflow project matching and the fixed-project picker both read this view. A project with an
+  origin also has `checkout`, what git says its folder is: `own`, `inside` or `worktree` (Workflows,
+  One project, each host's own folder).
 
 Each report replaces its host's workspaces and agents. A host that cannot reach its daemon has none,
 so nothing stale reads as current. Its projects (`hosts.projects`) are the exception: like its
@@ -3811,6 +3813,19 @@ and a folder at the same path whose origin is another repository's never does. A
 token or a standing input scoped to a checkout's path covers that path only: it does not follow a
 run into another host's folder.
 
+A folder counts as a host's folder for a repository only when it is the top of its own clone, outside
+every linked worktree. Paseo lists any folder an agent worked in as a git project, and git gives a
+folder inside a run's worktree the worktree's origin, so such a folder would look like a second copy
+and keep every run of the repository on that host. The host reports what git says each folder is
+(`hosts.projects[].checkout`, from its top folder and its git directories, never from its name):
+`own` counts; `inside` (a folder inside a clone) and `worktree` (a linked worktree wherever it is on
+the disk, or anything inside one, a clone with its own `.git` included) are passed over. For a host
+that does not say (an older client, or git did not answer), a folder is passed over when it is, or is
+inside, the directory of one of that host's worktree workspaces. A folder passed over is still listed
+with its origin, which keeps another repository's run out of it, and a run that names it on its own
+host still works in it, but no run from another host is sent there, even at the same path. Two real
+clones stay unclear.
+
 **Overflow.** When nobody named a host (`host_named` false: a task, proposal, bot's run, follow-up or
 new schedule that left it out, or `auto`), a run queued because its host has no room moves at the next
 pass of the queue (at most 15 seconds) to the first eligible host, as for host auto below, that has
@@ -3818,7 +3833,10 @@ room by its own admission check, its reserves included. It keeps its place by ag
 has done no work moves: not one that has started, was answered back into the queue, or came home from
 a devbox. A schedule's run overflows to permanent hosts only, never to a devbox, and only when its
 schedule names no host: schedules older than this rule were each given their workflow's host by
-name, so their runs stay there (Workflow schedules, above). A run made by a
+name, so their runs stay there (Workflow schedules, above). When another host could take such a run
+but for its project being unclear there or here (above), `queue_reason` and the run page say so and
+name the folders: "host-2 cannot take it: which folder is its project is unclear, as example/app is
+in 2 folders on host-1 (/srv/dev/example/app, /srv/dev/example/app-copy)". A run made by a
 server version before this rule has `host_named` NULL and waits first (Re-placing a long wait, below).
 
 **Nothing goes to a laptop by itself.** A host that comes and goes (`hosts.intermittent`) would drop

@@ -1,5 +1,13 @@
 [
   {
+    "id": "why-a-run-stays",
+    "released": "2026-12-24",
+    "title": "A waiting run says why another computer cannot take it",
+    "summary": "When a run waits on a full computer and another one has its project but it is not clear in which folder, the run's page (/workflow-runs) now says so and names the folders, for example two copies of one repository on the same computer. Keep one of them as a project in Paseo and the run can move by itself. Folders inside a run's own worktree no longer count as copies, so they do not hold runs back.",
+    "media": "why-a-run-stays.png",
+    "mediaAlt": "A queued run's page on a local instance with throwaway data: the note says host-1 is near capacity and host-2 cannot take the run, because example/garden-site is in 2 folders on host-1, and names both folders."
+  },
+  {
     "id": "dismiss-login-warnings",
     "released": "2026-12-24",
     "title": "Dismiss a login warning",

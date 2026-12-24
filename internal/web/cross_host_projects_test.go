@@ -31,8 +31,12 @@ type crossFleet struct {
 	clock   *fakeClock
 	streams map[string]*rawHost
 	folders map[string]map[string]string // host → directory → origin
-	wf      string                       // always works in linuxApp
-	match   string                       // finds its project, or is given one
+	// worktrees are the directories of each host's worktree workspaces, and checkouts what its git
+	// says a folder is (nothing, as from an older client, unless set).
+	worktrees map[string][]string
+	checkouts map[string]string
+	wf        string // always works in linuxApp
+	match     string // finds its project, or is given one
 }
 
 func newCrossFleet(t *testing.T) *crossFleet {
@@ -57,7 +61,10 @@ func (f *crossFleet) report(host string) hostclient.Report {
 	rep := hostReport(host, "")
 	rep.Paseo.Projects = nil
 	for dir, origin := range f.folders[host] {
-		rep.Paseo.Projects = append(rep.Paseo.Projects, hostclient.Project{ID: dir, Name: "project", Kind: "git", Directory: dir, OriginURL: origin})
+		rep.Paseo.Projects = append(rep.Paseo.Projects, hostclient.Project{ID: dir, Name: "project", Kind: "git", Directory: dir, OriginURL: origin, Checkout: f.checkouts[dir]})
+	}
+	for _, dir := range f.worktrees[host] {
+		rep.Paseo.Workspaces = append(rep.Paseo.Workspaces, hostclient.Workspace{ID: "ws-" + dir, Name: "run", Kind: "worktree", Status: "running", Directory: dir, Project: "project", ProjectRoot: linuxApp})
 	}
 	return rep
 }
@@ -414,6 +421,118 @@ func TestAnUnclearProjectMatchesOnlyByItsExactPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+const (
+	runTree     = "/srv/worktrees/example/run-1" // a run's worktree of host-1's linuxApp
+	scratchTree = runTree + "/scratch/measure"   // a folder in it, which Paseo lists as a project of its own
+)
+
+// A worktree, or a folder inside one, is not another copy of the project: a run nobody pinned still
+// leaves its full host at the next pass of the queue. The host's git says what a folder is; of an
+// older client, which says nothing, the worktrees among its workspaces do.
+func TestAFolderInsideARunsWorktreeDoesNotKeepRunsOnAFullHost(t *testing.T) {
+	t.Parallel()
+	const elsewhere = "/mnt/elsewhere/app-hotfix" // a worktree someone made by hand
+	for name, tc := range map[string]struct {
+		host      string // that reports the folder
+		dir       string
+		checkouts map[string]string
+		worktrees []string
+	}{
+		"a folder in a worktree, from an older client":       {"host-1", scratchTree, nil, []string{runTree}},
+		"a folder in a worktree":                             {"host-1", scratchTree, map[string]string{linuxApp: hostclient.CheckoutOwn, scratchTree: hostclient.CheckoutWorktree}, nil},
+		"a folder in a worktree on the other host":           {"host-2", scratchTree, map[string]string{macApp: hostclient.CheckoutOwn, scratchTree: hostclient.CheckoutWorktree}, nil},
+		"a folder in a worktree there, from an older client": {"host-2", scratchTree, nil, []string{runTree}},
+		"a worktree elsewhere on the disk":                   {"host-1", elsewhere, map[string]string{elsewhere: hostclient.CheckoutWorktree}, nil},
+		"a worktree elsewhere, from an older client":         {"host-1", elsewhere, nil, []string{elsewhere}},
+		"a folder inside the clone":                          {"host-1", linuxApp + "/docs", map[string]string{linuxApp + "/docs": hostclient.CheckoutInside}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newCrossFleet(t)
+			f.folders[tc.host][tc.dir] = sshApp
+			f.checkouts, f.worktrees = tc.checkouts, map[string][]string{tc.host: tc.worktrees}
+			f.loads(t, 97, 97, 1)
+			run := f.start(t, map[string]any{"workflowId": f.wf, "input": "Fix it"})
+			f.queued(t, run, true)
+			f.load(t, "host-2", 5)
+			f.in(t, run, "host-2", macApp)
+			f.queued(t, run, false)
+		})
+	}
+}
+
+// Two real clones of a repository on one host are never guessed between, whatever its worktrees: the
+// run waits, and its reason names both folders and the host that could have taken it. A run whose
+// host someone named waits for that host alone, so it says nothing of the others.
+func TestARunSaysWhichFoldersKeepItFromAFreeHost(t *testing.T) {
+	t.Parallel()
+	const copyApp, copyMac = "/srv/dev/example/app-copy", "/opt/dev/example/app-copy"
+	reason := func(t *testing.T, f *crossFleet, run string) string {
+		t.Helper()
+		s, _ := runField(t, f.h, run, "queue_reason").(string)
+		return s
+	}
+	for name, tc := range map[string]struct {
+		host, dir string
+		checkout  string
+		want      string
+	}{
+		"two clones on its own host":                       {"host-1", copyApp, hostclient.CheckoutOwn, "example/app is in 2 folders on host-1 (" + linuxApp + ", " + copyApp + ")"},
+		"two clones on its own host, from an older client": {"host-1", copyApp, "", "example/app is in 2 folders on host-1 (" + linuxApp + ", " + copyApp + ")"},
+		"two clones on the other host":                     {"host-2", copyMac, hostclient.CheckoutOwn, "example/app is in 2 folders on host-2 (" + macApp + ", " + copyMac + ")"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newCrossFleet(t)
+			f.folders[tc.host][tc.dir] = sshApp
+			f.folders["host-1"][scratchTree] = sshApp
+			f.checkouts = map[string]string{tc.dir: tc.checkout, scratchTree: hostclient.CheckoutWorktree}
+			f.loads(t, 97, 97, 1)
+			run := f.start(t, map[string]any{"workflowId": f.wf, "input": "Fix it"})
+			f.clock.Add(time.Second)
+			auto := f.start(t, map[string]any{"workflowId": f.wf, "input": "Fix it", "host": "auto"})
+			f.clock.Add(time.Second)
+			named := f.start(t, map[string]any{"workflowId": f.wf, "input": "Fix it", "host": "host-1"})
+			f.loads(t, 97, 5, 1)
+			for _, id := range []string{run, auto} {
+				f.in(t, id, "host-1", linuxApp)
+				f.queued(t, id, true)
+				got := reason(t, f, id)
+				if !strings.HasPrefix(got, "host-1 is near capacity") || !strings.Contains(got, "; host-2 cannot take it: which folder is its project is unclear, as "+tc.want) {
+					t.Errorf("queue_reason = %q, want host-1's load, then %q", got, tc.want)
+				}
+				if strings.Contains(got, scratchTree) || strings.Contains(got, "host-3") {
+					t.Errorf("queue_reason = %q names a folder or a host that is not in question", got)
+				}
+			}
+			if got := reason(t, f, named); strings.Contains(got, "cannot take it") {
+				t.Errorf("named for host-1: queue_reason = %q", got)
+			}
+			page := call(t, f.h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String()
+			if !strings.Contains(page, "host-2 cannot take it") || !strings.Contains(page, tc.dir) {
+				t.Errorf("the run's page does not say why it stays")
+			}
+			// Once the folders are clear, it says no more and goes.
+			delete(f.folders[tc.host], tc.dir)
+			f.loads(t, 97, 5, 1)
+			f.in(t, run, "host-2", macApp)
+		})
+	}
+	// A host the queue would not send it to is not named: a laptop, or one whose stream is gone.
+	t.Run("a laptop", func(t *testing.T) {
+		t.Parallel()
+		f := newCrossFleet(t)
+		f.folders["host-1"][copyApp] = sshApp
+		ownerExec(t, f.d, `UPDATE hosts SET intermittent = true WHERE name = 'host-2'`)
+		f.loads(t, 97, 97, 1)
+		run := f.start(t, map[string]any{"workflowId": f.wf, "input": "Fix it"})
+		f.loads(t, 97, 5, 1)
+		if got := reason(t, f, run); got == "" || strings.Contains(got, "cannot take it") {
+			t.Errorf("queue_reason = %q", got)
+		}
+	})
 }
 
 // Nobody named a machine for these runs, so each leaves its full host for one with room at the next
