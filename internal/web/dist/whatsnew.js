@@ -144,7 +144,7 @@
   // internal/web/ts/whatsnew.ts
   var seen = (ids) => markWhatsNewSeen(ids);
   async function unseen() {
-    const rows = await querySQLRowsOrNull("SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position");
+    const rows = await querySQLRowsOrNull("SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position").catch(() => null);
     if (!rows)
       return [];
     return rows.map((row) => ({ id: String(row[0] ?? ""), title: String(row[1] ?? "") }));

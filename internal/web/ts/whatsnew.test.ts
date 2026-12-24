@@ -87,6 +87,23 @@ async function runWhatsNew(
 }
 
 describe("whatsnew.ts", () => {
+  test("a lost connection shows nothing, and is no error of the page", async () => {
+    const dom = installDom({ url: "https://intelligence.test/bots", html: "<body></body>" });
+    const errors: unknown[] = [];
+    const note = (err: unknown): void => void errors.push(err);
+    process.on("unhandledRejection", note);
+    try {
+      Object.defineProperty(dom.document, "readyState", { configurable: true, value: "complete" });
+      (globalThis as Record<string, unknown>).fetch = async () => { throw new TypeError("Failed to fetch"); };
+      loadTSModule("whatsnew.ts");
+      await tick(20);
+      expect(errors).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", note);
+      await dom.cleanup();
+    }
+  });
+
   const three: [string, string][] = [
     ["c", "Third"],
     ["b", "Second"],

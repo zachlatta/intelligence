@@ -15,8 +15,8 @@ interface Entry {
 const seen = (ids: string[]): Promise<void> => markWhatsNewSeen(ids);
 
 async function unseen(): Promise<Entry[]> {
-  const rows = await querySQLRowsOrNull("SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position");
-  if (!rows) return []; // signed out (the sign-in page) or the database is away: show nothing
+  const rows = await querySQLRowsOrNull("SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position").catch(() => null);
+  if (!rows) return []; // signed out (the sign-in page), no connection or the database is away: show nothing
   return rows.map((row) => ({ id: String(row[0] ?? ""), title: String(row[1] ?? "") }));
 }
 
