@@ -30,6 +30,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -190,6 +191,7 @@ type serverSettings struct {
 	SecretBrokerRole     string
 	SecretBrokerPassword string
 	BinDir               string   // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
+	OutlinerURL          string   // OUTLINER_URL: the Outliner's origin, whose proposal cards a bot's chat frames; unset: none
 	AssemblyAIKey        string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
 	DictationKeyterms    []string // DICTATION_KEYTERMS: extra comma-separated keyterms appended to defaults
 	// WORKFLOW_CONTAINER_RUNTIME=on lets a workflow with runtime v2 start runs, each in its own run
@@ -253,6 +255,44 @@ type serverSettings struct {
 	RunCheckpoints *devbox.ObjectStore
 	// BROKER_SOCKET (V2): the secret broker's Unix socket, for run containers' git read tokens.
 	BrokerSocket string
+}
+
+var originRe = regexp.MustCompile(`^(?:https://[a-z0-9-]+(?:\.[a-z0-9-]+)*|http://(?:localhost|127\.0\.0\.1))(?::[1-9][0-9]{0,4})?$`)
+
+// webOrigin is raw as a browser writes an origin: in lower case, with no trailing slash or default
+// port. "" when it is not https://host[:port], or http on this machine for development.
+func webOrigin(raw string) string {
+	o := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), "/")
+	if !originRe.MatchString(o) {
+		return ""
+	}
+	u, err := url.Parse(o)
+	if err != nil {
+		return ""
+	}
+	if port, _ := strconv.Atoi(u.Port()); port > 65535 {
+		return ""
+	}
+	if u.Scheme == "https" && u.Port() == "443" || u.Scheme == "http" && u.Port() == "80" {
+		return u.Scheme + "://" + u.Hostname()
+	}
+	return o
+}
+
+// outlinerOrigin is OUTLINER_URL: one exact origin, whose proposal cards a bot's chat frames, or ""
+// for none. Never Intelligence's own: the frame has allow-same-origin.
+func outlinerOrigin(raw, publicURL string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	o := webOrigin(raw)
+	if o == "" {
+		return "", fmt.Errorf("OUTLINER_URL %q: want only the Outliner's origin, such as https://outliner.example.com:8443", raw)
+	}
+	if o == webOrigin(publicURL) {
+		return "", errors.New("OUTLINER_URL is PUBLIC_URL: the Outliner needs an origin of its own")
+	}
+	return o, nil
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
@@ -325,6 +365,9 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		c.VoiceMemoInterval = d
 	}
 	c.PublicURL = getenv("PUBLIC_URL")
+	if c.OutlinerURL, err = outlinerOrigin(getenv("OUTLINER_URL"), c.PublicURL); err != nil {
+		return c, err
+	}
 	c.PDWURL, c.PDWKey, c.PDWAccount = getenv("PDW_URL"), getenv("PDW_API_KEY"), getenv("PDW_INTELLIGENCE_ACCOUNT")
 	if c.PDWURL != "" || c.PDWKey != "" || c.PDWAccount != "" {
 		u, e := url.Parse(c.PDWURL)
@@ -690,7 +733,7 @@ func serve(ctx context.Context) error {
 		Addr: addr(os.Getenv),
 		Handler: web.New(web.Config{Context: ctx, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
 			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
-			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
+			OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
 			WorkflowContainerRuntime: c.WorkflowContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,

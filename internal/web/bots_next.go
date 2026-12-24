@@ -282,8 +282,9 @@ type botsNextBoot struct {
 	Roster    botRoster        `json:"roster"`
 	Needs     needsYou         `json:"needs"`
 	Presets   []botsNextPreset `json:"presets"`
-	Dictation string           `json:"dictation"` // where dictation gets its token; "" when it is off
-	PingMs    int64            `json:"pingMs"`    // how often the roster stream sends ping
+	Dictation string           `json:"dictation"`          // where dictation gets its token; "" when it is off
+	PingMs    int64            `json:"pingMs"`             // how often the roster stream sends ping
+	Outliner  string           `json:"outliner,omitempty"` // the only origin whose proposal cards a chat may frame; none: no cards
 }
 
 // botsNextMoved is /bots-next and everything under it, where the app was before it became /bots: it
@@ -346,7 +347,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 			fail(err)
 			return
 		}
-		boot := botsNextBoot{Version: a.cfg.Version, Account: strconv.FormatInt(v.acct.ID, 10), Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds()}
+		boot := botsNextBoot{Version: a.cfg.Version, Account: strconv.FormatInt(v.acct.ID, 10), Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds(), Outliner: a.cfg.OutlinerURL}
 		if a.sseKeepalive > 0 {
 			boot.PingMs = a.sseKeepalive.Milliseconds()
 		}

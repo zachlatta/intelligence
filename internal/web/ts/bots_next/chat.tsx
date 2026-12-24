@@ -9,6 +9,7 @@ import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
 import { Elapsed, FoldRow, Row } from "./message";
 import { formatOfflineUpdated } from "./offline_cache";
+import { OutlinerPlaces } from "./outliner_card";
 import { Scroller } from "./scroll";
 import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
 import { livingPagesQuery, useQuery } from "./workspace_data";
@@ -234,7 +235,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>
           <div ref={content} role="log" aria-live="polite" className={cx("mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6", (more || thread.pagedBefore > 0) && "justify-end")}>
             {more && thread.ready && <Older failed={older === "failed"} waits={older === "" && filled.current >= FILL_PAGES} retry={() => void engine.loadOlder(botId, threadId)} load={goUp} />}
-            {items.map((item) => (
+            <OutlinerPlaces messages={thread.messages}>{items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
                 {item.kind !== "fold" ? <Row chat={chat} item={item} saved={thread.updating === true} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
@@ -252,7 +253,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
                   </>
                 )}
               </Fragment>
-            ))}
+            ))}</OutlinerPlaces>
             {moreNewer && thread.ready && <Newer failed={newer === "failed"} retry={() => void engine.loadNewer(botId, threadId)} />}
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : offlineSnapshot ? "Not saved on this device. Connect to load this chat." : "Loading…"}</p>}
           </div>

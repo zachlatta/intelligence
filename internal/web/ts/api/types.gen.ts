@@ -684,6 +684,7 @@ export interface BotsNextBoot {
   presets: BotsNextPreset[];
   dictation: string;
   pingMs: number;
+  outliner?: string;
 }
 
 export interface BotStreamState {

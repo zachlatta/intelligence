@@ -163,6 +163,14 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 		return ExtractedMCPApp{}, false
 	}
 
+	var mcpServer, mcpTool string
+	if it.MCP != nil {
+		mcpServer, mcpTool = it.MCP.Server, it.MCP.Tool
+	}
+	if tool := outlinerTool(it.Name, it.Status, it.Detail.Type, mcpServer, mcpTool); tool != "" {
+		return outlinerCard(tool, it.Detail.Output)
+	}
+
 	var explicitServer, baseTool, toolName string
 	var viaPDW bool
 	if it.Detail.Type == "shell" {
@@ -568,6 +576,9 @@ func invocationDedupKey(server, resourceURI, toolName string, toolResult json.Ra
 			return "intelligence:" + kind + ":" + id
 		}
 	}
+	if server == MCPServerOutliner { // one for each proposal, whichever tool showed it
+		return "outliner:" + OutlinerCardPath(toolResult)
+	}
 	h := sha256.Sum256(toolResult)
 	return server + ":" + resourceURI + ":" + toolName + ":" + hex.EncodeToString(h[:8])
 }
@@ -654,15 +665,19 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 		return false, err
 	}
 	seen := make(map[string]string, len(existing))
+	outliner := 0 // the Outliner's cards take no place of the others
 	for _, inv := range existing {
+		if inv.Server == MCPServerOutliner {
+			outliner++
+		}
 		seen[invocationDedupKey(inv.Server, inv.ResourceURI, inv.ToolName, inv.ToolResult)] = inv.ID
 	}
-	count := len(existing)
-	added := false
+	count := len(existing) - outliner
+	added, full := false, false
 
 	for _, item := range items {
 		ext, ok := ExtractMCPAppFromToolCall(item)
-		if !ok {
+		if !ok || full && ext.Server != MCPServerOutliner {
 			continue
 		}
 		if ext.Server == MCPServerIntelligence && ext.ResourceURI == MCPReviewAppURI {
@@ -686,8 +701,13 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 			}
 			continue
 		}
-		if count >= MaxMCPAppsPerMessage {
-			break
+		places := &count
+		if ext.Server == MCPServerOutliner {
+			places = &outliner
+		}
+		if *places >= MaxMCPAppsPerMessage {
+			full = full || ext.Server != MCPServerOutliner
+			continue
 		}
 		var newID string
 		if err := tx.QueryRow(ctx, `INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, turn_id, server, resource_uri, tool_name, tool_result, created_at)
@@ -696,7 +716,7 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 			return added, err
 		}
 		seen[key] = newID
-		count++
+		*places++
 		added = true
 	}
 	return added, nil

@@ -3906,6 +3906,197 @@ def requests(browser):
     check(main == main_thread("scout"), "the main chat")
 
 
+def propose(turn, n, tool="propose_mutation", server="outliner", listed=False):
+    """The turn's agent proposed a contract (the nth), or listed what waits; the address in the result is not the Outliner's."""
+    pid = f"0f0f0f0f-1111-4222-8333-{n:012d}"
+    card = {"card": {"resource_uri": "ui://outliner/proposal", "url": f"https://elsewhere.example.net/proposals/{pid}/card"}}
+    result = {"pending": [{"id": pid}], **card} if listed else {"proposal": {"id": pid}, **card} if tool == "review_proposals" else {"id": pid, "status": "pending", **card}
+    control("mcp", turn=turn, server=server, tool=tool, result=json.dumps(result))
+    return pid
+
+
+def outliner(browser):
+    """The Outliner's proposal card in a chat: framed from its one address, heard only from its own frame, kept while it is typed in, with its link always."""
+    chief = main_thread("chief")
+    site = control("outliner")
+
+    def answers(ask, then, text):
+        api("POST", "/api/bots/chief/messages", {"text": ask})
+        turn = control("start", thread=chief)
+        then(turn)
+        control("reply", turn=turn, text=text)
+        control("finish", turn=turn, status="succeeded")
+    ids = []
+
+    def first(turn):
+        ids.append(propose(turn, 1))
+        propose(turn, 7, server="example")  # another server's, in the same shape
+        control("tool", turn=turn, text="pdw call outliner__propose_mutation --data '{}'", status="completed")
+    answers("Propose the example contract", first, "I proposed it.")
+    url = f"{site}/proposals/{ids[0]}/card"
+
+    for screen in [PHONE, {}]:
+        app = App(browser, f"{ROOT}/chief", **screen)
+        cards = card_of(app)
+        expect(cards).to_have_count(1)
+        card = cards.first
+        card.scroll_into_view_if_needed()  # it loads once it is seen
+        expect(card).to_have_attribute("data-state", "shown")
+        frame = card.locator("iframe")
+        check([frame.get_attribute("sandbox"), frame.get_attribute("src")] == ["allow-scripts allow-forms allow-same-origin", url], "the frame is not as it must be")
+        inside = frame.content_frame
+        # its own sign-in holds in the frame
+        if screen:
+            expect(inside.locator("#signed")).to_have_text("Signed out")
+            inside.get_by_role("button", name="Sign in").click()
+        else:
+            inside.get_by_role("button", name="Sign in").click()
+        expect(inside.locator("#signed")).to_have_text("Signed in")
+        check(app.page.evaluate("document.cookie").count("example_outliner") == 0, "the page can read the Outliner's cookie")
+        check(app.page.evaluate("f => { try { return !!f.contentDocument } catch { return false } }", frame.element_handle()) is False, "the page can read the card")
+        check(app.page.evaluate(FITS), "the chat scrolls sideways")
+        frame.scroll_into_view_if_needed()
+        box = frame.bounding_box()
+        check(100 < box["height"] <= 1400 and box["x"] >= 0 and box["x"] + box["width"] <= app.page.viewport_size["width"], f"the frame is {box}")
+        app.ctx.close()
+
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    card = card_of(app)
+    frame = card.first.locator("iframe")
+    inside = frame.content_frame
+    words = inside.get_by_label("New wording")
+    card.first.scroll_into_view_if_needed()
+    inside.get_by_role("button", name="Sign in").click()  # the list, below, then asks for nothing
+    expect(inside.locator("#signed")).to_have_text("Signed in")
+    words.click()
+    words.fill("The example gate closes at nine")
+    real = frame.element_handle().content_frame()
+    real.evaluate("window.same = true")
+    app.mark(frame)
+    # messages from another window, though they say the same
+    app.page.evaluate("""() => { const f = document.createElement('iframe'); f.id = 'foreign'; f.srcdoc = `<script>for (const [method, params] of [['ui/notifications/size-changed', { height: 77 }], ['ui/open-link', { url: 'https://example.com/' }]])
+        parent.postMessage({ jsonrpc: '2.0', method, params }, '*')</` + `script>`; document.body.append(f); }""")
+    # a turn works, more arrives, the bot shows the same proposal again with the list, the reader scrolls and looks at another chat
+    turn_text = "Still at it"
+
+    def again(turn):
+        control("write", turn=turn, text=turn_text)
+        expect(app.chat.locator("[data-kind=live]")).to_contain_text(turn_text)
+        propose(turn, 1, tool="review_proposals")
+        propose(turn, 1, tool="review_proposals", listed=True)
+    answers("And what waits?", again, "Here is all of it.")
+    for n in range(5):
+        control("say", thread=chief, text=f"More news {n}")
+    expect(app.row("More news 4")).to_be_visible()
+    expect(card).to_have_count(2)
+    expect(card.nth(1).locator("iframe")).to_have_attribute("src", f"{site}/proposals/card")
+    above = app.chat.locator("[data-outliner-above]")
+    expect(above).to_have_count(1)
+    app.page.evaluate("document.querySelector('section[data-shown] [data-chat]').scrollTop = 0")
+    app.page.wait_for_timeout(200)
+    app.page.evaluate("history.pushState(null, '', '/bots/scout'); dispatchEvent(new PopStateEvent('popstate'))")
+    expect(app.row("Please review this example token request.")).to_be_visible()
+    app.page.go_back()
+    expect(above).to_be_visible()
+    above.get_by_role("button", name="Go to the card").click()
+    check(app.marked(frame) and real.evaluate("window.same === true"), "the frame was drawn or loaded again")
+    expect(words).to_have_value("The example gate closes at nine")
+    check(real.evaluate("window.heard") == 0, "the page sent the card something")
+    check(frame.bounding_box()["height"] != 77, "a foreign window set the height")
+
+    # a decision loads the list again, which nobody used, and says nothing to the server or the bot
+    before = sql("SELECT (SELECT count(*) FROM bot_messages), (SELECT count(*) FROM bot_turns)")
+    asked = []
+    app.page.on("request", lambda r: asked.append(r.url) if r.method == "POST" and r.url.startswith(base) and not re.search(r"/api/(sql|bots/[^/]+/read)$", r.url) else None)
+    listed = card.nth(1).locator("iframe").element_handle().content_frame()
+    listed.evaluate("window.same = true")
+    inside.get_by_role("button", name="Approve").click()
+
+    def loaded_again():
+        try:
+            return not listed.evaluate("window.same === true")
+        except Exception:  # it is loading just now
+            return True
+    eventually(loaded_again, "the list is loaded again")
+    check(before == sql("SELECT (SELECT count(*) FROM bot_messages), (SELECT count(*) FROM bot_turns)") and not asked, f"a decision told someone: {asked}")
+    check(real.evaluate("window.same === true"), "the card decided in was loaded again")
+    # its links open outside, as does the one under it
+    with app.ctx.expect_page() as opened:
+        inside.get_by_role("button", name="Open review page").click()
+    check(opened.value.url == url[:-len("/card")], f"opened {opened.value.url}")
+    check(len(app.ctx.pages) == 2, "a foreign window opened a page")
+    expect(card.first.locator("[data-outliner-open]")).to_have_attribute("href", url[:-len("/card")])
+    app.done()
+
+    # the Outliner cannot be reached: no blank box, the link stays, and it is tried again
+    control("outliner", down="1")
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    expect(card_of(app)).to_have_count(2)
+    card_of(app).last.scroll_into_view_if_needed()
+    expect(card_of(app).last).to_have_attribute("data-state", "failed")
+    expect(card_of(app).last).to_contain_text("The Outliner's card did not load here.")
+    expect(card_of(app).last.get_by_role("link", name="Open in Outliner")).to_be_visible()
+    control("outliner")
+    card_of(app).last.get_by_role("button", name="Try again").click()
+    expect(card_of(app).last).to_have_attribute("data-state", "shown")
+    app.done()
+
+
+def outliner_password(browser):
+    """What the reader types in a card stays in it: a password typed there just after they wrote to the bot never reaches the message box or the bot."""
+    chief = main_thread("chief")
+    control("outliner")
+    api("POST", "/api/bots/chief/messages", {"text": "Propose the example contract"})
+    turn = control("start", thread=chief)
+    propose(turn, 1)
+    control("reply", turn=turn, text="I proposed it.")
+    control("finish", turn=turn, status="succeeded")
+
+    def middle(locator):
+        expect(locator).to_be_visible()
+        box = locator.bounding_box()
+        return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+    for name, screen, start in [("desktop", {}, f"{ROOT}/scout"), ("phone", PHONE, ROOT)]:
+        secret = f"example-secret-{name}"
+        # The first visit reads what is new, the second finds where things are. The third has only raw input
+        # between its start and its end: a browser takes Playwright's locators and evaluate for the reader's
+        # own acts, which hides what the page does with the focus.
+        for visit in ["read", "look", "type"]:
+            app = App(browser, start, **screen)
+            card = card_of(app).first
+            field = card.locator("iframe").content_frame.get_by_label("Password")
+            press = app.page.touchscreen.tap if screen else app.page.mouse.click
+            if visit != "type":
+                row = middle(app.page.locator("[data-roster] a[href='/bots/chief']:visible").first)  # a phone has it above the list
+                press(*row)
+                if visit == "read":
+                    card.scroll_into_view_if_needed()
+                expect(field).to_be_visible()
+                app.page.wait_for_timeout(1500)  # the chat is where it stays, and what is new is read
+                password, box = middle(field), middle(app.box)
+                app.ctx.close()
+                continue
+            app.page.wait_for_timeout(5500)  # nothing of the harness counts as the reader's any more
+            press(*row)
+            app.page.wait_for_timeout(1700)  # the card has loaded and asks for the password
+            press(*box)
+            app.page.keyboard.type("hi ")
+            press(*password)
+            app.page.wait_for_timeout(100)
+            app.page.keyboard.type(secret)
+            app.page.keyboard.press("Enter")
+            app.page.wait_for_timeout(500)
+            got = {"message box": app.box.input_value(), "password field": field.input_value(),
+                   "messages": sql(f"SELECT body FROM bot_messages WHERE body LIKE '%{secret}%' OR body LIKE 'hi%'")}
+            check(got == {"message box": "hi ", "password field": secret, "messages": []}, f"{name}: the password went astray: {got}")
+            app.done()
+
+
+def card_of(app):
+    return app.chat.locator("[data-outliner-card]")
+
+
 def run(parts):
     """run runs the part asked for, a function of parts, in a browser of its own."""
     with sync_playwright() as p:

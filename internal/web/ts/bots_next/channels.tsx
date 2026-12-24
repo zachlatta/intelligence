@@ -8,6 +8,7 @@ import type { Engine } from "./engine";
 import { Field } from "./forms";
 import { patchHTML } from "./html";
 import { McpApp } from "./message";
+import { isOutlinerCard, OutlinerCard, OutlinerPlaces } from "./outliner_card";
 import { parseRoute, type Route } from "./router";
 import { useStore } from "./store";
 import { Avatar, cx, Dialog, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
@@ -256,7 +257,7 @@ function Thread({ live, overview, channel, id }: { live: ChannelsLive; overview:
         <div className="mx-auto flex max-w-[46rem] flex-col gap-5 px-4 py-5 md:px-6">
           {!thread && <p role="status" className="py-8 text-center text-muted">{gone ? "This topic is not here, or cannot be reached now." : "Loading…"}</p>}
           {thread && thread.earlier > 0 && <p className="text-center text-[12.5px] text-muted">{thread.earlier} earlier {thread.earlier === 1 ? "message is" : "messages are"} not shown here.</p>}
-          {thread?.messages.map((m) => <Message key={m.id} m={m} live={live} topic={id} />)}
+          {thread && <OutlinerPlaces messages={thread.messages}>{thread.messages.map((m) => <Message key={m.id} m={m} live={live} topic={id} />)}</OutlinerPlaces>}
           {t && <AtWork t={t} />}
           {t?.status === "resolved" && <p data-decision className="rounded-xl bg-green-bg px-3.5 py-2 text-[13.5px] text-fg"><strong className="text-green">Resolved.</strong> {t.decision}</p>}
           {t?.status === "waiting_owner" && <p className="rounded-xl bg-orange-bg px-3.5 py-2 text-[13.5px] text-orange" role="status">This waits on you. Reply, or resolve it.</p>}
@@ -322,7 +323,7 @@ const Message = memo(function Message({ m, live, topic }: { m: CommsMessage; liv
         </div>
         <TopicText html={m.html} names={[...m.mentions, ...m.silent, "owner"]} mine={mine} />
         {m.refs.length > 0 && <ul aria-label="What it rests on" className="mt-2 flex flex-col items-start gap-1.5">{m.refs.map((r, i) => <li key={i} className="max-w-full"><RefChip r={r} /></li>)}</ul>}
-        {m.cards.map((c) => c.appUrl && <McpApp key={c.id} card={c} saved={false} send={async (text) => { await live.reply(topic, text); }} />)}
+        {m.cards.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={false} send={async (text) => { await live.reply(topic, text); }} />))}
         <Reactions m={m} live={live} />
       </div>
     </article>
