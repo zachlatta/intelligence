@@ -5375,7 +5375,7 @@ steer that fails or expires, or lands after the turn ended, queues the message f
 other. Before longer work on an owner's message the bot says in a line what it is checking
 (`intelligence bot reply --ack`, `bot_messages.ack`): that is no reply, so follow-ups still steer
 into the turn and its answer is still posted and notified. The turn prompt asks for it only when the
-turn has a message of the owner's, and never of a `legacy_prompt` bot; the first such turn
+turn has a message of the owner's, and never of a `legacy_prompt` bot, and a topic's turn may not post one; the first such turn
 (`firstOwnerTurnTx`) is also told to shape the bot's own files. A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and

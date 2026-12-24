@@ -1091,6 +1091,8 @@ func TestATopicTurnStartsNoOtherWork(t *testing.T) {
 	wantStatus(t, err, 403)
 	_, err = f.s.HostCreateGoal(f.ctx, f.ann, "host-1", id, CreateGoalInput{Objective: "Do it"})
 	wantStatus(t, err, 403)
+	_, err = f.s.AckReply(f.ctx, f.ann, "host-1", id, "Checking now.") // there it would stand as what the bot said
+	wantStatus(t, err, 409)
 	if m, err := f.s.Reply(f.ctx, f.ann, "host-1", id, "Here."); err != nil || m.Body != "Here." {
 		t.Fatalf("reply = %+v, %v", m, err)
 	}

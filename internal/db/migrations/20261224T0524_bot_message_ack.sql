@@ -4,7 +4,7 @@
 ALTER TABLE bot_messages ADD COLUMN ack boolean NOT NULL DEFAULT false;
 COMMENT ON COLUMN bot_messages.ack IS 'A bot''s short word, before its answer, of what it is checking (intelligence bot reply --ack): it leaves bot_turns.replied false and answers nothing';
 
--- needs_you as 20261223T1706_bot_owner_main has it, but that an ack answers no message of a failed turn.
+-- needs_you as 20261224T0146_bot_comms has it, but that an ack answers no message of a failed turn.
 CREATE OR REPLACE VIEW needs_you WITH (security_invoker = true) AS
 SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.detail, x.action, x.revision, x.asked_at,
        x.asked_at < now() - interval '7 days' AS older,
@@ -15,7 +15,9 @@ SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.de
        a.updated_at AS advice_at,
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = x.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot,
        coalesce(a.about_self, false) AS advice_about_self,
-       CASE WHEN x.kind = 'decision' THEN (SELECT count(*) FROM bot_owner_posts w WHERE w.bot_id = x.bot_id AND w.status = 'waiting')::int ELSE 0 END AS more_waiting
+       CASE WHEN x.kind = 'decision' THEN (SELECT count(*) FROM bot_owner_posts w WHERE w.bot_id = x.bot_id AND w.status = 'waiting')::int ELSE 0 END AS more_waiting,
+       CASE WHEN x.kind = 'topic' THEN coalesce((SELECT '/bots/channels/' || tc.slug || '/' || tt.id FROM comms_topics tt JOIN comms_channels tc ON tc.id = tt.channel_id
+                                                 WHERE tt.id = x.id), '') ELSE '' END AS link
 FROM (
     SELECT 'goal'::text AS kind,
            g.id,
@@ -183,6 +185,24 @@ FROM (
       AND NOT EXISTS (SELECT 1 FROM bot_messages a WHERE a.role = 'bot' AND NOT a.ack AND a.id > m.id AND a.turn_id IN (t.id, t.retry_of_turn_id))
       AND NOT EXISTS (SELECT 1 FROM bot_messages l LEFT JOIN bot_turns n ON n.id = l.turn_id
                       WHERE l.bot_id = t.bot_id AND l.id > m.id AND (l.thread_id = t.thread_id OR l.created_at > coalesce(t.finished_at, t.created_at)) AND l.role = 'user' AND l.origin_class = 'owner' AND n.status IS DISTINCT FROM 'canceled')
+    UNION ALL
+    SELECT 'topic',
+           t.id,
+           t.account_id,
+           k.id,
+           NULL,
+           coalesce(k.name, 'Channels'),
+           t.title,
+           coalesce(k.body, ''),
+           'review',
+           0,
+           coalesce(t.waiting_since, t.last_message_at)
+    FROM comms_topics t
+    LEFT JOIN LATERAL (
+        SELECT b.id, b.name, m.body FROM comms_messages m JOIN bots b ON b.id = m.sender_bot_id
+        WHERE m.topic_id = t.id AND m.sender_type = 'bot' ORDER BY m.id DESC LIMIT 1
+    ) k ON true
+    WHERE t.status = 'waiting_owner'
 ) x
 -- the primary bot's advice on a request, as 20261223T1236_request_advice gives it
 LEFT JOIN LATERAL (

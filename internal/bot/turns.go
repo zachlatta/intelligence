@@ -243,7 +243,8 @@ func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text str
 
 // AckReply posts a short word of what the turn is checking (bot_messages.ack), which is not its
 // answer: the turn has not replied, so the owner's follow-ups still steer into it, its final answer
-// is still posted and told to the owner, and failing after it is failing to answer.
+// is still posted and told to the owner, and failing after it is failing to answer. A topic's turn
+// has none.
 func (s *Store) AckReply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
 	return s.reply(ctx, account, host, turnID, text, true)
 }
@@ -257,6 +258,9 @@ func (s *Store) reply(ctx context.Context, account int64, host, turnID, text str
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		a := turnActor(*t)
 		if t.Kind == KindComms {
+			if ack { // the topic would take it for what the bot said
+				return conflict("a topic's turn posts no ack: go on, and answer in the topic")
+			}
 			posted, err := replyInTopicTx(ctx, tx, account, *t, text, now)
 			out = Message{ID: posted.Message.ID, BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
 			return err
