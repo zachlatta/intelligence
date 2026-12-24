@@ -171,7 +171,9 @@ The hierarchy is hosts > workspaces > agents:
   thinking level, status, attention, parent (for sub-agents) and times.
 - `transcripts` and `transcript_entries`: each agent's transcript, its projected Paseo timeline.
   An entry keeps the daemon's item whole (`item`, jsonb); `kind` (user_message, assistant_message,
-  reasoning, tool_call, ...), `tool`, `status` and `text` are generated from it. NUL characters,
+  reasoning, tool_call, ...), `tool`, `status` and `text` are generated from it. `text` is empty for a
+  tool call: its command is `item->'detail'->>'command'` and its output `item->'detail'->>'output'`
+  (`intelligence describe transcript_entries` says where the rest is). NUL characters,
   which Postgres cannot store, become U+FFFD.
 - `workspace_diffs`: each git workspace's diff (below): its files, each with its hunks of lines, as
   `files` (jsonb), its totals, and why the daemon could not read it (`error`); the view

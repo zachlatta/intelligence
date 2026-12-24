@@ -248,6 +248,15 @@ WHERE t.host = 'example-host' AND t.agent_id = 'example-agent' AND e.seq_start >
 ORDER BY e.seq_start LIMIT 100
 ```
 
+`text` is empty for a tool call: its command and output are in `item`. The commands one agent ran:
+
+```sql
+SELECT seq_start, at, status, item->'detail'->>'command' AS command, left(item->'detail'->>'output', 400) AS output
+FROM transcript_entries
+WHERE host = 'example-host' AND agent_id = 'example-agent' AND item->'detail'->>'type' = 'shell'
+ORDER BY seq_start DESC LIMIT 50
+```
+
 These are synced snapshots, not every historical session. Check `hosts.last_seen`,
 `hosts.connected` and `transcripts.synced_at` before drawing conclusions from absence.
 A closed agent may never have synced; archived non-workflow transcripts may be removed.
