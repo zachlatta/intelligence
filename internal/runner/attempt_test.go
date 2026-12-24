@@ -141,6 +141,7 @@ func newProcHost(t *testing.T, repo, shimScript string) *procHost {
 		Heartbeat:        time.Hour,
 		StopGrace:        time.Second,
 		AttemptPoll:      25 * time.Millisecond,
+		AttemptLiveness:  150 * time.Millisecond,
 		AttemptStopGrace: 400 * time.Millisecond,
 		AttemptOrphanTTL: time.Hour,
 		Logf:             t.Logf,

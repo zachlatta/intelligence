@@ -908,3 +908,96 @@ func TestOpenAttemptSubRootNeverHangsOnFIFODirSwap(t *testing.T) {
 	close(stopSwap)
 	swapWG.Wait()
 }
+
+// waitAttempt polls files on AttemptPoll (default 100ms) while probing container liveness on the
+// separate time-based AttemptLiveness cadence (default 10s), so many file polls happen without
+// firing docker exec until AttemptLiveness elapses.
+func TestWaitAttemptLivenessProbeIsTimeBased(t *testing.T) {
+	t.Parallel()
+	// Verify defaults on a Manager with zero AttemptPoll/AttemptLiveness.
+	hDef := newProcHost(t, "https://github.com/acme/app", "exit 0")
+	hDef.cfg.AttemptPoll = 0
+	hDef.cfg.AttemptLiveness = 0
+	hDef.restart()
+	if got := hDef.m.attemptPoll(); got != 100*time.Millisecond {
+		t.Fatalf("default attemptPoll = %v, want 100ms", got)
+	}
+	if got := hDef.m.attemptLiveness(); got != 10*time.Second {
+		t.Fatalf("default attemptLiveness = %v, want 10s", got)
+	}
+
+	tmp := t.TempDir()
+	started := filepath.Join(tmp, "started")
+	release := filepath.Join(tmp, "release")
+	sha := strings.Repeat("a", 40)
+
+	shim := fmt.Sprintf(`set -eu
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--out" ]; then out="$a"; fi
+  prev="$a"
+done
+touch %q
+while [ ! -f %q ]; do sleep 0.05 2>/dev/null || sleep 1; done
+printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test","run":"make test","required":true,"result":"pass","exitCode":0}]}\n' > "$out/result.json"
+`, started, release, sha)
+
+	h, fe := newFaultHost(t, "https://github.com/acme/app", shim)
+	baseNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var clockOffset atomic.Int64
+	h.cfg.Now = func() time.Time { return baseNow.Add(time.Duration(clockOffset.Load())) }
+	h.cfg.AttemptPoll = 10 * time.Millisecond
+	h.cfg.AttemptLiveness = 0 // exercise the 10s default directly
+	h.restart()
+
+	var probes atomic.Int32
+	fe.onAlive = func(context.Context) (ExecResult, error, bool) {
+		probes.Add(1)
+		return ExecResult{}, nil, false
+	}
+
+	type gateOut struct {
+		res GateResult
+		err error
+	}
+	done := make(chan gateOut, 1)
+	go func() {
+		res, err := h.m.Gate(t.Context(), attemptTestRun, attemptTestCmd1, sha, nil)
+		done <- gateOut{res, err}
+	}()
+	waitForFile(t, started, 5*time.Second)
+
+	// Multiple 10ms file polls at +0s and +9s must fire zero liveness probes before the 10s cadence.
+	time.Sleep(100 * time.Millisecond)
+	if n := probes.Load(); n != 0 {
+		t.Fatalf("fired %d liveness probes at +0s before 10s AttemptLiveness elapsed", n)
+	}
+	clockOffset.Store(int64(9 * time.Second))
+	time.Sleep(60 * time.Millisecond)
+	if n := probes.Load(); n != 0 {
+		t.Fatalf("fired %d liveness probes at +9s before 10s AttemptLiveness elapsed", n)
+	}
+
+	// Advancing past 10s must fire exactly one liveness probe and schedule the next 10s later.
+	clockOffset.Store(int64(10*time.Second + 100*time.Millisecond))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && probes.Load() < 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := probes.Load(); n != 1 {
+		t.Fatalf("expected 1 liveness probe after 10s elapsed, got %d", n)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if n := probes.Load(); n != 1 {
+		t.Fatalf("liveness probe re-fired without waiting another 10s: got %d probes", n)
+	}
+
+	if err := os.WriteFile(release, []byte("go\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	if got.err != nil || !got.res.Passed() {
+		t.Fatalf("Gate: %+v %v", got.res, got.err)
+	}
+}

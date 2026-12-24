@@ -46,6 +46,7 @@ const (
 	attemptLogFile  = "output.log"
 
 	defaultAttemptPoll      = 100 * time.Millisecond
+	defaultAttemptLiveness  = 10 * time.Second
 	defaultAttemptStopGrace = 5 * time.Second
 	defaultAttemptOrphanTTL = 24 * time.Hour
 	attemptStartTimeout     = 10 * time.Second
@@ -291,6 +292,13 @@ func (m *Manager) attemptPoll() time.Duration {
 		return m.cfg.AttemptPoll
 	}
 	return defaultAttemptPoll
+}
+
+func (m *Manager) attemptLiveness() time.Duration {
+	if m.cfg.AttemptLiveness > 0 {
+		return m.cfg.AttemptLiveness
+	}
+	return defaultAttemptLiveness
 }
 
 func (m *Manager) attemptStopGrace() time.Duration {
@@ -739,11 +747,13 @@ func (m *Manager) inspectAttempt(ctx context.Context, r *run, kind, cmdID, sha s
 
 // waitAttempt waits until dirName/exit appears, ctx ends (leaving dirName intact on disk for rejoin),
 // a newer command supersedes this attempt, or the container process is confirmed dead without
-// writing its exit file. Transient liveness probe failures never mark a live attempt dead.
+// writing its exit file. File polling runs on AttemptPoll (default 100ms) while container liveness
+// probes run on the separate time-based AttemptLiveness cadence (default 10s). Transient liveness
+// probe failures never mark a live attempt dead.
 func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, dirName string) (attemptOutcome, error) {
 	poll := m.attemptPoll()
-	const livenessTicks = 10
-	ticks := 0
+	liveness := m.attemptLiveness()
+	nextProbe := m.now().Add(liveness)
 	ioDir := filepath.Join(r.dir, "io")
 	metaPath := attemptMetaPath(r, meta.Kind, meta.CommandID)
 	marker := attemptMarker(meta.Kind, meta.CommandID)
@@ -758,7 +768,7 @@ func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, dir
 			}
 			return attemptOutcome{}, errAttemptSuperseded
 		}
-		if ticks++; ticks%livenessTicks == 0 {
+		if !m.now().Before(nextProbe) {
 			pid, perr := readAttemptIntIn(ioDir, dirName, attemptPIDFile)
 			if perr == nil && pid > 1 {
 				st, _ := m.attemptAlive(ctx, r.st.Container, pid, marker)
@@ -788,6 +798,7 @@ func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, dir
 					return attemptOutcome{}, errAttemptDied
 				}
 			}
+			nextProbe = m.now().Add(liveness)
 		}
 		t := time.NewTimer(poll)
 		select {

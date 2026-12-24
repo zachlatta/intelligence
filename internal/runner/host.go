@@ -74,6 +74,8 @@ type HostConfig struct {
 	gitConfig   [][2]string // tests: more configuration for the git the host itself runs
 	// AttemptPoll is how often tracked gate/land/verify attempts poll for completion; default 100ms.
 	AttemptPoll time.Duration
+	// AttemptLiveness is how often tracked gate/land/verify attempts probe container liveness; default 10s.
+	AttemptLiveness time.Duration
 	// AttemptStopGrace is the SIGTERM-to-SIGKILL grace when stopping a prior attempt; default 5s.
 	AttemptStopGrace time.Duration
 	// AttemptOrphanTTL bounds how long completed attempt dirs stay on startup before pruning; default 24h.
