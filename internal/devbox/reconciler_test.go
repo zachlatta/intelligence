@@ -126,6 +126,18 @@ func (f *fixture) instanceRow(id string) (state, deleteReason, wipeMethod string
 	return
 }
 
+// passes runs two passes, each with its jobs done, as Run does 30 s apart: a job that keeps losing the
+// lock to the others, or outlasts its pass's wait on a busy machine, is left for the next one.
+func passes(t *testing.T, rec *devbox.Reconciler) {
+	t.Helper()
+	for range 2 {
+		if err := rec.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		rec.WaitJobs()
+	}
+}
+
 func TestFakeProviderLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -372,9 +384,7 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 
 	// At 8h, unconditionally tear down even though the workflow run is still running.
 	now = t0.Add(8 * time.Hour)
-	if err := rec.Reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
+	passes(t, rec)
 	state, reason, wipeMethod, wipeAt, _, _, _ := f.instanceRow(inst.ID)
 	if state != "deleted" || reason != "hard_lifetime" || wipeMethod == "" || wipeAt == nil {
 		t.Fatalf("want deleted/hard_lifetime with wipe; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
@@ -749,9 +759,7 @@ func TestOrphanSweep(t *testing.T) {
 		Managed:            true,
 	})
 
-	if err := rec.Reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
+	passes(t, rec)
 
 	active, err := fp.ListActive(ctx)
 	if err != nil {
