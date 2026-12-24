@@ -69,6 +69,14 @@ def style(locator, prop):
     return rgb(locator.first.evaluate("(el, p) => getComputedStyle(el)[p]", prop))
 
 
+def wait_live(page):
+    """Waits, after a chat is opened or reloaded, until its live cards are here. A chat this browser has
+    opened before shows its saved copy first ([data-saved-card]), and the live chat's cards then replace
+    the copy's, frames and all: a frame taken from the copy is gone a moment later."""
+    page.wait_for_function("""() => !document.querySelector("[data-saved-card]")
+        && document.querySelector("iframe.mcp-app-frame") !== null""", timeout=15000)
+
+
 def panel_of(page, tool):
     frame = page.locator(f'iframe.mcp-app-frame[title="{tool}"]')
     frame.wait_for(timeout=15000)
@@ -125,6 +133,7 @@ with sync_playwright() as p:
             ctx.add_cookies([cookie])
             page = ctx.new_page()
             page.goto(base + "/bots/release-bot", wait_until="domcontentloaded")
+            wait_live(page)
             looks(page, scheme, width)
             if (scheme, width) != ("dark", 390):
                 ctx.close()
@@ -135,6 +144,7 @@ with sync_playwright() as p:
     page.wait_for_url("**/bots/other-bot")
     page.get_by_role("button", name="Back to Bots").click()
     page.locator("li[data-bot=release-bot] a").click()
+    wait_live(page)
     panel_of(page, "show_signoff")
     page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') && localStorage[k].includes('show_signoff'))", timeout=10000)
     ended = page.evaluate("""() => {
@@ -147,6 +157,7 @@ with sync_playwright() as p:
     }""")
     check(ended >= len(CARDS), f"cached links ended: {ended}")
     page.reload(wait_until="domcontentloaded")
+    wait_live(page)
     frame, card, inner = panel_of(page, "show_signoff")
 
     urls = []

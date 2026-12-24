@@ -74,6 +74,14 @@ def visible_text_outside_details(card_frame):
     }""")
 
 
+def wait_live(page):
+    """Waits, after a chat is opened or reloaded, until its live cards are here. A chat this browser has
+    opened before shows its saved copy first ([data-saved-card]), and the live chat's cards then replace
+    the copy's, frames and all: a frame taken from the copy is gone a moment later."""
+    page.wait_for_function("""() => !document.querySelector("[data-saved-card]")
+        && document.querySelector("iframe.mcp-app-frame") !== null""", timeout=15000)
+
+
 def check_pending_card(page, idx, label, viewport_name):
     frame = page.locator("iframe.mcp-app-frame").nth(idx)
     frame.wait_for(timeout=15000)
@@ -124,6 +132,7 @@ with sync_playwright() as p:
     ctx_desk.add_cookies([{"name": cname, "value": cval, "url": base_url}])
     page_desk = ctx_desk.new_page()
     page_desk.goto(f"{base_url}/bots/cards-bot", wait_until="domcontentloaded")
+    wait_live(page_desk)
     for idx, label in [(0, "proposal"), (1, "schedule"), (2, "signoff"), (3, "agent_token")]:
         check_pending_card(page_desk, idx, label, "desktop")
     ctx_desk.close()
@@ -133,6 +142,7 @@ with sync_playwright() as p:
     ctx.add_cookies([{"name": cname, "value": cval, "url": base_url}])
     page = ctx.new_page()
     page.goto(f"{base_url}/bots/cards-bot", wait_until="domcontentloaded")
+    wait_live(page)
     for idx, label in [(0, "proposal"), (1, "schedule"), (2, "signoff"), (3, "agent_token")]:
         check_pending_card(page, idx, label, "phone")
 
@@ -223,6 +233,7 @@ with sync_playwright() as p:
 
     # 3. Verify all 5 Read-gate cases at phone size (412x915): NO Approve before Read!
     page.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    wait_live(page)
     read_cases = [
         (0, "long_prompt", "FINAL_PROMPT_LINE_99"),
         (1, "dep_prompt", "DEP_PROMPT_BODY"),
@@ -303,6 +314,7 @@ with sync_playwright() as p:
     page_blocked = ctx.new_page()
     page_blocked.route("**/embed/**", lambda route: route.abort())
     page_blocked.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    wait_live(page_blocked)
     fr_b = page_blocked.locator("iframe.mcp-app-frame").nth(0)
     fr_b.wait_for(timeout=15000)
     fr_b.scroll_into_view_if_needed()
@@ -320,6 +332,7 @@ with sync_playwright() as p:
     held_routes = []
     page_slow.route("**/embed/**", lambda route: held_routes.append(route))
     page_slow.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    wait_live(page_slow)
     fr_slow = page_slow.locator("iframe.mcp-app-frame").nth(1)
     fr_slow.wait_for(timeout=15000)
     fr_slow.scroll_into_view_if_needed()
@@ -348,6 +361,7 @@ with sync_playwright() as p:
 
     # M2: real browser tests for sign-off decided states (approved+succeeded, approved+failed, approved+canceled, replied, canceled)
     page.goto(f"{base_url}/bots/signoff-states-bot", wait_until="domcontentloaded")
+    wait_live(page)
     expected_signoffs = [
         (0, "Signed off: Approved then succeeded"),
         (1, "Signed off: Approved then failed"),
