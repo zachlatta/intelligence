@@ -58,7 +58,8 @@ func outlinerCard(tool string, output json.RawMessage) (ExtractedMCPApp, bool) {
 	if tool == "review_proposals" {
 		var one bool
 		if of, one = res["proposal"].(map[string]any); !one {
-			_, target.List = res["pending"].([]any)
+			pending, _ := res["pending"].([]any)
+			target.List = len(pending) > 0 // a bot looks before it proposes: with none waiting there is nothing to show
 		}
 	}
 	if !target.List {

@@ -2763,9 +2763,10 @@ all there is.
 - **What makes a card.** Only the result of the `outliner` MCP server's own `propose_mutation` or
   `review_proposals`, called directly by the bot's agent, whose `card.resource_uri` is
   `ui://outliner/proposal`. The same text from another server or tool, a shell command or a message
-  makes none (`internal/bot/outliner_cards.go`). Of the result the server keeps the proposal's id, a
-  UUID, or that it was the list, in `bot_mcp_app_invocations`; the address in it is never read. It
-  keeps that without the setting too, so a card of an earlier message shows once it is set.
+  makes none, nor does a list with nothing waiting (`internal/bot/outliner_cards.go`). Of the result
+  the server keeps the proposal's id, a UUID, or that it was the list, in `bot_mcp_app_invocations`; the
+  address in it is never read. It keeps that without the setting too, so a card of an earlier message
+  shows once it is set.
 - **The address** is made from `OUTLINER_URL` alone: `/proposals/{id}/card`, or `/proposals/card` for
   the list. The page checks it again before it frames it.
 - **The frame** (`mountOutlinerCard` in `ts/bots/mcp_host.ts`) is no MCP App and has rules of its own:

@@ -62,7 +62,6 @@ func TestExtractOutlinerCard(t *testing.T) {
 		"proposed, as text":   {antigravity("propose_mutation", proposedResult(exampleProposal)), one},
 		"one shown":           {outlinerItem("review_proposals", `{"proposal":{"id":"`+exampleProposal+`","status":"pending","summary":"Example"},`+outlinerCardJSON+`}`), one},
 		"the list":            {outlinerItem("review_proposals", `{"pending":[{"id":"`+exampleProposal+`"},{"id":"`+exampleProposal2+`"}],`+outlinerCardJSON+`}`), list},
-		"an empty list":       {outlinerItem("review_proposals", `{"pending":[],`+outlinerCardJSON+`}`), list},
 		"content of a result": {outlinerItem("propose_mutation", `{"content":[{"type":"text","text":`+jsonText(proposedResult(exampleProposal))+`}]}`), one},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -81,7 +80,7 @@ func jsonText(s string) string {
 }
 
 // What another server, another tool or a bot's own command prints in the same shape makes no
-// Outliner card, nor does a result with a bad id or no card.
+// Outliner card, nor does a result with a bad id, an empty list or no card.
 func TestExtractOutlinerCardRefusesForgeries(t *testing.T) {
 	t.Parallel()
 	good := proposedResult(exampleProposal)
@@ -123,8 +122,9 @@ func TestExtractOutlinerCardRefusesForgeries(t *testing.T) {
 		"an id with more":          outlinerItem("propose_mutation", proposedResult(exampleProposal+"/../x")),
 		"an id on two lines":       outlinerItem("propose_mutation", proposedResult(exampleProposal+`\n`)),
 		"an id that is a number":   outlinerItem("propose_mutation", `{"id":7,`+outlinerCardJSON+`}`),
-		"a list from propose":      outlinerItem("propose_mutation", `{"pending":[],`+outlinerCardJSON+`}`),
-		"one with a bad id":        outlinerItem("review_proposals", `{"proposal":{"id":"x"},"pending":[],`+outlinerCardJSON+`}`),
+		"an empty list":            outlinerItem("review_proposals", `{"pending":[],`+outlinerCardJSON+`}`),
+		"a list from propose":      outlinerItem("propose_mutation", `{"pending":[{"id":"`+exampleProposal+`"}],`+outlinerCardJSON+`}`),
+		"one with a bad id":        outlinerItem("review_proposals", `{"proposal":{"id":"x"},"pending":[{"id":"`+exampleProposal+`"}],`+outlinerCardJSON+`}`),
 		"pending is not a list":    outlinerItem("review_proposals", `{"pending":"all",`+outlinerCardJSON+`}`),
 		"text, not a result":       outlinerItem("propose_mutation", jsonText("Proposed "+exampleProposal)),
 	} {
