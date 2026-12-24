@@ -1,0 +1,8 @@
+{
+  "id": "long-waits",
+  "released": "2026-12-29",
+  "title": "See runs that wait long to go on, and why",
+  "summary": "A run that had begun and has waited half an hour for room on its host now shows under In progress on Workflows (/workflows) as Waiting long, with why it waits. The bot that owns it is told once, with what it can do; your phone stays quiet. And smaller runs no longer pass a waiting run for ever: after 45 minutes the host's queue holds for it. If it would not fit there even with every other run gone, the queue says so and goes on with the others. Scheduled, approved, landing, immediate and light runs never wait behind it.",
+  "media": "long-waits.png",
+  "mediaAlt": "In progress on the Workflows page of a local instance with throwaway data: two queued runs marked Waiting long. Plan the cactus bed has waited 52 minutes and would not fit even with every run on host-1 gone; its bot, Gardener, was told. Label the seed drawers has waited 37 minutes, and no bot owns it."
+}
