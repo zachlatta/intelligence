@@ -1275,3 +1275,164 @@ func TestReplyPlacementM1aAndM1bOnBothRuntimes(t *testing.T) {
 		})
 	}
 }
+
+// Part B prompt note: normal message turns tell the bot that its final answer is posted after a
+// `bot reply` too, so it should end with NO_REPLY when the whole answer is already sent. The shared
+// system prompt, LegacyPrompt bots, topic turns, and routine turns are unchanged.
+func TestMessageTurnPromptExplainsFinalAnswerAfterBotReply(t *testing.T) {
+	t.Parallel()
+	const added = " It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly NO_REPLY."
+	baseBot := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "harbor", Name: "Harbor"}
+	msg := Message{ID: 1, Origin: OriginOwner, Body: "Check berth four.", CreatedAt: time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)}
+
+	t.Run("normal message turn includes sentence in turn prompt only", func(t *testing.T) {
+		t.Parallel()
+		system, turn := BuildPrompt(PromptInput{
+			Bot:      baseBot,
+			Turn:     Turn{ID: "66666666-7777-4888-9999-000000000001", Kind: "message"},
+			Messages: []Message{msg},
+		})
+		if strings.Contains(system, added) {
+			t.Errorf("shared system prompt must not contain added turn sentence")
+		}
+		want := "\nAnswer them. Your final answer is posted to the thread as your reply." + added + "\n"
+		if !strings.Contains(turn, want) {
+			t.Errorf("normal message turn prompt missing %q:\n%s", want, turn)
+		}
+	})
+
+	t.Run("legacy prompt bot omits sentence", func(t *testing.T) {
+		t.Parallel()
+		legacyBot := baseBot
+		legacyBot.LegacyPrompt = true
+		_, turn := BuildPrompt(PromptInput{
+			Bot:      legacyBot,
+			Turn:     Turn{ID: "66666666-7777-4888-9999-000000000002", Kind: "message"},
+			Messages: []Message{msg},
+		})
+		if strings.Contains(turn, added) {
+			t.Errorf("LegacyPrompt turn must not contain added sentence:\n%s", turn)
+		}
+		if !strings.Contains(turn, "\nAnswer them. Your final answer is posted to the thread as your reply.\n") {
+			t.Errorf("LegacyPrompt turn missing original line:\n%s", turn)
+		}
+	})
+
+	t.Run("topic turn keeps its own text", func(t *testing.T) {
+		t.Parallel()
+		_, turn := BuildPrompt(PromptInput{
+			Bot:  baseBot,
+			Turn: Turn{ID: "66666666-7777-4888-9999-000000000003", Kind: KindComms},
+			Topic: &TopicPrompt{
+				View: TopicView{
+					Topic: Topic{
+						Channel: "ops",
+						ID:      "77777777-8888-4999-aaaa-000000000001",
+						Title:   "Berth check",
+						Status:  "open",
+					},
+				},
+			},
+			Messages: []Message{msg},
+		})
+		if strings.Contains(turn, added) {
+			t.Errorf("topic turn must not contain added sentence:\n%s", turn)
+		}
+	})
+
+	t.Run("routine turn keeps its own text", func(t *testing.T) {
+		t.Parallel()
+		for _, side := range []string{"", sideBackground} {
+			_, turn := BuildPrompt(PromptInput{
+				Bot:      baseBot,
+				Turn:     Turn{ID: "66666666-7777-4888-9999-000000000004", Kind: "routine"},
+				Routine:  &Routine{Name: "morning-check", Instructions: "Check the dock."},
+				Other:    otherSide{Side: side},
+				Messages: []Message{msg},
+			})
+			if strings.Contains(turn, added) {
+				t.Errorf("routine turn (side=%q) must not contain added sentence:\n%s", side, turn)
+			}
+		}
+	})
+}
+
+// Part B prompt note end-to-end: when a bot sends its whole answer with `bot reply` and ends with
+// NO_REPLY, nothing extra is posted, and both the phone notice and the answer handed back to an
+// asking bot carry that real reply.
+func TestNoReplyAfterBotReplyKeepsRealReplyAsNoticeAndDelegatedAnswer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("phone notice carries real reply and NO_REPLY posts nothing more", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m, _ := f.startChat("chief", "Check berth four.", "ag-1")
+		realReply, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "Dock 4 is clear and power is on.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.addBotReplyToolCall("ag-1", 1, `intelligence bot reply --text "Dock 4 is clear and power is on."`)
+		f.agent("ag-1", "idle", 2, NoReply)
+		f.pass()
+		f.clock.Add(2 * time.Second)
+		f.pass()
+
+		want := []string{"Dock 4 is clear and power is on."}
+		if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
+			t.Fatalf("replies = %q, want %q", got, want)
+		}
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+			t.Fatalf("bot_reply notices = %d, want 1", n)
+		}
+		var noticeBody string
+		var noticeMsgID int64
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body, message_id FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&noticeBody, &noticeMsgID); err != nil {
+			t.Fatal(err)
+		}
+		if noticeMsgID != realReply.ID || !strings.Contains(noticeBody, "Dock 4 is clear and power is on.") {
+			t.Fatalf("notice = (msg %d, %q), want msg %d with real reply", noticeMsgID, noticeBody, realReply.ID)
+		}
+	})
+
+	t.Run("asking bot gets real reply when specialist ends with NO_REPLY", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.laneHosts()
+		chief := f.bot(f.ann, "chief")
+		f.primary(chief)
+		f.bot(f.ann, "scout")
+
+		asked := f.post1("chief", owner, NewMessage{Text: "Have scout check the north valve."})
+		f.pass()
+		f.run(asked.TurnID, "ag-chief")
+		del, err := f.s.Delegate(f.ctx, f.ann, "host-1", asked.TurnID, "scout", "Check north valve pressure.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.says(asked.TurnID, "Asked scout.")
+
+		f.pass()
+		f.run(del.TurnID, "ag-scout")
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", del.TurnID, "North valve pressure is 42 PSI."); err != nil {
+			t.Fatal(err)
+		}
+		f.addBotReplyToolCall("ag-scout", 1, `intelligence bot reply --text "North valve pressure is 42 PSI."`)
+		f.agent("ag-scout", "idle", 2, NoReply)
+		f.pass()
+		f.clock.Add(2 * time.Second)
+		f.pass()
+
+		want := []string{"North valve pressure is 42 PSI."}
+		if got := f.turnReplies(del.TurnID); !slices.Equal(got, want) {
+			t.Fatalf("scout replies = %q, want %q", got, want)
+		}
+		var returned string
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM bot_messages WHERE bot_id = $1 AND answer_to_message_id = $2`, chief.ID, del.ID).Scan(&returned); err != nil {
+			t.Fatalf("no returned answer to chief: %v", err)
+		}
+		if returned != "North valve pressure is 42 PSI." {
+			t.Fatalf("returned answer to asking bot = %q, want real reply", returned)
+		}
+	})
+}
