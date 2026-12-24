@@ -99,6 +99,22 @@ object QuietWindow {
         return ZonedDateTime.of(zdt.toLocalDate().plusDays(1), endTime, zone).toInstant()
     }
 
+    /**
+     * When notices sound again: the end of the quiet time the owner started ([quietForUntil], null when
+     * none runs) or, if that end or [now] is in the night, the end of the night. Null when it is not
+     * quiet at [now].
+     */
+    fun soundsAgainAt(
+        now: Instant,
+        zone: ZoneId,
+        startMinutes: Int,
+        endMinutes: Int,
+        quietForUntil: Instant?,
+    ): Instant? {
+        val from = quietForUntil ?: now
+        return if (isQuiet(from, zone, startMinutes, endMinutes)) nextQuietEnd(from, zone, endMinutes) else quietForUntil
+    }
+
     fun normalizeMinutes(minutes: Int): Int {
         val mod = minutes % (24 * 60)
         return if (mod < 0) mod + 24 * 60 else mod

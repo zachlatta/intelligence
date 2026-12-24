@@ -1,5 +1,13 @@
 [
   {
+    "id": "android-quiet-for",
+    "released": "2026-12-24",
+    "title": "Quiet for 1, 2 or 4 hours in the Bots app",
+    "summary": "The Bots app for Android (v6 / 1.5) has Quiet for… at the top. Tap it and choose 1, 2 or 4 hours: urgent and ordinary notices then make no sound and do not vibrate. Emergencies still ring. The bar shows until when, and End now ends it early without a sound. When it ends by itself, one sound tells you of all urgent notices still unread; if that is at night, they wait until 8 AM as always.",
+    "media": "android-quiet-for.png",
+    "mediaAlt": "The Bots app on an Android phone with throwaway data, three screens side by side: Quiet for… above the bot list, the choice of 1, 2 or 4 hours with the line Emergencies still ring, and the bar saying until when it is quiet, with End now."
+  },
+  {
     "id": "devbox-max-at-once",
     "released": "2026-12-24",
     "title": "Choose how many devboxes may run at once",

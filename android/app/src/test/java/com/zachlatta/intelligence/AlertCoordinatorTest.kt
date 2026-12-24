@@ -127,6 +127,10 @@ class AlertCoordinatorTest {
         var now: Instant = ZonedDateTime.of(initialLocal, initialZone).toInstant()
         val visibleConversations = mutableSetOf<String>()
 
+        /** The clock that no one can set: it runs with [now] in [passes], but not when a test sets the time. */
+        var uptimeMs = 5_000_000L
+        var bootCount = 7
+
         var coordinator = newCoordinator()
 
         fun newCoordinator(): AlertCoordinator = AlertCoordinator(
@@ -136,6 +140,7 @@ class AlertCoordinatorTest {
             nowProvider = { now },
             zoneProvider = { zone },
             quietHoursProvider = { quietStart to quietEnd },
+            quietFor = QuietFor(kv, { uptimeMs }, { bootCount }),
             isConversationVisible = { convId, url ->
                 convId in visibleConversations ||
                     (UrlNormalizer.conversationIdFromUrl(url)?.let { it in visibleConversations } == true)
@@ -146,6 +151,29 @@ class AlertCoordinatorTest {
         fun setLocal(year: Int, month: Int, day: Int, hour: Int, minute: Int, z: ZoneId = zone) {
             zone = z
             now = ZonedDateTime.of(year, month, day, hour, minute, 0, 0, z).toInstant()
+        }
+
+        fun passes(minutes: Long) {
+            now = now.plusSeconds(minutes * 60)
+            uptimeMs += minutes * 60_000
+        }
+
+        fun local(hour: Int, minute: Int, day: Int = 23): Instant =
+            ZonedDateTime.of(2026, 12, day, hour, minute, 0, 0, zone).toInstant()
+
+        /** A restart of the phone that takes [minutes]: the app starts anew and the uptime from zero. */
+        fun phoneRestarts(minutes: Long) {
+            now = now.plusSeconds(minutes * 60)
+            uptimeMs = 30_000
+            bootCount++
+            appStartsAnew()
+        }
+
+        /** Android killed or updated the app: nothing but what it stored is left. */
+        fun appStartsAnew() {
+            sink.posts.clear()
+            scheduler.morningWakeAt = null
+            coordinator = newCoordinator()
         }
 
         fun urgentEvent(id: Long, conv: String = "bot-1", title: String = "Chief: Alert", body: String = "Need you", createdAtMs: Long = now.toEpochMilli()) =
@@ -693,5 +721,262 @@ class AlertCoordinatorTest {
         h.coordinator.flushLateBatch()
         h.coordinator.onNotificationEvent(h.serverEvent(4, "scout", level = "emergency", createdAtMs = sent))
         assertEquals(2, h.sink.alarmPosts().size)
+    }
+
+    // Quiet for 1, 2 or 4 hours.
+
+    @Test
+    fun quietForStartsAndEveryNoticeButAnEmergencyIsSilent() {
+        val h = Harness()
+        assertNull(h.coordinator.quietUntil())
+        h.coordinator.startQuietFor(2)
+        assertEquals(h.local(16, 0), h.coordinator.quietUntil())
+
+        h.passes(30)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-u"))
+        h.coordinator.onNotificationEvent(h.normalEvent(2, conv = "bot-n"))
+        assertEquals(listOf("silent_urgent", "normal"), h.sink.posts.map { it.kind })
+        assertTrue(h.sink.posts.all { it.silent })
+        assertEquals(h.local(16, 0), h.scheduler.morningWakeAt)
+
+        h.coordinator.onNotificationEvent(h.emergencyEvent(3, conv = "bot-e"))
+        assertEquals(listOf(ConversationNotifier.CHANNEL_EMERGENCY_ALARM), h.sink.alarmPosts().map { it.channelId })
+        assertEquals(h.local(16, 0), h.coordinator.quietUntil())
+    }
+
+    @Test
+    fun quietForEndsWithOneSoundForAllUrgentNoticesStillUnread() {
+        val h = Harness()
+        h.coordinator.startQuietFor(1)
+        h.passes(10)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a", title = "Status Bot: one"))
+        h.passes(10)
+        h.coordinator.onNotificationEvent(h.urgentEvent(2, conv = "bot-b", title = "Deploy Bot: two"))
+        h.coordinator.onNotificationEvent(h.urgentEvent(3, conv = "bot-c", title = "Garden Bot: read"))
+        h.coordinator.onNotificationSwiped("bot-c", ConversationNotifier.notificationIdFor("bot-c", AlertLevel.URGENT), setOf(3))
+
+        // An alarm that comes a moment early waits for the end.
+        h.passes(39)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(0, h.sink.alarmPosts().size)
+        assertEquals(h.local(15, 0), h.scheduler.morningWakeAt)
+
+        h.passes(1)
+        assertNull(h.coordinator.quietUntil())
+        h.coordinator.onMorningAlarmFired()
+        val sound = h.sink.alarmPosts().single()
+        assertEquals("summary_alarm", sound.kind)
+        assertEquals("2 unread urgent notices from quiet time", sound.title)
+        assertEquals("14:10 — Status Bot: one\n14:20 — Deploy Bot: two", sound.body)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals("one sound", 1, h.sink.alarmPosts().size)
+
+        // It is over: the next ones sound as they come.
+        h.sink.posts.clear()
+        h.coordinator.onNotificationEvent(h.urgentEvent(4, conv = "bot-d"))
+        h.coordinator.onNotificationEvent(h.normalEvent(5, conv = "bot-n"))
+        assertEquals(listOf(false, false), h.sink.posts.map { it.silent })
+        assertEquals("alarm", h.sink.posts[0].kind)
+    }
+
+    @Test
+    fun quietForWithNothingUnreadAtTheEndMakesNoSound() {
+        val h = Harness()
+        h.coordinator.startQuietFor(1)
+        assertNull("nothing waits, so nothing is scheduled", h.scheduler.morningWakeAt)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        h.coordinator.onConversationReadElsewhere("bot-a", setOf(1))
+        assertNull(h.scheduler.morningWakeAt)
+        h.passes(60)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(0, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun endingQuietForByATapMakesNoSoundThenOrLater() {
+        val h = Harness()
+        h.coordinator.startQuietFor(4)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        h.coordinator.onNotificationEvent(h.normalEvent(2, conv = "bot-n"))
+        h.passes(30)
+        assertEquals(EndedQuiet(unreadUrgent = 1, soundsAt = null), h.coordinator.endQuietForEarly())
+        assertNull(h.coordinator.quietUntil())
+        assertNull(h.scheduler.morningWakeAt)
+        assertTrue("both stay in the shade", h.sink.cancelled.isEmpty())
+        assertEquals(2, h.store.allPending().size)
+        h.passes(4 * 60)
+        h.coordinator.onMorningAlarmFired()
+        h.coordinator.onTimezoneOrSettingsChanged()
+        h.appStartsAnew()
+        h.coordinator.onBootOrAppUpdate()
+        assertEquals(0, h.sink.alarmPosts().size)
+
+        // It never sounded, so the bot saying the same again does.
+        h.coordinator.onNotificationEvent(h.urgentEvent(3, conv = "bot-a"))
+        assertEquals(1, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun endingQuietForByATapAtNightLeavesUrgentNoticesForMorning() {
+        val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 23, 22, 30))
+        h.coordinator.startQuietFor(2)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1))
+        h.passes(60)
+        assertEquals(EndedQuiet(unreadUrgent = 1, soundsAt = h.local(8, 0, day = 24)), h.coordinator.endQuietForEarly())
+        assertEquals(h.local(8, 0, day = 24), h.scheduler.morningWakeAt)
+        h.passes(8 * 60 + 30)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(1, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun quietForThatEndsAtNightLeavesUrgentNoticesForMorning() {
+        // Started just before 11 PM.
+        val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 23, 22, 59))
+        h.coordinator.startQuietFor(1)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        assertEquals(h.local(23, 59), h.coordinator.quietUntil())
+        assertEquals(h.local(8, 0, day = 24), h.scheduler.morningWakeAt)
+
+        h.passes(60)
+        assertNull(h.coordinator.quietUntil())
+        h.coordinator.onMorningAlarmFired()
+        h.coordinator.onNotificationEvent(h.urgentEvent(2, conv = "bot-b"))
+        assertEquals(0, h.sink.alarmPosts().size)
+        assertEquals(h.local(8, 0, day = 24), h.scheduler.morningWakeAt)
+
+        h.passes(8 * 60 + 1)
+        h.coordinator.onMorningAlarmFired()
+        val sound = h.sink.alarmPosts().single()
+        assertEquals("2 unread urgent notices from overnight", sound.title)
+    }
+
+    @Test
+    fun quietForThatOutlastsTheNightEndsAtItsOwnTime() {
+        val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, 7, 30))
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        assertEquals(h.local(8, 0, day = 24), h.scheduler.morningWakeAt)
+        h.coordinator.startQuietFor(2)
+        assertEquals("the one that waited for 8 AM waits longer", h.local(9, 30, day = 24), h.scheduler.morningWakeAt)
+        h.passes(30)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(0, h.sink.alarmPosts().size)
+        h.passes(90)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(1, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun quietForSurvivesARestartOfThePhone() {
+        val h = Harness()
+        h.coordinator.startQuietFor(2)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        h.passes(20)
+        h.phoneRestarts(minutes = 10)
+        h.coordinator.onBootOrAppUpdate()
+        assertEquals(h.local(16, 0), h.coordinator.quietUntil())
+        assertEquals(h.local(16, 0), h.scheduler.morningWakeAt)
+        assertTrue(h.sink.posts.single().silent)
+
+        // The clock is set after the restart: still the two hours the owner chose.
+        h.now = h.now.plusSeconds(3600)
+        h.coordinator.onTimezoneOrSettingsChanged()
+        assertEquals(h.local(17, 0), h.scheduler.morningWakeAt)
+        h.passes(90)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(1, h.sink.alarmPosts().size)
+
+        // A phone that was off when quiet time ended sounds once it is on.
+        val off = Harness()
+        off.coordinator.startQuietFor(1)
+        off.coordinator.onNotificationEvent(off.urgentEvent(1))
+        off.phoneRestarts(minutes = 90)
+        off.coordinator.onBootOrAppUpdate()
+        assertNull(off.coordinator.quietUntil())
+        assertEquals(1, off.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun quietForSurvivesAnAppUpdateAndTheAppBeingKilled() {
+        val h = Harness()
+        h.coordinator.startQuietFor(2)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        h.passes(20)
+        h.appStartsAnew() // killed: the next notice finds the quiet time
+        h.coordinator.onNotificationEvent(h.urgentEvent(2, conv = "bot-b"))
+        assertTrue(h.sink.posts.single().silent)
+        h.appStartsAnew() // updated
+        h.coordinator.onBootOrAppUpdate()
+        h.coordinator.onUnreadReplayEvent(h.urgentEvent(3, conv = "bot-c"))
+        assertEquals(3, h.sink.posts.size)
+        assertTrue(h.sink.posts.all { it.silent })
+        assertEquals(h.local(16, 0), h.coordinator.quietUntil())
+        assertEquals(h.local(16, 0), h.scheduler.morningWakeAt)
+    }
+
+    @Test
+    fun quietForEndsAtTheRightMomentWhenTheZoneOrClockChanges() {
+        // The zone: the same moment, shown in the new zone's time.
+        val h = Harness()
+        h.coordinator.startQuietFor(2)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1))
+        val end = h.local(16, 0)
+        h.zone = ZoneId.of("America/New_York") // 5 PM there, and 7 PM at the end
+        h.coordinator.onTimezoneOrSettingsChanged()
+        assertEquals(end, h.coordinator.quietUntil())
+        assertEquals(end, h.scheduler.morningWakeAt)
+        // A zone where it ends at night: morning there.
+        h.zone = ZoneId.of("Europe/London") // midnight at the end
+        h.coordinator.onTimezoneOrSettingsChanged()
+        assertEquals(h.local(8, 0, day = 24), h.scheduler.morningWakeAt)
+
+        // The clock: two hours are two hours, whichever way it is set.
+        for (minutes in listOf(-180L, -5L, 5L, 180L)) {
+            val c = Harness()
+            c.coordinator.startQuietFor(2)
+            c.coordinator.onNotificationEvent(c.urgentEvent(1))
+            c.passes(30)
+            c.now = c.now.plusSeconds(minutes * 60)
+            c.coordinator.onMorningAlarmFired() // Android fires an alarm the clock jumped over
+            assertEquals("$minutes", 0, c.sink.alarmPosts().size)
+            c.coordinator.onTimezoneOrSettingsChanged()
+            assertEquals("$minutes", c.now.plusSeconds(90 * 60), c.scheduler.morningWakeAt)
+            c.passes(89)
+            assertNotNull("$minutes", c.coordinator.quietUntil())
+            c.passes(1)
+            c.coordinator.onMorningAlarmFired()
+            assertEquals("$minutes", 1, c.sink.alarmPosts().size)
+        }
+    }
+
+    @Test
+    fun anUrgentNoticeFromBeforeQuietForStopsSoundingAndDoesNotSoundAgainAtTheEnd() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.urgentEvent(1, conv = "bot-a"))
+        h.coordinator.onNotificationEvent(h.emergencyEvent(2, conv = "bot-e"))
+        val urgent = ConversationNotifier.notificationIdFor("bot-a", AlertLevel.URGENT)
+        val emergency = ConversationNotifier.notificationIdFor("bot-e", AlertLevel.EMERGENCY)
+        h.coordinator.startQuietFor(1)
+        assertTrue(urgent in h.sink.silenced)
+        assertFalse("an emergency goes on", emergency in h.sink.silenced)
+        assertEquals(setOf(emergency), h.scheduler.silenceTimers.keys)
+
+        h.sink.posts.clear()
+        h.passes(10)
+        h.coordinator.onNotificationEvent(h.urgentEvent(3, conv = "bot-b", title = "Status Bot: during"))
+        h.passes(50)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(listOf("Status Bot: during"), h.sink.alarmPosts().map { it.title })
+    }
+
+    @Test
+    fun choosingAgainReplacesTheQuietTimeThatRuns() {
+        val h = Harness()
+        h.coordinator.startQuietFor(4)
+        h.coordinator.onNotificationEvent(h.urgentEvent(1))
+        h.passes(30)
+        h.coordinator.startQuietFor(1)
+        assertEquals(h.local(15, 30), h.coordinator.quietUntil())
+        assertEquals(h.local(15, 30), h.scheduler.morningWakeAt)
     }
 }

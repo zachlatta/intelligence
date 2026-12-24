@@ -1,5 +1,6 @@
 package com.zachlatta.intelligence
 
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 
@@ -67,7 +68,8 @@ interface NotificationSink {
 
 /**
  * Abstraction for scheduling/cancelling exact alarms (morning 8 AM wake, 25 s alarm stop, and
- * short late-delivery replay batch flush).
+ * short late-delivery replay batch flush). The morning wake is also the wake at the end of the owner's
+ * quiet time: there is one, at the time notices sound again.
  */
 interface AlarmScheduler {
     fun scheduleMorningWake(triggerAt: Instant)
@@ -76,6 +78,9 @@ interface AlarmScheduler {
     fun cancelSilenceTimeout(notificationId: Int)
     fun scheduleLateBatchFlush(delayMs: Long)
 }
+
+/** What [AlertCoordinator.endQuietForEarly] left: the urgent notices still unread, and when they will sound, if ever. */
+data class EndedQuiet(val unreadUrgent: Int, val soundsAt: Instant?)
 
 /**
  * Coordinates day/night routing, emergency alerts, alarm timeouts, 8 AM morning summary,
@@ -91,6 +96,7 @@ class AlertCoordinator(
     private val nowProvider: () -> Instant,
     private val zoneProvider: () -> ZoneId,
     private val quietHoursProvider: () -> Pair<Int, Int>,
+    private val quietFor: QuietFor,
     private val isConversationVisible: (conversationId: String, url: String) -> Boolean,
     private val summaryTargetUrl: () -> String = { if (BuildConfig.BOTS_ONLY) "/bots" else "/" },
 ) {
@@ -111,7 +117,6 @@ class AlertCoordinator(
             return
         }
         val zone = zoneProvider()
-        val (quietStart, quietEnd) = quietHoursProvider()
 
         // Emergency notices are shown and sound even when that chat is on screen.
         if (level != AlertLevel.EMERGENCY && isConversationVisible(event.conversationId, event.url)) {
@@ -137,8 +142,8 @@ class AlertCoordinator(
             }
 
             AlertLevel.URGENT -> {
-                val quiet = QuietWindow.isQuiet(now, zone, quietStart, quietEnd)
-                if (quiet) {
+                val soundsAt = soundsAgainAt(now)
+                if (soundsAt != null) {
                     val id = ConversationNotifier.notificationIdFor(event.conversationId, AlertLevel.URGENT)
                     store.upsert(toPending(event, now, awaitingMorning = true))
                     sink.postSilentUrgent(
@@ -147,7 +152,7 @@ class AlertCoordinator(
                         event = event,
                         sentTimeLabel = QuietWindow.formatSentTime(event.createdAtMs, zone),
                     )
-                    scheduler.scheduleMorningWake(QuietWindow.nextQuietEnd(now, zone, quietEnd))
+                    scheduler.scheduleMorningWake(soundsAt)
                     return
                 }
 
@@ -180,7 +185,8 @@ class AlertCoordinator(
                     notificationId = id,
                     channelId = ConversationNotifier.CHANNEL_CONVERSATIONS,
                     event = event,
-                    silent = false,
+                    // The night leaves ordinary notices to the phone's own settings; "Quiet for" does not.
+                    silent = quietFor.until(now) != null,
                 )
             }
         }
@@ -195,7 +201,6 @@ class AlertCoordinator(
         if (lateBatch.isEmpty()) return
         val now = nowProvider()
         val zone = zoneProvider()
-        val (quietStart, quietEnd) = quietHoursProvider()
 
         val batch = lateBatch
             .filterNot { store.isDismissed(it.eventId) || store.hasAlerted(it.toEvent(), AlertLevel.URGENT) }
@@ -203,8 +208,9 @@ class AlertCoordinator(
         lateBatch.clear()
         if (batch.isEmpty()) return
 
-        // If quiet hours started before the flush fired, defer silently until morning instead.
-        if (QuietWindow.isQuiet(now, zone, quietStart, quietEnd)) {
+        // If it became quiet before the flush fired, defer silently until that ends instead.
+        val soundsAt = soundsAgainAt(now)
+        if (soundsAt != null) {
             for (n in batch) {
                 store.upsert(n.copy(awaitingMorningAlarm = true))
                 sink.postSilentUrgent(
@@ -214,7 +220,7 @@ class AlertCoordinator(
                     sentTimeLabel = QuietWindow.formatSentTime(n.effectiveTimeMs(), zone),
                 )
             }
-            scheduler.scheduleMorningWake(QuietWindow.nextQuietEnd(now, zone, quietEnd))
+            scheduler.scheduleMorningWake(soundsAt)
             return
         }
 
@@ -261,14 +267,13 @@ class AlertCoordinator(
     }
 
     /**
-     * Called when the morning wake alarm (default 8:00 AM) fires, or when a time zone change moves
-     * the phone out of quiet hours while overnight urgent notices are waiting.
+     * Called when the wake alarm at the end of the night (default 8:00 AM) or of the owner's quiet time
+     * fires, or when a time zone change moves the phone out of quiet hours while urgent notices wait.
      */
     @Synchronized
     fun onMorningAlarmFired() {
         val now = nowProvider()
         val zone = zoneProvider()
-        val (quietStart, quietEnd) = quietHoursProvider()
 
         val waiting = store.awaitingMorningNotices()
         if (waiting.isEmpty()) {
@@ -276,9 +281,11 @@ class AlertCoordinator(
             return
         }
 
-        // Guard against firing early (e.g. phone moved westward into an earlier time zone).
-        if (QuietWindow.isQuiet(now, zone, quietStart, quietEnd)) {
-            scheduler.scheduleMorningWake(QuietWindow.nextQuietEnd(now, zone, quietEnd))
+        // Guard against firing early (e.g. phone moved westward into an earlier time zone, or its clock
+        // was set forward during the owner's quiet time).
+        val soundsAt = soundsAgainAt(now)
+        if (soundsAt != null) {
+            scheduler.scheduleMorningWake(soundsAt)
             return
         }
 
@@ -314,7 +321,7 @@ class AlertCoordinator(
             sink.postSummaryAlarm(
                 notificationId = id,
                 channelId = ConversationNotifier.CHANNEL_URGENT_ALARM,
-                title = "${cleared.size} unread urgent notices from overnight",
+                title = "${cleared.size} unread urgent notices from ${if (cleared.any(::cameAtNight)) "overnight" else "quiet time"}",
                 lines = lines,
                 targetUrl = summaryTargetUrl(),
             )
@@ -450,24 +457,76 @@ class AlertCoordinator(
     }
 
     /**
-     * Re-evaluates the 8 AM wake schedule after a time zone change, clock change, or quiet-hours
-     * settings edit.
+     * Re-evaluates the wake schedule after a time zone change, clock change, or quiet-hours settings
+     * edit.
      */
     @Synchronized
     fun onTimezoneOrSettingsChanged() {
-        val waiting = store.awaitingMorningNotices()
-        if (waiting.isEmpty()) {
+        quietFor.rebase(nowProvider())
+        rescheduleWake()
+    }
+
+    /** When the quiet time the owner started ends, or null when none runs. */
+    fun quietUntil(): Instant? = quietFor.until(nowProvider())
+
+    /**
+     * The owner chose "Quiet for [hours]". An urgent notice that sounds right now stops (it has been
+     * heard); an emergency goes on. Those that wait for the end of the night wait for the later end.
+     */
+    @Synchronized
+    fun startQuietFor(hours: Int) {
+        quietFor.start(nowProvider(), Duration.ofHours(hours.toLong()))
+        store.allPending()
+            .filter { QuietWindow.classify(it.toEvent()) == AlertLevel.URGENT }
+            .map { ConversationNotifier.notificationIdFor(it.conversationId, AlertLevel.URGENT) }
+            .distinct()
+            .forEach(::onSilenceTimeout)
+        silenceSummaries()
+        rescheduleWake()
+    }
+
+    /**
+     * The owner ended the quiet time by hand. The phone is in their hand, so nothing sounds, now or
+     * later: the urgent notices that came meanwhile stay unread in the shade and the app says how many.
+     * At night they still wait for the morning, as all do. They are not recorded as alerted, because
+     * they never sounded: the same words sent again do sound.
+     */
+    @Synchronized
+    fun endQuietForEarly(): EndedQuiet {
+        quietFor.end()
+        val soundsAt = soundsAgainAt(nowProvider())
+        if (soundsAt != null) {
+            rescheduleWake()
+            val waiting = store.awaitingMorningNotices().size
+            return EndedQuiet(waiting, soundsAt.takeIf { waiting > 0 })
+        }
+        scheduler.cancelMorningWake()
+        return EndedQuiet(store.markAllAwaitingMorningCleared().size, null)
+    }
+
+    /** Sets the wake alarm for the urgent notices that wait, or sounds for them when it is time. */
+    private fun rescheduleWake() {
+        if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
             return
         }
-        val now = nowProvider()
-        val zone = zoneProvider()
-        val (quietStart, quietEnd) = quietHoursProvider()
-        if (!QuietWindow.isQuiet(now, zone, quietStart, quietEnd)) {
+        val soundsAt = soundsAgainAt(nowProvider())
+        if (soundsAt == null) {
             onMorningAlarmFired()
         } else {
-            scheduler.scheduleMorningWake(QuietWindow.nextQuietEnd(now, zone, quietEnd))
+            scheduler.scheduleMorningWake(soundsAt)
         }
+    }
+
+    /** When notices sound again, or null when it is not quiet now. */
+    private fun soundsAgainAt(now: Instant): Instant? {
+        val (quietStart, quietEnd) = quietHoursProvider()
+        return QuietWindow.soundsAgainAt(now, zoneProvider(), quietStart, quietEnd, quietFor.until(now))
+    }
+
+    private fun cameAtNight(n: PendingNotice): Boolean {
+        val (quietStart, quietEnd) = quietHoursProvider()
+        return QuietWindow.isQuiet(Instant.ofEpochMilli(n.receivedAtMs), zoneProvider(), quietStart, quietEnd)
     }
 
     /**
@@ -476,21 +535,12 @@ class AlertCoordinator(
      */
     @Synchronized
     fun onBootOrAppUpdate() {
-        val now = nowProvider()
         val zone = zoneProvider()
-        val (quietStart, quietEnd) = quietHoursProvider()
-
+        quietFor.rebase(nowProvider())
         for (n in store.allPending()) {
             repostSilently(n, zone)
         }
-        val waiting = store.awaitingMorningNotices()
-        if (waiting.isEmpty()) {
-            scheduler.cancelMorningWake()
-        } else if (!QuietWindow.isQuiet(now, zone, quietStart, quietEnd)) {
-            onMorningAlarmFired()
-        } else {
-            scheduler.scheduleMorningWake(QuietWindow.nextQuietEnd(now, zone, quietEnd))
-        }
+        rescheduleWake()
     }
 
     /**
@@ -502,14 +552,12 @@ class AlertCoordinator(
         if (store.isDismissed(event.id) || store.containsEventId(event.id)) return
         val now = nowProvider()
         val zone = zoneProvider()
-        val (quietStart, quietEnd) = quietHoursProvider()
-        val level = QuietWindow.classify(event)
-        val awaitingMorning = level == AlertLevel.URGENT && QuietWindow.isQuiet(now, zone, quietStart, quietEnd)
-        val pending = toPending(event, now, awaitingMorning = awaitingMorning)
+        val soundsAt = if (QuietWindow.classify(event) == AlertLevel.URGENT) soundsAgainAt(now) else null
+        val pending = toPending(event, now, awaitingMorning = soundsAt != null)
         store.upsert(pending)
         repostSilently(pending, zone)
-        if (awaitingMorning) {
-            scheduler.scheduleMorningWake(QuietWindow.nextQuietEnd(now, zone, quietEnd))
+        if (soundsAt != null) {
+            scheduler.scheduleMorningWake(soundsAt)
         }
     }
 

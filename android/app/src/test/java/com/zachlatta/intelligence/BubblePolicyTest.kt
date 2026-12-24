@@ -907,6 +907,7 @@ class BubblePolicyTest {
             nowProvider = { daytime },
             zoneProvider = { ZoneId.of("UTC") },
             quietHoursProvider = { (23 * 60) to (8 * 60) },
+            quietFor = QuietFor(kv, { 0L }, { 1 }),
             isConversationVisible = { _, _ -> true }, // simulate bot bubble open on screen
         )
 
@@ -1033,6 +1034,7 @@ class BubblePolicyTest {
             nowProvider = { clock },
             zoneProvider = { ZoneId.of("UTC") },
             quietHoursProvider = { (23 * 60) to (8 * 60) },
+            quietFor = QuietFor(kv, { 0L }, { 1 }),
             isConversationVisible = { _, _ -> false },
         )
 

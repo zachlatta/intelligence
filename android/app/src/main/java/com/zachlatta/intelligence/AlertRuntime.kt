@@ -7,6 +7,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import java.time.Instant
 import java.time.ZoneId
@@ -28,7 +30,8 @@ object AlertRuntime {
             instance?.let { return it }
             val appCtx = context.applicationContext
             val prefs = AppPrefs(appCtx)
-            val store = PendingNoticeStore(SharedPrefsKeyValueStore(appCtx))
+            val kv = SharedPrefsKeyValueStore(appCtx)
+            val store = PendingNoticeStore(kv)
             val notifier = ConversationNotifier(appCtx)
             val scheduler = AndroidAlarmScheduler(appCtx)
             val coord = AlertCoordinator(
@@ -38,6 +41,11 @@ object AlertRuntime {
                 nowProvider = { Instant.now() },
                 zoneProvider = { ZoneId.systemDefault() },
                 quietHoursProvider = { prefs.quietStartMinutes to prefs.quietEndMinutes },
+                quietFor = QuietFor(
+                    kv = kv,
+                    uptimeMs = SystemClock::elapsedRealtime,
+                    bootCount = { Settings.Global.getInt(appCtx.contentResolver, Settings.Global.BOOT_COUNT, 0) },
+                ),
                 isConversationVisible = { convId, url ->
                     val trimmed = convId.take(64)
                     val urlConv = UrlNormalizer.conversationIdFromUrl(url)

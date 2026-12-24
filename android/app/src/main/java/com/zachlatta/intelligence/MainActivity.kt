@@ -18,6 +18,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: AppPrefs
     private lateinit var webView: WebView
     private lateinit var configurator: WebViewConfigurator
+    private var quietForBar: QuietForBar? = null
 
     private var loadedServerUrl: String = ""
     private var currentConversationId: String? = null
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
             pruneLegacyShortcuts()
         }
         handleOpenedNotification(intent)
+        if (BuildConfig.BOTS_ONLY) quietForBar = QuietForBar(this)
 
         // Allow optional server_url intent extra ONLY during first-time setup (when blank)
         // so third-party intents cannot hijack an already-configured server URL.
@@ -129,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isWindowResumed = true
+        quietForBar?.onResume()
         publishMainVisibility()
         val server = prefs.serverUrl
         if (server.isBlank()) {
@@ -148,6 +151,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        quietForBar?.onPause()
         isWindowResumed = false
         ActiveConversationTracker.clearVisible(ACTIVITY_KEY)
         super.onPause()
@@ -249,13 +253,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun recoverFromRendererDeath() {
         if (isFinishing || isDestroyed) return
-        val root = findViewById<FrameLayout>(R.id.main_root) ?: return
+        val host = findViewById<FrameLayout>(R.id.main_web_host) ?: return
         val server = prefs.serverUrl
         val urlToReload = lastLoadedUrl.ifBlank {
             if (server.isBlank()) "" else defaultStartUrl(server)
         }
         configurator.destroy()
-        root.removeView(webView)
+        host.removeView(webView)
         webView.destroy()
 
         val fresh = WebView(this).apply {
@@ -265,7 +269,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
         }
-        root.addView(fresh)
+        host.addView(fresh)
         webView = fresh
         configurator.configure(webView)
 

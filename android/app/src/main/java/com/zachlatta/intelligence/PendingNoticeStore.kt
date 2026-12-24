@@ -43,6 +43,7 @@ data class PendingNotice(
     val alertLevel: String,
     val createdAtMs: Long,
     val receivedAtMs: Long,
+    /** Came while it was quiet (the night, or the owner's "Quiet for") and sounds at the end if unread. */
     val awaitingMorningAlarm: Boolean,
     val actions: List<NotificationAction> = emptyList(),
     val botEmoji: String = "",

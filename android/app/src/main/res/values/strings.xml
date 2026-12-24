@@ -11,6 +11,24 @@
     <string name="grant_permissions">Grant Notification &amp; Mic Permissions</string>
     <string name="quiet_hours_label">Quiet hours for urgent alerts (24-hour HH:MM)</string>
     <string name="quiet_hours_desc">Urgent alerts stay silent during these hours in your phone\'s current time zone and sound once at the end if still unread. Emergency alerts always sound.</string>
+    <string name="quiet_for">Quiet for…</string>
+    <string name="quiet_for_title">Quiet for</string>
+    <string name="quiet_for_explained">Urgent and ordinary notices make no sound and do not vibrate. Emergencies still ring.\n\nUrgent notices still unread sound once when it ends, or at %1$s if it ends at night.</string>
+    <plurals name="quiet_for_choice">
+        <item quantity="one">%1$d hour, until %2$s</item>
+        <item quantity="other">%1$d hours, until %2$s</item>
+    </plurals>
+    <string name="quiet_for_on">Quiet until %1$s\nEmergencies still ring</string>
+    <string name="quiet_for_end">End now</string>
+    <string name="quiet_for_ended">Quiet time ended.</string>
+    <plurals name="quiet_for_ended_unread">
+        <item quantity="one">Quiet time ended. %1$d urgent notice came and is unread.</item>
+        <item quantity="other">Quiet time ended. %1$d urgent notices came and are unread.</item>
+    </plurals>
+    <plurals name="quiet_for_ended_night">
+        <item quantity="one">Quiet time ended, but it is night: %1$d unread urgent notice sounds at %2$s.</item>
+        <item quantity="other">Quiet time ended, but it is night: %1$d unread urgent notices sound at %2$s.</item>
+    </plurals>
     <string name="channel_service_name">Background Connection</string>
     <string name="channel_service_desc">Keeps Intelligence notifications connected in the background</string>
     <string name="channel_conversations_name">Workflow Asks</string>
