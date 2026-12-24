@@ -1567,7 +1567,8 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 		}
 		renderWorkflows(w, "editor", map[string]any{"Version": cfg.Version, "Workflow": wfs[0], "Hosts": hosts, "Repos": repos,
 			"VoiceStatus": voiceStatus, "EmailOn": a.mail != nil, "Mailbox": mb.Address, "Emails": previews(emails), "Others": others,
-			"Dictation": dictationPath(cfg), "Providers": providers, "APIKeys": apiKeys, "SecretsConfigured": cfg.SecretBox != nil})
+			"Dictation": dictationPath(cfg), "Providers": providers, "APIKeys": apiKeys, "SecretsConfigured": cfg.SecretBox != nil,
+			"ResourceDefaults": workflow.DefaultContainerResources()})
 	}
 }
 

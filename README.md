@@ -3307,8 +3307,9 @@ runs, below) on hosts. V1 (`paseo`) runs and hosts are never its business: the q
 pass every 15 seconds.
 
 A container run waits in its account's pool, not on a host: `scheduler.Enqueue` keeps what it
-needs in `run_placements` (CPUs, memory and disk to book, whole GPUs with a least VRAM and a model
-glob, labels, architecture, OCI runtime, and a host when the definition pins one), sets the run
+needs in `run_placements` (CPUs, memory and disk to book, from the workflow's `resources`, whole
+GPUs with a least VRAM and a model glob, labels, architecture, OCI runtime, and a host when the
+definition pins one), sets the run
 `queued` with `workflow_runs.pool`, and refuses a run that no host of the pool could take however
 idle. Each pass, per account and pool under one advisory lock, takes the waiting runs in the queue's
 order (started by hand, immediate, runs whose host was lost, answered, oldest), and for each:
@@ -3354,6 +3355,13 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   repositories are refused as in V1. A map may take its routes from a Git outline
   (`treeSource`, a checkout on a host): see Outline routing, below. The host is optional: empty or
   `auto` is any container host of the pool, a host of the account pins it.
+- **Resources.** `"resources": {"cpus": 2, "memoryMB": 8192, "diskGB": 40}` (V2 only, optional) is
+  what each run's container asks for: 0.25 to 256 CPUs, 512 to 1048576 MB of memory and 1 to 10240 GB
+  of disk (binary units). A part left out takes the pool scheduler's default (1 CPU, 4096 MB, 20 GB).
+  The scheduler books all three; the container is capped at the CPUs and memory, and its disk is only
+  booked. A run keeps what it booked in every container it gets: after its finder's choice, a start
+  retry, Resume or a lost host. The editor's Trigger panel sets them, and a proposal's review shows
+  them as Container resources. A model variant follows its source's.
 - **Start.** The run is `queued` in the pool (`scheduler.Enqueue`, with the host as its affinity),
   with the repository when the project is fixed or mapped (its route, resolved now; a map takes no
   `repo`) or the caller named one. A pool no host of which could ever take it answers 409, and a

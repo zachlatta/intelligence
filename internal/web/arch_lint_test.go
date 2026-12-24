@@ -184,6 +184,7 @@ func TestMCPProposalHelpCoversWorkflowFields(t *testing.T) {
 		reflect.TypeFor[workflow.Definition](),
 		reflect.TypeFor[workflow.Orchestrator](),
 		reflect.TypeFor[workflow.Step](),
+		reflect.TypeFor[workflow.ContainerResources](),
 	} {
 		for _, msg := range checkProposalHelpCoversType(proposalHelp, typ) {
 			t.Error(msg)

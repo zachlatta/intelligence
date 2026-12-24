@@ -27,4 +27,33 @@ describe("workflows_editor.ts", () => {
     expect(html).toContain("Fast &lt;checks&gt;");
     expect(modelTokenChips([])).toContain("Edit groups");
   });
+
+  test("container resources: blank is the default, and nothing named saves nothing", () => {
+    type Resources = { cpus?: number; memoryMB?: number; diskGB?: number };
+    const { resourceFields, setResource } = runScript(
+      editorSlice("const escMap", "const vars =") + "\n" + editorSlice("const RESOURCES", "const err ="),
+      {},
+      ["resourceFields", "setResource"],
+    ) as {
+      resourceFields: (r: Resources | undefined, defaults: Required<Resources>) => string;
+      setResource: (d: { resources?: Resources }, key: string, value: string) => void;
+    };
+    const defaults = { cpus: 1, memoryMB: 4096, diskGB: 20 };
+    const blank = resourceFields(undefined, defaults);
+    for (const [key, def] of Object.entries(defaults)) {
+      expect(blank).toMatch(new RegExp(`data-r="${key}"[^>]* value="" placeholder="${def} \\(default\\)"`));
+    }
+    const set = resourceFields({ cpus: 2.5, memoryMB: 8192 }, defaults);
+    expect(set).toContain('value="2.5"');
+    expect(set).toContain('value="8192"');
+
+    const d: { resources?: Resources } = {};
+    setResource(d, "cpus", "2.5");
+    setResource(d, "memoryMB", " 8192 ");
+    expect(d).toEqual({ resources: { cpus: 2.5, memoryMB: 8192 } });
+    setResource(d, "cpus", "");
+    expect(d).toEqual({ resources: { memoryMB: 8192 } });
+    setResource(d, "memoryMB", "");
+    expect(d).toEqual({});
+  });
 });

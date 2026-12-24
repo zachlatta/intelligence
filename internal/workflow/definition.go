@@ -57,6 +57,9 @@ type Definition struct {
 	// delivers only where a grant meets the request (requested ∩ granted). A V1 workflow names
 	// none: its agents use `intelligence secret`.
 	Secrets []string `json:"secrets,omitempty"`
+	// Resources is the size of a V2 workflow's run containers; what it leaves out takes the pool
+	// scheduler's default. A V1 workflow names none: its agents run on the host itself.
+	Resources *ContainerResources `json:"resources,omitempty"`
 }
 
 // MaxWorkflowSecrets bounds Definition.Secrets.
@@ -284,6 +287,9 @@ func Parse(b []byte) (Definition, error) {
 }
 
 func (d Definition) normalized() Definition {
+	if d.Resources != nil && *d.Resources == (ContainerResources{}) {
+		d.Resources = nil // names nothing: the same as leaving it out
+	}
 	if d.Project.Mode == ProjectFixed && d.Project.Directory != "" && !d.IsV2() { // V2: a URL, kept as written
 		d.Project.Directory = path.Clean(d.Project.Directory)
 	}
@@ -350,6 +356,8 @@ func (d Definition) Validate() error {
 		return errors.New("only a V2 workflow declares pdw access: a V1 run's agents use the host's own PDW login")
 	case d.checkSecrets() != nil:
 		return d.checkSecrets()
+	case d.checkResources() != nil:
+		return d.checkResources()
 	case d.Trigger != TriggerTask && d.Trigger != TriggerManual && d.Trigger != TriggerEmail && d.Trigger != TriggerVoiceMemo:
 		return fmt.Errorf("trigger %q: want %s, %s, %s or %s", d.Trigger, TriggerTask, TriggerManual, TriggerEmail, TriggerVoiceMemo)
 	case d.Trigger == TriggerVoiceMemo && d.VoiceMemo == nil:
