@@ -174,6 +174,43 @@ func TestAPublicImageIsPulledOnce(t *testing.T) {
 	start("the record it wrote in its place", 4)
 }
 
+// One image can be named with a tag or without, and Docker's own with library/ or without: it is one
+// in the record. A start with one name keeps it, however long ago the other was used, and none of them
+// is pulled twice.
+func TestAnImagesNamesAreOneInTheRecord(t *testing.T) {
+	t.Parallel()
+	_, digest, _ := strings.Cut(pgImage, "@")
+	other := "ghcr.io/acme/postgres@" + digest // the same content elsewhere is not the same image
+	for _, first := range []string{pgImage, "docker.io/library/postgres:18@" + digest, "docker.io/postgres:18@" + digest} {
+		for _, next := range []string{pgImage, "docker.io/library/postgres:18-bookworm@" + digest, "docker.io/postgres@" + digest} {
+			rig, eng := newServiceRig(t)
+			clock := time.Now()
+			rig.cfg.Now = func() time.Time { return clock }
+			rig.restart(t)
+			r := &run{st: state{RunID: startRun}}
+			for _, image := range []string{first, other} {
+				if err := rig.m.pullService(t.Context(), r, eng, image); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clock = clock.Add(unusedImageAge + time.Hour)
+			// As Docker has it: whichever name the image was pulled by, the others find it.
+			eng.images[next] = true
+			if err := rig.m.pullService(t.Context(), r, eng, next); err != nil {
+				t.Fatal(err)
+			}
+			rig.m.pruneServiceImages(t.Context())
+			got := rig.m.publicImages()
+			if len(got) != 1 || got[0].Image != pgImage || !got[0].UsedAt.Equal(clock) || !eng.HasImage(t.Context(), next) {
+				t.Errorf("%s, then %s: recorded %+v, still there %v", first, next, got, eng.HasImage(t.Context(), next))
+			}
+			if eng.pulls() != 2 {
+				t.Errorf("%s, then %s: %d pulls", first, next, eng.pulls())
+			}
+		}
+	}
+}
+
 func TestTheImageRecordIsBounded(t *testing.T) {
 	t.Parallel()
 	rig, _ := newServiceRig(t)

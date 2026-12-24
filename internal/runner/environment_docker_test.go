@@ -171,7 +171,7 @@ func TestDockerOutputIsBounded(t *testing.T) {
 		return err == nil && strings.HasSuffix(strings.TrimSpace(out), "the end")
 	})
 	runtime.ReadMemStats(&after)
-	if grew := (after.HeapSys - before.HeapSys) >> 20; int64(grew) > 64 {
+	if grew := (int64(after.HeapSys) - int64(before.HeapSys)) >> 20; grew > 64 { // the heap can shrink too
 		t.Errorf("the heap grew by %d MB", grew)
 	}
 }

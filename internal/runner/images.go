@@ -29,11 +29,25 @@ const (
 var defaultPullWaits = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second}
 
 type publicImage struct {
-	Image    string    `json:"image"`
+	Image    string    `json:"image"` // imageKey
 	PulledAt time.Time `json:"pulledAt"`
 	UsedAt   time.Time `json:"usedAt"`
 	// Fetched: the host did not have the image before this feature pulled it, so it may remove it.
 	Fetched bool `json:"fetched"`
+}
+
+// imageKey is the one name the record has an image under, name@digest with no tag: beside a digest a
+// tag says nothing, and docker.io/postgres is docker.io/library/postgres. Docker finds the image by any
+// of them, and removes it for all.
+func imageKey(image string) string {
+	name, digest, _ := strings.Cut(image, "@")
+	if slash, colon := strings.LastIndexByte(name, '/'), strings.LastIndexByte(name, ':'); colon > slash {
+		name = name[:colon]
+	}
+	if own, ok := strings.CutPrefix(name, "docker.io/"); ok && !strings.Contains(own, "/") {
+		name = "docker.io/library/" + own
+	}
+	return name + "@" + digest
 }
 
 // publicImages reads the record; the caller holds m.images. One that is missing, damaged or not a
@@ -71,7 +85,8 @@ func (m *Manager) usePublicImage(ctx context.Context, eng ServiceEngine, image s
 	defer m.images.Unlock()
 	has = eng.HasImage(ctx, image)
 	all := m.publicImages()
-	i := slices.IndexFunc(all, func(p publicImage) bool { return p.Image == image })
+	key := imageKey(image)
+	i := slices.IndexFunc(all, func(p publicImage) bool { return p.Image == key })
 	if i < 0 {
 		return false, has
 	}
@@ -85,10 +100,11 @@ func (m *Manager) notePublicImage(image string, fetched bool) {
 	defer m.images.Unlock()
 	now := m.now().UTC()
 	all := m.publicImages()
-	if i := slices.IndexFunc(all, func(p publicImage) bool { return p.Image == image }); i >= 0 {
+	key := imageKey(image)
+	if i := slices.IndexFunc(all, func(p publicImage) bool { return p.Image == key }); i >= 0 {
 		all[i].PulledAt, all[i].UsedAt, all[i].Fetched = now, now, all[i].Fetched || fetched
 	} else {
-		all = append(all, publicImage{Image: image, PulledAt: now, UsedAt: now, Fetched: fetched})
+		all = append(all, publicImage{Image: key, PulledAt: now, UsedAt: now, Fetched: fetched})
 	}
 	m.savePublicImages(all)
 }
