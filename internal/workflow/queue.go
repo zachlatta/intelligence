@@ -1009,7 +1009,8 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 // queued strictly ahead of it in (tier, age) order that can start now, or for one ahead that only
 // runs started after it keep waiting (heldFor). A lower-tier run (for example a large developer
 // run) ahead only by creation time is never ahead of a higher-tier run (for example a scheduled or
-// approved run) and cannot block it. Exactly one of blockReason and admitReason is non-empty.
+// approved run) and cannot block it, and one given a fairness turn is ahead of a scheduled run only
+// while it can start now. Exactly one of blockReason and admitReason is non-empty.
 // Call it holding the host's queue lock (lockQueue).
 func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int) (blockReason, admitReason string, err error) {
 	if candidateTier <= 0 {
@@ -1034,22 +1035,16 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 		return "", "", err
 	}
 	var ahead []int
+	mayHold := map[int]bool{} // those ahead without a fairness turn
 	for i, q := range queue {
 		if q.ID == candidateID {
 			continue
 		}
-		qTier := ranks[i].Tier
-		var isAhead bool
-		switch {
-		case ranks[i].Reason == PriorityReasonFairness && candidateTier >= tierScheduled:
-			// A waiting resumed/normal run promoted for fairness sits ahead of scheduled runs too.
-			isAhead = true
-		case qTier < candidateTier:
-			isAhead = true
-		case qTier == candidateTier:
-			isAhead = created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID
-		}
-		if isAhead {
+		qTier := ranks[i].ownTier()
+		mayHold[i] = qTier < candidateTier ||
+			qTier == candidateTier && (created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID)
+		// A waiting resumed/normal run promoted for fairness sits ahead of scheduled runs too.
+		if mayHold[i] || ranks[i].Reason == PriorityReasonFairness && candidateTier >= tierScheduled {
 			ahead = append(ahead, i)
 		}
 	}
@@ -1082,7 +1077,7 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 		if c.fits(qk, false) == "" {
 			return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "")
 		}
-		if c.fits(qk, true) == "" {
+		if mayHold[i] && c.fits(qk, true) == "" {
 			return logDecision(heldFor(len(ahead), host, q), "")
 		}
 	}
@@ -1236,6 +1231,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	var pick *run
 	var why, admitReason, priorityReason string
 	var holding *run // a run ahead that only the runs after it keep waiting
+	holdsFrom := 0   // the first tier it holds
 	passed := 0
 	for i := range queue {
 		r := queue[i]
@@ -1298,7 +1294,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			pick, why, admitReason, priorityReason = &r, "immediate priority, ahead of the queue", "immediate priority", PriorityReasonImmediate
 			break
 		}
-		if holding != nil {
+		if holding != nil && rk.Tier >= holdsFrom {
 			reasons[r.ID] = heldFor(i, host, *holding)
 			continue
 		}
@@ -1309,7 +1305,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			reasons[r.ID] = reason
 			passed++
 			if c.fits(k, true) == "" {
-				holding = &queue[i]
+				holding, holdsFrom = &queue[i], rk.ownTier()
 			}
 			continue
 		}

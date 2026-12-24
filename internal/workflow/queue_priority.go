@@ -41,6 +41,16 @@ const (
 type queueRank struct {
 	Tier   int
 	Reason string
+	own    int // the tier a run given a fairness turn has without it
+}
+
+// ownTier is rk's tier with no fairness turn: where the run may hold the queue. A turn only offers
+// it room that is free now.
+func (rk queueRank) ownTier() int {
+	if rk.Reason == PriorityReasonFairness {
+		return rk.own
+	}
+	return rk.Tier
 }
 
 // SQL expressions matching workflow_run_queue for table alias r (workflow_runs), v (workflow_versions),
@@ -171,7 +181,8 @@ func scheduledStartsSince(ctx context.Context, tx pgx.Tx, host string, waitingSi
 // runs keep arriving in bursts: once at least cap scheduled runs have already started on host
 // while a tier-5/6 run waited (with no tier-5/6 start in between), the oldest waiting tier-5/6
 // run is promoted immediately ahead of tier-4 scheduled runs (still strictly behind tiers 1..3)
-// and tagged with PriorityReasonFairness.
+// and tagged with PriorityReasonFairness. It takes that turn only if it fits now: it never holds
+// the queue for runs ahead of its own tier (ownTier).
 func applyScheduledBurstFairness(ctx context.Context, tx pgx.Tx, host string, cap int, queue []run, created []time.Time, ranks []queueRank) ([]run, []time.Time, []queueRank, error) {
 	if cap <= 0 || len(queue) < 2 {
 		return queue, created, ranks, nil
@@ -199,7 +210,7 @@ func applyScheduledBurstFairness(ctx context.Context, tx pgx.Tx, host string, ca
 	rOut := append([]queueRank(nil), ranks...)
 	promRun := qOut[oldestLower]
 	promAt := cOut[oldestLower]
-	promRank := queueRank{Tier: tierScheduled, Reason: PriorityReasonFairness}
+	promRank := queueRank{Tier: tierScheduled, Reason: PriorityReasonFairness, own: rOut[oldestLower].Tier}
 	copy(qOut[firstScheduled+1:oldestLower+1], qOut[firstScheduled:oldestLower])
 	copy(cOut[firstScheduled+1:oldestLower+1], cOut[firstScheduled:oldestLower])
 	copy(rOut[firstScheduled+1:oldestLower+1], rOut[firstScheduled:oldestLower])

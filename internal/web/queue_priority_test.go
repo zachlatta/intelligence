@@ -493,3 +493,49 @@ func TestRunPageAndScheduleUIShowQueuePriority(t *testing.T) {
 		}
 	}
 }
+
+// A fairness turn is only for a run that fits now. A large developer run promoted after a burst of
+// scheduled starts, that would fit only without the runs started since, holds up no scheduled run:
+// those waiting and one made later start while there is room for them. It still holds the runs
+// behind it in its own order, as a large run does.
+func TestAFairnessTurnNeverHoldsScheduledRuns(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	b := sendReport(t, h, wfReport())
+	bigWF := peakHistory(t, h, d, "/w/big", []int64{14 << 30, 14 << 30, 14 << 30})
+	b.command()
+	smallWF := peakHistory(t, h, d, "/w/small", []int64{6 << 30, 6 << 30, 6 << 30})
+	b.command()
+	_, _, sched := createSchedule(t, h, sameOriginFetch, `{"workflowId":"`+smallWF+`","name":"Small job","input":"Check.","cron":"0 2 * * *","overlap":"allow"}`)
+	clock.Add(time.Minute)
+	memMinute(t, b, clock.Now(), 32*gib, 2*gib) // full
+	big := startRun(t, h, bigWF, "large developer run")
+	clock.Add(time.Second)
+	small := startRun(t, h, smallWF, "small developer run")
+	var scheduled []string
+	for range 4 {
+		clock.Add(time.Second)
+		scheduled = append(scheduled, runScheduleNowAPI(t, h, sched))
+	}
+	queued := func(run string) bool { return runField(t, h, run, "status") == "queued" }
+
+	clock.Add(2 * time.Minute)
+	memMinute(t, b, clock.Now(), 32*gib, 21*gib)
+	for i, run := range scheduled {
+		if queued(run) {
+			t.Fatalf("scheduled run %d waits (%v) with room for it, held by a fairness turn", i+1, runField(t, h, run, "queue_reason"))
+		}
+	}
+	late := runScheduleNowAPI(t, h, sched) // decided as it is made (roomDecision), not by the queue
+	if queued(late) {
+		t.Fatalf("a scheduled run made after the burst waits: %v", runField(t, h, late, "queue_reason"))
+	}
+	if !queued(big) {
+		t.Fatalf("the large run is %v, want queued: it does not fit beside them", runField(t, h, big, "status"))
+	}
+	if why, _ := runField(t, h, small, "queue_reason").(string); !queued(small) || !strings.Contains(why, `holds for "Large developer run"`) {
+		t.Fatalf("the developer run behind the large one = %v %q, want held for it", runField(t, h, small, "status"), why)
+	}
+}
