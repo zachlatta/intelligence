@@ -764,6 +764,7 @@ func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Pro
 				cancel()
 				if origin != "" {
 					proj.OriginURL = origin
+					proj.Checkout = checkoutOf(ctx, home, p.Directory)
 					if w.Visibility != nil {
 						proj.Visibility = w.visibilities().peek(origin, w.Visibility)
 					}

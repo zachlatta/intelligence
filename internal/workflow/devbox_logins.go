@@ -126,19 +126,15 @@ func allowedHosts(ctx context.Context, tx pgx.Tx, hosts []string, w devboxWork) 
 }
 
 // homeInstead is host, or when it is a burst devbox w may not use, the host of the account's to use
-// instead ("" when it has none).
-func homeInstead(ctx context.Context, tx pgx.Tx, host string, d Definition, w devboxWork) (string, error) {
+// instead ("" when it has none, and why).
+func homeInstead(ctx context.Context, tx pgx.Tx, host string, d Definition, w devboxWork) (home, why string, _ error) {
 	if box, err := IsDevbox(ctx, tx, host); err != nil || !box {
-		return host, err
+		return host, "", err
 	}
 	if ok, err := devboxAllows(ctx, tx, w); err != nil || ok {
-		return host, err
+		return host, "", err
 	}
-	var repo repoRef
-	if len(w.repos) > 0 {
-		repo = w.repos[0]
-	}
-	return resolveHomeHost(ctx, tx, run{ID: w.run, Account: w.account, Host: host, Def: d}, repo)
+	return resolveHomeHost(ctx, tx, run{ID: w.run, Account: w.account, Host: host, Def: d}, w.repos)
 }
 
 // newRunHost is the host a new run of d starts on, given host, which its caller named (chosen), its
@@ -172,12 +168,12 @@ func (e *Engine) newRunHost(ctx context.Context, tx pgx.Tx, account int64, workf
 			required = []repoRef{{d.Host, optional}}
 		}
 	}
-	home, err := homeInstead(ctx, tx, host, d, newWork(ctx, account, workflowID, d.Host, required))
+	home, why, err := homeInstead(ctx, tx, host, d, newWork(ctx, account, workflowID, d.Host, required))
 	if err != nil {
 		return "", false, err
 	}
 	if home == "" {
-		return "", false, bad("%s This run may need a login, and this account has no other host for it.", DevboxNoLogins(host))
+		return "", false, bad("%s This run may need a login, and %s.", DevboxNoLogins(host), why)
 	}
 	if home != host && d.Project.TreeSource != nil {
 		return "", false, bad("%s Set this workflow to a permanent host.", DevboxNoLogins(host))
@@ -225,16 +221,16 @@ func (e *Engine) offDevbox(ctx context.Context, tx pgx.Tx, r run) (left bool, ho
 	if ok, err := devboxAllows(ctx, tx, r.work(repos)); err != nil || ok {
 		return false, "", err
 	}
-	repo := repoRef{r.Host, r.Repo}
+	need := r.repoRefs()
 	if len(repos) > 0 && r.Repo == "" {
-		repo = repos[0]
+		need = append(need, repos[0])
 	}
-	home, err := resolveHomeHost(ctx, tx, r, repo)
+	home, why, err := resolveHomeHost(ctx, tx, r, need)
 	if err != nil {
 		return false, "", err
 	}
 	if home == "" {
-		return false, fmt.Sprintf("%s has no PDW or vault login, which this run may need, and this account has no other host for it", r.Host), nil
+		return false, fmt.Sprintf("%s has no PDW or vault login, which this run may need, and %s", r.Host, why), nil
 	}
 	locked, err := tryLockQueue(ctx, tx, home)
 	if err != nil {
@@ -299,7 +295,7 @@ func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string, preApproved
 	if box, err := IsDevbox(ctx, tx, r.Host); err != nil || !box {
 		return err
 	}
-	if home, err := resolveHomeHost(ctx, tx, r, repoRef{r.Host, r.Repo}); err != nil || home == "" {
+	if home, _, err := resolveHomeHost(ctx, tx, r, r.repoRefs()); err != nil || home == "" {
 		return err
 	}
 	const login = "This run is on a burst devbox, which has no PDW, vault or other login, and nobody is asked for one here. " +

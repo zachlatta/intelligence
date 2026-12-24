@@ -15,11 +15,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 const (
@@ -535,6 +537,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	if r.Runs != nil {
 		evac, hasEvac := r.Runs.(RunEvacuator)
 		for _, item := range runsToEnd {
+			reason := item.reason
 			if item.evacuate && hasEvac {
 				budget := item.wipeBudget
 				if budget <= 0 {
@@ -549,8 +552,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 				if ctx.Err() == nil {
 					log.Printf("devbox reconciler evacuate run %s failed (%v); falling back to cancel", item.runID, eerr)
 				}
+				var refused *workflow.Refusal // no host can take it: the run says which and why
+				if errors.As(eerr, &refused) && agenttext.Validate(refused.Msg) == nil {
+					reason += "; " + refused.Msg
+				}
 			}
-			if cerr := r.Runs.CancelWithReason(ctx, item.accountID, item.runID, item.reason); cerr != nil && ctx.Err() == nil {
+			if cerr := r.Runs.CancelWithReason(ctx, item.accountID, item.runID, reason); cerr != nil && ctx.Err() == nil {
 				log.Printf("devbox reconciler cancel run %s: %v", item.runID, cerr)
 			}
 		}

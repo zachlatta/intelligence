@@ -48,7 +48,19 @@ type Project struct {
 	OriginURL string `json:"originUrl,omitempty"`
 	// Visibility is its origin's, once known: public or private (Watcher.Visibility).
 	Visibility string `json:"visibility,omitempty"`
+	// Checkout is what git says Directory is (CheckoutOwn and the others), for a project with an
+	// origin. It is "" when git did not answer, and from a client older than this field.
+	Checkout string `json:"checkout,omitempty"`
 }
+
+// What a project's directory is, as git says (checkoutOf). Paseo lists any directory an agent
+// worked in as a project of kind git, and git gives a folder inside a checkout the origin of the
+// checkout around it, so an origin alone does not make a directory a copy of the repository.
+const (
+	CheckoutOwn      = "own"      // the top of a clone, outside every linked worktree
+	CheckoutInside   = "inside"   // a folder inside a clone
+	CheckoutWorktree = "worktree" // a linked worktree, or anything inside one, a clone included
+)
 
 // Provider is one agent provider, whether the daemon can run it, and its catalog: the models
 // and modes an agent of it can start with, as the daemon last listed them.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,9 +17,9 @@ import (
 
 // EvacuateFromDevbox moves a started V1 (paseo) run off a devbox that is expiring, or lacks a login
 // the run needs (devbox_return.go), back to its home host (resolveHomeHost): re-queued there with
-// its step and worktree branch, which the caller has had the box push. Returns an error if no
-// non-ephemeral home host is available or if the run is not a V1 run, so the caller can fall back
-// to canceling the run.
+// its step and worktree branch, which the caller has had the box push. Returns a *Refusal if no
+// non-ephemeral host of the account's has its project, and an error if the run is not a V1 run, so
+// the caller can fall back to canceling the run.
 func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
@@ -42,12 +43,12 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		if peek.Runtime != "" && peek.Runtime != RuntimePaseo {
 			return fmt.Errorf("run %s uses runtime %q; only V1 paseo runs evacuate to a home host", runID, peek.Runtime)
 		}
-		homeHost, err := resolveHomeHost(ctx, tx, peek, repoRef{peek.Host, peek.Repo})
+		homeHost, why, err := resolveHomeHost(ctx, tx, peek, peek.repoRefs())
 		if err != nil {
 			return err
 		}
 		if homeHost == "" {
-			return fmt.Errorf("no non-ephemeral home host available for run %s", runID)
+			return conflict("no non-ephemeral home host for run %s: %s", runID, why)
 		}
 		if err := lockQueues(ctx, tx, peek.Host, homeHost); err != nil {
 			return err
@@ -84,9 +85,12 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			return err
 		}
 
-		repo, requested, err := r.reposOn(ctx, tx, homeHost)
+		repo, requested, lacks, err := r.reposOn(ctx, tx, homeHost)
 		if err != nil {
 			return err
+		}
+		if lacks != "" { // its project was chosen, or the host reported, since the peek
+			return conflict("no non-ephemeral home host for run %s: %s", runID, lacks)
 		}
 		est, err := repositoryMemory(ctx, tx, r.Account, homeHost, r.WorkflowID, repo, r.ProjectSelected)
 		if err != nil {
@@ -150,58 +154,54 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 	return err
 }
 
-// resolveHomeHost picks the non-ephemeral home host for r (r.ID may be empty: a run not made yet):
-//  1. The most recent non-ephemeral host r moved from in workflow_run_host_moves.
+// resolveHomeHost picks the non-ephemeral home host for r (r.ID may be empty: a run not made yet): the
+// first that has every one of repos (repo_places.go), of
+//  1. The non-ephemeral hosts r moved from in workflow_run_host_moves, the most recent first.
 //  2. The workflow definition's configured host (when named, owned, non-ephemeral, and not r.Host).
-//  3. Any non-ephemeral, unarchived host of r.Account (preferring one with repo, then connected).
+//  3. Any non-ephemeral, unarchived host of r.Account, connected ones first.
 //
-// None is a laptop, except the workflow's own host (withoutLaptops).
-func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repo repoRef) (string, error) {
-	permanent := func(sql string, args ...any) ([]string, error) {
-		rows, err := tx.Query(ctx, sql, args...)
-		if err != nil {
-			return nil, err
-		}
-		hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return nil, err
-		}
-		return withoutLaptops(ctx, tx, hosts, []string{r.Def.Host})
-	}
-	known, err := permanent(`SELECT c.host FROM (
+// None is a laptop, except the workflow's own host (withoutLaptops). With none, home is "" and why
+// says so: r must not go to a host without its project, where its path may be another repository's.
+func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repos []repoRef) (home, why string, _ error) {
+	rows, err := tx.Query(ctx, `SELECT c.host FROM (
 			SELECT m.from_host AS host, 1 AS rank, m.id FROM workflow_run_host_moves m WHERE m.run_id = NULLIF($1, '')::uuid
-			UNION ALL SELECT $4, 2, 0) c
+			UNION ALL SELECT $4, 2, 0
+			UNION ALL SELECT host, 3, 0 FROM host_keys WHERE account_id = $2) c
 		JOIN host_keys k ON k.host = c.host AND k.account_id = $2
 		JOIN hosts h ON h.name = c.host
 		WHERE c.host <> $3 AND NOT h.ephemeral AND h.archived_at IS NULL
-		ORDER BY c.rank, c.id DESC`, r.ID, r.Account, r.Host, r.Def.Host)
+		ORDER BY c.rank, c.id DESC, (h.stream_id IS NOT NULL AND h.connected) DESC, c.host`, r.ID, r.Account, r.Host, r.Def.Host)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if len(known) > 0 {
-		return known[0], nil
+	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", "", err
 	}
-
-	hosts, err := permanent(`SELECT k.host
-		FROM host_keys k
-		JOIN hosts h ON h.name = k.host
-		WHERE k.account_id = $1 AND k.host <> $2 AND NOT h.ephemeral AND h.archived_at IS NULL
-		ORDER BY (h.stream_id IS NOT NULL AND h.connected) DESC, k.host`, r.Account, r.Host)
-	if err != nil || len(hosts) == 0 {
-		return "", err
+	if hosts, err = withoutLaptops(ctx, tx, hosts, []string{r.Def.Host}); err != nil {
+		return "", "", err
 	}
-	if repo.dir != "" {
-		places, err := loadRepoPlaces(ctx, tx, r.Account)
-		if err != nil {
-			return "", err
+	if len(hosts) == 0 {
+		return "", "this account has no other host for it", nil
+	}
+	if len(repos) == 0 {
+		return hosts[0], "", nil
+	}
+	places, err := loadRepoPlaces(ctx, tx, r.Account)
+	if err != nil {
+		return "", "", err
+	}
+	var lacks []string
+	for _, h := range hosts {
+		l := places.lacks(h, repos)
+		if l == "" {
+			return h, "", nil
 		}
-		for _, h := range hosts {
-			if _, ok := places.on(h, repo); ok {
-				return h, nil
-			}
+		if !slices.Contains(lacks, l) {
+			lacks = append(lacks, l)
 		}
 	}
-	return hosts[0], nil
+	return "", "no other host of this account's can take it: " + strings.Join(lacks, "; "), nil
 }
 
 // loadRescheduledResumeContext builds the handoff section included in OrchestratorPrompt when a
