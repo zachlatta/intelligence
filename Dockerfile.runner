@@ -24,7 +24,7 @@ COPY versions.env /usr/share/intelligence-runtime/versions.env
 # service runs; its binaries are in /usr/lib/postgresql/18/bin, off PATH. The snakeoil key ssl-cert
 # makes at install is removed: the test server needs no TLS, and the secret scan refuses keys.
 #
-# poppler-utils (pdftoppm), the JDK (java and javac, no desktop libraries) and the last three tools
+# poppler-utils (pdftoppm), the JDK (java and javac, no desktop libraries) and the command-line tools
 # (rsync, zsh, shellcheck) are for repositories' own tests and checks, which call them.
 RUN . /usr/share/intelligence-runtime/versions.env \
  && mkdir -p /etc/postgresql-common \
