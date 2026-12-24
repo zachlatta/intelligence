@@ -39,6 +39,9 @@ type Command struct {
 	// Attempt is which delivery of the command this is (1 the first; 0 from a server that does not
 	// say). A land delivered again never runs on a host that lost what the first left.
 	Attempt int `json:"attempt,omitempty"`
+	// ServerTime is the server's clock as it sent this, so a host whose own is off can still tell
+	// what happened before CreatedAt (stop_run_agents). Zero from a server that does not say.
+	ServerTime time.Time `json:"serverTime,omitzero"`
 }
 
 // CommandUpdate is a command's progress: running, then succeeded (with Result) or failed (with Error).
@@ -481,6 +484,7 @@ func checkCommandText(v any) error {
 }
 
 func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, error) {
+	received := time.Now()
 	parsed, err := ParseCommand(cmd.Kind, cmd.Args)
 	if err != nil {
 		return CommandResult{NotStarted: cmd.Kind == BotTurnStartKind}, err
@@ -531,10 +535,10 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	switch a := parsed.(type) { // before they go: stop_run_agents leaves an agent in use again alone
 	case AgentArgs:
 		if cmd.Kind == SendMessageKind {
-			w.noteMessage(a.AgentID, cmd.CreatedAt)
+			defer w.noteMessage(a.AgentID, cmd.CreatedAt)()
 		}
 	case ContinueEmailArgs:
-		w.noteMessage(a.AgentID, cmd.CreatedAt)
+		defer w.noteMessage(a.AgentID, cmd.CreatedAt)()
 	}
 	c := w.waitClient(ctx, cmd)
 	if c == nil {
@@ -701,7 +705,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		return res, err
 	case StopRunAgentsArgs:
-		return w.stopRunAgents(ctx, cmd, a)
+		return w.stopRunAgents(ctx, cmd, a, received)
 	case ParkAgentsArgs:
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:

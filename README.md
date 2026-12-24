@@ -4680,9 +4680,18 @@ sub-agents only: it ends its own turn. A container run has none: its agents go w
   An orchestrator whose start is reported only after the run ended is stopped when the report comes.
 - **Never.** Another run's agents (one this run launched too), a bot's, or a person's own session,
   also in the run's workspace, and any agent whose parents cannot all be followed to the run. One of
-  those that is working in the run's workspace is named in the history instead. An agent that gets a
-  message through Intelligence after the run ended is in use again, and left alone. A message typed
-  straight into Paseo in that first half minute is not known here, and its turn is stopped too.
+  those that is working in the run's workspace is named in the history instead.
+- **In use again.** An agent someone writes to after the run ended is theirs from then on, with what
+  it starts: written to through Intelligence or straight in Paseo, however late the host gets the
+  stop, and also if its client restarts meanwhile. The host goes by the time the Paseo daemon keeps of
+  the last message, allowing for a host clock that is off. Another agent's prompt, or the notice that
+  a sub-agent finished, does not change that time. The host asks again just before it interrupts and
+  before each round of signals. The limits: a message that comes in the moment between that look and
+  the interrupt is stopped with the turn; one within 5 seconds of the agent's own start counts as its
+  first prompt; and one sent before the run ended that Paseo hands over only afterwards can count as
+  new, so its agent is left working and named.
+- **A follow-up** that goes on with the ended run's orchestrator is sent to the host only once that
+  run's stop has finished or expired.
 - **Interrupt only.** No agent is archived or deleted; transcripts, the worktree, its branch and
   uncommitted files stay.
 - **Commands left running** (Linux hosts). An interrupt alone does not end them all: a background command
@@ -4690,7 +4699,7 @@ sub-agents only: it ends its own turn. A container run has none: its agents go w
   tree's commands before it interrupts, and ends those still there: SIGTERM, 5 seconds, SIGKILL,
   each only after checking that the pid is still the process it noted. It ends only what it saw running under
   a stopped agent's shell tool, in that command's own session and with that agent's `PASEO_AGENT_ID`; never the
-  agent's runtime, its MCP servers or the Paseo daemon. What detached itself (`setsid`, `nohup … &` whose shell has gone) may serve
+  agent's runtime, its MCP servers or the Paseo daemon. What detached itself (`setsid`, `nohup … &` whose shell has gone), also after it was noted, may serve
   others: it is left alone and named. A container a command started, and a sub-agent on another
   host, are not seen at all.
 - **What the run says.** Its history gets one `agents_stopped` line: what was stopped, what could not
@@ -4700,6 +4709,7 @@ sub-agents only: it ends its own turn. A container run has none: its agents go w
   tried: the history says that the host did not connect and the agents may still be working there. (A late answer from a
   host that had the command is added.) A host whose client is older than this command gets an
   ordinary `cancel_agent` for each agent of the run that Intelligence knows of, and the history says so.
+  Such a client cannot tell whether someone has written to one of them since.
 
 Cleanup is durable across server and host restarts, with a 24-hour expiry. `workflow_runs.archive_command`
 links to `commands` for its progress, error and result; the run page shows that status too. An archive

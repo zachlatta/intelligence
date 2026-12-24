@@ -196,6 +196,91 @@ func TestStopRunAgentsLeavesAnAgentWrittenToSinceAlone(t *testing.T) {
 	}
 }
 
+// The host client may restart (an update) before it reports a stop, and is then sent it again. What
+// tells a follow-up run's agents from the ended run's must not be lost with it. The follow-up works
+// with the same orchestrator, also when that one ended its own run (keepAgent).
+func TestStopRunAgentsSentAgainAfterARestartLeavesAFollowUpAlone(t *testing.T) {
+	t.Parallel()
+	for name, args := range map[string]string{
+		"canceled by someone":   stopArgs,
+		"ended by its own hand": `{"runId":"run-1","agentIds":["orch"],"keepAgent":"orch","workspaceId":"w1"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := daemon(t)
+			d.SetAgents(runAgent("orch", "w1", "idle", "intelligence.run", "run-1"))
+			if _, err := stopWatcher(t, d).Execute(t.Context(), Command{ID: "m", Kind: SendMessageKind, CreatedAt: stopAt.Add(time.Second),
+				Args: json.RawMessage(`{"agentId":"orch","text":"continue in run-2"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			d.AddAgent(runAgent("run2-builder", "w1", "running", parentLabel, "orch"))
+			r := stopRun(t, stopWatcher(t, d), args) // a fresh client
+			if got := interrupts(d); len(got) != 0 || r.Agents != 0 {
+				t.Errorf("interrupted %v (%+v): they are the follow-up's", got, r)
+			}
+			if got := strings.Join(r.LeftAlone, "\n"); !strings.Contains(got, `"Agent run2-builder"`) {
+				t.Errorf("left alone = %q, want the follow-up's builder named", got)
+			}
+		})
+	}
+}
+
+// What someone types in Paseo itself is no command of ours. The daemon knows when it came.
+func TestStopRunAgentsLeavesAnAgentWrittenToInPaseoAlone(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	d.SetAgents(runAgent("orch", "w1", "idle"), runAgent("builder", "w1", "running", parentLabel, "orch"),
+		runAgent("child", "w1", "running", parentLabel, "builder"), runAgent("checker", "w1", "idle", parentLabel, "orch"))
+	d.WriteTo("orch", stopAt.Add(-time.Second)) // before the run ended: still the run's
+	d.WriteTo("checker", stopAt.Add(-time.Hour))
+	d.WriteTo("builder", stopAt.Add(time.Second))
+	r := stopRun(t, stopWatcher(t, d), stopArgs)
+	if got := interrupts(d); !slices.Equal(got, []string{"checker", "orch"}) {
+		t.Errorf("interrupted %v, want all but the one written to since, and what it started", got)
+	}
+	if got := strings.Join(r.LeftAlone, "\n"); len(r.LeftAlone) != 2 || !strings.Contains(got, `"Agent builder"`) || !strings.Contains(got, `"Agent child"`) {
+		t.Errorf("left alone = %q", got)
+	}
+}
+
+// The daemon's times are this host's, and the run's end is the server's: a clock that is off must
+// neither spare the run's agents nor claim someone's.
+func TestStopRunAgentsAllowsForTheHostsClock(t *testing.T) {
+	t.Parallel()
+	for name, off := range map[string]time.Duration{"ahead": 10 * time.Minute, "behind": -10 * time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ended := time.Now().Add(-time.Minute) // on this host's clock
+			d := daemon(t)
+			d.SetAgents(runAgent("orch", "w1", "idle"), runAgent("before", "w1", "idle", parentLabel, "orch"),
+				runAgent("since", "w1", "idle", parentLabel, "orch"))
+			d.WriteTo("before", ended.Add(-20*time.Second))
+			d.WriteTo("since", ended.Add(20*time.Second))
+			w := stopWatcher(t, d)
+			if _, err := w.Execute(t.Context(), Command{ID: "s", Kind: StopRunAgentsKind, Args: json.RawMessage(stopArgs),
+				CreatedAt: ended.Add(-off), ServerTime: time.Now().Add(-off)}); err != nil {
+				t.Fatal(err)
+			}
+			if got := interrupts(d); !slices.Equal(got, []string{"before"}) {
+				t.Errorf("interrupted %v, want only the one written to before the run ended", got)
+			}
+		})
+	}
+}
+
+// An agent's first prompt is recorded a moment after it starts: that is no one using it again.
+func TestStopRunAgentsStopsAnOrchestratorWhoseFirstPromptCameAfterTheRunEnded(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	late := runAgent("orch", "w1", "running")
+	late["createdAt"] = stopAt.Add(-time.Second).Format(time.RFC3339Nano)
+	late["lastUserMessageAt"] = stopAt.Add(time.Second).Format(time.RFC3339Nano)
+	d.SetAgents(late)
+	if r := stopRun(t, stopWatcher(t, d), stopArgs); r.Agents != 1 {
+		t.Errorf("result = %+v, want the late orchestrator stopped", r)
+	}
+}
+
 func TestStopRunAgentsSaysWhichAgentWouldNotStop(t *testing.T) {
 	t.Parallel()
 	d := daemon(t)

@@ -239,6 +239,12 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 			AND (kind<>'continue_email' OR args->>'runId' IS NULL OR EXISTS (
 				SELECT 1 FROM workflow_runs r WHERE r.id::text=commands.args->>'runId' AND r.pending_command=commands.id
 				AND r.status IN ('running','waiting','stalled')))
+			-- A follow-up run goes on with an ended run's orchestrator: not while the host may still be
+			-- stopping that agent (or be sent the stop again), or it would stop the follow-up.
+			AND (kind<>'continue_email' OR NOT EXISTS (
+				SELECT 1 FROM commands stop WHERE stop.host=commands.host AND stop.status IN ('queued','sent','running') AND stop.expires_at > $2
+				AND ((stop.kind='stop_run_agents' AND stop.args->'agentIds' ? (commands.args->>'agentId'))
+					OR (stop.kind='cancel_agent' AND stop.args->>'agentId'=commands.args->>'agentId'))))
             AND NOT EXISTS (SELECT 1 FROM workflow_run_continuations k JOIN workflow_runs r ON r.id=k.run_id
               WHERE k.command_id=commands.id AND (r.status<>'running'
                 OR k.event_id<>(SELECT event_id FROM workflow_run_latest_transition WHERE run_id=r.id)))

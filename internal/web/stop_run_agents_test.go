@@ -184,6 +184,61 @@ func TestAnOrchestratorThatStartsAfterTheCancelIsStopped(t *testing.T) {
 	wantStops(t, h, run, "Stopped 1 agent.")
 }
 
+// A follow-up goes on with the ended run's orchestrator, so it must not start while the host may
+// still be stopping that run's agents, also when the host connects again and is sent the stop again.
+func TestAFollowUpWaitsForTheStopOfTheRunItContinues(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]func(t *testing.T, h http.Handler, run string){
+		"canceled from its page": func(t *testing.T, h http.Handler, run string) {
+			if code := cancelRun(t, h, run); code != http.StatusNoContent {
+				t.Fatalf("cancel = %d", code)
+			}
+		},
+		"failed by its orchestrator": func(t *testing.T, h http.Handler, run string) {
+			if code, msg := move(t, h, keyOf(t, h, "host-1"), run, map[string]string{"move": "fail", "why": "no way on"}); code != http.StatusOK {
+				t.Fatalf("fail = %d %s", code, msg)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, _ := dbServer(t)
+			sendReport(t, h, wfReport())
+			b := openStream(t, h, "host-1")
+			run := startCancelTestRun(t, h, b)
+			end(t, h, run)
+			stop := b.command()
+			if stop.Kind != hostclient.StopRunAgentsKind {
+				t.Fatalf("command = %s", stop.Kind)
+			}
+			if stop.ServerTime.IsZero() {
+				t.Error("the stop does not say the server's time")
+			}
+			if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/follow-up", `{"text":"And the other half?"}`, sameOriginFetch); rec.Code >= 300 {
+				t.Fatalf("follow-up = %d %s", rec.Code, rec.Body)
+			}
+			waiting := func() {
+				t.Helper()
+				_, res := sqlPost(t, h, q(`SELECT string_agg(status, ',') FROM commands WHERE kind = 'continue_email'`))
+				if res.Rows[0][0] != "queued" {
+					t.Fatalf("the follow-up's message is %v while the stop is unfinished, want queued", res.Rows[0][0])
+				}
+			}
+			waiting()
+			_ = b.conn.CloseNow()
+			b = openStream(t, h, "host-1") // the host client restarted
+			if again := b.command(); again.ID != stop.ID {
+				t.Fatalf("sent %s again, want the stop", again.Kind)
+			}
+			waiting()
+			succeed(t, b, stop, `{"stopRun":{"agents":1,"processes":0}}`)
+			if next := b.command(); next.Kind != hostclient.ContinueEmailKind || !strings.Contains(string(next.Args), `"orch-1"`) {
+				t.Fatalf("then %s %s, want the follow-up with the same orchestrator", next.Kind, next.Args)
+			}
+		})
+	}
+}
+
 func TestCancelingOnAnOlderHostClientStillStopsTheKnownAgents(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)

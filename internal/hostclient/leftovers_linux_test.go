@@ -74,6 +74,11 @@ func procRole(role string) {
 		child("daemonized", nil)
 		return
 	case "stubborn":
+		if os.Getenv("STOP_TEST_LATE_SETSID") != "" { // detaches itself in place, once told to
+			told := make(chan os.Signal, 1)
+			signal.Notify(told, unix.SIGUSR1)
+			go func() { <-told; _, _ = unix.Setsid() }()
+		}
 		signal.Ignore(unix.SIGTERM, unix.SIGINT, unix.SIGHUP)
 	}
 	fmt.Println(role, os.Getpid())
@@ -101,7 +106,9 @@ func agentProcs(t *testing.T, id, provider string, env ...string) map[string]pro
 	ps := map[string]process{}
 	t.Cleanup(func() {
 		for _, p := range ps {
-			_ = (&leftovers{}).send(p, unix.SIGKILL) // only the very process this test started
+			if now, ok := (&leftovers{}).read(p.pid); ok && now.same(p) { // only the very process this test started
+				_ = (&leftovers{}).send(now, unix.SIGKILL)
+			}
 		}
 		_ = r.Close()
 	})
@@ -159,7 +166,7 @@ func TestLeftoverDeafToSIGTERMIsKilledHoweverSlowTheHost(t *testing.T) {
 		return l.send(p, sig)
 	}
 	l.note(os.Getpid(), []string{"agent-slow"})
-	l.end(t.Context(), os.Getpid(), []string{"agent-slow"})
+	l.end(t.Context(), os.Getpid(), []string{"agent-slow"}, nil)
 	if got := survivors(ps); !slices.Equal(got, untouchable) || l.ended != 3 {
 		t.Errorf("still there: %v (ended %d), want %v", got, l.ended, untouchable)
 	}
@@ -174,7 +181,7 @@ func TestLeftoverCommandsEndAndNothingElseDoes(t *testing.T) {
 			ps := agentProcs(t, id, provider)
 			l := leftovers{grace: 300 * time.Millisecond}
 			l.note(os.Getpid(), []string{id})
-			l.end(t.Context(), os.Getpid(), []string{id})
+			l.end(t.Context(), os.Getpid(), []string{id}, nil)
 			if got := survivors(ps); !slices.Equal(got, untouchable) {
 				t.Errorf("still there: %v, want %v", got, untouchable)
 			}
@@ -215,7 +222,7 @@ func TestCommandsAnInterruptOrphansEnd(t *testing.T) {
 		l.note(os.Getpid(), []string{"orphans-1"})
 		interrupt(t, ps)
 		l.note(os.Getpid(), []string{"orphans-1"})
-		l.end(t.Context(), os.Getpid(), []string{"orphans-1"})
+		l.end(t.Context(), os.Getpid(), []string{"orphans-1"}, nil)
 		if got := survivors(ps); !slices.Equal(got, untouchable) || l.ended != 1 {
 			t.Errorf("ended %d, still there: %v", l.ended, got)
 		}
@@ -226,7 +233,7 @@ func TestCommandsAnInterruptOrphansEnd(t *testing.T) {
 		interrupt(t, ps)
 		l := leftovers{grace: 300 * time.Millisecond}
 		l.note(os.Getpid(), []string{"orphans-2"})
-		l.end(t.Context(), os.Getpid(), []string{"orphans-2"})
+		l.end(t.Context(), os.Getpid(), []string{"orphans-2"}, nil)
 		if got := survivors(ps); !slices.Contains(got, "grouped") || l.ended != 0 {
 			t.Errorf("ended %d, still there: %v", l.ended, got)
 		}
@@ -234,6 +241,111 @@ func TestCommandsAnInterruptOrphansEnd(t *testing.T) {
 			t.Errorf("left alone = %q", got)
 		}
 	})
+}
+
+// detach has the noted process p put itself in a session of its own.
+func detach(t *testing.T, p process) {
+	t.Helper()
+	if err := (&leftovers{}).send(p, unix.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if now, ok := (&leftovers{}).read(p.pid); ok && now.sid == p.pid {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never detached")
+		}
+	}
+}
+
+// A command may become a service after it was noted, while its agent's turn is being stopped.
+func TestACommandThatDetachesAfterItWasNotedIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	for when, before := range map[string]func(t *testing.T, l *leftovers, p process){
+		"before the first signal": func(t *testing.T, _ *leftovers, p process) { detach(t, p) },
+		"after it was listed as running": func(t *testing.T, l *leftovers, p process) {
+			l.signal = func(q process, sig unix.Signal) error {
+				if q.same(p) {
+					if now, _ := l.read(p.pid); now.sid != p.pid {
+						detach(t, p)
+					}
+				}
+				return l.send(q, sig)
+			}
+		},
+	} {
+		t.Run(when, func(t *testing.T) {
+			t.Parallel()
+			id := "late-" + strings.Fields(when)[0]
+			ps := agentProcs(t, id, "codex", "STOP_TEST_LATE_SETSID=1")
+			l := leftovers{grace: 300 * time.Millisecond}
+			l.note(os.Getpid(), []string{id})
+			if _, ok := l.known[ps["stubborn"].pid]; !ok {
+				t.Fatal("the command was not noted")
+			}
+			before(t, &l, ps["stubborn"])
+			l.end(t.Context(), os.Getpid(), []string{id}, nil)
+			want := append(slices.Clone(untouchable), "stubborn")
+			if got := survivors(ps); !slices.Equal(got, want) || l.ended != 2 {
+				t.Errorf("still there: %v (ended %d), want %v", got, l.ended, want)
+			}
+			if got := l.leftAlone(); !slices.Equal(got, []string{"3 detached processes (daemonized, service, stubborn)"}) || len(l.notEnded()) != 0 {
+				t.Errorf("left alone = %q, not ended = %q", got, l.notEnded())
+			}
+		})
+	}
+}
+
+// While one agent's interrupt drags on, someone writes to another agent of the run that rests.
+// From then on it is theirs, with what it runs.
+func TestStopRunAgentsLeavesAnAgentWrittenToDuringASlowInterruptAlone(t *testing.T) {
+	t.Parallel()
+	ps := agentProcs(t, "resting", "claude")
+	before := survivors(ps)
+	d := daemon(t)
+	d.SetAgents(runAgent("orch", "w1", "running"), runAgent("resting", "w1", "idle", parentLabel, "orch"),
+		runAgent("below", "w1", "idle", parentLabel, "resting"))
+	w := stopWatcher(t, d)
+	w.mu.Lock()
+	w.status.PID = os.Getpid() // this test plays the daemon the runtimes are under
+	w.mu.Unlock()
+	d.OnCancel(func(id string) bool {
+		if id == "orch" {
+			d.WriteTo("resting", stopAt.Add(time.Minute)) // typed in Paseo: no command of ours
+			d.MoveAgent("below", "running")
+			time.Sleep(300 * time.Millisecond)
+		}
+		return true
+	})
+	r := stopRun(t, w, stopArgs)
+	if got := interrupts(d); !slices.Equal(got, []string{"orch"}) {
+		t.Errorf("interrupted %v, want only orch", got)
+	}
+	if got := survivors(ps); !slices.Equal(got, before) || r.Processes != 0 {
+		t.Errorf("ended %d of the commands of an agent in use again; still there: %v", r.Processes, got)
+	}
+	if got := strings.Join(r.LeftAlone, "\n"); !strings.Contains(got, `"Agent resting"`) || !strings.Contains(got, `"Agent below"`) || len(r.NotStopped) != 0 {
+		t.Errorf("result = %+v, want both agents named as left alone", r)
+	}
+}
+
+// Whose the commands are is asked again before each round of signals, not only before the first.
+func TestLeftoversAreNotSignaledOnceTheirAgentIsInUseAgain(t *testing.T) {
+	t.Parallel()
+	ps := agentProcs(t, "in-use", "claude")
+	l := leftovers{grace: 300 * time.Millisecond}
+	l.note(os.Getpid(), []string{"in-use"})
+	asked := 0
+	l.end(t.Context(), os.Getpid(), []string{"in-use"}, func() []string {
+		if asked++; asked == 1 {
+			return []string{"in-use"}
+		}
+		return nil // someone wrote to it between SIGTERM and SIGKILL
+	})
+	if got := survivors(ps); !slices.Contains(got, "stubborn") || asked < 2 {
+		t.Errorf("asked %d times; still there: %v, want the one deaf to SIGTERM", asked, got)
+	}
 }
 
 func TestNothingEndsWithoutProof(t *testing.T) {
@@ -255,7 +367,7 @@ func TestNothingEndsWithoutProof(t *testing.T) {
 			return nil
 		}}
 		l.note(c.daemon, c.agents)
-		l.end(t.Context(), c.daemon, c.agents)
+		l.end(t.Context(), c.daemon, c.agents, nil)
 		if l.ended != 0 || len(l.known) != 0 {
 			t.Errorf("%s: noted %v", name, l.known)
 		}
@@ -285,7 +397,7 @@ func TestAReusedPidIsNotSignaled(t *testing.T) {
 	if got := l.running([]string{"reused"}); len(got) != 0 {
 		t.Errorf("running = %v", got)
 	}
-	l.end(ctx, os.Getpid(), []string{"reused"})
+	l.end(ctx, os.Getpid(), []string{"reused"}, nil)
 	if len(known) != 3 || l.ended != 0 || !slices.Equal(survivors(ps), before) {
 		t.Errorf("noted %d, ended %d, still there: %v, want %v", len(known), l.ended, survivors(ps), before)
 	}

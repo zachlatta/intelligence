@@ -92,7 +92,7 @@ type Watcher struct {
 	// queued messages (queue.go): each agent's, in order; when a queued one was last sent, until
 	// word of its turn arrives; and a channel closed (and replaced) on every change to look again
 	queues   map[string][]queuedMessage
-	messaged map[string]time.Time // when each agent's newest message was created (stoprun.go)
+	messaged map[string]*sentMessage // the newest message sent to each agent (stoprun.go)
 	settling map[string]time.Time
 	wake     chan struct{}
 

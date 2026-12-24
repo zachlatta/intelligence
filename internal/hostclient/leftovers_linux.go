@@ -199,7 +199,9 @@ func (l *leftovers) note(daemon int, agents []string) {
 }
 
 // running are the noted commands of agents that still run: the same process (pid and start time),
-// still carrying the agent's id.
+// still carrying the agent's id. One that has left its command's session since it was noted has
+// detached itself, as a server does when it is up: it is forgotten here, so never ended, and leftAlone
+// names it.
 func (l *leftovers) running(agents []string) []process {
 	var out []process
 	for pid, k := range l.known {
@@ -207,6 +209,10 @@ func (l *leftovers) running(agents []string) []process {
 			continue
 		}
 		if p, ok := l.read(pid); ok && p.same(k) && !p.dead && p.agent == k.agent {
+			if p.sid != k.sid {
+				delete(l.known, pid)
+				continue
+			}
 			out = append(out, k)
 		}
 	}
@@ -214,8 +220,10 @@ func (l *leftovers) running(agents []string) []process {
 }
 
 // end ends the noted commands of agents, which no longer work: SIGTERM, then SIGKILL for what is
-// still there after the grace. What they start meanwhile is noted and ended too.
-func (l *leftovers) end(ctx context.Context, daemon int, agents []string) {
+// still there after the grace. What they start meanwhile is noted and ended too. still, if any, is
+// asked before each round of signals which agents may still have theirs ended: one that works again,
+// or that someone has written to, is left out from then on.
+func (l *leftovers) end(ctx context.Context, daemon int, agents []string, still func() []string) {
 	if l.stopped == nil {
 		l.stopped = map[string]bool{}
 	}
@@ -245,11 +253,17 @@ func (l *leftovers) end(ctx context.Context, daemon int, agents []string) {
 		if !time.Now().Before(kill) {
 			sig = unix.SIGKILL
 		}
+		alive = slices.DeleteFunc(alive, func(p process) bool {
+			t, ok := told[p.pid]
+			return ok && t.same(p) && sig != unix.SIGKILL
+		})
+		if len(alive) > 0 && still != nil {
+			now := still()
+			agents = slices.DeleteFunc(slices.Clone(agents), func(id string) bool { return !slices.Contains(now, id) })
+		}
 		for _, p := range alive {
-			if t, ok := told[p.pid]; !ok || !t.same(p) || sig == unix.SIGKILL {
-				if send(p, sig) == nil {
-					told[p.pid] = p
-				}
+			if slices.Contains(agents, p.agent) && send(p, sig) == nil {
+				told[p.pid] = p
 			}
 		}
 		if sig == unix.SIGKILL && killed.IsZero() {
@@ -269,7 +283,8 @@ func (l *leftovers) end(ctx context.Context, daemon int, agents []string) {
 }
 
 // send signals exactly p. The pidfd holds on to whatever has p's pid when it is opened, so the
-// check after it is of the process the signal reaches: a pid reused before or since gets none.
+// check after it is of the process the signal reaches: a pid reused before or since gets none, nor
+// does a process that has detached itself from its command's session.
 func (l *leftovers) send(p process, sig unix.Signal) error {
 	fd, err := unix.PidfdOpen(p.pid, 0)
 	if err != nil {
@@ -277,7 +292,7 @@ func (l *leftovers) send(p process, sig unix.Signal) error {
 	}
 	defer func() { _ = unix.Close(fd) }()
 	now, ok := l.read(p.pid)
-	if !ok || !now.same(p) || now.agent != p.agent {
+	if !ok || !now.same(p) || now.agent != p.agent || now.sid != p.sid {
 		return fmt.Errorf("process %d is not the one noted", p.pid)
 	}
 	return unix.PidfdSendSignal(fd, sig, nil, 0)

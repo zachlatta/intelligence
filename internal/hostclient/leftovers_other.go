@@ -9,9 +9,10 @@ import "context"
 type leftovers struct {
 	ended     int
 	unchecked bool
+	stopped   map[string]bool
 }
 
-func (l *leftovers) note(int, []string)                 { l.unchecked = true }
-func (l *leftovers) end(context.Context, int, []string) {}
-func (l *leftovers) notEnded() []string                 { return nil }
-func (l *leftovers) leftAlone() []string                { return nil }
+func (l *leftovers) note(int, []string)                                  { l.unchecked = true }
+func (l *leftovers) end(context.Context, int, []string, func() []string) {}
+func (l *leftovers) notEnded() []string                                  { return nil }
+func (l *leftovers) leftAlone() []string                                 { return nil }
