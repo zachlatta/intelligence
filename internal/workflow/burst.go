@@ -109,9 +109,10 @@ type memoryMinute struct {
 
 // shortOfMemory says whether a host whose newest minutes are ms, oldest first, is short of memory.
 //
-// Swap in use is no sign of it: pages swapped out hours ago stay out while the host is calm. What tells is swap growing fast, or programs waiting for memory. A
-// single minute of either also comes in a calm hour, so it takes two within five minutes, and then
-// five minutes without one to end, so that the queue does not open and close with every reading.
+// Swap in use is no sign of it: pages swapped out hours ago stay out while the host is calm. What
+// tells is swap growing fast, or programs waiting for memory. A single minute of either also comes
+// in a calm hour, so it takes two within five minutes, and then five minutes without one to end, so
+// that the queue does not open and close with every reading.
 func (l Limits) shortOfMemory(ms []memoryMinute) bool {
 	var tight []time.Time
 	short := false

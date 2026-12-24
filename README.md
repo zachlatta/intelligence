@@ -5902,9 +5902,10 @@ use is in the measured minute and still counts:
   says “Woken by the run it waited on”), and is told once it has room. One whose host does not show
   it idle, or that has a command in the line for the full-suite lock, is only told, never queued:
   what it has going on goes on. So is one a schedule started;
-- runs whose commands wait for the host's full-suite lock (Test capacity, below). One suite runs at a time, so all of those in the line keep room for one peak, the largest
-  of theirs. The host reads the line itself and reports it (`agent_minutes.waits_for_tests`, Linux
-  hosts); nothing is guessed from what an agent writes.
+- runs whose commands wait for the host's full-suite lock (Test capacity, below). One suite runs at
+  a time, so all of those in the line keep room for one peak, the largest of theirs. The host reads
+  the line itself and reports it (`agent_minutes.waits_for_tests`, Linux hosts); nothing is guessed
+  from what an agent writes.
 
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over
@@ -8047,7 +8048,7 @@ The image build runs the suite again in the Dockerfile's `test` stage, on Alpine
 `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
 runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
 deploys. CI runs that stage as its own job (`docker build --target test .`, which `make test-docker`
-runs under the host-wide test lease), so such a failure fails the branch. The stage bind-mounts
+runs under the host's full-suite lock), so such a failure fails the branch. The stage bind-mounts
 the Go toolchain, the module cache and the source, each from a stage of its own (`go`, `modules`,
 `source`), rather than copying them. Its throwaway Postgres is tuned like
 `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
@@ -9029,8 +9030,8 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   ahead of the packages in line. Narrow tests with `-run` can run directly.
 - **The line.** Suites go in the order they came. While one waits it prints who runs now, who is ahead
   and why, again whenever that changes; `make test-line` (`scripts/with-test-capacity --status`)
-  prints the line at any time. Each command keeps a ticket in the lock directory, locked for as long as it lives, so a dead one's
-  counts for nothing. It never stops a suite that runs.
+  prints the line at any time. Each command keeps a ticket in the lock directory, locked for as long
+  as it lives, so a dead one's counts for nothing. It never stops a suite that runs.
 - **The landing run goes first.** Its suite runs before every waiting one, and again when it failed
   and runs again: it keeps its place, not the lock, so an idle host never waits for it. Which run is
   landing comes from the server, not from the command: the server gives each repository's landing

@@ -16,7 +16,8 @@ import (
 const smallData = "/var/lib/postgresql/18/docker"
 
 // smallServer is a Postgres of the test's own whose disk, a tmpfs, has room for its files and about
-// eight test databases. Never the shared one: these tests fill it.
+// eight test databases. Never the shared one: these tests fill it. It stops by itself after ten
+// minutes, go test's own limit, since a killed test cannot remove it and its disk is memory.
 func smallServer(t *testing.T) (base string, sh func(script string) string) {
 	t.Helper()
 	const image = "postgres:18-bookworm" // the one scripts/with-test-postgres uses
@@ -28,7 +29,8 @@ func smallServer(t *testing.T) (base string, sh func(script string) string) {
 		t.Skip("no Docker, or not the test Postgres image")
 	}
 	out, err := docker("run", "-d", "--rm", "--pull=never", "--tmpfs", smallData+":rw,size=320m",
-		"-e", "POSTGRES_PASSWORD=test", "-p", "127.0.0.1::5432", image,
+		"-e", "POSTGRES_PASSWORD=test", "-p", "127.0.0.1::5432", "--entrypoint", "timeout", image,
+		"-s", "INT", "600", "docker-entrypoint.sh", "postgres",
 		"-c", "fsync=off", "-c", "full_page_writes=off", "-c", "wal_level=minimal", "-c", "max_wal_senders=0",
 		"-c", "min_wal_size=32MB", "-c", "max_wal_size=64MB", "-c", "shared_buffers=16MB", "-c", "autovacuum=off")
 	if err != nil {

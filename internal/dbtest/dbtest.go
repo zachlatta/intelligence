@@ -547,9 +547,10 @@ func dropStaleVersions(ctx context.Context, admin *pgx.Conn, keepHash string) {
 }
 
 // dropIdleSlot drops slot id of version hash unless a process holds it, this one included: a session
-// can take a lock it already has once more, so what it holds itself is looked up first. It holds the slot's own
-// lock meanwhile, so nobody claims a database that is going. The lock alone says whether a slot is
-// in use: a process that has ended is connected for a moment longer, and the drop cuts that.
+// can take a lock it already has once more, so what it holds itself is looked up first. It holds
+// the slot's own lock meanwhile, so nobody claims a database that is going. The lock alone says
+// whether a slot is in use: a process that has ended is connected for a moment longer, and the drop
+// cuts that.
 func dropIdleSlot(ctx context.Context, admin *pgx.Conn, hash string, id int32) {
 	class := slotClassFor(hash)
 	var idle bool
