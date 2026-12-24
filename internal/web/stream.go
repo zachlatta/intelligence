@@ -284,6 +284,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 		options.ReplayRetries = false
 		for _, c := range cmds {
 			w := c.Wire()
+			w.ServerTime = cfg.Now()
 			if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.CommandFrame, Command: &w}); err != nil {
 				return err // still sent: the next stream sends it again
 			}

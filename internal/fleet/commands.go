@@ -92,6 +92,9 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 		case hostclient.DevboxHeaderWipeKind:
 			// destroys the box's disk: only the devbox reconciler queues it (EnqueueTx), at teardown
 			return &BadCommandError{errors.New("devbox_header_wipe is queued only by devbox teardown")}
+		case hostclient.StopRunAgentsKind:
+			// ends processes, on the word of whoever names the run's agents: only the engine does
+			return &BadCommandError{errors.New("stop_run_agents is queued only when a workflow run ends")}
 		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxPushBranchKind:
 			return &BadCommandError{fmt.Errorf("%s is queued only by devbox management", kind)}
 		}
@@ -276,6 +279,12 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 			AND (kind<>'continue_email' OR args->>'runId' IS NULL OR EXISTS (
 				SELECT 1 FROM workflow_runs r WHERE r.id::text=commands.args->>'runId' AND r.pending_command=commands.id
 				AND r.status IN ('running','waiting','stalled')))
+			-- A follow-up run goes on with an ended run's orchestrator: not while the host may still be
+			-- stopping that agent (or be sent the stop again), or it would stop the follow-up.
+			AND (kind<>'continue_email' OR NOT EXISTS (
+				SELECT 1 FROM commands stop WHERE stop.host=commands.host AND stop.status IN ('queued','sent','running') AND stop.expires_at > $2
+				AND ((stop.kind='stop_run_agents' AND stop.args->'agentIds' ? (commands.args->>'agentId'))
+					OR (stop.kind='cancel_agent' AND stop.args->>'agentId'=commands.args->>'agentId'))))
             AND NOT EXISTS (SELECT 1 FROM workflow_run_continuations k JOIN workflow_runs r ON r.id=k.run_id
               WHERE k.command_id=commands.id AND (r.status<>'running'
                 OR k.event_id<>(SELECT event_id FROM workflow_run_latest_transition WHERE run_id=r.id)))

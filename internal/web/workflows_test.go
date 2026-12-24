@@ -549,7 +549,7 @@ func TestCancellingARunStopsItsOrchestrator(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/cancel", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("cancel = %d %s", rec.Code, rec.Body)
 	}
-	if c := b.command(); c.Kind != hostclient.CancelAgentKind || !strings.Contains(string(c.Args), "orch-1") {
+	if c := b.command(); c.Kind != hostclient.StopRunAgentsKind || !strings.Contains(string(c.Args), "orch-1") {
 		t.Errorf("command = %s %s", c.Kind, c.Args)
 	}
 	if code, msg := move(t, h, key, run, map[string]string{"move": "next"}); code != http.StatusConflict || !strings.Contains(msg, "canceled") {

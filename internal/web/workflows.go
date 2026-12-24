@@ -2002,7 +2002,7 @@ func (e runEvent) Line() string {
 		return linkRuns(e.Text)
 	case "answer_dismissed":
 		return "Dismissed from Needs you. " + e.Text
-	case "error", "start_check_retry", "stalled", "continuation", "resume", "interrupted", "login_recovery", "worktree_base_fallback", "secret_stored", "secret_fetched", "secret_deleted", "secret_expired", "secrets_dismissed":
+	case "error", "start_check_retry", "stalled", "continuation", "resume", "interrupted", "login_recovery", "worktree_base_fallback", "agents_stopped", "secret_stored", "secret_fetched", "secret_deleted", "secret_expired", "secrets_dismissed":
 		return e.Text
 	case "start_retry":
 		return "Start failed; retry queued: " + e.Text

@@ -129,6 +129,9 @@ func TestWorkflowCancelV2ArchivesLikeUICancel(t *testing.T) {
 	if roots, gw := g.liveCredentials(run); roots != 0 || gw != 0 {
 		t.Fatalf("live credentials after cancel: roots=%d gw=%d", roots, gw)
 	}
+	if n := countCommands(t, g.h, hostclient.StopRunAgentsKind); n != 0 {
+		t.Errorf("%v agent stops for a container run: its agents go with its container", n)
+	}
 	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_remove" {
 		t.Fatalf("after V2 cancel host ran %v, want run_container_remove", kinds)
 	}
@@ -252,6 +255,7 @@ func TestWorkflowCancelAfterHumanInputAndEdgeCases(t *testing.T) {
 		if code, msg := move(t, h, key, run, map[string]string{"move": "cancel", "why": reason}); code != http.StatusOK {
 			t.Fatalf("cancel after human input = %d %s, want 200", code, msg)
 		}
+		takeStop(t, b)
 		if r := readRun(t, h, run); r["status"] != "canceled" || r["error"] != reason {
 			t.Fatalf("run = %v, want status=canceled error=%q", r, reason)
 		}
@@ -263,6 +267,7 @@ func TestWorkflowCancelAfterHumanInputAndEdgeCases(t *testing.T) {
 		if code, msg := move(t, h, key, failedRun, map[string]string{"move": "fail", "why": "broken"}); code != http.StatusOK {
 			t.Fatalf("fail: %d %s", code, msg)
 		}
+		takeStop(t, b)
 		if code, _ := move(t, h, key, failedRun, map[string]string{"move": "cancel", "why": "stop"}); code != http.StatusConflict {
 			t.Errorf("cancel on failed run = %d, want 409", code)
 		}

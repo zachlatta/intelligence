@@ -1489,6 +1489,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		e.reconcileDevboxReturnsBestEffort(ctx) // devbox_return.go: a run may wait for this push to go home
 		return nil
 	}
+	if c.Kind == hostclient.StopRunAgentsKind {
+		return e.runAgentsStopped(ctx, c, res) // stop_agents.go
+	}
 	if c.Kind == hostclient.RunContainerGateKind {
 		return e.gateCommandUpdated(ctx, c, res) // gates.go: no run waits on it as its pending command
 	}
@@ -1518,7 +1521,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.pending_command = $1 FOR UPDATE OF r", commandID))
 		if errors.Is(err, ErrNotFound) {
-			return nil
+			return e.stopLateStart(ctx, tx, c, res) // stop_agents.go
 		}
 		if err != nil {
 			return err
@@ -2057,6 +2060,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if status == Succeeded || ((status == Failed || status == Canceled) && r.Runtime == RuntimeContainer) {
 			return e.archiveRun(ctx, tx, r)
 		}
+		if status == Failed || status == Canceled {
+			return e.stopRunAgents(ctx, tx, r, r.Orchestrator) // which ends its own turn
+		}
 		return nil
 	}
 	switch m.Move {
@@ -2369,7 +2375,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if r.Runtime == RuntimeContainer {
 			return "The run is marked failed. Its container is removed after a last checkpoint of its work (commits and uncommitted files). End your turn.", set(Failed, r.Step, "")
 		}
-		return "The run is marked failed. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
+		return "The run is marked failed. The workspace stays for inspection. Intelligence stops any sub-agent still working. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
 	case "cancel":
 		if strings.TrimSpace(m.Why) == "" {
 			return "", bad("say why with --why.")
@@ -2387,7 +2393,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if r.Runtime == RuntimeContainer {
 			return "The run is marked canceled. Its container is removed after a last checkpoint of its work (commits and uncommitted files). End your turn.", set(Canceled, r.Step, "")
 		}
-		return "The run is marked canceled. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Canceled, r.Step, "")
+		return "The run is marked canceled. The workspace stays for inspection. Intelligence stops any sub-agent still working. Archive any sub-agents you started outside this workspace, then end your turn.", set(Canceled, r.Step, "")
 	}
 	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, cancel, claim, steer, review or land.", m.Move)
 }
@@ -3234,7 +3240,7 @@ func hasHumanMessageSinceLastAskOrStatus(ctx context.Context, tx pgx.Tx, runID s
 	return humanID > latestMoveID, nil
 }
 
-// Cancel ends account's run and stops its agent (the orchestrator, or the project finder).
+// Cancel ends account's run and stops its agents (stopRunAgents).
 func (e *Engine) Cancel(ctx context.Context, account int64, runID string) error {
 	return e.CancelWithReason(ctx, account, runID, "")
 }
@@ -3259,24 +3265,16 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 	return err
 }
 
-// cancelRunTx cancels locked run r inside tx, stopping its running agent/container while keeping
+// cancelRunTx cancels locked run r inside tx, stopping its running agents/container while keeping
 // its git branch, recording a cancel event with any actor on ctx, and sending no failure notice.
 func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason string) error {
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
 		return conflict("this run is already over (%s)", r.Status)
 	}
-	for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
-		if r.Runtime == RuntimeContainer {
-			break // its container goes, with every agent in it (below)
-		}
-		if agent != "" {
-			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
-			if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CancelAgentKind, args, commandTTL, e.Now()); err != nil {
-				return err
-			}
-			break
-		}
+	// A container run's agents go with its container (below).
+	if err := e.stopRunAgents(ctx, tx, r, ""); err != nil {
+		return err
 	}
 	if r.Runtime == RuntimeContainer && r.Host != "" {
 		if err := e.archiveRun(ctx, tx, r); err != nil {

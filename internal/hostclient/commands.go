@@ -39,6 +39,18 @@ type Command struct {
 	// Attempt is which delivery of the command this is (1 the first; 0 from a server that does not
 	// say). A land delivered again never runs on a host that lost what the first left.
 	Attempt int `json:"attempt,omitempty"`
+	// ServerTime is the server's clock as it sent this, so a host whose own is off can still tell
+	// what happened before CreatedAt (stop_run_agents). Zero from a server that does not say.
+	ServerTime time.Time `json:"serverTime,omitzero"`
+	// received is when it came here, on this host's clock: before it waited for anything.
+	received time.Time
+}
+
+// arrived notes when the command came, unless that is known.
+func (c *Command) arrived() {
+	if c.received.IsZero() {
+		c.received = time.Now()
+	}
 }
 
 // CommandUpdate is a command's progress: running, then succeeded (with Result) or failed (with Error).
@@ -72,10 +84,13 @@ const (
 	WatchAgentKind       = "watch_agent" // set the agent's LiveLabel: how fast the host copies its transcript
 	SendMessageKind      = "send_message"
 	CancelAgentKind      = "cancel_agent"
-	RefreshAgentKind     = "refresh_agent"
-	ContinueEmailKind    = "continue_email"
-	SwitchLoginKind      = "switch_login"
-	ReadGitFileKind      = "read_git_file"
+	// StopRunAgentsKind stops an ended V1 run's agents and what they left running (stoprun.go).
+	// Only the workflow engine queues it.
+	StopRunAgentsKind = "stop_run_agents"
+	RefreshAgentKind  = "refresh_agent"
+	ContinueEmailKind = "continue_email"
+	SwitchLoginKind   = "switch_login"
+	ReadGitFileKind   = "read_git_file"
 	// DevboxHeaderWipeKind: a devbox destroys its own LUKS header before teardown (headerwipe.go).
 	// Only the devbox reconciler queues it, and only a devbox host runs it.
 	DevboxHeaderWipeKind     = "devbox_header_wipe"
@@ -240,6 +255,7 @@ type CommandResult struct {
 	NotStarted           bool                `json:"notStarted,omitempty"`      // bot_turn_start failed, and certainly no agent got the turn
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
 	Gate                 *BotGateResult      `json:"gate,omitempty"`            // bot_gate_run: the gate's verdict (bots.go)
+	StopRun              *StopRunResult      `json:"stopRun,omitempty"`         // stop_run_agents: what it stopped and left alone
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -363,6 +379,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("%s takes only agentId", kind)
 		}
 		return a, nil
+	case StopRunAgentsKind:
+		return parseStopRunAgents(decode) // stoprun.go
 	case SwitchLoginKind:
 		var a SwitchLoginArgs
 		if err := decode(&a); err != nil {
@@ -475,6 +493,7 @@ func checkCommandText(v any) error {
 }
 
 func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, error) {
+	cmd.arrived()
 	parsed, err := ParseCommand(cmd.Kind, cmd.Args)
 	if err != nil {
 		return CommandResult{NotStarted: cmd.Kind == BotTurnStartKind}, err
@@ -521,6 +540,14 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if a, ok := parsed.(ParkAgentsArgs); ok && a.WaitForAgent != "" {
 		return w.parkAfterTurn(ctx, a)
+	}
+	switch a := parsed.(type) { // before they go: stop_run_agents leaves an agent in use again alone
+	case AgentArgs:
+		if cmd.Kind == SendMessageKind {
+			w.noteMessage(a.AgentID, cmd.CreatedAt)
+		}
+	case ContinueEmailArgs:
+		w.noteMessage(a.AgentID, cmd.CreatedAt)
 	}
 	c := w.waitClient(ctx, cmd)
 	if c == nil {
@@ -594,7 +621,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		} else if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
 			return beforeSend("refresh_agent", err)
 		}
-		if err := c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer); err != nil {
+		if err := w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer); err != nil {
 			result.FailureStage = "send_message"
 			return result, err
 		}
@@ -686,6 +713,8 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			w.noteAntigravityAgentFresh(res.AgentID, gen)
 		}
 		return res, err
+	case StopRunAgentsArgs:
+		return w.stopRunAgents(ctx, cmd, a)
 	case ParkAgentsArgs:
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
@@ -797,9 +826,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 				return r, err
 			}
 			if a.Behavior == Interrupt {
-				return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Interrupt)
+				return r, w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Interrupt)
 			}
-			return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer)
+			return r, w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer)
 		}
 	}
 	return CommandResult{}, fmt.Errorf("unknown command kind %q", cmd.Kind)
@@ -1164,6 +1193,7 @@ const keepFinished = 1000
 
 // Handle starts cmd unless it is running or finished. It returns at once.
 func (r *Runner) Handle(ctx context.Context, cmd Command) {
+	cmd.arrived()
 	r.mu.Lock()
 	if r.running == nil {
 		r.running, r.finished = map[string]bool{}, map[string]CommandUpdate{}

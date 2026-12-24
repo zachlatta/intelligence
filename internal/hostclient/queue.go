@@ -107,7 +107,7 @@ func (w *Watcher) sendQueued(ctx context.Context, cmd Command, a AgentArgs) erro
 				unlock()
 				return err
 			}
-			if err := c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer); err != nil {
+			if err := w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer); err != nil {
 				unlock()
 				return err
 			}
