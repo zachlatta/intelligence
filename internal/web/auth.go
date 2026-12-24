@@ -193,6 +193,26 @@ func (a *app) write(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// browserWrite is write for what only the account's owner may change, never a bot, a token or a host
+// (the spend limits): the request must come from a page of this site in a browser. It refuses any
+// request with an Authorization header, whatever cookie is beside it, and one that does not say
+// it is same-origin, which write lets through.
+func (a *app) browserWrite(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
+	next := a.write(h)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			http.Error(w, "only the account's owner can change this, signed in in a browser: a token or key cannot", http.StatusForbidden)
+			return
+		}
+		site := r.Header.Get("Sec-Fetch-Site")
+		if site != "same-origin" && (site != "" || r.Header.Get("Origin") == "") {
+			http.Error(w, "change this from a page of this site, in a browser", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (a *app) signedIn(w http.ResponseWriter, r *http.Request) (viewer, bool) {
 	v, err := a.viewerOf(r)
 	if errors.Is(err, accounts.ErrNoSession) {

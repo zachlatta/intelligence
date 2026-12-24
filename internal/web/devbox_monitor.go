@@ -23,8 +23,8 @@ import (
 type devboxesPayload struct {
 	// Configured: this server provisions devboxes (else the section shows only past boxes).
 	Configured bool `json:"configured"`
-	// MonthSpentUSD is the account's devbox spend this UTC month; MonthBudgetUSD its ceiling
-	// (0 when the server provisions no devboxes).
+	// MonthSpentUSD is the account's devbox spend this UTC month; MonthBudgetUSD its limit
+	// (its owner's in Settings, else the server's; 0 when the server provisions no devboxes).
 	MonthSpentUSD  float64 `json:"month_spent_usd"`
 	MonthBudgetUSD float64 `json:"month_budget_usd"`
 	// Proposals are the account's pending proposals, newest first: only the signed-in human
@@ -160,7 +160,11 @@ func (a *app) devboxesPayload(ctx context.Context, p *pgxpool.Pool, accountID in
 		return out, err
 	}
 	if a.devboxRec != nil {
-		out.MonthBudgetUSD = a.devboxRec.MonthlyBudget()
+		limits, err := a.devboxRec.SpendLimits(ctx, accountID)
+		if err != nil {
+			return out, err
+		}
+		out.MonthBudgetUSD = limits.MonthlyUSD
 	}
 	if a.devboxDet != nil {
 		d, err := a.devboxDet.ProposeDefaults(ctx, accountID)

@@ -248,18 +248,11 @@ func (d *Detector) hardLifetimeMin() int {
 	return int(DefaultHardLifetime / time.Minute)
 }
 
-func (d *Detector) spendCapUSD() float64 {
+func (d *Detector) spendLimits(ctx context.Context, q queryRunner, accountID int64) (SpendLimits, error) {
 	if d.Reconciler != nil {
-		return d.Reconciler.boxSpendCap()
+		return d.Reconciler.spendLimits(ctx, q, accountID)
 	}
-	return DefaultBoxSpendCapUSD
-}
-
-func (d *Detector) monthlyBudgetUSD() float64 {
-	if d.Reconciler != nil {
-		return d.Reconciler.monthlyBudget()
-	}
-	return DefaultMonthlyBudgetUSD
+	return (&Reconciler{}).spendLimits(ctx, q, accountID)
 }
 
 // Run ticks every DetectEvery (default 60 s) until ctx is canceled.
@@ -534,11 +527,15 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 		spec.Limits = &quoteReq
 	}
 	hardMin := d.hardLifetimeMin()
-	spendCap := d.spendCapUSD()
+	limits, err := d.spendLimits(ctx, d.DB, accountID)
+	if err != nil {
+		return Proposal{}, false, err
+	}
+	spendCap := limits.capFor(0)
 	// A ceiling above the default one needs a cap that lets the box live out its hard lifetime at
-	// the quoted price (never more than the ceiling's worth, nor the monthly budget).
+	// the quoted price (never more than the ceiling's worth, nor than the account's limits allow).
 	if need := math.Ceil(min(spec.HourlyUSD, spec.Limits.MaxHourlyUSD)*float64(hardMin)/60*100-1e-6) / 100; need > spendCap {
-		spendCap = min(need, d.monthlyBudgetUSD())
+		spendCap = limits.capFor(need)
 	}
 	if spec.HourlyUSD > spendCap {
 		if hand != nil {
@@ -697,10 +694,11 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 		accountID, monthStart, monthEnd).Scan(&spent); err != nil {
 		return err
 	}
-	if spent >= d.monthlyBudgetUSD() {
-		return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, d.monthlyBudgetUSD())
+	limits, err := d.spendLimits(ctx, q, accountID)
+	if err != nil {
+		return err
 	}
-	return nil
+	return limits.checkMonth(spent)
 }
 
 // queuedRuns is the account's unlaunched queued paseo runs on primary hosts that a burst devbox may
@@ -855,13 +853,21 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		if opts.HardLifetimeMin != nil {
 			hardMin = *opts.HardLifetimeMin
 		}
-		if opts.SpendCapUSD != nil {
-			spendCap = *opts.SpendCapUSD
+		// The limits as they are now, not when it was proposed. A cap typed above them is refused; the
+		// proposal's own is brought down to them.
+		limits, err := d.spendLimits(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		if opts.SpendCapUSD == nil {
+			spendCap = limits.capFor(spendCap)
+		} else if spendCap = *opts.SpendCapUSD; spendCap > limits.maxCap() {
+			return fmt.Errorf("%w: a devbox may cost at most $%.2f (Settings)", ErrInvalidCaps, limits.maxCap())
 		}
 		if idleMin < MinIdleTimeoutMin || idleMin > MaxIdleTimeoutMin ||
 			hardMin < MinHardLifetimeMin || hardMin > MaxHardLifetimeMin ||
 			idleMin > hardMin ||
-			spendCap <= 0 || spendCap > d.monthlyBudgetUSD() {
+			spendCap <= 0 {
 			return ErrInvalidCaps
 		}
 		if spec.HourlyUSD > spendCap {
@@ -886,8 +892,8 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 			accountID, monthStart, monthEnd).Scan(&spent); err != nil {
 			return err
 		}
-		if spent >= d.monthlyBudgetUSD() {
-			return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, d.monthlyBudgetUSD())
+		if err := limits.checkMonth(spent); err != nil {
+			return err
 		}
 
 		estHours := d.estWorkHours() + float64(idleMin)/60.0

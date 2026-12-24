@@ -84,7 +84,7 @@ type ProvisionOpts struct {
 	ProposalID   string
 	IdleTimeout  time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime time.Duration // default DefaultHardLifetime (8 h)
-	SpendCapUSD  float64       // default DefaultBoxSpendCapUSD ($2.50)
+	SpendCapUSD  float64       // default the account's limit per box; never above SpendLimits' ceiling
 	Repos        []RepoSpec    // repositories to clone and register before ready
 }
 
@@ -113,8 +113,8 @@ type Reconciler struct {
 	Runs             RunCanceler
 	Push             webpush.Sender
 	AlertAccountID   int64         // fallback account for Web Push alerts on orphans with no DB row
-	MonthlyBudgetUSD float64       // default DefaultMonthlyBudgetUSD ($50.00)
-	BoxSpendCapUSD   float64       // default DefaultBoxSpendCapUSD ($2.50)
+	MonthlyBudgetUSD float64       // for accounts that saved none (SpendLimits); default DefaultMonthlyBudgetUSD ($50.00)
+	BoxSpendCapUSD   float64       // likewise; default DefaultBoxSpendCapUSD ($2.50)
 	IdleTimeout      time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime     time.Duration // default DefaultHardLifetime (8 h)
 	// WipeTimeout is the wipe budget: after it (or at the hard cap) a teardown records
@@ -144,23 +144,6 @@ func (r *Reconciler) now() time.Time {
 		return r.Now().UTC()
 	}
 	return time.Now().UTC()
-}
-
-// MonthlyBudget is the monthly devbox spend ceiling every account is held to.
-func (r *Reconciler) MonthlyBudget() float64 { return r.monthlyBudget() }
-
-func (r *Reconciler) monthlyBudget() float64 {
-	if r.MonthlyBudgetUSD > 0 {
-		return r.MonthlyBudgetUSD
-	}
-	return DefaultMonthlyBudgetUSD
-}
-
-func (r *Reconciler) boxSpendCap() float64 {
-	if r.BoxSpendCapUSD > 0 {
-		return r.BoxSpendCapUSD
-	}
-	return DefaultBoxSpendCapUSD
 }
 
 func (r *Reconciler) idleTimeout() time.Duration {
@@ -262,16 +245,17 @@ func (r *Reconciler) MonthlySpend(ctx context.Context, accountID int64, at time.
 }
 
 // CheckBudget returns ErrMonthlyBudgetExceeded if the account has reached or exceeded
-// the configured monthly budget ceiling.
+// its monthly limit (SpendLimits).
 func (r *Reconciler) CheckBudget(ctx context.Context, accountID int64, at time.Time) error {
 	spent, err := r.MonthlySpend(ctx, accountID, at)
 	if err != nil {
 		return err
 	}
-	if spent >= r.monthlyBudget() {
-		return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, r.monthlyBudget())
+	limits, err := r.SpendLimits(ctx, accountID)
+	if err != nil {
+		return err
 	}
-	return nil
+	return limits.checkMonth(spent)
 }
 
 // Provision enforces the monthly budget ceiling and per-box spend cap, orders the server
@@ -309,13 +293,6 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 	if err := r.CheckBudget(ctx, accountID, now); err != nil {
 		return Instance{}, createJob{}, err
 	}
-	spendCap := opts.SpendCapUSD
-	if spendCap <= 0 {
-		spendCap = r.boxSpendCap()
-	}
-	if spec.HourlyUSD > spendCap {
-		return Instance{}, createJob{}, fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
-	}
 	idle := opts.IdleTimeout
 	if idle <= 0 {
 		idle = r.idleTimeout()
@@ -328,7 +305,6 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 	if !ok {
 		return Instance{}, createJob{}, fmt.Errorf("unknown devbox provider %q", spec.Provider)
 	}
-	hardExpires := ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
 	initialAccrued := AccruedCost(now, now, spec.HourlyUSD, spec.MonthlyUSD)
 
 	// Mint the ephemeral host's key: its hash goes in host_keys (teardown revokes it), and the key
@@ -353,8 +329,11 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 
 	var inst Instance
 	var token string
+	var spendCap float64
+	var hardExpires time.Time
 	err = pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		// Re-check monthly budget under advisory lock to serialize concurrent provisions.
+		// Re-check the limits under advisory lock to serialize concurrent provisions, and limits
+		// saved since the box was approved.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
 			return err
 		}
@@ -366,9 +345,18 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 			accountID, monthStart, monthEnd).Scan(&spent); err != nil {
 			return err
 		}
-		if spent >= r.monthlyBudget() {
-			return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, r.monthlyBudget())
+		limits, err := r.spendLimits(ctx, tx, accountID)
+		if err != nil {
+			return err
 		}
+		if err := limits.checkMonth(spent); err != nil {
+			return err
+		}
+		spendCap = limits.capFor(opts.SpendCapUSD)
+		if spec.HourlyUSD > spendCap {
+			return fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
+		}
+		hardExpires = ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
 
 		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, ephemeral, draining)
 			VALUES ($1, $2, true, false)
@@ -490,6 +478,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+			return err
+		}
+		if err := r.publishServerLimitsTx(ctx, tx, now); err != nil {
 			return err
 		}
 		var phasePushes []pushItem
@@ -1063,11 +1054,10 @@ const clearedError = `CASE WHEN delete_reason = 'provision_failed' THEN coalesce
 	WHERE e.instance_id = devbox_instances.id AND e.error <> '' AND e.state IN ('provisioning', 'bootstrapping', 'verifying')
 	ORDER BY e.id DESC LIMIT 1), '') ELSE '' END`
 
+// checkMonthlyBudgetAlertsTx records and returns each account's 50, 80 and 100% alerts, once per
+// month for its monthly limit. A threshold already alerted for a lower limit alerts again: raising
+// the limit re-arms all three for the new amount.
 func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, error) {
-	ceiling := r.monthlyBudget()
-	if ceiling <= 0 {
-		return nil, nil
-	}
 	monthStart := utcMonthStart(now)
 	monthEnd := monthStart.AddDate(0, 1, 0)
 	monthKey := utcMonthKey(now)
@@ -1094,6 +1084,11 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 
 	var pushes []pushItem
 	for _, s := range spends {
+		limits, err := r.spendLimits(ctx, tx, s.accountID)
+		if err != nil {
+			return nil, err
+		}
+		ceiling := limits.MonthlyUSD
 		for _, pct := range []int{50, 80, 100} {
 			threshold := ceiling * float64(pct) / 100.0
 			if s.spent < threshold {
@@ -1102,7 +1097,9 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 			var inserted int
 			err := tx.QueryRow(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd, sent_at)
 				VALUES ($1, $2, $3, $4, $5, $6)
-				ON CONFLICT (account_id, month, threshold_pct) DO NOTHING
+				ON CONFLICT (account_id, month, threshold_pct) DO UPDATE
+				SET spent_usd = excluded.spent_usd, ceiling_usd = excluded.ceiling_usd, sent_at = excluded.sent_at
+				WHERE devbox_budget_alerts.ceiling_usd < excluded.ceiling_usd
 				RETURNING threshold_pct`,
 				s.accountID, monthKey, pct, s.spent, ceiling, now).Scan(&inserted)
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -1113,7 +1110,7 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 			}
 			body := fmt.Sprintf("Monthly devbox spend reached $%.2f of $%.2f (%d%%).", s.spent, ceiling, pct)
 			if pct == 100 {
-				body += " New devboxes are refused until the ceiling is raised."
+				body += " New devboxes are refused until you raise the limit in Settings."
 			}
 			pushes = append(pushes, pushItem{
 				accountID: s.accountID,
@@ -1121,7 +1118,8 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 					Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
 					Body:  body,
 					URL:   "/hosts#devboxes",
-					Tag:   fmt.Sprintf("devbox-budget-%s-%d", monthKey, pct),
+					// The limit is in the tag: a phone replaces an alert of the same tag without a sound.
+					Tag: fmt.Sprintf("devbox-budget-%s-%d-%.2f", monthKey, pct, ceiling),
 				},
 			})
 		}

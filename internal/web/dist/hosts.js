@@ -550,8 +550,8 @@
   }
   function monthHTML(p) {
     if (p.month_budget_usd <= 0)
-      return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
-    return `This month: ${usd(p.month_spent_usd)} of ${usd(p.month_budget_usd)} budget`;
+      return p.month_spent_usd > 0 ? esc(`This month: ${usd(p.month_spent_usd)}`) : "";
+    return `<span>This month: ${esc(usd(p.month_spent_usd))} <a href="/settings#devboxes" title="Change the limit in Settings">of ${esc(usd(p.month_budget_usd))} budget</a></span>`;
   }
   function mountDevboxes(section, opts = {}) {
     const now = opts.now ?? (() => Date.now());
@@ -936,7 +936,7 @@
       showDefaults(p.propose_defaults);
       if (month) {
         const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
-        month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
+        month.innerHTML = monthHTML(p) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
       }
       const open = new Set([...list.querySelectorAll("details[data-history]")].filter((d) => d.open).map((d) => d.dataset.history));
       const n = now();

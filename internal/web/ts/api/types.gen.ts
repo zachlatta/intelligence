@@ -889,6 +889,27 @@ export interface DevboxProposeDefaults {
   hard_lifetime_min: number;
 }
 
+export interface SaveDevboxSpendLimitRequest {
+  usd: number | null;
+  confirm?: boolean;
+}
+
+export interface DevboxSpendLimits {
+  monthlyUsd: number;
+  boxUsd: number;
+  savedMonthlyUsd?: number | null;
+  savedBoxUsd?: number | null;
+  serverMonthlyUsd: number;
+  serverBoxUsd: number;
+}
+
+export interface DevboxLargeRaise {
+  error: string;
+  confirmNeeded: boolean;
+  fromUsd: number;
+  toUsd: number;
+}
+
 export interface ApproveDevboxProposalRequest {
   idleTimeoutMin?: number | null;
   hardLifetimeMin?: number | null;

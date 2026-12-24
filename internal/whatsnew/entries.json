@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-spend-limits",
+    "released": "2026-12-24",
+    "title": "Set your devbox spend limits in Settings",
+    "summary": "The new Settings page (/settings, in the page menu) shows what your burst devboxes may cost per month and per devbox, with this month's spend beside it. Save your own limits there: they apply at once, a large raise asks once more, and an empty field goes back to the server's value. Lowering a limit stops new devboxes, never one that is running. Only you can change them, in your browser. The budget line in Hosts links there, and PDW settings are one tap away.",
+    "media": "devbox-spend-limits.png",
+    "mediaAlt": "The Settings page on a local instance with throwaway data: the Devboxes section shows a $45.00 monthly limit with $12.40 spent this month, a $4.00 limit per devbox, what lowering a limit does, and a list of earlier changes."
+  },
+  {
     "id": "runs-move-to-a-free-computer",
     "released": "2026-12-24",
     "title": "Runs move to a free computer by themselves",

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
@@ -114,6 +115,21 @@ type submitRunSecretsRequest struct {
 	Secrets []workflow.SecretSubmission `json:"secrets"`
 	Text    string                      `json:"text,omitempty"`
 	Approve bool                        `json:"approve,omitempty"`
+}
+
+// saveDevboxSpendLimitRequest is PUT /api/devbox/spend-limits/{monthly|box}: usd is required, and
+// null brings the server's value back. confirm answers a 409 with confirmNeeded.
+type saveDevboxSpendLimitRequest struct {
+	USD     json.RawMessage `json:"usd" tstype:"number | null"`
+	Confirm bool            `json:"confirm,omitempty"`
+}
+
+// devboxLargeRaise is the 409 to a large raise no one confirmed: nothing was saved.
+type devboxLargeRaise struct {
+	Error         string  `json:"error"`
+	ConfirmNeeded bool    `json:"confirmNeeded"`
+	FromUSD       float64 `json:"fromUsd"`
+	ToUSD         float64 `json:"toUsd"`
 }
 
 type proposeDevboxRequest struct {

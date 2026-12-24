@@ -103,6 +103,9 @@ describe("hosts/devboxes.ts", () => {
     expect(section.hidden).toBe(false);
     expect(text("[data-dbx-list]")).toContain("No devboxes in the last 24 hours");
     expect(text("[data-dbx-month]")).toBe("This month: $0.00 of $40.00 budget");
+    const link = section.querySelector<HTMLAnchorElement>("[data-dbx-month] a");
+    expect(link?.getAttribute("href")).toBe("/settings#devboxes");
+    expect(link?.textContent).toBe("of $40.00 budget");
   });
 
   test("shows a provisioning box's step timeline, with each step's detail", () => {

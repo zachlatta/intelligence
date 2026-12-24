@@ -50,6 +50,8 @@ func TestEveryPageSharesTheStylesheetAndTopBar(t *testing.T) {
 		{"/usage", `href="/usage" aria-current="page"`},
 		{"/resources", `href="/resources" aria-current="page"`},
 		{"/account", `href="/account" aria-current="page"`},
+		{"/settings", `href="/settings" aria-current="page"`},
+		{"/settings/pdw", `href="/settings" aria-current="page"`},
 		{"/workflow-proposals", `href="/workflow-proposals" id="proposals-nav" aria-current="page"`},
 		{"/whats-new", `href="/whats-new" id="nav-whats-new" aria-current="page"`},
 		{newAgentPath, `href="/hosts" aria-current="page"`},
@@ -65,7 +67,7 @@ func TestEveryPageSharesTheStylesheetAndTopBar(t *testing.T) {
 		}
 		page := rec.Body.String()
 		nav, _, _ := strings.Cut(page[strings.Index(page, `class="topnav"`)+1:], "</nav>")
-		for _, tab := range []string{">Hosts<", ">Workflows<", ">Proposals<", ">Schedules<", ">Plans<", ">Host monitoring<", ">What's New<", ">Account<"} { // one tab each
+		for _, tab := range []string{">Hosts<", ">Workflows<", ">Proposals<", ">Schedules<", ">Plans<", ">Host monitoring<", ">What's New<", ">Settings<", ">Account<"} { // one tab each
 			if n := strings.Count(nav, tab); n != 1 {
 				t.Errorf("%s: %d tabs %s, want 1", p.path, n, tab)
 			}

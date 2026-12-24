@@ -395,12 +395,18 @@ The hierarchy is hosts > workspaces > agents:
   `spec_json`, `provider_order_id` and the lease `create_token`/`create_lease_until`, with
   `create_resumes` counting the resumes), `devbox_instance_events` (each box's history: one row per
   provisioning step with its detail, and per state change or new error, which a trigger on
-  `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (one-shot
-  50%/80%/100% monthly Web Push budget alerts): account-isolated by RLS (`internal/devbox`). The
+  `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (the
+  50%/80%/100% monthly Web Push budget alerts, each sent once for a monthly limit and again for a
+  higher one, `ceiling_usd`): account-isolated by RLS (`internal/devbox`). The
   view `devbox_status` adds each box's host status, newest resource minute, active workflow runs
   and burst-moved runs (the Devboxes section of `/hosts`). The same trigger announces each state
   change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
+- `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd` and `box_usd`, NULL
+  for the server's value), `devbox_spend_limit_changes` (its history: old and new value, who, when)
+  and `devbox_spend_limit_server` (the server's own values, which the reconciler writes when they
+  change). The view `devbox_spend_limit_status` has the limits in force and this month's spend.
+  Settings, below.
 - `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
   need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
@@ -6705,6 +6711,32 @@ what's new and Dismiss.
   image under `internal/web` without a new entry or a `What's-New: none (<why>)` commit trailer,
   and when a new entry's demo is missing or over 1.5 MiB.
 
+### Settings
+
+Settings (`/settings`, in the page menu, and linked from the budget line of `/hosts`' Devboxes) holds
+an account's own choices over the server's. It links PDW settings (`/settings/pdw`) and has the
+account's two burst devbox spend limits, with this month's spend and the latest changes:
+
+- **Monthly limit**: at it, no new devbox is proposed, approved or ordered until the next UTC month.
+  Unset, `DEVBOXES_MONTHLY_BUDGET_USD` applies (default $50).
+- **Limit per devbox**: what a box may cost before it is torn down. Unset, `DEVBOXES_BOX_SPEND_CAP_USD`
+  applies (default $2.50), and only as the default: a proposal with a higher price ceiling gets a cap
+  that covers it. A saved limit is a ceiling nothing goes over. The monthly limit bounds a box too.
+
+Every check reads the limits again (`devbox.Reconciler.SpendLimits`), so a change applies at once, on
+every server instance, to the next proposal, approval, order and alert; a proposal made before it is
+approved under the new limits. A box keeps the cap it was ordered with (`devbox_instances.spend_cap_usd`),
+so lowering a limit, even below what is spent, stops new boxes and never a running one. Raising the
+monthly limit re-arms its 50%, 80% and 100% alerts for the new amount.
+
+An amount is whole cents from $0.01 to $1,000,000. A raise to five times the limit in force or more,
+or by $500 or more, asks once more: the route answers 409 until it is sent again with `confirm`.
+
+Only the owner can change a limit, in a browser. `browserWrite` (`internal/web/auth.go`) needs the
+session cookie and a request the browser says came from this site, and refuses any with an
+`Authorization` header, so a bot, agent token, host key, MCP client or other site cannot. Settings may
+not be framed. No MCP tool or CLI command changes one; all of them can read the tables above.
+
 ### Transcripts
 
 After each report, and every 2 seconds while an agent is running, the host syncs the transcripts of
@@ -7376,6 +7408,13 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (and, for RAM, the queue's 64 GiB, or 128 with six runs queued if a listing has it) applies to
   it. `propose_defaults.saved_fields` lists the saved fields alone, so the form saves what was
   entered over them, and its **Reset to server defaults** sends `{}`.
+- `PUT /api/devbox/spend-limits/{monthly|box}` `{"usd": 25, "confirm"?: true}`: saves one of the
+  account's devbox spend limits; `"usd": null` brings the server's value back (Settings, above). From
+  the owner's browser only: 403 for another site or with an `Authorization` header, 401 signed out.
+  200 with the limits in force, saved and the server's (`monthlyUsd`, `savedMonthlyUsd`,
+  `serverMonthlyUsd` and the same for `box`); 400 for an amount that is not whole cents above 0; 409
+  `{"error", "confirmNeeded": true, "fromUsd", "toUsd"}` for a large raise sent without `confirm`;
+  503 on a server without devboxes.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
   another account's, 409 once decided or expired). Approving records the box (`state:

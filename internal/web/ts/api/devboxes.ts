@@ -9,8 +9,10 @@ import type {
   ApproveDevboxProposalResponse,
   DevboxProposeDefaults,
   DevboxQuoteOverrides,
+  DevboxSpendLimits,
   ProposeDevboxRequest,
   ProposeDevboxResponse,
+  SaveDevboxSpendLimitRequest,
   VerifyDevboxResponse,
 } from "./types.gen";
 
@@ -59,6 +61,16 @@ export function proposeDevbox(req: ProposeDevboxRequest = {}): Promise<ProposeDe
  */
 export function saveDevboxQuoteDefaults(req: DevboxQuoteOverrides): Promise<DevboxProposeDefaults> {
   return fetchJSON<DevboxProposeDefaults, DevboxQuoteOverrides>("POST", "/api/devbox/quote-defaults", req, OPTS);
+}
+
+/** Saves one of the account's spend limits; null brings the server's value back. */
+export function saveDevboxSpendLimit(limit: string, req: SaveDevboxSpendLimitRequest): Promise<DevboxSpendLimits> {
+  return fetchJSON<DevboxSpendLimits, SaveDevboxSpendLimitRequest>(
+    "PUT",
+    `/api/devbox/spend-limits/${encodeURIComponent(limit)}`,
+    req,
+    OPTS,
+  );
 }
 
 /** Approves a pending burst devbox proposal: the box is recorded and provisions on the server. */

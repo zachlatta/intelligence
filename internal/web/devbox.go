@@ -16,6 +16,7 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/approve", a.write(a.devboxProposalApprove))
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/deny", a.write(a.devboxProposalDeny))
 	mux.HandleFunc("POST /api/devbox/quote-defaults", a.write(a.devboxQuoteDefaultsSave))
+	mux.HandleFunc("PUT /api/devbox/spend-limits/{limit}", a.browserWrite(a.devboxSpendLimitSave))
 	mux.HandleFunc("POST /api/devbox/allowed-work", a.write(a.devboxAllowWork))
 	mux.HandleFunc("DELETE /api/devbox/allowed-work/{workflow}/{owner}/{name}", a.write(a.devboxDisallowWork))
 	mux.HandleFunc("GET /api/devboxes", a.read(a.devboxesGet))
@@ -343,7 +344,7 @@ func devboxHTTPError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, devbox.ErrAuctionUnreachable):
 		http.Error(w, err.Error()+"; try again in a minute", http.StatusBadGateway)
-	case errors.Is(err, devbox.ErrInvalidQuote):
+	case errors.Is(err, devbox.ErrInvalidQuote), errors.Is(err, devbox.ErrInvalidLimit):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, devbox.ErrProposalNotFound),
 		errors.Is(err, devbox.ErrDevboxNotFound):

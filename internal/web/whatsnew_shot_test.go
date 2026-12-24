@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/whatsnew"
 )
 
@@ -21,7 +22,8 @@ const maxDemo = 1536 << 10
 // TestWhatsNewShot is `make whatsnew-shot`: it captures a What's New demo from a local instance
 // with throwaway data, so no one draws a mock-up. It starts the server on its own test database,
 // signed in, with host-1 reporting a few workspaces and agents (wfReport) and the What's New
-// entries synced (the branch's new one too), runs the SQL in
+// entries synced (the branch's new one too), devboxes on with the default monthly limit and a fake provider
+// that orders nothing, runs the SQL in
 // WHATSNEW_SHOT_SEED if set (more throwaway rows for the page to show), then loads
 // WHATSNEW_SHOT_PAGE in headless Chromium (testdata/whatsnew_shot.py), types
 // WHATSNEW_SHOT_FILL in its first search box when set, clicks
@@ -47,7 +49,11 @@ func TestWhatsNewShot(t *testing.T) {
 	}
 
 	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SecretBox = testSecretBox(t) })
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.SecretBox = testSecretBox(t)
+		c.DevboxReconciler = &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, MonthlyBudgetUSD: devbox.DefaultMonthlyBudgetUSD}
+	})
 	rep := wfReport()
 	rep.Version = "v" // dbServer's, so no stale-client note crowds the demo
 	sendReport(t, h, rep)

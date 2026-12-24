@@ -1,0 +1,89 @@
+{{define "settings"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings · Intelligence</title>
+{{template "css"}}
+<script src="/settings.js" defer></script>
+<style>
+  #devboxes { scroll-margin-top: calc(var(--topbar-h) + .75rem); }
+  .limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: .9rem 2rem; }
+  .limit { min-width: 0; }
+  .limit h3 { margin: 0; }
+  .limit p { margin: .3rem 0; }
+  .limit-now { font-size: 13.5px; }
+  .limit-now b { font-size: 1.35rem; font-variant-numeric: tabular-nums; margin-right: .35rem; }
+  .limit-spent { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .limit-bar { display: block; height: 6px; max-width: 20rem; margin-top: .3rem; border-radius: 3px; background: var(--bg-muted); overflow: hidden; }
+  .limit-bar i { display: block; height: 100%; background: var(--accent); }
+  .limit-bar.near i { background: var(--orange); }
+  .limit-bar.full i { background: var(--red); }
+  .limit label { margin: .8rem 0 .25rem; }
+  .limit-entry { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+  .limit-entry input:not([type=checkbox]) { width: 8rem; font-variant-numeric: tabular-nums; }
+  .limit-confirm { margin-top: .7rem; padding: .7rem .9rem; border: 1px solid var(--red-line); background: var(--red-bg); border-radius: var(--radius); font-size: 13.5px; }
+  .limit-confirm[hidden] { display: none; }
+  .limit-confirm .form-actions { margin-top: .6rem; }
+  .limit-facts { margin: 1rem 0 0 1.1rem; padding: 0; font-size: 13px; color: var(--fg-2); }
+  .limit-facts li { margin: .25rem 0; }
+  .limit-changes { list-style: none; margin: .3rem 0 0; padding: 0; font-size: 13px; }
+  .limit-changes li { padding: .4rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .limit-changes li:first-child { border-top: 0; }
+</style>
+</head>
+<body>
+{{template "top" "/settings"}}
+<main class="container page mid" data-page="settings">
+<div class="page-head">
+  <div><h1>Settings</h1><p class="sub">Your own choices over the server's. Only you can change them, signed in here: bots, agents and hosts can only read them.</p></div>
+  <a class="btn sm" href="/account">Account</a>
+</div>
+
+<section class="card" id="devboxes">
+  <div class="card-head"><h2>Devboxes</h2><a class="meta" href="/hosts#devboxes">See them in Hosts</a></div>
+  <div class="card-body">
+  {{if .Configured}}
+    {{if .Reached}}<p class="banner" id="limit-reached">This month's spend ({{usd .Spent}}) has reached the monthly limit ({{usd .Monthly}}). No new devbox is proposed, approved or ordered until you raise it or the next month starts. Devboxes already running go on.</p>{{end}}
+    <div class="limits">
+    {{range .Limits}}<form class="limit" data-limit="{{.Name}}" novalidate>
+      <h3>{{.Title}}</h3>
+      <p class="limit-now"><b>{{usd .InForce}}</b> {{if .Saved}}your limit{{else}}the server's value{{end}}</p>
+      {{if .Spent}}<p class="limit-spent">This month: {{usd .Spent}} spent of {{usd .InForce}}<span class="limit-bar {{.SpentLevelCSS}}"><i style="width: {{.SpentPct}}%"></i></span></p>{{end}}
+      <p class="meta">{{.Help}}</p>
+      <label for="limit-{{.Name}}">Your limit <span class="meta">(dollars; empty for the server's {{usd .Server}})</span></label>
+      <div class="limit-entry">
+        <input id="limit-{{.Name}}" name="usd" inputmode="decimal" autocomplete="off" value="{{.Input}}" placeholder="{{printf "%.2f" .Server}}">
+        <button class="btn primary" type="submit">Save</button>
+        {{if .Saved}}<button class="btn" type="button" data-act="clear">Use the server's value ({{usd .Server}})</button>{{end}}
+      </div>
+      <div class="limit-confirm" role="alert" hidden>
+        <p data-confirm-text></p>
+        <div class="form-actions"><button class="btn danger" type="button" data-act="confirm">Yes, raise it</button>
+          <button class="btn" type="button" data-act="cancel">Keep {{usd .InForce}}</button></div>
+      </div>
+      <p class="progress" role="status"></p>
+    </form>
+    {{end}}</div>
+    <ul class="limit-facts">
+      <li>A change applies at once, to the next devbox proposed, approved or ordered.</li>
+      <li>Lowering a limit never stops a devbox that is already running: it keeps the limit it was ordered with. Below what this month has already cost, it only stops new ones.</li>
+      <li>Raising the monthly limit starts its 50%, 80% and 100% alerts again for the new amount.</li>
+    </ul>
+    <h3 id="limit-changes">Changes</h3>
+    {{if .Changes}}<ul class="limit-changes">{{range .Changes}}
+      <li><b>{{.Limit}}</b>: {{.Was}} → {{.Now}} <span class="meta">by {{.By}}, {{at .At "minute"}}</span></li>{{end}}
+    </ul>{{else}}<p class="meta">No changes yet.</p>{{end}}
+  {{else}}<p class="meta">This server has no devboxes, so there is no spend to limit.</p>{{end}}
+  </div>
+</section>
+
+<section class="card" id="pdw">
+  <div class="card-head"><h2>PDW</h2></div>
+  <div class="card-body"><p class="meta">How V2 workflows' runs reach PDW, including standing read-only access for all of them.</p>
+    <a class="btn" href="/settings/pdw">PDW settings</a></div>
+</section>
+</main>
+</body>
+</html>
+{{end}}
