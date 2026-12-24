@@ -404,8 +404,8 @@
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
-CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
-LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
+CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
+LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at, wp.id) k ON true
 LEFT JOIN LATERAL (
   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
   FROM workflow_prefills pf
@@ -1692,7 +1692,8 @@ WHERE t.id = '$ID' LIMIT 1`;
         facts.push(["Why", str(d.reason)]);
       if (op === "bot_update" && effects.length) {
         for (const ef of effects) {
-          facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + (longChange(ef)?.size ?? `${ef.old} → ${ef.new}`)]);
+          const change = longChange(ef)?.size ?? `${ef.old} → ${ef.new}`;
+          facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + change, change]);
         }
         if (isGroup)
           facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
@@ -2372,11 +2373,14 @@ WHERE t.id = '$ID' LIMIT 1`;
       }
     } else if (closedFacts.length) {
       const list = el("div", "card-facts");
-      for (const [label, value] of closedFacts) {
+      for (const [label, value, change] of closedFacts) {
         if (!value)
           continue;
         const row = el("div", "fact");
-        row.append(el("span", "fact-label", label), el("span", "fact-value", value));
+        const said = el("span", change ? "fact-value whole" : "fact-value", change ? value.slice(0, -change.length) : value);
+        if (change)
+          said.append(el("span", "fact-change", change));
+        row.append(el("span", "fact-label", label), said);
         list.append(row);
       }
       if (list.childElementCount)

@@ -1,7 +1,7 @@
 // What the Needs you list shows: what the server says waits on the reader (its needs_you view), and
 // the messages of theirs that were not sent, which only this browser knows of. No DOM.
 
-import type { NeedsYou, NeedsYouRow } from "../api/types.gen";
+import type { BotStreamPostRequest, NeedsYou, NeedsYouRow } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
 import type { OutMessage } from "./chatstate";
 
@@ -27,7 +27,7 @@ function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): 
     askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "", groupKey: "", groupCount: 1, botUpdate: null,
     text: `Not sent: “${words.length > 200 ? `${words.slice(0, 200).trimEnd()}…` : words}”`, action: "retry", revision: 0,
     askedAt: m.createdAt, older: now - Date.parse(m.createdAt) > OLDER_MS,
-    adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "", postId: "", postBotName: "", postText: "",
+    adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "", postId: "", postBotName: "", postText: "", postRequestId: "",
     lostFiles: m.lostFiles === true,
   };
 }
@@ -208,6 +208,22 @@ export function previewOf(kind: string, rows: unknown[][]): Preview | null {
 }
 
 const computer = (host: string): string => (host === "auto" ? "Whichever is free" : host || "The workflow's own");
+
+type RequestRef = Pick<BotStreamPostRequest, "kind" | "id">;
+
+/** holdsRequest says whether a row is the one of a request: its own, or that of the group of bot changes it is in. */
+export function holdsRequest(n: NeedsYouRow, r: RequestRef): boolean {
+  return n.kind === r.kind && (n.id === r.id || Boolean(n.botUpdate?.members.some((m) => m.proposalId === r.id)));
+}
+
+/** requestAlone is what a post's box says of the request it is about. A change to a bot is that bot's alone there, not
+ *  its group's, and is read and settled on its page: a word about one bot must not settle the others. */
+export function requestAlone<N extends NeedsYouRow>(n: N, r: RequestRef): N {
+  const member = n.botUpdate?.members.find((m) => m.proposalId === r.id);
+  if (!n.botUpdate || !member) return n;
+  const changes = n.botUpdate.changes.map((c) => c.effect || `${c.label}: ${c.old} → ${c.new}`).join(" ");
+  return { ...n, id: r.id, revision: member.revision, action: "review", text: `Change ${member.botName}: ${changes}`, groupKey: "", groupCount: 1, botUpdate: null };
+}
 
 /** cardURL is the page that shows all of an ask, and settles it. "" for one that has only its chat. */
 export function cardURL(n: Pick<Need, "kind" | "id">): string {

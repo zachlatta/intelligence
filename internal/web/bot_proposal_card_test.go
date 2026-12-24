@@ -129,7 +129,7 @@ func TestProposalAskerIsTheRunOfAnyOfItsAgents(t *testing.T) {
 	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, parent_id) VALUES ('host-1', 'child', 'ws-else', 'orch'), ('host-1', 'neighbour', 'ws-run', ''), ('host-1', 'other', 'ws-else', '')`)
 	asker := func(host, agent string) string {
 		t.Helper()
-		return needsValue[string](t, d, `SELECT asker_key FROM proposal_asker((SELECT account_id FROM workflow_runs WHERE id = $1), 'host:' || $2::text, $3, '', '', now())`, runID, host, agent)
+		return needsValue[string](t, d, `SELECT asker_key FROM proposal_asker((SELECT account_id FROM workflow_runs WHERE id = $1), 'host:' || $2::text, $3, '', '', now(), NULL)`, runID, host, agent)
 	}
 	for _, agent := range []string{"orch", "finder", "stepper", "child", "neighbour"} {
 		if got := asker("host-1", agent); got != "run:"+runID {

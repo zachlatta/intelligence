@@ -59,7 +59,7 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 	status := `SELECT (to_jsonb(s) - 'allow_emergency_notices')::text FROM bot_status s`
 	turns := `SELECT string_agg((to_jsonb(t) - '{topic_id,topic_due_at,emergency_notified}'::text[])::text, E'\n' ORDER BY created_at, id) FROM bot_turns t`
 	// without the columns that this migration, the posts and the bot proposal groups after it add at the end
-	needs := `SELECT string_agg((to_jsonb(n) - '{link,post_id,post_bot_id,post_bot_name,post_title,post_body,asker_kind,asker_verified,asker_run_id,asker_host,asker_claimed,reason,operation,group_key,group_count,group_ids}'::text[])::text, E'\n' ORDER BY id) FROM needs_you n`
+	needs := `SELECT string_agg((to_jsonb(n) - '{link,post_id,post_bot_id,post_bot_name,post_title,post_body,asker_kind,asker_verified,asker_run_id,asker_host,asker_claimed,reason,operation,group_key,group_count,group_ids,post_request_id}'::text[])::text, E'\n' ORDER BY id) FROM needs_you n`
 	was := map[string]string{status: one(status), turns: one(turns), needs: one(needs)}
 	cols := map[string][]string{"bot_status": columns("bot_status"), "needs_you": columns("needs_you")}
 

@@ -738,6 +738,9 @@ body.bots-next-body {
 #bots-next .ml-1 {
   margin-left: var(--spacing, 0.25rem);
 }
+#bots-next .ml-1\.5 {
+  margin-left: calc(var(--spacing, 0.25rem) * 1.5);
+}
 #bots-next .ml-2 {
   margin-left: calc(var(--spacing, 0.25rem) * 2);
 }
@@ -811,6 +814,10 @@ body.bots-next-body {
 #bots-next .size-4 {
   width: calc(var(--spacing, 0.25rem) * 4);
   height: calc(var(--spacing, 0.25rem) * 4);
+}
+#bots-next .size-5 {
+  width: calc(var(--spacing, 0.25rem) * 5);
+  height: calc(var(--spacing, 0.25rem) * 5);
 }
 #bots-next .size-6 {
   width: calc(var(--spacing, 0.25rem) * 6);
@@ -1146,6 +1153,9 @@ body.bots-next-body {
 #bots-next .overscroll-contain {
   overscroll-behavior: contain;
 }
+#bots-next .rounded {
+  border-radius: 0.25rem;
+}
 #bots-next .rounded-2xl {
   border-radius: var(--radius-2xl, 1rem);
 }
@@ -1392,6 +1402,9 @@ body.bots-next-body {
 #bots-next .pt-\[env\(safe-area-inset-top\,0px\)\] {
   padding-top: env(safe-area-inset-top,0px);
 }
+#bots-next .pr-2 {
+  padding-right: calc(var(--spacing, 0.25rem) * 2);
+}
 #bots-next .pr-3\.5 {
   padding-right: calc(var(--spacing, 0.25rem) * 3.5);
 }
@@ -1419,6 +1432,9 @@ body.bots-next-body {
 #bots-next .pb-\[calc\(1rem\+env\(safe-area-inset-bottom\,0px\)\)\] {
   padding-bottom: calc(1rem + env(safe-area-inset-bottom,0px));
 }
+#bots-next .pl-1 {
+  padding-left: var(--spacing, 0.25rem);
+}
 #bots-next .pl-2 {
   padding-left: calc(var(--spacing, 0.25rem) * 2);
 }
@@ -1439,6 +1455,9 @@ body.bots-next-body {
 }
 #bots-next .text-right {
   text-align: right;
+}
+#bots-next .align-middle {
+  vertical-align: middle;
 }
 #bots-next .font-mono {
   font-family: var(--mono);
@@ -1537,6 +1556,10 @@ body.bots-next-body {
   --tw-font-weight: var(--font-weight-semibold, 600);
   font-weight: var(--font-weight-semibold, 600);
 }
+#bots-next .tracking-wide {
+  --tw-tracking: var(--tracking-wide, 0.025em);
+  letter-spacing: var(--tracking-wide, 0.025em);
+}
 #bots-next .wrap-anywhere {
   overflow-wrap: anywhere;
 }
@@ -1582,6 +1605,9 @@ body.bots-next-body {
 #bots-next .text-white {
   color: #fff;
 }
+#bots-next .uppercase {
+  text-transform: uppercase;
+}
 #bots-next .tabular-nums {
   --tw-numeric-spacing: tabular-nums;
   font-variant-numeric: var(--tw-ordinal, ) var(--tw-slashed-zero, ) var(--tw-numeric-figure, ) var(--tw-numeric-spacing, ) var(--tw-numeric-fraction, );
@@ -1592,14 +1618,23 @@ body.bots-next-body {
 #bots-next .underline {
   text-decoration-line: underline;
 }
+#bots-next .decoration-line-strong {
+  text-decoration-color: var(--line-strong);
+}
 #bots-next .underline-offset-2 {
   text-underline-offset: 2px;
+}
+#bots-next .accent-accent {
+  accent-color: var(--accent);
 }
 #bots-next .opacity-0 {
   opacity: 0%;
 }
 #bots-next .opacity-60 {
   opacity: 60%;
+}
+#bots-next .opacity-70 {
+  opacity: 70%;
 }
 #bots-next .shadow-md {
   --tw-shadow: var(--shadow-md);
@@ -1699,6 +1734,9 @@ body.bots-next-body {
   }
   #bots-next .hover\:text-fg:hover {
     color: var(--fg);
+  }
+  #bots-next .hover\:text-link:hover {
+    color: var(--link);
   }
   #bots-next .hover\:text-muted:hover {
     color: var(--muted);
@@ -1959,6 +1997,10 @@ body.bots-next-body {
   syntax: "*";
   inherits: false;
 }
+@property --tw-tracking {
+  syntax: "*";
+  inherits: false;
+}
 @property --tw-ordinal {
   syntax: "*";
   inherits: false;
@@ -2106,6 +2148,7 @@ body.bots-next-body {
       --tw-border-style: solid;
       --tw-leading: initial;
       --tw-font-weight: initial;
+      --tw-tracking: initial;
       --tw-ordinal: initial;
       --tw-slashed-zero: initial;
       --tw-numeric-figure: initial;

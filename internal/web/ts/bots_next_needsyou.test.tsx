@@ -66,7 +66,7 @@ const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   fromPrimaryBot: false, link: "",
   postId: "",
   postBotName: "",
-  postText: "",
+  postText: "", postRequestId: "",
   ...over,
 });
 
@@ -323,6 +323,17 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
       performance.now = origNow;
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("a group that may wake the owner is marked Owner only and says what that means", () => {
+    const change = { key: "allowEmergencyNotices", label: "Emergency notices", effect: "Lets the bot send emergency notices, which sound an alarm on your phone day and night, even in quiet hours.", old: "false", new: "true", ownerOnly: true };
+    const members = [botMember("p1", "Fern"), botMember("p2", "Maple")];
+    renderNeeds([botRequest([change], members, { botUpdate: { ownerOnly: true, changes: [change], members } })]);
+    const card = container.querySelector('[data-need-id="p1"]')!;
+    expect(card.textContent).toContain("Change 2 botsOwner only");
+    expect(card.querySelector("[data-effect-sentence]")?.textContent).toBe(change.effect);
+    expect(card.querySelector("[data-effect-values]")?.textContent).toBe("Emergency notices: false → true");
+    expect(card.querySelector("button[data-approve]")).toBeNull();
   });
 
   const botMember = (proposalId: string, botName: string, over: Partial<NeedsYouBotMember> = {}): NeedsYouBotMember => ({

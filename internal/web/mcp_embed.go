@@ -469,7 +469,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				p.reason, pa.asker_kind, pa.asker_name, pa.asker_host,
 				CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END
 			FROM workflow_proposal_status p
-			CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+			CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
 			LEFT JOIN workflows w ON w.id = p.workflow_id
 			WHERE p.id = $1`, id).
 			Scan(&data.Operation, &data.Status, &data.StartedRunID,

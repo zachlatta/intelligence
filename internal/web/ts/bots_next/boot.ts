@@ -12,7 +12,7 @@ const NEED: Required<NeedsYouRow> = {
   kind: "", id: "", botId: "", threadId: "", asker: "", askerKind: "", askerVerified: false, askerRunId: "", askerHost: "", askerClaimed: "",
   reason: "", operation: "", groupKey: "", groupCount: 0, botUpdate: null, text: "", action: "", revision: 0, askedAt: "", older: false,
   adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "",
-  postId: "", postBotName: "", postText: "",
+  postId: "", postBotName: "", postText: "", postRequestId: "",
 };
 const PRESET: Required<BotsNextPreset> = { key: "", label: "", template: "", emoji: "", role: "" };
 const BOT: Required<BotRosterRow> = {

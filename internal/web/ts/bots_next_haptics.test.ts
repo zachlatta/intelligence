@@ -42,7 +42,7 @@ const bot = (slug: string, id = `bot-${slug}`): BotRosterRow => ({
 });
 
 const noAdvice = {
-  adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, link: "", postId: "", postBotName: "", postText: "",
+  adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, link: "", postId: "", postBotName: "", postText: "", postRequestId: "",
   askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "", groupKey: "", groupCount: 1, botUpdate: null,
 };
 

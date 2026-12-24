@@ -655,7 +655,8 @@ describe("in a page", () => {
     const id = (n: number): string => `11111111-1111-4111-8111-11111111111${n}`;
     const row = (n: number, action: string): NeedsYouRow => ({ kind: "proposal", id: id(n), botId: "chief", threadId: "", asker: "Chief", text: `Print sign ${n}`, action, revision: 1,
       askedAt: "2026-01-02T03:04:05Z", older: false, waiting: 0, link: "", adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false,
-      postId: `p${n}`, postBotName: "Chief", postText: "The old ones faded." });
+      postId: `p${n}`, postBotName: "Chief", postText: "The old ones faded.", postRequestId: id(n),
+      askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "run", groupKey: "", groupCount: 1, botUpdate: null });
     const about = (n: number): BotStreamPost => post(`p${n}`, { request: { kind: "proposal", id: id(n) } });
     const messages = [msg(3, { post: about(1) }), msg(4, { post: about(2) }), msg(5, { post: about(3) })];
     save(thread([3, 4, 5], { messages }));

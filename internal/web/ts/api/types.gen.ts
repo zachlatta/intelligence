@@ -656,6 +656,7 @@ export interface NeedsYouRow {
   postId: string;
   postBotName: string;
   postText: string;
+  postRequestId: string;
 }
 
 export interface NeedsYou {

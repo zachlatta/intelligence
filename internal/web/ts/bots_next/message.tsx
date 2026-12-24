@@ -8,7 +8,7 @@ import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
-import { cardURL, needKey } from "./needs";
+import { cardURL, holdsRequest, needKey, requestAlone } from "./needs";
 import { PostRequest } from "./needsyou";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
@@ -171,7 +171,7 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
   const link = "tap inline-flex items-center text-[13px] text-muted hover:text-fg hover:underline";
   const request = post.request;
   const asked = open || (post.status === "answered" && !chat.bot.archived); // it may wait on after a reply in words
-  const need = useApp((s) => (request && asked ? s.needs.items.find((n) => n.kind === request.kind && n.id === request.id && (open || n.postId === post.id)) : undefined));
+  const need = useApp((s) => (request && asked ? s.needs.items.find((n) => holdsRequest(n, request) && (open || n.postId === post.id || Boolean(n.postRequestId && n.postRequestId !== request.id))) : undefined));
   const key = need ? needKey(need) : "";
   const settled = useApp((s) => Boolean(s.settled[key]));
   const reply = (quiet: boolean, label: string): ReactNode => (
@@ -179,7 +179,7 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
   );
   const closed = (post.status === "withdrawn" && OUTCOMES[request?.outcome ?? ""]) || CLOSED[post.status];
   return (<>
-    {need && !settled && <PostRequest key={key} need={{ ...need, key, lostFiles: false }} saved={saved}>{open && reply(true, "Reply")}</PostRequest>}
+    {need && request && !settled && <PostRequest key={key} need={{ ...requestAlone(need, request), key, lostFiles: false }} saved={saved}>{open && reply(true, "Reply")}</PostRequest>}
     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
       {open && request && !need && <>
         <a data-review href={cardURL(request)} aria-label={`Open: ${post.title}`}

@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { BotRosterRow, BotStreamMessage, BotStreamPost, NeedsYouRow } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamMessage, BotStreamPost, NeedsYouBotMember, NeedsYouRow } from "./api/types.gen.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
 import { Row } from "./bots_next/message.tsx";
@@ -19,7 +19,8 @@ const need = (over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   kind: "proposal", id: ID, botId: "b1", threadId: "", asker: "Fern", text: "Start Example Task: Print the garden signs. Prompt: “Print them”", action: "decide",
   revision: 2, askedAt: new Date(Date.now() - 10 * 60_000).toISOString(), older: false, waiting: 0,
   adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false,
-  postId: "p1", postBotName: "Fern", postText: "May I print the signs? The old ones faded.", link: "", ...over,
+  postId: "p1", postBotName: "Fern", postText: "May I print the signs? The old ones faded.", postRequestId: ID, link: "",
+  askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "run", groupKey: "", groupCount: 1, botUpdate: null, ...over,
 });
 
 const post = (over: Partial<BotStreamPost> = {}): BotStreamPost => ({
@@ -125,6 +126,34 @@ describe("a decision about a request", () => {
     expect(container.querySelector("article [data-answer]")?.textContent).toBe("Reply");
   });
 
+  test("a post about a change to one bot of a group opens that bot's request, and starts or settles nothing here", () => {
+    const other = "22222222-2222-4222-8222-222222222222";
+    const member = (proposalId: string, botName: string): NeedsYouBotMember => ({ proposalId, revision: 3, botId: "", botSlug: botName.toLowerCase(), botName, avatar: botName[0]!, tone: 0,
+      summary: "Same words", reason: "", createdAt: "2026-01-02T03:04:05Z", adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: true });
+    const change = { key: "legacyPrompt", label: "Legacy prompt", effect: "Uses the new instructions.", old: "true", new: "false", ownerOnly: true };
+    // the row goes by another bot's request than the post's
+    const group = (over: Partial<NeedsYouRow> = {}): NeedsYouRow => need({ id: other, operation: "bot_update", action: "preview", groupKey: "k", groupCount: 2, text: "Change 2 bots",
+      botUpdate: { ownerOnly: true, changes: [change], members: [member(ID, "Maple"), member(other, "Clover")] }, ...over });
+    show([group({ waiting: 1 })], post());
+    expect(texts("[data-post-request]")).toEqual(["Open", "Reply"]);
+    expect(container.querySelector("[data-post-request] [data-ask]")?.textContent).toBe("Change Maple: Uses the new instructions.");
+    expect(container.querySelector("[data-post-request] [data-review]")?.getAttribute("href")).toBe(`/workflow-proposals/${ID}`);
+    // the group's card has the words, and says which bot they are about
+    expect(container.querySelectorAll("[data-need]").length).toBe(1);
+    expect(container.querySelector("[data-need] [data-post-words]")?.textContent).toBe("About Maple. May I print the signs? The old ones faded.");
+    expect(container.querySelector("[data-need] [data-more-waiting]")?.textContent).toBe("1 more waits");
+    expect(container.querySelector("[data-need] [data-advice-self]")).toBeNull(); // its words say more
+    // answered in words, its request still waits; the row now has the words of a post about the other bot
+    show([group({ postId: "p2", postRequestId: other })], post({ status: "answered", answerId: 9 }));
+    expect(texts("[data-post-request]")).toEqual(["Open"]);
+    // one bot alone needs no "About"
+    show([group({ id: ID, groupCount: 1, botUpdate: { ownerOnly: true, changes: [change], members: [member(ID, "Maple")] } })], post());
+    expect(container.querySelector("[data-need] [data-post-words]")?.textContent).toBe("May I print the signs? The old ones faded.");
+    expect(texts("[data-post-request]")).toEqual(["Open", "Reply"]);
+    show([group({ postText: "", postId: "", postBotName: "", postRequestId: "" })]);
+    expect(container.querySelector("[data-need] [data-advice-self]")).not.toBeNull();
+  });
+
   test("a closed post says what became of its request, and an answered one whose request waits keeps the buttons", () => {
     for (const [outcome, label] of [["approved", "Approved"], ["not_now", "Not now"], ["answered", "Answered"], ["withdrawn", "Withdrawn"], ["expired", "Expired"], ["stale", "Out of date"], ["canceled", "Canceled"]]) {
       show([], post({ status: "withdrawn", request: { kind: "proposal", id: ID, outcome: outcome! } }));
@@ -141,7 +170,7 @@ describe("a decision about a request", () => {
   });
 
   test("a decision about no request is as it was", () => {
-    show([need({ kind: "decision", id: "p1", action: "answer_post", postId: "", postBotName: "", postText: "" })], post({ request: undefined }));
+    show([need({ kind: "decision", id: "p1", action: "answer_post", postId: "", postBotName: "", postText: "", postRequestId: "" })], post({ request: undefined }));
     expect([...container.querySelectorAll("article button")].map((b) => b.textContent)).toEqual(["Answer", "Dismiss"]);
     expect(texts("[data-need]")).toEqual(["Answer", "Dismiss"]);
   });

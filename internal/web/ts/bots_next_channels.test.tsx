@@ -179,7 +179,7 @@ describe("the Channels view", () => {
   test("a topic that waits is counted beside Channels and opens from Needs you", async () => {
     const row = { kind: "topic", id: "t-1", botId: "id-alpha-bot", threadId: "", asker: "Alpha", text: "“Restart”: may I?", action: "review", revision: 0, askedAt: new Date().toISOString(), older: false,
       adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "/bots/channels/general/t-1",
-      askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "", groupKey: "", groupCount: 1, botUpdate: null, postId: "", postBotName: "", postText: "" } satisfies NeedsYouRow;
+      askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "", groupKey: "", groupCount: 1, botUpdate: null, postId: "", postBotName: "", postText: "", postRequestId: "" } satisfies NeedsYouRow;
     open("/bots", [row]);
     expect($("[data-view-count=channels]").textContent).toBe("1");
     const go = $("[data-need=topic] a") as HTMLAnchorElement;

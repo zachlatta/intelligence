@@ -11,10 +11,11 @@
 -- 4. proposal_asker(...) distinguishes server-verified askers (the bot, workflow run or titled
 --    session of the agent that filed) from claimed ones (a run named by run_id, or proposed_by:
 --    never shown as proof) and unknown askers (host + time only), and yields a canonical asker_key
---    for grouping. A claimed run never shares the run's own key.
+--    for grouping. A claimed run never shares the run's own key. A bot whose own decision post asks
+--    for the request (bot_owner_posts.request_id) is its asker, as in asking_bot.
 -- 5. bot_update_proposal_groups groups pending bot_update proposals of the same asker with
 --    identical changed settings and values, and needs_you collapses each group into one row and
---    one count.
+--    one count. The words a bot posted about any request of the group are that row's (post_*).
 
 ALTER TABLE workflow_proposals
     ADD COLUMN reason text NOT NULL DEFAULT '' CHECK (length(reason) <= 500);
@@ -39,7 +40,7 @@ WITH b AS (
 ), scalar_diffs AS (
     SELECT sk.k AS key,
            CASE
-               WHEN sk.k IN ('primary', 'deleted', 'preferModel', 'bgPreferModel', 'ownerMain') THEN
+               WHEN sk.k IN ('primary', 'deleted', 'preferModel', 'bgPreferModel', 'ownerMain', 'allowEmergencyNotices') THEN
                    to_jsonb(coalesce((b.j->>sk.k)::boolean, false))
                WHEN sk.k = 'legacyPrompt' THEN
                    CASE WHEN (b.j ? 'legacyPrompt') OR (p.j ? 'legacyPrompt')
@@ -57,7 +58,7 @@ WITH b AS (
                ELSE coalesce(b.j->sk.k, 'null'::jsonb)
            END AS old_val,
            CASE
-               WHEN sk.k IN ('primary', 'deleted', 'preferModel', 'bgPreferModel', 'ownerMain') THEN
+               WHEN sk.k IN ('primary', 'deleted', 'preferModel', 'bgPreferModel', 'ownerMain', 'allowEmergencyNotices') THEN
                    to_jsonb(coalesce((p.j->>sk.k)::boolean, false))
                WHEN sk.k = 'legacyPrompt' THEN
                    CASE WHEN (b.j ? 'legacyPrompt') OR (p.j ? 'legacyPrompt')
@@ -164,6 +165,7 @@ SELECT
         WHEN key = 'repoUrl' THEN 'Repository URL'
         WHEN key = 'notifyPolicy' THEN 'Notifications'
         WHEN key = 'quietHours' THEN 'Quiet hours'
+        WHEN key = 'allowEmergencyNotices' THEN 'Emergency notices'
         WHEN key = 'name' THEN 'Bot name'
         WHEN key = 'emoji' THEN 'Emoji'
         WHEN key = 'role' THEN 'Role'
@@ -236,6 +238,10 @@ SELECT
             CASE WHEN new_val IS NULL OR new_val = 'null'::jsonb OR new_val = '{}'::jsonb
                  THEN 'Removes quiet hours so notifications are no longer held overnight.'
                  ELSE 'Holds non-urgent notifications during quiet hours.' END
+        WHEN key = 'allowEmergencyNotices' THEN
+            CASE WHEN new_val = 'true'::jsonb
+                 THEN 'Lets the bot send emergency notices, which sound an alarm on your phone day and night, even in quiet hours.'
+                 ELSE 'Stops the bot from sending emergency notices, which sound an alarm on your phone day and night.' END
         WHEN key = 'name' THEN 'Renames how this bot appears across Intelligence.'
         WHEN key = 'emoji' THEN 'Changes this bot''s picture emoji.'
         WHEN key = 'role' THEN 'Changes the role description that tells the bot and you what it is responsible for.'
@@ -249,10 +255,12 @@ SELECT
     END AS effect,
     bot_setting_value_text(key, old_val) AS old_text,
     bot_setting_value_text(key, new_val) AS new_text,
-    (key = 'legacyPrompt') AS owner_only
+    -- What no agent approval token may approve (approveBotProposalWithAgentTokenTx): either way for the
+    -- prompt with your standing rules; for emergency notices, only allowing them. A token may take them away.
+    (key = 'legacyPrompt' OR (key = 'allowEmergencyNotices' AND coalesce(new_val = 'true'::jsonb, false))) AS owner_only
 $$;
 
-COMMENT ON FUNCTION bot_setting_effect(text, jsonb, jsonb) IS 'Server-authored plain-word sentence of effect and formatted values for one changed bot setting; unknown settings return an empty effect';
+COMMENT ON FUNCTION bot_setting_effect(text, jsonb, jsonb) IS 'Server-authored plain-word sentence of effect and formatted values for one changed bot setting, and whether only the owner may approve it (owner_only); unknown settings return an empty effect';
 
 -- Expand a bot_update_diff array into display-ready setting effect objects, hiding redundant
 -- modelGroupId/bgModelGroupId UUID rows when the human-readable group name also changed.
@@ -301,7 +309,8 @@ CREATE OR REPLACE FUNCTION proposal_asker(
     filed_by_agent text,
     proposed_by text,
     run_ref text,
-    asked_at timestamptz
+    asked_at timestamptz,
+    request uuid
 )
 RETURNS TABLE (
     asker_kind text,
@@ -350,8 +359,19 @@ WITH ctx AS MATERIALIZED (
      ORDER BY bt.created_at DESC
      LIMIT 1)
     UNION ALL
-    -- 2. Verified workflow run via server-observed X-Paseo-Agent-Id on the filing host.
-    (SELECT 2, 'run', coalesce(nullif(btrim(r.task_summary), ''), r.title), true, NULL::uuid, r.id,
+    -- 2. The bot whose own decision post asks for this request (bot_owner_posts), by the rules of
+    --    asking_bot with a request: not one that a known bot or agent filed, nor one it only advised on.
+    (SELECT 2, 'bot', b.name, true, b.id, NULL::uuid, 'bot:' || b.id::text
+     FROM ctx
+     JOIN bot_owner_posts o ON o.request_id = proposal_asker.request AND o.request_kind = 'proposal' AND o.account_id = proposal_asker.account
+     JOIN workflow_proposals p ON p.id = o.request_id
+     CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, nullif(ctx.host_name, ''), p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
+     JOIN bots b ON b.id = k.bot_id AND b.account_id = proposal_asker.account
+     WHERE k.bot_id = o.bot_id
+     LIMIT 1)
+    UNION ALL
+    -- 3. Verified workflow run via server-observed X-Paseo-Agent-Id on the filing host.
+    (SELECT 3, 'run', coalesce(nullif(btrim(r.task_summary), ''), r.title), true, NULL::uuid, r.id,
             'run:' || r.id::text
      FROM ctx
      JOIN filer_runs f ON true
@@ -359,30 +379,30 @@ WITH ctx AS MATERIALIZED (
      ORDER BY r.created_at DESC
      LIMIT 1)
     UNION ALL
-    -- 3. Host-reported Paseo agent session title for X-Paseo-Agent-Id on the filing host.
-    (SELECT 3, 'agent', btrim(a.title), true, NULL::uuid, NULL::uuid,
+    -- 4. Host-reported Paseo agent session title for X-Paseo-Agent-Id on the filing host.
+    (SELECT 4, 'agent', btrim(a.title), true, NULL::uuid, NULL::uuid,
             'agent:' || proposal_asker.proposer || ':' || ctx.agent_id
      FROM ctx
      JOIN agents a ON a.host = ctx.host_name AND a.id = ctx.agent_id
      WHERE ctx.host_name <> '' AND ctx.agent_id <> '' AND btrim(a.title) <> ''
      LIMIT 1)
     UNION ALL
-    -- 4. Workflow run in this account that the filer only names by run_id: anyone can write any
+    -- 5. Workflow run in this account that the filer only names by run_id: anyone can write any
     --    run's id, so it is a claim, on the run's own host too.
-    (SELECT 4, 'claimed', 'Run: ' || coalesce(nullif(btrim(r.task_summary), ''), r.title), false, NULL::uuid, r.id,
+    (SELECT 5, 'claimed', 'Run: ' || coalesce(nullif(btrim(r.task_summary), ''), r.title), false, NULL::uuid, r.id,
             'claimed-run:' || proposal_asker.proposer || ':' || ctx.agent_id || ':' || r.id::text
      FROM ctx
      JOIN workflow_runs r ON r.id = ctx.parsed_run_id AND r.account_id = proposal_asker.account
      LIMIT 1)
     UNION ALL
-    -- 5. Self-claimed name (proposed_by): never presented as proof.
-    (SELECT 5, 'claimed', ctx.claimed_name, false, NULL::uuid, NULL::uuid,
+    -- 6. Self-claimed name (proposed_by): never presented as proof.
+    (SELECT 6, 'claimed', ctx.claimed_name, false, NULL::uuid, NULL::uuid,
             'claimed:' || proposal_asker.proposer || ':' || ctx.agent_id || ':' || lower(ctx.claimed_name)
      FROM ctx
      WHERE ctx.claimed_name <> '')
     UNION ALL
-    -- 6. Unknown asker: host (or proposer) and time only.
-    (SELECT 6, 'unknown', '', false, NULL::uuid, NULL::uuid,
+    -- 7. Unknown asker: host (or proposer) and time only.
+    (SELECT 7, 'unknown', '', false, NULL::uuid, NULL::uuid,
             'unknown:' || proposal_asker.proposer || ':' || ctx.agent_id
      FROM ctx)
 )
@@ -392,7 +412,7 @@ ORDER BY c.prio
 LIMIT 1
 $$;
 
-COMMENT ON FUNCTION proposal_asker(bigint, text, text, text, text, timestamptz) IS 'Resolves who asked for a proposal: verified bot, workflow run, or host-reported agent session title of the agent that filed; otherwise claimed (a run it names by run_id, or proposed_by, never as proof) or unknown (host + time only), plus canonical asker_key for grouping';
+COMMENT ON FUNCTION proposal_asker(bigint, text, text, text, text, timestamptz, uuid) IS 'Resolves who asked for a proposal: verified bot (that filed it, or whose own decision post asks for it), workflow run, or host-reported agent session title of the agent that filed; otherwise claimed (a run it names by run_id, or proposed_by, never as proof) or unknown (host + time only), plus canonical asker_key for grouping';
 
 -- Append reason to workflow_proposal_status (preserving all existing columns in exact order).
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
@@ -472,8 +492,8 @@ WITH pending_updates AS (
     FROM workflow_proposals p
     JOIN workflow_proposal_status e ON e.id = p.id
     LEFT JOIN bots b ON b.id = p.bot_id
-    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
-    LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) kb ON true
+    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
+    LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) kb ON true
     CROSS JOIN LATERAL (SELECT bot_update_diff(p.before_state, p.proposed_state) AS val) diff
     LEFT JOIN LATERAL (
         SELECT pf.bot_name, pf.recommendation, pf.note, pf.revision, pf.updated_at, pf.about_self
@@ -513,8 +533,8 @@ SELECT u.group_key,
        u.asker_key,
        u.asking_bot_id,
        u.bot_changes,
-       bot_setting_effects(u.bot_changes) AS bot_effects,
-       EXISTS (SELECT 1 FROM jsonb_array_elements(u.bot_changes) elem WHERE elem->>'key' = 'legacyPrompt') AS owner_only,
+       fx.val AS bot_effects,
+       EXISTS (SELECT 1 FROM jsonb_array_elements(fx.val) e WHERE (e->>'ownerOnly')::boolean) AS owner_only,
        u.advice_bot_name,
        u.advice_verdict,
        u.advice_reason,
@@ -522,16 +542,18 @@ SELECT u.group_key,
        u.advice_at,
        u.advice_about_self,
        u.from_primary_bot
-FROM pending_updates u;
+FROM pending_updates u
+CROSS JOIN LATERAL (SELECT bot_setting_effects(u.bot_changes) AS val) fx;
 
 COMMENT ON VIEW bot_update_proposal_groups IS 'Pending bot_update proposals grouped by asker and identical changed settings/values, with server-authored plain-word effects and per-bot primary-bot advice';
 
--- Update needs_you: preserve all 21 existing columns in exact order, collapse equal pending
--- bot_update proposals into one row and one count, and append asker provenance, reason, operation,
--- and group metadata.
+-- needs_you, as 20261224T0853_bot_post_about_a_request has it, all its columns in their order, with
+-- equal pending bot_update proposals as one row and one count, and at its end who asks, why, and
+-- the group.
 CREATE OR REPLACE VIEW needs_you WITH (security_invoker = true) AS
 SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.detail, x.action, x.revision, x.asked_at,
-       x.asked_at < now() - interval '7 days' AS older,
+       -- one that a bot asks about now is no old one
+       greatest(x.asked_at, w.created_at) < now() - interval '7 days' AS older,
        coalesce(a.bot_name, '') AS advice_bot_name,
        coalesce(a.recommendation, '') AS advice_verdict,
        coalesce(a.note, '') AS advice_reason,
@@ -539,9 +561,17 @@ SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.de
        a.updated_at AS advice_at,
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = x.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot,
        coalesce(a.about_self, false) AS advice_about_self,
-       CASE WHEN x.kind = 'decision' THEN (SELECT count(*) FROM bot_owner_posts w WHERE w.bot_id = x.bot_id AND w.status = 'waiting')::int ELSE 0 END AS more_waiting,
+       -- a decision about a request has that one's row, and is not one that no row shows
+       (SELECT count(*) FROM bot_owner_posts m
+        WHERE m.bot_id = CASE WHEN x.kind = 'decision' THEN x.bot_id WHEN w.status = 'posted' THEN w.bot_id END
+          AND m.status = 'waiting' AND m.request_id IS NULL)::int AS more_waiting,
        CASE WHEN x.kind = 'topic' THEN coalesce((SELECT '/bots/channels/' || tc.slug || '/' || tt.id FROM comms_topics tt JOIN comms_channels tc ON tc.id = tt.channel_id
                                                  WHERE tt.id = x.id), '') ELSE '' END AS link,
+       w.id AS post_id,
+       w.bot_id AS post_bot_id,
+       coalesce(w.bot_name, '') AS post_bot_name,
+       coalesce(w.title, '') AS post_title,
+       coalesce(w.body, '') AS post_body,
        x.asker_kind,
        x.asker_verified,
        x.asker_run_id,
@@ -551,7 +581,8 @@ SELECT x.kind, x.id, x.account_id, x.bot_id, x.thread_id, x.asker, x.title, x.de
        x.operation,
        x.group_key,
        x.group_count,
-       x.group_ids
+       x.group_ids,
+       w.request_id AS post_request_id
 FROM (
     SELECT 'goal'::text AS kind,
            g.id,
@@ -577,8 +608,14 @@ FROM (
     FROM bot_goals g
     JOIN bots b ON b.id = g.bot_id
     WHERE g.status = 'needs_input' AND b.deleted_at IS NULL
+      -- with the switch on its question is a decision, below, or waits behind one
       AND NOT (b.owner_main AND EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.goal_id = g.id AND o.reason = 'decision' AND o.status IN ('waiting', 'posted')))
+      -- nor is it one while the goal is told that the request it asked about was settled
+      AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.goal_id = g.id AND o.reason = 'decision' AND o.request_outcome <> '' AND o.closed_at > now() - interval '1 hour'
+                      AND NOT EXISTS (SELECT 1 FROM bot_owner_posts l WHERE l.goal_id = g.id AND l.reason = 'decision' AND l.created_at > o.created_at))
     UNION ALL
+    -- The decision open in the main chat, a goal's or not; those behind it are its more_waiting. One about
+    -- a request that waits by itself is that request's row, below.
     SELECT 'decision',
            o.id,
            o.account_id,
@@ -590,7 +627,7 @@ FROM (
            'answer_post',
            0,
            coalesce(o.posted_at, o.created_at),
-           'bot'::text,
+           'bot',
            true,
            NULL::uuid,
            ''::text,
@@ -602,9 +639,10 @@ FROM (
            ARRAY[o.id]::uuid[]
     FROM bot_owner_posts o
     JOIN bots b ON b.id = o.bot_id
-    WHERE o.reason = 'decision' AND o.status = 'posted' AND b.owner_main AND b.deleted_at IS NULL
+    WHERE o.reason = 'decision' AND o.status = 'posted' AND o.request_id IS NULL AND b.owner_main AND b.deleted_at IS NULL
     UNION ALL
-    -- Non-bot_update pending proposals: one row each, with verified vs claimed asker provenance.
+    -- A plain run is settled on the row. One with secret slots or on a burst devbox, which its page
+    -- warns of, and a change to a workflow, or a bot made or archived, are not.
     SELECT 'proposal',
            p.id,
            p.account_id,
@@ -613,6 +651,7 @@ FROM (
            coalesce(
                CASE WHEN pa.asker_verified AND pa.asker_name <> '' THEN pa.asker_name END,
                (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
+               -- a name, not an id or a path that the asker identified itself with
                substring(btrim(p.proposed_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
                'An agent'),
            CASE p.operation
@@ -644,8 +683,8 @@ FROM (
            ARRAY[p.id]::uuid[]
     FROM workflow_proposals p
     JOIN workflow_proposal_status e ON e.id = p.id
-    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
-    LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
+    CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
+    LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k ON true
     WHERE p.status = 'pending' AND p.operation <> 'bot_update' AND e.effective_status = 'pending'
     UNION ALL
     -- Pending bot_update proposals: one row per (account_id, asker_key, identical bot_update_diff).
@@ -687,6 +726,7 @@ FROM (
     FROM bot_update_proposal_groups g
     WHERE g.proposal_id = g.group_lead_id
     UNION ALL
+    -- A permission is settled on the row only when it is to answer one run for at most a day.
     SELECT 'permission',
            t.id,
            t.account_id,
@@ -739,7 +779,7 @@ FROM (
            1,
            ARRAY[t.id]::uuid[]
     FROM agent_approval_tokens t
-    LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
+    LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at, t.id) k ON true
     WHERE t.status = 'pending' AND t.request_expires_at > now()
     UNION ALL
     SELECT 'run',
@@ -760,7 +800,7 @@ FROM (
                 THEN 'review' ELSE 'answer' END,
            0,
            w.waited_since,
-           'run'::text,
+           'run',
            true,
            r.id,
            r.host,
@@ -770,12 +810,30 @@ FROM (
            ''::text,
            1,
            ARRAY[r.id]::uuid[]
-    FROM workflow_runs r
-    JOIN workflow_run_wait_status w ON w.run_id = r.id
+    FROM (
+        SELECT s.run_id, s.owner_bot_id, s.owner_bot_slug, s.bot_name, s.waited_since
+        FROM workflow_run_wait_status s
+        WHERE s.needs_owner
+        UNION ALL
+        -- or its bot, or another, brought its sign-off to the owner. By id: every run there ever was has
+        -- a wait status.
+        SELECT s.run_id, s.owner_bot_id, s.owner_bot_slug, s.bot_name, s.waited_since
+        FROM workflow_run_wait_status s
+        WHERE s.needs_owner IS NOT TRUE
+          AND s.run_id = ANY (ARRAY(
+              SELECT o.request_id FROM bot_owner_posts o JOIN bots b ON b.id = o.bot_id
+              WHERE o.request_kind = 'run' AND o.reason = 'decision' AND o.status IN ('waiting', 'posted')
+                AND b.owner_main AND b.deleted_at IS NULL AND owner_request_outcome('run', o.request_id, o.request_ask_id) = ''))
+    ) w
+    JOIN workflow_runs r ON r.id = w.run_id
     JOIN workflows f ON f.id = r.workflow_id
     LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-    WHERE r.status IN ('waiting', 'parked_signoff') AND w.needs_owner
+    WHERE r.status IN ('waiting', 'parked_signoff')
     UNION ALL
+    -- A chat turn that failed with a message of the owner's unanswered, until they write to its bot
+    -- again in any thread or say Never mind. In its own thread a message from before it failed counts
+    -- too: the turn that takes it on is given the unanswered one as well. An answer to a goal that
+    -- waits for another has no turn yet.
     SELECT 'failed',
            t.id,
            t.account_id,
@@ -787,7 +845,7 @@ FROM (
            'retry',
            0,
            coalesce(t.finished_at, t.created_at),
-           'bot'::text,
+           'bot',
            true,
            NULL::uuid,
            t.host,
@@ -838,6 +896,7 @@ FROM (
     ) k ON true
     WHERE t.status = 'waiting_owner'
 ) x
+-- the primary bot's advice on a request, as 20261223T1236_request_advice gives it
 LEFT JOIN LATERAL (
     SELECT pf.bot_name, pf.recommendation, pf.note, pf.revision, pf.updated_at, pf.about_self
     FROM workflow_prefills pf
@@ -848,9 +907,23 @@ LEFT JOIN LATERAL (
            OR (x.kind = 'permission' AND pf.token_id = x.id AND pf.revision = 0))
     ORDER BY pf.created_at DESC, pf.id DESC
     LIMIT 1
-) a ON true;
+) a ON true
+-- the newest decision a bot posted about the request: its words are why. One it took back says nothing
+-- more, nor does one about an earlier ask of a run. Of a group it can be about any of the requests
+-- (post_request_id), and the one that is open goes before those that wait behind it.
+LEFT JOIN LATERAL (
+    SELECT o.id, o.bot_id, o.status, o.title, o.body, o.created_at, o.request_id, b.name AS bot_name
+    FROM bot_owner_posts o
+    JOIN bots b ON b.id = o.bot_id AND b.deleted_at IS NULL
+    WHERE x.kind IN ('proposal', 'permission', 'run')
+      AND o.request_id = ANY (x.group_ids) AND o.request_kind = x.kind AND o.reason = 'decision'
+      AND (o.status <> 'withdrawn' OR o.request_outcome <> '')
+      AND (x.kind <> 'run' OR NOT EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = x.id AND e.kind = 'ask' AND e.id > o.request_ask_id))
+    ORDER BY (x.group_count > 1 AND o.status = 'posted') DESC, o.created_at DESC, o.id
+    LIMIT 1
+) w ON true;
 
-COMMENT ON VIEW needs_you IS 'One row for each thing that waits on the owner: a bot''s goal that asks (goal), the decision open in a bot''s main chat (decision; bots.owner_main), a pending proposal (proposal; equal pending bot_update proposals of the same asker collapse into one row and one count), a request for an agent approval token (permission), a workflow run that waits for their answer (run; workflow_run_wait_status.needs_owner), a message of theirs that a bot failed to answer (failed, its turn) and a topic in Channels that waits on them (topic). The Bots page''s Needs you list and the menu''s badge read it';
+COMMENT ON VIEW needs_you IS 'One row for each thing that waits on the owner: a bot''s goal that asks (goal), the decision open in a bot''s main chat (decision; bots.owner_main), a pending proposal (proposal; equal pending bot_update proposals of the same asker are one row and one count) or request for an agent approval token (permission), a workflow run that waits for their answer (run; workflow_run_wait_status.needs_owner, or a bot''s decision about its sign-off), a message of theirs that a bot failed to answer (failed, its turn) and a topic in Channels that waits on them (topic). A decision about a proposal, permission or sign-off has no row of its own: that one''s has its words (post_*). The Bots page''s Needs you list and the menu''s badge read it';
 COMMENT ON COLUMN needs_you.asker_kind IS 'How the server knows the asker: bot, run, agent (verified), claimed (a run named by run_id, or proposed_by; never proof), or unknown';
 COMMENT ON COLUMN needs_you.asker_verified IS 'True when the server verified the asker (bot turn, run, or host-reported agent session); false for claimed or unknown';
 COMMENT ON COLUMN needs_you.asker_run_id IS 'Workflow run UUID when the asker is a run, or only claims to be one (asker_kind claimed); NULL otherwise';
@@ -861,3 +934,5 @@ COMMENT ON COLUMN needs_you.operation IS 'Proposal operation when kind = proposa
 COMMENT ON COLUMN needs_you.group_key IS 'Grouping key for pending bot_update proposals of the same asker and identical changes; empty otherwise';
 COMMENT ON COLUMN needs_you.group_count IS 'Number of pending proposals represented by this row (1 for ungrouped rows)';
 COMMENT ON COLUMN needs_you.group_ids IS 'Pending proposal IDs in this group (or single row ID for ungrouped rows)';
+COMMENT ON COLUMN needs_you.post_id IS 'bot_owner_posts.id of the newest decision a bot posted about this proposal, permission or run, or in a group about any of its proposals, the open one first; NULL when none';
+COMMENT ON COLUMN needs_you.post_request_id IS 'The proposal, permission or run that the post is about: in a group, which of group_ids; NULL when none';

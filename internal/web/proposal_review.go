@@ -463,7 +463,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  FROM (SELECT * FROM workflow_proposal_status s
    WHERE ($1='' OR s.id::text=$1) AND ($2='' OR s.workflow_id::text=$2)
    ORDER BY (s.effective_status='pending') DESC,s.created_at DESC,s.id LIMIT 200) p
- CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+ CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
  LEFT JOIN bot_update_proposal_groups bg ON p.operation = 'bot_update' AND p.effective_status = 'pending' AND bg.proposal_id = p.id
  LEFT JOIN LATERAL (
    SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self

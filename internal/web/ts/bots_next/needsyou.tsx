@@ -211,7 +211,10 @@ function PostWords({ need: n }: { need: Need }): ReactNode {
   const [el, setEl] = useState<HTMLElement | null>(null);
   const [all, setAll] = useState(false);
   const cut = useCut(el, n.postText);
-  const words = <>{n.postBotName !== n.asker && <strong className="font-semibold text-fg">{n.postBotName}: </strong>}{n.postText}</>;
+  // on a card for several bots its words may be about only one
+  const members = n.botUpdate?.members ?? [];
+  const about = members.length > 1 && members.find((m) => m.proposalId === n.postRequestId)?.botName;
+  const words = <>{about && <span data-post-about>About {about}. </span>}{n.postBotName !== n.asker && <strong className="font-semibold text-fg">{n.postBotName}: </strong>}{n.postText}</>;
   const look = "border-0 border-l-2 border-solid border-line-strong pl-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere";
   return (
     <div data-post-words className="min-w-0">
@@ -321,6 +324,11 @@ function AskerHeader({ need: n, wait }: { need: Need; wait: { short: string; lon
       {sub}
     </div>
   );
+}
+
+/** MoreWaiting is how many more decisions of the bot wait behind this one. */
+function MoreWaiting({ count }: { count: number }): ReactNode {
+  return <span data-more-waiting className="text-[12.5px] text-muted">{count} more {count === 1 ? "waits" : "wait"}</span>;
 }
 
 /** Settling is what decides a proposal or permission, or where that is done: on its row, and on a post about it. */
@@ -479,7 +487,8 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
 }): ReactNode {
   const engine = useEngine();
   const { opened, busy, setOpened, setBusy } = use;
-  const members = update.members;
+  // a bot's own words about its request say more than that it is its own
+  const members = useMemo(() => (n.postText ? update.members.map((m) => ({ ...m, fromPrimaryBot: false })) : update.members), [update.members, n.postText]);
   const isGroup = members.length > 1;
   // Snapshot of the exact members when opened so newly arriving proposals are never silently approved with this card.
   const [snapshot, setSnapshot] = useState<NeedsYouBotMember[] | null>(null);
@@ -567,6 +576,8 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
           <span>{isGroup ? `Change ${activeMembers.length} bots` : `Change ${activeMembers[0]?.botName || "a bot"}`}</span>
           {update.ownerOnly && <span className="rounded-full bg-bg px-2 py-0.5 text-[11px] font-semibold text-fg-2 border border-solid border-line">Owner only</span>}
         </div>
+        {n.postText && <PostWords need={n} />}
+        {n.waiting > 0 && <MoreWaiting count={n.waiting} />}
         <GroupReasons members={activeMembers} opened={opened} />
         <ChangeEffectList changes={update.changes} long={long} opened={opened} />
         {!opened && (
@@ -742,7 +753,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   };
   const card = cardURL(n);
   const chat = n.link ? parseRoute(new URL(n.link, location.origin)) : bot && { bot: Engine.refOf(bot), thread: n.threadId === bot.defaultThreadId ? "" : n.threadId };
-  const more = n.waiting > 0 && <span data-more-waiting className="text-[12.5px] text-muted">{n.waiting} more {n.waiting === 1 ? "waits" : "wait"}</span>;
+  const more = n.waiting > 0 && <MoreWaiting count={n.waiting} />;
   const what = (
     <>
       <span className="flex items-center gap-2">

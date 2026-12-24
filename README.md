@@ -2571,9 +2571,10 @@ them when it knows neither who asks nor why.
 
 Who asked is what the server can check (`proposal_asker`, a SQL function): the bot, the workflow run
 or the titled agent session of the agent that filed (`X-Paseo-Agent-Id`, which the CLI sends, on the
-host whose key filed it). `runId` and `proposedBy` are only the filer's word, since any agent can write any run's
-id: without such an agent, the run or name they give is shown as **claimed**, on the run's own
-host too, and with neither the card says that the asker did not say who it is, with the host and time.
+host whose key filed it), or, when no known bot or agent filed it, the bot whose own decision post asks
+for it (`bot_owner_posts.request_id`, by the rules of `asking_bot`). `runId` and `proposedBy` are only
+the filer's word, since any agent can write any run's id: without such an agent, the run or name they
+give is shown as **claimed**, on the run's own host too, and with neither the card says that the asker did not say who it is, with the host and time.
 A run of the account named by `runId` that answered in an email thread gives the approved run that
 thread to reply in when it lands (Request and answer tracking, below).
 Optional `replacesId` atomically withdraws that host's earlier pending, unexpired proposal with
@@ -6326,8 +6327,12 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   **Read**; one too large to show there has no Approve, only its page. Each bot has a tick: **Approve**
   and **Not now** decide exactly the ticked bots at the revisions shown, a bot left out stays open as
   its own request, one that came in or changed after the card was opened is not decided with it, and
-  each bot succeeds, fails and is undone alone. A `legacyPrompt` change is **Owner only**, and so is a
-  group with one. In another app's chat the card's Approve is for its one bot, and it says so.
+  each bot succeeds, fails and is undone alone. A `legacyPrompt` change and one that allows emergency
+  notices (`allowEmergencyNotices`) are **Owner only** (`bot_setting_effect.owner_only`), and so is a
+  group with one; taking emergency notices away is not. Where a bot's decision is about one request of a
+  group, the group's row has its words and says which bot they are about (`needs_you.post_request_id`);
+  the post in the chat opens that one request on its page. In another app's chat the card's Approve is
+  for its one bot, and it says so.
 - **Askers hear the decision** (`internal/workflow/askers.go`), so the owner need not write "Done". A
   goal's answer, a run's input and a sign-off always went to the one that asked. When the owner
   decides a proposal or a permission, or another bot or agent decides a proposal with its session or

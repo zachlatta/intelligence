@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { installDom, loadTSModule, type DomEnv } from "./testutil/dom.ts";
 
 // These tests run mcp_app.ts (the ui://intelligence/review MCP App) against a fake MCP Apps host:
@@ -1373,6 +1374,21 @@ describe("mcp review app", () => {
       await settle();
       expect(sent[1]).toEqual(["intelligence/undo-proposal", { id: PROPOSAL }]);
       expect(statuses()[0]).toBe("Fern: Undone");
+    });
+
+    test("the closed card never cuts a setting's old and new value", async () => {
+      const turns = { key: "maxTurns", label: "Turns at once", effect: "", old: "1 (default)", new: "3", ownerOnly: false };
+      await show(() => request({ bot_effects: [legacy, turns] }));
+      const values = [...document.querySelectorAll(".card-facts .fact")].map((f) => [f.querySelector(".fact-label")?.textContent, f.querySelector(".fact-value")]) as Array<[string, HTMLElement]>;
+      expect(values.map(([label, v]) => [label, v.textContent, v.classList.contains("whole"), v.querySelector(".fact-change")?.textContent])).toEqual([
+        ["Why", "Owner asked", false, undefined],
+        ["Legacy prompt", "Uses the new instructions. true → false", true, "true → false"],
+        ["Turns at once", "1 (default) → 3", true, "1 (default) → 3"],
+      ]);
+      // what is not cut has no line limit in the style sheet, which the two-line one would otherwise put back
+      const css = readFileSync(new URL("../mcpapp/review.html", import.meta.url), "utf8");
+      expect(css.indexOf(".fact-value.whole { display: block; overflow: visible; }")).toBeGreaterThan(css.indexOf(".fact-value { "));
+      expect(document.querySelector('[data-action="group-approve"]')).toBeNull(); // still read first
     });
 
     test("when every bot fails, the card can be read and decided again as it is now", async () => {

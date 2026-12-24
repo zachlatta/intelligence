@@ -401,8 +401,8 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
-CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
-LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
+CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
+LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at, wp.id) k ON true
 LEFT JOIN LATERAL (
   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
   FROM workflow_prefills pf
@@ -1388,10 +1388,13 @@ function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text:
   return risks;
 }
 
+/** Fact is a line of the card. change is the end of its value that is never cut: a setting's old and new value. */
+type Fact = [label: string, value: string, change?: string];
+
 interface CompactSummary {
   sentence: string;
-  facts: Array<[string, string]>; // all facts that matter for the decision
-  closedFacts: Array<[string, string]>; // shown when closed (at most 3)
+  facts: Fact[]; // all facts that matter for the decision
+  closedFacts: Fact[]; // shown when closed (at most 3)
   hasFoldedSubstance: boolean; // true when anything Approve allows is omitted or folded until Read
   subject: string;
 }
@@ -1638,13 +1641,14 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
         sentence = `${asker.label} wants to ${actionText}.`;
       }
     }
-    const facts: Array<[string, string]> = [];
+    const facts: Fact[] = [];
     const whys = groupWhys(members);
     if (whys) facts.push(["Why", whys.map(([bots, why]) => `${bots}: ${why}`).join(" · ")]);
     else if (str(d.reason)) facts.push(["Why", str(d.reason)]);
     if (op === "bot_update" && effects.length) {
       for (const ef of effects) {
-        facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + (longChange(ef)?.size ?? `${ef.old} → ${ef.new}`)]);
+        const change = longChange(ef)?.size ?? `${ef.old} → ${ef.new}`;
+        facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + change, change]);
       }
       if (isGroup) facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
       const said = botSummaries(members).map((w) => (w.bots ? w.bots + ": " : "") + w.text).join(" · ") || summary;
@@ -1709,7 +1713,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   };
 }
 
-function buildWholeBox(t: Target, d: Row, s: Row, facts: Array<[string, string]>): { box: HTMLElement; tooLarge: boolean } {
+function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLElement; tooLarge: boolean } {
   const box = el("div", "whole-box");
   box.dataset.whole = "";
   const op = str(d.operation) || str(state.args.operation);
@@ -2288,10 +2292,12 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     }
   } else if (closedFacts.length) {
     const list = el("div", "card-facts");
-    for (const [label, value] of closedFacts) {
+    for (const [label, value, change] of closedFacts) {
       if (!value) continue;
       const row = el("div", "fact");
-      row.append(el("span", "fact-label", label), el("span", "fact-value", value));
+      const said = el("span", change ? "fact-value whole" : "fact-value", change ? value.slice(0, -change.length) : value);
+      if (change) said.append(el("span", "fact-change", change));
+      row.append(el("span", "fact-label", label), said);
       list.append(row);
     }
     if (list.childElementCount) card.append(list);
