@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -674,7 +675,10 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 			return err
 		}
 		out, err = loadBot(ctx, tx, account, id, false)
-		return err
+		if err != nil {
+			return err
+		}
+		return auditBot(ctx, tx, "bot.create", nil, out, now)
 	})
 	return out, err
 }
@@ -713,6 +717,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if err != nil {
 			return err
 		}
+		before := b
 		var quiet QuietHours
 		_ = json.Unmarshal(b.QuietHours, &quiet)
 		set := func(dst *string, v *string) {
@@ -798,7 +803,10 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 			return err
 		}
 		out, err = loadBot(ctx, tx, account, b.ID, false)
-		return err
+		if err != nil {
+			return err
+		}
+		return auditBot(ctx, tx, "bot.update", &before, out, s.now())
 	})
 	return out, err
 }
@@ -819,6 +827,22 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 	})
 }
 
+// auditBot records action on after, with what changed since before (nil: a new bot). Its role,
+// files and instructions are named, never copied.
+func auditBot(ctx context.Context, tx pgx.Tx, action string, before *Bot, after Bot, now time.Time) error {
+	state := func(b Bot) map[string]any {
+		return map[string]any{"name": b.Name, "status": b.Status, "runtime": b.Runtime, "host": b.Host, "primary": b.Primary, "model": b.Model}
+	}
+	summary := map[string]any{"slug": after.Slug, "name": after.Name, "after": state(after)}
+	if before != nil {
+		summary["before"] = state(*before)
+		summary["changed_fields"] = audit.ChangedFields(*before, after, "updatedAt")
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(after.Account), Action: action, ObjectType: "bot", ObjectID: after.ID, Summary: summary,
+	})
+}
+
 // demoteOtherPrimary makes the account's live primary bot other than keepID not primary, in tx,
 // and publishes the change; it answers that bot's id, or "" when there was none.
 func demoteOtherPrimary(ctx context.Context, tx pgx.Tx, account int64, keepID string, now time.Time) (string, error) {
@@ -830,6 +854,15 @@ func demoteOtherPrimary(ctx context.Context, tx pgx.Tx, account int64, keepID st
 		return "", nil
 	}
 	if err != nil {
+		return "", err
+	}
+	demoted, err := loadBot(ctx, tx, account, prevID, false)
+	if err != nil {
+		return "", err
+	}
+	was := demoted
+	was.Primary = true
+	if err := auditBot(ctx, tx, "bot.update", &was, demoted, now); err != nil {
 		return "", err
 	}
 	return prevID, publish(ctx, tx, account, prevID)

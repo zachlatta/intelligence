@@ -293,8 +293,7 @@ func truncate(s string, n int) string {
 // ended (as status) without answering it; such a run is unanswered again (workflow_runs_unanswered).
 func (e *Engine) noteUnansweredSteers(ctx context.Context, tx pgx.Tx, r run, status string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text)
-		SELECT st.id, st.account_id, $2, 'steer_unanswered', w.step, $3
-		FROM workflow_run_answer_status st JOIN workflow_runs w ON w.id = st.id
+		SELECT st.id, st.account_id, $2, 'steer_unanswered', w.step, $3 FROM workflow_run_answer_status st JOIN workflow_runs w ON w.id = st.id
 		WHERE st.resolution = 'steered' AND st.steered_to = $1 AND st.answered_at IS NULL AND st.answer_expected
 		AND NOT EXISTS (SELECT 1 FROM workflow_run_answer_resolutions s WHERE s.run_id = $1 AND s.kind = 'steered')`,
 		r.ID, e.Now(), "Run "+r.ID+", which this run steered into, ended ("+status+") without a checked answer to this request: it is unanswered again.")

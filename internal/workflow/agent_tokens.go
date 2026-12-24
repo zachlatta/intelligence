@@ -439,7 +439,12 @@ func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, age
 			RETURNING `+agentTokenColumns,
 			account, host, agentID, reason, shape.scope, shape.value, shape.actions, ttl, hashSecret(secret), now, now.Add(AgentTokenRequestTTL),
 			shape.workflows, shape.launchRepos))
-		return err
+		if err != nil {
+			return err
+		}
+		return auditAgentToken(ctx, tx, out, "agent_token.request", now, map[string]any{
+			"scope": out.RequestedScope, "actions": out.RequestedActions, "ttl_seconds": out.RequestedTTLSeconds,
+		})
 	})
 	if err != nil {
 		return AgentToken{}, "", err
@@ -525,7 +530,12 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 			}
 		}
 		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInBrowser)
-		return err
+		if err != nil {
+			return err
+		}
+		return auditAgentToken(ctx, tx, out, "agent_token.approve", now, map[string]any{
+			"scope": out.Scope, "actions": out.Actions, "ttl_seconds": out.TTLSeconds,
+		})
 	})
 	if err == nil {
 		e.afterCommit(ctx, e.TellAskersBestEffort)
@@ -560,9 +570,11 @@ func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note
 		if err := pendingAgentToken(t, now); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4, decision_note = $5,
-			decided_via = $6 WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note, AgentTokenDecidedInBrowser)
-		return err
+		if _, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4, decision_note = $5,
+			decided_via = $6 WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note, AgentTokenDecidedInBrowser); err != nil {
+			return err
+		}
+		return auditAgentToken(ctx, tx, t, "agent_token.deny", now, map[string]any{"scope": t.RequestedScope})
 	})
 	if err == nil {
 		e.afterCommit(ctx, e.TellAskersBestEffort)
@@ -590,6 +602,9 @@ func (e *Engine) RevokeAgentToken(ctx context.Context, account int64, id, by, re
 		}
 		if _, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = $5
 			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, reason); err != nil {
+			return err
+		}
+		if err := auditAgentToken(ctx, tx, t, "agent_token.revoke", now, map[string]any{"scope": t.Scope}); err != nil {
 			return err
 		}
 		if t.BotID != "" {
@@ -639,7 +654,10 @@ func (e *Engine) ClaimAgentToken(ctx context.Context, account int64, host, id, s
 		}
 		out, err = scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens SET claimed_at = $2, token_hash = $3, token_prefix = $4
 			WHERE id = $1 RETURNING `+agentTokenColumns, t.ID, now, hashSecret(token), token[:len(AgentTokenPrefix)+6]))
-		return err
+		if err != nil {
+			return err
+		}
+		return auditAgentToken(ctx, tx, out, "agent_token.claim", now, map[string]any{"token_prefix": out.TokenPrefix, "scope": out.Scope})
 	})
 	if err != nil {
 		return AgentToken{}, "", err

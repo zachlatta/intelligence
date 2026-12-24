@@ -193,13 +193,67 @@ The hierarchy is hosts > workspaces > agents:
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
-  of each cookie's token), `host_keys` (each host's account and a hash of its key),
+  of each cookie's token, plus non-secret `id` UUID and `client_ip` for audit trails and session
+  revocation via `DELETE /api/sessions/{id}`), `host_keys` (each host's account and a hash of its key),
   `sql_read_tokens` (narrow read-only SQL tokens `isql_` accepted only on `/api/sql`, executing
   through the account's own read-only Postgres role with RLS enforced and writes refused: name,
   prefix, SHA-256 hash, creation, expiry, last-used and revocation times; the view
   `sql_read_token_status` omits the hash and adds `active`; managed on **Account -> Read-only SQL
   tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`) and
   `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
+- `audit_events` and the unified view `audit_log`: append-only audit trail answering "who did this,
+  when, and from where?" across the whole account without touching secrets, tokens, passwords, key
+  hashes, message text or file contents. `audit_events` records state changes not already covered by
+  domain trails (hosts, host keys, browser sign-in/sign-out/failed sign-in/session revocation, agent
+  tokens, connected devices, account and settings changes, bots and routines, workflows and
+  schedules, broker lease hosts, spending limits, and server cleanups) in the **same transaction** as
+  the change, so a change that cannot be recorded does not happen: who (`actor_kind`, `actor_id`; a
+  browser's session, device and address), what (`action`, `object_type`, `object_id`), names and
+  metadata before and after (`summary`; a field that can hold a secret or text is only named, in
+  `changed_fields`) and how much was deleted (`deleted_counts`). A refused attempt (401, 403, 404, 409,
+  410, 412 or 423) is recorded too, up to 10 at once and 6 a minute per caller, and 100 at once and one
+  a minute per account; the next row says how many were left out (`left_out_before`). A refusal of a
+  caller nobody could name is on no account's log, except a failed sign-in to an existing account.
+  Rows are kept for good: a trigger refuses every `UPDATE`, `DELETE` and `TRUNCATE`, and deleting a
+  host or bot leaves its rows. The address is the last `X-Forwarded-For` entry, the one the reverse
+  proxy adds. A new `POST`, `PUT`, `PATCH` or `DELETE` route needs an entry in `routeAuditPolicy`
+  (`internal/web/audit_coverage_test.go`): its trail, or why it needs none. The `security_invoker` view `audit_log` unions `audit_events` with `workflow_run_events`,
+  `workflow_proposal_events`, `agent_approval_token_uses`, `secret_events`, `secret_policy_events`,
+  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`, and
+  `gateway_budget_events`, which are not copied: those a request writes keep who made it in `caller`
+  (a run event from before that column has `actor_kind` `unknown`). Browse it on `/audit` (linked from **Account**), or query `audit_log` with
+  `intelligence sql`:
+
+  What happened to a host (including who removed it, which browser session/device, and how many saved
+  chats were deleted with it):
+
+  ```sql
+  SELECT created_at, actor_kind, actor_id, action, object_id, result, session_id, device,
+         client_addr, deleted_counts, summary
+  FROM audit_log
+  WHERE object_type IN ('host', 'host_key', 'broker_lease_host') AND object_id = 'example-host'
+  ORDER BY created_at DESC LIMIT 50
+  ```
+
+  Everything one actor did in a time window:
+
+  ```sql
+  SELECT created_at, source, action, object_type, object_id, result, device, summary
+  FROM audit_log
+  WHERE actor_kind = 'browser' AND actor_id = 'example-user'
+    AND created_at >= '2024-01-02T03:04:05Z' AND created_at < '2024-01-03T03:04:05Z'
+  ORDER BY created_at DESC LIMIT 100
+  ```
+
+  Recent refused attempts and deletions across the account:
+
+  ```sql
+  SELECT created_at, source, actor_kind, actor_id, action, object_type, object_id, result,
+         device, client_addr, deleted_counts, summary
+  FROM audit_log
+  WHERE result = 'refused' OR deleted_counts <> '{}'::jsonb
+  ORDER BY created_at DESC LIMIT 50
+  ```
 - `workflow_schedules` (a workflow, its input, where it runs, its cadence, overlap and catch-up
   policy, limits, status and next slot), `workflow_schedule_firings` (each slot it fired, skipped,
   missed or was refused, and the run it started; manual runs too) and the view
@@ -271,7 +325,7 @@ The hierarchy is hosts > workspaces > agents:
   (`pageload.js`, `POST /api/page-loads`, below) has the page's route pattern, navigation type, and
   `ttfb_ms`, `dom_content_loaded_ms`, `load_ms` and `duration_ms`. An account reads its own rows,
   and the requests no one was signed in for. Rows older than 30 days are pruned when the server
-  starts and hourly. For example, p50 and p95 per route over the last day:
+  starts and daily. For example, p50 and p95 per route over the last day:
   `SELECT route, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50,
   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95 FROM http_requests
   WHERE at > now() - interval '24 hours' GROUP BY route ORDER BY p95 DESC`.
@@ -7616,7 +7670,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   202 while it is not, 404 once it expired.
 - `POST /api/host-enrollments/claim` with `{"code"}`: adds the host showing that code to the
   account (200 `{"host"}`); 404 for no such code, 409 for a host name another account holds.
-- `DELETE /api/hosts/{host}`: removes the host from the account, with everything it reported (204).
+- `DELETE /api/hosts/{host}`: removes the host from the account, with everything it reported (204),
+  its saved agent chats and its `broker_lease_hosts` row included. Archive it instead to keep them.
 - `POST /api/hosts/{host}/intermittent` `{"intermittent": true|false}`: marks the host as one that
   comes and goes, or not (204; Hosts that come and go, above). A browser session or a host key of
   the same account.

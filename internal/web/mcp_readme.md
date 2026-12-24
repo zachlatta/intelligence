@@ -58,6 +58,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Bot threads, messages and turns | `bot_threads`, `bot_messages` (order by id), `bot_turns` (status, outcome, host) |
 | Bot routines and their firings | `bot_routine_status`, `bot_routines`, `bot_routine_firings` |
 | What agents did to bots with agent approval tokens | `agent_approval_token_uses` (`bot_id`, actions `bot_*`) |
+| Audit trail across the account: who did what, when, from which session/device/IP, and what was deleted | `audit_log` (unified view over `audit_events` and all domain event trails), `audit_events` |
 
 Host and agent IDs form a composite key: join on both, never agent ID alone. Run `step`
 is a zero-based index into the saved `workflow_versions.definition` JSON's `steps` array.
@@ -246,6 +247,37 @@ SELECT t.epoch, t.synced_at, e.seq_start, e.seq_end, e.at, e.kind, e.text, e.ite
 FROM transcripts t JOIN transcript_entries e USING (host, agent_id)
 WHERE t.host = 'example-host' AND t.agent_id = 'example-agent' AND e.seq_start > -1
 ORDER BY e.seq_start LIMIT 100
+```
+
+Answer "what happened to this host?" (who changed or removed it, when, from which browser
+session and device, and how many saved chats went with it) from the unified `audit_log` view:
+
+```sql
+SELECT created_at, actor_kind, actor_id, action, object_id, result, session_id, device,
+       client_addr, deleted_counts, summary
+FROM audit_log
+WHERE object_type IN ('host', 'host_key', 'broker_lease_host') AND object_id = 'example-host'
+ORDER BY created_at DESC LIMIT 50
+```
+
+See everything one actor did between two timestamps across `audit_events` and all domain trails:
+
+```sql
+SELECT created_at, source, action, object_type, object_id, result, device, summary
+FROM audit_log
+WHERE actor_kind = 'browser' AND actor_id = 'example-user'
+  AND created_at >= '2024-01-02T03:04:05Z' AND created_at < '2024-01-03T03:04:05Z'
+ORDER BY created_at DESC LIMIT 100
+```
+
+Inspect recent refused attempts and deletions across the account:
+
+```sql
+SELECT created_at, source, actor_kind, actor_id, action, object_type, object_id, result,
+       device, client_addr, deleted_counts, summary
+FROM audit_log
+WHERE result = 'refused' OR deleted_counts <> '{}'::jsonb
+ORDER BY created_at DESC LIMIT 50
 ```
 
 These are synced snapshots, not every historical session. Check `hosts.last_seen`,

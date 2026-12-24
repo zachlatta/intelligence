@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -553,8 +554,8 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 				if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status='rejected', decided_at=$2, reject_reason=$3, decided_by=$4 WHERE id=$1", id, now, reason, decidedBy); err != nil {
 					return err
 				}
-				_, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, reason, on_behalf_of, at)
-					VALUES ($1, $2, 'rejected', $3, $4, false, $5)`, id, account, decidedBy, reason, now)
+				_, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, reason, on_behalf_of, at, caller)
+					VALUES ($1, $2, 'rejected', $3, $4, false, $5, $6)`, id, account, decidedBy, reason, now, audit.Caller(ctx))
 				return err
 			}
 			if action != "approve" {
@@ -589,8 +590,8 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 				if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, undoState, now); err != nil {
 					return err
 				}
-				_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
-					VALUES ($1, $2, 'undone', $3, false, $4)`, id, account, decidedBy, now)
+				_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
+					VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
 				return err
 			}
 			appliedBotID, afterState, stale, err := e.BotProposals.ApplyProposalTx(ctx, tx, account, actorName, operation, botID, before, proposed)
@@ -605,8 +606,8 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 				approved_at=$4,approved_by=$5,decided_by=$5 WHERE id=$1`, id, appliedBotID, afterState, now, decidedBy); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at)
-				VALUES ($1, $2, 'approved', $3, $4, false, $5)`, id, account, decidedBy, rev, now)
+			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
+				VALUES ($1, $2, 'approved', $3, $4, false, $5, $6)`, id, account, decidedBy, rev, now, audit.Caller(ctx))
 			return err
 		}
 		var current, base, target *WorkflowState
@@ -675,8 +676,8 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',after_state=$2,decided_at=$3,started_run_id=$4,approved_at=$3,approved_by=$5,decided_by=$5 WHERE id=$1", id, state, now, run, decidedBy); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
-				VALUES ($1, $2, 'approved', $3, false, $4)`, id, account, decidedBy, now); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
+				VALUES ($1, $2, 'approved', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx)); err != nil {
 				return err
 			}
 			// Link any runs that were already waiting on this proposal to the newly created run.
@@ -709,14 +710,14 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, state, now); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
-				VALUES ($1, $2, 'undone', $3, false, $4)`, id, account, decidedBy, now)
+			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
+				VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
 		} else {
 			if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',workflow_id=$2,after_state=$3,decided_at=$4,approved_at=$4,approved_by=$5,decided_by=$5 WHERE id=$1", id, *wid, state, now, decidedBy); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
-				VALUES ($1, $2, 'approved', $3, false, $4)`, id, account, decidedBy, now)
+			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
+				VALUES ($1, $2, 'approved', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
 		}
 		return err
 	})

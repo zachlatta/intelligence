@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // File limits.
@@ -145,9 +147,9 @@ func revision(ctx context.Context, tx pgx.Tx, account int64, botID, fileID, path
 	if actor.TurnID != "" {
 		turn = actor.TurnID
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO bot_file_revisions (account_id, bot_id, file_id, path, revision, op, content, sha256, size_bytes, origin_class, actor, turn_id, at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-		account, botID, fileID, path, rev, op, content, sum, len(content), actor.Origin, actor.Name, turn, now)
+	_, err := tx.Exec(ctx, `INSERT INTO bot_file_revisions (account_id, bot_id, file_id, path, revision, op, content, sha256, size_bytes, origin_class, actor, turn_id, at, caller)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		account, botID, fileID, path, rev, op, content, sum, len(content), actor.Origin, actor.Name, turn, now, audit.Caller(ctx))
 	return err
 }
 

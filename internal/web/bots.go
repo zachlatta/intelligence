@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -158,6 +159,7 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 		}
 		t, err := a.wf.AgentTokenByToken(r.Context(), raw)
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
+			a.recordRefusal(r, nil, "agent_token.use", "route", r.Method+" "+r.URL.Path, "invalid_token")
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
 			return
 		}
@@ -177,6 +179,7 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 			return
 		}
 		rec := &statusRecorder{ResponseWriter: w}
+		actAs(r, t.Account, audit.Actor{Kind: audit.ActorAgentToken, ID: t.ID, ClientAddr: audit.ClientAddr(r)})
 		h(t.Account, actor)(rec, r)
 		if rec.status == http.StatusForbidden && rec.err != nil {
 			_ = a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), rec.err)

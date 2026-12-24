@@ -15,6 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -62,6 +64,7 @@ func (s *Service) every() time.Duration {
 // Run reads the feed whenever it is due, checking every interval, until ctx ends. Reads never
 // overlap: the next check waits for the last read to finish.
 func (s *Service) Run(ctx context.Context) {
+	ctx = audit.WithActor(ctx, audit.Actor{Kind: audit.ActorServer, ID: "voice_memo"})
 	ticker := time.NewTicker(s.every())
 	defer ticker.Stop()
 	var errs errorLog

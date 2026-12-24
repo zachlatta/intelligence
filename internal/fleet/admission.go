@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // AdmissionOverride holds optional per-host workflow queue admission overrides stored in
@@ -129,28 +133,61 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 	if ov.IsEmpty() {
 		return r.ClearAdmissionOverride(ctx, host)
 	}
-	_, err := r.p.Exec(ctx, `INSERT INTO host_admission_overrides (
-			host, max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
-			reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-		ON CONFLICT (host) DO UPDATE SET
-			max_concurrent_runs = EXCLUDED.max_concurrent_runs,
-			cpu_pct = EXCLUDED.cpu_pct,
-			mem_pct = EXCLUDED.mem_pct,
-			mem_peak_pct = EXCLUDED.mem_peak_pct,
-			load_per_cpu = EXCLUDED.load_per_cpu,
-			reserved_memory_bytes = EXCLUDED.reserved_memory_bytes,
-			reserved_cpus = EXCLUDED.reserved_cpus,
-			min_disk_free_bytes = EXCLUDED.min_disk_free_bytes,
-			note = EXCLUDED.note,
-			updated_at = now()`,
-		host, ov.MaxConcurrentRuns, ov.CPUPct, ov.MemPct, ov.MemPeakPct, ov.LoadPerCPU,
-		ov.ReservedMemoryBytes, ov.ReservedCPUs, ov.MinDiskFreeBytes, ov.Note)
-	return err
+	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO host_admission_overrides (
+				host, max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
+				reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note, updated_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+			ON CONFLICT (host) DO UPDATE SET
+				max_concurrent_runs = EXCLUDED.max_concurrent_runs,
+				cpu_pct = EXCLUDED.cpu_pct,
+				mem_pct = EXCLUDED.mem_pct,
+				mem_peak_pct = EXCLUDED.mem_peak_pct,
+				load_per_cpu = EXCLUDED.load_per_cpu,
+				reserved_memory_bytes = EXCLUDED.reserved_memory_bytes,
+				reserved_cpus = EXCLUDED.reserved_cpus,
+				min_disk_free_bytes = EXCLUDED.min_disk_free_bytes,
+				note = EXCLUDED.note,
+				updated_at = now()`,
+			host, ov.MaxConcurrentRuns, ov.CPUPct, ov.MemPct, ov.MemPeakPct, ov.LoadPerCPU,
+			ov.ReservedMemoryBytes, ov.ReservedCPUs, ov.MinDiskFreeBytes, ov.Note); err != nil {
+			return err
+		}
+		acctID, err := hostAccountIDTx(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			AccountID:  acctID,
+			Action:     "host.admission_update",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "overrides": ov.LogSummary()},
+		})
+	})
 }
 
 // ClearAdmissionOverride removes any admission override row for host.
 func (r *Registry) ClearAdmissionOverride(ctx context.Context, host string) error {
-	_, err := r.p.Exec(ctx, "DELETE FROM host_admission_overrides WHERE host = $1", host)
-	return err
+	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "DELETE FROM host_admission_overrides WHERE host = $1", host)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+		acctID, err := hostAccountIDTx(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			AccountID:     acctID,
+			Action:        "host.admission_clear",
+			ObjectType:    "host",
+			ObjectID:      host,
+			Summary:       map[string]any{"host": host},
+			DeletedCounts: map[string]int64{"host_admission_overrides": tag.RowsAffected()},
+		})
+	})
 }

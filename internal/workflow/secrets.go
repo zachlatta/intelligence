@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Temporary secrets: Zach gives a waiting run a password or API key in a password field on its
@@ -775,8 +776,23 @@ func (e *Engine) PurgeExpiredSecrets(ctx context.Context) (int, error) {
 		if err != nil {
 			return err
 		}
+		byAcct := map[int64]int64{}
 		for _, p := range list {
+			byAcct[p.r.Account]++
 			if err := e.event(ctx, tx, p.r, "secret_expired", nil, nil, fmt.Sprintf("Secret %q expired; its value was wiped", p.name)); err != nil {
+				return err
+			}
+		}
+		for acct, cnt := range byAcct {
+			if err := audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt:     e.Now(),
+				AccountID:     audit.AccountID(acct),
+				Actor:         audit.Actor{Kind: audit.ActorServer},
+				Action:        "server_cleanup.purge_run_secrets",
+				ObjectType:    "server_cleanup",
+				ObjectID:      "workflow_run_secrets",
+				DeletedCounts: map[string]int64{"workflow_run_secrets": cnt},
+			}); err != nil {
 				return err
 			}
 		}

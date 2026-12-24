@@ -335,7 +335,7 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 				if err := tx.QueryRow(fctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
 					return err
 				}
-				if _, err := tx.Exec(fctx, `DELETE FROM host_keys WHERE host = $1`, o.hostName); err != nil {
+				if err := endHostKeyTx(fctx, tx, 0, o.hostName, "devbox_orphan", r.now()); err != nil {
 					return err
 				}
 				if _, err := subbroker.RevokeHostTx(fctx, tx, o.hostName, "teardown", r.now()); err != nil {

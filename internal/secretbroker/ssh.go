@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/sshaccess"
 )
@@ -402,10 +403,23 @@ func (a *Admin) CreateSSHTarget(ctx context.Context, account int64, by string, t
 		return "", err
 	}
 	var id string
-	err := a.DB.QueryRow(ctx, `INSERT INTO ssh_targets
-			(account_id, name, address, port, login, principal, host_keys, max_session, created_by, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, make_interval(secs => $8), $9, $10) RETURNING id::text`,
-		account, t.Name, t.Address, t.Port, t.Login, t.Principal, t.HostKeys, t.MaxSessionSeconds, by, a.now()).Scan(&id)
+	now := a.now()
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO ssh_targets
+				(account_id, name, address, port, login, principal, host_keys, max_session, created_by, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, make_interval(secs => $8), $9, $10) RETURNING id::text`,
+			account, t.Name, t.Address, t.Port, t.Login, t.Principal, t.HostKeys, t.MaxSessionSeconds, by, now).Scan(&id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "ssh_target.create",
+			ObjectType: "ssh_target",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": t.Name, "address": t.Address, "port": t.Port, "login": t.Login},
+		})
+	})
 	if isUnique(err) {
 		return "", ErrConflict
 	}
@@ -418,12 +432,26 @@ func (a *Admin) DisableSSHTarget(ctx context.Context, account int64, id string) 
 	if !isUUID(id) {
 		return ErrNotFound
 	}
-	tag, err := a.DB.Exec(ctx, `UPDATE ssh_targets SET disabled_at = $3 WHERE id = $1::uuid AND account_id = $2 AND disabled_at IS NULL`,
-		id, account, a.now())
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	now := a.now()
+	return pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		var name string
+		err := tx.QueryRow(ctx, `UPDATE ssh_targets SET disabled_at = $3 WHERE id = $1::uuid AND account_id = $2 AND disabled_at IS NULL RETURNING name`,
+			id, account, now).Scan(&name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "ssh_target.disable",
+			ObjectType: "ssh_target",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": name},
+		})
+	})
 }
 
 // SSHGrantSpec is a grant as a browser writes it: one container run, one live target by name,
@@ -484,9 +512,19 @@ func (a *Admin) GrantSSH(ctx context.Context, account int64, by string, g SSHGra
 		case status == "succeeded" || status == "failed" || status == "canceled":
 			return &InputError{"the run has ended"}
 		}
-		return tx.QueryRow(ctx, `INSERT INTO ssh_grants (account_id, run_id, target_id, command, reason, granted_by, granted_at, expires_at)
+		if err := tx.QueryRow(ctx, `INSERT INTO ssh_grants (account_id, run_id, target_id, command, reason, granted_by, granted_at, expires_at)
 			VALUES ($1, $2::uuid, $3::uuid, nullif($4, ''), $5, $6, $7, $8) RETURNING id::text`,
-			account, g.RunID, target, g.Command, g.Reason, by, now, g.ExpiresAt).Scan(&id)
+			account, g.RunID, target, g.Command, g.Reason, by, now, g.ExpiresAt).Scan(&id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "ssh_grant.create",
+			ObjectType: "ssh_grant",
+			ObjectID:   id,
+			Summary:    map[string]any{"run_id": g.RunID, "target": g.Target, "expires_at": g.ExpiresAt},
+		})
 	})
 	return id, err
 }
@@ -497,10 +535,22 @@ func (a *Admin) RevokeSSHGrant(ctx context.Context, account int64, by, id string
 	if !isUUID(id) || by == "" {
 		return ErrNotFound
 	}
-	tag, err := a.DB.Exec(ctx, `UPDATE ssh_grants SET revoked_at = $3, revoked_by = $4, revoke_reason = 'manual'
-		WHERE id = $1::uuid AND account_id = $2 AND revoked_at IS NULL`, id, account, a.now(), by)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	now := a.now()
+	return pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE ssh_grants SET revoked_at = $3, revoked_by = $4, revoke_reason = 'manual'
+			WHERE id = $1::uuid AND account_id = $2 AND revoked_at IS NULL`, id, account, now, by)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "ssh_grant.revoke",
+			ObjectType: "ssh_grant",
+			ObjectID:   id,
+		})
+	})
 }

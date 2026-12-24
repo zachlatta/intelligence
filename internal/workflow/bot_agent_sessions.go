@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Bot agent sessions (README, Bots: Agent sessions): a bot asks the owner, from one of its turns,
@@ -91,7 +93,12 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 			RETURNING `+agentTokenColumns,
 			account, host, BotSessionAgentID(slug), reason, shape.scope, shape.value, shape.actions, ttl, hashSecret(secret), now,
 			now.Add(AgentTokenRequestTTL), shape.workflows, shape.launchRepos, botID, botTurnOf(ctx)))
-		return err
+		if err != nil {
+			return err
+		}
+		return auditAgentToken(ctx, tx, out, "agent_token.request", now, map[string]any{
+			"scope": out.RequestedScope, "actions": out.RequestedActions, "ttl_seconds": out.RequestedTTLSeconds,
+		})
 	})
 	return out, err
 }
@@ -115,7 +122,7 @@ func startBotAgentSessionTx(ctx context.Context, tx pgx.Tx, t AgentToken, now ti
 	if err != nil {
 		return t, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = 'system', revoke_reason = $4
+	if _, err := endAgentTokensTx(ctx, tx, "agent_token.revoke", now, "replaced", `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = 'system', revoke_reason = $4
 		WHERE bot_id = $1 AND id <> $2 AND status = 'approved' AND revoked_at IS NULL AND expires_at > $3`,
 		t.BotID, t.ID, now, "replaced by the bot's agent session "+t.ID); err != nil {
 		return t, err
@@ -172,20 +179,59 @@ func AgentTokenEffectiveStatus(t AgentToken, now time.Time) string {
 func (e *Engine) EndBotAgentSession(ctx context.Context, account int64, botID, by string) error {
 	now := e.Now().UTC()
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		revoked, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = 'given up by the bot'
+		revoked, err := endAgentTokensTx(ctx, tx, "agent_token.revoke", now, "given_up_by_bot", `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = 'given up by the bot'
 			WHERE bot_id = $1 AND account_id = $2 AND status = 'approved' AND revoked_at IS NULL AND expires_at > $3`, botID, account, now, by)
 		if err != nil {
 			return err
 		}
-		withdrawn, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4,
+		withdrawn, err := endAgentTokensTx(ctx, tx, "agent_token.withdraw", now, "given_up_by_bot", `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4,
 			decision_note = 'withdrawn by the bot'
 			WHERE bot_id = $1 AND account_id = $2 AND status = 'pending' AND request_expires_at > $3`, botID, account, now, by)
 		if err != nil {
 			return err
 		}
-		if revoked.RowsAffected()+withdrawn.RowsAffected() == 0 {
+		if revoked+withdrawn == 0 {
 			return conflict("this bot has no live agent session or waiting request to give up")
 		}
 		return e.refreshBotWaitingRunsTx(ctx, tx, account, botID)
+	})
+}
+
+// endAgentTokensTx runs update, which ends agent approval tokens or requests, and audits each one
+// it ended as action. It returns how many.
+func endAgentTokensTx(ctx context.Context, tx pgx.Tx, action string, now time.Time, reason, update string, args ...any) (int, error) {
+	rows, err := tx.Query(ctx, update+` RETURNING `+agentTokenColumns, args...)
+	if err != nil {
+		return 0, err
+	}
+	ended, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (AgentToken, error) { return scanAgentToken(row) })
+	if err != nil {
+		return 0, err
+	}
+	for _, t := range ended {
+		if err := auditAgentToken(ctx, tx, t, action, now, map[string]any{"reason": reason}); err != nil {
+			return 0, err
+		}
+	}
+	return len(ended), nil
+}
+
+// auditAgentToken records action on t with its host, its bot and more. A change a bot's own turn
+// makes (WithBotTurn) is the turn's.
+func auditAgentToken(ctx context.Context, tx pgx.Tx, t AgentToken, action string, now time.Time, more map[string]any) error {
+	summary := map[string]any{"host": t.RequestedHost}
+	if t.BotID != "" {
+		summary["bot_id"] = t.BotID
+	}
+	for k, v := range more {
+		summary[k] = v
+	}
+	actor := audit.ActorFrom(ctx)
+	if turn, ok := botTurnOf(ctx).(string); ok && turn != "" {
+		actor.Kind, actor.ID = audit.ActorBotTurn, turn
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(t.Account), Actor: actor, Action: action,
+		ObjectType: "agent_token", ObjectID: t.ID, Summary: summary,
 	})
 }

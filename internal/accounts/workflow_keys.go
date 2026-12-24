@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -86,9 +87,19 @@ func (s *Store) CreateWorkflowAPIKey(ctx context.Context, a Account, workflowID,
 		if !exists {
 			return ErrNoSuchWorkflow
 		}
-		return tx.QueryRow(ctx, `INSERT INTO workflow_api_keys (account_id, workflow_id, name, key_prefix, key_hash, created_at)
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_api_keys (account_id, workflow_id, name, key_prefix, key_hash, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
-			a.ID, workflowID, clean, prefix, sha(raw), now).Scan(&out.ID)
+			a.ID, workflowID, clean, prefix, sha(raw), now).Scan(&out.ID); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "workflow_api_key.create",
+			ObjectType: "workflow_api_key",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"workflow_id": workflowID, "name": clean, "key_prefix": prefix},
+		})
 	})
 	if err != nil {
 		return WorkflowAPIKey{}, err
@@ -104,14 +115,26 @@ func (s *Store) RevokeWorkflowAPIKey(ctx context.Context, a Account, workflowID,
 	}
 	var found bool
 	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE workflow_api_keys SET revoked_at = coalesce(revoked_at, $4)
-			WHERE account_id = $1 AND workflow_id = $2 AND id = $3`, a.ID, workflowID, keyID, s.Now())
+		now := s.Now()
+		var name string
+		err := tx.QueryRow(ctx, `UPDATE workflow_api_keys SET revoked_at = coalesce(revoked_at, $4)
+			WHERE account_id = $1 AND workflow_id = $2 AND id = $3 RETURNING name`, a.ID, workflowID, keyID, now).Scan(&name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		found = tag.RowsAffected() == 1
-		if !found {
-			return nil
+		found = true
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "workflow_api_key.revoke",
+			ObjectType: "workflow_api_key",
+			ObjectID:   keyID,
+			Summary:    map[string]any{"workflow_id": workflowID, "name": name},
+		}); err != nil {
+			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowKeyTopic(keyID))
 		return err

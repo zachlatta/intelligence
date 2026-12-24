@@ -312,7 +312,10 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 				decided_by = $4, decision_note = $5, decided_via = $6
 				WHERE id = $1 AND account_id = $2 RETURNING `+agentTokenColumns,
 				t.ID, account, now, by, note, AgentTokenDecidedInMCPCard))
-			return err
+			if err != nil {
+				return err
+			}
+			return auditAgentToken(ctx, tx, out, "agent_token.deny", now, map[string]any{"via": AgentTokenDecidedInMCPCard})
 		}
 		unknown, err := agentTokenUnfamiliarTx(ctx, tx, t)
 		if err != nil {
@@ -381,7 +384,12 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 				time.Duration(t.RequestedTTLSeconds)*time.Second, time.Duration(ttl)*time.Second)
 		}
 		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInMCPCard)
-		return err
+		if err != nil {
+			return err
+		}
+		return auditAgentToken(ctx, tx, out, "agent_token.approve", now, map[string]any{
+			"scope": out.Scope, "actions": out.Actions, "ttl_seconds": out.TTLSeconds, "via": AgentTokenDecidedInMCPCard,
+		})
 	})
 	if err == nil {
 		e.afterCommit(ctx, e.TellAskersBestEffort)

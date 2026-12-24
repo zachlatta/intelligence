@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -282,6 +283,15 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 	}
 	if keyCount != 0 {
 		t.Fatalf("expected host_keys revoked on teardown, found %d", keyCount)
+	}
+	// The host's history says who made and ended its key: rows a removed host leaves behind.
+	var history []string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || coalesce(' because ' || (summary->>'reason'), '') ORDER BY id)
+		FROM audit_events WHERE object_type = 'host_key' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"host_key.create by server", "host_key.revoke by server because devbox_deleted"}; !slices.Equal(history, want) {
+		t.Fatalf("audited host key history = %q, want %q", history, want)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Goal statuses.
@@ -224,9 +226,9 @@ func insertGoalEventTx(ctx context.Context, tx pgx.Tx, account int64, goalID, bo
 	if strings.TrimSpace(turnID) != "" {
 		turnRef = strings.TrimSpace(turnID)
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, turn_id, round, kind, decision, made_progress, reason, summary, created_at)
-		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11)`,
-		account, goalID, botID, turnRef, round, kind, decision, madeProgress, clipText(reason, maxGoalProgressBytes), clipText(summary, maxGoalProgressBytes), now)
+	_, err := tx.Exec(ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, turn_id, round, kind, decision, made_progress, reason, summary, created_at, caller)
+		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		account, goalID, botID, turnRef, round, kind, decision, madeProgress, clipText(reason, maxGoalProgressBytes), clipText(summary, maxGoalProgressBytes), now, audit.Caller(ctx))
 	return err
 }
 

@@ -2,12 +2,14 @@ package webpush
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -121,18 +123,47 @@ func UpsertStreamClient(ctx context.Context, db *pgxpool.Pool, accountID int64, 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err := db.Exec(ctx, `INSERT INTO notification_stream_clients
-		(account_id, client_id, device_name, platform, suppress_phone_web_push, connected, connected_at, last_seen_at)
-		VALUES ($1, $2, $3, $4, $5, true, $6, $6)
-		ON CONFLICT (account_id, client_id) DO UPDATE
-		SET device_name = EXCLUDED.device_name,
-		    platform = EXCLUDED.platform,
-		    suppress_phone_web_push = EXCLUDED.suppress_phone_web_push,
-		    connected = true,
-		    connected_at = EXCLUDED.connected_at,
-		    last_seen_at = EXCLUDED.last_seen_at`,
-		accountID, clientID, deviceName, platform, suppressPhoneWebPush, now)
-	return err
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		var prevName, prevPlatform string
+		var prevSuppress bool
+		hadBefore := false
+		if err := tx.QueryRow(ctx, `SELECT device_name, platform, suppress_phone_web_push FROM notification_stream_clients
+			WHERE account_id = $1 AND client_id = $2 FOR UPDATE`, accountID, clientID).
+			Scan(&prevName, &prevPlatform, &prevSuppress); err == nil {
+			hadBefore = true
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO notification_stream_clients
+			(account_id, client_id, device_name, platform, suppress_phone_web_push, connected, connected_at, last_seen_at)
+			VALUES ($1, $2, $3, $4, $5, true, $6, $6)
+			ON CONFLICT (account_id, client_id) DO UPDATE
+			SET device_name = EXCLUDED.device_name,
+			    platform = EXCLUDED.platform,
+			    suppress_phone_web_push = EXCLUDED.suppress_phone_web_push,
+			    connected = true,
+			    connected_at = EXCLUDED.connected_at,
+			    last_seen_at = EXCLUDED.last_seen_at`,
+			accountID, clientID, deviceName, platform, suppressPhoneWebPush, now); err != nil {
+			return err
+		}
+		if !hadBefore || prevName != deviceName || prevPlatform != platform || prevSuppress != suppressPhoneWebPush {
+			return audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt:  now,
+				AccountID:  audit.AccountID(accountID),
+				Action:     "device.connect",
+				ObjectType: "device",
+				ObjectID:   clientID,
+				Summary: map[string]any{
+					"kind":                    "sse_client",
+					"device_name":             deviceName,
+					"platform":                platform,
+					"suppress_phone_web_push": suppressPhoneWebPush,
+				},
+			})
+		}
+		return nil
+	})
 }
 
 // HeartbeatStreamClient refreshes last_seen_at for a connected SSE notification client.

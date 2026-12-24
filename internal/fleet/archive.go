@@ -7,7 +7,21 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
+
+func hostAccountIDTx(ctx context.Context, tx pgx.Tx, host string) (*int64, error) {
+	var acct int64
+	err := tx.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = $1`, host).Scan(&acct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &acct, nil
+}
 
 // ActiveRunsError refuses to archive a host that active workflow runs depend on: archiving would
 // hide the host they wait on. Runs is how many there are.
@@ -44,8 +58,21 @@ func (r *Registry) SetArchived(ctx context.Context, host string, archived bool, 
 			return err
 		}
 		if !archived {
-			_, err := tx.Exec(ctx, "UPDATE hosts SET archived_at = NULL WHERE name = $1", host)
-			return err
+			if _, err := tx.Exec(ctx, "UPDATE hosts SET archived_at = NULL WHERE name = $1", host); err != nil {
+				return err
+			}
+			acctID, err := hostAccountIDTx(ctx, tx, host)
+			if err != nil {
+				return err
+			}
+			return audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt:  at,
+				AccountID:  acctID,
+				Action:     "host.unarchive",
+				ObjectType: "host",
+				ObjectID:   host,
+				Summary:    map[string]any{"host": host, "before": map[string]any{"archived": was != nil}, "after": map[string]any{"archived": false}},
+			})
 		}
 		if was != nil {
 			return nil
@@ -57,7 +84,20 @@ func (r *Registry) SetArchived(ctx context.Context, host string, archived bool, 
 		if runs > 0 {
 			return &ActiveRunsError{Host: host, Runs: runs}
 		}
-		_, err = tx.Exec(ctx, "UPDATE hosts SET archived_at = $2 WHERE name = $1", host, at)
-		return err
+		if _, err := tx.Exec(ctx, "UPDATE hosts SET archived_at = $2 WHERE name = $1", host, at); err != nil {
+			return err
+		}
+		acctID, err := hostAccountIDTx(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  at,
+			AccountID:  acctID,
+			Action:     "host.archive",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "before": map[string]any{"archived": false}, "after": map[string]any{"archived": true}},
+		})
 	})
 }

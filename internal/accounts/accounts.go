@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -43,6 +45,7 @@ var (
 	ErrNotClaimed       = errors.New("not claimed yet")
 	ErrNoSuchEnrollment = errors.New("no such enrollment, or it expired")
 	ErrNoSuchHost       = errors.New("no such host in this account")
+	ErrNoSuchSession    = errors.New("no such session in this account")
 )
 
 // BadInputError is a username or password that cannot be used, and why.
@@ -117,7 +120,25 @@ func (s *Store) Create(ctx context.Context, username, password string) (Account,
 			}
 			return err
 		}
-		return s.roles.Ensure(ctx, tx, a.Role)
+		if err := s.roles.Ensure(ctx, tx, a.Role); err != nil {
+			return err
+		}
+		actor := audit.ActorFrom(ctx)
+		if actor.Kind == audit.ActorServer {
+			actor.Kind = audit.ActorBrowser
+		}
+		if actor.ID == "" {
+			actor.ID = a.Username
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  s.Now(),
+			AccountID:  audit.AccountID(a.ID),
+			Actor:      actor,
+			Action:     "account.create",
+			ObjectType: "account",
+			ObjectID:   strconv.FormatInt(a.ID, 10),
+			Summary:    map[string]any{"username": a.Username},
+		})
 	})
 	if err != nil {
 		return Account{}, err
@@ -141,6 +162,19 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Ac
 		return Account{}, ErrBadCredentials
 	}
 	return a, nil
+}
+
+// LookupAccountID returns the account ID for username when one exists, or (0, false, nil).
+func (s *Store) LookupAccountID(ctx context.Context, username string) (int64, bool, error) {
+	var id int64
+	err := s.p.QueryRow(ctx, "SELECT id FROM accounts WHERE username = $1", normalize(username)).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
 }
 
 // AccountByID returns the account with id and when its password was last changed, or ErrNoSession.
@@ -177,14 +211,41 @@ func (s *Store) ChangePassword(ctx context.Context, id int64, current, next stri
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "UPDATE accounts SET password_hash = $2, password_changed_at = $3 WHERE id = $1", id, newHash, s.Now()); err != nil {
+		now := s.Now()
+		if _, err := tx.Exec(ctx, "UPDATE accounts SET password_hash = $2, password_changed_at = $3 WHERE id = $1", id, newHash, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "DELETE FROM mcp_tokens WHERE account_id = $1", id); err != nil {
+		mcpTag, err := tx.Exec(ctx, "DELETE FROM mcp_tokens WHERE account_id = $1", id)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "DELETE FROM sessions WHERE account_id = $1", id)
-		return err
+		sessTag, err := tx.Exec(ctx, "DELETE FROM sessions WHERE account_id = $1", id)
+		if err != nil {
+			return err
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(id),
+			Action:        "account.password_change",
+			ObjectType:    "account",
+			ObjectID:      strconv.FormatInt(id, 10),
+			Summary:       map[string]any{"changed_fields": []string{"password"}},
+			DeletedCounts: map[string]int64{"sessions": sessTag.RowsAffected(), "mcp_tokens": mcpTag.RowsAffected()},
+		}); err != nil {
+			return err
+		}
+		if sessTag.RowsAffected() > 0 {
+			return audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt:     now,
+				AccountID:     audit.AccountID(id),
+				Action:        "session.revoke_all",
+				ObjectType:    "session",
+				ObjectID:      "all",
+				Summary:       map[string]any{"reason": "password_change"},
+				DeletedCounts: map[string]int64{"sessions": sessTag.RowsAffected()},
+			})
+		}
+		return nil
 	})
 }
 
@@ -202,6 +263,7 @@ func sha(s string) string {
 type SessionMetadata struct {
 	UserAgent       string
 	CreatedFromPath string
+	ClientIP        string
 }
 
 // sessionKindBrowser is the only session kind Intelligence starts. The sessions.kind column
@@ -219,13 +281,38 @@ func (s *Store) startSession(ctx context.Context, a Account, meta SessionMetadat
 	expires = now.Add(SessionLife)
 	ua := meta.UserAgent[:min(len(meta.UserAgent), 1024)]
 	ua = strings.ReplaceAll(strings.ToValidUTF8(ua, ""), "\x00", "")
-	_, err = s.p.Exec(ctx, `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, user_agent, created_from_path, kind)
-		VALUES ($1, $2, $3, $4, $3, $5, $6, $7)`, sha(token), a.ID, now, expires, ua, meta.CreatedFromPath, kind)
+	clientIP := strings.TrimSpace(meta.ClientIP)
+	err = pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		var sessionID string
+		if err := tx.QueryRow(ctx, `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, user_agent, created_from_path, kind, client_ip)
+			VALUES ($1, $2, $3, $4, $3, $5, $6, $7, $8) RETURNING id::text`,
+			sha(token), a.ID, now, expires, ua, meta.CreatedFromPath, kind, clientIP).Scan(&sessionID); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now,
+			AccountID: audit.AccountID(a.ID),
+			Actor: audit.Actor{
+				Kind:       audit.ActorBrowser,
+				ID:         a.Username,
+				SessionID:  sessionID,
+				Device:     audit.ParseDevice(ua),
+				ClientAddr: clientIP,
+			},
+			Action:     "session.sign_in",
+			ObjectType: "session",
+			ObjectID:   sessionID,
+			Summary:    map[string]any{"from": meta.CreatedFromPath},
+		})
+	})
 	return token, expires, err
 }
 
 type BrowserSession struct {
 	Account
+	SessionID       string
+	UserAgent       string
+	ClientIP        string
 	ExpiresAt       time.Time
 	CreatedFromPath string
 }
@@ -242,10 +329,10 @@ func (s *Store) session(ctx context.Context, token, kind string) (BrowserSession
 	// last_seen_at is kept to the minute, so most requests write nothing
 	err := s.p.QueryRow(ctx, `WITH seen AS (
 			UPDATE sessions SET last_seen_at = $2 WHERE token_hash = $1 AND kind = $3 AND expires_at > $2 AND last_seen_at < $2 - interval '1 minute')
-		SELECT a.id, a.username, a.role_name, s.expires_at, s.created_from_path
+		SELECT a.id, a.username, a.role_name, s.id::text, s.user_agent, s.client_ip, s.expires_at, s.created_from_path
 		FROM sessions s JOIN accounts a ON a.id = s.account_id
 		WHERE s.token_hash = $1 AND s.kind = $3 AND s.expires_at > $2`, sha(token), s.Now(), kind).
-		Scan(&session.ID, &session.Username, &session.Role, &session.ExpiresAt, &session.CreatedFromPath)
+		Scan(&session.ID, &session.Username, &session.Role, &session.SessionID, &session.UserAgent, &session.ClientIP, &session.ExpiresAt, &session.CreatedFromPath)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return BrowserSession{}, ErrNoSession
 	}
@@ -253,8 +340,79 @@ func (s *Store) session(ctx context.Context, token, kind string) (BrowserSession
 }
 
 func (s *Store) EndSession(ctx context.Context, token string) error {
-	_, err := s.p.Exec(ctx, "DELETE FROM sessions WHERE token_hash = $1 OR expires_at < $2", sha(token), s.Now())
-	return err
+	now := s.Now()
+	return pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		var (
+			sessionID string
+			accountID int64
+			username  string
+			ua        string
+			clientIP  string
+		)
+		err := tx.QueryRow(ctx, `DELETE FROM sessions s USING accounts a
+			WHERE s.token_hash = $1 AND a.id = s.account_id
+			RETURNING s.id::text, s.account_id, a.username, s.user_agent, s.client_ip`, sha(token)).
+			Scan(&sessionID, &accountID, &username, &ua, &clientIP)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			actor := audit.ActorFrom(ctx)
+			if actor.ClientAddr == "" {
+				actor.ClientAddr = clientIP
+			}
+			if actor.Device == "" {
+				actor.Device = audit.ParseDevice(ua)
+			}
+			if err := audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt: now,
+				AccountID: audit.AccountID(accountID),
+				Actor: audit.Actor{
+					Kind:       audit.ActorBrowser,
+					ID:         username,
+					SessionID:  sessionID,
+					Device:     actor.Device,
+					ClientAddr: actor.ClientAddr,
+				},
+				Action:        "session.sign_out",
+				ObjectType:    "session",
+				ObjectID:      sessionID,
+				DeletedCounts: map[string]int64{"sessions": 1},
+			}); err != nil {
+				return err
+			}
+		}
+		_, err = audit.PruneTx(ctx, tx, "server_cleanup.prune_sessions", map[string]any{"reason": "expired"},
+			map[string]string{"sessions": `DELETE FROM sessions WHERE expires_at < $1 RETURNING account_id`}, now)
+		return err
+	})
+}
+
+// RevokeSession ends one browser session of accountID by its non-secret UUID.
+func (s *Store) RevokeSession(ctx context.Context, accountID int64, sessionID string) error {
+	if !workflowKeyUUIDRe.MatchString(sessionID) {
+		return ErrNoSuchSession
+	}
+	now := s.Now()
+	return pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		var ua string
+		err := tx.QueryRow(ctx, `DELETE FROM sessions WHERE account_id = $1 AND id = $2::uuid RETURNING user_agent`, accountID, sessionID).Scan(&ua)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoSuchSession
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(accountID),
+			Action:        "session.revoke",
+			ObjectType:    "session",
+			ObjectID:      sessionID,
+			Summary:       map[string]any{"target_device": audit.ParseDevice(ua)},
+			DeletedCounts: map[string]int64{"sessions": 1},
+		})
+	})
 }
 
 // Enrollment is a host asking to join an account. Code is shown to a person, who enters it
@@ -341,6 +499,16 @@ func (s *Store) Claim(ctx context.Context, a Account, code string) (string, erro
 		if _, err := tx.Exec(ctx, "UPDATE host_enrollments SET account_id = $2, claimed_at = $3 WHERE id = $1", id, a.ID, s.Now()); err != nil {
 			return err
 		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  s.Now(),
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "host.claim",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host},
+		}); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.EnrollmentTopic(id))
 		return err
 	})
@@ -364,18 +532,42 @@ func (s *Store) Collect(ctx context.Context, id, secret string) (key, host strin
 		if account == nil {
 			return ErrNotClaimed
 		}
+		var existed bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)`, host, *account).Scan(&existed); err != nil {
+			return err
+		}
+		now := s.Now()
 		key = "ibk_" + randomToken()
 		tag, err := tx.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, $3, $4)
 			ON CONFLICT (host) DO UPDATE SET key_hash = excluded.key_hash, created_at = excluded.created_at, last_used_at = NULL
-			WHERE host_keys.account_id = excluded.account_id`, host, *account, sha(key), s.Now())
+			WHERE host_keys.account_id = excluded.account_id`, host, *account, sha(key), now)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 { // another account took the name since the claim
 			return ErrHostTaken
 		}
-		_, err = tx.Exec(ctx, "DELETE FROM host_enrollments WHERE id = $1::uuid", id)
-		return err
+		if _, err := tx.Exec(ctx, "DELETE FROM host_enrollments WHERE id = $1::uuid", id); err != nil {
+			return err
+		}
+		action := "host_key.create"
+		if existed {
+			action = "host_key.replace"
+		}
+		caller := audit.ActorFrom(ctx)
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now,
+			AccountID: audit.AccountID(*account),
+			Actor: audit.Actor{
+				Kind:       audit.ActorHostKey,
+				ID:         host,
+				ClientAddr: caller.ClientAddr,
+			},
+			Action:     action,
+			ObjectType: "host_key",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "replaced": existed},
+		})
 	})
 	if err != nil {
 		return "", "", err
@@ -417,9 +609,11 @@ func (s *Store) Owns(ctx context.Context, id int64, host string) (bool, error) {
 	return owns, err
 }
 
-// RemoveHost takes host from account id, with everything it reported: its key stops working, and
-// the host asks to join again. Its name is free for any account.
+// RemoveHost takes host from account id, with everything it reported: its key stops working,
+// its broker lease host entry and live leases end, and the host asks to join again. Its name is
+// free for any account. Audit rows are written in the same transaction and survive removal.
 func (s *Store) RemoveHost(ctx context.Context, id int64, host string) error {
+	now := s.Now()
 	return pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, "DELETE FROM host_keys WHERE host = $1 AND account_id = $2", host, id)
 		if err != nil {
@@ -428,6 +622,65 @@ func (s *Store) RemoveHost(ctx context.Context, id int64, host string) error {
 		if tag.RowsAffected() == 0 {
 			return ErrNoSuchHost
 		}
-		return fleet.Forget(ctx, tx, host)
+		var transcripts, transcriptEntries, agents, workspaces, commands, schedules int64
+		if err := tx.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM transcripts WHERE host = $1),
+			(SELECT count(*) FROM transcript_entries WHERE host = $1),
+			(SELECT count(*) FROM agents WHERE host = $1),
+			(SELECT count(*) FROM workspaces WHERE host = $1),
+			(SELECT count(*) FROM commands WHERE host = $1),
+			(SELECT count(*) FROM schedules WHERE host = $1)`, host).
+			Scan(&transcripts, &transcriptEntries, &agents, &workspaces, &commands, &schedules); err != nil {
+			return err
+		}
+		brokerTag, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE account_id = $1 AND host = $2`, id, host)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, id, host, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, id, host, now); err != nil {
+			return err
+		}
+		if err := fleet.Forget(ctx, tx, host); err != nil {
+			return err
+		}
+		counts := map[string]int64{
+			"transcripts":        transcripts,
+			"transcript_entries": transcriptEntries,
+			"agents":             agents,
+			"workspaces":         workspaces,
+			"commands":           commands,
+			"schedules":          schedules,
+			"host_keys":          1,
+			"broker_lease_hosts": brokerTag.RowsAffected(),
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(id),
+			Action:     "host.remove",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary: map[string]any{
+				"host":                      host,
+				"saved_chats":               transcripts,
+				"broker_lease_host_removed": brokerTag.RowsAffected() > 0,
+			},
+			DeletedCounts: counts,
+		}); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(id),
+			Action:        "host_key.revoke",
+			ObjectType:    "host_key",
+			ObjectID:      host,
+			Summary:       map[string]any{"host": host, "reason": "host_removed"},
+			DeletedCounts: map[string]int64{"host_keys": 1},
+		})
 	})
 }

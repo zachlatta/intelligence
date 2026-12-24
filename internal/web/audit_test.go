@@ -1,0 +1,713 @@
+package web
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/timing"
+	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// TestAuditEndToEndHostRemovalTodayCase exercises the primary scenario: a host with saved agent
+// chats and a broker_lease_hosts entry is removed in a signed-in browser, and one documented SQL
+// query against audit_log returns who removed it, when, which browser session, device, client IP,
+// which host, and how many saved chats went with it.
+func TestAuditEndToEndHostRemovalTodayCase(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SecretBox = testSecretBox(t) })
+
+	// Create a real user and sign in from Chrome on Mac with a known client IP.
+	signUpHeaders := map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"X-Forwarded-For": "203.0.113.55",
+	}
+	rec := call(t, anon(h), http.MethodPost, "/api/accounts", `{"username":"alice","password":"correct-horse-battery-staple"}`, signUpHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("sign up: %d %s", rec.Code, rec.Body)
+	}
+	var aliceAcct struct{ ID int64 }
+	if err := json.Unmarshal(rec.Body.Bytes(), &aliceAcct); err != nil {
+		t.Fatal(err)
+	}
+	aliceCookies := rec.Result().Cookies()
+
+	// Enroll & claim host-alpha, collect its key, report workspaces/agents, save 2 transcripts,
+	// and register host-alpha in broker_lease_hosts.
+	enrollRec := call(t, anon(h), http.MethodPost, "/api/host-enrollments", `{"host":"host-alpha"}`, nil)
+	if enrollRec.Code != http.StatusCreated {
+		t.Fatalf("enroll: %d %s", enrollRec.Code, enrollRec.Body)
+	}
+	var enr struct{ ID, Code, Secret string }
+	if err := json.Unmarshal(enrollRec.Body.Bytes(), &enr); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/host-enrollments/claim", `{"code":"`+enr.Code+`"}`, signUpHeaders, aliceCookies...); rec.Code != http.StatusOK {
+		t.Fatalf("claim: %d %s", rec.Code, rec.Body)
+	}
+	keyRec := call(t, anon(h), http.MethodPost, "/api/host-enrollments/"+enr.ID+"/key", "", map[string]string{
+		"Authorization":   "Bearer " + enr.Secret,
+		"X-Forwarded-For": "198.51.100.12",
+	})
+	if keyRec.Code != http.StatusOK {
+		t.Fatalf("collect key: %d %s", keyRec.Code, keyRec.Body)
+	}
+	// Seed hosts + 2 saved transcripts and a broker_lease_hosts entry.
+	ctx := t.Context()
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen) VALUES ('host-alpha', now())`); err != nil {
+		t.Fatal(err)
+	}
+	for _, agentID := range []string{"agent-chat-1", "agent-chat-2"} {
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-alpha', $1, 'e1', now())`, agentID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, at, item)
+			VALUES ('host-alpha', $1, 0, 1, now(), '{"kind":"user_message","text":"private chat"}'::jsonb)`, agentID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/broker/hosts", `{"host":"host-alpha","providers":["claude"]}`, signUpHeaders, aliceCookies...); rec.Code != http.StatusOK {
+		t.Fatalf("set broker lease host: %d %s", rec.Code, rec.Body)
+	}
+
+	// Capture Alice's non-secret session UUID before removal.
+	var wantSessionID string
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM sessions WHERE account_id = $1`, aliceAcct.ID).Scan(&wantSessionID); err != nil {
+		t.Fatalf("lookup session id: %v", err)
+	}
+
+	// Remove host-alpha from Chrome on Mac.
+	if rec := call(t, anon(h), http.MethodDelete, "/api/hosts/host-alpha", "", signUpHeaders, aliceCookies...); rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/hosts/host-alpha: %d %s", rec.Code, rec.Body)
+	}
+
+	// Verify broker_lease_hosts row was removed in the same transaction.
+	var remainingLeaseHosts int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM broker_lease_hosts WHERE host = 'host-alpha'`).Scan(&remainingLeaseHosts); err != nil {
+		t.Fatal(err)
+	}
+	if remainingLeaseHosts != 0 {
+		t.Fatalf("broker_lease_hosts remaining = %d, want 0", remainingLeaseHosts)
+	}
+
+	// The README's first example query, as documented, says who, when, from where, which host and
+	// how many saved chats went with it.
+	rec = call(t, anon(h), http.MethodPost, "/api/sql", q(documentedAuditQuery(t, "../../README.md", 0, "host-alpha")), signUpHeaders, aliceCookies...)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("SQL query: %d %s", rec.Code, rec.Body)
+	}
+	var res sqlResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	removal := map[string]any{}
+	seen := []string{}
+	for _, row := range res.Rows {
+		named := map[string]any{}
+		for i, c := range res.Columns {
+			named[c.Name] = row[i]
+		}
+		action := fmt.Sprint(named["action"])
+		seen = append(seen, action)
+		if action == "host.remove" {
+			removal = named
+		}
+	}
+	for column, want := range map[string]any{
+		"actor_kind": "browser", "actor_id": "alice", "object_id": "host-alpha", "result": "done",
+		"session_id": wantSessionID, "device": "Chrome on Mac", "client_addr": "203.0.113.55",
+	} {
+		if removal[column] != want {
+			t.Errorf("%s = %v, want %v", column, removal[column], want)
+		}
+	}
+	at, err := time.Parse(time.RFC3339Nano, fmt.Sprint(removal["created_at"]))
+	if err != nil || time.Since(at).Abs() > time.Minute {
+		t.Errorf("created_at = %v (%v), want now", removal["created_at"], err)
+	}
+	counts, _ := json.Marshal(removal["deleted_counts"])
+	for _, want := range []string{`"transcripts":2`, `"broker_lease_hosts":1`, `"host_keys":1`} {
+		if !strings.Contains(strings.ReplaceAll(strings.ReplaceAll(string(counts), " ", ""), `\"`, `"`), want) {
+			t.Errorf("deleted_counts = %s, want %s", counts, want)
+		}
+	}
+	for _, want := range []string{"host.claim", "host_key.create", "broker_lease_host.set", "host_key.revoke"} {
+		if !slices.Contains(seen, want) {
+			t.Errorf("the host's history %v lacks %s", seen, want)
+		}
+	}
+}
+
+// documentedAuditQuery is the nth example query on audit_log in a document agents or people read,
+// asked about host.
+func documentedAuditQuery(t *testing.T, path string, n int, host string) string {
+	t.Helper()
+	doc, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries []string
+	for _, block := range strings.Split(string(doc), "```sql\n")[1:] {
+		query, _, _ := strings.Cut(block, "```")
+		if strings.Contains(query, "FROM audit_log") {
+			queries = append(queries, query)
+		}
+	}
+	if len(queries) != 3 {
+		t.Fatalf("%s has %d example queries on audit_log, want 3", path, len(queries))
+	}
+	return strings.ReplaceAll(queries[n], "example-host", host)
+}
+
+// TestDocumentedAuditQueriesRun runs every example query README and the MCP readme give agents.
+func TestDocumentedAuditQueriesRun(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	for _, path := range []string{"../../README.md", "mcp_readme.md"} {
+		for n := range 3 {
+			if code, body := sqlPost(t, h, q(documentedAuditQuery(t, path, n, "host-1"))); code != http.StatusOK {
+				t.Errorf("%s, query %d: %d %s", path, n+1, code, body.Error)
+			}
+		}
+	}
+}
+
+// TestAuditTransactionalRollbackOnInsertFailure proves that when inserting into audit_events
+// fails, the enclosing state-changing transaction rolls back and the change does not happen.
+func TestAuditTransactionalRollbackOnInsertFailure(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ts := h.(*testServer)
+	ctx := t.Context()
+
+	sendReport(t, h, sampleReport) // host-1
+	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, created_at, updated_at)
+		VALUES ($1, 'host-1', 'host', ARRAY['claude'], 24, true, now(), now())`, ts.acct.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install a trigger that rejects all inserts into audit_events.
+	if _, err := ts.d.Owner.Exec(ctx, `
+		CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated audit failure';
+		END
+		$$;
+		CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events
+			FOR EACH ROW EXECUTE FUNCTION fail_audit_insert();`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = ts.d.Owner.Exec(ctx, `DROP TRIGGER IF EXISTS fail_audit_insert ON audit_events; DROP FUNCTION IF EXISTS fail_audit_insert()`)
+	}()
+
+	// Attempt to remove host-1: must fail and roll back host_keys, hosts, and broker_lease_hosts.
+	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-1", "", sameOriginFetch); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("DELETE /api/hosts/host-1 with failing audit = %d %s, want 500", rec.Code, rec.Body)
+	}
+	var hasKey, hasHost, hasBrokerHost bool
+	_ = ts.d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = 'host-1')`).Scan(&hasKey)
+	_ = ts.d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts WHERE name = 'host-1')`).Scan(&hasHost)
+	_ = ts.d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM broker_lease_hosts WHERE host = 'host-1')`).Scan(&hasBrokerHost)
+	if !hasKey || !hasHost || !hasBrokerHost {
+		t.Fatalf("host removal was not rolled back on audit failure: key=%v host=%v brokerHost=%v", hasKey, hasHost, hasBrokerHost)
+	}
+
+	// Attempt to create a workflow: must fail and roll back workflows table.
+	wfBody := `{"name":"Rollback WF","description":"","definition":{"trigger":"task","host":"host-1","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"opus","instructions":"go"},"steps":[{"id":"s1","kind":"step","title":"Do","instructions":"work"}]}}`
+	if rec := call(t, h, http.MethodPost, "/api/workflows", wfBody, sameOriginFetch); rec.Code < 500 {
+		t.Fatalf("POST /api/workflows with failing audit = %d %s, want 5xx", rec.Code, rec.Body)
+	}
+	var wfCount int
+	_ = ts.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflows WHERE name = 'Rollback WF'`).Scan(&wfCount)
+	if wfCount != 0 {
+		t.Fatalf("workflow committed despite audit failure: count=%d", wfCount)
+	}
+}
+
+// TestAuditRecordsRefusedAttemptsUpToALimit: a refused attempt is recorded with who tried and
+// why, and a repeated one stops being recorded.
+func TestAuditRecordsRefusedAttemptsUpToALimit(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	now := time.Now().UTC() // stands still, so no refusal is allowed for time passing
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = func() time.Time { return now } })
+	ctx := t.Context()
+	phone := map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"User-Agent":      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile Safari/604.1",
+		"X-Forwarded-For": "198.51.100.77",
+	}
+	row := func(where string, args ...any) (n int, last string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(ctx, `SELECT count(*), coalesce(max(concat_ws('|', account_id, actor_kind, actor_id, action, object_type, object_id, device, client_addr, summary->>'reason')), '')
+			FROM audit_events WHERE result = 'refused' AND `+where, args...).Scan(&n, &last); err != nil {
+			t.Fatal(err)
+		}
+		return n, last
+	}
+
+	for range 15 {
+		if rec := call(t, anon(h), http.MethodPost, "/api/session", `{"username":"`+h.acct.Username+`","password":"wrong-password-123456"}`, phone); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("bad sign-in = %d, want 401", rec.Code)
+		}
+	}
+	want := fmt.Sprintf("%d|anonymous|%s|session.sign_in|session||Safari on iPhone|198.51.100.77|bad_credentials", h.acct.ID, h.acct.Username)
+	if n, got := row("action = 'session.sign_in'"); n != 10 || got != want {
+		t.Fatalf("%d refused sign-ins recorded, the last %q; want 10 of %q", n, got, want)
+	}
+
+	// Someone types a password into the username field: it is not kept.
+	call(t, anon(h), http.MethodPost, "/api/session", `{"username":"typed-my-password-here","password":"x"}`, phone)
+	if n, got := row("summary->>'reason' = 'unknown_username'"); n != 1 || strings.Contains(got, "typed-my-password") {
+		t.Fatalf("sign-in with an unknown username recorded %d times, as %q", n, got)
+	}
+
+	for name, c := range map[string]struct {
+		h             http.Handler
+		method, path  string
+		body          string
+		header        map[string]string
+		code          int
+		where, wanted string
+	}{
+		"a host of nobody": {h, "DELETE", "/api/hosts/not-mine", "", sameOriginFetch, 404, "object_id = 'not-mine'",
+			fmt.Sprintf("%d|browser|%s|host.remove|host|not-mine", h.acct.ID, h.acct.Username)},
+		"a workflow of nobody": {h, "DELETE", "/api/workflows/00000000-0000-4000-8000-000000000009", "", sameOriginFetch, 404, "action = 'request.refused' AND object_id LIKE '%/api/workflows/%'",
+			fmt.Sprintf("%d|browser|%s|request.refused|route|DELETE /api/workflows/00000000-0000-4000-8000-000000000009", h.acct.ID, h.acct.Username)},
+		"no session": {anon(h), "DELETE", "/api/hosts/host-7", "", sameOriginFetch, 401, "object_id = 'DELETE /api/hosts/host-7'",
+			"anonymous||request.refused|route|DELETE /api/hosts/host-7"},
+		"another site": {h, "DELETE", "/api/hosts/host-8", "", map[string]string{"Sec-Fetch-Site": "cross-site"}, 403, "object_id = 'DELETE /api/hosts/host-8'",
+			"anonymous||request.refused|route|DELETE /api/hosts/host-8"},
+		"a bad host key": {anon(h), "POST", "/api/agent-tokens", "{}", map[string]string{"Authorization": "Bearer ibk_not-a-key"}, 401, "object_id = 'POST /api/agent-tokens'",
+			"anonymous||request.refused|route|POST /api/agent-tokens"},
+	} {
+		if rec := call(t, c.h, c.method, c.path, c.body, c.header); rec.Code != c.code {
+			t.Errorf("%s: %d %s, want %d", name, rec.Code, rec.Body, c.code)
+		}
+		if n, got := row(c.where); n != 1 || !strings.HasPrefix(got, c.wanted) {
+			t.Errorf("%s: recorded %d times, as %q; want once as %q", name, n, got, c.wanted)
+		}
+	}
+
+	// A malformed request changes nothing and is not an attempt.
+	call(t, h, http.MethodPost, "/api/hosts/host-1/archived", `{"archived":`, sameOriginFetch)
+	if n, got := row("object_id LIKE '%/archived'"); n != 1 || !strings.Contains(got, "not found") { // host-1 is not joined yet
+		t.Errorf("malformed request recorded %d times, as %q", n, got)
+	}
+}
+
+// TestAuditLogNamesWhoActedInEveryTrail: the trails that audit_log reads beside audit_events say
+// who acted, and a browser's session, device and address.
+func TestAuditLogNamesWhoActedInEveryTrail(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	sendReport(t, h, sampleReport)
+	browser := map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+		"X-Forwarded-For": "203.0.113.10",
+	}
+	do := func(method, path, body string, header map[string]string, code int) map[string]any {
+		t.Helper()
+		rec := call(t, h, method, path, body, header)
+		if rec.Code != code {
+			t.Fatalf("%s %s: %d %s, want %d", method, path, rec.Code, rec.Body, code)
+		}
+		out := map[string]any{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	wf := do("POST", "/api/workflows", `{"name":"Tidy","description":"","definition":{"trigger":"task","host":"host-1","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"opus","instructions":"go"},"steps":[{"id":"s1","kind":"step","title":"Do","instructions":"work"}]}}`, browser, 201)["id"].(string)
+	id := proposeWorkflowUpdateForTest(t, h, ts.keyFor(t, "host-1"), wf, "Rename it", workflow.Definition{
+		Trigger: "task", Project: workflow.Project{Mode: "fixed", Directory: "/w/app"}, Host: "host-1", Orchestrator: workflow.Orchestrator{Provider: "claude", Model: "opus", Instructions: "go"},
+		Steps: []workflow.Step{{ID: "s1", Kind: "step", Title: "Do", Instructions: "work harder"}},
+	})
+	do("POST", "/api/workflow-proposals/"+id+"/approve", `{}`, browser, 200)
+	do("PUT", "/api/bots/owner-rules", `{"content":"Be kind."}`, browser, 200)
+	bot := do("POST", "/api/bots", `{"slug":"helper","name":"Helper","provider":"claude","model":"opus","bgProvider":"claude","bgModel":"haiku","host":"host-1"}`, browser, 201)["id"].(string)
+	do("PUT", "/api/bots/"+bot+"/files", `{"path":"notes.md","content":"hello"}`, browser, 200)
+
+	var session string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM sessions WHERE account_id = $1`, ts.acct.ID).Scan(&session); err != nil {
+		t.Fatal(err)
+	}
+	who := "browser|" + ts.acct.Username + "|" + session + "|Chrome on Mac|203.0.113.10"
+	for action, object := range map[string]string{
+		"workflow_proposal.approved": id, "workflow.update": wf, "bot_owner_rules.update": fmt.Sprintf("account:%d", ts.acct.ID), "bot_file.write": bot + ":notes.md",
+	} {
+		var got string
+		if err := d.Owner.QueryRow(t.Context(), `SELECT concat_ws('|', actor_kind, actor_id, session_id, device, client_addr) FROM audit_log
+			WHERE action = $1 AND object_id = $2 ORDER BY created_at DESC LIMIT 1`, action, object).Scan(&got); err != nil {
+			t.Errorf("%s of %s: %v", action, object, err)
+			continue
+		}
+		if got != who {
+			t.Errorf("%s was by %q, want %q", action, got, who)
+		}
+	}
+}
+
+// TestAuditPoint3ActionsAndNoSecrets exercises every required area in point 3 and verifies:
+// (a) expected audit_events rows exist, (b) deleting bots/hosts preserves audit rows, and
+// (c) no secret, password, token, cookie, hash, push key, or file/message body ever appears.
+func TestAuditPoint3ActionsAndNoSecrets(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	pub, priv, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vapid, err := webpush.ParseVAPID(pub, priv, "mailto:alerts@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.SecretBox = testSecretBox(t)
+		c.VAPID = vapid
+		fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+		c.DevboxReconciler = &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, Now: time.Now}
+		c.DevboxDetector = &devbox.Detector{DB: d.Owner, Reconciler: c.DevboxReconciler, ProviderName: fake.Name(), Now: time.Now}
+	})
+	ctx := t.Context()
+
+	// 1. Account creation + browser sign-in + session revocation + password change + sign-out.
+	pw1 := "initial-super-secret-password-999"
+	pw2 := "rotated-super-secret-password-888"
+	browserHeaders := map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+		"X-Forwarded-For": "203.0.113.10",
+	}
+	rec := call(t, anon(h), http.MethodPost, "/api/accounts", `{"username":"owner","password":"`+pw1+`"}`, browserHeaders)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signup: %d %s", rec.Code, rec.Body)
+	}
+	var acct struct{ ID int64 }
+	_ = json.Unmarshal(rec.Body.Bytes(), &acct)
+	cookies1 := rec.Result().Cookies()
+
+	// Second session, then revoke it via DELETE /api/sessions/{id}.
+	rec2 := call(t, anon(h), http.MethodPost, "/api/session", `{"username":"owner","password":"`+pw1+`"}`, browserHeaders)
+	if rec2.Code != http.StatusNoContent {
+		t.Fatalf("second sign-in: %d %s", rec2.Code, rec2.Body)
+	}
+	var secondSessID string
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM sessions WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, acct.ID).Scan(&secondSessID); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, anon(h), http.MethodDelete, "/api/sessions/"+secondSessID, "", browserHeaders, cookies1...); rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke session: %d %s", rec.Code, rec.Body)
+	}
+
+	// Change password (rotates sessions).
+	recPW := call(t, anon(h), http.MethodPut, "/api/account/password", `{"current":"`+pw1+`","password":"`+pw2+`"}`, browserHeaders, cookies1...)
+	if recPW.Code != http.StatusNoContent {
+		t.Fatalf("change password: %d %s", recPW.Code, recPW.Body)
+	}
+	cookies := recPW.Result().Cookies()
+
+	// 2. Host join, host key create & replace, intermittent, admission override, archive/unarchive, broker lease host.
+	enrollAndCollect := func(host string) string {
+		er := call(t, anon(h), http.MethodPost, "/api/host-enrollments", `{"host":"`+host+`"}`, nil)
+		var e struct{ ID, Code, Secret string }
+		_ = json.Unmarshal(er.Body.Bytes(), &e)
+		if cr := call(t, anon(h), http.MethodPost, "/api/host-enrollments/claim", `{"code":"`+e.Code+`"}`, browserHeaders, cookies...); cr.Code != http.StatusOK {
+			t.Fatalf("claim %s: %d %s", host, cr.Code, cr.Body)
+		}
+		kr := call(t, anon(h), http.MethodPost, "/api/host-enrollments/"+e.ID+"/key", "", map[string]string{"Authorization": "Bearer " + e.Secret})
+		var k struct{ Key string }
+		_ = json.Unmarshal(kr.Body.Bytes(), &k)
+		return k.Key
+	}
+	hostKey1 := enrollAndCollect("host-beta")
+	hostKey2 := enrollAndCollect("host-beta") // replaces key
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen) VALUES ('host-beta', now())`); err != nil {
+		t.Fatal(err)
+	}
+	if r := call(t, anon(h), http.MethodPost, "/api/hosts/host-beta/intermittent", `{"intermittent":true}`, browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("intermittent: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodPut, "/api/hosts/host-beta/admission", `{"maxConcurrentRuns":3}`, browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("admission put: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodDelete, "/api/hosts/host-beta/admission", "", browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("admission delete: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodPost, "/api/hosts/host-beta/archived", `{"archived":true}`, browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("archive: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodPost, "/api/hosts/host-beta/archived", `{"archived":false}`, browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("unarchive: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodPost, "/api/broker/hosts", `{"host":"host-beta","providers":["claude","codex"]}`, browserHeaders, cookies...); r.Code != http.StatusOK {
+		t.Fatalf("broker host set: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodDelete, "/api/broker/hosts/host-beta", "", browserHeaders, cookies...); r.Code != http.StatusOK {
+		t.Fatalf("broker host remove: %d %s", r.Code, r.Body)
+	}
+
+	// 3. Tokens: MCP, SQL, Client Gateway (with spending limit cap_tokens), Agent approval tokens.
+	mcpRec := call(t, anon(h), http.MethodPost, "/api/mcp-tokens", `{}`, browserHeaders, cookies...)
+	var mcpTok struct{ ID, Token string }
+	_ = json.Unmarshal(mcpRec.Body.Bytes(), &mcpTok)
+	_ = call(t, anon(h), http.MethodDelete, "/api/mcp-tokens/"+mcpTok.ID, "", browserHeaders, cookies...)
+
+	sqlTokRec := call(t, anon(h), http.MethodPost, "/api/sql-tokens", `{"name":"Warehouse","ttl_days":30}`, browserHeaders, cookies...)
+	var sqlTok struct{ ID, Token string }
+	_ = json.Unmarshal(sqlTokRec.Body.Bytes(), &sqlTok)
+	_ = call(t, anon(h), http.MethodPost, "/api/sql-tokens/"+sqlTok.ID+"/revoke", `{}`, browserHeaders, cookies...)
+
+	gwRec := call(t, anon(h), http.MethodPost, "/api/gateway-tokens", `{"name":"Laptop Client","host":"host-beta","providers":["claude"],"cap_tokens":500000,"budget_usd":25}`, browserHeaders, cookies...)
+	var gwTok struct {
+		ID    string `json:"credential_id"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(gwRec.Body.Bytes(), &gwTok)
+	_ = call(t, anon(h), http.MethodPost, "/api/gateway-tokens/"+gwTok.ID+"/revoke", `{}`, browserHeaders, cookies...)
+
+	hostBearer := map[string]string{"Authorization": "Bearer " + hostKey2}
+	atReq := call(t, anon(h), http.MethodPost, "/api/agent-tokens", `{"scope":"all","actions":["input"],"ttl":"1h","reason":"assist"}`, hostBearer)
+	if atReq.Code != http.StatusCreated {
+		t.Fatalf("agent token request: %d %s", atReq.Code, atReq.Body)
+	}
+	var atResp struct {
+		ID          string `json:"id"`
+		ClaimSecret string `json:"claimSecret"`
+	}
+	_ = json.Unmarshal(atReq.Body.Bytes(), &atResp)
+	// Pending poll (202) must NOT create audit rows.
+	if poll := call(t, anon(h), http.MethodPost, "/api/agent-tokens/"+atResp.ID+"/claim", `{"claimSecret":"`+atResp.ClaimSecret+`"}`, hostBearer); poll.Code != http.StatusAccepted {
+		t.Fatalf("pending claim: %d %s", poll.Code, poll.Body)
+	}
+	if appRec := call(t, anon(h), http.MethodPost, "/api/agent-tokens/"+atResp.ID+"/approve", `{}`, browserHeaders, cookies...); appRec.Code != http.StatusOK {
+		t.Fatalf("approve agent token: %d %s", appRec.Code, appRec.Body)
+	}
+	claimRec := call(t, anon(h), http.MethodPost, "/api/agent-tokens/"+atResp.ID+"/claim", `{"claimSecret":"`+atResp.ClaimSecret+`"}`, hostBearer)
+	var claimed struct{ Token string }
+	_ = json.Unmarshal(claimRec.Body.Bytes(), &claimed)
+	if revRec := call(t, anon(h), http.MethodPost, "/api/agent-tokens/"+atResp.ID+"/revoke", `{"reason":"done"}`, browserHeaders, cookies...); revRec.Code != http.StatusOK {
+		t.Fatalf("revoke agent token: %d %s", revRec.Code, revRec.Body)
+	}
+
+	// 4. Connected devices (Web Push register + remove).
+	pushEndpoint := "https://push.example.com/secret-endpoint-token-xyz"
+	pushP256 := "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM"
+	pushAuth := strings.Repeat("AQ", 11) // 16 bytes, base64url
+	pushRec := call(t, anon(h), http.MethodPost, "/api/push-subscriptions",
+		`{"endpoint":"`+pushEndpoint+`","keys":{"p256dh":"`+pushP256+`","auth":"`+pushAuth+`"}}`, browserHeaders, cookies...)
+	if pushRec.Code != http.StatusCreated {
+		t.Fatalf("push subscribe: %d %s", pushRec.Code, pushRec.Body)
+	}
+	var pushResp struct{ ID string }
+	_ = json.Unmarshal(pushRec.Body.Bytes(), &pushResp)
+	if delPush := call(t, anon(h), http.MethodDelete, "/api/push-subscriptions/"+pushResp.ID, "", browserHeaders, cookies...); delPush.Code != http.StatusNoContent {
+		t.Fatalf("push delete: %d %s", delPush.Code, delPush.Body)
+	}
+
+	// 5. Bots create, update, file write (secret-content test), delete; verify audit rows remain.
+	botCreate := call(t, anon(h), http.MethodPost, "/api/bots",
+		`{"slug":"helper","name":"Helper Bot","provider":"claude","model":"opus","bgProvider":"claude","bgModel":"haiku","host":"host-beta"}`,
+		browserHeaders, cookies...)
+	if botCreate.Code != http.StatusCreated {
+		t.Fatalf("bot create: %d %s", botCreate.Code, botCreate.Body)
+	}
+	var botResp struct{ ID string }
+	_ = json.Unmarshal(botCreate.Body.Bytes(), &botResp)
+	secretFileBody := "CONFIDENTIAL_BOT_FILE_CONTENT_DO_NOT_AUDIT_999"
+	if bf := call(t, anon(h), http.MethodPut, "/api/bots/"+botResp.ID+"/files",
+		`{"path":"notes.md","content":"`+secretFileBody+`"}`, browserHeaders, cookies...); bf.Code != http.StatusOK {
+		t.Fatalf("bot file write: %d %s", bf.Code, bf.Body)
+	}
+	if bu := call(t, anon(h), http.MethodPut, "/api/bots/"+botResp.ID, `{"name":"Helper Bot Renamed"}`, browserHeaders, cookies...); bu.Code != http.StatusOK {
+		t.Fatalf("bot update: %d %s", bu.Code, bu.Body)
+	}
+	if bd := call(t, anon(h), http.MethodDelete, "/api/bots/"+botResp.ID, "", browserHeaders, cookies...); bd.Code != http.StatusOK {
+		t.Fatalf("bot delete: %d %s", bd.Code, bd.Body)
+	}
+
+	// 6. Workflows & workflow schedules create, update, pause, resume, delete.
+	wfRec := call(t, anon(h), http.MethodPost, "/api/workflows",
+		`{"name":"Daily Check","description":"desc","definition":{"trigger":"task","host":"host-beta","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"opus","instructions":"go"},"steps":[{"id":"s1","kind":"step","title":"Step","instructions":"do work"}]}}`,
+		browserHeaders, cookies...)
+	if wfRec.Code != http.StatusCreated {
+		t.Fatalf("workflow create: %d %s", wfRec.Code, wfRec.Body)
+	}
+	var wfResp struct{ ID string }
+	_ = json.Unmarshal(wfRec.Body.Bytes(), &wfResp)
+	if r := call(t, anon(h), http.MethodPut, "/api/workflows/"+wfResp.ID+"/default", `{"default":true}`, browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("workflow default: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodPut, "/api/workflows/"+wfResp.ID,
+		`{"name":"Daily Check v2","description":"desc2","definition":{"trigger":"task","host":"host-beta","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"opus","instructions":"go"},"steps":[{"id":"s1","kind":"step","title":"Step","instructions":"do work"}]}}`,
+		browserHeaders, cookies...); r.Code != http.StatusOK {
+		t.Fatalf("workflow update: %d %s", r.Code, r.Body)
+	}
+	schedRec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules",
+		`{"workflowId":"`+wfResp.ID+`","name":"Every morning","input":"Run check","every":"1h"}`,
+		browserHeaders, cookies...)
+	if schedRec.Code != http.StatusCreated {
+		t.Fatalf("schedule create: %d %s", schedRec.Code, schedRec.Body)
+	}
+	var schedResp struct{ ID string }
+	_ = json.Unmarshal(schedRec.Body.Bytes(), &schedResp)
+	_ = call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+schedResp.ID+"/pause", `{}`, browserHeaders, cookies...)
+	_ = call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+schedResp.ID+"/resume", `{}`, browserHeaders, cookies...)
+	_ = call(t, anon(h), http.MethodDelete, "/api/workflow-schedules/"+schedResp.ID, "", browserHeaders, cookies...)
+	_ = call(t, anon(h), http.MethodDelete, "/api/workflows/"+wfResp.ID, "", browserHeaders, cookies...)
+
+	// Spending limits.
+	if r := call(t, anon(h), http.MethodPost, "/api/devbox/quote-defaults", `{"maxHourlyUsd":0.4}`, browserHeaders, cookies...); r.Code >= 300 {
+		t.Fatalf("spending limit: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, anon(h), http.MethodPost, "/api/devbox/quote-defaults", `{}`, browserHeaders, cookies...); r.Code >= 300 {
+		t.Fatalf("clear spending limit: %d %s", r.Code, r.Body)
+	}
+
+	// 7. Server bulk cleanup: timing.Prune.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO http_requests (at, method, route, status, duration_ms)
+		VALUES (now() - interval '45 days', 'GET', '/healthz', 200, 1.0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := timing.Prune(ctx, d.Owner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 8. Sign out.
+	if r := call(t, anon(h), http.MethodDelete, "/api/session", "", browserHeaders, cookies...); r.Code != http.StatusNoContent {
+		t.Fatalf("sign out: %d %s", r.Code, r.Body)
+	}
+
+	// Verify all expected actions were recorded in audit_events.
+	rows, err := d.Owner.Query(ctx, `SELECT action, summary::text, deleted_counts::text, device, client_addr FROM audit_events`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	actions := map[string]int{}
+	var allAuditText strings.Builder
+	for rows.Next() {
+		var act, sum, del, dev, ip string
+		if err := rows.Scan(&act, &sum, &del, &dev, &ip); err != nil {
+			t.Fatal(err)
+		}
+		actions[act]++
+		allAuditText.WriteString(act + " " + sum + " " + del + " " + dev + " " + ip + "\n")
+	}
+	wantActions := []string{
+		"account.create", "session.sign_in", "session.revoke", "account.password_change", "session.revoke_all", "session.sign_out",
+		"host.claim", "host_key.create", "host_key.replace", "host.update", "host.admission_update", "host.admission_clear",
+		"host.archive", "host.unarchive", "broker_lease_host.set", "broker_lease_host.remove",
+		"mcp_token.create", "mcp_token.revoke", "sql_token.create", "sql_token.revoke",
+		"gateway_token.create", "gateway_token.revoke",
+		"agent_token.request", "agent_token.approve", "agent_token.claim", "agent_token.revoke",
+		"device.register", "device.remove",
+		"bot.create", "bot.update", "bot.delete",
+		"workflow.create", "workflow.set_default", "workflow.update", "workflow.delete",
+		"workflow_schedule.create", "workflow_schedule.pause", "workflow_schedule.resume", "workflow_schedule.delete",
+		"spending_limit.update", "spending_limit.clear", "server_cleanup.prune_request_timings",
+	}
+	for _, want := range wantActions {
+		if actions[want] == 0 {
+			t.Errorf("missing audit_events row for action %q (got actions: %v)", want, actions)
+		}
+	}
+
+	// Also verify secrets / file bodies never appear in audit_events OR audit_log view!
+	var viewBlob string
+	if err := d.Owner.QueryRow(ctx, `SELECT coalesce(string_agg(summary::text || ' ' || object_id || ' ' || actor_id, E'\n'), '') FROM audit_log`).Scan(&viewBlob); err != nil {
+		t.Fatal(err)
+	}
+	combined := allAuditText.String() + "\n" + viewBlob
+	forbiddenSecrets := []string{
+		pw1, pw2, hostKey1, hostKey2, mcpTok.Token, sqlTok.Token, gwTok.Token,
+		atResp.ClaimSecret, claimed.Token, pushEndpoint, pushP256, pushAuth, secretFileBody,
+	}
+	for i, sec := range forbiddenSecrets {
+		if sec == "" {
+			t.Errorf("secret %d was never made, so nothing shows it is left out", i)
+		} else if strings.Contains(combined, sec) {
+			t.Errorf("secret %d is in the audit log", i)
+		}
+	}
+}
+
+// TestAuditAccountSeparationAndUnifiedView verifies two accounts each see their own audit_events
+// and domain trail rows in audit_log and never each other's.
+func TestAuditAccountSeparationAndUnifiedView(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ts := h.(*testServer)
+	ctx := t.Context()
+
+	bob := extraAccountFor(t, ts, "bob")
+	asBob := sessionFor(t, ts.store, bob)
+	joinHost(t, ts.store, bob, "bob-only-host")
+
+	// Alice generates an audit_events row and a bot_file_revisions row.
+	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO audit_events (account_id, actor_kind, actor_id, action, object_type, object_id, result)
+		VALUES ($1, 'browser', $2, 'host.update', 'host', 'alice-only-host', 'done')`, ts.acct.ID, ts.acct.Username); err != nil {
+		t.Fatal(err)
+	}
+	// Bob generates a secret_events row.
+	if _, err := ts.d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, host, secret_name)
+		VALUES ($1, 'mint', 'bob-only-host', 'bob/SECRET')`, bob.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query audit_log as Alice: sees alice-only-host, never bob-only-host or bob/SECRET.
+	_, alices := sqlPost(t, h, q(`SELECT source, object_id FROM audit_log ORDER BY created_at DESC LIMIT 100`))
+	aliceOut := fmt.Sprint(alices.Rows)
+	if !strings.Contains(aliceOut, "alice-only-host") {
+		t.Fatalf("alice did not see her own audit_log row: %s", aliceOut)
+	}
+	if strings.Contains(aliceOut, "bob-only-host") || strings.Contains(aliceOut, "bob/SECRET") {
+		t.Fatalf("alice saw bob's audit_log rows: %s", aliceOut)
+	}
+
+	// Query audit_log as Bob: sees bob/SECRET (from secret_events) and bob-only-host, never alice-only-host.
+	bobRec := call(t, h, http.MethodPost, "/api/sql", q(`SELECT source, object_id FROM audit_log ORDER BY created_at DESC LIMIT 100`), sameOriginFetch, asBob)
+	if bobRec.Code != http.StatusOK {
+		t.Fatalf("bob sql: %d %s", bobRec.Code, bobRec.Body)
+	}
+	bobOut := bobRec.Body.String()
+	if !strings.Contains(bobOut, "bob/SECRET") || !strings.Contains(bobOut, "secret_events") {
+		t.Fatalf("bob did not see secret_events in audit_log: %s", bobOut)
+	}
+	if strings.Contains(bobOut, "alice-only-host") {
+		t.Fatalf("bob saw alice's audit_log rows: %s", bobOut)
+	}
+}
+
+// TestAuditRecordsChatsDeletedWithArchivedAgents: a host's report of agents it archived deletes
+// their saved chats, which the log says, and an ordinary report writes nothing.
+func TestAuditRecordsChatsDeletedWithArchivedAgents(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, sampleReport)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', 'archived-agent', 'e1', now())`); err != nil {
+		t.Fatal(err)
+	}
+	sendReport(t, h, sampleReport)
+	sendReport(t, h, sampleReport)
+	var rows, chats int
+	var mine bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*), sum((deleted_counts->>'transcripts')::int), bool_and(account_id = $1 AND object_id = 'host-1')
+		FROM audit_events WHERE action = 'server_cleanup.remove_chats'`, h.(*testServer).acct.ID).Scan(&rows, &chats, &mine); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 || chats != 1 || !mine {
+		t.Fatalf("%d rows for %d deleted chats (the account's own: %v), want 1 for 1", rows, chats, mine)
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Reopen restores review state only. Applying the snapshot still needs approval.
@@ -78,7 +80,7 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='pending',decided_at=NULL,decided_by='',decided_agent_token_id=NULL,decided_agent_id='',advisor_woken_revision=0,advisor_woken_at=NULL,advisor_wake_attempts=0 WHERE id=$1`, id); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
-		VALUES ($1, $2, 'reopened', $3, false, $4)`, id, account, actor, now)
+	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at, caller)
+		VALUES ($1, $2, 'reopened', $3, false, $4, $5)`, id, account, actor, now, audit.Caller(ctx))
 	return err
 }

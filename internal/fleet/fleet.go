@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -214,9 +215,24 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
             AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = d.host AND h.workspace->>'id' = d.workspace_id)`, rep.Name); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `DELETE FROM transcripts t WHERE t.host = $1
-			AND NOT EXISTS (SELECT 1 FROM recorded_agents a WHERE a.host = t.host AND a.id = t.agent_id)`, rep.Name); err != nil {
+		chats, err := tx.Exec(ctx, `DELETE FROM transcripts t WHERE t.host = $1
+			AND NOT EXISTS (SELECT 1 FROM recorded_agents a WHERE a.host = t.host AND a.id = t.agent_id)`, rep.Name)
+		if err != nil {
 			return err
+		}
+		if n := chats.RowsAffected(); n > 0 {
+			account, err := hostAccountIDTx(ctx, tx, rep.Name)
+			if err != nil {
+				return err
+			}
+			if err := audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt: at, AccountID: account, Actor: audit.Actor{Kind: audit.ActorServer}, Action: "server_cleanup.remove_chats",
+				ObjectType: "host", ObjectID: rep.Name,
+				Summary:       map[string]any{"reason": "agents_archived_on_host"},
+				DeletedCounts: map[string]int64{"transcripts": n},
+			}); err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec(ctx, notifySQL, AgentsTopic(rep.Name))
 		return err

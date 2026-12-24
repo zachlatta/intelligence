@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -53,8 +54,9 @@ func (a *app) collectKey(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	claimed, stop := a.changes.Subscribe(fleet.EnrollmentTopic(id)) // before trying: no claim is missed
 	defer stop()
+	reqCtx := audit.WithActor(r.Context(), anonymousCaller(r))
 	for {
-		key, host, err := a.store.Collect(r.Context(), id, secret)
+		key, host, err := a.store.Collect(reqCtx, id, secret)
 		switch {
 		case err == nil:
 			writeJSON(w, map[string]string{"key": key, "host": host})
@@ -84,6 +86,9 @@ func (a *app) claimHost(v viewer) http.HandlerFunc {
 		}
 		host, err := a.store.Claim(r.Context(), v.acct, req.Code)
 		if err != nil {
+			if errors.Is(err, accounts.ErrNoSuchCode) || errors.Is(err, accounts.ErrHostTaken) {
+				a.recordRefusal(r, audit.AccountID(v.acct.ID), "host.claim", "host", "", refusalReason(err))
+			}
 			accountError(w, err)
 			return
 		}
@@ -94,7 +99,11 @@ func (a *app) claimHost(v viewer) http.HandlerFunc {
 // removeHost is DELETE /api/hosts/{host}: the host leaves the account, with all it reported.
 func (a *app) removeHost(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := a.store.RemoveHost(r.Context(), v.acct.ID, r.PathValue("host")); err != nil {
+		host := r.PathValue("host")
+		if err := a.store.RemoveHost(r.Context(), v.acct.ID, host); err != nil {
+			if errors.Is(err, accounts.ErrNoSuchHost) {
+				a.recordRefusal(r, audit.AccountID(v.acct.ID), "host.remove", "host", host, "not_found")
+			}
 			accountError(w, err)
 			return
 		}
@@ -195,6 +204,7 @@ func (a *app) setArchived(account int64) http.HandlerFunc {
 			http.Error(w, host+" has not reported yet", http.StatusNotFound)
 			return
 		case errors.As(err, &busy):
+			a.recordRefusal(r, audit.AccountID(account), "host.archive", "host", host, "active_runs")
 			http.Error(w, busy.Error(), http.StatusConflict)
 			return
 		case err != nil:

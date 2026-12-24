@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -339,8 +340,8 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 			FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at)
-			SELECT id, account_id, 'edited', $2, revision, false, $3 FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
+			SELECT id, account_id, 'edited', $2, revision, false, $3, $4::jsonb FROM workflow_proposals WHERE id = $1`, proposalID, actor, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET status = 'accepted', updated_at = $2

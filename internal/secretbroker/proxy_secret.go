@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // The owner's path for a static proxy secret (README "Secret broker", Proxy secrets from the
@@ -437,13 +438,24 @@ func (a *Admin) GrantProxySecret(ctx context.Context, account int64, by, catalog
 				return ErrStaleReview
 			}
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, approval, expires_at, granted_by, granted_at)
-			VALUES ($1, $2::uuid, 'workflow', $3, 'proxy', $4, $5, $6, $7)`,
-			account, catalog, g.WorkflowID, approval, g.ExpiresAt, by, now)
+		var newGrantID string
+		err = tx.QueryRow(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, approval, expires_at, granted_by, granted_at)
+			VALUES ($1, $2::uuid, 'workflow', $3, 'proxy', $4, $5, $6, $7) RETURNING id::text`,
+			account, catalog, g.WorkflowID, approval, g.ExpiresAt, by, now).Scan(&newGrantID)
 		if isUnique(err) {
 			return ErrStaleReview
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "proxy_secret.grant",
+			ObjectType: "secret_grant",
+			ObjectID:   newGrantID,
+			Summary:    map[string]any{"catalog_id": catalog, "workflow_id": g.WorkflowID, "approval": approval, "expires_at": g.ExpiresAt},
+		})
 	})
 	if err != nil {
 		return WorkflowProxySecretAccess{}, err
@@ -463,14 +475,28 @@ func (a *Admin) RevokeProxySecretGrant(ctx context.Context, account int64, by, c
 		return WorkflowProxySecretAccess{}, ErrNotFound
 	}
 	var wf string
-	err := a.DB.QueryRow(ctx, `UPDATE secret_grants g SET revoked_at = $4, revoked_by = $5
-		FROM secret_catalog c
-		WHERE g.id = $1::uuid AND g.catalog_id = $2::uuid AND g.account_id = $3 AND g.principal_kind = 'workflow' AND g.revoked_at IS NULL
-		  AND c.id = g.catalog_id AND c.account_id = g.account_id AND c.engine = 'static'
-		RETURNING g.principal`, grant, catalog, account, a.now(), by).Scan(&wf)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return WorkflowProxySecretAccess{}, ErrNotFound
-	}
+	now := a.now()
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `UPDATE secret_grants g SET revoked_at = $4, revoked_by = $5
+			FROM secret_catalog c
+			WHERE g.id = $1::uuid AND g.catalog_id = $2::uuid AND g.account_id = $3 AND g.principal_kind = 'workflow' AND g.revoked_at IS NULL
+			  AND c.id = g.catalog_id AND c.account_id = g.account_id AND c.engine = 'static'
+			RETURNING g.principal`, grant, catalog, account, now, by).Scan(&wf)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "proxy_secret.revoke",
+			ObjectType: "secret_grant",
+			ObjectID:   grant,
+			Summary:    map[string]any{"catalog_id": catalog, "workflow_id": wf},
+		})
+	})
 	if err != nil {
 		return WorkflowProxySecretAccess{}, err
 	}

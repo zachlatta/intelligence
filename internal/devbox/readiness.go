@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -69,6 +70,12 @@ func (r *Reconciler) AddRepo(ctx context.Context, accountID int64, idOrHost stri
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET repos = $2 WHERE id = $1`, id, rawRepos); err != nil {
+			return err
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(accountID), Action: "devbox.add_repo", ObjectType: "devbox", ObjectID: id,
+			Summary: map[string]any{"host": hostName, "repository": norm.Repo},
+		}); err != nil {
 			return err
 		}
 		res = AddRepoResult{

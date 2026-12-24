@@ -1163,7 +1163,7 @@ func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Key
 const hostRetention = 90 * 24 * time.Hour
 
 func pruneHosts(ctx context.Context, reg *fleet.Registry) {
-	t := time.NewTicker(time.Hour)
+	t := time.NewTicker(24 * time.Hour) // each pass that deletes something is a row in the audit log
 	defer t.Stop()
 	for {
 		if err := reg.PruneHosts(ctx, time.Now().Add(-hostRetention)); err != nil && ctx.Err() == nil {

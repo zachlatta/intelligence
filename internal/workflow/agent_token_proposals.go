@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // AgentTokenProposalEditRequest holds the fields an agent approval token or bot agent session
@@ -302,9 +304,9 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at)
-			VALUES ($1, $2, 'rejected', $3, $4, $5, $6, $7, $8, $9, true, $10)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, reason, now); err != nil {
+			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at, caller)
+			VALUES ($1, $2, 'rejected', $3, $4, $5, $6, $7, $8, $9, true, $10, $11)`,
+			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, reason, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
@@ -399,9 +401,9 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at)
-			VALUES ($1, $2, 'withdrawn', $3, $4, $5, $6, $7, $8, $9, true, $10)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, reason, now); err != nil {
+			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, reason, on_behalf_of, at, caller)
+			VALUES ($1, $2, 'withdrawn', $3, $4, $5, $6, $7, $8, $9, true, $10, $11)`,
+			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, reason, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
@@ -653,9 +655,9 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at)
-			VALUES ($1, $2, 'edited', $3, $4, $5, $6, $7, $8, true, $9)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), nextRev, now); err != nil {
+			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at, caller)
+			VALUES ($1, $2, 'edited', $3, $4, $5, $6, $7, $8, true, $9, $10)`,
+			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), nextRev, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
@@ -881,9 +883,9 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		}
 
 		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at)
-			VALUES ($1, $2, 'approved', $3, $4, $5, $6, $7, $8, true, $9)`,
-			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, now); err != nil {
+			(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at, caller)
+			VALUES ($1, $2, 'approved', $3, $4, $5, $6, $7, $8, true, $9, $10)`,
+			proposalID, cur.Account, actor, agentID, cur.ID, nullableUUID(cur.BotID), botTurnOf(ctx), rev, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
@@ -962,9 +964,9 @@ func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
-		(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at)
-		VALUES ($1, $2, 'approved', $3, $4, $5, NULL, $6, $7, true, $8)`,
-		proposalID, cur.Account, actor, agentID, cur.ID, botTurnOf(ctx), rev, now); err != nil {
+		(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at, caller)
+		VALUES ($1, $2, 'approved', $3, $4, $5, NULL, $6, $7, true, $8, $9)`,
+		proposalID, cur.Account, actor, agentID, cur.ID, botTurnOf(ctx), rev, now, audit.Caller(ctx)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {

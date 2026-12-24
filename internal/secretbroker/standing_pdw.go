@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Standing read-only PDW (README "Secret broker", Standing read-only PDW): the account's owner
@@ -157,8 +159,8 @@ func (a *Admin) policyEvent(ctx context.Context, tx pgx.Tx, account int64, by, a
 	if detail == nil {
 		detail = map[string]any{}
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO secret_policy_events (account_id, at, actor, action, grant_id, scope, detail)
-		VALUES ($1, $2, $3, $4, $5::uuid, $6, $7)`, account, at, by, action, grant, scope, detail)
+	_, err := tx.Exec(ctx, `INSERT INTO secret_policy_events (account_id, at, actor, action, grant_id, scope, detail, caller)
+		VALUES ($1, $2, $3, $4, $5::uuid, $6, $7, $8)`, account, at, by, action, grant, scope, detail, audit.Caller(ctx))
 	return err
 }
 

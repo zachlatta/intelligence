@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // SQLReadTokenPrefix is the prefix of a narrow read-only SQL token, accepted only on /api/sql.
@@ -58,9 +60,21 @@ func (s *Store) CreateSQLReadToken(ctx context.Context, a Account, name string, 
 		CreatedAt: now,
 		ExpiresAt: now.Add(ttl),
 	}
-	err = s.p.QueryRow(ctx, `INSERT INTO sql_read_tokens (account_id, name, token_prefix, token_hash, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
-		a.ID, clean, prefix, sha(raw), now, out.ExpiresAt).Scan(&out.ID)
+	err = pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO sql_read_tokens (account_id, name, token_prefix, token_hash, created_at, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
+			a.ID, clean, prefix, sha(raw), now, out.ExpiresAt).Scan(&out.ID); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "sql_token.create",
+			ObjectType: "sql_token",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"name": clean, "token_prefix": prefix, "expires_at": out.ExpiresAt},
+		})
+	})
 	if err != nil {
 		return SQLReadToken{}, err
 	}
@@ -115,7 +129,27 @@ func (s *Store) RevokeSQLReadToken(ctx context.Context, a Account, id string) (b
 	if !workflowKeyUUIDRe.MatchString(id) {
 		return false, nil
 	}
-	tag, err := s.p.Exec(ctx, `UPDATE sql_read_tokens SET revoked_at = $3
-		WHERE account_id = $1 AND id = $2 AND revoked_at IS NULL`, a.ID, id, s.Now())
-	return tag.RowsAffected() == 1, err
+	var revoked bool
+	now := s.Now()
+	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		var name string
+		err := tx.QueryRow(ctx, `UPDATE sql_read_tokens SET revoked_at = $3
+			WHERE account_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING name`, a.ID, id, now).Scan(&name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		revoked = true
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "sql_token.revoke",
+			ObjectType: "sql_token",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": name},
+		})
+	})
+	return revoked, err
 }

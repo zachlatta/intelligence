@@ -15,13 +15,15 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Retention is how long timing rows are kept.
 const Retention = 30 * 24 * time.Hour
 
 // PruneEvery is how often Run prunes rows older than Retention (and once when it starts).
-const PruneEvery = time.Hour
+const PruneEvery = 24 * time.Hour
 
 // FlushEvery is how often the server writes queued requests.
 const FlushEvery = time.Second
@@ -153,14 +155,14 @@ func RecordPageLoad(ctx context.Context, db *pgxpool.Pool, p PageLoad) error {
 func Prune(ctx context.Context, db *pgxpool.Pool, now time.Time) (int64, error) {
 	before := now.Add(-Retention)
 	var n int64
-	for _, table := range []string{"http_requests", "page_loads"} {
-		tag, err := db.Exec(ctx, `DELETE FROM `+table+` WHERE at < $1`, before)
-		if err != nil {
-			return n, fmt.Errorf("prune %s: %w", table, err)
-		}
-		n += tag.RowsAffected()
-	}
-	return n, nil
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
+		n, err = audit.PruneTx(ctx, tx, "server_cleanup.prune_request_timings", map[string]any{"older_than": before.UTC()}, map[string]string{
+			"http_requests": `DELETE FROM http_requests WHERE at < $1 RETURNING account_id`,
+			"page_loads":    `DELETE FROM page_loads WHERE at < $1 RETURNING account_id`,
+		}, before)
+		return err
+	})
+	return n, err
 }
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/schedule"
 )
 
@@ -373,6 +374,16 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if out, err = insertRoutine(ctx, tx, account, b.ID, actor, r); err != nil {
 			return err
 		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  s.now(),
+			AccountID:  audit.AccountID(account),
+			Action:     "bot_routine.create",
+			ObjectType: "bot_routine",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"bot_id": b.ID, "bot_slug": b.Slug, "name": out.Name, "status": out.Status},
+		}); err != nil {
+			return err
+		}
 		return publish(ctx, tx, account, b.ID)
 	})
 	return out, err
@@ -453,12 +464,24 @@ func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
-		if out, err = insertRoutine(ctx, tx, account, t.BotID, actor, r); err != nil || out.RunAt == nil || t.AskedMessageID == 0 {
+		if out, err = insertRoutine(ctx, tx, account, t.BotID, actor, r); err != nil {
 			return err
 		}
-		// what it does later is still what the owner asked for
-		_, err = tx.Exec(ctx, `UPDATE bot_routines SET asked_message_id = $2 WHERE id = $1`, out.ID, t.AskedMessageID)
-		return err
+		if out.RunAt != nil && t.AskedMessageID != 0 {
+			// what it does later is still what the owner asked for
+			if _, err = tx.Exec(ctx, `UPDATE bot_routines SET asked_message_id = $2 WHERE id = $1`, out.ID, t.AskedMessageID); err != nil {
+				return err
+			}
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Actor:      audit.Actor{Kind: audit.ActorBotTurn, ID: turnID},
+			Action:     "bot_routine.create",
+			ObjectType: "bot_routine",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"bot_id": t.BotID, "name": out.Name, "status": out.Status},
+		})
 	})
 	return out, err
 }
@@ -483,6 +506,7 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
+		was := r
 		if err := updateRoutineTx(ctx, tx, &r, spec, turnActor(*t), now); err != nil {
 			return err
 		}
@@ -490,7 +514,18 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 			return err
 		}
 		out, err = lockRoutine(ctx, tx, account, t.BotID, r.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Actor:      audit.Actor{Kind: audit.ActorBotTurn, ID: turnID},
+			Action:     "bot_routine.update",
+			ObjectType: "bot_routine",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"bot_id": t.BotID, "name": out.Name, "status": out.Status, "changed_fields": changedRoutineFields(was, out)},
+		})
 	})
 	return out, err
 }
@@ -503,13 +538,14 @@ const (
 )
 
 // removeRoutineTx deletes routine id (locked), canceling its turns that have not started: its instructions go
-// with it. One already on its way to a host has them, and goes on.
-func removeRoutineTx(ctx context.Context, tx pgx.Tx, id, by string, now time.Time) error {
+// with it. One already on its way to a host has them, and goes on. It says how many firings went too.
+func removeRoutineTx(ctx context.Context, tx pgx.Tx, id, by string, now time.Time) (firings int64, err error) {
 	if err := cancelRemovedTx(ctx, tx, `routine_id = $1 AND status = 'queued'`, id, by, now); err != nil {
-		return err
+		return 0, err
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, id)
-	return err
+	err = tx.QueryRow(ctx, `DELETE FROM bot_routines r WHERE id = $1
+		RETURNING (SELECT count(*) FROM bot_routine_firings f WHERE f.routine_id = r.id)`, id).Scan(&firings)
+	return firings, err
 }
 
 // cancelRemovedTx cancels the turns where (of $1, id) says, as their routine was removed.
@@ -526,7 +562,20 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
-		return removeRoutineTx(ctx, tx, r.ID, turnActor(*t).Name, now)
+		firings, err := removeRoutineTx(ctx, tx, r.ID, turnActor(*t).Name, now)
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(account),
+			Actor:         audit.Actor{Kind: audit.ActorBotTurn, ID: turnID},
+			Action:        "bot_routine.delete",
+			ObjectType:    "bot_routine",
+			ObjectID:      r.ID,
+			Summary:       map[string]any{"bot_id": t.BotID, "name": r.Name},
+			DeletedCounts: map[string]int64{"bot_routines": 1, "bot_routine_firings": firings},
+		})
 	})
 	return err
 }
@@ -542,7 +591,7 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		now := s.now()
+		now, was := s.now(), r
 		if err := fn(tx, &r, now); err != nil {
 			return err
 		}
@@ -556,9 +605,24 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 			return err
 		}
 		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "bot_routine.update",
+			ObjectType: "bot_routine",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"bot_id": b.ID, "bot_slug": b.Slug, "name": out.Name, "status": out.Status, "changed_fields": changedRoutineFields(was, out)},
+		})
 	})
 	return out, err
+}
+
+// changedRoutineFields names what an update changed, leaving out what follows from it.
+func changedRoutineFields(before, after Routine) []string {
+	return audit.ChangedFields(before, after, "updatedAt", "nextAt")
 }
 
 // DeleteRoutine removes the account's routine id of the bot ref names, with its firings.
@@ -572,10 +636,23 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		if err := removeRoutineTx(ctx, tx, r.ID, actor.Name, s.now()); err != nil {
+		now := s.now()
+		firings, err := removeRoutineTx(ctx, tx, r.ID, actor.Name, now)
+		if err != nil {
 			return err
 		}
 		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID); err != nil {
+			return err
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(account),
+			Action:        "bot_routine.delete",
+			ObjectType:    "bot_routine",
+			ObjectID:      r.ID,
+			Summary:       map[string]any{"bot_id": b.ID, "bot_slug": b.Slug, "name": r.Name},
+			DeletedCounts: map[string]int64{"bot_routines": 1, "bot_routine_firings": firings},
+		}); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, b.ID)

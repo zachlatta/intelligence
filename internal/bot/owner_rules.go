@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -113,8 +114,8 @@ func (s *Store) PutOwnerRules(ctx context.Context, account int64, actor Actor, c
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO bot_owner_rule_revisions (account_id, revision, content, sha256, size_bytes, actor, at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)`, account, rev, content, sum, len(content), actor.Name, now); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO bot_owner_rule_revisions (account_id, revision, content, sha256, size_bytes, actor, at, caller)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, account, rev, content, sum, len(content), actor.Name, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		out = OwnerRules{Content: content, SHA256: sum, Revision: rev, UpdatedBy: actor.Name, UpdatedAt: now}

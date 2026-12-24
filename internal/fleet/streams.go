@@ -2,9 +2,12 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Attach makes stream (a uuid) host's current stream, seen at at, and announces it, so the stream
@@ -36,11 +39,30 @@ func (r *Registry) Seen(ctx context.Context, host, stream string, at time.Time) 
 // SetIntermittent marks host as one that comes and goes (a laptop), or not: an intermittent host
 // takes new work only while host_status.available (see migration 20261128T2124).
 func (r *Registry) SetIntermittent(ctx context.Context, host string, intermittent bool) error {
-	tag, err := r.p.Exec(ctx, "UPDATE hosts SET intermittent = $2 WHERE name = $1", host, intermittent)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrUnknownHost
-	}
-	return err
+	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		var before bool
+		err := tx.QueryRow(ctx, "SELECT intermittent FROM hosts WHERE name = $1 FOR UPDATE", host).Scan(&before)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrUnknownHost
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE hosts SET intermittent = $2 WHERE name = $1", host, intermittent); err != nil {
+			return err
+		}
+		acctID, err := hostAccountIDTx(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			AccountID:  acctID,
+			Action:     "host.update",
+			ObjectType: "host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "field": "intermittent", "before": before, "after": intermittent},
+		})
+	})
 }
 
 // Detach records that stream ended: if it was still host's stream, the host is offline.

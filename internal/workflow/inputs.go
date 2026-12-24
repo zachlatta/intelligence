@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -141,9 +142,9 @@ func (e *Engine) recordQueuedInput(ctx context.Context, tx pgx.Tx, r run, text s
 		step = ptr(r.Step)
 	}
 	host := hostActorFrom(ctx)
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id)
-		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7, $8, $9, $10)`,
-		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(agentTokenActorFrom(ctx).TokenID)); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id, caller)
+		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7, $8, $9, $10, $11)`,
+		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(agentTokenActorFrom(ctx).TokenID), audit.Caller(ctx)); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
@@ -211,8 +212,8 @@ func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string,
 	var event int64
 	actor := apiActorFrom(ctx)
 	host := hostActorFrom(ctx)
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(agentTokenActorFrom(ctx).TokenID)).Scan(&event); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id, caller)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(agentTokenActorFrom(ctx).TokenID), audit.Caller(ctx)).Scan(&event); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {

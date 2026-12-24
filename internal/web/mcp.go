@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 const mcpVersion = "2025-06-18"
@@ -73,6 +74,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 	acct, tokenID, err := a.store.MCPIdentity(r.Context(), token)
 	if errors.Is(err, accounts.ErrNoSession) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="intelligence-mcp", error="invalid_token"`)
+		a.recordRefusal(r, nil, "mcp_token.use", "route", r.Method+" "+r.URL.Path, "invalid_token")
 		http.Error(w, "invalid or expired MCP token", http.StatusUnauthorized)
 		return
 	}
@@ -81,6 +83,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	signedInAs(r, acct.ID)
+	actAs(r, acct.ID, audit.Actor{Kind: audit.ActorMCP, ID: tokenID, ClientAddr: audit.ClientAddr(r)})
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "only POST is supported (no SSE stream)", http.StatusMethodNotAllowed)

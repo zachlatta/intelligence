@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // MCPToken is an account MCP credential for reads and proposing/withdrawing changes.
@@ -19,7 +21,19 @@ type MCPToken struct {
 func (s *Store) CreateMCPToken(ctx context.Context, a Account) (MCPToken, error) {
 	now := s.Now()
 	tok := MCPToken{Token: "imcp_" + randomToken(), ExpiresAt: now.Add(90 * 24 * time.Hour)}
-	err := s.p.QueryRow(ctx, `INSERT INTO mcp_tokens (account_id,token_hash,created_at,expires_at) VALUES ($1,$2,$3,$4) RETURNING id`, a.ID, sha(tok.Token), now, tok.ExpiresAt).Scan(&tok.ID)
+	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO mcp_tokens (account_id,token_hash,created_at,expires_at) VALUES ($1,$2,$3,$4) RETURNING id`, a.ID, sha(tok.Token), now, tok.ExpiresAt).Scan(&tok.ID); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(a.ID),
+			Action:     "mcp_token.create",
+			ObjectType: "mcp_token",
+			ObjectID:   tok.ID,
+			Summary:    map[string]any{"token_id": tok.ID, "expires_at": tok.ExpiresAt},
+		})
+	})
 	return tok, err
 }
 
@@ -42,6 +56,24 @@ func (s *Store) MCPIdentity(ctx context.Context, token string) (Account, string,
 }
 
 func (s *Store) RevokeMCPToken(ctx context.Context, a Account, id string) (bool, error) {
-	tag, err := s.p.Exec(ctx, `DELETE FROM mcp_tokens WHERE account_id=$1 AND id::text=$2`, a.ID, id)
-	return tag.RowsAffected() == 1, err
+	var revoked bool
+	err := pgx.BeginFunc(ctx, s.p, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM mcp_tokens WHERE account_id=$1 AND id::text=$2`, a.ID, id)
+		if err != nil {
+			return err
+		}
+		revoked = tag.RowsAffected() == 1
+		if !revoked {
+			return nil
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     s.Now(),
+			AccountID:     audit.AccountID(a.ID),
+			Action:        "mcp_token.revoke",
+			ObjectType:    "mcp_token",
+			ObjectID:      id,
+			DeletedCounts: map[string]int64{"mcp_tokens": 1},
+		})
+	})
+	return revoked, err
 }

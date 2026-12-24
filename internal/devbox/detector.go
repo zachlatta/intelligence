@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -432,25 +433,79 @@ func (d *Detector) SaveQuoteDefaults(ctx context.Context, accountID int64, by st
 	if err != nil {
 		return err
 	}
-	if o.Empty() {
-		_, err = d.DB.Exec(ctx, `DELETE FROM devbox_quote_defaults WHERE account_id = $1`, accountID)
-	} else {
+	now := d.now()
+	err = pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
+		before, hadBefore, err := loadQuoteDefaults(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		if o.Empty() {
+			if _, err := tx.Exec(ctx, `DELETE FROM devbox_quote_defaults WHERE account_id = $1`, accountID); err != nil {
+				return err
+			}
+			summary := map[string]any{"cleared": true}
+			if hadBefore {
+				summary["before"] = quoteOverrideSummary(before)
+			}
+			return audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt:  now,
+				AccountID:  audit.AccountID(accountID),
+				Action:     "spending_limit.clear",
+				ObjectType: "spending_limit",
+				ObjectID:   "devbox_quote_defaults",
+				Summary:    summary,
+			})
+		}
 		var locs []string
 		if len(o.Locations) > 0 {
 			locs = o.Locations
 		}
-		_, err = d.DB.Exec(ctx, `INSERT INTO devbox_quote_defaults
+		if _, err := tx.Exec(ctx, `INSERT INTO devbox_quote_defaults
 			(account_id, min_ram_gib, min_cpus, max_hourly_usd, locations, prefer_fast, updated_at, updated_by)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			ON CONFLICT (account_id) DO UPDATE SET min_ram_gib = $2, min_cpus = $3, max_hourly_usd = $4,
 				locations = $5, prefer_fast = $6, updated_at = $7, updated_by = $8`,
-			accountID, o.MinRAMGiB, o.MinCPUs, o.MaxHourlyUSD, locs, o.PreferFast, d.now(), by)
-	}
+			accountID, o.MinRAMGiB, o.MinCPUs, o.MaxHourlyUSD, locs, o.PreferFast, now, by); err != nil {
+			return err
+		}
+		summary := map[string]any{"after": quoteOverrideSummary(o)}
+		if hadBefore {
+			summary["before"] = quoteOverrideSummary(before)
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(accountID),
+			Action:     "spending_limit.update",
+			ObjectType: "spending_limit",
+			ObjectID:   "devbox_quote_defaults",
+			Summary:    summary,
+		})
+	})
 	if err != nil {
 		return err
 	}
 	d.notifyProposalChanged(ctx, accountID)
 	return nil
+}
+
+func quoteOverrideSummary(o QuoteOverrides) map[string]any {
+	m := map[string]any{}
+	if o.MinRAMGiB != nil {
+		m["min_ram_gib"] = *o.MinRAMGiB
+	}
+	if o.MinCPUs != nil {
+		m["min_cpus"] = *o.MinCPUs
+	}
+	if o.MaxHourlyUSD != nil {
+		m["max_hourly_usd"] = *o.MaxHourlyUSD
+	}
+	if len(o.Locations) > 0 {
+		m["locations"] = o.Locations
+	}
+	if o.PreferFast != nil {
+		m["prefer_fast"] = *o.PreferFast
+	}
+	return m
 }
 
 func loadQuoteDefaults(ctx context.Context, q queryRunner, accountID int64) (QuoteOverrides, bool, error) {
@@ -980,6 +1035,21 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 			proposalID, idleMin, hardMin, spendCap, estHours, estTotal, now, decidedBy, finalReposJSON); err != nil {
 			return err
 		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(accountID),
+			Action:     "devbox_proposal.approve",
+			ObjectType: "devbox_proposal",
+			ObjectID:   proposalID,
+			Summary: map[string]any{
+				"spend_cap_usd":     spendCap,
+				"hourly_usd":        spec.HourlyUSD,
+				"idle_timeout_min":  idleMin,
+				"hard_lifetime_min": hardMin,
+			},
+		}); err != nil {
+			return err
+		}
 		approved = true
 		return nil
 	})
@@ -1060,7 +1130,13 @@ func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID
 		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID)); err != nil {
 			return err
 		}
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(accountID),
+			Action:     "devbox_proposal.deny",
+			ObjectType: "devbox_proposal",
+			ObjectID:   proposalID,
+		})
 	})
 	if errors.Is(err, ErrProposalExpired) {
 		_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1 AND status = 'pending'`, proposalID)

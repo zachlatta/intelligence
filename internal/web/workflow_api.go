@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -174,6 +175,7 @@ func (a *app) workflowAPI(h func(apiCaller) http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		signedInAs(r, auth.Account.ID)
+		actAs(r, auth.Account.ID, audit.Actor{Kind: audit.ActorAPIKey, ID: auth.KeyID, ClientAddr: audit.ClientAddr(r)})
 		pool, err := a.store.Reader(r.Context(), auth.Account)
 		if err != nil {
 			log.Printf("workflow api reader: %v", err)
@@ -185,14 +187,14 @@ func (a *app) workflowAPI(h func(apiCaller) http.HandlerFunc) http.HandlerFunc {
 }
 
 func (a *app) workflowAPIWrite(h func(apiCaller) http.HandlerFunc) http.HandlerFunc {
-	return a.workflowAPI(func(c apiCaller) http.HandlerFunc {
+	return a.recordRefused(a.workflowAPI(func(c apiCaller) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !requireJSON(w, r) {
 				return
 			}
 			h(c)(w, r)
 		}
-	})
+	}))
 }
 
 func decodeAPIBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {

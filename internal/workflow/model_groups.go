@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -149,7 +150,18 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 				return err
 			}
 		}
-		return nil
+		action := "model_group.update"
+		if id == "" {
+			action = "model_group.create"
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  e.Now(),
+			AccountID:  audit.AccountID(account),
+			Action:     action,
+			ObjectType: "model_group",
+			ObjectID:   g.ID,
+			Summary:    map[string]any{"name": g.Name, "revision": g.Revision, "member_count": len(g.Members)},
+		})
 	})
 	return g, err
 }
@@ -213,8 +225,8 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 		if err := lockModels(ctx, tx, account); err != nil {
 			return err
 		}
-		var token string
-		if err := tx.QueryRow(ctx, "SELECT token FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL", id, account).Scan(&token); errors.Is(err, pgx.ErrNoRows) {
+		var token, name string
+		if err := tx.QueryRow(ctx, "SELECT token, name FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL", id, account).Scan(&token, &name); errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		} else if err != nil {
 			return err
@@ -236,8 +248,17 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		_, err = tx.Exec(ctx, "UPDATE model_groups SET deleted_at=now() WHERE id=$1", id)
-		return err
+		if _, err = tx.Exec(ctx, "UPDATE model_groups SET deleted_at=now() WHERE id=$1", id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  e.Now(),
+			AccountID:  audit.AccountID(account),
+			Action:     "model_group.delete",
+			ObjectType: "model_group",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": name},
+		})
 	})
 }
 

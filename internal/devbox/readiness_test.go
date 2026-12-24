@@ -182,6 +182,10 @@ func TestReadinessGateBlocksUntilProvidersGitAndReposPass(t *testing.T) {
 	if addRes.CommandID == "" || len(addRes.Repos) != 2 {
 		t.Fatalf("AddRepo result = %+v, want commandId and 2 repos", addRes)
 	}
+	var audited string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT summary->>'repository' FROM audit_events WHERE action = 'devbox.add_repo' AND object_id = $1`, inst.ID).Scan(&audited); err != nil || audited != "org/extra" {
+		t.Fatalf("audited repository %q (%v), want org/extra", audited, err)
+	}
 }
 
 func TestDetectorDefaultReposFromQueuedRunsAndApprovalOverride(t *testing.T) {

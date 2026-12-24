@@ -109,14 +109,16 @@ func TestMCPGuideExamples(t *testing.T) {
 	}
 	sendBatch(t, h, batch(true, "guide-epoch", tentry(0, `{"type":"user_message","text":"guide message"}`)))
 	_, token := mintMCP(t, h)
+	call(t, h, "DELETE", "/api/hosts/not-mine", "", sameOriginFetch) // refused, for the audit log's examples
 	parts := strings.Split(mcpReadme, "```sql\n")
-	if len(parts) != 9 {
-		t.Fatalf("expected eight SQL examples, got %d", len(parts)-1)
+	if len(parts) != 12 {
+		t.Fatalf("expected eleven SQL examples, got %d", len(parts)-1)
 	}
 	for _, part := range parts[1:] {
 		query := strings.SplitN(part, "```", 2)[0]
 		query = strings.NewReplacer("example-host", "host-1", "example-agent", agentA1,
-			"00000000-0000-4000-8000-000000000001", run, "lower('task')", "lower('')").Replace(query)
+			"00000000-0000-4000-8000-000000000001", run, "lower('task')", "lower('')",
+			"example-user", h.(*testServer).acct.Username, "2024-01-02T03:04:05Z", "2020-01-01T00:00:00Z", "2024-01-03T03:04:05Z", "2100-01-01T00:00:00Z").Replace(query)
 		code, api := sqlPost(t, h, q(query))
 		if code != 200 || api.RowCount == 0 {
 			t.Fatalf("guide SQL: %s: %d %+v", query, code, api)

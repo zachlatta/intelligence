@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/subbroker"
@@ -370,6 +371,12 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 			hostName, accountID, keyHash, now); err != nil {
 			return err
 		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(accountID), Action: "host_key.create", ObjectType: "host_key", ObjectID: hostName,
+			Summary: map[string]any{"for": "devbox", "devbox_proposal_id": opts.ProposalID},
+		}); err != nil {
+			return err
+		}
 		var propID any
 		if opts.ProposalID != "" {
 			propID = opts.ProposalID
@@ -426,14 +433,22 @@ func (r *Reconciler) failProvision(ctx context.Context, inst Instance, token str
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1 AND account_id = $2`, inst.HostName, inst.AccountID); err != nil {
+		now := r.now()
+		if err := endHostKeyTx(ctx, tx, inst.AccountID, inst.HostName, "devbox_provision_failed", now); err != nil {
 			return err
 		}
-		if _, err := subbroker.RevokeHostTx(ctx, tx, inst.HostName, "teardown", r.now()); err != nil {
+		if _, err := subbroker.RevokeHostTx(ctx, tx, inst.HostName, "teardown", now); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `DELETE FROM hosts WHERE name = $1 AND ephemeral`, inst.HostName)
-		return err
+		tag, err = tx.Exec(ctx, `DELETE FROM hosts WHERE name = $1 AND ephemeral`, inst.HostName)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(inst.AccountID), Action: "host.remove", ObjectType: "host", ObjectID: inst.HostName,
+			Summary:       map[string]any{"reason": "devbox_provision_failed"},
+			DeletedCounts: map[string]int64{"hosts": 1},
+		})
 	})
 }
 
@@ -1184,7 +1199,7 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName); err != nil {
+		if err := endHostKeyTx(ctx, tx, 0, hostName, "devbox_deleted", now); err != nil {
 			return err
 		}
 		if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
@@ -1441,4 +1456,21 @@ func (r *Reconciler) sendPushes(ctx context.Context, pushes []pushItem) {
 			log.Printf("devbox push: %v", err)
 		}
 	}
+}
+
+// endHostKeyTx deletes the key of a devbox's host (account's; 0 for whoever's), so it can report
+// no more, and audits it.
+func endHostKeyTx(ctx context.Context, tx pgx.Tx, account int64, host, reason string, now time.Time) error {
+	err := tx.QueryRow(ctx, `DELETE FROM host_keys WHERE host = $1 AND ($2::bigint = 0 OR account_id = $2) RETURNING account_id`, host, account).Scan(&account)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(account), Action: "host_key.revoke", ObjectType: "host_key", ObjectID: host,
+		Summary:       map[string]any{"reason": reason},
+		DeletedCounts: map[string]int64{"host_keys": 1},
+	})
 }

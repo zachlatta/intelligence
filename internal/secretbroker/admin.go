@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Admin is the policy side, as the server's owner role: the catalog, grants and approval
@@ -249,11 +250,23 @@ func (a *Admin) CreateCatalog(ctx context.Context, account int64, by string, e C
 	}
 	var id string
 	now := a.now()
-	err := a.DB.QueryRow(ctx, `INSERT INTO secret_catalog (account_id, name, vault_item_id, field, kind, delivery_default,
-			proxy_rule, sensitivity, approval, max_lease, created_by, notes, created_at, updated_at, engine)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, make_interval(secs => $10), $11, $12, $13, $13, $14) RETURNING id::text`,
-		account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
-		e.MaxLeaseSeconds, by, e.Notes, now, e.Engine).Scan(&id)
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO secret_catalog (account_id, name, vault_item_id, field, kind, delivery_default,
+				proxy_rule, sensitivity, approval, max_lease, created_by, notes, created_at, updated_at, engine)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, make_interval(secs => $10), $11, $12, $13, $13, $14) RETURNING id::text`,
+			account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
+			e.MaxLeaseSeconds, by, e.Notes, now, e.Engine).Scan(&id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_catalog.create",
+			ObjectType: "secret_catalog",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": e.Name, "kind": e.Kind, "delivery": e.DeliveryDefault, "sensitivity": e.Sensitivity},
+		})
+	})
 	if isUnique(err) {
 		return "", ErrConflict
 	}
@@ -269,17 +282,31 @@ func (a *Admin) UpdateCatalog(ctx context.Context, account int64, id string, e C
 	if err := e.clean(); err != nil {
 		return err
 	}
-	tag, err := a.DB.Exec(ctx, `UPDATE secret_catalog SET name = $3, vault_item_id = $4, field = $5, kind = $6,
-			delivery_default = $7, proxy_rule = $8, sensitivity = $9, approval = $10, max_lease = make_interval(secs => $11),
-			notes = $12, updated_at = $13, engine = $14
-		WHERE id = $1::uuid AND account_id = $2`,
-		id, account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
-		e.MaxLeaseSeconds, e.Notes, a.now(), e.Engine)
+	now := a.now()
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE secret_catalog SET name = $3, vault_item_id = $4, field = $5, kind = $6,
+				delivery_default = $7, proxy_rule = $8, sensitivity = $9, approval = $10, max_lease = make_interval(secs => $11),
+				notes = $12, updated_at = $13, engine = $14
+			WHERE id = $1::uuid AND account_id = $2`,
+			id, account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
+			e.MaxLeaseSeconds, e.Notes, now, e.Engine)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_catalog.update",
+			ObjectType: "secret_catalog",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": e.Name, "kind": e.Kind, "delivery": e.DeliveryDefault, "sensitivity": e.Sensitivity},
+		})
+	})
 	if isUnique(err) {
 		return ErrConflict
-	}
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
 	}
 	return err
 }
@@ -290,11 +317,28 @@ func (a *Admin) DeleteCatalog(ctx context.Context, account int64, id string) err
 	if !isUUID(id) {
 		return ErrNotFound
 	}
-	tag, err := a.DB.Exec(ctx, `DELETE FROM secret_catalog WHERE id = $1::uuid AND account_id = $2`, id, account)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	return pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		var name string
+		var grants, approvals int64 // they go with it
+		err := tx.QueryRow(ctx, `DELETE FROM secret_catalog c WHERE id = $1::uuid AND account_id = $2 RETURNING name,
+			(SELECT count(*) FROM secret_grants g WHERE g.catalog_id = c.id), (SELECT count(*) FROM secret_approvals p WHERE p.catalog_id = c.id)`, id, account).
+			Scan(&name, &grants, &approvals)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     a.now(),
+			AccountID:     audit.AccountID(account),
+			Action:        "secret_catalog.delete",
+			ObjectType:    "secret_catalog",
+			ObjectID:      id,
+			Summary:       map[string]any{"name": name},
+			DeletedCounts: map[string]int64{"secret_catalog": 1, "secret_grants": grants, "secret_approvals": approvals},
+		})
+	})
 }
 
 // GrantSpec is a grant as a browser writes it: the catalog entry by name, to whom, and optionally
@@ -336,12 +380,25 @@ func (a *Admin) Grant(ctx context.Context, account int64, by string, g GrantSpec
 		return "", err
 	}
 	var id string
-	err := a.DB.QueryRow(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, approval,
-			expires_at, granted_by, granted_at, access)
-		SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9, $10 FROM secret_catalog c WHERE c.account_id = $1 AND c.name = $2
-		RETURNING id::text`,
-		account, g.Catalog, g.PrincipalKind, g.Principal, nullable(g.Delivery), nullable(g.Approval), g.ExpiresAt, by, a.now(),
-		nullable(g.Access)).Scan(&id)
+	now := a.now()
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, approval,
+				expires_at, granted_by, granted_at, access)
+			SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9, $10 FROM secret_catalog c WHERE c.account_id = $1 AND c.name = $2
+			RETURNING id::text`,
+			account, g.Catalog, g.PrincipalKind, g.Principal, nullable(g.Delivery), nullable(g.Approval), g.ExpiresAt, by, now,
+			nullable(g.Access)).Scan(&id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_grant.create",
+			ObjectType: "secret_grant",
+			ObjectID:   id,
+			Summary:    map[string]any{"catalog": g.Catalog, "principal_kind": g.PrincipalKind, "principal": g.Principal, "approval": g.Approval},
+		})
+	})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return "", ErrNotFound
@@ -377,9 +434,19 @@ func (a *Admin) RevokeGrant(ctx context.Context, account int64, by, id string) e
 			// Standing read-only PDW: as PDW settings revokes it, restoring the grants it superseded.
 			return a.revokeStanding(ctx, tx, account, by, id)
 		}
-		_, err = tx.Exec(ctx, `UPDATE secret_grants SET revoked_at = $3, revoked_by = $4 WHERE id = $1::uuid AND account_id = $2`,
-			id, account, a.now(), by)
-		return err
+		now := a.now()
+		if _, err = tx.Exec(ctx, `UPDATE secret_grants SET revoked_at = $3, revoked_by = $4 WHERE id = $1::uuid AND account_id = $2`,
+			id, account, now, by); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_grant.revoke",
+			ObjectType: "secret_grant",
+			ObjectID:   id,
+			Summary:    map[string]any{"principal_kind": kind},
+		})
 	})
 }
 
@@ -411,9 +478,19 @@ func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string
 		case runEnded(run):
 			return ErrRunEnded
 		}
-		_, err = tx.Exec(ctx, `UPDATE secret_approvals SET status = $2, decided_at = $3, decided_by = $4
-			WHERE id = $1::uuid AND status = 'pending'`, id, status, a.now(), by)
-		return err
+		now := a.now()
+		if _, err = tx.Exec(ctx, `UPDATE secret_approvals SET status = $2, decided_at = $3, decided_by = $4
+			WHERE id = $1::uuid AND status = 'pending'`, id, status, now, by); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_approval." + status,
+			ObjectType: "secret_approval",
+			ObjectID:   id,
+			Summary:    map[string]any{"status": status},
+		})
 	})
 }
 

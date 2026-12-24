@@ -93,7 +93,7 @@ func (a *app) botSessionPost(acct accounts.Account, host string) http.HandlerFun
 					"Once approved, this bot's turns use it at once; there is nothing to claim. You are told of the decision in this thread, so end your turn: they need not write back.",
 			})
 		case "revoke":
-			if err := a.wf.EndBotAgentSession(r.Context(), acct.ID, b.ID, "turn:"+turn.ID); err != nil {
+			if err := a.wf.EndBotAgentSession(workflow.WithBotTurn(r.Context(), turn.ID), acct.ID, b.ID, "turn:"+turn.ID); err != nil {
 				workflowResult(w, "", err)
 				return
 			}

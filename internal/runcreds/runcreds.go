@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	auditlog "github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Limits and defaults.
@@ -694,13 +695,32 @@ func (s *Store) revokeGateway(ctx context.Context, accountID int64, host, id str
 	if !isUUID(id) {
 		return ErrNotFound
 	}
-	tag, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
-		WHERE id = $1::uuid AND account_id = $2 AND kind = 'gateway' AND revoked_at IS NULL
-		  AND ($4 = '' OR host = $4)`, id, accountID, s.now(), host)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	now := s.now()
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var tokHost string
+		var clientName *string
+		err := tx.QueryRow(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
+			WHERE id = $1::uuid AND account_id = $2 AND kind = 'gateway' AND revoked_at IS NULL
+			  AND ($4 = '' OR host = $4)
+			RETURNING host, client_name`, id, accountID, now, host).Scan(&tokHost, &clientName)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if clientName != nil && *clientName != "" {
+			return auditlog.RecordTx(ctx, tx, auditlog.Entry{
+				CreatedAt:  now,
+				AccountID:  auditlog.AccountID(accountID),
+				Action:     "gateway_token.revoke",
+				ObjectType: "gateway_token",
+				ObjectID:   id,
+				Summary:    map[string]any{"name": *clientName, "host": tokHost},
+			})
+		}
+		return audit(ctx, tx, accountID, "revoke", "", "", id, tokHost, "", "", "gateway token: revoked by its host or owner")
+	})
 }
 
 // RevokeRunGateway is the account's gateway kill switch for a run: every live gateway token of
@@ -781,7 +801,32 @@ func (s *Store) insertGateway(ctx context.Context, g *Gateway, now time.Time, ru
 		} else if g.BotTurnID != "" {
 			detail = "bot turn gateway token"
 		}
-		return audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", detail)
+		if err := audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", detail); err != nil {
+			return err
+		}
+		if g.Name != "" {
+			summary := map[string]any{
+				"name":       g.Name,
+				"host":       g.Host,
+				"providers":  g.Providers,
+				"expires_at": g.ExpiresAt,
+			}
+			if g.CapTokens > 0 {
+				summary["cap_tokens"] = g.CapTokens
+			}
+			if g.BudgetUSD != nil {
+				summary["budget_usd"] = *g.BudgetUSD
+			}
+			return auditlog.RecordTx(ctx, tx, auditlog.Entry{
+				CreatedAt:  now,
+				AccountID:  auditlog.AccountID(g.AccountID),
+				Action:     "gateway_token.create",
+				ObjectType: "gateway_token",
+				ObjectID:   g.ID,
+				Summary:    summary,
+			})
+		}
+		return nil
 	})
 	if err != nil {
 		return Secret{}, err

@@ -6,6 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/resources"
 )
 
@@ -99,12 +100,15 @@ func i64(p *uint64) *int64 {
 
 // PruneHosts deletes host and agent minutes before before. Kills are kept.
 func (r *Registry) PruneHosts(ctx context.Context, before time.Time) error {
-	_, err := r.p.Exec(ctx, `DELETE FROM host_minutes WHERE minute < $1`, before)
-	if err != nil {
+	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		_, err := audit.PruneTx(ctx, tx, "server_cleanup.prune_host_metrics", map[string]any{"older_than": before.UTC()}, map[string]string{
+			"host_minutes": `DELETE FROM host_minutes m WHERE minute < $1
+				RETURNING (SELECT k.account_id FROM host_keys k WHERE k.host = m.host)`,
+			"agent_minutes": `DELETE FROM agent_minutes m WHERE minute < $1
+				RETURNING (SELECT k.account_id FROM host_keys k WHERE k.host = m.host)`,
+		}, before)
 		return err
-	}
-	_, err = r.p.Exec(ctx, `DELETE FROM agent_minutes WHERE minute < $1`, before)
-	return err
+	})
 }
 
 type HostMinute struct {

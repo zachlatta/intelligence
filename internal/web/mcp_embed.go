@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -171,9 +172,16 @@ func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (vi
 func (a *app) embedViewerFor(r *http.Request, scope, id, token string) (viewer, error) {
 	v, err := a.verifyEmbedToken(r.Context(), scope, id, token)
 	if err != nil {
+		if r.Method == http.MethodPost {
+			a.recordRefusal(r, nil, "approval_link.use", "route", r.Method+" "+r.URL.Path, "invalid_link")
+		}
 		return viewer{}, err
 	}
 	signedInAs(r, v.acct.ID)
+	// The link is the account's, but no session: whoever holds it acts with it.
+	actor := anonymousCaller(r)
+	actor.Kind, actor.ID, actor.Device = audit.ActorBrowser, v.acct.Username, strings.TrimSpace(actor.Device+" (approval link)")
+	actAs(r, v.acct.ID, actor)
 	return v, nil
 }
 

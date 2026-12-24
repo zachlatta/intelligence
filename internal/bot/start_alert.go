@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // The delayed-start alert (README, Bots: a turn that cannot start): what has been unable to start
@@ -120,8 +122,14 @@ const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.
 func (e *Engine) alertDelayed(ctx context.Context) error {
 	now := e.Store.now()
 	// An outage that goes on is kept whole: the bot its alert named may be paused, and the others not.
-	if _, err := e.Store.DB.Exec(ctx, `DELETE FROM bot_start_outages o WHERE seen_at < $1 AND (passed_at IS NOT NULL OR NOT EXISTS (
-		SELECT 1 FROM bot_start_outages a WHERE a.account_id = o.account_id AND a.passed_at IS NULL AND a.seen_at >= $1))`, now.Add(-outageStale)); err != nil {
+	if err := pgx.BeginFunc(ctx, e.Store.DB, func(tx pgx.Tx) error {
+		_, err := audit.PruneTx(ctx, tx, "server_cleanup.prune_bot_outages", nil, map[string]string{
+			"bot_start_outages": `DELETE FROM bot_start_outages o WHERE seen_at < $1 AND (passed_at IS NOT NULL OR NOT EXISTS (
+				SELECT 1 FROM bot_start_outages a WHERE a.account_id = o.account_id AND a.passed_at IS NULL AND a.seen_at >= $1))
+				RETURNING account_id`,
+		}, now.Add(-outageStale))
+		return err
+	}); err != nil {
 		return err
 	}
 	if err := waitTheirTurn(ctx, e.Store.DB, "", now); err != nil {

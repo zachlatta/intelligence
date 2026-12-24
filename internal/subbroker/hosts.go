@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 )
 
@@ -64,22 +65,45 @@ func (b *Broker) SetEnabled(ctx context.Context, account int64, id string, enabl
 	var l Login
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
 		now := b.now().UTC()
-		tag, err := tx.Exec(ctx, `UPDATE broker_provider_logins SET enabled = $3, updated_at = $4 WHERE account_id = $1 AND id::text = $2`,
-			account, id, enabled, now)
+		var before bool
+		err := tx.QueryRow(ctx, `SELECT enabled FROM broker_provider_logins WHERE account_id = $1 AND id::text = $2 FOR UPDATE`, account, id).Scan(&before)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoLogin
+		}
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
-			return ErrNoLogin
+		if _, err := tx.Exec(ctx, `UPDATE broker_provider_logins SET enabled = $3, updated_at = $4 WHERE account_id = $1 AND id::text = $2`,
+			account, id, enabled, now); err != nil {
+			return err
 		}
+		var revokedLeases int64
 		if !enabled {
-			if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'disabled'
-				WHERE account_id = $1 AND login_id::text = $2 AND revoked_at IS NULL`, account, id, now); err != nil {
+			tag, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'disabled'
+				WHERE account_id = $1 AND login_id::text = $2 AND revoked_at IS NULL`, account, id, now)
+			if err != nil {
 				return err
 			}
+			revokedLeases = tag.RowsAffected()
 		}
 		l, err = b.loginByID(ctx, tx, account, id)
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_login.set_enabled",
+			ObjectType: "broker_login",
+			ObjectID:   l.ID,
+			Summary: map[string]any{
+				"provider":       l.Provider,
+				"login":          l.Login,
+				"before":         before,
+				"after":          enabled,
+				"revoked_leases": revokedLeases,
+			},
+		})
 	})
 	return l, err
 }
@@ -87,11 +111,28 @@ func (b *Broker) SetEnabled(ctx context.Context, account int64, id string, enabl
 // Remove deletes a broker login with its leases and refresh records. Each host that held it wipes
 // its files on its next sync. The provider's grant is not revoked: sign it out at the provider.
 func (b *Broker) Remove(ctx context.Context, account int64, id string) error {
-	tag, err := b.DB.Exec(ctx, `DELETE FROM broker_provider_logins WHERE account_id = $1 AND id::text = $2`, account, id)
-	if err == nil && tag.RowsAffected() == 0 {
-		err = ErrNoLogin
-	}
-	return err
+	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		var provider, login string
+		var leases, refreshes int64 // they go with it
+		err := tx.QueryRow(ctx, `DELETE FROM broker_provider_logins l WHERE account_id = $1 AND id::text = $2 RETURNING provider, login,
+			(SELECT count(*) FROM devbox_credential_leases d WHERE d.login_id = l.id), (SELECT count(*) FROM broker_refreshes r WHERE r.login_id = l.id)`, account, id).
+			Scan(&provider, &login, &leases, &refreshes)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoLogin
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     b.now().UTC(),
+			AccountID:     audit.AccountID(account),
+			Action:        "broker_login.remove",
+			ObjectType:    "broker_login",
+			ObjectID:      id,
+			Summary:       map[string]any{"provider": provider, "login": login},
+			DeletedCounts: map[string]int64{"broker_provider_logins": 1, "devbox_credential_leases": leases, "broker_refreshes": refreshes},
+		})
+	})
 }
 
 // RefreshNow refreshes a login at once, under the broker's lock like every refresh, and returns
@@ -170,12 +211,27 @@ func (b *Broker) RefreshIfStale(ctx context.Context, account int64, id, held str
 
 // RevokeLease ends one live lease by hand.
 func (b *Broker) RevokeLease(ctx context.Context, account int64, id string) error {
-	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'manual'
-		WHERE account_id = $1 AND id::text = $2 AND revoked_at IS NULL`, account, id, b.now().UTC())
-	if err == nil && tag.RowsAffected() == 0 {
-		err = ErrNoLease
-	}
-	return err
+	now := b.now().UTC()
+	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		var host, provider, login string
+		err := tx.QueryRow(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'manual'
+			WHERE account_id = $1 AND id::text = $2 AND revoked_at IS NULL
+			RETURNING host, provider, login`, account, id, now).Scan(&host, &provider, &login)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoLease
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_lease.revoke",
+			ObjectType: "broker_lease",
+			ObjectID:   id,
+			Summary:    map[string]any{"host": host, "provider": provider, "login": login, "reason": "manual"},
+		})
+	})
 }
 
 func validProviders(ps []string) error {
@@ -228,6 +284,18 @@ func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (
 		if !owned {
 			return ErrNotYours
 		}
+		var (
+			hadBefore bool
+			prevProvs []string
+			prevHours int
+			prevPDW   bool
+		)
+		if err := tx.QueryRow(ctx, `SELECT providers, lease_hours, pdw FROM broker_lease_hosts WHERE account_id = $1 AND host = $2 FOR UPDATE`, account, h.Host).
+			Scan(&prevProvs, &prevHours, &prevPDW); err == nil {
+			hadBefore = true
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 		now := b.now().UTC()
 		h.UpdatedAt = now
 		var pdw bool
@@ -243,7 +311,33 @@ func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (
 		}
 		h.PDW = &pdw
 		h.Enabled = true
-		return b.renewHostTx(ctx, tx, account, h.Host, now)
+		if err := b.renewHostTx(ctx, tx, account, h.Host, now); err != nil {
+			return err
+		}
+		summary := map[string]any{
+			"host": h.Host,
+			"kind": h.Kind,
+			"after": map[string]any{
+				"providers":   h.Providers,
+				"lease_hours": h.LeaseHours,
+				"pdw":         pdw,
+			},
+		}
+		if hadBefore {
+			summary["before"] = map[string]any{
+				"providers":   prevProvs,
+				"lease_hours": prevHours,
+				"pdw":         prevPDW,
+			}
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_lease_host.set",
+			ObjectType: "broker_lease_host",
+			ObjectID:   h.Host,
+			Summary:    summary,
+		})
 	})
 	return h, err
 }
@@ -252,17 +346,37 @@ func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (
 // ('policy').
 func (b *Broker) RemoveLeaseHost(ctx context.Context, account int64, host string) error {
 	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE account_id = $1 AND host = $2`, account, host); err != nil {
+		hostTag, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE account_id = $1 AND host = $2`, account, host)
+		if err != nil {
 			return err
 		}
 		now := b.now().UTC()
-		if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
-			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now); err != nil {
+		leaseTag, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $3, revoke_reason = 'policy'
+		pdwTag, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $3, revoke_reason = 'policy'
 			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now)
-		return err
+		if err != nil {
+			return err
+		}
+		if hostTag.RowsAffected() == 0 && leaseTag.RowsAffected() == 0 && pdwTag.RowsAffected() == 0 {
+			return nil
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_lease_host.remove",
+			ObjectType: "broker_lease_host",
+			ObjectID:   host,
+			Summary: map[string]any{
+				"host":           host,
+				"revoked_leases": leaseTag.RowsAffected(),
+				"revoked_pdw":    pdwTag.RowsAffected(),
+			},
+			DeletedCounts: map[string]int64{"broker_lease_hosts": hostTag.RowsAffected()},
+		})
 	})
 }
 
@@ -346,11 +460,16 @@ func (b *Broker) RenewHosts(ctx context.Context) (int, error) {
 // its own, with an ephemeral PDW token (internal/pdwtokens); its first lease sync (within a
 // minute) gets them. In the reconciler's transaction.
 func EnableDevboxTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)
+	if _, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)
 		VALUES ($1, $2, 'devbox', $3, 24, true, true, $4, $4)
 		ON CONFLICT (account_id, host) DO UPDATE SET kind = 'devbox', providers = EXCLUDED.providers, enabled = true, pdw = true, updated_at = EXCLUDED.updated_at`,
-		account, host, Providers, now)
-	return err
+		account, host, Providers, now); err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(account), Action: "broker_lease_host.set", ObjectType: "broker_lease_host", ObjectID: host,
+		Summary: map[string]any{"kind": "devbox", "after": map[string]any{"providers": Providers, "lease_hours": 24, "pdw": true}},
+	})
 }
 
 // RevokeHostTx ends every live lease of host and its PDW token and stops leasing to it (a devbox's
@@ -361,8 +480,22 @@ func RevokeHostTx(ctx context.Context, tx pgx.Tx, host, reason string, now time.
 	if !slices.Contains(RevokeReasons, reason) {
 		return 0, invalid(fmt.Errorf("revoke reason %q: want teardown or manual", reason))
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE host = $1`, host); err != nil {
+	rows, err := tx.Query(ctx, `DELETE FROM broker_lease_hosts WHERE host = $1 RETURNING account_id`, host)
+	if err != nil {
 		return 0, err
+	}
+	accounts, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return 0, err
+	}
+	for _, account := range accounts {
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(account), Action: "broker_lease_host.remove", ObjectType: "broker_lease_host", ObjectID: host,
+			Summary:       map[string]any{"reason": reason},
+			DeletedCounts: map[string]int64{"broker_lease_hosts": 1},
+		}); err != nil {
+			return 0, err
+		}
 	}
 	tag, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = $2
 		WHERE host = $1 AND revoked_at IS NULL`, host, reason, now)

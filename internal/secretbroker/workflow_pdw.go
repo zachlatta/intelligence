@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // A V2 workflow's owner gives it read-only PDW from its page (README "Secret broker", Read-only
@@ -247,14 +249,25 @@ func (a *Admin) GrantWorkflowPDWRead(ctx context.Context, account int64, by, wf 
 			}
 		}
 
-		_, err = tx.Exec(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, approval, expires_at,
+		var grantID string
+		err = tx.QueryRow(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, approval, expires_at,
 				granted_by, granted_at, access, delivery)
-			VALUES ($1, $2::uuid, 'workflow', $3, $4, $5, $6, $7, 'read', $8)`,
-			account, catalogID, wf, nullable(approval), g.ExpiresAt, by, now, delivery)
+			VALUES ($1, $2::uuid, 'workflow', $3, $4, $5, $6, $7, 'read', $8) RETURNING id::text`,
+			account, catalogID, wf, nullable(approval), g.ExpiresAt, by, now, delivery).Scan(&grantID)
 		if isUnique(err) {
 			return ErrConflict
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_grant.pdw_grant",
+			ObjectType: "secret_grant",
+			ObjectID:   grantID,
+			Summary:    map[string]any{"workflow_id": wf, "access": "read", "approval": approval, "expires_at": g.ExpiresAt},
+		})
 	})
 	if err != nil {
 		return WorkflowPDWAccess{}, err
@@ -269,6 +282,7 @@ func (a *Admin) RevokeWorkflowPDW(ctx context.Context, account int64, by, wf str
 	if by == "" {
 		return WorkflowPDWAccess{}, ErrBadRequest
 	}
+	now := a.now()
 	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
 		if err := lockGrants(ctx, tx); err != nil {
 			return err
@@ -276,14 +290,25 @@ func (a *Admin) RevokeWorkflowPDW(ctx context.Context, account int64, by, wf str
 		if _, err := lockWorkflow(ctx, tx, account, wf); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE secret_grants g SET revoked_at = $3, revoked_by = $4
+		var grantID string
+		err := tx.QueryRow(ctx, `UPDATE secret_grants g SET revoked_at = $3, revoked_by = $4
 			FROM secret_catalog c
 			WHERE c.id = g.catalog_id AND c.engine = 'pdw' AND g.account_id = $2 AND g.principal_kind = 'workflow'
-			  AND g.principal = $1 AND g.revoked_at IS NULL`, wf, account, a.now(), by)
-		if err == nil && tag.RowsAffected() == 0 {
+			  AND g.principal = $1 AND g.revoked_at IS NULL RETURNING g.id::text`, wf, account, now, by).Scan(&grantID)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "secret_grant.pdw_revoke",
+			ObjectType: "secret_grant",
+			ObjectID:   grantID,
+			Summary:    map[string]any{"workflow_id": wf},
+		})
 	})
 	if err != nil {
 		return WorkflowPDWAccess{}, err

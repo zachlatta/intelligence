@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 )
 
@@ -138,11 +139,21 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 			return err
 		}
 		next := nextRefresh(provider, now, c.ExpiresAt)
-		return tx.QueryRow(ctx, `UPDATE broker_provider_logins SET sealed = $2, plan = $3, status = 'active', access_expires_at = $4,
+		if err := tx.QueryRow(ctx, `UPDATE broker_provider_logins SET sealed = $2, plan = $3, status = 'active', access_expires_at = $4,
 			login_expires_at = $5, next_refresh_at = $6, refresh_failures = 0, last_error = '', enrolled_at = $7, enrolled_from = $8, updated_at = $7
 			WHERE id = $1
 			RETURNING `+loginColumns+``,
-			id, sealed, c.SubscriptionType, c.ExpiresAt, nullTime(c.LoginExpiresAt), next, now, host).Scan(scanLogin(&l)...)
+			id, sealed, c.SubscriptionType, c.ExpiresAt, nullTime(c.LoginExpiresAt), next, now, host).Scan(scanLogin(&l)...); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_login.enroll",
+			ObjectType: "broker_login",
+			ObjectID:   l.ID,
+			Summary:    map[string]any{"provider": l.Provider, "login": l.Login, "from": host},
+		})
 	})
 	return l, err
 }
@@ -335,7 +346,7 @@ func (b *Broker) Run(ctx context.Context, every time.Duration) {
 		if _, err := b.ExpireLeases(ctx); err != nil && ctx.Err() == nil {
 			b.logf("broker: expire leases: %v", err)
 		}
-		if _, err := b.DB.Exec(ctx, `DELETE FROM broker_refreshes WHERE at < $1`, b.now().Add(-90*24*time.Hour)); err != nil && ctx.Err() == nil {
+		if err := b.pruneRefreshes(ctx); err != nil && ctx.Err() == nil {
 			b.logf("broker: prune refreshes: %v", err)
 		}
 		select {
@@ -369,7 +380,17 @@ func (b *Broker) Issue(ctx context.Context, account int64, host string, until ti
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
 		var err error
 		out, err = b.issueTx(ctx, tx, account, host, until, nil)
-		return err
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  b.now().UTC(),
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_lease.issue",
+			ObjectType: "broker_lease_host",
+			ObjectID:   host,
+			Summary:    map[string]any{"leases": len(out), "until": until.UTC()},
+		})
 	})
 	return out, err
 }
@@ -542,9 +563,37 @@ func (b *Broker) Revoke(ctx context.Context, account int64, host, reason string)
 	if !slices.Contains(RevokeReasons, reason) {
 		return 0, invalid(fmt.Errorf("revoke reason %q: want teardown or manual", reason))
 	}
-	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $4, revoke_reason = $3
-		WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, reason, b.now().UTC())
-	return int(tag.RowsAffected()), err
+	var n int
+	now := b.now().UTC()
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $4, revoke_reason = $3
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, reason, now)
+		if err != nil {
+			return err
+		}
+		n = int(tag.RowsAffected())
+		if n == 0 {
+			return nil
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "broker_lease.revoke_host",
+			ObjectType: "broker_lease_host",
+			ObjectID:   host,
+			Summary:    map[string]any{"host": host, "reason": reason, "revoked_leases": n},
+		})
+	})
+	return n, err
+}
+
+func (b *Broker) pruneRefreshes(ctx context.Context) error {
+	before := b.now().UTC().Add(-90 * 24 * time.Hour)
+	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		_, err := audit.PruneTx(ctx, tx, "server_cleanup.prune_broker_refreshes", map[string]any{"older_than": before},
+			map[string]string{"broker_refreshes": `DELETE FROM broker_refreshes WHERE at < $1 RETURNING account_id`}, before)
+		return err
+	})
 }
 
 // ExpireLeases ends every lease past its end.

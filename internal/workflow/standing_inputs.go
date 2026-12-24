@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 const (
@@ -200,7 +201,14 @@ func (e *Engine) CreateStandingInput(ctx context.Context, account int64, req Sta
 		out.Approved = approved
 		out.ApprovedAt = approvedAt
 		out.ApprovedBy = approvedBy
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "standing_input.create",
+			ObjectType: "workflow_standing_input",
+			ObjectID:   out.ID,
+			Summary:    map[string]any{"workflow_id": workflowID, "repo": repo, "approved": approved, "expires_at": expiresAt},
+		})
 	})
 	return out, err
 }
@@ -247,7 +255,14 @@ func (e *Engine) ApproveStandingInput(ctx context.Context, account int64, id, ap
 		out.Approved = true
 		out.ApprovedAt = &now
 		out.ApprovedBy = approvedBy
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "standing_input.approve",
+			ObjectType: "workflow_standing_input",
+			ObjectID:   id,
+			Summary:    map[string]any{"workflow_id": out.WorkflowID, "repo": out.Repo},
+		})
 	})
 	return out, err
 }
@@ -275,9 +290,17 @@ func (e *Engine) WithdrawStandingInput(ctx context.Context, account int64, id, w
 		if withdrawnAt != nil {
 			return conflict("standing input is already withdrawn")
 		}
-		_, err = tx.Exec(ctx, `UPDATE workflow_standing_inputs SET withdrawn_at=$3, withdrawn_by=$4, withdraw_reason=$5 WHERE id=$1 AND account_id=$2`,
-			id, account, now, withdrawnBy, reason)
-		return err
+		if _, err = tx.Exec(ctx, `UPDATE workflow_standing_inputs SET withdrawn_at=$3, withdrawn_by=$4, withdraw_reason=$5 WHERE id=$1 AND account_id=$2`,
+			id, account, now, withdrawnBy, reason); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "standing_input.withdraw",
+			ObjectType: "workflow_standing_input",
+			ObjectID:   id,
+		})
 	})
 }
 

@@ -148,6 +148,16 @@ func TestPrune(t *testing.T) {
 			t.Errorf("%s kept %d rows (newest %v), want the recent one", table, count, left)
 		}
 	}
+	// Each account's rows are recorded as its own, and those of no account apart.
+	var own, none int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(max((deleted_counts->>'page_loads')::int) FILTER (WHERE account_id = $1), 0),
+			coalesce(max((deleted_counts->>'http_requests')::int) FILTER (WHERE account_id IS NULL), 0)
+		FROM audit_events WHERE action = 'server_cleanup.prune_request_timings'`, acct).Scan(&own, &none); err != nil {
+		t.Fatal(err)
+	}
+	if own != 1 || none != 1 {
+		t.Errorf("audited %d page loads of the account and %d requests of none, want 1 and 1", own, none)
+	}
 }
 
 // Both tables keep the read-only SQL contract, and each account reads only its own rows (and the

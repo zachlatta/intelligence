@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -26,9 +27,22 @@ const pagesDroppedCookie = "intelligence_pages"
 // it reads goes through its own Postgres role, so it sees only its own rows.
 type viewer struct {
 	acct         accounts.Account
+	sessionID    string
+	device       string
+	clientAddr   string
 	pool         *pgxpool.Pool   // the account's read-only pool
 	reg          *fleet.Registry // reads through pool
 	legacyCookie *http.Cookie    // same token and expiry with the current cookie attributes
+}
+
+func (v viewer) actor() audit.Actor {
+	return audit.Actor{
+		Kind:       audit.ActorBrowser,
+		ID:         v.acct.Username,
+		SessionID:  v.sessionID,
+		Device:     v.device,
+		ClientAddr: v.clientAddr,
+	}
 }
 
 // hostCaller is shared by run moves and proposal-only CLI writes. A host key
@@ -45,11 +59,12 @@ func (a *app) hostCaller(w http.ResponseWriter, r *http.Request) (accounts.Accou
 		return accounts.Account{}, "", false
 	}
 	signedInAs(r, acct.ID)
+	actAs(r, acct.ID, audit.Actor{Kind: audit.ActorHostKey, ID: host, ClientAddr: audit.ClientAddr(r)})
 	return acct, host, true
 }
 
 func (a *app) hostWrite(h func(accounts.Account, string) http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	return a.recordRefused(func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
@@ -57,11 +72,10 @@ func (a *app) hostWrite(h func(accounts.Account, string) http.HandlerFunc) http.
 		if !requireJSON(w, r) {
 			return
 		}
-		acct, host, ok := a.hostCaller(w, r)
-		if ok {
+		if acct, host, ok := a.hostCaller(w, r); ok {
 			h(acct, host)(w, r)
 		}
-	}
+	})
 }
 
 // viewerOf is the account r is signed in as, or accounts.ErrNoSession.
@@ -79,7 +93,15 @@ func (a *app) viewerOf(r *http.Request) (viewer, error) {
 		return viewer{}, err
 	}
 	signedInAs(r, session.Account.ID)
-	v := viewer{acct: session.Account, pool: p, reg: fleet.New(p)}
+	device := audit.ParseDevice(r.UserAgent())
+	if device == "" {
+		device = audit.ParseDevice(session.UserAgent)
+	}
+	clientAddr := audit.ClientAddr(r)
+	if clientAddr == "" {
+		clientAddr = session.ClientIP
+	}
+	v := viewer{acct: session.Account, sessionID: session.SessionID, device: device, clientAddr: clientAddr, pool: p, reg: fleet.New(p)}
 	if session.CreatedFromPath == "" && r.Method == http.MethodGet {
 		v.legacyCookie = sessionCookieFor(c.Value, session.ExpiresAt)
 	}
@@ -177,7 +199,7 @@ func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 // DELETE), and refuses any other. JSON is required because another site cannot send it without
 // the server's leave.
 func (a *app) write(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	return a.recordRefused(func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
@@ -190,7 +212,7 @@ func (a *app) write(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		h(v)(w, r)
-	}
+	})
 }
 
 // browserWrite is write for what only the account's owner may change, never a bot, a token or a host
@@ -223,6 +245,7 @@ func (a *app) signedIn(w http.ResponseWriter, r *http.Request) (viewer, bool) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return v, false
 	}
+	actAs(r, v.acct.ID, v.actor())
 	return v, true
 }
 
@@ -253,6 +276,7 @@ func (a *app) startBrowserSession(w http.ResponseWriter, r *http.Request, acct a
 	token, expires, err := a.store.StartSession(r.Context(), acct, accounts.SessionMetadata{
 		UserAgent:       r.UserAgent(),
 		CreatedFromPath: sourcePath,
+		ClientIP:        audit.ClientAddr(r),
 	})
 	if err != nil {
 		accountError(w, err)
@@ -295,7 +319,7 @@ func accountError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 	case errors.Is(err, accounts.ErrTaken), errors.Is(err, accounts.ErrHostTaken):
 		http.Error(w, err.Error(), http.StatusConflict)
-	case errors.Is(err, accounts.ErrNoSuchCode), errors.Is(err, accounts.ErrNoSuchEnrollment), errors.Is(err, accounts.ErrNoSuchHost):
+	case errors.Is(err, accounts.ErrNoSuchCode), errors.Is(err, accounts.ErrNoSuchEnrollment), errors.Is(err, accounts.ErrNoSuchHost), errors.Is(err, accounts.ErrNoSuchSession):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	default:
 		log.Printf("accounts: %v", err)
@@ -316,8 +340,17 @@ func (a *app) signUp(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	acct, err := a.store.Create(r.Context(), req.Username, req.Password)
+	ctx := audit.WithActor(r.Context(), audit.Actor{
+		Kind:       audit.ActorBrowser,
+		ID:         strings.ToLower(strings.TrimSpace(req.Username)),
+		Device:     audit.ParseDevice(r.UserAgent()),
+		ClientAddr: audit.ClientAddr(r),
+	})
+	acct, err := a.store.Create(ctx, req.Username, req.Password)
 	if err != nil {
+		if errors.Is(err, accounts.ErrTaken) {
+			a.recordRefusal(r, nil, "account.create", "account", "", "username_taken")
+		}
 		accountError(w, err)
 		return
 	}
@@ -332,6 +365,7 @@ func (a *app) signUp(w http.ResponseWriter, r *http.Request) {
 // signIn is POST /api/session {"username", "password"}.
 func (a *app) signIn(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
+		a.recordRefusal(r, nil, "session.sign_in", "session", "", "cross_site")
 		http.Error(w, "cross-site request refused", http.StatusForbidden)
 		return
 	}
@@ -344,6 +378,9 @@ func (a *app) signIn(w http.ResponseWriter, r *http.Request) {
 	}
 	acct, err := a.store.Authenticate(r.Context(), req.Username, req.Password)
 	if err != nil {
+		if errors.Is(err, accounts.ErrBadCredentials) {
+			a.recordFailedSignIn(r, req.Username)
+		}
 		accountError(w, err)
 		return
 	}
@@ -360,7 +397,12 @@ func (a *app) signOut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		if err := a.store.EndSession(r.Context(), c.Value); err != nil {
+		ctx := audit.WithActor(r.Context(), audit.Actor{
+			Kind:       audit.ActorBrowser,
+			Device:     audit.ParseDevice(r.UserAgent()),
+			ClientAddr: audit.ClientAddr(r),
+		})
+		if err := a.store.EndSession(ctx, c.Value); err != nil {
 			accountError(w, err)
 			return
 		}
@@ -368,6 +410,22 @@ func (a *app) signOut(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1, HttpOnly: true, Secure: true,
 		SameSite: http.SameSiteLaxMode})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// revokeSession is DELETE /api/sessions/{id}: revokes one browser session of the account by its
+// non-secret UUID.
+func (a *app) revokeSession(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := a.store.RevokeSession(r.Context(), v.acct.ID, id); err != nil {
+			if errors.Is(err, accounts.ErrNoSuchSession) {
+				a.recordRefusal(r, audit.AccountID(v.acct.ID), "session.revoke", "session", id, "not_found")
+			}
+			accountError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 // changePassword is PUT /api/account/password {"current", "password"}. Every session of the
@@ -379,6 +437,9 @@ func (a *app) changePassword(v viewer) http.HandlerFunc {
 			return
 		}
 		if err := a.store.ChangePassword(r.Context(), v.acct.ID, req.Current, req.Password); err != nil {
+			if errors.Is(err, accounts.ErrBadCredentials) {
+				a.recordRefusal(r, audit.AccountID(v.acct.ID), "account.password_change", "account", "", "bad_credentials")
+			}
 			accountError(w, err)
 			return
 		}

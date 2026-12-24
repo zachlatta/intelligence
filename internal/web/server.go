@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
@@ -175,6 +176,7 @@ type app struct {
 	embedSignKey     []byte         // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
 	bots             *bot.Store     // bots: their definitions, files, threads, turns and routines
 	botEngine        *bot.Engine    // runs bots' turns and routines (internal/bot/engine.go)
+	refusals         *audit.RefusalLimiter
 }
 
 //go:embed index.html
@@ -260,7 +262,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	context.AfterFunc(cfg.Context, roles.Close)
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
-	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg)}
+	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Version = cfg.Version
 	a.wf.Changes = changes
@@ -417,6 +419,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/accounts", a.signUp)
 	mux.HandleFunc("POST /api/session", a.signIn)
 	mux.HandleFunc("DELETE /api/session", a.signOut)
+	mux.HandleFunc("DELETE /api/sessions/{id}", a.write(a.revokeSession))
 	mux.HandleFunc("PUT /api/account/password", a.write(a.changePassword))
 	mux.HandleFunc("POST /api/mcp-tokens", a.write(a.createMCPToken))
 	mux.HandleFunc("DELETE /api/mcp-tokens/{id}", a.write(a.revokeMCPToken))

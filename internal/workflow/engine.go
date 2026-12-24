@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
@@ -203,7 +204,10 @@ func (e *Engine) CreateVariant(ctx context.Context, account int64, name, descrip
 		}
 		var err error
 		id, _, err = e.applyWorkflowState(ctx, tx, account, "", nil, &WorkflowState{Name: name, Description: description, Definition: d})
-		if err == nil && source != "" {
+		if err != nil {
+			return err
+		}
+		if source != "" {
 			_, err = tx.Exec(ctx, `UPDATE workflows SET variant_of=$2 WHERE id=$1`, id, source)
 		}
 		return err
@@ -222,10 +226,11 @@ func (e *Engine) SetDefault(ctx context.Context, account int64, id string, chose
 		if err := tx.QueryRow(ctx, "SELECT id FROM accounts WHERE id = $1 FOR NO KEY UPDATE", account).Scan(&accountID); err != nil {
 			return err
 		}
-		var trigger string
-		err := tx.QueryRow(ctx, `SELECT v.definition ->> 'trigger' FROM workflows w
+		var trigger, wfName string
+		var wasDefault bool
+		err := tx.QueryRow(ctx, `SELECT v.definition ->> 'trigger', w.name, w.is_default FROM workflows w
 			JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL FOR UPDATE OF w`, id, account).Scan(&trigger)
+			WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL FOR UPDATE OF w`, id, account).Scan(&trigger, &wfName, &wasDefault)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -240,8 +245,17 @@ func (e *Engine) SetDefault(ctx context.Context, account int64, id string, chose
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "UPDATE workflows SET is_default = $3 WHERE id = $1 AND account_id = $2", id, account, chosen)
-		return err
+		if _, err := tx.Exec(ctx, "UPDATE workflows SET is_default = $3 WHERE id = $1 AND account_id = $2", id, account, chosen); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  e.Now(),
+			AccountID:  audit.AccountID(account),
+			Action:     "workflow.set_default",
+			ObjectType: "workflow",
+			ObjectID:   id,
+			Summary:    map[string]any{"name": wfName, "before": wasDefault, "after": chosen},
+		})
 	})
 }
 
@@ -280,10 +294,11 @@ func (e *Engine) UpdateWorkflowVariant(ctx context.Context, account int64, id, n
 		}
 		target := &WorkflowState{Name: name, Description: description, Definition: d, IsDefault: current.IsDefault && d.Trigger == TriggerTask}
 		_, applied, err := e.applyWorkflowState(ctx, tx, account, id, current, target)
-		if err == nil {
-			version = applied.Version
+		if err != nil {
+			return err
 		}
-		return err
+		version = applied.Version
+		return nil
 	})
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
@@ -326,7 +341,7 @@ func lockWorkflowAccount(ctx context.Context, tx pgx.Tx, account int64) error {
 // applyWorkflowState is the sole workflow persistence path for direct writes and
 // reviewed approval/undo. The caller holds the account and current workflow locks.
 // Deletion preserves the definition version; creates, updates and restores save a
-// new immutable definition. All deletion paths use terminal status, not timestamps.
+// new immutable definition. Each is audited here (audit_events). All deletion paths use terminal status, not timestamps.
 func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int64, id string, current, target *WorkflowState) (string, *WorkflowState, error) {
 	s := *target
 	at := e.Now()
@@ -346,6 +361,9 @@ func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int6
 		s.IsDefault = false
 		_, err := tx.Exec(ctx, "UPDATE workflows SET deleted_at=$2,is_default=false,updated_at=$2 WHERE id=$1", id, at)
 		if err != nil {
+			return "", nil, err
+		}
+		if err := e.auditWorkflow(ctx, tx, account, id, "workflow.delete", at, map[string]any{"name": s.Name, "version": s.Version}); err != nil {
 			return "", nil, err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowTopic(id))
@@ -418,7 +436,42 @@ func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int6
 			return "", nil, err
 		}
 	}
+	action := "workflow.create"
+	change := map[string]any{"name": s.Name, "version": s.Version, "trigger": s.Definition.Trigger, "runtime": s.Definition.Runtime}
+	if current != nil {
+		action = "workflow.update"
+		if current.Deleted {
+			action = "workflow.restore"
+		}
+		change = map[string]any{
+			"name":           s.Name,
+			"changed_fields": changedWorkflowFields(current, &s),
+			"before":         map[string]any{"name": current.Name, "version": current.Version, "trigger": current.Definition.Trigger, "runtime": current.Definition.Runtime},
+			"after":          map[string]any{"name": s.Name, "version": s.Version, "trigger": s.Definition.Trigger, "runtime": s.Definition.Runtime},
+		}
+	}
+	if err := e.auditWorkflow(ctx, tx, account, id, action, at, change); err != nil {
+		return "", nil, err
+	}
 	return id, &s, nil
+}
+
+func (e *Engine) auditWorkflow(ctx context.Context, tx pgx.Tx, account int64, id, action string, at time.Time, summary map[string]any) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: at, AccountID: audit.AccountID(account), Action: action, ObjectType: "workflow", ObjectID: id, Summary: summary,
+	})
+}
+
+// changedWorkflowFields names what differs between two saved states of a workflow.
+func changedWorkflowFields(before, after *WorkflowState) []string {
+	changed := audit.ChangedFields(before.Definition, after.Definition)
+	if before.Name != after.Name {
+		changed = append(changed, "name")
+	}
+	if before.Description != after.Description {
+		changed = append(changed, "description")
+	}
+	return changed
 }
 
 // uniqueEmailTrigger refuses an email trigger that another of account's workflows (not id) has
@@ -612,8 +665,8 @@ func (e *Engine) eventID(ctx context.Context, tx pgx.Tx, r run, kind string, ste
 	host := hostActorFrom(ctx)
 	var id int64
 	tok := agentTokenActorFrom(ctx)
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(tok.TokenID)).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id, caller)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(tok.TokenID), audit.Caller(ctx)).Scan(&id); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {

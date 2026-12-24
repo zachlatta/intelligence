@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -552,14 +553,29 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 			activate(&sc, now)
 			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
 		}
-		return tx.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, host, repo, orchestrator_provider,
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, host, repo, orchestrator_provider,
 			orchestrator_model, orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, queue_priority, catch_up_seconds, max_runs, expires_at,
 			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $24, $25, $26, $27, $28, $28)
 			RETURNING id::text`,
 			account, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
 			sc.EverySeconds, sc.RunAt, sc.Overlap, sc.QueuePriority, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt, sc.PausedAt,
-			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now).Scan(&id)
+			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now).Scan(&id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "workflow_schedule.create",
+			ObjectType: "workflow_schedule",
+			ObjectID:   id,
+			Summary: map[string]any{
+				"name":        sc.Name,
+				"workflow_id": sc.WorkflowID,
+				"status":      sc.Status,
+				"cadence":     sc.Cadence(),
+			},
+		})
 	})
 	return id, err
 }
@@ -605,6 +621,7 @@ func (s *Service) change(ctx context.Context, account int64, id string, fn func(
 // is worked out again); a host key's sends it back for approval.
 func (s *Service) Update(ctx context.Context, account int64, actor Actor, id string, p Patch) error {
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
+		beforeName, beforeStatus, beforeCadence := sc.Name, sc.Status, sc.Cadence()
 		set := func(dst *string, v *string) {
 			if v != nil {
 				*dst = *v
@@ -683,34 +700,54 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		case sc.Status == StatusActive:
 			activate(sc, now)
 		}
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "workflow_schedule.update",
+			ObjectType: "workflow_schedule",
+			ObjectID:   sc.ID,
+			Summary: map[string]any{
+				"workflow_id": sc.WorkflowID,
+				"before":      map[string]any{"name": beforeName, "status": beforeStatus, "cadence": beforeCadence},
+				"after":       map[string]any{"name": sc.Name, "status": sc.Status, "cadence": sc.Cadence()},
+			},
+		})
 	})
 }
 
 // Pause stops a schedule firing until it is resumed. Anyone may pause.
 func (s *Service) Pause(ctx context.Context, account int64, actor Actor, id string) error {
-	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		switch sc.Status {
 		case StatusEnded:
 			return conflict("schedule %s has ended (%s)", sc.Name, sc.EndReason)
 		case StatusPaused:
 			return nil
 		}
+		beforeStatus := sc.Status
 		sc.Status, sc.NextFireAt, sc.PausedAt, sc.UpdatedBy = StatusPaused, nil, &now, actor.label()
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "workflow_schedule.pause",
+			ObjectType: "workflow_schedule",
+			ObjectID:   sc.ID,
+			Summary:    map[string]any{"name": sc.Name, "before": beforeStatus, "after": sc.Status},
+		})
 	})
 }
 
 // Resume fires a paused (or ended, with room left) schedule again from its next slot. A host
 // key resumes only a schedule approved in a browser; a browser's resume approves it.
 func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id string) error {
-	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
 			return forbidden("schedule %s waits for approval in a browser; a host key cannot resume it", sc.Name)
 		}
 		if sc.Status == StatusActive {
 			return nil
 		}
+		beforeStatus := sc.Status
 		if actor.Browser && sc.ApprovedAt == nil {
 			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
 		}
@@ -719,7 +756,14 @@ func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id str
 		if sc.Status == StatusEnded {
 			return conflict("schedule %s cannot resume: %s; change its bounds first", sc.Name, sc.EndReason)
 		}
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "workflow_schedule.resume",
+			ObjectType: "workflow_schedule",
+			ObjectID:   sc.ID,
+			Summary:    map[string]any{"name": sc.Name, "before": beforeStatus, "after": sc.Status},
+		})
 	})
 }
 
@@ -740,14 +784,23 @@ func (s *Service) approve(ctx context.Context, account int64, actor Actor, id st
 	if !actor.Browser {
 		return forbidden("only a signed-in browser approves a schedule")
 	}
-	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		if seen != nil && !sc.UpdatedAt.Equal(*seen) {
 			return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
 		}
+		beforeStatus := sc.Status
 		if sc.Status != StatusPendingApproval {
 			// A paused one (a host made it paused, or paused it while it waited) stays paused.
 			if sc.ApprovedAt == nil {
 				sc.ApprovedAt, sc.ApprovedBy, sc.UpdatedBy = &now, actor.Name, actor.label()
+				return audit.RecordTx(ctx, tx, audit.Entry{
+					CreatedAt:  now,
+					AccountID:  audit.AccountID(account),
+					Action:     "workflow_schedule.approve",
+					ObjectType: "workflow_schedule",
+					ObjectID:   sc.ID,
+					Summary:    map[string]any{"name": sc.Name, "before": beforeStatus, "after": sc.Status},
+				})
 			}
 			return nil
 		}
@@ -756,7 +809,14 @@ func (s *Service) approve(ctx context.Context, account int64, actor Actor, id st
 		if sc.Status == StatusEnded {
 			return conflict("schedule %s has no slots left: %s", sc.Name, sc.EndReason)
 		}
-		return nil
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "workflow_schedule.approve",
+			ObjectType: "workflow_schedule",
+			ObjectID:   sc.ID,
+			Summary:    map[string]any{"name": sc.Name, "before": beforeStatus, "after": sc.Status},
+		})
 	})
 }
 
@@ -765,11 +825,29 @@ func (s *Service) Delete(ctx context.Context, account int64, _ Actor, id string)
 	if !validID(id) {
 		return ErrNotFound
 	}
-	tag, err := s.DB.Exec(ctx, "DELETE FROM workflow_schedules WHERE id = $1 AND account_id = $2", id, account)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	now := s.now()
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var name, workflowID string
+		var firings int64 // they go with it
+		err := tx.QueryRow(ctx, `DELETE FROM workflow_schedules s WHERE id = $1 AND account_id = $2
+			RETURNING name, workflow_id::text, (SELECT count(*) FROM workflow_schedule_firings f WHERE f.schedule_id = s.id)`, id, account).
+			Scan(&name, &workflowID, &firings)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(account),
+			Action:        "workflow_schedule.delete",
+			ObjectType:    "workflow_schedule",
+			ObjectID:      id,
+			Summary:       map[string]any{"name": name, "workflow_id": workflowID},
+			DeletedCounts: map[string]int64{"workflow_schedules": 1, "workflow_schedule_firings": firings},
+		})
+	})
 }
 
 // RunNow starts a run of the schedule now, outside its cadence (a manual firing that moves no

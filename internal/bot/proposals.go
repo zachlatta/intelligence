@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -478,7 +479,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 // with a request still waiting denied, so approving it later never revives an archived bot's
 // reach. It answers the routines it ended with their prior status (nil when none), for Undo.
 func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName string, now time.Time) (map[string]string, error) {
-	if _, err := tx.Exec(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1`, botID, now); err != nil {
+	var slug, name string
+	if err := tx.QueryRow(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1
+		RETURNING slug, name`, botID, now).Scan(&slug, &name); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3
@@ -510,12 +513,19 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		WHERE bot_id = $1 AND status <> 'ended'`, botID, now); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $2, revoked_by = $3, revoke_reason = 'bot archived'
-		WHERE bot_id = $1 AND status = 'approved' AND revoked_at IS NULL`, botID, now, actorName); err != nil {
+	revoked, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $2, revoked_by = $3, revoke_reason = 'bot archived'
+		WHERE bot_id = $1 AND status = 'approved' AND revoked_at IS NULL`, botID, now, actorName)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $2, decided_by = $3, decision_note = 'bot archived'
 		WHERE bot_id = $1 AND status = 'pending'`, botID, now, actorName); err != nil {
+		return nil, err
+	}
+	if err := audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot.delete", ObjectType: "bot", ObjectID: botID,
+		Summary: map[string]any{"slug": slug, "name": name, "ended_routines": len(endedRoutines), "revoked_agent_sessions": revoked.RowsAffected()},
+	}); err != nil {
 		return nil, err
 	}
 	if err := publish(ctx, tx, account, botID); err != nil {
@@ -617,6 +627,9 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		if err != nil {
 			return "", nil, false, err
 		}
+		if err := auditBot(ctx, tx, "bot.create", nil, created, now); err != nil {
+			return "", nil, false, err
+		}
 		afterSnap := snapshotFromBot(created, false, proposed.Files)
 		afterJSON, _ := json.Marshal(afterSnap)
 		return id, afterJSON, false, nil
@@ -672,6 +685,9 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		}
 		updated, err := loadBot(ctx, tx, account, b.ID, false)
 		if err != nil {
+			return "", nil, false, err
+		}
+		if err := auditBot(ctx, tx, "bot.update", &b, updated, now); err != nil {
 			return "", nil, false, err
 		}
 		afterSnap := snapshotFromBot(updated, false, proposed.Files)
@@ -801,6 +817,9 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		if err != nil {
 			return nil, err
 		}
+		if err := auditBot(ctx, tx, "bot.update", &cur, restored, now); err != nil {
+			return nil, err
+		}
 		undoSnap := snapshotFromBot(restored, false, before.Files)
 		b, _ := json.Marshal(undoSnap)
 		return b, nil
@@ -860,6 +879,9 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		}
 		restored, err := loadBot(ctx, tx, account, cur.ID, false)
 		if err != nil {
+			return nil, err
+		}
+		if err := auditBot(ctx, tx, "bot.restore", &cur, restored, now); err != nil {
 			return nil, err
 		}
 		undoSnap := snapshotFromBot(restored, false, nil)

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -72,6 +73,7 @@ func (a *app) requestAgentToken(acct accounts.Account, host string) http.Handler
 		}
 		t, secret, err := a.wf.RequestAgentToken(r.Context(), acct.ID, host, r.Header.Get(workflow.AgentHeader), req)
 		if err != nil {
+			a.recordRefusal(r, audit.AccountID(acct.ID), "agent_token.request", "agent_token", "", refusalReason(err))
 			workflowResult(w, "", err)
 			return
 		}
@@ -115,6 +117,7 @@ func (a *app) claimAgentToken(acct accounts.Account, host string) http.HandlerFu
 			return
 		}
 		if err != nil {
+			a.recordRefusal(r, audit.AccountID(acct.ID), "agent_token.claim", "agent_token", r.PathValue("id"), refusalReason(err))
 			workflowResult(w, "", err)
 			return
 		}
@@ -197,6 +200,7 @@ func (a *app) agentTokenCaller(h func(workflow.AgentToken) http.HandlerFunc) htt
 		}
 		t, err := a.wf.AgentTokenByToken(r.Context(), raw)
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
+			a.recordRefusal(r, nil, "agent_token.use", "route", r.Method+" "+r.URL.Path, "invalid_token")
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
 			return
 		}
@@ -205,6 +209,7 @@ func (a *app) agentTokenCaller(h func(workflow.AgentToken) http.HandlerFunc) htt
 			return
 		}
 		signedInAs(r, t.Account)
+		actAs(r, t.Account, audit.Actor{Kind: audit.ActorAgentToken, ID: t.ID, ClientAddr: audit.ClientAddr(r)})
 		h(t)(w, r)
 	}
 }
@@ -428,6 +433,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		}
 		err = a.wf.ActWithAgentToken(workflow.WithSignoffHold(r.Context(), req.Hold), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
+			a.recordRefusal(r, nil, "agent_token.use", "route", r.Method+" "+r.URL.Path, "invalid_token")
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
 			return
 		}

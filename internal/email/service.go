@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -84,12 +85,25 @@ func (s *Service) Connect(ctx context.Context, account int64, code, state, base 
 	if err != nil {
 		return "", err
 	}
-	_, err = s.DB.Exec(ctx, `INSERT INTO gmail_connections (account_id, address, token, history_id, connected_at)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (account_id) DO UPDATE SET address = $2, token = $3, history_id = $4, connected_at = $5, backfilled = false,
-			error = '', error_at = NULL, backfill_ids = NULL,
-			owners = CASE WHEN gmail_connections.address = $2 THEN gmail_connections.owners ELSE '{}' END`,
-		account, address, sealed, history, s.now())
+	now := s.now()
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO gmail_connections (account_id, address, token, history_id, connected_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (account_id) DO UPDATE SET address = $2, token = $3, history_id = $4, connected_at = $5, backfilled = false,
+				error = '', error_at = NULL, backfill_ids = NULL,
+				owners = CASE WHEN gmail_connections.address = $2 THEN gmail_connections.owners ELSE '{}' END`,
+			account, address, sealed, history, now); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(account),
+			Action:     "gmail.connect",
+			ObjectType: "gmail_connection",
+			ObjectID:   address,
+			Summary:    map[string]any{"address": address},
+		})
+	})
 	if err != nil {
 		return "", err
 	}
@@ -119,25 +133,63 @@ func (s *Service) SetOwners(ctx context.Context, account int64, owners []string)
 	if list == nil {
 		list = []string{}
 	}
-	tag, err := s.DB.Exec(ctx, "UPDATE gmail_connections SET owners = $2 WHERE account_id = $1", account, list)
-	if err == nil && tag.RowsAffected() == 0 {
-		return &Refusal{"no mailbox is connected"}
-	}
-	return err
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var address string
+		var before []string
+		err := tx.QueryRow(ctx, "SELECT address, owners FROM gmail_connections WHERE account_id = $1 FOR UPDATE", account).Scan(&address, &before)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &Refusal{"no mailbox is connected"}
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE gmail_connections SET owners = $2 WHERE account_id = $1", account, list); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  s.now(),
+			AccountID:  audit.AccountID(account),
+			Action:     "gmail.owners_update",
+			ObjectType: "gmail_connection",
+			ObjectID:   address,
+			Summary:    map[string]any{"address": address, "before_count": len(before), "after_count": len(list)},
+		})
+	})
 }
 
 // Disconnect forgets account's mailbox (its emails stay, with what they did).
 func (s *Service) Disconnect(ctx context.Context, account int64) error {
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var address string
+		err := tx.QueryRow(ctx, "DELETE FROM gmail_connections WHERE account_id = $1 RETURNING address", account).Scan(&address)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     s.now(),
+			AccountID:     audit.AccountID(account),
+			Action:        "gmail.disconnect",
+			ObjectType:    "gmail_connection",
+			ObjectID:      address,
+			Summary:       map[string]any{"address": address},
+			DeletedCounts: map[string]int64{"gmail_connections": 1},
+		})
+	})
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	delete(s.mailboxes, account)
 	s.mu.Unlock()
-	_, err := s.DB.Exec(ctx, "DELETE FROM gmail_connections WHERE account_id = $1", account)
-	return err
+	return nil
 }
 
 // Run reads every mailbox every interval until ctx ends.
 func (s *Service) Run(ctx context.Context, interval time.Duration) {
-	ctx = context.WithValue(ctx, intervalKey{}, interval)
+	ctx = audit.WithActor(context.WithValue(ctx, intervalKey{}, interval), audit.Actor{Kind: audit.ActorServer, ID: "email"})
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	// Keep scheduling while a worker paces a backfill. Each account has at most

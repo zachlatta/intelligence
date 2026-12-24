@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Store persists sealed Web Push subscriptions in Postgres and sends notifications to an account's devices.
@@ -44,38 +46,89 @@ func (s *Store) Upsert(ctx context.Context, accountID int64, sub Subscription, u
 		ua = ua[:512]
 	}
 	var id string
-	err = s.DB.QueryRow(ctx, `INSERT INTO push_subscriptions
-		(account_id, endpoint_hash, endpoint_host, user_agent, subscription_sealed, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (account_id, endpoint_hash) DO UPDATE
-		SET endpoint_host = EXCLUDED.endpoint_host,
-		    user_agent = EXCLUDED.user_agent,
-		    subscription_sealed = EXCLUDED.subscription_sealed,
-		    last_error = '',
-		    last_error_at = NULL
-		RETURNING id::text`,
-		accountID, EndpointHash(sub.Endpoint), host, ua, sealed, s.now()).Scan(&id)
+	now := s.now()
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO push_subscriptions
+			(account_id, endpoint_hash, endpoint_host, user_agent, subscription_sealed, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (account_id, endpoint_hash) DO UPDATE
+			SET endpoint_host = EXCLUDED.endpoint_host,
+			    user_agent = EXCLUDED.user_agent,
+			    subscription_sealed = EXCLUDED.subscription_sealed,
+			    last_error = '',
+			    last_error_at = NULL
+			RETURNING id::text`,
+			accountID, EndpointHash(sub.Endpoint), host, ua, sealed, now).Scan(&id); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:  now,
+			AccountID:  audit.AccountID(accountID),
+			Action:     "device.register",
+			ObjectType: "device",
+			ObjectID:   id,
+			Summary:    map[string]any{"kind": "web_push", "endpoint_host": host, "device": audit.ParseDevice(ua)},
+		})
+	})
 	return id, err
 }
 
 // DeleteByEndpoint removes the account's subscription matching endpoint. Returns true if a row was deleted.
 func (s *Store) DeleteByEndpoint(ctx context.Context, accountID int64, endpoint string) (bool, error) {
-	tag, err := s.DB.Exec(ctx, `DELETE FROM push_subscriptions WHERE account_id = $1 AND endpoint_hash = $2`,
-		accountID, EndpointHash(endpoint))
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() > 0, nil
+	var deleted bool
+	now := s.now()
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var id, host, ua string
+		err := tx.QueryRow(ctx, `DELETE FROM push_subscriptions WHERE account_id = $1 AND endpoint_hash = $2
+			RETURNING id::text, endpoint_host, user_agent`,
+			accountID, EndpointHash(endpoint)).Scan(&id, &host, &ua)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		deleted = true
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(accountID),
+			Action:        "device.remove",
+			ObjectType:    "device",
+			ObjectID:      id,
+			Summary:       map[string]any{"kind": "web_push", "endpoint_host": host, "device": audit.ParseDevice(ua)},
+			DeletedCounts: map[string]int64{"push_subscriptions": 1},
+		})
+	})
+	return deleted, err
 }
 
 // DeleteByID removes one of the account's subscriptions by its UUID. Returns true if a row was deleted.
 func (s *Store) DeleteByID(ctx context.Context, accountID int64, id string) (bool, error) {
-	tag, err := s.DB.Exec(ctx, `DELETE FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid`,
-		accountID, id)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() > 0, nil
+	var deleted bool
+	now := s.now()
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var host, ua string
+		err := tx.QueryRow(ctx, `DELETE FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid
+			RETURNING endpoint_host, user_agent`,
+			accountID, id).Scan(&host, &ua)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		deleted = true
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(accountID),
+			Action:        "device.remove",
+			ObjectType:    "device",
+			ObjectID:      id,
+			Summary:       map[string]any{"kind": "web_push", "endpoint_host": host, "device": audit.ParseDevice(ua)},
+			DeletedCounts: map[string]int64{"push_subscriptions": 1},
+		})
+	})
+	return deleted, err
 }
 
 type storedSub struct {
@@ -158,7 +211,7 @@ func (s *Store) SendAccountExcept(ctx context.Context, accountID int64, excludeI
 				row.id, now)
 		case errors.Is(serr, ErrSubscriptionExpired):
 			expired++
-			_, _ = s.DB.Exec(ctx, `DELETE FROM push_subscriptions WHERE id = $1::uuid`, row.id)
+			_ = s.deleteExpiredSubscription(ctx, accountID, row.id, now)
 		default:
 			errs = append(errs, fmt.Errorf("subscription %s: %w", row.id, serr))
 			_, _ = s.DB.Exec(ctx, `UPDATE push_subscriptions SET last_error = $2, last_error_at = $3 WHERE id = $1::uuid`,
@@ -208,13 +261,36 @@ func (s *Store) SendSubscription(ctx context.Context, accountID int64, subscript
 			subscriptionID, now)
 		return true, false, nil
 	case errors.Is(serr, ErrSubscriptionExpired):
-		_, _ = s.DB.Exec(ctx, `DELETE FROM push_subscriptions WHERE id = $1::uuid`, subscriptionID)
+		_ = s.deleteExpiredSubscription(ctx, accountID, subscriptionID, now)
 		return false, true, nil
 	default:
 		_, _ = s.DB.Exec(ctx, `UPDATE push_subscriptions SET last_error = $2, last_error_at = $3 WHERE id = $1::uuid`,
 			subscriptionID, clipError(serr.Error()), now)
 		return false, false, fmt.Errorf("subscription %s: %w", subscriptionID, serr)
 	}
+}
+
+func (s *Store) deleteExpiredSubscription(ctx context.Context, accountID int64, id string, now time.Time) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var host, ua string
+		err := tx.QueryRow(ctx, `DELETE FROM push_subscriptions WHERE id = $1::uuid RETURNING endpoint_host, user_agent`, id).Scan(&host, &ua)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt:     now,
+			AccountID:     audit.AccountID(accountID),
+			Actor:         audit.Actor{Kind: audit.ActorServer},
+			Action:        "device.auto_remove",
+			ObjectType:    "device",
+			ObjectID:      id,
+			Summary:       map[string]any{"kind": "web_push", "endpoint_host": host, "device": audit.ParseDevice(ua), "reason": "subscription_expired"},
+			DeletedCounts: map[string]int64{"push_subscriptions": 1},
+		})
+	})
 }
 
 func clipError(s string) string {
