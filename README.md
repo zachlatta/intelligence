@@ -6232,7 +6232,8 @@ why, and how to use details. The second try is posted, whatever its length.
   a routine's, one in a topic of Channels, or one in the background to the owner's words passed on. Nor any reply of a bot with
   `legacy_prompt`, whose prompt does not say how to be short: once that is off, both hold for it.
 - *A final answer* that does not go through that command cannot be sent back without another turn, so it is
-  posted as it is. One that follows a reply that was sent back is not posted: that reply is.
+  posted as it is. One written after the call that shows that a reply was sent back is the second try, and is
+  posted in its place. Else the reply that was sent back is posted: always one of the two, never both.
 - *To turn it off*: `BOT_REPLY_LENGTH_CHECK=off`, and restart the server. What was sent back by then is still posted.
   How often it sends one back, and what the second try took: `SELECT date(t.reply_held_at) AS day, count(*),
   percentile_cont(0.5) WITHIN GROUP (ORDER BY m.created_at - t.reply_held_at) AS median_wait FROM bot_turns t

@@ -32,12 +32,12 @@ func printedReply(t *testing.T, m Message) string {
 	return string(b) + "\n"
 }
 
-// placementItems are the transcript entries of steps in a turn that posted replies.
-func placementItems(t *testing.T, steps []placementStep, replies []Message) []map[string]any {
-	t.Helper()
-	var fill []string
-	for i, m := range replies {
-		fill = append(fill, fmt.Sprintf("{id%d}", i), fmt.Sprint(m.ID), fmt.Sprintf("{json%d}", i), printedReply(t, m))
+// items are the transcript entries of steps.
+func (p *placedTurn) items(steps []placementStep) []map[string]any {
+	p.f.t.Helper()
+	fill := []string{"{back}", p.back}
+	for i, m := range p.replies {
+		fill = append(fill, fmt.Sprintf("{id%d}", i), fmt.Sprint(m.ID), fmt.Sprintf("{json%d}", i), printedReply(p.f.t, m))
 	}
 	var out []map[string]any
 	for _, st := range steps {
@@ -77,39 +77,52 @@ func boxedTurn(f *engineFixture) string {
 	return m.TurnID
 }
 
-// endPlacedTurn has a turn on runtime send posted with `bot reply` and end with the transcript of steps, and
-// returns what it posted in all.
-func endPlacedTurn(t *testing.T, runtime string, posted []string, steps []placementStep) []string {
+// placedTurn is a turn on either runtime whose replies and transcript a test writes.
+type placedTurn struct {
+	f                   *engineFixture
+	runtime, host, turn string
+	replies             []Message
+	back                string // what a reply that was sent back was answered with, {back} in an output
+}
+
+func startPlacedTurn(t *testing.T, runtime string) *placedTurn {
 	t.Helper()
-	f := newEngineFixture(t)
-	host, turnID := "host-1", ""
+	p := &placedTurn{f: newEngineFixture(t), runtime: runtime, host: "host-1"}
 	if runtime == RuntimeContainer {
-		host, turnID = "box-1", boxedTurn(f)
-	} else {
-		f.bot(f.ann, "chief")
-		m, _ := f.startChat("chief", "Status?", "ag-1")
-		turnID = m.TurnID
+		p.host, p.turn = "box-1", boxedTurn(p.f)
+		return p
 	}
-	var replies []Message
-	for _, text := range posted {
-		m, err := f.s.Reply(f.ctx, f.ann, host, turnID, text)
-		if err != nil {
-			t.Fatal(err)
-		}
-		replies = append(replies, m)
+	p.f.bot(p.f.ann, "chief")
+	m, _ := p.f.startChat("chief", "Status?", "ag-1")
+	p.turn = m.TurnID
+	return p
+}
+
+func (p *placedTurn) reply(text string) {
+	p.f.t.Helper()
+	m, err := p.f.s.Reply(p.f.ctx, p.f.ann, p.host, p.turn, text)
+	if err != nil {
+		p.f.t.Fatal(err)
 	}
-	items := placementItems(t, steps, replies)
-	if runtime == RuntimeContainer {
+	p.replies = append(p.replies, m)
+}
+
+// end has the turn's agent finish with the transcript of steps, and returns what the turn posted in all.
+func (p *placedTurn) end(steps []placementStep) []string {
+	f := p.f
+	f.t.Helper()
+	items := p.items(steps)
+	if p.runtime == RuntimeContainer {
 		entries := []paseo.TimelineEntry{}
 		for i, item := range append([]map[string]any{{"type": "user_message", "text": "Status?"}}, items...) {
 			b, err := json.Marshal(item)
 			if err != nil {
-				t.Fatal(err)
+				f.t.Fatal(err)
 			}
 			entries = append(entries, paseo.TimelineEntry{SeqStart: i + 1, SeqEnd: i + 1, Item: b})
 		}
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, host, turnID, hostclient.SummarizeBotTurn(entries, turnID)); err != nil {
-			t.Fatal(err)
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, p.host, p.turn, hostclient.SummarizeBotTurn(entries, p.turn)); err != nil {
+			f.t.Fatal(err)
 		}
 		f.pass()
 	} else {
@@ -121,10 +134,10 @@ func endPlacedTurn(t *testing.T, runtime string, posted []string, steps []placem
 		f.clock.Add(lateGrace + 2*time.Second)
 		f.pass()
 	}
-	if turn, _ := f.turn(turnID); turn.Status != TurnSucceeded || turn.Outcome != "replied" {
-		t.Fatalf("turn = %+v, want it to have replied and succeeded", turn)
+	if turn, _ := f.turn(p.turn); turn.Status != TurnSucceeded || turn.Outcome != "replied" {
+		f.t.Fatalf("turn = %+v, want it to have replied and succeeded", turn)
 	}
-	return f.turnReplies(turnID)
+	return f.turnReplies(p.turn)
 }
 
 // A reply is placed where a call that ran `intelligence bot reply` shows its id, however little of the output
@@ -241,8 +254,97 @@ func TestOnlyTextAfterThePlacedRepliesIsPosted(t *testing.T) {
 				if tc.want != "" {
 					want = append(want, tc.want)
 				}
-				if got := endPlacedTurn(t, runtime, tc.posted, tc.steps); !slices.Equal(got, want) {
+				p := startPlacedTurn(t, runtime)
+				for _, text := range tc.posted {
+					p.reply(text)
+				}
+				if got := p.end(tc.steps); !slices.Equal(got, want) {
 					t.Fatalf("replies = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A reply that was sent back as too long (tooLongTx) and the final text of its turn: exactly one is posted. A
+// text written after the call that shows it was sent back is the second try; else what was sent back is posted.
+func TestASentBackReplyOrTheFinalTextIsPosted(t *testing.T) {
+	t.Parallel()
+	const send, back = "intelligence bot reply --turn T --text @r.md", "intelligence: {back}\n"
+	for name, tc := range map[string]struct {
+		steps  []placementStep
+		second string // sent with bot reply after the first was sent back
+		early  string // "done": the turn ends itself, "waits": two minutes pass, before its last text
+		want   []string
+	}{
+		"a final text after it":             {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: "The pump is on."}}, want: []string{"The pump is on."}},
+		"a final text after its first line": {steps: []placementStep{{cmd: send + " 2>&1 | head -1", output: back}, {text: "The pump is on."}}, want: []string{"The pump is on."}},
+		"text before it only":               {steps: []placementStep{{text: "Let me look."}, {cmd: send, output: back, failed: true}}, want: []string{longReply}},
+		"NO_REPLY after it":                 {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: NoReply}}, want: []string{longReply}},
+		"its output thrown away":            {steps: []placementStep{{text: "Let me look."}, {cmd: send + " 2>/dev/null"}, {text: "The pump is on."}}, want: []string{longReply}},
+		"a second try, then no more": {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: "Shorter, then."}, {cmd: send, output: "{json0}"}},
+			second: "The pump is on.", want: []string{"The pump is on."}},
+		"a second try, then a final text": {steps: []placementStep{{cmd: send, output: back, failed: true}, {cmd: send + " | head -2", output: "{\n  \"id\": {id0},\n"}, {text: "It runs at 40 PSI."}},
+			second: "The pump is on.", want: []string{"The pump is on.", "It runs at 40 PSI."}},
+		"posted as the turn ended itself": {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: "The pump is on."}}, early: "done", want: []string{longReply}},
+		"posted after two minutes":        {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: "The pump is on."}}, early: "waits", want: []string{longReply}},
+	} {
+		for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+			t.Run(name+"/"+runtime, func(t *testing.T) {
+				t.Parallel()
+				p := startPlacedTurn(t, runtime)
+				p.f.s.ReplyWords = ReplyWords
+				_, err := p.f.s.Reply(p.f.ctx, p.f.ann, p.host, p.turn, longReply)
+				if Status(err) != 422 {
+					t.Fatalf("a long reply = %v, want it sent back", err)
+				}
+				if tc.second != "" {
+					p.reply(tc.second)
+				}
+				switch tc.early {
+				case "done":
+					if _, err := p.f.s.Done(p.f.ctx, p.f.ann, p.host, p.turn, ""); err != nil {
+						t.Fatal(err)
+					}
+				case "waits":
+					p.f.clock.Add(replyHeldFor)
+					p.f.pass()
+				}
+				p.back = err.Error()
+				if got := p.end(tc.steps); !slices.Equal(got, tc.want) {
+					t.Fatalf("replies = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A short word of what the turn is checking (AckReply) is no reply to place: the final text is posted, also
+// after a reply that is placed.
+func TestAnAckNeedsNoPlace(t *testing.T) {
+	t.Parallel()
+	const ack = `intelligence bot reply --ack --text "Looking." >/dev/null`
+	for name, tc := range map[string]struct {
+		replies []string
+		steps   []placementStep
+		want    []string
+	}{
+		"ack, then the answer": {nil, []placementStep{{cmd: ack}, {text: "The pump is on."}}, []string{"Looking.", "The pump is on."}},
+		"ack, a reply, then the answer": {[]string{"Half done."}, []placementStep{{cmd: ack}, {cmd: "intelligence bot reply --text @r.md | head -2", output: "{\n  \"id\": {id0},\n"}, {text: "The pump is on."}},
+			[]string{"Looking.", "Half done.", "The pump is on."}},
+	} {
+		for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+			t.Run(name+"/"+runtime, func(t *testing.T) {
+				t.Parallel()
+				p := startPlacedTurn(t, runtime)
+				if _, err := p.f.s.AckReply(p.f.ctx, p.f.ann, p.host, p.turn, "Looking."); err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range tc.replies {
+					p.reply(r)
+				}
+				if got := p.end(tc.steps); !slices.Equal(got, tc.want) {
+					t.Fatalf("replies = %q, want %q", got, tc.want)
 				}
 			})
 		}

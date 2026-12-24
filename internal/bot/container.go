@@ -213,14 +213,11 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			nonProviderFail = true
 			return nil
 		}
-		answer := clipReply(finish.Answer)
-		if t.Replied {
-			recorded, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
-			if err != nil {
-				return err
-			}
-			answer = clipReply(hostclient.AnswerAfterReplies(finish, recorded))
+		answer, err := answerAfterRepliesTx(ctx, tx, *t, finish)
+		if err != nil {
+			return err
 		}
+		answer = clipReply(answer)
 		if !needsFinalCheck(*t) || answer == "" {
 			return nil
 		}
@@ -235,7 +232,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			_, err = tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, outcome)
 			return err
 		}
-		if t.Replied {
+		if t.Replied || t.Held {
 			if isQuiet(answer) {
 				return nil
 			}
@@ -267,7 +264,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
 		return err
 	})
 	if err != nil {

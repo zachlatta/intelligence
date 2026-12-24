@@ -1742,9 +1742,9 @@ func lastTurnAssistantMessage(ctx context.Context, tx pgx.Tx, t Turn) (string, e
 
 // needsFinalCheck reports whether turn t should have its final transcript text checked: every
 // non-quiet turn with an agent (except a topic turn that has already taken its final answer, which
-// posts its final answer once via finalAnswerInTopicTx). A reply that was sent back (Held) is its answer.
+// posts its final answer once via finalAnswerInTopicTx).
 func needsFinalCheck(t Turn) bool {
-	if t.Held || t.Outcome == "no_change" || t.AgentID == "" {
+	if t.Outcome == "no_change" || t.AgentID == "" {
 		return false
 	}
 	if t.Kind == KindComms {
@@ -1793,10 +1793,10 @@ func alreadyPostedInTurnTx(ctx context.Context, tx pgx.Tx, turnID, candidate str
 	return false, rows.Err()
 }
 
-// turnPostedReplyIDsTx returns the set of bot reply message IDs already recorded for turnID.
+// turnPostedReplyIDsTx returns the set of bot reply message IDs already recorded for turnID. An ack is no reply.
 func turnPostedReplyIDsTx(ctx context.Context, tx pgx.Tx, turnID string) (map[int64]bool, error) {
 	rows, err := tx.Query(ctx, `SELECT id FROM bot_messages
-		WHERE turn_id = $1 AND role = 'bot' AND author <> 'goal-engine'`, turnID)
+		WHERE turn_id = $1 AND role = 'bot' AND NOT ack AND author <> 'goal-engine'`, turnID)
 	if err != nil {
 		return nil, err
 	}
@@ -1829,8 +1829,17 @@ func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, erro
 	if err != nil {
 		return "", err
 	}
-	said := hostclient.SummarizeBotTurn(entries, t.ID)
-	if !t.Replied {
+	return answerAfterRepliesTx(ctx, tx, t, hostclient.SummarizeBotTurn(entries, t.ID))
+}
+
+// answerAfterRepliesTx is the final answer in what t's agent said; once t has replied, only if it was written
+// after all of its replies, else "". After a reply that was sent back (Held) it is the second try, and what
+// was sent back is posted when there is none.
+func answerAfterRepliesTx(ctx context.Context, tx pgx.Tx, t Turn, said hostclient.BotContainerFinish) (string, error) {
+	switch {
+	case t.Held:
+		return hostclient.AnswerAfterReplies(said, map[int64]bool{hostclient.SentBackID: true}), nil
+	case !t.Replied:
 		return said.Answer, nil
 	}
 	recorded, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
@@ -1883,7 +1892,7 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		outcome, err := keepReflectionTx(ctx, tx, t, text)
 		return outcome, "", err
 	}
-	if t.Replied {
+	if t.Replied || t.Held {
 		if text == "" || isQuiet(text) {
 			return "", "", nil
 		}
