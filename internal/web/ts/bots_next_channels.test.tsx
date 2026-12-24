@@ -168,6 +168,30 @@ describe("the Channels view", () => {
     expect(engine.store.get().toast?.text).toContain("@alpha-bot was not woken");
   });
 
+  test("an Outliner proposal has one card in a topic, at its newest place, but where the reader used it", async () => {
+    const outliner = "https://outliner.example.com:8443";
+    const url = `${outliner}/proposals/0f0f0f0f-1111-4222-8333-444444444444/card`;
+    const says = (id: number, card: string): CommsMessage => message(id, { cards: [{ id: card, server: "outliner", resourceUri: "ui://outliner/proposal", toolName: "propose_mutation", appUrl: url }] });
+    const cards = (): (string | undefined)[] => [...document.querySelectorAll<HTMLElement>("[data-outliner-card]")].map((c) => c.dataset.outlinerCard);
+    const t = topic("t-1");
+    open("/bots/channels/general/t-1");
+    engine.boot = { ...engine.boot, outliner };
+    show(overview(), { topic: t, messages: [says(1, "a1"), says(2, "a2")], earlier: 0 });
+    expect(cards()).toEqual(["a2"]);
+    const frame = $("[data-outliner-card=a2] iframe") as HTMLIFrameElement;
+    expect([frame.src, frame.getAttribute("sandbox")]).toEqual([url, "allow-scripts allow-forms allow-same-origin"]);
+    frame.tabIndex = 0;
+    frame.focus();
+    window.dispatchEvent(new Event("blur"));
+    await new Promise((r) => setTimeout(r, 5));
+    show(overview(), { topic: t, messages: [says(1, "a1"), says(2, "a2"), says(3, "a3")], earlier: 0 });
+    expect([cards(), $("[data-outliner-card=a2] iframe") === frame]).toEqual([["a2"], true]);
+    let went = 0;
+    $("[data-outliner-card=a2]").scrollIntoView = () => void went++;
+    await click("[data-outliner-above] button");
+    expect(went).toBe(1);
+  });
+
   test("a topic that waits is counted beside Channels and opens from Needs you", async () => {
     const row = { kind: "topic", id: "t-1", botId: "id-alpha-bot", threadId: "", asker: "Alpha", text: "“Restart”: may I?", action: "review", revision: 0, askedAt: new Date().toISOString(), older: false,
       adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "/bots/channels/general/t-1" } satisfies NeedsYouRow;
