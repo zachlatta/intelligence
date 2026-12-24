@@ -31,7 +31,7 @@ describe("workflows_editor.ts", () => {
   test("container resources: blank is the default, and nothing named saves nothing", () => {
     type Resources = { cpus?: number; memoryMB?: number; diskGB?: number };
     const { resourceFields, setResource } = runScript(
-      editorSlice("const escMap", "const vars =") + "\n" + editorSlice("const RESOURCES", "// end of container resources"),
+      editorSlice("const escMap", "const vars =") + "\n" + editorSlice("const RESOURCES", "const err ="),
       {},
       ["resourceFields", "setResource"],
     ) as {

@@ -86,13 +86,13 @@ func TestResumeOfAWorkingContainerRunSendsNothing(t *testing.T) {
 
 // A stalled container run whose container stopped goes back to its pool: the scheduler places it
 // again and its next container restores the last checkpoint, where a new orchestrator goes on from
-// the current step (as when its host is lost).
+// the current step (as when its host is lost). It keeps the size it booked.
 func TestResumeRestartsAContainerRunWhoseContainerStopped(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
 	l := newLivenessRun(t, f)
 	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO run_placements (run_id, account_id, req_cpus, req_mem, req_disk, host, queued_at, placed_at)
-		SELECT id, account_id, 2, 4294967296, 0, 'host-1', $2, $2 FROM workflow_runs WHERE id = $1`, l.id, f.clock.Now()); err != nil {
+		SELECT id, account_id, 2.5, 6442450944, 32212254720, 'host-1', $2, $2 FROM workflow_runs WHERE id = $1`, l.id, f.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f.clock.Add(time.Minute)
@@ -101,16 +101,19 @@ func TestResumeRestartsAContainerRunWhoseContainerStopped(t *testing.T) {
 	if code, body := l.resume(t); code != http.StatusNoContent {
 		t.Fatalf("resume: %d %s", code, body)
 	}
-	var status, host string
+	var status, host, booked string
 	var placed *string
 	var restarts int
-	if err := f.d.Owner.QueryRow(t.Context(), `SELECT r.status, r.host, p.host,
+	if err := f.d.Owner.QueryRow(t.Context(), `SELECT r.status, r.host, p.host, concat_ws('|', p.req_cpus, p.req_mem, p.req_disk),
 		(SELECT count(*) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'resume' AND e.text LIKE '%container%')
-		FROM workflow_runs r JOIN run_placements p ON p.run_id = r.id WHERE r.id = $1`, l.id).Scan(&status, &host, &placed, &restarts); err != nil {
+		FROM workflow_runs r JOIN run_placements p ON p.run_id = r.id WHERE r.id = $1`, l.id).Scan(&status, &host, &placed, &booked, &restarts); err != nil {
 		t.Fatal(err)
 	}
 	if status != "queued" || host != "" || placed != nil || restarts != 1 || l.messages(t) != 0 {
 		t.Fatalf("status %s, host %q, placement host %v, restart events %d, messages %d", status, host, placed, restarts, l.messages(t))
+	}
+	if booked != "2.5|6442450944|32212254720" {
+		t.Fatalf("the restart books %s", booked)
 	}
 }
 

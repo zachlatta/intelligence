@@ -211,6 +211,7 @@ const opts = (list: [string, string][], cur: string): string =>
   list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
 const tierSelect = (o: AgentConfig): string =>
   isCodex(o) ? opts(TIERS, o.serviceTier || "") : `<option value="">codex only</option>`;
+
 const RESOURCES: { key: keyof ContainerResources; label: string; min: number; step: string }[] = [
   { key: "cpus", label: "CPUs", min: 0.25, step: "any" },
   { key: "memoryMB", label: "Memory (MB)", min: 512, step: "1" },
@@ -233,7 +234,6 @@ function setResource(d: { resources?: ContainerResources }, key: keyof Container
   if (Object.keys(r).length) d.resources = r;
   else delete d.resources;
 }
-// end of container resources
 
 const err = (m: string): void => {
   const e = $("#error");
