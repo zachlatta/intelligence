@@ -261,3 +261,50 @@ func TestUndoBotDeleteKeepsTheNewPrimary(t *testing.T) {
 		archiveOf(t, h, b)
 	}
 }
+
+// TestUndoBotDeleteSaysWhatDidNotComeBack: the undone card names what is not as it was, and only then.
+func TestUndoBotDeleteSaysWhatDidNotComeBack(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ts := h.(*testServer)
+	key := keyOf(t, h, "host-1")
+	const whole, heading = "The prior bot state is back.", "What did not come back"
+	undone := func(b bot.Bot, meanwhile func()) string {
+		t.Helper()
+		id := proposeBot(t, h, key, "agent-1", map[string]any{"operation": "bot_delete", "botId": b.ID, "summary": "Archive it"})
+		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+		}
+		meanwhile()
+		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("undo = %d %s", rec.Code, rec.Body)
+		}
+		rec := call(t, h, http.MethodGet, "/workflow-proposals/"+id, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("card = %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	first := archivable(t, h, "first", "First", true)
+	page := undone(first, func() {})
+	if !strings.Contains(page, whole) || strings.Contains(page, heading) {
+		t.Errorf("nothing was lost, yet the card says so")
+	}
+
+	if rec := call(t, h, http.MethodPost, "/api/bots/first/goals", `{"objective":"Watch the ferry"}`, sameOriginFetch); rec.Code >= 300 {
+		t.Fatalf("goal = %d %s", rec.Code, rec.Body)
+	}
+	page = undone(first, func() { archivable(t, h, "second", "Second", true) })
+	for _, want := range []string{heading, "“Second” is the primary bot now, and stays it.", "Its goals must be given again."} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the undone card does not say %q", want)
+		}
+	}
+	if strings.Contains(page, whole) {
+		t.Errorf("the undone card says %q", whole)
+	}
+	if got := ts.botIs(t, first.ID); got != "first active" {
+		t.Errorf("the bot is %q", got)
+	}
+}

@@ -416,3 +416,70 @@ func TestUnarchiveDropsAGateThatStillRan(t *testing.T) {
 		t.Errorf("%d turns, want none", n)
 	}
 }
+
+// TestUnarchiveIsNotToldOfARunThatEndedMeanwhile: a run it started for the owner that ended before it was
+// back wakes it no more; one that ends after does.
+func TestUnarchiveIsNotToldOfARunThatEndedMeanwhile(t *testing.T) {
+	t.Parallel()
+	for name, late := range map[string]bool{"ended while it was archived": false, "ended once it was back": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			b := f.onBot("scout", "Scout")
+			m := f.post1("scout", owner, NewMessage{Text: "Fix the broken page"})
+			f.does(m.TurnID, "agent-a", "A run is on it.")
+			f.exec(`INSERT INTO workflows (id, account_id, name, description, version, created_at, updated_at) VALUES ('00000000-0000-4000-8000-0000000000aa', $1, 'Fix', '', 1, now(), now())`, f.ann)
+			f.exec(`INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at) VALUES ($1, '00000000-0000-4000-8000-0000000000aa', 1, '{"steps":[]}', now())`, f.ann)
+			f.exec(`INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
+				VALUES ('00000000-0000-4000-8000-0000000000bb', $1, '00000000-0000-4000-8000-0000000000aa', 1, 'host-1', 'Fix the page', 'x', 0, 'running', now(), now())`, f.ann)
+			f.exec(`INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, at, allowed, bot_turn_id)
+				VALUES ($1, $2, '00000000-0000-4000-8000-0000000000bb', 'launch', $3, true, $4)`, f.token(f.ann, "launch"), f.ann, f.clock.Now(), m.TurnID)
+			ends := func() {
+				f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $1`, f.clock.Now())
+				f.clock.Add(time.Minute)
+			}
+			f.archive("scout")
+			f.clock.Add(time.Minute)
+			if !late {
+				ends()
+			}
+			f.unarchive("scout", "")
+			f.clock.Add(time.Minute)
+			if late {
+				ends()
+			}
+			f.pass()
+			f.pass()
+			want := 0
+			if late {
+				want = 1
+			}
+			if got := f.chat(b.BackgroundThreadID); len(got) != want {
+				t.Errorf("its background was told %q, want %d", got, want)
+			}
+			if n := f.count(`SELECT count(*) FROM bot_turns WHERE bot_id = $1 AND thread_id = $2`, b.ID, b.BackgroundThreadID); n != want {
+				t.Errorf("%d turns woke up, want %d", n, want)
+			}
+		})
+	}
+}
+
+// TestUnarchiveIsNotWokenForWhatTheArchiveCanceled: its turn on something the owner asked was canceled as
+// it was archived, with nothing told. That is over: neither it nor the owner hears of it once it is back.
+func TestUnarchiveIsNotWokenForWhatTheArchiveCanceled(t *testing.T) {
+	t.Parallel()
+	f := newAskedFixture(t)
+	f.does(f.hand(DelegateOptions{}), "agent-b", "Platform 3.")
+	f.heard() // Chief's turn on Scout's answer waits to start
+	turns := f.count(`SELECT count(*) FROM bot_turns WHERE bot_id = $1`, f.chief.ID)
+	f.archive("chief")
+	f.clock.Add(time.Minute)
+	f.unarchive("chief", "")
+	for range 3 {
+		f.later(silentAfter)
+	}
+	f.want("back from the archive", 0, 0)
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE bot_id = $1`, f.chief.ID); n != turns {
+		t.Errorf("%d turns, want the %d from before", n, turns)
+	}
+}

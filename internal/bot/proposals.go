@@ -57,7 +57,8 @@ type BotSnapshot struct {
 	// EndedRoutines records routines ended by a bot_delete (routine id -> prior status), so Undo
 	// restores them. Undo reads bot_archives; this is for a server from before it.
 	EndedRoutines map[string]string `json:"endedRoutines,omitempty"`
-	// ComesBack and StaysEnded say in plain words what a bot_unarchive brings back and what it does not.
+	// ComesBack and StaysEnded say in plain words what a bot_unarchive brings back and what it does not;
+	// StaysEnded also what Undo of a bot_delete (undo_state) did not.
 	ComesBack  []string `json:"comesBack,omitempty"`
 	StaysEnded []string `json:"staysEnded,omitempty"`
 }
@@ -773,11 +774,12 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		if err := json.Unmarshal(beforeJSON, &before); err != nil {
 			return nil, err
 		}
-		restored, _, err := restoreBot(ctx, tx, cur, "", actorName, stateOfDelete(before, after), now)
+		restored, c, err := restoreBot(ctx, tx, cur, "", actorName, stateOfDelete(before, after), now)
 		if err != nil {
 			return nil, toWorkflowErr(err)
 		}
 		undoSnap := snapshotFromBot(restored, false, nil)
+		undoSnap.StaysEnded = c.notes()
 		b, _ := json.Marshal(undoSnap)
 		return b, nil
 

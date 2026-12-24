@@ -265,6 +265,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <details class="review-card review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>
 {{else}}{{with .Comeback}}<section class="review-card" id="comeback"><h2>What comes back</h2><ul>{{range .ComesBack}}<li>{{.}}</li>{{end}}</ul>
 {{if .StaysEnded}}<h2>What does not</h2><ul>{{range .StaysEnded}}<li>{{.}}</li>{{end}}</ul>{{end}}</section>{{end}}
+{{with .NotBack}}<section class="review-card" id="not-back"><h2>What did not come back</h2><ul>{{range .}}<li>{{.}}</li>{{end}}</ul></section>{{end}}
 <section class="review-card" id="changes"><div class="review-card-head"><div><p class="eyebrow">Changes</p><h2>Changed fields</h2></div><span class="chip">{{len .Changes}} changed</span></div>
 <p class="meta">Review each change below.{{if not .IsBot}} Unchanged fields and automatic version numbers are omitted. Setting the default workflow is not proposable.{{end}}</p>
 <p class="review-legend"><span><ins>Underlined</ins> added</span><span><del>Struck through</del> removed</span></p></section>

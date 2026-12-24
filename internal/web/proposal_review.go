@@ -349,6 +349,14 @@ func (p proposalView) Comeback() *bot.BotSnapshot {
 	return p.AfterBot
 }
 
+// NotBack says what Undo of a bot_delete proposal did not bring back as it was, if anything.
+func (p proposalView) NotBack() []string {
+	if p.Operation != "bot_delete" || p.UndoBot == nil {
+		return nil
+	}
+	return p.UndoBot.StaysEnded
+}
+
 // HostName is the host a run proposal starts on: the one it names, else its workflow's.
 func (p proposalView) HostName() string {
 	if p.Host != "" || p.Operation != "run" || p.BeforeState == nil {
@@ -396,6 +404,9 @@ func (p proposalView) Decision() proposalDecision {
 	case "expired":
 		return proposalDecision{"Expired", "Ask for a fresh proposal."}
 	case "undone":
+		if len(p.NotBack()) > 0 {
+			return proposalDecision{"Undone", "The bot is back, but not all as it was: see What did not come back."}
+		}
 		return proposalDecision{"Undone", "The prior " + noun + " state is back."}
 	}
 	return proposalDecision{p.Status, ""}
