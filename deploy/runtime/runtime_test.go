@@ -214,7 +214,8 @@ func TestRuntimePlaceholdersPassTheSecretScan(t *testing.T) {
 // traffic off, runs as uid 1000, and bakes no intelligence binary and no login but placeholders.
 // It has the Postgres server, with no cluster and no service, so make test's
 // scripts/with-test-postgres can run a private one inside a run container, which has no Docker.
-// It has the tools repositories' own tests call: Go, a JDK (java and javac) and pdftoppm.
+// It has the tools repositories' own tests and checks call: Go, a JDK (java and javac), pdftoppm,
+// rsync, zsh and shellcheck.
 func TestDockerfileRunner(t *testing.T) {
 	t.Parallel()
 	df := read(t, filepath.Join("..", "..", "Dockerfile.runner"))
@@ -235,6 +236,9 @@ func TestDockerfileRunner(t *testing.T) {
 		" postgresql-18 ",
 		" poppler-utils ",           // pdftoppm
 		" openjdk-21-jdk-headless ", // java and javac
+		" rsync ",
+		" zsh ",
+		" shellcheck ",
 		"https://go.dev/dl/go${GO_VERSION}",
 		"create_main_cluster = false",
 		// ssl-cert (postgresql-common's) makes a private key at install; the test server needs none

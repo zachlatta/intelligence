@@ -24,8 +24,8 @@ COPY versions.env /usr/share/intelligence-runtime/versions.env
 # service runs; its binaries are in /usr/lib/postgresql/18/bin, off PATH. The snakeoil key ssl-cert
 # makes at install is removed: the test server needs no TLS, and the secret scan refuses keys.
 #
-# poppler-utils (pdftoppm) and the JDK (java and javac, no desktop libraries) are for repositories'
-# own tests, which call them.
+# poppler-utils (pdftoppm), the JDK (java and javac, no desktop libraries) and the last three tools
+# (rsync, zsh, shellcheck) are for repositories' own tests and checks, which call them.
 RUN . /usr/share/intelligence-runtime/versions.env \
  && mkdir -p /etc/postgresql-common \
  && printf 'create_main_cluster = false\n' > /etc/postgresql-common/createcluster.conf \
@@ -38,7 +38,7 @@ RUN . /usr/share/intelligence-runtime/versions.env \
  && apt-get install -y \
       curl git git-lfs gh openssh-client build-essential pkg-config jq ripgrep unzip zstd xz-utils \
       file procps less locales tzdata python3 python3-venv poppler-utils postgresql-client postgresql-18 \
-      openjdk-21-jdk-headless \
+      openjdk-21-jdk-headless rsync zsh shellcheck \
  && rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem \
  && locale-gen en_US.UTF-8 \
  && apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
