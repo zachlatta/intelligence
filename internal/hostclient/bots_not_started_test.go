@@ -119,7 +119,9 @@ type fakeBotContainers struct {
 
 func (f *fakeBotContainers) BotDir(string) (string, error) { return f.dir, nil }
 
-func (f *fakeBotContainers) FinishBotTurn(context.Context, string, string, string) error { return nil }
+func (f *fakeBotContainers) FinishBotTurn(context.Context, string, BotContainerFinish) error {
+	return nil
+}
 
 func (f *fakeBotContainers) Paseo(context.Context, string) (*paseo.Client, error) {
 	return nil, f.paseoErr

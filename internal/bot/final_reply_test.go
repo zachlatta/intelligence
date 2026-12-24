@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
 func (f *engineFixture) addBotReplyToolCall(agent string, seq int, cmd string) {
@@ -607,6 +608,302 @@ func TestConsumersUseLastReplyAndEmitOneNotice(t *testing.T) {
 		// Still only one notice for the turn (the goal needs-input alert, not a second reply notice).
 		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND conversation_id = $2`, f.ann, "bot-"+chief.ID); n != 1 {
 			t.Fatalf("notices for goal needs_input turn = %d, want 1", n)
+		}
+	})
+}
+
+// M1: Text written before `bot reply` is NEVER posted, regardless of shell syntax (heredocs or
+// comments with odd apostrophes, timeout/if wrappers, compound commands that later exit non-zero,
+// or an opaque script that cannot be placed in the transcript).
+func TestPreReplyTextNeverPostedAcrossShellForms(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]struct {
+		cmd        string
+		status     string
+		exitCode   int
+		afterText  string
+		wantSecond string
+	}{
+		"heredoc with odd apostrophe": {
+			cmd:      "cat > r.md <<'EOF'\nIt's ready.\nEOF\nintelligence bot reply --text @r.md",
+			status:   "completed",
+			exitCode: 0,
+		},
+		"comment with odd apostrophe": {
+			cmd:      "# don't wait\nintelligence bot reply --text \"It's ready.\"",
+			status:   "completed",
+			exitCode: 0,
+		},
+		"timeout wrapper": {
+			cmd:      `timeout 60 intelligence bot reply --text "It's ready."`,
+			status:   "completed",
+			exitCode: 0,
+		},
+		"if then wrapper": {
+			cmd:      `if true; then intelligence bot reply --text "It's ready."; fi`,
+			status:   "completed",
+			exitCode: 0,
+		},
+		"reply succeeded then later grep failed, no text after": {
+			cmd:      `intelligence bot reply --text "It's ready."; grep -q nope r.md`,
+			status:   "failed",
+			exitCode: 1,
+		},
+		"reply succeeded then later grep failed, real answer after": {
+			cmd:        `intelligence bot reply --text "It's ready."; grep -q nope r.md`,
+			status:     "failed",
+			exitCode:   1,
+			afterText:  "Follow-up: all 4 sensors checked.",
+			wantSecond: "Follow-up: all 4 sensors checked.",
+		},
+		"opaque script cannot be placed fails safe": {
+			cmd:      `./send-reply.sh >/dev/null`,
+			status:   "completed",
+			exitCode: 0,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run("paseo/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "chief")
+			m, _ := f.startChat("chief", "Status?", "ag-1")
+			f.addAssistantEntry("ag-1", 1, "Let me write that up for you.")
+			if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "It's ready."); err != nil {
+				t.Fatal(err)
+			}
+			f.addToolCallEntry("host-1", "ag-1", 2, map[string]any{
+				"type":   "tool_call",
+				"name":   "Bash",
+				"status": tc.status,
+				"detail": map[string]any{"type": "shell", "command": tc.cmd, "exitCode": tc.exitCode},
+			})
+			f.agent("ag-1", "idle", 3, tc.afterText)
+			f.pass()
+			f.clock.Add(lateGrace + 2*time.Second)
+			f.pass()
+
+			want := []string{"It's ready."}
+			if tc.wantSecond != "" {
+				want = append(want, tc.wantSecond)
+			}
+			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
+				t.Fatalf("paseo/%s: replies = %q, want %q", name, got, want)
+			}
+		})
+
+		t.Run("container/"+name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.e.Container = ContainerLauncher{}
+			f.containerHost(f.ann, "box-1")
+			f.publishImage()
+			sp := spec("boxed")
+			sp.Runtime = RuntimeContainer
+			if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+				t.Fatal(err)
+			}
+			m, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Status?")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.pass()
+			f.finish(f.startOf(m.TurnID), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-c", WorkspaceID: "wks-c"}, "")
+			if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "It's ready."); err != nil {
+				t.Fatal(err)
+			}
+			mkEntry := func(seq int, item map[string]any) paseo.TimelineEntry {
+				b, err := json.Marshal(item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return paseo.TimelineEntry{SeqStart: seq, SeqEnd: seq, Item: b}
+			}
+			entries := []paseo.TimelineEntry{
+				mkEntry(1, map[string]any{"type": "user_message", "text": "Status?"}),
+				mkEntry(2, map[string]any{"type": "assistant_message", "text": "Let me write that up for you."}),
+				mkEntry(3, map[string]any{
+					"type":   "tool_call",
+					"name":   "Bash",
+					"status": tc.status,
+					"detail": map[string]any{"type": "shell", "command": tc.cmd, "exitCode": tc.exitCode},
+				}),
+			}
+			if tc.afterText != "" {
+				entries = append(entries, mkEntry(4, map[string]any{"type": "assistant_message", "text": tc.afterText}))
+			}
+			fin := hostclient.SummarizeContainerTimeline(entries, m.TurnID)
+			if _, err := f.s.FinishContainerTurn(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
+				t.Fatal(err)
+			}
+			f.pass()
+
+			want := []string{"It's ready."}
+			if tc.wantSecond != "" {
+				want = append(want, tc.wantSecond)
+			}
+			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
+				t.Fatalf("container/%s: replies = %q, want %q (fin=%+v)", name, got, want, fin)
+			}
+		})
+	}
+}
+
+// M2: After `intelligence bot done`, both Paseo and Container wait until the agent is idle and its
+// transcript has caught up (up to a sensible upper limit) before settling, notifying, or collecting.
+func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("paseo waits while agent stays running seconds after bot done", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m, _ := f.startChat("chief", "Check the invoice.", "ag-1")
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "Looking..."); err != nil {
+			t.Fatal(err)
+		}
+		f.addBotReplyToolCall("ag-1", 1, `intelligence bot reply --text "Looking..."`)
+		f.agent("ag-1", "running", 2, "")
+		if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
+			t.Fatal(err)
+		}
+		// 2 seconds later, agent is still running: must NOT settle or notify yet.
+		f.pass()
+		f.clock.Add(2 * time.Second)
+		f.pass()
+		if _, extra := f.turn(m.TurnID); extra["settled_at"] != nil {
+			t.Fatalf("turn settled while agent was still running: %v", extra)
+		}
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 0 {
+			t.Fatalf("notice sent while agent was still running: %d", n)
+		}
+
+		// 3 more seconds later (5s after bot done), agent writes final answer and goes idle.
+		f.clock.Add(3 * time.Second)
+		f.agent("ag-1", "idle", 3, "The invoice is paid in full.")
+		f.pass()
+		f.clock.Add(2 * time.Second)
+		f.pass()
+
+		want := []string{"Looking...", "The invoice is paid in full."}
+		if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
+			t.Fatalf("replies = %q, want %q", got, want)
+		}
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 1 {
+			t.Fatalf("bot_reply notices = %d, want 1", n)
+		}
+		var body string
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann).Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(body, "The invoice is paid in full.") {
+			t.Fatalf("notice body = %q, want final answer", body)
+		}
+	})
+
+	t.Run("paseo stops waiting after upper limit if agent never idles", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m, _ := f.startChat("chief", "Check.", "ag-1")
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "All set."); err != nil {
+			t.Fatal(err)
+		}
+		f.addBotReplyToolCall("ag-1", 1, `intelligence bot reply --text "All set."`)
+		f.agent("ag-1", "running", 2, "")
+		if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.Add(3 * time.Minute)
+		f.pass()
+		if _, extra := f.turn(m.TurnID); extra["settled_at"] == nil {
+			t.Fatalf("turn never settled after upper wait limit: %v", extra)
+		}
+	})
+
+	t.Run("container waits for FinishContainer arriving 30s after bot done", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.e.Container = ContainerLauncher{}
+		f.containerHost(f.ann, "box-1")
+		f.publishImage()
+		sp := spec("boxed")
+		sp.Runtime = RuntimeContainer
+		if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+			t.Fatal(err)
+		}
+		m, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Inspect pump.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		f.finish(f.startOf(m.TurnID), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-c", WorkspaceID: "wks-c"}, "")
+		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "On it..."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Done(f.ctx, f.ann, "box-1", m.TurnID, ""); err != nil {
+			t.Fatal(err)
+		}
+		// 25 seconds later: container agent is still finishing & polling idle twice. Must NOT settle or collect yet.
+		f.clock.Add(25 * time.Second)
+		f.pass()
+		if _, extra := f.turn(m.TurnID); extra["settled_at"] != nil {
+			t.Fatalf("container turn settled too early at 25s: %v", extra)
+		}
+		if c := f.collectOf(m.TurnID); c != "" {
+			t.Fatalf("container collected too early at 25s: %s", c)
+		}
+
+		// At 30s, watcher reports the final answer via FinishContainer; turn posts it and settles immediately.
+		f.clock.Add(5 * time.Second)
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Pump pressure is steady at 40 PSI.", ""); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		want := []string{"On it...", "Pump pressure is steady at 40 PSI."}
+		if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
+			t.Fatalf("container replies = %q, want %q", got, want)
+		}
+		if _, extra := f.turn(m.TurnID); extra["settled_at"] == nil {
+			t.Fatalf("container turn did not settle after FinishContainer: %v", extra)
+		}
+		if c := f.collectOf(m.TurnID); c == "" {
+			t.Fatal("container collect was not queued after FinishContainer")
+		}
+	})
+
+	t.Run("container stops waiting after upper limit if FinishContainer never arrives", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.e.Container = ContainerLauncher{}
+		f.containerHost(f.ann, "box-1")
+		f.publishImage()
+		sp := spec("boxed")
+		sp.Runtime = RuntimeContainer
+		if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+			t.Fatal(err)
+		}
+		m, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Inspect pump.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		f.finish(f.startOf(m.TurnID), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-c", WorkspaceID: "wks-c"}, "")
+		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "All set."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Done(f.ctx, f.ann, "box-1", m.TurnID, ""); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.Add(doneWaitMax + time.Second)
+		f.pass()
+		if _, extra := f.turn(m.TurnID); extra["settled_at"] == nil {
+			t.Fatalf("container turn did not settle after upper wait limit: %v", extra)
+		}
+		if c := f.collectOf(m.TurnID); c == "" {
+			t.Fatal("container collect was not queued after upper wait limit")
 		}
 	})
 }

@@ -224,6 +224,11 @@ func TestAChatStartsDuringAGoalsLongRoundEndToEnd(t *testing.T) {
 		})
 	}
 	both.Wait()
+	for _, turn := range []string{msg.TurnID, round} { // its folder is read once its agent has stopped
+		agent := str(`SELECT agent_id FROM bot_turns WHERE id = $1`, turn)
+		daemon.Write(agent, paseotest.Message("assistant_message", "Done."))
+		daemon.MoveAgent(agent, "idle")
+	}
 	wait("both turns' files", func() bool {
 		return str(`SELECT count(*) FROM bot_turns WHERE id IN ($1, $2) AND status = 'succeeded' AND collected_at IS NOT NULL`, msg.TurnID, round) == "2"
 	})
@@ -316,10 +321,11 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if code, out := r.cli(r.env(first), "done"); code != 0 {
 		t.Fatalf("done: exit %d: %s", code, out)
 	}
+	write(chatter, "assistant_message", "Done.")
+	r.daemon.MoveAgent(chatter, "idle") // its folder is read once it has stopped
 	r.wait("the first chat's files", func() bool {
 		return r.str(`SELECT collected_at IS NOT NULL FROM bot_turns WHERE id = $1`, first) == "true"
 	})
-	r.daemon.MoveAgent(chatter, "idle")
 
 	// The second is answered by what the agent says last, read from its transcript.
 	write(worker, "assistant_message", "Round: checking the draft.")
@@ -346,6 +352,8 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if code, out := r.cli(r.env(round), "done"); code != 0 {
 		t.Fatalf("done: exit %d: %s", code, out)
 	}
+	write(worker, "assistant_message", "Round: done.")
+	r.daemon.MoveAgent(worker, "idle")
 	r.wait("every turn to end and its files to be back", func() bool {
 		return r.str(`SELECT count(*) FROM bot_turns WHERE status = 'succeeded' AND collected_at IS NOT NULL`) == "3"
 	})
@@ -379,7 +387,7 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if got := list(main); !slices.Equal(got, wantMain) {
 		t.Errorf("the main chat = %q, want %q", got, wantMain)
 	}
-	wantGoal := []string{"user - Plan the example launch end to end.", "bot round Round: still checking."}
+	wantGoal := []string{"user - Plan the example launch end to end.", "bot round Round: done."}
 	if got := list(r.goal.ThreadID); !slices.Equal(got, wantGoal) {
 		t.Errorf("the goal's thread = %q, want %q", got, wantGoal)
 	}
@@ -459,7 +467,7 @@ func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
 	if want := filepath.Join(second.botsDir, r.bot.ID, "threads", routine.ID); env["INTELLIGENCE_BOT_DIR"] != want {
 		t.Errorf("it works in %q, want %q", env["INTELLIGENCE_BOT_DIR"], want)
 	}
-	end := func(on *laneRig, env map[string]string, turn, from, to string, last ...string) {
+	end := func(on *laneRig, env map[string]string, turn, from, to, says string, last ...string) {
 		t.Helper()
 		p := filepath.Join(env["INTELLIGENCE_BOT_DIR"], "MEMORY.md")
 		old, err := os.ReadFile(p)
@@ -474,11 +482,14 @@ func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
 				t.Fatalf("%v: exit %d: %s", args, code, out)
 			}
 		}
+		agent := r.str(`SELECT agent_id FROM bot_turns WHERE id = $1`, turn)
+		on.daemon.Write(agent, paseotest.Message("assistant_message", says))
+		on.daemon.MoveAgent(agent, "idle") // its folder is read once it has stopped
 		r.wait("the turn's files", func() bool {
 			return r.str(`SELECT status = 'succeeded' AND collected_at IS NOT NULL FROM bot_turns WHERE id = $1`, turn) == "true"
 		})
 	}
-	end(&second, env, turn, "first", "FIRST", "reply", "--text", "The boiler is cold.")
+	end(&second, env, turn, "first", "FIRST", "The boiler is cold.", "reply", "--text", "The boiler is cold.")
 	if got := r.str(`SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, turn); got != "The boiler is cold." {
 		t.Errorf("it posted %q", got)
 	}
@@ -487,7 +498,7 @@ func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
 	r.wait("the first computer to be back", func() bool {
 		return r.str(`SELECT last_seen > now() - interval '1 minute' FROM hosts WHERE name = 'host-1'`) == "true"
 	})
-	end(r, roundEnv, round, "last", "LAST", "goal", "checkpoint", "--id", r.goal.ID, "--decision", "needs_input", "--progress", "Drafted", "--reason", "Which date?")
+	end(r, roundEnv, round, "last", "LAST", "Drafted.", "goal", "checkpoint", "--id", r.goal.ID, "--decision", "needs_input", "--progress", "Drafted", "--reason", "Which date?")
 	if got := r.str(`SELECT content FROM bot_files WHERE bot_id = $1 AND path = 'MEMORY.md'`, r.bot.ID); got != "# Memory\n\nFIRST\n\nmiddle\n\nLAST\n" {
 		t.Errorf("MEMORY.md = %q, want both turns' edits", got)
 	}

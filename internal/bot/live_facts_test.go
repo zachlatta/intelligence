@@ -130,6 +130,7 @@ func TestLiveFactsStartEachAnswerOfThePrimaryBotToTheOwner(t *testing.T) {
 	if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, "done"); err != nil {
 		t.Fatal(err)
 	}
+	f.agent("agent-1", "idle", 1, "One thing waits for you.")
 	next := f.post("chief", "And now?")
 	f.pass()
 	if _, _, ok := f.started(next.TurnID); ok {

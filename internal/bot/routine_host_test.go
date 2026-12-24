@@ -371,6 +371,7 @@ func TestFilesOfBothComputersAreMerged(t *testing.T) {
 				if _, err := f.s.Done(f.ctx, f.ann, attic, away, "done"); err != nil {
 					t.Fatal(err)
 				}
+				f.exec(`UPDATE agents SET status = 'closed', updated_at = $2 WHERE id = $1`, "agent-away", f.clock.Now())
 				f.clock.Add(2 * time.Second)
 				f.pass()
 				f.collect(away, map[string]string{"MEMORY.md": strings.Replace(memory, "- one\n", "- one\n- two (away)\n", 1), day: note + "- from the attic\n"})
