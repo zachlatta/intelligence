@@ -3647,6 +3647,15 @@ the run page says when it was queued, not started; the run page's **Start now** 
 whatever the host's load (`POST /api/workflow-runs/{id}/start`; for a queued retry the button reads
 **Start retry now** and sends the retry), and **Cancel run** cancels it.
 
+**Someone is told of a long wait.** A run that had begun (it was answered, say, and went back in the
+queue) and has waited 30 minutes there is told of once (`Engine.TellLongWaits`, in the stall watchdog's
+pass). The bot that owns it gets one message from Intelligence, where such messages go in its chat:
+how long the run has waited, its `queue_reason`, and what the bot can do. `workflow_runs.queue_wait_told_at`
+remembers it, so a restart tells nobody again; the run's next wait is told of anew. The Workflows page
+lists these runs above **In progress**'s others (“Waiting long”), those no bot owns included. Nothing
+goes to Zach's phone. With SQL, `workflow_run_queue_waits` has each queued run's `waiting_since`,
+whether it had `began`, and `told_at`.
+
 **The queue's order.** Each host's queue has six tiers, first to last, and inside a tier the run
 that has waited longest goes first (from `resume_queued_at` for an answered run back in the queue,
 else from `created_at`):

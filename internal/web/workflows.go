@@ -1474,6 +1474,29 @@ func sideBySide(ctx context.Context, limit int, reads ...func(context.Context) e
 	return context.Cause(ctx)
 }
 
+// longWait is a run that had begun and has waited long to go on (workflow.LongQueueWait).
+type longWait struct {
+	RunID, Title, Host, Reason, Bot string // Bot is the live bot that owns it, "" for none
+	Since                           time.Time
+	Told                            bool // Bot was told of this wait
+}
+
+// For is how long it has waited, as ago says it.
+func (w longWait) For(now time.Time) string { return strings.TrimSuffix(ago(now, w.Since), " ago") }
+
+// readLongWaits reads the runs waiting long at now, the longest first.
+func readLongWaits(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]longWait, error) {
+	rows, err := p.Query(ctx, `SELECT w.run_id::text, coalesce(nullif(r.task_summary, ''), r.title), w.host, r.queue_reason, coalesce(b.name, ''),
+			w.waiting_since, coalesce(w.told_at >= w.waiting_since, false)
+		FROM workflow_run_queue_waits w JOIN workflow_runs r ON r.id = w.run_id
+		LEFT JOIN bots b ON b.id = r.owner_bot_id AND b.deleted_at IS NULL
+		WHERE w.began AND w.waiting_since <= $1 ORDER BY w.waiting_since, w.run_id`, now.Add(-workflow.LongQueueWait))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[longWait])
+}
+
 // workflowsPage: GET /workflows: a new task, the account's workflows and their runs.
 func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1499,6 +1522,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			hosts                           []string
 			taskHosts                       []taskHost
 			heads                           []queueHead
+			longWaits                       []longWait
 			pendingStanding, activeStanding []standingInputView
 		)
 		readList := func(ctx context.Context, only []string, statuses ...string) (err error) {
@@ -1520,6 +1544,10 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			// the waiting statuses the Needs you tab also counts.
 			func(ctx context.Context) (err error) { unanswered, err = readUnansweredRuns(ctx, v.pool); return err },
 			func(ctx context.Context) (err error) { heads, err = readQueueHeads(ctx, v.pool); return err },
+			func(ctx context.Context) (err error) {
+				longWaits, err = readLongWaits(ctx, v.pool, cfg.Now())
+				return err
+			},
 			func(ctx context.Context) error {
 				rows, err := v.pool.Query(ctx, "SELECT status, count(*) FROM workflow_runs GROUP BY status")
 				if err != nil {
@@ -1575,7 +1603,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		renderWorkflows(w, "list", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": wfs,
 			"List": list, "Waiting": waitingRuns, "Unanswered": unanswered.Listed, "UnansweredCount": len(unanswered.IDs), "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
-			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil,
+			"QueueHeads": heads, "LongWaits": longWaits, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil,
 			"PendingStandingInputs": pendingStanding, "ActiveStandingInputs": activeStanding})
 	}
 }
