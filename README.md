@@ -6338,7 +6338,8 @@ writes there or it is resolved; a message in a bot's chat never answers it. With
 (each topic with its newest message, unread count, and the bots waiting or at work in it),
 `comms_channel_status`, `comms_messages`, `comms_message_refs`, `comms_reactions`, `comms_reads`. From a
 turn, `intelligence bot comms channels|topics|read|post|react|resolve` (Who may change what, above, has
-the routes).
+the routes). The `--text` of `post`, and of `intelligence bot reply`, may start with a mention: it is read
+as `@<file>` only when a file has that whole name.
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
 A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval
