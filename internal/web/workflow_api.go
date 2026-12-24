@@ -617,7 +617,7 @@ func (a *app) apiListRuns(c apiCaller) http.HandlerFunc {
 			where += `AND (r.created_at, r.id) < ($4, $5::uuid) `
 			args = append(args, *cursorAt, cursorID)
 		}
-		rows, err := c.pool.Query(r.Context(), runRowSelect+where+`ORDER BY r.created_at DESC, r.id DESC LIMIT $3`, args...)
+		rows, err := c.pool.Query(r.Context(), newestRunRows(where, "LIMIT $3"), args...)
 		if err != nil {
 			apiError(w, http.StatusInternalServerError, "could not list runs")
 			return

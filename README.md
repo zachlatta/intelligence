@@ -5603,6 +5603,17 @@ decision and the start are made in one transaction holding the host's queue lock
 lock per host), so runs started at the same moment are judged one after another, each counting
 those just before it.
 
+Every move, launch and answer on the host waits for that lock, so nothing read under it may turn slow
+as history grows or as Postgres's planner statistics age (`host_minutes`' are gathered only every few
+days). When a transaction waits half a second or more for a host's queue lock, or holds it that long,
+the server logs which one, for how long and, for a holder, its slowest step (`QueueLockWatch`,
+`internal/workflow/queue_lock_watch.go`):
+
+```
+workflow queue lock: MoveRun waited 3120ms for host-1's
+workflow queue lock: startNext held host-1's for 4210ms (31 statements); slowest step, 3980ms: SELECT ...
+```
+
 A new queued run has no agents or commands yet; a run queued after repository selection retains
 its archived finder history. A ready retry keeps its startup phase and joins
 the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reason` says why it waits
@@ -6873,8 +6884,9 @@ Use `status --now 'Waiting for review' --waiting-on reviewer` for an external wa
 `activity_waiting_on` records who holds it up, and replaces the ETA on both pages. Sign-off
 steps and runs waiting for a reply show “waiting on Zach”, or the bot that owns the run (Bot-owned runs). Step changes and replies recompute server estimates; agent-provided ETAs survive transitions.
 The `workflow_run_activity` view is the display projection used by the pages and SQL clients:
-it hides completion times during waits and invalidates expired server estimates. Stored ETAs
-remain readable in `workflow_runs`, including agent ETAs held through a human wait.
+it hides completion times during waits, invalidates expired server estimates, and says whether the
+run waits on its owner (`needs_owner`). Stored ETAs remain readable in
+`workflow_runs`, including agent ETAs held through a human wait.
 All activity fields are readable through `/api/sql`; status writes use the existing moves API
 (`waitingOn` is the JSON name for `--waiting-on`).
 

@@ -98,7 +98,7 @@ func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, unan
 	if err := p.QueryRow(ctx, `SELECT count(*) FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id `+where, words, statuses, unanswered, excludeIDs).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := p.Query(ctx, runRowSelect+where+"ORDER BY r.created_at DESC, r.id DESC LIMIT $5 OFFSET $6",
+	rows, err := p.Query(ctx, newestRunRows(where, "LIMIT $5 OFFSET $6"),
 		words, statuses, unanswered, excludeIDs, runsPerPage, int64(out.Page-1)*runsPerPage)
 	if err != nil {
 		return out, err

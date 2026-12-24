@@ -175,6 +175,10 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	if err != nil {
 		return nil, nil, err
 	}
+	targets, err := workflow.EvaluateRunWaitTargets(ctx, p, ids, now)
+	if err != nil {
+		return nil, nil, err
+	}
 	var out []waitingRun
 	var botHandledIDs []string
 	for _, r := range runs {
@@ -182,10 +186,7 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		if !ok {
 			since = r.UpdatedAt
 		}
-		target, err := workflow.EvaluateRunWaitTarget(ctx, p, r.ID, now)
-		if err != nil {
-			return nil, nil, err
-		}
+		target := targets[r.ID]
 		if !target.NeedsOwner {
 			botHandledIDs = append(botHandledIDs, r.ID)
 			continue
@@ -273,7 +274,7 @@ func formatTeardownIn(rem time.Duration) string {
 // readActiveRuns caps In progress at activeRunsLimit runs, newest first, so a backlog cannot make
 // the page unbounded; the history table's status tabs still reach every live run.
 func readActiveRuns(ctx context.Context, p *pgxpool.Pool) ([]runRow, error) {
-	rows, err := p.Query(ctx, runRowSelect+"WHERE r.status = ANY($1) ORDER BY r.created_at DESC, r.id DESC LIMIT $2", liveStatuses, activeRunsLimit)
+	rows, err := p.Query(ctx, newestRunRows("WHERE r.status = ANY($1)", "LIMIT $2"), liveStatuses, activeRunsLimit)
 	if err != nil {
 		return nil, err
 	}

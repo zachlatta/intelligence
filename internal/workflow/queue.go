@@ -204,9 +204,14 @@ func DefaultLimits() Limits {
 // run that ends.
 const QueueEvery = 15 * time.Second
 
+// lockQueueSQL is lockQueue's statement, by which QueueLockWatch knows it.
+const lockQueueSQL = "SELECT pg_advisory_xact_lock(hashtextextended('workflow-queue/' || $1, 0))"
+
 // lockQueue serializes everything that adds to or starts from host's queue, so its order holds.
+// Every move and launch on the host waits for it, so what a transaction reads under it must stay
+// quick whatever Postgres's statistics say (QueueLockWatch logs one that does not).
 func lockQueue(ctx context.Context, tx pgx.Tx, host string) error {
-	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('workflow-queue/' || $1, 0))", host)
+	_, err := tx.Exec(ctx, lockQueueSQL, host)
 	return err
 }
 
