@@ -28,7 +28,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Question | Relations |
 | --- | --- |
 | Hosts, freshness, workspaces | `host_status`, `hosts`, `recorded_workspace_status` |
-| Live agents, or live plus retained workflow agents | `agents`, `recorded_agents` |
+| Live agents, or live plus retained workflow and bot agents | `agents`, `recorded_agents` |
 | Workflow definitions and versions | `workflows`, `workflow_versions` |
 | Workflow proposals, snapshots, expiry and decisions | `workflow_proposals`, `workflow_proposal_status` |
 | Proposal questions and agent answers | `workflow_proposal_comments` (filter proposal_id, order by id) |
@@ -222,7 +222,7 @@ WHERE run_id = '00000000-0000-4000-8000-000000000001' AND id > 0
 ORDER BY id LIMIT 100
 ```
 
-Find live and retained workflow agents by host and literal title substring:
+Find live and retained agents by host and literal title substring:
 
 ```sql
 SELECT host, id, workspace_id, title, status, provider, model, created_at

@@ -126,7 +126,7 @@ func TestAnAccountScanReadsTheAccountOnce(t *testing.T) {
 }
 
 // A lookup of one host's agent or workspace in the recorded views (live plus archived) reaches
-// workflow_run_agents as a condition on its own columns, so Postgres reads that host's (and
+// workflow_run_agents and bot_turn_agents as a condition on their own columns, so Postgres reads that host's (and
 // agent's or workspace's) captures alone. Before, the views built every column from the captured
 // JSON, so a filter on host or id rebuilt every capture first: production's agent pages read all
 // 6,246 captures, sorted on disk, for each (2026-12-01).
@@ -141,29 +141,34 @@ func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 		"EXPLAIN SELECT count(*) FROM recorded_agents WHERE host = 'h' AND workspace_id = 'w'": {"host = 'h'"},
 	} {
 		plan := strings.Join(strings1(t, d.Owner, q), "\n")
-		var scans []string
 		lines := strings.Split(plan, "\n")
-		for i, l := range lines {
-			if !strings.Contains(l, "on workflow_run_agents") {
+		for _, table := range []string{"workflow_run_agents", "bot_turn_agents"} {
+			var scans []string
+			for i, l := range lines {
+				if !strings.Contains(l, "on "+table) {
+					continue
+				}
+				scan := l
+				for _, next := range lines[i+1:] {
+					if !strings.Contains(next, "Cond:") && !strings.Contains(next, "Filter:") {
+						break
+					}
+					scan += "\n" + next
+				}
+				scans = append(scans, scan)
+			}
+			if len(scans) == 0 {
+				t.Errorf("%s reads no %s:\n%s", q, table, plan)
 				continue
 			}
-			scan := l
-			for _, next := range lines[i+1:] {
-				if !strings.Contains(next, "Cond:") && !strings.Contains(next, "Filter:") {
-					break
-				}
-				scan += "\n" + next
-			}
-			scans = append(scans, scan)
-		}
-		if len(scans) == 0 {
-			t.Errorf("%s reads no workflow_run_agents:\n%s", q, plan)
-			continue
-		}
-		for _, scan := range scans {
-			for _, w := range want {
-				if !strings.Contains(scan, w) {
-					t.Errorf("%s: a scan of workflow_run_agents lacks %q, so it reads every capture:\n%s", q, w, plan)
+			for _, scan := range scans {
+				for _, w := range want {
+					if table == "bot_turn_agents" { // which has its workspace's id in a column
+						w = strings.ReplaceAll(w, "(workspace ->> 'id'::text)", "workspace_id")
+					}
+					if !strings.Contains(scan, w) {
+						t.Errorf("%s: a scan of %s lacks %q, so it reads every capture:\n%s", q, table, w, plan)
+					}
 				}
 			}
 		}

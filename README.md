@@ -169,6 +169,8 @@ The hierarchy is hosts > workspaces > agents:
   receipt (made before the daemon kept them, or opened rather than created) has no tag.
 - `agents`: every unarchived agent, in its workspace (`host`, `workspace_id`), with its model,
   thinking level, status, attention, parent (for sub-agents) and times.
+- `bot_turn_agents`: the last a host reported of each agent that ran a bot's turn and has since left
+  `agents` (Transcripts, below). `recorded_agents` shows live agents, these and those of runs.
 - `transcripts` and `transcript_entries`: each agent's transcript, its projected Paseo timeline.
   An entry keeps the daemon's item whole (`item`, jsonb); `kind` (user_message, assistant_message,
   reasoning, tool_call, ...), `tool`, `status` and `text` are generated from it. NUL characters,
@@ -4639,7 +4641,8 @@ existing workspace command.
 A run keeps the last reported metadata for its orchestrator, project finder and sub-agents,
 including descendants in other workspaces and agents archived before the last step. Host reports
 save these snapshots in `workflow_run_agents`. `recorded_agents`, `recorded_workspaces` and
-`recorded_workspace_status` combine live rows with history. Each account can read only its own runs.
+`recorded_workspace_status` combine live rows with history (archived bot agents too: Transcripts, below).
+Each account can read only its own runs.
 The run page still lists these agents after archiving, and their transcript links still work.
 Their synced transcripts and last workspace diffs remain in `transcripts`, `transcript_entries`
 and `workspace_diffs`; late transcript batches are accepted too. History preserves what the host
@@ -6565,7 +6568,15 @@ timeline) replaces the copy.
 agent, which starts a closed agent again. An agent's transcript is copied while it is loaded and
 kept after Paseo closes it; one closed before syncing reached it has none until it is opened again.
 A transcript goes when its agent is gone from a connected host's report (archived), unless a
-workflow run retains that agent; a host that loses its daemon keeps its transcripts.
+workflow run retains that agent or it ran a bot's turn; a host that loses its daemon keeps its transcripts.
+
+**A bot's agent stays readable once archived.** As an agent a bot turn names (`bot_turns.host`,
+`agent_id`) leaves the host's reports, its last row and its workspace's are kept in `bot_turn_agents`
+(`internal/fleet/bot_history.go`), one row for each agent, for as long as its host and bot are there.
+`recorded_agents`, `recorded_workspaces` and `archived_workflow_agents` read them, so its page opens as an
+archived run agent's does: closed and read-only. An outage keeps the rows of all of them, and only a
+connected daemon's report marks one `archived`. It is not in `agents`, so nothing counts it as live; back in
+Paseo, its live row is the only one again.
 
 ### Talking to Paseo
 

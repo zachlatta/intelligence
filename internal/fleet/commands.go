@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	ErrArchivedAgent = errors.New("agent was archived with its workflow run and is read-only")
+	ErrArchivedAgent = errors.New("agent was archived and is read-only")
 	// ErrUnknownHost refuses a command for a host that has never connected.
 	ErrUnknownHost = errors.New("no such host")
 	// ErrUnknownCommand: no command with that id for that host.
