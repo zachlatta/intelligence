@@ -113,8 +113,8 @@ func TestTriesAreBooked(t *testing.T) {
 	}
 	begin := func(minutes int) {
 		t.Helper()
-		f.exec(`INSERT INTO run_environment_tries (run_id, account_id, host, container_id, generation, commit_sha, fingerprint, mem, started_at, expires_at)
-			SELECT id, account_id, 'host-a', 'c', 0, repeat('a', 40), repeat('b', 64), 6::bigint << 30, $2, $2::timestamptz + $3 * interval '1 minute' FROM workflow_runs WHERE id = $1`,
+		f.exec(`INSERT INTO run_environment_tries (run_id, account_id, host, container_id, generation, commit_sha, fingerprint, source, mem, started_at, expires_at)
+			SELECT id, account_id, 'host-a', 'c', 0, repeat('a', 40), repeat('b', 64), '', 6::bigint << 30, $2, $2::timestamptz + $3 * interval '1 minute' FROM workflow_runs WHERE id = $1`,
 			run, f.now, minutes)
 	}
 	begin(10)

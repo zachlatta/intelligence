@@ -516,6 +516,11 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return finish(started, notRun("stopping a prior land attempt: "+Redact(err.Error()))), nil
 	}
+	env, checksOver, err := m.checkEnvironmentFor(ctx, r, q.Sha)
+	if err != nil {
+		return finish(started, notRun("the environment of the land's checks: "+redactOutput(err.Error()))), nil
+	}
+	defer checksOver()
 	// Whether the environment file it lands passed a try: the server's record, not the container's word.
 	// Asked before there is a token, so a refusal leaves none in the container.
 	tried, err := m.api.triedEnvironment(ctx, r, q.Sha, q.RequestID)
@@ -591,7 +596,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		argv = append(argv, "--attested", q.Attested)
 	}
 	argv = append(argv, "--out", attemptContainerDir(attemptKindLand, q.CommandID))
-	if err := m.launchAttempt(ctx, r, attemptKindLand, q.CommandID, withVars(argv, append(vars, r.checkEnv()...))); err != nil {
+	if err := m.launchAttempt(ctx, r, attemptKindLand, q.CommandID, withVars(argv, append(vars, env...))); err != nil {
 		return checkLandMaybeInFlight(started, err, false, "running the land in the container failed")
 	}
 	if err := m.waitAttemptStarted(ctx, ioDir, dirName); err != nil {

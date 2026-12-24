@@ -492,6 +492,9 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 		}
 	}
 	failed := false
+	if o := setUpChecks(ctx, env, repo, sha, scratch+"-setup"); o != nil {
+		failed, res.Checks = true, append(res.Checks, *o)
+	}
 	for _, c := range ordered {
 		o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
 		if !failed {

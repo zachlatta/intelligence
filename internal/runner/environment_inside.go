@@ -70,6 +70,8 @@ type PinnedEnvironment struct {
 	Found  bool   `json:"found"`
 	Commit string `json:"commit,omitempty"`
 	Source string `json:"source,omitempty"`
+	// Without: whoever started the run chose to start it without its environment, to repair the file.
+	Without bool `json:"without,omitempty"`
 }
 
 // Environment is the parsed file, nil when there is none.
@@ -167,9 +169,12 @@ func (c *Config) keptEnvironment() error {
 }
 
 // findEnvironment reads the environment file of commit in repo.
+//
+// Whole-tree lookups only: git takes a path from where it stands in the working tree, which a
+// checkout's core.worktree moves.
 func findEnvironment(ctx context.Context, env []string, repo, commit string) (PinnedEnvironment, error) {
 	found := PinnedEnvironment{Commit: commit}
-	entry, err := git(ctx, env, repo, "ls-tree", commit, "--", EnvironmentFile)
+	entry, err := git(ctx, env, repo, "ls-tree", "--full-tree", commit, "--", EnvironmentFile)
 	if err != nil || entry == "" {
 		return found, err
 	}
@@ -215,6 +220,9 @@ func (c *Config) finishEnvironment() error {
 type checkEnvironment struct {
 	Env      map[string]string `json:"env,omitempty"`
 	Services []string          `json:"services,omitempty"`
+	// Setup is what a repair run's checks run first, once, for services started for them alone
+	// (checkEnvironmentFor): in every other run the start did it. nil: nothing.
+	Setup *EnvSetup `json:"setup,omitempty"`
 }
 
 // apply is env with the file's values, and its services' names kept from any proxy.
@@ -335,7 +343,7 @@ func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment)
 	setup, limit := []string{}, DefaultSetupTimeout
 	if e.Setup != nil {
 		setup, limit = e.Setup.Run, time.Duration(e.Setup.TimeoutSeconds)*time.Second
-	} else if fi, err := os.Stat(filepath.Join(st.Repo, AgentsSetup)); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+	} else if isScript(filepath.Join(st.Repo, AgentsSetup)) {
 		setup = []string{"./" + AgentsSetup}
 	}
 	if len(setup) == 0 && e.Check == nil {

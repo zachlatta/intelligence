@@ -313,7 +313,7 @@ func TestRunLandNeedsATryOfAChangedEnvironment(t *testing.T) {
 	}
 	sha := g.commit(g.clone, "add it", map[string]string{EnvironmentFile: one})
 	refused(sha, "no passing try of "+short(sha), nil)
-	refused(sha, "no longer the file that passed", tried(two))
+	refused(sha, "is not the file that passed", tried(two))
 	// A replacement ref shows the runner another tree than the push would send.
 	tree := gitT(t, g.clone, "rev-parse", sha+"^{tree}")
 	gitT(t, g.clone, "replace", tree, gitT(t, g.clone, "rev-parse", sha+"~1^{tree}"))
@@ -332,10 +332,89 @@ func TestRunLandNeedsATryOfAChangedEnvironment(t *testing.T) {
 	ours := strings.Replace(long, "'true'", "test -f README.md", 1)
 	both := g.commit(g.clone, "our end", map[string]string{EnvironmentFile: ours})
 	g.moveMain("their end", map[string]string{EnvironmentFile: strings.Replace(long, "A: a", "A: b", 1)})
-	refused(both, "the branch changed it too", tried(ours))
+	refused(both, "a commit no try has passed", tried(ours))
 	landed(both, func(o *LandOptions) { o.Environment = landAnyEnvironment }) // a revert
 	gitT(t, g.clone, "reset", "-q", "--hard", "origin/main")
 	gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
 	gitT(t, g.clone, "rm", "-q", EnvironmentFile)
 	landed(g.commit(g.clone, "remove it", nil), nil)
+}
+
+// The base branch changes only a script the setup runs, and the file stays word for word: what the
+// land would push is a commit no try has passed, until the rebased one has.
+func TestRunLandNeedsATryOfTheRebasedCommit(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	file := "version: 1\nsetup: [sh ./setup.sh]\n"
+	tried := func(o *LandOptions) { o.Environment = EnvironmentFingerprint(file) }
+	sha := g.commit(g.clone, "add it", map[string]string{EnvironmentFile: file})
+	main := g.moveMain("another setup", map[string]string{"setup.sh": "exit 1\n"})
+	res := g.land(sha, sha, tried)
+	if res.Outcome != LandNotRun || res.Pushed || g.remoteMain() != main {
+		t.Fatalf("land %+v", res)
+	}
+	for _, want := range []string{"a commit no try has passed", "git rebase", "intelligence environment try"} {
+		if !strings.Contains(res.Detail, want) {
+			t.Errorf("the refusal lacks %q: %s", want, res.Detail)
+		}
+	}
+	gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
+	rebased := gitT(t, g.clone, "rev-parse", "HEAD")
+	if res := g.land(rebased, "", nil); res.Outcome != LandNotRun {
+		t.Fatalf("the rebased commit untried: %+v", res)
+	}
+	if res := g.land(rebased, "", tried); res.Outcome != LandLanded || g.remoteMain() != rebased {
+		t.Fatalf("the rebased commit tried: %+v", res)
+	}
+}
+
+// core.worktree moves where git takes a path from. The environment file is found all the same: an
+// untried one is refused, and a try reads the one that is there.
+func TestCoreWorktreeHidesNoEnvironment(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	file := "version: 1\ncheck: 'true'\n"
+	sha := g.commit(g.clone, "add it", map[string]string{EnvironmentFile: file})
+	before := g.remoteMain()
+	gitT(t, g.clone, "config", "core.worktree", "../..")
+	if res := g.land(sha, "", nil); res.Outcome != LandNotRun || !strings.Contains(res.Detail, "no passing try") || g.remoteMain() != before {
+		t.Fatalf("land %+v", res)
+	}
+	if found, err := findEnvironment(t.Context(), g.env(), g.clone, sha); err != nil || !found.Found || found.Source != file {
+		t.Fatalf("found %+v (%v)", found, err)
+	}
+	if tc, err := writeTryCommit(t.Context(), g.env(), g.clone, "main", sha, filepath.Join(t.TempDir(), "out")); err != nil || !tc.Environment.Found {
+		t.Fatalf("packed %+v (%v)", tc, err)
+	}
+}
+
+// The setup a repair run's checks come with runs before them, at a gate and at a land, in a checkout
+// apart from theirs. One that fails is a failed required check, and nothing after it runs or lands.
+func TestChecksSetUpTheirEnvironmentFirst(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, "checks:\n  - {name: made, run: 'test \"$MADE\" = yes && test -s \"$OUT\" && test ! -e built'}\n")
+	sha := g.commit(g.clone, "work", map[string]string{"a.txt": "a\n"})
+	out := filepath.Join(t.TempDir(), "table")
+	env := func(setup string) []string {
+		return append(g.env(), EnvCheckEnvironment+`={"env":{"MADE":"yes","OUT":"`+out+`"},"setup":{"run":["`+setup+`"],"timeoutSeconds":30}}`)
+	}
+	scratch := func() string { return filepath.Join(t.TempDir(), "gate") }
+	bad, err := RunGates(t.Context(), env("echo no table; exit 4"), g.clone, sha, scratch())
+	if err != nil || bad.Passed() || len(bad.Checks) != 2 || bad.Checks[0].Name != setUpCheck || !strings.Contains(bad.Checks[0].Output, "no table") || bad.Checks[1].Result != GateSkipped {
+		t.Fatalf("a failed setup: %+v (%v)", bad, err)
+	}
+	before := g.remoteMain()
+	if res := g.landEnv(sha, "", env("exit 4"), nil); res.Outcome != LandChecksFailed || LandEvidenceProblem(res) != "" || g.remoteMain() != before {
+		t.Fatalf("a land whose setup fails: %+v", res)
+	}
+	good, err := RunGates(t.Context(), env("echo made > $OUT; touch built"), g.clone, sha, scratch())
+	if err != nil || !good.Passed() || len(good.Checks) != 1 {
+		t.Fatalf("a gate: %+v (%v)", good, err)
+	}
+	if res := g.landEnv(sha, "", env("touch built"), nil); res.Outcome != LandLanded || len(res.Checks) != 1 {
+		t.Fatalf("a land: %+v", res)
+	}
+	if left := gitT(t, g.clone, "worktree", "list"); strings.Contains(left, "-setup") {
+		t.Errorf("left %s", left)
+	}
 }

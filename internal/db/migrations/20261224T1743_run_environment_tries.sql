@@ -11,6 +11,7 @@ CREATE TABLE run_environment_tries (
     generation   integer NOT NULL CHECK (generation >= 0),
     commit_sha   text NOT NULL CHECK (commit_sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'),
     fingerprint  text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
+    source       text NOT NULL,
     mem          bigint NOT NULL CHECK (mem >= 0),
     started_at   timestamptz NOT NULL,
     expires_at   timestamptz NOT NULL,
@@ -31,6 +32,7 @@ COMMENT ON COLUMN run_environment_tries.id IS 'also names the container, network
 COMMENT ON COLUMN run_environment_tries.container_id IS 'the run container that asked, not the one of the try';
 COMMENT ON COLUMN run_environment_tries.commit_sha IS 'the commit tried';
 COMMENT ON COLUMN run_environment_tries.fingerprint IS 'the SHA-256 of .intelligence/environment.yaml at that commit';
+COMMENT ON COLUMN run_environment_tries.source IS 'the file at that commit: a run started without its environment has its checks of a commit that passed use it';
 COMMENT ON COLUMN run_environment_tries.mem IS 'memory in bytes booked on the host while it runs, for its container and its services together';
 COMMENT ON COLUMN run_environment_tries.expires_at IS 'when its booking ends whatever the host says';
 COMMENT ON COLUMN run_environment_tries.result IS 'running, passed, failed (the file, a service, the setup or the check), error (Intelligence could not try it) or interrupted (the run, its container or its host went first)';

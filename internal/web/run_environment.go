@@ -28,6 +28,8 @@ type runEnvironmentJSON struct {
 	Commit string `json:"commit,omitempty"`
 	Source string `json:"source,omitempty"`
 	NoRoom string `json:"no_room,omitempty"`
+	// Without: the run was started without its environment.
+	Without bool `json:"without,omitempty"`
 }
 
 // withoutEnvironment reports whether whoever started the run chose to start it without its
@@ -66,7 +68,7 @@ func (a *app) pinnedRunEnvironment(_ accounts.Account, host string) http.Handler
 			return
 		}
 		if without {
-			writeJSON(w, runEnvironmentJSON{Pinned: true})
+			writeJSON(w, runEnvironmentJSON{Pinned: true, Without: true})
 			return
 		}
 		var out runEnvironmentJSON
@@ -129,7 +131,7 @@ func (a *app) pinRunEnvironment(acct accounts.Account, host string) http.Handler
 				return err
 			}
 			if without, err := withoutEnvironment(r.Context(), tx, runID); err != nil || without {
-				out = runEnvironmentJSON{Pinned: true}
+				out = runEnvironmentJSON{Pinned: true, Without: without}
 				return err
 			}
 			made, err := tx.Exec(r.Context(), `INSERT INTO run_environments (run_id, account_id, found, commit_sha, source, definition, not_applied, services_mem, pinned_at)

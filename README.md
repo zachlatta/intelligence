@@ -2427,11 +2427,11 @@ and try again. It exits 0 for a pass, 1 for a failure and 3 when the commit coul
   page shows the newest five. A file that does not parse is refused before anything starts and
   records nothing.
 - **Landing a changed file.** A V2 run lands a commit that changes `.intelligence/environment.yaml` only
-  with a passed try, of that run, of exactly the commit it asks to land: any later commit needs its
-  own. The runner compares the rebased commit with the base branch just before the checks and the
-  push; the host gives it the passed file's fingerprint from the server's record. A land rebases, so
-  what it pushes can be another commit than the one tried: its file must still be the one that
-  passed, and if the base branch changed the file too, the run rebases and tries again. A refused
+  when that very commit passed a try of that run. The runner looks just before the checks and the push,
+  in the whole tree of what it would push, against the base branch; the host gives it the passed
+  file's fingerprint from the server's record. A land that has to rebase would push another commit
+  than the one tried, on a base whose scripts or lock files may have changed under the same file, so
+  it is refused: rebase on the latest base branch, try the rebased commit, then land that. A refused
   land pushes nothing and says what to do. Removing the file, a land that leaves it alone, and the
   land service's own revert of a failed deploy need no try.
 
@@ -2445,13 +2445,26 @@ FROM run_environment_tries WHERE run_id = '<run id>' ORDER BY started_at;
 error says so. Start one **without its environment** to repair it: **Retry without its environment** on the
 failed run's page, the checkbox in a V2 workflow's Run dialog, or `"withoutEnvironment": true` on
 `POST /api/workflow-runs`, `POST /api/workflow-runs/{id}/retry` and the workflow API's start and retry.
-Whoever starts the run chooses it, each time: Intelligence never does, an automatic or plain retry
-of such a run is an ordinary one, and a V1 workflow refuses it (400). The run
+Whoever starts the run chooses it, and it holds for that run: when Intelligence starts the same run
+again (a start that failed for a passing cause, a lost host), it is still without its environment.
+A retry is a new run: a plain **Retry**, or the automatic retry when the workflow gets a new version, is an ordinary
+run with its environment. Intelligence never chooses it, and a V1 workflow refuses it (400). The run
 (`workflow_runs.without_environment`) reads no file and pins none: it has no service, setup, check or
 value of the file's, and in all else is a run like any other, with no access one does not have. Its page
 and its orchestrator's instructions say so. There an agent fixes the file, commits it, tries it and lands
-it; runs started after that have their environment again. Gate checks that need the file's services
-fail in such a run, as they would anywhere without them.
+it; runs started after that have their environment again.
+
+**A repair run's checks.** Its required checks run and must pass like any run's. Once a commit has
+passed a try of the run, the checks of exactly that commit (a gate's, a land's and a deploy's smoke
+checks) get that commit's environment: the host asks the server for the file of the passed try (`POST
+/api/v2/runs/{id}/environment/checks`), which books its services' memory (waiting up to 10 minutes for
+room), starts the services beside the run container, fenced like any run's, and passes the file's
+values with the command. Before the required checks of a gate or a land the runner runs the file's setup once, in a checkout of its
+own; a setup that fails is a failed check, `environment-setup`. As the checks do, it runs in the run's
+container, with the run's logins there. The services and their booking go when the checks end, and
+the run itself still has none. So try a commit before entering a gate with it: a commit with no
+passed try has its checks run without the services, and `intelligence workflow next --recheck` runs them
+again after a try. `internal/runner/environment_checks.go` has this.
 
 ```sql
 -- how long each part of a run's start took

@@ -57,6 +57,8 @@ func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/environment/tries", a.hostWrite(a.startEnvironmentTry))
 	mux.HandleFunc("POST /api/v2/runs/{id}/environment/tries/passed", a.hostWrite(a.passedEnvironmentTry))
 	mux.HandleFunc("POST /api/v2/runs/{id}/environment/tries/{try}/finish", a.hostWrite(a.finishEnvironmentTry))
+	mux.HandleFunc("POST /api/v2/runs/{id}/environment/checks", a.hostWrite(a.startEnvironmentChecks))
+	mux.HandleFunc("POST /api/v2/runs/{id}/environment/checks/finish", a.hostWrite(a.finishEnvironmentChecks))
 	mux.HandleFunc("POST /api/v2/run-credentials/git-credential", a.hostWrite(a.runGitCredential))
 }
 

@@ -345,6 +345,30 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 			t.Errorf("land request %d: %v, want revert %v", id, out, want)
 		}
 	}
+	// The checks of a commit get a passed file only in a run started without its environment.
+	checks := func(commit string) map[string]any {
+		return post("/api/v2/runs/"+run+"/environment/checks", token, map[string]any{"commit": commit}, http.StatusOK)
+	}
+	if out := checks(commit); out["source"] != "" {
+		t.Errorf("an ordinary run's checks get %v", out)
+	}
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET without_environment = true WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	post("/api/v2/runs/"+run+"/environment/checks", "", map[string]any{"commit": commit}, http.StatusUnauthorized)
+	booked := func() int {
+		return g.count(`SELECT (services_mem >> 20)::int FROM run_placements WHERE run_id = $1`, run)
+	}
+	if out := checks(commit); out["source"] != source || booked() != 1024 {
+		t.Errorf("a repair run's checks get %v, with %d MB", out, booked())
+	}
+	if out := checks(strings.Repeat("d", 40)); out["source"] != "" {
+		t.Errorf("an untried commit's checks get %v", out)
+	}
+	post("/api/v2/runs/"+run+"/environment/checks/finish", token, map[string]any{}, http.StatusOK)
+	if booked() != 0 {
+		t.Errorf("%d MB stay booked", booked())
+	}
 	// No room: nothing is booked, whatever the run holds.
 	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET mem_total = 13::bigint << 30 WHERE name = 'host-a'`); err != nil {
 		t.Fatal(err)
@@ -367,5 +391,93 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("the agent socket answered %d", resp.StatusCode)
+	}
+}
+
+// A repository whose required check needs the environment's service, values and setup. A repair run
+// has none of them, and its gate says so; once its commit has passed a try, the gate's checks get
+// them, for as long as they take, and pass, and the fix lands. No check is skipped, and the run still has no
+// environment of its own.
+func TestV2RepairRunsChecksGetTheTriedEnvironment(t *testing.T) {
+	t.Parallel()
+	seen := filepath.Join(t.TempDir(), "seen")
+	const values = "env: {APP_DATABASE: \"postgresql://postgres@postgres/app\"}\n"
+	needs := "sh ./needs " + seen
+	g, eng := newEnvironmentRig(t, map[string]string{
+		runner.EnvironmentFile: environmentYAML("64", values+"setup: [\"exit 9\"]\n"),
+		// Its setup left a table in the database, played by a file; its service is up while it runs.
+		"needs":          "test \"$APP_DATABASE\" = postgresql://postgres@postgres/app && test -s \"$1.table\" && echo ran >> \"$1\"\n",
+		runner.GatesFile: "checks:\n  - {name: database, run: \"" + needs + "\"}\n"})
+	d := landDefinition(g.repo)
+	d.Steps = []workflow.Step{d.Steps[0], {ID: "check", Kind: workflow.KindGate, Title: "Check it", Instructions: "Check it."}, d.Steps[1]}
+	first := g.start(g.workflow("Ship it", d), "Repair the environment")
+	g.pass()
+	g.deliver()
+	if status, _, _ := g.run(first); status != workflow.Failed {
+		t.Fatalf("a run of a bad file is %s", status)
+	}
+	run := g.retry(first, `{"withoutEnvironment":true}`)
+	r := g.landing(run)
+	const reviewer = "reviewer-1"
+	before := len(eng.started()) // the failed start's
+	if err := os.WriteFile(filepath.Join(r.work, runner.EnvironmentFile), []byte(environmentYAML("64", values+"setup: [\"echo widgets > "+seen+".table\"]\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fix := r.commit(t, "repair it", nil)
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("into the gate: %d %s", code, out)
+	}
+	g.daemon.SetAgents(runAgent(r.orch, ""), runAgent(reviewer, r.orch))
+	g.deliver()
+	checks := func() string {
+		t.Helper()
+		var s string
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(check_name || ' ' || result, ',' ORDER BY id), '') FROM gate_attestations
+			WHERE run_id = $1 AND kind = 'check' AND sha = $2`, run, fix).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if got := checks(); got != "database fail" || len(eng.started()) != before {
+		t.Fatalf("untried, its checks are %q with services %v", got, eng.started())
+	}
+	if code, out := g.sockMove(run, reviewer, `{"move":"review","verdict":"pass","summary":"fine"}`); code != http.StatusOK {
+		t.Fatalf("review: %d %s", code, out)
+	}
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"checked"}`); code != http.StatusConflict {
+		t.Fatalf("a failed required check lets the gate go: %d %s", code, out)
+	}
+	if said, res := g.tryEnvironment(run, fix); res.Result != runner.TryPassed {
+		t.Fatalf("%+v\n%s", res, said)
+	}
+	if err := os.Remove(seen + ".table"); err != nil { // the try's own database is gone
+		t.Fatal(err)
+	}
+	tried := len(eng.started())
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","recheck":true,"summary":"checked"}`); code != http.StatusConflict || !strings.Contains(out, "run again") {
+		t.Fatalf("recheck: %d %s", code, out)
+	}
+	g.deliver()
+	if got := checks(); got != "database fail,database pass" {
+		t.Fatalf("tried, its checks are %q", got)
+	}
+	container := g.container(run)
+	if got := eng.started()[tried:]; len(got) != 1 || got[0] != container+"-postgres" || len(eng.names()) != 0 {
+		t.Errorf("the checks had services %v, and %v are left", got, eng.names())
+	}
+	if n := g.count(`SELECT services_mem::int FROM run_placements WHERE run_id = $1`, run); n != 0 {
+		t.Errorf("%d bytes stay booked", n)
+	}
+	if code, out := g.sockMove(run, r.orch, `{"move":"next","summary":"checked"}`); code != http.StatusOK {
+		t.Fatalf("out of the gate: %d %s", code, out)
+	}
+	if status, detail := g.askToLand(r); status != "landed" || g.remoteGit("rev-parse", "main") != fix {
+		t.Fatalf("the fix: %s %s", status, detail)
+	}
+	if b, err := os.ReadFile(seen); err != nil || string(b) != "ran\n" {
+		t.Errorf("the check ran %q (%v)", b, err)
+	}
+	if n := g.count(`SELECT count(*) FROM run_environments WHERE run_id = $1`, run); n != 0 || len(eng.names()) != 0 {
+		t.Errorf("the run has %d environments and %v", n, eng.names())
 	}
 }

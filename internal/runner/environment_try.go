@@ -71,6 +71,14 @@ const (
 	tryCheckout = 10 * time.Minute
 )
 
+// tryPhases are the phases a try reports, and maxTryPhases the most of them that are recorded.
+var tryPhases = map[string]bool{"container": true, PhaseCloning: true, PhaseServices: true, PhaseSetup: true, PhaseCheck: true}
+
+const (
+	maxTryPhases = 20
+	maxTryError  = 16 << 10
+)
+
 // TryLimit is how long a try of e may take in all.
 func TryLimit(e Environment) time.Duration { return tryCheckout + pullAllowance + e.timeouts() }
 
@@ -94,6 +102,23 @@ func (m *Manager) dropTry(ctx context.Context, runDir string) error {
 	if !exists(dir) {
 		return nil
 	}
+	// One at a time: the try's own end and its run's may both come to it.
+	m.mu.Lock()
+	if m.drops == nil {
+		m.drops = map[string]chan struct{}{}
+	}
+	turn := m.drops[runDir]
+	if turn == nil {
+		turn = make(chan struct{}, 1)
+		m.drops[runDir] = turn
+	}
+	m.mu.Unlock()
+	select {
+	case turn <- struct{}{}:
+		defer func() { <-turn }()
+	case <-ctx.Done():
+		return fmt.Errorf("removing its environment try: %w", ctx.Err())
+	}
 	if id := readTryRecord(runDir).ID; id != "" {
 		if err := errors.Join(m.cfg.Engine.RemoveRun(ctx, id), m.cfg.Network.Remove(ctx, id)); err != nil {
 			return fmt.Errorf("removing its environment try: %w", err) // the record stays, for the next to try
@@ -115,15 +140,23 @@ type tryState struct {
 	over bool // the run's container is going: no try starts
 }
 
-// stop ends the run's try, if one is running, and waits until it is removed.
-func (s *tryState) stop() {
+// stop ends the run's try, if one is running, and waits until it is removed, but no longer than
+// wait: whoever stops it goes on to remove what is left (dropTry), and no try starts any more. It
+// reports whether the try is over.
+func (s *tryState) stop(wait time.Duration) bool {
 	s.mu.Lock()
 	s.over = true
 	t := s.cur
 	s.mu.Unlock()
-	if t != nil {
-		t.cancel()
-		<-t.done
+	if t == nil {
+		return true
+	}
+	t.cancel()
+	select {
+	case <-t.done:
+		return true
+	case <-time.After(wait):
+		return false
 	}
 }
 
@@ -139,6 +172,8 @@ func (s *tryState) idle(f func() error) error {
 
 // dropIdleTry removes what a try that ended could not remove itself.
 func (m *Manager) dropIdleTry(ctx context.Context, r *run) error {
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.TryStop)
+	defer cancel()
 	return r.tries.idle(func() error { return m.dropTry(ctx, r.dir) })
 }
 
@@ -196,6 +231,10 @@ func (t *envTry) wasHeard() bool {
 
 // began ends the phase before phase ("" for the end), saying how long it took.
 func (t *envTry) began(phase string, at time.Time) {
+	// The phase is the container's word, which a setup can forge: no more of it is taken than a try has.
+	if phase != "" && (!tryPhases[phase] || len(t.phases) >= maxTryPhases-1) {
+		return
+	}
 	if t.phase != "" {
 		took := at.Sub(t.since)
 		t.phases = append(t.phases, TryPhase{Phase: t.phase, Seconds: took.Seconds()})
@@ -567,6 +606,13 @@ func (a api) startTry(ctx context.Context, r *run, commit, source string) (tryBo
 
 // finishTry records how r's try id ended.
 func (a api) finishTry(ctx context.Context, r *run, id string, res TryResult) error {
+	// Within what the server takes: one it refused would stay running there.
+	if len(res.Phases) > maxTryPhases {
+		res.Phases = res.Phases[:maxTryPhases]
+	}
+	if res.Error = strings.ReplaceAll(strings.ToValidUTF8(res.Error, "?"), "\x00", ""); len(res.Error) > maxTryError {
+		res.Error = strings.ToValidUTF8(res.Error[:maxTryError-len("…")], "") + "…"
+	}
 	return a.post(ctx, r.st.owner()+"/environment/tries/"+id+"/finish", r.currentRoot(), map[string]any{"container_id": r.st.Container,
 		"result": res.Result, "error": res.Error, "phases": res.Phases}, nil)
 }

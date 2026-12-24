@@ -78,9 +78,9 @@ func (a *app) startEnvironmentTry(acct accounts.Account, host string) http.Handl
 			limit := runner.TryLimit(env)
 			var id string
 			if err := tx.QueryRow(r.Context(), `INSERT INTO run_environment_tries (run_id, account_id, host, container_id, generation, commit_sha,
-				fingerprint, mem, started_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id::text`,
+				fingerprint, mem, started_at, expires_at, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id::text`,
 				runID, acct.ID, host, in.ContainerID, in.Generation, in.Commit, runner.EnvironmentFingerprint(in.Source), own+services,
-				now, now.Add(limit+tryReportMargin)).Scan(&id); err != nil {
+				now, now.Add(limit+tryReportMargin), in.Source).Scan(&id); err != nil {
 				return err
 			}
 			out["id"], out["memory_mb"], out["cpus"], out["limit_seconds"] = id, own>>20, cpus, int64(limit/time.Second)
@@ -180,6 +180,93 @@ func (a *app) passedEnvironmentTry(_ accounts.Account, host string) http.Handler
 			return
 		}
 		writeJSON(w, out)
+	}
+}
+
+// startEnvironmentChecks is POST /api/v2/runs/{id}/environment/checks {"container_id", "commit"}: the
+// host is about to run the checks of commit in a run started without its environment. "source" is the
+// environment file that passed a try of this run at exactly that commit, for the checks to have,
+// its services' memory booked until .../checks/finish; "" when none did, or the run has its own.
+// "no_room" says why the host cannot take the services now, and nothing is booked.
+func (a *app) startEnvironmentChecks(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Commit      string `json:"commit"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if !gitSHARE.MatchString(in.Commit) {
+			workflowMessage(w, http.StatusBadRequest, "want a full commit id")
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		var out struct {
+			Source string `json:"source"`
+			NoRoom string `json:"no_room,omitempty"`
+		}
+		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
+				return err
+			}
+			err := tx.QueryRow(r.Context(), `SELECT t.source FROM run_environment_tries t JOIN workflow_runs r ON r.id = t.run_id
+				WHERE t.run_id = $1 AND t.commit_sha = $2 AND t.result = 'passed' AND r.without_environment
+				ORDER BY t.started_at DESC LIMIT 1`, runID, in.Commit).Scan(&out.Source)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			env, err := runner.ParseEnvironment([]byte(out.Source))
+			if err != nil {
+				return err
+			}
+			// What an earlier check's host did not give back is these services' now.
+			if _, err := scheduler.BookServices(r.Context(), tx, runID, 0, a.now()); err != nil {
+				return err
+			}
+			if mem := int64(env.ServicesMemoryMB()) << 20; mem > 0 {
+				if out.NoRoom, err = scheduler.BookServices(r.Context(), tx, runID, mem, a.now()); err != nil || out.NoRoom == "" {
+					return err
+				}
+				out.Source = ""
+				_, err = scheduler.BookServices(r.Context(), tx, runID, 0, a.now())
+			}
+			return err
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, out)
+	}
+}
+
+// finishEnvironmentChecks is POST /api/v2/runs/{id}/environment/checks/finish {"container_id"}: the
+// services of the checks are gone, and what was booked for them is free.
+func (a *app) finishEnvironmentChecks(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		if _, err := a.cfg.DB.Exec(r.Context(), `UPDATE run_placements p SET services_mem = 0 FROM workflow_runs r
+			WHERE p.run_id = $1 AND r.id = p.run_id AND r.without_environment`, runID); err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]bool{"finished": true})
 	}
 }
 
