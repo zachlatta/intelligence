@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -397,9 +398,11 @@ func TestSignoffAskReleasesAndResumesAtFrontOfQueue(t *testing.T) {
 	if got := runField(t, h, runC, "status"); got != "queued" {
 		t.Fatalf("runC = %v, want queued", got)
 	}
-	cmd := b.command()
-	if cmd.Kind != hostclient.SendMessageKind {
-		t.Fatalf("cmd = %q, want send_message", cmd.Kind)
+	// Run B's own agents are stopped, and run A's is told to go on, in either order.
+	kinds := []string{b.command().Kind, b.command().Kind}
+	slices.Sort(kinds)
+	if !slices.Equal(kinds, []string{hostclient.SendMessageKind, hostclient.StopRunAgentsKind}) {
+		t.Fatalf("commands = %v, want send_message and stop_run_agents", kinds)
 	}
 	// Sign-off approval was recorded so next succeeds.
 	if code, msg := move(t, h, keyOf(t, h, "host-1"), runA, map[string]string{"move": "next", "summary": "approved"}); code != http.StatusOK {
@@ -597,9 +600,11 @@ func TestModelQuotaAskResumeRespectsAdmissionAndParkHandshake(t *testing.T) {
 	if got := runField(t, h, runC, "status"); got != "queued" {
 		t.Fatalf("runC = %v, want queued", got)
 	}
-	cmd := b.command()
-	if cmd.Kind != hostclient.SendMessageKind {
-		t.Fatalf("cmd = %q, want send_message", cmd.Kind)
+	// Run B's own agents are stopped, and run A's is told to go on, in either order.
+	kinds := []string{b.command().Kind, b.command().Kind}
+	slices.Sort(kinds)
+	if !slices.Equal(kinds, []string{hostclient.SendMessageKind, hostclient.StopRunAgentsKind}) {
+		t.Fatalf("commands = %v, want send_message and stop_run_agents", kinds)
 	}
 }
 

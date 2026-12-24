@@ -743,6 +743,7 @@ func TestBotOwnedRunFailureDoesNotNotifyOwner(t *testing.T) {
 	if code, msg := move(t, h, key1, botRun, map[string]string{"move": "fail", "why": "synthetic test failure"}); code != http.StatusOK {
 		t.Fatalf("fail bot-owned run = %d %s", code, msg)
 	}
+	takeStop(t, host)
 	var botNotifs int
 	if err := d.Owner.QueryRow(t.Context(),
 		`SELECT count(*) FROM notification_events WHERE kind = 'workflow_failed' AND conversation_id = $1`,

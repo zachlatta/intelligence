@@ -362,6 +362,7 @@ func TestRetryPreservesModelOverride(t *testing.T) {
 	if code, msg := move(t, h, key, run2, map[string]string{"move": "fail", "why": "transient failure"}); code != http.StatusOK {
 		t.Fatalf("fail run2: %d %s", code, msg)
 	}
+	takeStop(t, b)
 
 	// Retry run2 and assert the retry keeps claude/claude-opus-5-5 and thinking "medium".
 	rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run2+"/retry", `{}`, sameOriginFetch)
