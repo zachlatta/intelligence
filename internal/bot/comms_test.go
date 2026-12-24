@@ -490,7 +490,8 @@ func TestATopicWaitsOnTheOwnerOnceAndResolves(t *testing.T) {
 	f := commsFixture(t)
 	alpha := f.working("alpha-bot")
 	needs := func() int {
-		return f.count(`SELECT count(*) FROM needs_you WHERE kind = 'topic' AND link LIKE '/bots/channels/general/%'`)
+		return f.count(`SELECT count(*) FROM needs_you WHERE kind = 'topic' AND link LIKE '/bots/channels/general/%'
+			AND asker_kind = 'bot' AND asker_verified AND group_key = '' AND group_count = 1 AND group_ids = ARRAY[id]`)
 	}
 	p := f.tells(alpha, "Budget", "@owner may I spend 20?")
 	if !p.Escalated || p.Topic.Status != TopicWaitingOwner || len(p.Unknown) != 0 || needs() != 1 {
