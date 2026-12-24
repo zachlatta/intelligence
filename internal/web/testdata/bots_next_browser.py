@@ -134,6 +134,18 @@ class App:
     def scroller(self, js):
         return self.chat.locator("[data-chat]").evaluate(js)
 
+    def card_settled(self):
+        """Waits until the card in Scout's chat is as tall as what is in it. Until then it grows, and moves what is
+        below it: a press aimed there lands in the card, and one of this chat's buttons does nothing."""
+        outer = self.chat.locator("iframe.mcp-app-frame")
+        card = outer.content_frame
+        inner = card.locator("iframe.embed-frame:not(.pending)")
+        panel = inner.content_frame
+        expect(panel.get_by_role("button", name="Approve")).to_be_visible()
+        given, needs = "e => parseFloat(e.style.height)", "e => Math.ceil(e.getBoundingClientRect().height)"
+        eventually(lambda: inner.evaluate(given) == panel.locator("html").evaluate(needs)
+                   and outer.evaluate(given) == card.locator("html").evaluate(needs), "the card has its height")
+
     def done(self):
         check(not self.errors, f"page errors: {self.errors}")
         check(self.page.evaluate("window.samePage === true"), "the page was loaded again")
@@ -1461,6 +1473,7 @@ def senders(browser):
         check(app.row("Mine to say").evaluate(sides) == "right", "the owner's message is not on their side")
         fold = app.chat.locator("[data-fold]")
         expect(fold.locator("[data-fold-who]")).to_have_text("Chief")
+        app.card_settled()
         fold.locator("button").click()
         other = app.chat.locator("[data-from=other]").filter(has_text="Chief has a request")
         expect(other).to_have_count(1)
@@ -2072,6 +2085,7 @@ def contrast(browser):
             expect(app.row("Asked of Scout").locator("[data-start]")).to_be_visible()
             expect(app.chat.locator("[data-fold]")).to_be_visible()
             expect(app.chat.locator("[data-next]")).to_be_visible()
+            app.card_settled()
             app.chat.locator("[data-turn-failed] summary").click()
             got = look("a chat")
             check(max(got["page"]) <= 12 if scheme == "dark" else min(got["page"]) >= 240, f"{where}: the page is {got['page']}")

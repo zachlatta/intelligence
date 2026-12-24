@@ -346,6 +346,7 @@ def posts(browser):
     page = app.page
     post = app.chat.locator("[data-post=urgent]")
     expect(post).to_contain_text("The source goes away tonight")
+    app.card_settled()
     shot(app, "desktop-topic-post")
     post.get_by_role("button", name="Reply").click()
     box = app.chat.locator("textarea").first
