@@ -3614,6 +3614,8 @@ def owner_main(browser):
     switch.check()
     app.page.get_by_role("button", name="Save settings").click()
     eventually(lambda: sql("SELECT owner_main FROM bots WHERE slug = 'scout'")[0][0] is True, "the switch is on")
+    # what was there counts as read once the server hears of it, which may be after the page would close
+    eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0] == 0, "the main chat is read")
     app.done()
     back = sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'scout'")[0][0]
 
