@@ -255,7 +255,7 @@ func BookServices(ctx context.Context, tx pgx.Tx, runID string, mem int64, at ti
 // Requeue puts a placed run back in its pool, to be placed with what it now needs. A run no host
 // of the pool could take, its services counted, is ErrNoEligibleHost.
 func Requeue(ctx context.Context, tx pgx.Tx, runID string, at time.Time) error {
-	req, account, err := request(ctx, tx, runID)
+	req, account, _, err := request(ctx, tx, runID)
 	if err != nil {
 		return err
 	}
@@ -269,18 +269,17 @@ func Requeue(ctx context.Context, tx pgx.Tx, runID string, at time.Time) error {
 	return err
 }
 
-// request is the placement request kept for runID, and its account.
-func request(ctx context.Context, tx pgx.Tx, runID string) (Request, int64, error) {
-	var req Request
-	var account int64
+// request is the placement request kept for runID, its account, and whether a host has it.
+func request(ctx context.Context, tx pgx.Tx, runID string) (req Request, account int64, placed bool, err error) {
 	var labels []byte
-	err := tx.QueryRow(ctx, `SELECT account_id, pool, affinity, req_cpus, req_mem, services_mem, req_disk, gpus, gpu_min_vram, gpu_model, labels, arch, oci_runtime
-		FROM run_placements WHERE run_id = $1`, runID).Scan(&account, &req.Pool, &req.Host, &req.CPUs, &req.Mem, &req.services, &req.Disk, &req.GPUs,
-		&req.GPUMinVRAM, &req.GPUModel, &labels, &req.Arch, &req.OCIRuntime)
-	if err != nil {
-		return req, 0, err
+	err = tx.QueryRow(ctx, `SELECT account_id, host IS NOT NULL, pool, affinity, req_cpus, req_mem, services_mem, req_disk, gpus, gpu_min_vram, gpu_model,
+			labels, arch, oci_runtime
+		FROM run_placements WHERE run_id = $1`, runID).Scan(&account, &placed, &req.Pool, &req.Host, &req.CPUs, &req.Mem, &req.services, &req.Disk,
+		&req.GPUs, &req.GPUMinVRAM, &req.GPUModel, &labels, &req.Arch, &req.OCIRuntime)
+	if err == nil {
+		err = json.Unmarshal(labels, &req.Labels)
 	}
-	return req, account, json.Unmarshal(labels, &req.Labels)
+	return req, account, placed, err
 }
 
 func lockPool(ctx context.Context, tx pgx.Tx, account int64, pool string) error {
@@ -291,21 +290,12 @@ func lockPool(ctx context.Context, tx pgx.Tx, account int64, pool string) error 
 // EnqueueHeld enqueues runID with the request Hold kept for it, checked again as Enqueue checks
 // it. A run with no held request is ErrNotHeld.
 func EnqueueHeld(ctx context.Context, tx pgx.Tx, runID string, at time.Time) error {
-	var req Request
-	var labels []byte
-	err := tx.QueryRow(ctx, `SELECT pool, affinity, req_cpus, req_mem, req_disk, gpus, gpu_min_vram, gpu_model, labels, arch, oci_runtime
-		FROM run_placements WHERE run_id = $1 AND host IS NULL`, runID).Scan(&req.Pool, &req.Host, &req.CPUs, &req.Mem, &req.Disk, &req.GPUs,
-		&req.GPUMinVRAM, &req.GPUModel, &labels, &req.Arch, &req.OCIRuntime)
-	if errors.Is(err, pgx.ErrNoRows) {
+	req, _, placed, err := request(ctx, tx, runID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && placed) {
 		return ErrNotHeld
 	}
 	if err != nil {
 		return err
-	}
-	if len(labels) > 0 {
-		if err := json.Unmarshal(labels, &req.Labels); err != nil {
-			return err
-		}
 	}
 	return Enqueue(ctx, tx, runID, req, at)
 }

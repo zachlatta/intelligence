@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -350,7 +351,7 @@ func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment)
 		defer cancel()
 		for _, cmd := range setup {
 			if err := runEnvironmentCommand(sctx, env, st.Repo, "setup", cmd, limit); err != nil {
-				return pick(ctx.Err(), err)
+				return cmp.Or(ctx.Err(), err)
 			}
 		}
 	}
@@ -362,18 +363,10 @@ func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment)
 		cctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		if err := runEnvironmentCommand(cctx, env, st.Repo, "check", e.Check.Run, limit); err != nil {
-			return pick(ctx.Err(), err)
+			return cmp.Or(ctx.Err(), err)
 		}
 	}
 	return nil
-}
-
-// pick is first unless it is nil.
-func pick(first, then error) error {
-	if first != nil {
-		return first
-	}
-	return then
 }
 
 // runEnvironmentCommand runs one setup or check command in dir, under a process that ends only once

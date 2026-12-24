@@ -2,8 +2,10 @@ package runner
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +101,9 @@ func TestParseEnvironmentShortForms(t *testing.T) {
 	}
 	if e := parseEnv(t, "version: 1\nsetup: [make deps]\n"); e.Setup.Run[0] != "make deps" {
 		t.Fatalf("%+v", e.Setup)
+	}
+	if e := parseEnv(t, "version: 1\nsetup: [\"echo a # b\", 'echo c # d'] # a comment\n"); !reflect.DeepEqual(e.Setup.Run, []string{"echo a # b", "echo c # d"}) {
+		t.Fatalf("a # in quotes: %q", e.Setup.Run)
 	}
 }
 
@@ -214,7 +219,8 @@ func TestEnvironmentPlan(t *testing.T) {
 	}
 }
 
-// The README's example is the format's one description: it parses, and it has every key.
+// The README's example is the format's one description: it parses, and it has every key. The names
+// env may not set are all there too.
 func TestTheREADMEsEnvironmentParses(t *testing.T) {
 	t.Parallel()
 	b, err := os.ReadFile("../../README.md")
@@ -223,9 +229,14 @@ func TestTheREADMEsEnvironmentParses(t *testing.T) {
 	}
 	_, rest, _ := strings.Cut(string(b), "### Repository environments (V2)")
 	_, rest, _ = strings.Cut(rest, "```yaml\n")
-	src, _, ok := strings.Cut(rest, "```")
+	src, rules, ok := strings.Cut(rest, "```")
 	if !ok {
 		t.Fatal("the README has no example of the file")
+	}
+	for _, name := range slices.Concat(slices.Sorted(maps.Keys(reservedEnv)), reservedEnvPrefixes) {
+		if !strings.Contains(rules, "`"+name+"`") {
+			t.Errorf("the README does not say that env may not set %s", name)
+		}
 	}
 	e := parseEnv(t, strings.ReplaceAll(src, "<64 hex digits>", strings.Repeat("a", 64)))
 	v := reflect.ValueOf(e)

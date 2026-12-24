@@ -1844,9 +1844,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   through its CONNECT port with the gateway token. It then starts the run's own Paseo daemon
   through `intelligence-runtime-env` (so its agents get the gateway logins, at its relay) and serves it on
   `io/paseo.sock`, a Unix socket it bridges to the daemon's loopback port, with the daemon's local
-  credential in `io/paseo-credential`. Before the daemon it makes the repository's environment ready, when the
-  repository declares one (Repository environments (V2), below). It reports each phase (`cloning`,
-  `restoring`, `services`, `setup`, `check`, `starting`, `ready`, `failed`, ...) in `io/status.json` and as a JSON line on stdout, with any token redacted.
+  credential in `io/paseo-credential`. Before the daemon it makes the repository's environment ready,
+  when the repository declares one (Repository environments (V2), below). It reports each phase
+  (`cloning`, `restoring`, `services`, `setup`, `check`, `starting`, `ready`, `failed`, ...) in
+  `io/status.json` and as a JSON line on stdout, with any token redacted.
   On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
 - **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
   connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own. It dials
@@ -2119,10 +2120,11 @@ secrets:
 - **`intelligence environment check [file]`** checks a file offline (by default the one in the
   working directory) and prints what would start, so an agent can write one: exit 1 with the line for
   a bad one.
-- **`env`** may not set what the run sets itself: `HOME`, `PATH`, proxies, and names that start with
-  `INTELLIGENCE_`, `GIT_`, `LD_`, `DOCKER_`, `ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`,
-  `GEMINI_` or `PASEO_`, or the run's PDW settings (`PDW_API_URL`, `PDW_SECRET_TOKEN`,
-  `PDW_CLIENT_NAME`, `PDW_NO_AUTO_UPDATE`).
+- **`env`** may not set what the run sets itself: `HOME`, `PATH`, `USER`, `SHELL`, `ENV`, `BASH_ENV`,
+  `GOTMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`,
+  `CLOUD_CODE_URL`, proxies (`*_PROXY`), the run's PDW settings (`PDW_API_URL`, `PDW_SECRET_TOKEN`,
+  `PDW_CLIENT_NAME`, `PDW_NO_AUTO_UPDATE`), and names that start with `INTELLIGENCE_`, `GIT_`, `LD_`,
+  `DOCKER_`, `ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`, `GEMINI_` or `PASEO_`.
 - **`.agents/setup`.** With no `setup` key, an executable `.agents/setup` in the checkout is the setup.
 - **`secrets`** are a name and a reason. There is no key for a value; a run asks for nothing, is
   granted nothing and is given nothing because of them.

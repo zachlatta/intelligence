@@ -306,7 +306,7 @@ func stripComment(line string) string {
 				}
 			}
 		case ch == '"' || ch == '\'':
-			if i == 0 || strings.IndexByte(" {,:", line[i-1]) >= 0 {
+			if i == 0 || strings.IndexByte(" {[,:", line[i-1]) >= 0 {
 				quote = ch
 			}
 		case ch == '#' && (i == 0 || line[i-1] == ' '):
