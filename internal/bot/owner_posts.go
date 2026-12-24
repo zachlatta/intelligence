@@ -69,12 +69,19 @@ func scanPost(row pgx.Row) (ownerPost, error) {
 	return p, err
 }
 
+// opensBody reports whether title is the shortened start ("…") of what body begins with, so that the two
+// together would say it twice.
+func opensBody(title, body string) bool {
+	prefix, cut := strings.CutSuffix(strings.TrimSpace(title), "…")
+	return cut && prefix != "" && strings.HasPrefix(plainWords(body), prefix)
+}
+
 // postText is a post as its message in the main chat. When title was shortened with "…" and body
 // already begins with that whole sentence, bold the body's first sentence instead of repeating the
 // shortened title.
 func postText(title, body string) string {
 	body = strings.TrimSpace(body)
-	if prefix, cut := strings.CutSuffix(strings.TrimSpace(title), "…"); cut && prefix != "" && body != "" && strings.HasPrefix(plainWords(body), prefix) {
+	if opensBody(title, body) {
 		_, _, text := answerPost(body)
 		return text
 	}
@@ -531,7 +538,7 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 		return nil, err
 	}
 	noticeTitle := p.Title
-	if prefix, cut := strings.CutSuffix(strings.TrimSpace(p.Title), "…"); cut && prefix != "" && strings.HasPrefix(plainWords(p.Body), prefix) {
+	if opensBody(p.Title, p.Body) {
 		noticeTitle = ""
 	}
 	n, err := noticeMessageTx(ctx, tx, b, b.DefaultThreadID, p.Message, "bot_alert", noticeTitle, p.Body, p.Urgency, now)
