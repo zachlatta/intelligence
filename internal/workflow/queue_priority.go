@@ -42,6 +42,9 @@ type queueRank struct {
 	Tier   int
 	Reason string
 	own    int // the tier a run given a fairness turn has without it
+	// Since is when the run began to wait in this queue (workflow_run_queue_waits.waiting_since);
+	// zero for one that is not in it.
+	Since time.Time
 }
 
 // ownTier is rk's tier with no fairness turn: where the run may hold the queue. A turn only offers
@@ -211,7 +214,7 @@ func applyScheduledBurstFairness(ctx context.Context, tx pgx.Tx, host string, ca
 	rOut := append([]queueRank(nil), ranks...)
 	promRun := qOut[oldestLower]
 	promAt := cOut[oldestLower]
-	promRank := queueRank{Tier: tierScheduled, Reason: PriorityReasonFairness, own: rOut[oldestLower].Tier}
+	promRank := queueRank{Tier: tierScheduled, Reason: PriorityReasonFairness, own: rOut[oldestLower].Tier, Since: rOut[oldestLower].Since}
 	copy(qOut[firstScheduled+1:oldestLower+1], qOut[firstScheduled:oldestLower])
 	copy(cOut[firstScheduled+1:oldestLower+1], cOut[firstScheduled:oldestLower])
 	copy(rOut[firstScheduled+1:oldestLower+1], rOut[firstScheduled:oldestLower])

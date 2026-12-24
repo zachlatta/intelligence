@@ -1153,7 +1153,8 @@ func DiskFreeReason(host string, base Limits, ov *HostAdmissionOverride, free *i
 //
 // Within each tier, runs are ordered oldest first.
 func queuedRuns(ctx context.Context, tx pgx.Tx, host string) ([]run, []time.Time, []queueRank, error) {
-	rows, err := tx.Query(ctx, `SELECT r.id::text, coalesce(r.resume_queued_at, r.created_at), `+queueTierSQL+`, `+queueReasonSQL+`
+	rows, err := tx.Query(ctx, `SELECT r.id::text, coalesce(r.resume_queued_at, r.created_at), `+queueTierSQL+`, `+queueReasonSQL+`,
+			(SELECT w.waiting_since FROM workflow_run_queue_waits w WHERE w.run_id = r.id)
 		FROM workflow_runs r
 		JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
 		LEFT JOIN workflow_schedules ws ON ws.id = r.schedule_id
@@ -1169,7 +1170,7 @@ func queuedRuns(ctx context.Context, tx pgx.Tx, host string) ([]run, []time.Time
 	}
 	entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (entry, error) {
 		var e entry
-		return e, row.Scan(&e.id, &e.at, &e.rank.Tier, &e.rank.Reason)
+		return e, row.Scan(&e.id, &e.at, &e.rank.Tier, &e.rank.Reason, &e.rank.Since)
 	})
 	if err != nil {
 		return nil, nil, nil, err
