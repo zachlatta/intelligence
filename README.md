@@ -3928,6 +3928,11 @@ guessed from a task's text.
   the owner approves such a run.
   A proposal naming a box carries the warning in its answer (`"warning"`, which `intelligence workflow
   propose` prints). A schedule may not name a box: refused when made, changed or fired.
+- A run leaves a box only for a permanent host that has its project in a folder of its own (One project,
+  each host's own folder, above): the one it came from, else its workflow's, else another. Its path on
+  the box can be another repository on any other host, so it never goes to one without its project. With
+  none, it stays: a queued run says in `queue_reason` which folders are in question, a run that lacks a
+  login asks as usual, and a run whose box expires is canceled with the reason (its branch is pushed).
 - **A missing login sends the run home, once.** A run on a box that asks for a credential, or fails
   with `--blocked-by credential`, neither waits for a person nor fails: its branch is pushed, and it is
   queued on its own host at the same step (a `devbox_return` event). Its new orchestrator is told that part of
@@ -8524,11 +8529,12 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   them outright: it holds broker lease revocation and disk wiping while a `devbox_push_branch`
   command commits any uncommitted work and pushes each run's work branch to `origin` within the
   wipe budget. Once the push succeeds, the run is re-queued on its home host (the permanent
-  host it last came from, else its workflow's) keeping its
+  host it last came from, else its workflow's, else another, the first that has its project) keeping its
   step, worktree branch and any pending reply (the home host fetches `origin/<branch>`, recording a
   `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved step with
   handoff context) with a `moved` event; if the push fails or times out within the wipe budget, the
-  run is canceled before wiping proceeds. While a run on an active devbox is waiting on a human
+  run is canceled before wiping proceeds. It is canceled too, saying why, when no permanent host has
+  its project (Burst devboxes and logins, above). While a run on an active devbox is waiting on a human
   reply, both the ask card on `/workflow-runs/{id}` and the Needs you tray on `/workflows` show the
   devbox's teardown time so the deadline is visible. To try a box without waiting for queue
   pressure, click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`)

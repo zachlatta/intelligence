@@ -52,7 +52,7 @@ func (e *Engine) returnFromDevbox(ctx context.Context, tx pgx.Tx, r run, m Move)
 	if !credentialMove(m) {
 		return "", false, nil
 	}
-	home, err := resolveHomeHost(ctx, tx, r, repoRef{r.Host, r.Repo})
+	home, _, err := resolveHomeHost(ctx, tx, r, r.repoRefs())
 	if err != nil || home == "" {
 		return "", false, err // nowhere to go: the usual ask or failure
 	}
@@ -93,7 +93,7 @@ func (e *Engine) reconcileDevboxReturnsBestEffort(ctx context.Context) {
 
 // ReconcileDevboxReturns sends home every run that said a login is missing on its burst devbox, once
 // the box has pushed its branch, failed to, or run out of time to. A return that fails is tried
-// again on the next queue pass.
+// again on the next queue pass; when no host can take the run, the run says why, once.
 func (e *Engine) ReconcileDevboxReturns(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.account_id, coalesce(c.status, ''), coalesce(c.error, '')
 		FROM workflow_runs r JOIN hosts h ON h.name = r.host
@@ -127,7 +127,23 @@ func (e *Engine) ReconcileDevboxReturns(ctx context.Context) error {
 		}
 		if err := e.EvacuateFromDevbox(ctx, r.account, r.id, reason); err != nil {
 			errs = append(errs, fmt.Errorf("return run %s from its devbox: %w", r.id, err))
+			var refused *Refusal
+			if errors.As(err, &refused) {
+				errs = append(errs, e.sayWhyItStays(ctx, r.account, r.id, refused.Msg))
+			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// sayWhyItStays records why run id could not go home, unless it is the last thing the run said.
+func (e *Engine) sayWhyItStays(ctx context.Context, account int64, id, why string) error {
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var said bool
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT kind = 'error' AND text = $2 FROM workflow_run_events
+			WHERE run_id = $1 ORDER BY id DESC LIMIT 1), false)`, id, why).Scan(&said); err != nil || said {
+			return err
+		}
+		return e.event(ctx, tx, run{ID: id, Account: account}, "error", nil, nil, why)
+	})
 }

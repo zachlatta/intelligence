@@ -129,7 +129,7 @@ func (e *Engine) lockReleaseQueues(ctx context.Context, tx pgx.Tx, id, host stri
 			if box, err := IsDevbox(ctx, tx, host); err != nil {
 				return err
 			} else if box { // it may go home instead (offDevbox)
-				home, err := resolveHomeHost(ctx, tx, r, repoRef{r.Host, r.Repo})
+				home, _, err := resolveHomeHost(ctx, tx, r, r.repoRefs())
 				if err != nil {
 					return err
 				}
@@ -446,11 +446,14 @@ func movableReason(ctx context.Context, tx pgx.Tx, id string) (string, error) {
 // queue in the place its age gives it, to work in to's own folder for its project (repo_places.go).
 // kind is move, auto, replace, burst or home. A move by hand names to for good; a run taken off the
 // burst devbox it was named for is on a host nobody chose (host_named NULL). A person's acceptance of
-// a burst devbox (burst_accepted_at) ends with the move.
+// a burst devbox (burst_accepted_at) ends with the move. A host that lacks its project is refused.
 func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, reason string) error {
-	repo, requested, err := r.reposOn(ctx, tx, to)
+	repo, requested, lacks, err := r.reposOn(ctx, tx, to)
 	if err != nil {
 		return err
+	}
+	if lacks != "" {
+		return conflict("not moved from %s to %s: %s", r.Host, to, lacks)
 	}
 	est, err := repositoryMemory(ctx, tx, r.Account, to, r.WorkflowID, repo, r.ProjectSelected)
 	if err != nil {
@@ -476,16 +479,30 @@ func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, re
 	return e.event(ctx, tx, r, "moved", nil, nil, fmt.Sprintf("moved from %s to %s: %s%s", r.Host, to, reason, where))
 }
 
+// repoRefs are r's repository and the one it asked for, those it has.
+func (r run) repoRefs() (refs []repoRef) {
+	for _, dir := range []string{r.Repo, r.RequestedRepo} {
+		if ref := (repoRef{r.Host, dir}); dir != "" && !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
 // reposOn are r's repository and the one it asked for as host to names them: to's own folders for
-// them, or unchanged where to has none.
-func (r run) reposOn(ctx context.Context, q repoQuerier, to string) (repo, requested string, _ error) {
+// them. lacks says why to has no folder for one of them: r may not go there, as its path there can be
+// another repository's.
+func (r run) reposOn(ctx context.Context, q repoQuerier, to string) (repo, requested, lacks string, _ error) {
 	places, err := loadRepoPlaces(ctx, q, r.Account)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
+	}
+	if lacks = places.lacks(to, r.repoRefs()); lacks != "" {
+		return "", "", lacks, nil
 	}
 	repo, _ = places.on(to, repoRef{r.Host, r.Repo})
 	requested, _ = places.on(to, repoRef{r.Host, r.RequestedRepo})
-	return repo, requested, nil
+	return repo, requested, "", nil
 }
 
 // MoveRunHost moves account's queued run to host to ("auto": to whichever eligible host has room,

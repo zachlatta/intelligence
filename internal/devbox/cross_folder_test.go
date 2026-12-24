@@ -1,6 +1,8 @@
 package devbox_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,4 +164,140 @@ func TestARunOnANamedHostIsNoReasonForABox(t *testing.T) {
 	if props, err := det.Detect(t.Context()); err != nil || len(props) != 1 {
 		t.Fatalf("for a run nobody pinned: %d proposals, %v, want one", len(props), err)
 	}
+}
+
+// A run leaving a box never works in a folder of another repository's that its home keeps at the
+// box's path, whatever leaves it no clear folder of its own there: it goes to a permanent host that
+// has its project, and with none it stays on the box, saying which folders are in question.
+func TestARunLeavingABoxNeverWorksInAnotherRepositorysFolder(t *testing.T) {
+	t.Parallel()
+	const other = `{"directory":"/p","name":"p","kind":"git","originUrl":"https://github.com/example/other","checkout":"own"}`
+	app := func(dir, checkout string) string {
+		return `{"directory":"` + dir + `","name":"app","kind":"git","originUrl":"https://github.com/example/app","checkout":"` + checkout + `"}`
+	}
+	for name, tc := range map[string]struct {
+		box, home string
+		elsewhere bool   // z-host, which has one clone, may take it
+		why       string // the folders its reason names
+	}{
+		"home has only a worktree of it":        {app("/p", "own"), other + "," + app("/q", "worktree"), true, "/q"},
+		"home has two clones of it":             {app("/p", "own"), other + "," + app("/q", "own") + "," + app("/r", "own"), true, "/q, /r"},
+		"home does not have it":                 {app("/p", "own"), other, true, "example/app"},
+		"the box's own folder is in a worktree": {app("/p", "worktree"), other + "," + app("/q", "own"), false, "/p"},
+	} {
+		for how, leave := range map[string]func(t *testing.T, f *loginsFixture, id string) string{
+			"evacuated": func(t *testing.T, f *loginsFixture, id string) string {
+				f.exec(`UPDATE workflow_runs SET status = 'running', branch = 'wf-1', step = 1 WHERE id = $1`, id)
+				if err := f.eng.EvacuateFromDevbox(t.Context(), f.accountID, id, "its box expired"); err != nil {
+					return err.Error()
+				}
+				return ""
+			},
+			"not started": func(_ *testing.T, f *loginsFixture, id string) string {
+				f.pass()
+				return f.text(`SELECT queue_reason FROM workflow_runs WHERE id = $1`, id)
+			},
+		} {
+			for _, free := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/another host has it %v", name, how, free), func(t *testing.T) {
+					t.Parallel()
+					f := newLogins(t)
+					f.exec(`UPDATE hosts SET projects = $2::jsonb WHERE name = $1`, loginsBox, "["+tc.box+"]")
+					f.exec(`UPDATE hosts SET projects = $1::jsonb WHERE name = 'seed-host'`, "["+tc.home+"]")
+					if free {
+						f.addHost("z-host", false)
+						f.load("z-host", 95) // it waits there, so its folder is as the move left it
+					}
+					id := f.queued(loginsBox, "/p")
+					f.exec(`UPDATE workflow_runs SET requested_repo = '/p' WHERE id = $1`, id)
+					said := leave(t, f, id)
+					host, dir := loginsBox, "/p"
+					if free && tc.elsewhere {
+						host, dir = "z-host", "/opt/app"
+					} else if !strings.Contains(said, tc.why) || !strings.Contains(said, "seed-host") {
+						t.Errorf("it says %q, want seed-host and %s named", said, tc.why)
+					}
+					f.on(id, host, name)
+					if got := f.text(`SELECT repo || ' ' || requested_repo FROM workflow_runs WHERE id = $1`, id); got != dir+" "+dir {
+						t.Errorf("it works in %q on %s, want %s", got, f.hostOf(id), dir)
+					}
+				})
+			}
+		}
+	}
+}
+
+// unclearHome gives the box example/app at /p, and seed-host two clones of it and another repository
+// at /p.
+func (f *loginsFixture) unclearHome() {
+	f.t.Helper()
+	f.exec(`UPDATE hosts SET projects = '[{"directory":"/p","name":"app","kind":"git","originUrl":"https://github.com/example/app"}]' WHERE name = $1`, loginsBox)
+	f.exec(`UPDATE hosts SET projects = '[{"directory":"/p","name":"p","kind":"git","originUrl":"https://github.com/example/other"},
+		{"directory":"/q","name":"app","kind":"git","originUrl":"https://github.com/example/app"},
+		{"directory":"/r","name":"app","kind":"git","originUrl":"https://github.com/example/app"}]' WHERE name = 'seed-host'`)
+}
+
+// A box that expires with a run no host can take cancels the run, and the run says why.
+func TestAnExpiredBoxSaysWhyItsRunCouldNotGoHome(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.unclearHome()
+	run := f.queued(loginsBox, "/p")
+	f.exec(`UPDATE workflow_runs SET status = 'running', step = 1, launched_at = $2 WHERE id = $1`, run, f.now)
+	f.now = f.now.Add(8 * time.Hour)
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": devbox.NewFakeProvider("hetzner_auction")},
+		Runs: f.eng, Push: &fakePush{}, Now: func() time.Time { return f.now }}
+	if err := rec.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.on(run, loginsBox, "with no clear home")
+	if s := f.status(run); s != workflow.Canceled {
+		t.Fatalf("run is %s, want canceled", s)
+	}
+	if got := f.text(`SELECT string_agg(text, ' | ') FROM workflow_run_events WHERE run_id = $1`, run); !strings.Contains(got, "/q, /r") || !strings.Contains(got, "seed-host") {
+		t.Errorf("its events say %q, want seed-host's two folders named", got)
+	}
+}
+
+// A run on a box that misses a login is asked about as usual when no home can take it. One whose
+// home became unclear while its branch was pushed stays, says why once, and goes when it is clear.
+func TestARunMissingALoginNeedsAHomeWithItsProject(t *testing.T) {
+	t.Parallel()
+	ask := workflow.Move{Move: "ask", Note: "The service wants me to sign in.", BlockedBy: "credential"}
+	t.Run("before it asks", func(t *testing.T) {
+		t.Parallel()
+		f := newLogins(t)
+		f.unclearHome()
+		run := f.running("/p")
+		if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, ask); err != nil {
+			t.Fatal(err)
+		}
+		if s := f.status(run); s != workflow.Waiting {
+			t.Errorf("run is %s, want waiting on a person", s)
+		}
+	})
+	t.Run("while its branch is pushed", func(t *testing.T) {
+		t.Parallel()
+		f := newLogins(t)
+		run := f.running("/w/app")
+		if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, ask); err != nil {
+			t.Fatal(err)
+		}
+		f.unclearHome()
+		f.exec(`UPDATE workflow_runs SET repo = '/p' WHERE id = $1`, run)
+		f.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE host = $1 AND kind = 'devbox_push_branch'`, loginsBox, f.now)
+		for range 2 {
+			_ = f.eng.StartQueued(t.Context()) // it says so to the log too
+		}
+		f.on(run, loginsBox, "while its home is unclear")
+		if got := f.text(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'error' AND text LIKE '%/q, /r%'`, run); got != "1" {
+			t.Errorf("%s events say why it stays, want 1", got)
+		}
+		f.exec(`UPDATE hosts SET projects = '[{"directory":"/q","name":"app","kind":"git","originUrl":"https://github.com/example/app"}]' WHERE name = 'seed-host'`)
+		f.pass()
+		f.on(run, "seed-host", "once its home is clear")
+		if got := f.text(`SELECT repo FROM workflow_runs WHERE id = $1`, run); got != "/q" {
+			t.Errorf("it works in %s, want /q", got)
+		}
+	})
 }

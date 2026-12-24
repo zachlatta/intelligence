@@ -166,6 +166,37 @@ func (p repoPlaces) unclear(host string, refs []repoRef) string {
 	return host + " cannot take it: which folder is its project is unclear, as " + strings.Join(why, " and ")
 }
 
+// lacks says why host has no folder of its own for one of refs, naming the folders in question where
+// it has some, or "" when it has every one.
+func (p repoPlaces) lacks(host string, refs []repoRef) string {
+	if p.has(host, refs) {
+		return ""
+	}
+	if why := p.unclear(host, refs); why != "" {
+		return why
+	}
+	for _, ref := range refs {
+		if _, ok := p.on(host, ref); ok {
+			continue
+		}
+		repository, _ := p.identity(ref)
+		if repository == "" {
+			return fmt.Sprintf("%s does not report %s", host, ref.dir)
+		}
+		var aside []string
+		for dir, f := range p[host] {
+			if f.repository == repository && f.aside {
+				aside = append(aside, dir)
+			}
+		}
+		if slices.Sort(aside); len(aside) > 0 {
+			return fmt.Sprintf("%s has %s only as a worktree or a folder inside a checkout (%s), not a clone of its own", host, repository, strings.Join(aside, ", "))
+		}
+		return fmt.Sprintf("%s has no clone of %s", host, repository)
+	}
+	return ""
+}
+
 // named is on for a directory someone named for a run on host: host's own directory by that name
 // first, else the project home (the workflow's host) knows by it.
 func (p repoPlaces) named(host, home, dir string) (string, bool) {
