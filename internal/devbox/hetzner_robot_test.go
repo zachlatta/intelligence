@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1334,4 +1335,164 @@ func TestRobotCreateInstallsTheCatalogsActiveImage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRobotQuoteCachesMarketProductsAndOrderVerifiesLive(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
+		nvme(1000012, "Intel Core i7-8700", 64, 0.195, "FSN1-DC14", 13000),
+	)
+	now := testNow
+	p := newRobotProvider(t, robot, box)
+	p.Now = func() time.Time { return now }
+
+	marketListCalls := func() int {
+		n := 0
+		for _, r := range robot.requests() {
+			if r.Method == http.MethodGet && r.Path == "/order/server_market/product" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Repeated quotes within TTL hit the in-memory cache without repeat HTTP calls.
+	spec1, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
+	if err != nil || spec1.ProductID != "1000006" {
+		t.Fatalf("first quote = %+v, %v", spec1, err)
+	}
+	spec2, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
+	if err != nil || spec2.ProductID != "1000006" {
+		t.Fatalf("cached quote = %+v, %v", spec2, err)
+	}
+	if got := marketListCalls(); got != 1 {
+		t.Fatalf("market list calls within TTL = %d, want 1", got)
+	}
+
+	// Advancing past TTL triggers a fresh upstream fetch; concurrent callers coalesce to one call.
+	now = now.Add(6 * time.Minute)
+	robot.with(func() {
+		robot.products[1000005] = nvme(1000005, "Intel Core i7-8700", 64, 0.17, "FSN1-DC14", 13000)
+	})
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	ids := make([]string, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
+			errs[i], ids[i] = err, s.ProductID
+		}(i)
+	}
+	wg.Wait()
+	for i := range 8 {
+		if errs[i] != nil || ids[i] != "1000005" {
+			t.Fatalf("concurrent quote %d = %q, %v; want 1000005", i, ids[i], errs[i])
+		}
+	}
+	if got := marketListCalls(); got != 2 {
+		t.Fatalf("market list calls after coalesced expiry refresh = %d, want 2", got)
+	}
+
+	// Errors are never cached: an immediate retry after recovery succeeds at the same timestamp.
+	now = now.Add(6 * time.Minute)
+	savedPass := p.Robot.Password
+	p.Robot.Password = "wrong-password-not-real"
+	if _, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8}); err == nil {
+		t.Fatal("quote with bad password succeeded")
+	}
+	p.Robot.Password = savedPass
+	if s, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8}); err != nil || s.ProductID != "1000005" {
+		t.Fatalf("quote right after error = %+v, %v; errors must not be cached", s, err)
+	}
+
+	// Order/Create still verifies live availability even while the cache is warm: if the approved
+	// listing sold after Quote cached it, Create checks Robot live and buys a live substitute.
+	robot.with(func() {
+		delete(robot.products, 1000005)
+		delete(robot.products, 1000006)
+		robot.reqs = nil
+	})
+	specApproved := spec1
+	ref, err := p.Create(context.Background(), devbox.CreateReq{
+		HostName:      "devbox-live-order",
+		Spec:          specApproved,
+		HardExpiresAt: now.Add(8 * time.Hour),
+		SpendCapUSD:   2.50,
+	})
+	if err != nil {
+		t.Fatalf("Create with stale cached listing: %v", err)
+	}
+	if ref.ProviderInstanceID == "" {
+		t.Fatal("Create returned empty instance id")
+	}
+	if got := marketListCalls(); got != 1 {
+		t.Fatalf("Create live substitute lookup made %d market list calls, want 1", got)
+	}
+	if order := findReq(robot, http.MethodPost, "/order/server_market/transaction"); order.Form.Get("product_id") != "1000012" {
+		t.Errorf("ordered %q, want live substitute 1000012", order.Form.Get("product_id"))
+	}
+}
+
+// A listing that sells while a quote's auction fetch is on its way is not put back in the cache by
+// that fetch: the next quote reads the auction again.
+func TestRobotQuoteDropsAFetchTheOrderOutdated(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
+		nvme(1000012, "Intel Core i7-8700", 64, 0.195, "FSN1-DC14", 13000),
+	)
+	p := newRobotProvider(t, robot, box)
+	held := &holdFirstList{next: http.DefaultTransport, read: make(chan struct{}), release: make(chan struct{})}
+	p.Robot.HTTP = &http.Client{Transport: held}
+	q := devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8}
+
+	type quoted struct {
+		spec devbox.Spec
+		err  error
+	}
+	early := make(chan quoted, 1)
+	go func() {
+		spec, err := p.Quote(context.Background(), q)
+		early <- quoted{spec, err}
+	}()
+	<-held.read // the auction as it was, with 1000006 for sale
+
+	robot.with(func() { delete(robot.products, 1000006) })
+	_, err := p.Create(context.Background(), devbox.CreateReq{
+		HostName:      "devbox-outdated-fetch",
+		Spec:          devbox.Spec{Provider: devbox.ProviderHetznerAuction, ProductID: "1000006", CPUs: 12, RAMGiB: 64, HourlyUSD: usd(0.18)},
+		HardExpiresAt: testNow.Add(8 * time.Hour),
+		SpendCapUSD:   2.50,
+	})
+	close(held.release)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if e := <-early; e.err != nil || e.spec.ProductID != "1000006" {
+		t.Fatalf("early quote = %+v, %v", e.spec, e.err)
+	}
+	if spec, err := p.Quote(context.Background(), q); err == nil && spec.ProductID == "1000006" {
+		t.Errorf("quoted the sold listing %s from an outdated fetch", spec.ProductID)
+	}
+}
+
+// holdFirstList holds the first auction listing's answer, once read, until release is closed.
+type holdFirstList struct {
+	next          http.RoundTripper
+	held          atomic.Bool
+	read, release chan struct{}
+}
+
+func (h *holdFirstList) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := h.next.RoundTrip(r)
+	if r.URL.Path == "/order/server_market/product" && h.held.CompareAndSwap(false, true) {
+		close(h.read)
+		<-h.release
+	}
+	return res, err
 }

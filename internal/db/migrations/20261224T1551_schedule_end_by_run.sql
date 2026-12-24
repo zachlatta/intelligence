@@ -18,12 +18,12 @@ BEGIN
     NEW.revision := OLD.revision;
     IF (NEW.account_id, NEW.workflow_id, NEW.name, NEW.input, NEW.host, NEW.repo, NEW.orchestrator_provider,
             NEW.orchestrator_model, NEW.orchestrator_thinking, NEW.cron, NEW.timezone, NEW.every_seconds, NEW.run_at,
-            NEW.overlap, NEW.catch_up_seconds, NEW.max_runs, NEW.expires_at, NEW.source, NEW.runs_may_end,
+            NEW.overlap, NEW.queue_priority, NEW.catch_up_seconds, NEW.max_runs, NEW.expires_at, NEW.source, NEW.runs_may_end,
             NEW.approved_at, NEW.approved_by, NEW.paused_at)
         IS DISTINCT FROM
         (OLD.account_id, OLD.workflow_id, OLD.name, OLD.input, OLD.host, OLD.repo, OLD.orchestrator_provider,
             OLD.orchestrator_model, OLD.orchestrator_thinking, OLD.cron, OLD.timezone, OLD.every_seconds, OLD.run_at,
-            OLD.overlap, OLD.catch_up_seconds, OLD.max_runs, OLD.expires_at, OLD.source, OLD.runs_may_end,
+            OLD.overlap, OLD.queue_priority, OLD.catch_up_seconds, OLD.max_runs, OLD.expires_at, OLD.source, OLD.runs_may_end,
             OLD.approved_at, OLD.approved_by, OLD.paused_at)
         OR (NEW.status IS DISTINCT FROM OLD.status AND NEW.status <> 'ended') THEN
         NEW.revision := OLD.revision + 1;

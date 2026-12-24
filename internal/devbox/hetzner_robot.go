@@ -126,6 +126,21 @@ type RobotProvider struct {
 	mu    sync.Mutex
 	wipes map[string]*wipeJob
 	held  map[string]*heldKey // boxes unlocked but not joined yet (holdKey)
+
+	marketMu       sync.Mutex // guards the auction listings Quote reuses (cachedMarketProducts)
+	marketProducts []RobotProduct
+	marketAt       time.Time
+	marketInflight *marketFetch
+}
+
+// marketCacheTTL is how long Quote reuses the auction's listings. An order always reads them live.
+const marketCacheTTL = 5 * time.Minute
+
+// marketFetch is one read of the auction that concurrent quotes share.
+type marketFetch struct {
+	done     chan struct{}
+	products []RobotProduct
+	err      error
 }
 
 type wipeJob struct {
@@ -338,14 +353,68 @@ func byPrice(ls []listing) {
 	})
 }
 
-// Quote returns the cheapest live auction listing that is hourly-billed NVMe in one of the
-// request's locations with at least its RAM (and the provider's floor) and threads, at or under
-// its price ceiling; q.PreferFast picks the highest CPU benchmark under the ceiling instead. Zero
-// fields take the provider's defaults. When nothing fits, the error is a *NoListingError with
-// the closest listings.
+// invalidateMarketCache drops the cached listings, and keeps a fetch already on its way, which may
+// have read the auction before it changed, from being cached.
+func (p *RobotProvider) invalidateMarketCache() {
+	p.marketMu.Lock()
+	p.marketProducts = nil
+	p.marketAt = time.Time{}
+	p.marketInflight = nil
+	p.marketMu.Unlock()
+}
+
+// cachedMarketProducts returns a cached auction snapshot for Quote within marketCacheTTL,
+// coalescing concurrent misses into one upstream request and never caching errors.
+func (p *RobotProvider) cachedMarketProducts(ctx context.Context) ([]RobotProduct, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := p.now()
+	p.marketMu.Lock()
+	if !p.marketAt.IsZero() && now.Sub(p.marketAt) < marketCacheTTL {
+		out := p.marketProducts
+		p.marketMu.Unlock()
+		return out, nil
+	}
+	call := p.marketInflight
+	if call == nil {
+		call = &marketFetch{done: make(chan struct{})}
+		p.marketInflight = call
+		go func() {
+			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			products, err := p.Robot.MarketProducts(fctx)
+			fetchedAt := p.now()
+			p.marketMu.Lock()
+			if p.marketInflight == call {
+				p.marketInflight = nil
+				if err == nil {
+					p.marketProducts = products
+					p.marketAt = fetchedAt
+				}
+			}
+			p.marketMu.Unlock()
+			call.products, call.err = products, err
+			close(call.done)
+		}()
+	}
+	p.marketMu.Unlock()
+	select {
+	case <-call.done:
+		return call.products, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Quote returns the cheapest auction listing (read at most marketCacheTTL ago) that is
+// hourly-billed NVMe in one of the request's locations with at least its RAM (and the provider's
+// floor) and threads, at or under its price ceiling; q.PreferFast picks the highest CPU benchmark
+// under the ceiling instead. Zero fields take the provider's defaults. When nothing fits, the
+// error is a *NoListingError with the closest listings.
 func (p *RobotProvider) Quote(ctx context.Context, q QuoteRequest) (Spec, error) {
 	q = p.resolve(q)
-	products, err := p.Robot.MarketProducts(ctx)
+	products, err := p.cachedMarketProducts(ctx)
 	if err != nil {
 		return Spec{}, err
 	}
@@ -486,6 +555,7 @@ func (p *RobotProvider) approvedListing(ctx context.Context, req CreateReq) (lis
 	}
 	pr, err := p.Robot.MarketProduct(ctx, id)
 	if robotNotFound(err) {
+		p.invalidateMarketCache()
 		p.logf("devbox: approved auction listing %d sold; looking for an equivalent", id)
 		return listing{}, false, nil
 	}
@@ -541,11 +611,13 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 		tx, err := p.Robot.OrderMarket(context.WithoutCancel(ctx), l.product.ID, []string{keyFP}, p.TestOrders)
 		if err != nil {
 			if productGone(err) {
+				p.invalidateMarketCache()
 				p.logf("devbox: auction listing %d gone at order time: %v", l.product.ID, err)
 				return RobotTransaction{}, false, nil
 			}
 			return RobotTransaction{}, false, orderError(l, err)
 		}
+		p.invalidateMarketCache()
 		return tx, true, nil
 	}
 

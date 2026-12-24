@@ -130,13 +130,21 @@
       const nav = performance.getEntriesByType && performance.getEntriesByType("navigation")[0];
       if (!nav || !nav.loadEventEnd)
         return;
+      const fetchStart = nav.fetchStart || 0;
+      const requestStart = nav.requestStart || 0;
+      const workerStartMs = nav.workerStart > 0 ? ms(fetchStart - nav.workerStart) : 0;
+      const connectMs = requestStart > 0 ? ms(requestStart - fetchStart) : null;
+      const serverWaitMs = requestStart > 0 ? ms(nav.responseStart - requestStart) : null;
       reportPageLoad({
         path: location.pathname,
         navigationType: nav.type || "navigate",
         ttfbMs: ms(nav.responseStart - nav.startTime),
         domContentLoadedMs: ms(nav.domContentLoadedEventEnd - nav.startTime),
         loadMs: ms(nav.loadEventEnd - nav.startTime),
-        durationMs: ms(nav.duration)
+        durationMs: ms(nav.duration),
+        workerStartMs,
+        connectMs,
+        serverWaitMs
       }).catch(() => {});
     };
     const ms = (v) => Math.max(0, Math.round((v || 0) * 100) / 100);

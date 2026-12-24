@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { OFFLINE_COPY_MARKER, SHELL_ASSETS } from "./bots_next/offline_cache.ts";
 import { SHELL_CACHE } from "./lib/offline_clear.ts";
 
-// The service worker answers every navigation, so a page's request waits for the worker to start
+// The service worker answers /bots navigations (other pages go straight to the network, by static
+// routing where the browser has it), so a page's request waits for the worker to start
 // unless navigation preload sends it at once. Production pages took milliseconds on the server
 // (GET / p95 17 ms) and seconds to their first byte in the browser (p95 7.3 s on reload,
 // 2026-12-01): the worker turns preload on, and a navigation answers with the preloaded response.
@@ -108,25 +109,87 @@ describe("service worker navigations", () => {
     expect(w.enabled).toEqual([]);
   });
 
-  test("a navigation answers with the preloaded response, without fetching again", async () => {
+  test("a /bots navigation answers with the preloaded response, without fetching again", async () => {
     const w = loadWorker();
     await activate(w);
-    expect(await navigate(w, Promise.resolve("preloaded"))).toBe("preloaded");
+    expect(await navigate(w, Promise.resolve("preloaded"), "https://intelligence.test/bots")).toBe("preloaded");
     expect(w.fetched).toEqual([]);
   });
 
-  test("without a preloaded response, a navigation fetches", async () => {
+  test("without a preloaded response, a /bots navigation fetches", async () => {
     const w = loadWorker();
-    expect(await navigate(w, Promise.resolve(undefined))).toBe("network");
-    expect(await navigate(w, undefined)).toBe("network");
+    expect(await navigate(w, Promise.resolve(undefined), "https://intelligence.test/bots")).toBe("network");
+    expect(await navigate(w, undefined, "https://intelligence.test/bots/chief")).toBe("network");
     expect(w.fetched.length).toBe(2);
   });
 
-  test("offline, a navigation says the server could not be reached", async () => {
+  test("offline, a /bots navigation without cached assets says the server could not be reached", async () => {
     const w = loadWorker({ fetch: () => Promise.reject(new Error("offline")) });
-    const res: any = await navigate(w, undefined);
+    const res: any = await navigate(w, undefined, "https://intelligence.test/bots");
     expect(res.body).toContain("could not reach the server");
     expect(res.init.status).toBe(503);
+  });
+
+  test("install registers static routes routing /bots navigations to fetch-event and other navigations to network", async () => {
+    const w = loadWorker();
+    const added: unknown[] = [];
+    const waits: Promise<unknown>[] = [];
+    w.on("install")({
+      addRoutes: (rules: unknown) => {
+        added.push(rules);
+        return Promise.resolve();
+      },
+      waitUntil: (p: Promise<unknown>) => waits.push(p),
+    });
+    await Promise.all(waits);
+    expect(added).toEqual([
+      [
+        { condition: { requestMode: "navigate", urlPattern: { pathname: "/bots" } }, source: "fetch-event" },
+        { condition: { requestMode: "navigate", urlPattern: { pathname: "/bots/*" } }, source: "fetch-event" },
+        { condition: { requestMode: "navigate" }, source: "network" },
+      ],
+    ]);
+  });
+
+  test("install works cleanly in browsers without static routing (addRoutes)", () => {
+    const w = loadWorker();
+    expect(() => w.on("install")({})).not.toThrow();
+  });
+
+  test("non-/bots navigations without preloadResponse bypass the service worker; with preloadResponse (no-addRoutes fallback) they consume preload without double-fetching", async () => {
+    const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
+    const w = loadWorker({ caches: cached });
+    for (const path of ["/", "/hosts", "/hosts/h1/agents/a1", "/workflow-runs/123", "/workflow-proposals"]) {
+      // Without preloadResponse (or static-routed browser), fetch does not intercept.
+      let answered = false;
+      w.on("fetch")({
+        request: { mode: "navigate", method: "GET", url: `https://intelligence.test${path}` },
+        preloadResponse: undefined,
+        respondWith: () => { answered = true; },
+        waitUntil: () => {},
+      });
+      expect(answered).toBe(false);
+
+      // With preloadResponse (fallback for browsers with navigationPreload but no addRoutes),
+      // fetch consumes preloadResponse instead of discarding it and causing a second request.
+      let fallbackAnswer: Promise<unknown> | undefined;
+      w.on("fetch")({
+        request: { mode: "navigate", method: "GET", url: `https://intelligence.test${path}` },
+        preloadResponse: Promise.resolve(`preloaded:${path}`),
+        respondWith: (p: Promise<unknown>) => { fallbackAnswer = p; },
+        waitUntil: () => {},
+      });
+      expect(await fallbackAnswer).toBe(`preloaded:${path}`);
+    }
+    expect(w.fetched).toEqual([]);
+  });
+
+  test("online /bots navigation resolves immediately without waiting for slow cache reads", async () => {
+    const liveRes = { status: 200, headers: { get: (k: string) => (k === "X-Intelligence-App" ? "1" : null) } };
+    const hanging = new Map<string, unknown>();
+    hanging.get = () => new Promise(() => {});
+    const w = loadWorker({ caches: hanging });
+    expect(await navigate(w, Promise.resolve(liveRes), "https://intelligence.test/bots")).toBe(liveRes);
   });
 
   test("other requests are left to the browser", () => {
@@ -144,9 +207,9 @@ describe("service worker navigations", () => {
     expect(res.body).toContain('id="bots-next"');
     expect(res.body).toContain("data-offline-shell");
 
-    // Non-bots routes still return 503 offline.
+    // Non-bots routes are not intercepted by the service worker at all.
     const hosts: any = await navigate(w, undefined, "https://intelligence.test/hosts");
-    expect(hosts.init.status).toBe(503);
+    expect(hosts).toBeUndefined();
 
     // Without cached assets (e.g. after sign-out), /bots falls back to 503.
     cached.clear();

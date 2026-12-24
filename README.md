@@ -341,8 +341,12 @@ The hierarchy is hosts > workspaces > agents:
   No path, query, header, cookie, token, body, IP or user agent is kept. Requests are queued without
   blocking and written in batches every second; past 10,000 queued between writes they are dropped
   (and logged), and on shutdown the queue is written after open requests finish. A page load row
-  (`pageload.js`, `POST /api/page-loads`, below) has the page's route pattern, navigation type, and
-  `ttfb_ms`, `dom_content_loaded_ms`, `load_ms` and `duration_ms`. An account reads its own rows,
+  (`pageload.js`, `POST /api/page-loads`, below) has the page's route pattern, navigation type,
+  `ttfb_ms`, `dom_content_loaded_ms`, `load_ms` and `duration_ms`, plus optional nullable TTFB
+  breakdown columns `worker_start_ms` (service worker boot/dispatch before `fetchStart`),
+  `connect_ms` (`requestStart - fetchStart`) and `server_wait_ms` (`responseStart - requestStart`);
+  the last two are also NULL when the browser reports no `requestStart` (0).
+  An account reads its own rows,
   and the requests no one was signed in for. Rows older than 30 days are pruned when the server
   starts and daily. For example, p50 and p95 per route over the last day:
   `SELECT route, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50,
@@ -351,8 +355,10 @@ The hierarchy is hosts > workspaces > agents:
   `duration_ms` runs from when the server got the request until its handler returned, so for a
   long-lived stream (`…/stream`) it is how long the stream stayed open, and for a download how long
   sending it took; a page's own time to first byte in the browser is `page_loads.ttfb_ms`, which
-  also counts the network and the service worker. The service worker turns on navigation preload,
-  so a page's request does not wait for the worker to start.
+  also counts the network and any service worker overhead. The service worker uses static routing
+  (`addRoutes`) so non-`/bots` navigations go straight to the network (1 request, bypassing the
+  worker), while `/bots` navigations turn on navigation preload (and browsers without static routing
+  consume `preloadResponse` rather than issuing a second request).
 - `push_subscriptions`: the account's devices that turned on Web Push notifications (`/account`),
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
@@ -7708,7 +7714,7 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (`?topic=<id>`) and `/api/comms/...`: Channels, its live stream and its writes (Bots, Channels, above).
 - `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
   "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the
-  detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box
+  detector's checks (a quote, from auction listings read at most 5 minutes ago, within the per-box spend cap, monthly budget headroom, the active-box
   limit, no other pending proposal) but needs no queue pressure, with no Web Push. `quote` overrides
   the account's saved defaults and the env's (`DEVBOXES_MIN_RAM_GIB` and the detector's RAM and
   CPUs, `DEVBOXES_MAX_HOURLY_USD`, `DEVBOXES_LOCATIONS`) for this proposal: whole numbers above 0, a
@@ -7969,9 +7975,11 @@ origin (another site's request is refused with 403), and those with a body must 
   posts it once to `POST /api/page-loads` (`fetch` with `keepalive`), with the page's path but not
   its query.
 - `POST /api/page-loads` with `{"path": "/workflow-runs/…", "navigationType": "navigate",
-  "ttfbMs": 12.5, "domContentLoadedMs": 80, "loadMs": 120, "durationMs": 121}`: stores the page
+  "ttfbMs": 12.5, "domContentLoadedMs": 80, "loadMs": 120, "durationMs": 121, "workerStartMs": 0,
+  "connectMs": 2, "serverWaitMs": 9.5}`: stores the page
   load in `page_loads` (204) under the route pattern that serves the path (`/workflow-runs/{id}`),
-  never the path itself. `navigationType` is `navigate`, `reload`, `back_forward` or `prerender`;
+  never the path itself. `workerStartMs`, `connectMs` and `serverWaitMs` are optional (older
+  browsers omit them and store NULL). `navigationType` is `navigate`, `reload`, `back_forward` or `prerender`;
   timings are milliseconds, 0 or more, clamped to ten minutes; 400 for anything else, an unknown
   field or a body over 8 KiB.
 - `POST /api/page-errors` with `{"message", "component", "version"}`: writes a page that failed to

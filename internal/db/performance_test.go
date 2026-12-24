@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -126,25 +127,28 @@ func TestAnAccountScanReadsTheAccountOnce(t *testing.T) {
 }
 
 // A lookup of one host's agent or workspace in the recorded views (live plus archived) reaches
-// workflow_run_agents as a condition on its own columns, so Postgres reads that host's (and
-// agent's or workspace's) captures alone. Before, the views built every column from the captured
-// JSON, so a filter on host or id rebuilt every capture first: production's agent pages read all
-// 6,246 captures, sorted on disk, for each (2026-12-01).
+// workflow_run_agents as a condition on its own leakproof columns (so it works under the account
+// RLS role as well as owner), reading only that host's and agent's or workspace's captures.
 func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	for q, want := range map[string][]string{
 		"EXPLAIN SELECT * FROM recorded_agents WHERE host = 'h' AND id = 'a'":                  {"agent_id = 'a'", "host = 'h'"},
-		"EXPLAIN SELECT * FROM recorded_workspaces WHERE host = 'h' AND id = 'w'":              {"(workspace ->> 'id'::text) = 'w'", "host = 'h'"},
+		"EXPLAIN SELECT * FROM recorded_workspaces WHERE host = 'h' AND id = 'w'":              {"workspace_id = 'w'", "host = 'h'"},
 		"EXPLAIN SELECT * FROM recorded_workspace_status WHERE host = 'h' AND id = 'w'":        {"host = 'h'"},
-		"EXPLAIN SELECT * FROM recorded_agents WHERE host = 'h' AND workspace_id = 'w'":        {"host = 'h'"},
-		"EXPLAIN SELECT count(*) FROM recorded_agents WHERE host = 'h' AND workspace_id = 'w'": {"host = 'h'"},
+		"EXPLAIN SELECT * FROM recorded_agents WHERE host = 'h' AND workspace_id = 'w'":        {"agent_workspace_id = 'w'", "host = 'h'"},
+		"EXPLAIN SELECT count(*) FROM recorded_agents WHERE host = 'h' AND workspace_id = 'w'": {"agent_workspace_id = 'w'", "host = 'h'"},
 	} {
 		plan := strings.Join(strings1(t, d.Owner, q), "\n")
 		var scans []string
 		lines := strings.Split(plan, "\n")
 		for i, l := range lines {
 			if !strings.Contains(l, "on workflow_run_agents") {
+				continue
+			}
+			// Skip the anti-join lookup for newer captures of the matched (host, agent_id);
+			// it is already driven by each outer matched row's (host, agent_id).
+			if strings.Contains(l, "newer") {
 				continue
 			}
 			scan := l
@@ -206,7 +210,21 @@ func TestRecordedViewsMatchTheirJSONDefinitions(t *testing.T) {
 			 '{"host":"h","id":"live-w","name":"Live","kind":"worktree","status":"running","directory":"/w/live"}', '2026-12-01T10:30:00Z', false),
 			('00000000-0000-4000-8000-000000000003', 'g', 'g-a',
 			 '{"host":"g","id":"g-a","workspace_id":"g-w","title":"Elsewhere","provider":"claude","status":"idle"}',
-			 '{"host":"g","id":"g-w","name":"G","kind":"directory","status":"done","directory":"/g"}', '2026-12-01T08:00:00Z', true)`,
+			 '{"host":"g","id":"g-w","name":"G","kind":"directory","status":"done","directory":"/g"}', '2026-12-01T08:00:00Z', true),
+			-- an agent captured in w1 earlier and moved to w2 later (must produce only 1 row, in w2)
+			('00000000-0000-4000-8000-000000000004', 'h', 'moved-a',
+			 '{"host":"h","id":"moved-a","workspace_id":"moved-w1","title":"Before move","provider":"codex","status":"idle","created_at":"2026-11-30T09:00:00Z"}',
+			 '{"host":"h","id":"moved-w1","name":"Moved W1","kind":"worktree","status":"done","directory":"/w/m1"}', '2026-12-01T09:00:00Z', true),
+			('00000000-0000-4000-8000-000000000005', 'h', 'moved-a',
+			 '{"host":"h","id":"moved-a","workspace_id":"moved-w2","title":"After move","provider":"claude","status":"idle","created_at":"2026-11-30T09:00:00Z"}',
+			 '{"host":"h","id":"moved-w2","name":"Moved W2","kind":"worktree","status":"done","directory":"/w/m2"}', '2026-12-01T11:00:00Z', true),
+			-- same captured_at tie: smaller run_id wins (matching ORDER BY captured_at DESC, run_id)
+			('00000000-0000-4000-8000-000000000006', 'h', 'tie-a',
+			 '{"host":"h","id":"tie-a","workspace_id":"tie-w1","title":"Smaller run_id wins","provider":"claude","status":"idle"}',
+			 '{"host":"h","id":"tie-w1","name":"Tie W1","kind":"worktree","status":"done","directory":"/w/t1"}', '2026-12-01T12:00:00Z', true),
+			('00000000-0000-4000-8000-000000000007', 'h', 'tie-a',
+			 '{"host":"h","id":"tie-a","workspace_id":"tie-w2","title":"Larger run_id loses","provider":"codex","status":"idle"}',
+			 '{"host":"h","id":"tie-w2","name":"Tie W2","kind":"worktree","status":"done","directory":"/w/t2"}', '2026-12-01T12:00:00Z', true)`,
 	} {
 		if _, err := conn.Exec(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -241,6 +259,27 @@ func TestRecordedViewsMatchTheirJSONDefinitions(t *testing.T) {
 		if !strings.Contains(got, "old-") || !strings.Contains(got, `"g"`) {
 			t.Errorf("%s lacks the archived captures: %s", view, got)
 		}
+	}
+
+	// Moved agent must appear once (in moved-w2 only), recorded_workspace_status must count it
+	// only in moved-w2, and scalar subqueries by (host, id) must return a single row.
+	var movedCount int
+	var movedWS, movedProvider string
+	if err := conn.QueryRow(ctx, `SELECT count(*), min(workspace_id), (SELECT provider FROM recorded_agents WHERE host = 'h' AND id = 'moved-a')
+		FROM recorded_agents WHERE host = 'h' AND id = 'moved-a'`).Scan(&movedCount, &movedWS, &movedProvider); err != nil {
+		t.Fatalf("moved-a lookup failed (duplicate rows?): %v", err)
+	}
+	if movedCount != 1 || movedWS != "moved-w2" || movedProvider != "claude" {
+		t.Errorf("moved-a = count %d ws %q provider %q, want 1, moved-w2, claude", movedCount, movedWS, movedProvider)
+	}
+	var w1Count, w2Count int
+	if err := conn.QueryRow(ctx, `SELECT
+		(SELECT agents FROM recorded_workspace_status WHERE host = 'h' AND id = 'moved-w1'),
+		(SELECT agents FROM recorded_workspace_status WHERE host = 'h' AND id = 'moved-w2')`).Scan(&w1Count, &w2Count); err != nil {
+		t.Fatal(err)
+	}
+	if w1Count != 0 || w2Count != 1 {
+		t.Errorf("recorded_workspace_status agent counts for moved-w1/moved-w2 = %d/%d, want 0/1", w1Count, w2Count)
 	}
 }
 
@@ -290,6 +329,169 @@ func TestMessageSendersAreLookedUpByIndex(t *testing.T) {
 			}
 			if name != "bot_status" && strings.Contains(plan, "Seq Scan on "+table) { // bot_status counts a bot's turns too
 				t.Errorf("%s: all of %s is read:\n%s", name, table, plan)
+			}
+		}
+	}
+}
+
+// host_current looks up each host's newest minute by index via LATERAL rather than scanning and
+// sorting every historical row of host_minutes.
+func TestHostCurrentUsesPerHostIndexLookup(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, ann, _ := twoAccounts(t, d)
+	if _, err := d.Owner.Exec(ctx, `
+		INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES
+			('ann-h1', 1, 'k1', now()),
+			('ann-h2', 1, 'k2', now()),
+			('ann-archived', 1, 'k3', now()),
+			('ann-laptop', 1, 'k4', now()),
+			('ann-empty', 1, 'k5', now()),
+			('bob-h1', 2, 'k6', now());
+		INSERT INTO hosts (name, last_seen, stream_id, online_since, intermittent, archived_at) VALUES
+			('ann-h1', now(), gen_random_uuid(), now() - interval '10 minutes', false, NULL),
+			('ann-h2', now(), gen_random_uuid(), now() - interval '10 minutes', false, NULL),
+			('ann-archived', now(), gen_random_uuid(), now() - interval '10 minutes', false, now() - interval '1 hour'),
+			('ann-laptop', now(), NULL, NULL, true, NULL),
+			('ann-empty', now(), gen_random_uuid(), now() - interval '10 minutes', false, NULL),
+			('bob-h1', now(), gen_random_uuid(), now() - interval '10 minutes', false, NULL);
+		INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, cpu_steal_avg_pct, load1, mem_total, mem_available_min, disk_total, disk_available_min)
+			SELECT h, date_trunc('minute', now()) - (n || ' minutes')::interval, 12, 8, 25.0, 5.0, 2.0, 16000, 8000, 100000, 40000
+			FROM unnest(ARRAY['ann-h1', 'ann-h2', 'ann-archived', 'ann-laptop', 'bob-h1']) h, generate_series(1, 600) n;
+		ANALYZE hosts, host_keys, host_minutes`); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, q := range map[string]string{
+		"all hosts": `SELECT * FROM host_current`,
+		"one host":  `SELECT * FROM host_current WHERE host = 'ann-h1'`,
+	} {
+		for role, pool := range map[string]*pgxpool.Pool{"owner": d.Owner, "account": ann} {
+			plan := strings.Join(strings1(t, pool, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "+q), "\n")
+			if strings.Contains(plan, "Seq Scan on host_minutes") {
+				t.Errorf("%s (%s): host_current seq-scanned host_minutes:\n%s", name, role, plan)
+			}
+			if strings.Contains(plan, "Sort") {
+				t.Errorf("%s (%s): host_current sorted host_minutes:\n%s", name, role, plan)
+			}
+			if !strings.Contains(plan, "host_minutes_pkey") {
+				t.Errorf("%s (%s): host_current did not use host_minutes_pkey:\n%s", name, role, plan)
+			}
+		}
+	}
+
+	// Row equality against the reference DISTINCT ON + host_status definition, including archived,
+	// intermittent, and hosts with no minutes.
+	const reference = `
+		SELECT c.host, c.minute, c.samples, c.cpus, c.cpu_avg_pct, c.cpu_max_pct,
+		       c.load1, c.load5, c.load15,
+		       c.mem_total, c.mem_available_min, c.swap_total, c.swap_used_max,
+		       c.disk_total, c.disk_available_min,
+		       c.psi_cpu_some, c.psi_mem_some, c.psi_mem_full, c.psi_io_some, c.psi_io_full,
+		       c.oom_kills, c.paseo_mem_max, c.paseo_mem_peak, c.paseo_oom_kills,
+		       c.disk_read_bps, c.disk_write_bps, c.disk_iops,
+		       c.disk_read_bps_max, c.disk_write_bps_max, c.disk_busy_avg_pct, c.disk_busy_max_pct,
+		       c.mem_used_frac, c.disk_used_frac, c.fresh, c.load1_per_cpu,
+		       coalesce(s.intermittent, false) AS intermittent,
+		       coalesce(s.available, false) AS available,
+		       coalesce(s.availability, 'offline') AS availability,
+		       c.cpu_steal_avg_pct,
+		       c.cpu_steal_max_pct,
+		       CASE WHEN c.cpu_avg_pct IS NOT NULL AND c.cpu_steal_avg_pct IS NOT NULL
+		            THEN greatest(c.cpu_avg_pct - c.cpu_steal_avg_pct, 0) END AS cpu_exec_avg_pct
+		FROM (
+		    SELECT DISTINCT ON (host) h.*,
+		           CASE WHEN mem_total > 0 THEN 1 - mem_available_min::double precision / mem_total END AS mem_used_frac,
+		           CASE WHEN disk_total > 0 THEN 1 - disk_available_min::double precision / disk_total END AS disk_used_frac,
+		           minute > now() - interval '3 minutes' AS fresh,
+		           CASE WHEN cpus > 0 THEN load1::double precision / cpus END AS load1_per_cpu
+		    FROM host_minutes h
+		    ORDER BY host, minute DESC
+		) c
+		LEFT JOIN host_status s ON s.name = c.host`
+	var got, want string
+	if err := ann.QueryRow(ctx, `SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY v.host), '[]')::text FROM host_current v`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if err := ann.QueryRow(ctx, `SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY v.host), '[]')::text FROM (`+reference+`) v`).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("host_current mismatch:\n got %s\nwant %s", got, want)
+	}
+	if strings.Contains(got, `"ann-empty"`) || strings.Contains(got, `"bob-h1"`) {
+		t.Errorf("host_current included empty or other-account host: %s", got)
+	}
+	if !strings.Contains(got, `"availability": "archived"`) || !strings.Contains(got, `"availability": "away"`) {
+		t.Errorf("host_current missing archived or away availability: %s", got)
+	}
+}
+
+// Looking up one workspace's recorded agents or status pushes (host, workspace_id) into
+// workflow_run_agents via leakproof text columns and indexes under the account RLS role (the pool
+// that serves the agent page), with no Seq Scan or sort over all captures.
+func TestRecordedAgentsWorkspaceLookupUsesIndexScan(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, ann, _ := twoAccounts(t, d)
+	if _, err := d.Owner.Exec(ctx, `
+		INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES
+			('h1', 1, 'k-h1', now()),
+			('h2', 1, 'k-h2', now()),
+			('b1', 2, 'k-b1', now());
+		INSERT INTO hosts (name, last_seen) VALUES ('h1', now()), ('h2', now()), ('b1', now());
+		INSERT INTO workflows (id, account_id, name, version, created_at, updated_at) VALUES
+			('00000000-0000-4000-8000-0000000000a1', 1, 'Ann Flow', 1, now(), now()),
+			('00000000-0000-4000-8000-0000000000b1', 2, 'Bob Flow', 1, now(), now());
+		INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES
+			('00000000-0000-4000-8000-0000000000a1', 1, 1, '{}'::jsonb, now()),
+			('00000000-0000-4000-8000-0000000000b1', 1, 2, '{}'::jsonb, now());
+		INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
+			SELECT ('00000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+			       CASE WHEN n % 3 = 0 THEN 2 ELSE 1 END,
+			       CASE WHEN n % 3 = 0 THEN '00000000-0000-4000-8000-0000000000b1'::uuid ELSE '00000000-0000-4000-8000-0000000000a1'::uuid END,
+			       1,
+			       CASE WHEN n % 3 = 0 THEN 'b1' WHEN n % 2 = 0 THEN 'h1' ELSE 'h2' END,
+			       'Run ' || n, 'task', 'succeeded', now(), now()
+			FROM generate_series(1, 3000) n;
+		INSERT INTO workflow_run_agents (run_id, host, agent_id, agent, workspace, captured_at, archived)
+			SELECT ('00000000-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid,
+			       CASE WHEN n % 3 = 0 THEN 'b1' WHEN n % 2 = 0 THEN 'h1' ELSE 'h2' END,
+			       'ag-' || n,
+			       jsonb_build_object('host', CASE WHEN n % 3 = 0 THEN 'b1' WHEN n % 2 = 0 THEN 'h1' ELSE 'h2' END, 'id', 'ag-' || n, 'workspace_id', 'ws-' || (n % 300), 'title', 'Agent ' || n, 'provider', 'claude', 'status', 'idle'),
+			       jsonb_build_object('host', CASE WHEN n % 3 = 0 THEN 'b1' WHEN n % 2 = 0 THEN 'h1' ELSE 'h2' END, 'id', 'ws-' || (n % 300), 'name', 'WS ' || (n % 300), 'kind', 'worktree', 'status', 'done', 'directory', '/w/' || (n % 300)),
+			       now() - (n || ' seconds')::interval,
+			       true
+			FROM generate_series(1, 3000) n;
+		ANALYZE hosts, host_keys, workspaces, agents, workflow_runs, workflow_run_agents`); err != nil {
+		t.Fatal(err)
+	}
+	var bypass bool
+	if err := ann.QueryRow(ctx, `SELECT rolsuper OR rolbypassrls OR pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = 'workflow_run_agents'::regclass), 'MEMBER')
+		FROM pg_roles WHERE rolname = current_user`).Scan(&bypass); err != nil || bypass {
+		t.Fatalf("account role skips row-level security (%v)", err)
+	}
+
+	for name, q := range map[string]string{
+		"recorded_agents by id":        `SELECT * FROM recorded_agents WHERE host = 'h1' AND id = 'ag-2'`,
+		"recorded_agents by workspace": `SELECT * FROM recorded_agents WHERE host = 'h1' AND workspace_id = 'ws-2'`,
+		"recorded_workspace_status":    `SELECT * FROM recorded_workspace_status WHERE host = 'h1' AND id = 'ws-2'`,
+	} {
+		for role, pool := range map[string]*pgxpool.Pool{"owner": d.Owner, "account": ann} {
+			plan := strings.Join(strings1(t, pool, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "+q), "\n")
+			if strings.Contains(plan, "Seq Scan on workflow_run_agents") {
+				t.Errorf("%s (%s): seq-scanned workflow_run_agents:\n%s", name, role, plan)
+			}
+			if !strings.Contains(plan, "Index Scan") && !strings.Contains(plan, "Bitmap Index Scan") && !strings.Contains(plan, "Index Only Scan") {
+				t.Errorf("%s (%s): did not use an index scan on workflow_run_agents:\n%s", name, role, plan)
+			}
+			if name == "recorded_agents by workspace" || name == "recorded_workspace_status" {
+				if !strings.Contains(plan, "agent_workspace_id = 'ws-2'") {
+					t.Errorf("%s (%s): did not push down agent_workspace_id into workflow_run_agents:\n%s", name, role, plan)
+				}
+			}
+			if name == "recorded_workspace_status" && !strings.Contains(plan, "workspace_id = 'ws-2'") {
+				t.Errorf("%s (%s): did not push down workspace_id into workflow_run_agents:\n%s", name, role, plan)
 			}
 		}
 	}

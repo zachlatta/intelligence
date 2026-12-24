@@ -25,7 +25,7 @@ func CaptureWorkflowAgents(ctx context.Context, tx pgx.Tx, host, runID string, a
   SELECT c.id AS run_id, a.host, a.id, a.parent_id, a.workspace_id
   FROM candidates c JOIN agents a ON a.host=c.host
   UNION ALL
-  SELECT h.run_id,h.host,h.agent_id,h.agent->>'parent_id',h.agent->>'workspace_id'
+  SELECT h.run_id,h.host,h.agent_id,h.agent->>'parent_id',h.agent_workspace_id
   FROM candidates c JOIN workflow_run_agents h ON h.run_id=c.id
   WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.host=h.host AND a.id=h.agent_id)
  ), tree AS (

@@ -30,6 +30,9 @@ func TestRecordHostStoresMinutesAgentsKillsAndTheProbe(t *testing.T) {
 	t.Parallel()
 	r := New(dbtestOwner(t))
 	now := time.Now().UTC().Truncate(time.Minute)
+	if err := r.Attach(ctx, "host-1", streamA, now); err != nil {
+		t.Fatal(err)
+	}
 	rep := hostReport(now.Add(-time.Minute))
 	rep.OOMs = []probe.OOM{{Seq: 1, At: now.Add(-30 * time.Second), PID: 77, Comm: "node", AgentID: "a1", AnonRSS: 9 << 30}}
 	if err := r.RecordHost(ctx, "host-1", rep, now); err != nil {
@@ -113,6 +116,9 @@ func TestRecordHostStoresDiskIOLoadAndFilesystems(t *testing.T) {
 	t.Parallel()
 	r := New(dbtestOwner(t))
 	now := time.Now().UTC().Truncate(time.Minute)
+	if err := r.Attach(ctx, "host-1", streamA, now); err != nil {
+		t.Fatal(err)
+	}
 	first := hostReport(now.Add(-2 * time.Minute))
 	m := &first.Minutes[0]
 	m.Load5, m.Load15 = 2, 1
@@ -166,5 +172,30 @@ func TestRecordHostStoresDiskIOLoadAndFilesystems(t *testing.T) {
 	}
 	if loadPerCPU != 0.125 || busyMax != 90 || readBytes != 60*(10<<20) || usedFrac != 0.7 {
 		t.Errorf("sql: load per CPU %v, busiest %v, read %v, used %v", loadPerCPU, busyMax, readBytes, usedFrac)
+	}
+}
+
+// A late host frame arriving after the hosts row was deleted (for example by failProvision or
+// Forget before the open stream notices) must not recreate the hosts row or show up in host_current.
+func TestRecordHostDoesNotRecreateDeletedHost(t *testing.T) {
+	t.Parallel()
+	r := New(dbtestOwner(t))
+	now := time.Now().UTC().Truncate(time.Minute)
+	if err := r.Attach(ctx, "host-1", streamA, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.p.Exec(ctx, `DELETE FROM hosts WHERE name = 'host-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RecordHost(ctx, "host-1", hostReport(now.Add(-time.Minute)), now); err != nil {
+		t.Fatal(err)
+	}
+	var hostsCount, currentCount int
+	if err := r.p.QueryRow(ctx, `SELECT (SELECT count(*) FROM hosts WHERE name = 'host-1'),
+		(SELECT count(*) FROM host_current WHERE host = 'host-1')`).Scan(&hostsCount, &currentCount); err != nil {
+		t.Fatal(err)
+	}
+	if hostsCount != 0 || currentCount != 0 {
+		t.Fatalf("after deleting hosts row and receiving a frame: hosts=%d host_current=%d, want 0/0", hostsCount, currentCount)
 	}
 }

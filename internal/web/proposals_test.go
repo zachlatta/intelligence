@@ -308,3 +308,102 @@ func TestProposalStaleWithdrawReject(t *testing.T) {
 		t.Fatalf("effective status: %d %+v", code, result)
 	}
 }
+
+func TestProposalsPageMatchesFullViewWithoutLoadingStateBlobs(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	hdr := map[string]string{"Authorization": "Bearer " + key}
+	propose := func(body string) string {
+		t.Helper()
+		r := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", body, hdr)
+		if r.Code != http.StatusCreated {
+			t.Fatalf("propose: %d %s", r.Code, r.Body)
+		}
+		var p struct{ ID string }
+		if err := json.Unmarshal(r.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p.ID
+	}
+
+	wfID := createWorkflow(t, h, workflow.Starting)
+	// 1. Pending workflow create
+	propose(`{"operation":"create","summary":"Add release workflow","workflow":` + wfBody(t, "Release", workflow.Starting) + `}`)
+	// 2. Applied workflow update (has BaseVersion and ResultVersion)
+	appliedUpd := propose(`{"operation":"update","workflowId":"` + wfID + `","baseVersion":1,"summary":"Update prompt","workflow":` + wfBody(t, "Updated flow", workflow.Starting) + `}`)
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+appliedUpd+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("approve update: %d %s", r.Code, r.Body)
+	}
+	// 3. Undone workflow update (has UndoState ResultVersion overriding AppliedState)
+	undoneUpd := propose(`{"operation":"update","workflowId":"` + wfID + `","baseVersion":2,"summary":"Second update","workflow":` + wfBody(t, "Reverted flow", workflow.Starting) + `}`)
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+undoneUpd+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("approve second update: %d %s", r.Code, r.Body)
+	}
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+undoneUpd+"/undo", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("undo second update: %d %s", r.Code, r.Body)
+	}
+	// 4. Approved workflow run (has StartedRunID) and a pending workflow run depending on it
+	approvedRunProp := propose(`{"operation":"run","workflowId":"` + wfID + `","summary":"Run migration","input":"Do the work"}`)
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+approvedRunProp+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("approve run: %d %s", r.Code, r.Body)
+	}
+	propose(`{"operation":"run","workflowId":"` + wfID + `","summary":"Follow-up task","input":"After first","dependsOn":["` + approvedRunProp + `"]}`)
+	// 5. Pending bot create proposal
+	propose(`{"operation":"bot_create","summary":"Create helper bot","bot":{"slug":"helper-bot","name":"Helper Bot","role":"Helps out","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-4-5","host":"host-1","repo":"/w/app","runtime":"paseo"}}`)
+
+	v := viewer{pool: d.Owner}
+	for _, wid := range []string{"", wfID} {
+		full, err := readProposalViews(t.Context(), v, "", wid)
+		if err != nil {
+			t.Fatalf("readProposalViews(%q): %v", wid, err)
+		}
+		light, err := readProposalListViews(t.Context(), v, wid)
+		if err != nil {
+			t.Fatalf("readProposalListViews(%q): %v", wid, err)
+		}
+		if len(light) != len(full) || len(light) == 0 {
+			t.Fatalf("wid=%q: len(light)=%d len(full)=%d", wid, len(light), len(full))
+		}
+		for i, p := range light {
+			if p.BeforeState != nil || p.AfterState != nil || p.AppliedState != nil || p.UndoState != nil ||
+				p.BeforeBot != nil || p.AfterBot != nil || p.AppliedBot != nil || p.UndoBot != nil ||
+				p.RawBefore != "" || p.RawAfter != "" || len(p.Changes) != 0 || p.Input != "" || len(p.SecretSlots) != 0 {
+				t.Errorf("light[%d] (%s) loaded heavy detail fields: before=%v after=%v applied=%v undo=%v bot=%v/%v raw=%d/%d changes=%d input=%d slots=%d",
+					i, p.ID, p.BeforeState != nil, p.AfterState != nil, p.AppliedState != nil, p.UndoState != nil,
+					p.BeforeBot != nil, p.AfterBot != nil, len(p.RawBefore), len(p.RawAfter), len(p.Changes), len(p.Input), len(p.SecretSlots))
+			}
+		}
+		ids := make([]string, len(full))
+		for i := range full {
+			ids[i] = full[i].ID
+		}
+		up, down, err := readProposalDependencyCounts(t.Context(), v.pool, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range full {
+			full[i].Dependencies, full[i].Dependents = up[full[i].ID], down[full[i].ID]
+			light[i].Dependencies, light[i].Dependents = up[light[i].ID], down[light[i].ID]
+		}
+		var fullBuf, lightBuf strings.Builder
+		if err := proposalTmpl.ExecuteTemplate(&fullBuf, "proposals", full); err != nil {
+			t.Fatal(err)
+		}
+		if err := proposalTmpl.ExecuteTemplate(&lightBuf, "proposals", light); err != nil {
+			t.Fatal(err)
+		}
+		if lightBuf.String() != fullBuf.String() {
+			t.Fatalf("wid=%q: /workflow-proposals HTML diverged from full proposal views", wid)
+		}
+		path := "/workflow-proposals"
+		if wid != "" {
+			path += "?workflow=" + wid
+		}
+		rec := get(t, h, path, nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != fullBuf.String() {
+			t.Fatalf("GET %s: code=%d html mismatch=%v", path, rec.Code, rec.Body.String() != fullBuf.String())
+		}
+	}
+}

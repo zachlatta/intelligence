@@ -46,6 +46,9 @@ export interface PageLoadReport {
   domContentLoadedMs: number;
   loadMs: number;
   durationMs: number;
+  workerStartMs?: number | null;
+  connectMs?: number | null;
+  serverWaitMs?: number | null;
 }
 
 export interface ResolveLoginIncidentRequest {

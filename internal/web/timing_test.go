@@ -107,7 +107,8 @@ func TestRequestTimingIsReadableBySQL(t *testing.T) {
 }
 
 // A page's own load timing is stored with the route pattern of the page, not its path, and is
-// readable by its account through the SQL API.
+// readable by its account through the SQL API. Older payloads without the TTFB breakdown columns
+// remain valid (stored as NULL) and ttfb_ms is unchanged.
 func TestPageLoadBeacon(t *testing.T) {
 	t.Parallel()
 	h, _ := timedServer(t)
@@ -115,16 +116,25 @@ func TestPageLoadBeacon(t *testing.T) {
 	if res := call(t, h, http.MethodPost, "/api/page-loads", body, sameOriginFetch); res.Code != http.StatusNoContent {
 		t.Fatalf("beacon: %d %s", res.Code, res.Body)
 	}
-	// a value past the bound is clamped, not refused
-	big := `{"path":"/","navigationType":"reload","ttfbMs":1,"domContentLoadedMs":2,"loadMs":3,"durationMs":99999999}`
-	if res := call(t, h, http.MethodPost, "/api/page-loads", big, sameOriginFetch); res.Code != http.StatusNoContent {
-		t.Fatalf("big beacon: %d %s", res.Code, res.Body)
+	// new payload with diagnostic breakdown fields, including values past the bound clamped
+	detailed := `{"path":"/","navigationType":"reload","ttfbMs":45.5,"domContentLoadedMs":80,"loadMs":120,"durationMs":99999999,"workerStartMs":10.25,"connectMs":5.5,"serverWaitMs":99999999}`
+	if res := call(t, h, http.MethodPost, "/api/page-loads", detailed, sameOriginFetch); res.Code != http.StatusNoContent {
+		t.Fatalf("detailed beacon: %d %s", res.Code, res.Body)
 	}
-	res := call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms FROM page_loads ORDER BY id"}`, sameOriginFetch)
+	// explicit JSON nulls (sent when requestStart is 0) store SQL NULL without changing ttfb_ms
+	noReqStart := `{"path":"/hosts","navigationType":"navigate","ttfbMs":42.5,"domContentLoadedMs":90,"loadMs":130,"durationMs":131,"workerStartMs":0,"connectMs":null,"serverWaitMs":null}`
+	if res := call(t, h, http.MethodPost, "/api/page-loads", noReqStart, sameOriginFetch); res.Code != http.StatusNoContent {
+		t.Fatalf("null breakdown beacon: %d %s", res.Code, res.Body)
+	}
+	res := call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms, worker_start_ms, connect_ms, server_wait_ms FROM page_loads ORDER BY id"}`, sameOriginFetch)
 	if res.Code != http.StatusOK {
 		t.Fatalf("SQL: %d %s", res.Code, res.Body)
 	}
-	for _, want := range []string{`["/workflow-runs/{id}","navigate",12.5,80,120,121.25]`, `["/{$}","reload",1,2,3,600000]`} {
+	for _, want := range []string{
+		`["/workflow-runs/{id}","navigate",12.5,80,120,121.25,null,null,null]`,
+		`["/{$}","reload",45.5,80,120,600000,10.25,5.5,600000]`,
+		`["/hosts","navigate",42.5,90,130,131,0,null,null]`,
+	} {
 		if !strings.Contains(res.Body.String(), want) {
 			t.Errorf("SQL result lacks %s: %s", want, res.Body)
 		}
@@ -155,6 +165,9 @@ func TestPageLoadBeaconRefuses(t *testing.T) {
 		{"signed out", anon(h), good, sameOriginFetch, http.StatusUnauthorized},
 		{"cross-site", h, good, map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
 		{"negative", h, strings.Replace(good, `"ttfbMs":1`, `"ttfbMs":-1`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"negative workerStartMs", h, strings.Replace(good, `}`, `,"workerStartMs":-0.1}`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"negative connectMs", h, strings.Replace(good, `}`, `,"connectMs":-1}`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"negative serverWaitMs", h, strings.Replace(good, `}`, `,"serverWaitMs":-2}`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"no path", h, strings.Replace(good, `"path":"/"`, `"path":"https://elsewhere/"`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"bad navigation type", h, strings.Replace(good, `"navigate"`, `"teleport"`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"unknown field", h, strings.Replace(good, `{`, `{"userAgent":"x",`, 1), sameOriginFetch, http.StatusBadRequest},

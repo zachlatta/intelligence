@@ -81,39 +81,60 @@ function isBotsURL(url) {
 
 function navigateBotsWithFallback(event, ev) {
   const network = Promise.resolve(ev.preloadResponse).then((preloaded) => preloaded || fetch(event.request));
-  if (typeof caches === "undefined" || !isBotsURL(ev.request.url)) {
+  if (typeof caches === "undefined") {
     return network.catch(plainOfflineResponse);
   }
-  return Promise.all([caches.match("/bots_next.js"), caches.match("/__offline_has_copy")])
-    .then(([shellHit, copyHit]) => {
-      if (!shellHit) return network.catch(plainOfflineResponse);
-      // Only race against the 4 s timeout when a saved offline copy actually exists on device;
-      // without one, a slow (>4 s) working server must finish loading the live app.
-      if (!copyHit) {
-        return network.then(
-          (res) => (isProxyFailure(res) ? offlineShellResponse() : res),
-          () => offlineShellResponse()
-        );
+  return new Promise((resolve) => {
+    let settled = false;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(res);
+    };
+    const cacheCheck = Promise.all([caches.match("/bots_next.js"), caches.match("/__offline_has_copy")]).catch(() => [undefined, undefined]);
+    // Only race against the 4 s timeout when a saved offline copy actually exists on device;
+    // without one, a slow (>4 s) working server must finish loading the live app.
+    cacheCheck.then(([shellHit, copyHit]) => {
+      if (!settled && shellHit && copyHit) {
+        timer = setTimeout(() => finish(offlineShellResponse()), OFFLINE_NAV_TIMEOUT_MS);
       }
-      return new Promise((resolve) => {
-        let settled = false;
-        const finish = (res) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(res);
-        };
-        const timer = setTimeout(() => finish(offlineShellResponse()), OFFLINE_NAV_TIMEOUT_MS);
-        network.then(
-          (res) => finish(isProxyFailure(res) ? offlineShellResponse() : res),
-          () => finish(offlineShellResponse())
-        );
-      });
-    })
-    .catch(() => network.catch(plainOfflineResponse));
+    });
+    // Resolve healthy online responses immediately without waiting for CacheStorage reads.
+    network.then(
+      (res) => {
+        if (!isProxyFailure(res)) {
+          finish(res);
+          return;
+        }
+        cacheCheck.then(([shellHit]) => finish(shellHit ? offlineShellResponse() : res));
+      },
+      () => {
+        cacheCheck.then(([shellHit]) => finish(shellHit ? offlineShellResponse() : plainOfflineResponse()));
+      }
+    );
+  });
 }
 
-self.addEventListener("install", () => {
+self.addEventListener("install", (event) => {
+  const ev = /** @type {any} */ (event);
+  if (typeof ev.addRoutes === "function") {
+    // Route /bots navigations to fetch-event and send all other navigations directly to network so
+    // non-/bots pages bypass the worker completely (1 request, no discarded navigationPreload).
+    ev.waitUntil(
+      Promise.resolve()
+        .then(() =>
+          ev.addRoutes([
+            { condition: { requestMode: "navigate", urlPattern: { pathname: "/bots" } }, source: "fetch-event" },
+            { condition: { requestMode: "navigate", urlPattern: { pathname: "/bots/*" } }, source: "fetch-event" },
+            { condition: { requestMode: "navigate" }, source: "network" },
+          ])
+        )
+        .catch(() => {})
+    );
+  }
   self.skipWaiting();
 });
 
@@ -128,7 +149,15 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const ev = /** @type {any} */ (event);
   if (event.request.mode === "navigate") {
-    event.respondWith(navigateBotsWithFallback(event, ev));
+    if (isBotsURL(ev.request.url)) {
+      event.respondWith(navigateBotsWithFallback(event, ev));
+      return;
+    }
+    // Fallback for browsers with navigationPreload but without static routing (addRoutes):
+    // consume preloadResponse instead of discarding it and issuing a second server request.
+    if (ev.preloadResponse) {
+      ev.respondWith(Promise.resolve(ev.preloadResponse).then((preloaded) => preloaded || fetch(ev.request)));
+    }
     return;
   }
   if (ev.request.method === "GET" && typeof caches !== "undefined") {
