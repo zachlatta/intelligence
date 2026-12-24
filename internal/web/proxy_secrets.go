@@ -14,10 +14,11 @@ import (
 // Proxy secrets (README "Secret broker", Proxy secrets from the account page): the owner's path
 // for a static Vaultwarden proxy secret. The page reads everything through /api/sql
 // (proxy_secret_policy, proxy_secret_workflow_access, proxy_secret_repo_access,
-// repository_secret_requests) and changes it through the JSON routes below, each a signed-in browser session's only (a.write): a host key, an API key, a signed link,
-// an agent or a delegate cannot reach them. They never take or answer a value, a note, a login or a
-// free-form header, never ask Vaultwarden anything, and leave /api/secret-catalog and
-// /api/secret-grants exactly as API clients use them.
+// repository_secret_requests) and changes it through the JSON routes below, each a signed-in browser
+// session's only (a.write): a host key, an API key, a signed link, an agent or a delegate cannot
+// reach them. They never take or answer a value, a note, a login or a free-form header, never ask
+// Vaultwarden anything, and leave /api/secret-catalog and /api/secret-grants exactly as API clients
+// use them.
 
 //go:embed proxy_secrets.html
 var proxySecretsHTML string

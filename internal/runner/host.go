@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
 	"github.com/zachlatta/intelligence/internal/signoff"
@@ -912,19 +913,15 @@ func (r *run) hasCheckout() bool {
 	return isCheckout(filepath.Join(r.dir, "work", name))
 }
 
-// secretsRoute is the gateway route to every proxy secret granted to the run
-// (gatewayauth.RouteSecrets).
-const secretsRoute = "secrets"
-
 // routes are the gateway routes of the run's own token: its workflow's, and the secrets route when
 // its repository's environment asks for secrets. The route opens nothing by itself: the secret
 // broker delivers only what the run asked for and the owner granted.
 func (r *run) routes() []string {
 	e := r.environment()
-	if e == nil || len(e.Secrets) == 0 || slices.Contains(r.st.Routes, secretsRoute) {
+	if e == nil || len(e.Secrets) == 0 || slices.Contains(r.st.Routes, gatewayauth.RouteSecrets) {
 		return r.st.Routes
 	}
-	return append(slices.Clone(r.st.Routes), secretsRoute)
+	return append(slices.Clone(r.st.Routes), gatewayauth.RouteSecrets)
 }
 
 // renewGateway derives a new gateway token from the run's credential and writes it to io: the

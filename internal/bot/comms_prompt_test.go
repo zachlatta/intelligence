@@ -55,9 +55,9 @@ func promptCases() map[string]PromptInput {
 
 // promptsBeforeChannels are the SHA-256 of each case's system and turn prompts, recorded by this test on
 // a server without Channels, never on this one: main at 6f6c9556 with About you (owner_profile.go) and the rules on
-// replies to the owner (ownerReplyRules, and bot notify's --reason) added, then what "Set up <repo>" means (TestPromptSaysHowToSetUpARepository).
-// legacy_prompt has none of those, and its
-// hash is still that of main at 5b506024.
+// replies to the owner (ownerReplyRules, and bot notify's --reason) added, then what "Set up <repo>" means
+// (TestPromptSaysHowToSetUpARepository). legacy_prompt has none of those, and its hash is still that of main
+// at 5b506024.
 var promptsBeforeChannels = map[string]string{
 	"chat":                        "23e0df209de7683a12ed932acbd2da02051bd10663a70517235d074ede2bf5ff",
 	"container":                   "70d2b989e1c2a2eaa9e843b85d7a98efcbc7930660fce336c7891cf417c10679",

@@ -15,13 +15,10 @@ type GitHubAccess interface {
 	GitHubAccess(ctx context.Context, account int64, repo string) (secretbroker.GitHubAccess, error)
 }
 
-// githubInstallationsPage is GitHub's list of App installations, for a server with no App to ask.
-const githubInstallationsPage = "https://github.com/settings/installations"
-
 // repositoryAccess is whether account's GitHub App reaches repo (github.com/<owner>/<repo>).
 func (a *app) repositoryAccess(ctx context.Context, account int64, repo string) (secretbroker.GitHubAccess, error) {
 	if a.cfg.GitHubAccess == nil {
-		return secretbroker.GitHubAccess{Repo: repo, Status: secretbroker.GitHubUnconfigured, SettingsURL: githubInstallationsPage,
+		return secretbroker.GitHubAccess{Repo: repo, Status: secretbroker.GitHubUnconfigured, SettingsURL: secretbroker.GitHubInstallationsPage,
 			Reason: "This server has no secret broker (BROKER_SOCKET is unset), so it has no GitHub App."}, nil
 	}
 	return a.cfg.GitHubAccess.GitHubAccess(ctx, account, repo)

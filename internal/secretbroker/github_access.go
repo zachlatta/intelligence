@@ -31,19 +31,19 @@ type GitHubAccess struct {
 	SettingsURL string `json:"settings_url"`
 }
 
-// githubInstallations is GitHub's own list of a person's App installations: the link when the App
+// GitHubInstallationsPage is GitHub's own list of a person's App installations: the link when the App
 // cannot name a closer page.
-const githubInstallations = "https://github.com/settings/installations"
+const GitHubInstallationsPage = "https://github.com/settings/installations"
 
 // githubAccessTimeout bounds the whole check: a run's start waits on it.
 const githubAccessTimeout = 10 * time.Second
 
-// githubPage is raw when it is a page of github.com, else githubInstallations: the link is shown to
+// githubPage is raw when it is a page of github.com, else GitHubInstallationsPage: the link is shown to
 // be clicked.
 func githubPage(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil {
-		return githubInstallations
+		return GitHubInstallationsPage
 	}
 	return u.String()
 }
@@ -64,7 +64,7 @@ func (b *Broker) GitHubAccess(ctx context.Context, account int64, repo string) (
 		return GitHubAccess{}, ErrBadRequest
 	}
 	unconfigured := func(why string) (GitHubAccess, error) {
-		return GitHubAccess{Repo: repo, Status: GitHubUnconfigured, Reason: why, SettingsURL: githubInstallations}, nil
+		return GitHubAccess{Repo: repo, Status: GitHubUnconfigured, Reason: why, SettingsURL: GitHubInstallationsPage}, nil
 	}
 	if b.GitHub == nil {
 		return unconfigured("The secret broker has no GitHub App (BROKER_GITHUB_APP_ID is unset).")
@@ -128,13 +128,13 @@ func (a *GitHubApp) missingAccess(ctx context.Context, jwt string, out GitHubAcc
 		return GitHubAccess{}, fmt.Errorf("%w: installation lookup for %s answered %d", ErrGitHub, owner, status)
 	}
 	out.Reason = "The GitHub App is not installed on " + owner + "."
-	out.SettingsURL = githubInstallations
+	out.SettingsURL = GitHubInstallationsPage
 	var app struct {
 		HTMLURL string `json:"html_url"`
 	}
 	// Only the link depends on this one: without it the installations list still serves.
 	if status, err := a.call(ctx, http.MethodGet, "/app", jwt, nil, &app); err == nil && status == http.StatusOK {
-		if page := githubPage(app.HTMLURL); page != githubInstallations {
+		if page := githubPage(app.HTMLURL); page != GitHubInstallationsPage {
 			out.SettingsURL = strings.TrimSuffix(page, "/") + "/installations/new"
 		}
 	}

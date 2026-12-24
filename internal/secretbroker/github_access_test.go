@@ -29,9 +29,9 @@ func TestGitHubAccess(t *testing.T) {
 			mut: func(_ *fixture, g *fakeGitHub) { g.suspended = true }},
 		{name: "no contents", repo: "github.com/acme/app", status: GitHubDenied, reason: "contents", settings: acmeSettings,
 			mut: func(_ *fixture, g *fakeGitHub) { g.perms = map[string]string{"metadata": "read"} }},
-		{name: "no app", repo: "github.com/acme/app", status: GitHubUnconfigured, reason: "BROKER_GITHUB_APP_ID", settings: githubInstallations,
+		{name: "no app", repo: "github.com/acme/app", status: GitHubUnconfigured, reason: "BROKER_GITHUB_APP_ID", settings: GitHubInstallationsPage,
 			mut: func(f *fixture, _ *fakeGitHub) { f.b.GitHub = nil }},
-		{name: "wrong key", repo: "github.com/acme/app", status: GitHubUnconfigured, reason: "does not accept", settings: githubInstallations,
+		{name: "wrong key", repo: "github.com/acme/app", status: GitHubUnconfigured, reason: "does not accept", settings: GitHubInstallationsPage,
 			mut: func(f *fixture, g *fakeGitHub) { g.appID = "654321" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,11 +97,11 @@ func TestGitHubPage(t *testing.T) {
 	t.Parallel()
 	for in, want := range map[string]string{
 		"https://github.com/settings/installations/7": "https://github.com/settings/installations/7",
-		"http://github.com/settings/installations/7":  githubInstallations,
-		"https://github.com.example.com/x":            githubInstallations,
-		"https://" + "user@" + "github.com/x":         githubInstallations,
-		"javascript:alert(1)":                         githubInstallations,
-		"":                                            githubInstallations,
+		"http://github.com/settings/installations/7":  GitHubInstallationsPage,
+		"https://github.com.example.com/x":            GitHubInstallationsPage,
+		"https://" + "user@" + "github.com/x":         GitHubInstallationsPage,
+		"javascript:alert(1)":                         GitHubInstallationsPage,
+		"":                                            GitHubInstallationsPage,
 	} {
 		if got := githubPage(in); got != want {
 			t.Errorf("githubPage(%q) = %q", in, got)
