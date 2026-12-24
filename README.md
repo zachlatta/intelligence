@@ -5876,7 +5876,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   (`runtime` `container` or `both`, lifecycle `ready`, `host_availability` `available`; none: it
   stays queued) as `bot_turn_start` with `container`: the newest published runtime image (none:
   the turn cannot start, and is retried), a `generation` (how many starts of the turn failed before
-  this one, so each has a container and credential of its own), the bot's providers, and the gateway route `pdw` (full PDW write access;
+  this one, so each has a container and credential of its own), the bot's providers, `claudeModels` (Run
+  containers (V2): Claude models), and the gateway route `pdw` (full PDW write access;
   PDW's own review gate still governs mutations).
   Container turns never reuse a warm agent, and a routine with a gate command is refused (501)
   until containers run gates.
