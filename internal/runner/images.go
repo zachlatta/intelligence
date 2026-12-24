@@ -41,13 +41,13 @@ type publicImage struct {
 func (m *Manager) publicImages() []publicImage {
 	root, err := os.OpenRoot(m.cfg.StateDir)
 	if err != nil {
-		return nil
+		return []publicImage{}
 	}
 	defer func() { _ = root.Close() }()
 	b, err := readRootRegularBounded(root, publicImagesName, maxImagesFile)
 	var all []publicImage
 	if err != nil || json.Unmarshal([]byte(b), &all) != nil {
-		return nil
+		return []publicImage{}
 	}
 	return slices.DeleteFunc(all, func(i publicImage) bool { return !serviceImageRE.MatchString(i.Image) })
 }
