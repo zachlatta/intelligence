@@ -725,6 +725,9 @@ type runRow struct {
 
 func (r runRow) ResumeQueued() bool { return r.ResumeQueuedAt != nil }
 
+// runRowSelect reads runs as runRow (scanRunRow). OFFSET 0 keeps the views of a run's activity and
+// answer inside their LATERAL joins, where they read the one run: joined plainly, Postgres works them
+// out for every run ever and searches the result for each row listed.
 const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.title), r.input, r.status, r.host, r.repo, r.branch, w.name, r.workflow_id::text, r.workspace_id, r.workspace_title,
 	r.orchestrator_id, r.project_agent_id, r.note, r.error, r.step, r.version, v.definition -> 'steps', r.created_at, r.updated_at, r.finished_at,
 	w.deleted_at IS NOT NULL, r.start_retries, r.start_retry_at,
@@ -744,12 +747,22 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce(r.agent_token_id::text, ''),
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
- ws.needs_owner, ws.waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting')
+ activity.needs_owner, activity.activity_waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting')
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
- JOIN workflow_run_activity activity ON activity.run_id=r.id
- JOIN workflow_run_wait_status ws ON ws.run_id=r.id
-	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
+ CROSS JOIN LATERAL (SELECT * FROM workflow_run_activity a WHERE a.run_id = r.id OFFSET 0) activity
+	LEFT JOIN workflow_run_queue q ON q.run_id = r.id
+	LEFT JOIN LATERAL (SELECT * FROM workflow_run_answer_status s WHERE s.id = r.id OFFSET 0) st ON true
 	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id `
+
+// newestRunRows is runRowSelect for one page of the runs matching where (over r, workflow_runs, and w,
+// its workflow), newest first; limit is its LIMIT (and OFFSET). It chooses the page's runs before it
+// reads anything else about them: left to Postgres, whether every matching run's activity and answer
+// are read first, only to be cut off, would hang on its statistics.
+func newestRunRows(where, limit string) string {
+	const newest = " ORDER BY r.created_at DESC, r.id DESC"
+	return runRowSelect + "WHERE r.id = ANY(ARRAY(SELECT r.id FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id " +
+		where + newest + " " + limit + "))" + newest
+}
 
 func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var r runRow

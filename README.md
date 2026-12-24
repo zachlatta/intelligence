@@ -6415,8 +6415,9 @@ Use `status --now 'Waiting for review' --waiting-on reviewer` for an external wa
 `activity_waiting_on` records who holds it up, and replaces the ETA on both pages. Sign-off
 steps and runs waiting for a reply show “waiting on Zach”, or the bot that owns the run (Bot-owned runs). Step changes and replies recompute server estimates; agent-provided ETAs survive transitions.
 The `workflow_run_activity` view is the display projection used by the pages and SQL clients:
-it hides completion times during waits and invalidates expired server estimates. Stored ETAs
-remain readable in `workflow_runs`, including agent ETAs held through a human wait.
+it hides completion times during waits, invalidates expired server estimates, and says whether the
+run waits on its owner (`needs_owner`). Stored ETAs remain readable in
+`workflow_runs`, including agent ETAs held through a human wait.
 All activity fields are readable through `/api/sql`; status writes use the existing moves API
 (`waitingOn` is the JSON name for `--waiting-on`).
 

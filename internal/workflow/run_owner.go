@@ -97,7 +97,7 @@ func resolveBotOwnerTx(ctx context.Context, tx pgx.Tx, account int64, explicitBo
 
 // RunWaitQuerier is what EvaluateRunWaitTarget reads with: a transaction, or an account's pool.
 type RunWaitQuerier interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
 // RunWaitTarget is who a run's ask or sign-off waits on (workflow_run_waits).
@@ -123,23 +123,43 @@ type RunWaitTarget struct {
 //   - asks with --blocked-by credential/money/destructive/security, pending secrets and explicit
 //     escalations always go to Zach, and so does a bot's run after 12 hours.
 func EvaluateRunWaitTarget(ctx context.Context, q RunWaitQuerier, runID string, now time.Time) (RunWaitTarget, error) {
-	var t RunWaitTarget
-	var name, waitingOn string
-	err := q.QueryRow(ctx, `SELECT owner_answers, bot_name, fallback_notice, waiting_on,
-		coalesce((SELECT c.hold_run_id::text FROM signoff_changes c WHERE c.run_id = $1::uuid AND c.hold_state = 'waiting'), '')
-		FROM workflow_run_waits($2) WHERE run_id = $1::uuid`, runID, now).
-		Scan(&t.NeedsOwner, &name, &t.FallbackNotice, &waitingOn, &t.HeldFor)
-	switch {
-	case t.HeldFor != "" && !t.NeedsOwner:
-		t.WaitingOn = waitingOn
-	case t.NeedsOwner:
-		t.WaitingOn = "Zach"
-	case name != "":
-		t.WaitingOn = name
-	default:
-		t.WaitingOn = "the agent that started it"
+	all, err := EvaluateRunWaitTargets(ctx, q, []string{runID}, now)
+	if err != nil {
+		return RunWaitTarget{}, err
 	}
-	return t, err
+	t, ok := all[runID]
+	if !ok {
+		return RunWaitTarget{}, pgx.ErrNoRows
+	}
+	return t, nil
+}
+
+// EvaluateRunWaitTargets is EvaluateRunWaitTarget for several runs, by id, in one read.
+func EvaluateRunWaitTargets(ctx context.Context, q RunWaitQuerier, runIDs []string, now time.Time) (map[string]RunWaitTarget, error) {
+	rows, err := q.Query(ctx, `SELECT w.run_id::text, w.owner_answers, w.bot_name, w.fallback_notice, w.waiting_on,
+		coalesce((SELECT c.hold_run_id::text FROM signoff_changes c WHERE c.run_id = w.run_id AND c.hold_state = 'waiting'), '')
+		FROM workflow_run_waits($2) w WHERE w.run_id = ANY($1::uuid[])`, runIDs, now)
+	if err != nil {
+		return nil, err
+	}
+	all := make(map[string]RunWaitTarget, len(runIDs))
+	var id, name, waitingOn string
+	var t RunWaitTarget
+	_, err = pgx.ForEachRow(rows, []any{&id, &t.NeedsOwner, &name, &t.FallbackNotice, &waitingOn, &t.HeldFor}, func() error {
+		switch {
+		case t.HeldFor != "" && !t.NeedsOwner:
+			t.WaitingOn = waitingOn
+		case t.NeedsOwner:
+			t.WaitingOn = "Zach"
+		case name != "":
+			t.WaitingOn = name
+		default:
+			t.WaitingOn = "the agent that started it"
+		}
+		all[id] = t
+		return nil
+	})
+	return all, err
 }
 
 // alertAskTx tells Zach that run r waits for an answer to note, and records that it did.
