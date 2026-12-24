@@ -3306,6 +3306,117 @@ def search(browser):
         app.done()
 
 
+# pages of the stream that the app has been given, by address: this listens before the app does
+ANSWERED = """() => {
+    window.answered = [];
+    const Real = EventSource;
+    window.EventSource = class extends Real {
+        constructor(url) { super(url); this.addEventListener("ready", () => answered.push(this.url)); }
+    };
+}"""
+DRAWN = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+
+
+def jumps(browser):
+    """Where the reader last asked to go is where the chat goes, however late the answers come: each is held, or
+    dropped, on purpose. One that is slow says so, and one that does not come can be tried again."""
+    chief = main_thread("chief")
+    control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, 'user', 'owner', 'account:demo',
+               'Row ' || n || CASE n WHEN 100 THEN ' cedar' WHEN 200 THEN ' maple' WHEN 560 THEN ' birch' ELSE '' END, now() - interval '30 days' + n * interval '1 hour'
+        FROM bot_threads, generate_series(1, 600) n WHERE id = '{chief}'""")
+    for label, screen in [("phone", PHONE), ("desktop", {})]:
+        app = App(browser, f"{ROOT}/chief", **screen)
+        page = app.page
+        jump = app.chat.locator("[data-jump]")
+        latest = app.chat.locator("[data-to-end]")
+        end = app.row(re.compile(r"Row 600\b"))
+        held, holds = [], ""  # what waits for answer(), and which requests do
+        drops = ""  # which requests are dropped
+
+        def gate(route):
+            what = route.request.url + (route.request.post_data or "")
+            if holds and re.search(holds, what):
+                held.append(route)
+            elif drops and re.search(drops, what):
+                route.abort("connectionreset")
+            else:
+                route.continue_()
+
+        def answer(how="continue_"):
+            """answer lets what is held go on, until the app has it and has drawn; or aborts it."""
+            nonlocal holds
+            holds = ""
+            urls = [route.request.url for route in held]
+            while held:
+                getattr(held.pop(), how)()
+            if how == "continue_":
+                page.wait_for_function("urls => urls.every(url => answered.includes(url))", arg=urls)
+                page.evaluate(DRAWN)
+
+        def asked():
+            eventually(lambda: held or page.wait_for_timeout(20), "the request that is held")
+
+        def tap(word):
+            if screen and app.chat.count():
+                app.chat.get_by_role("button", name="Back to Bots").click()
+            page.get_by_role("searchbox", name="Search bots").fill(word)
+            page.locator("[data-search-message]").filter(has_text=word).locator("a").click()
+
+        def shows(row):
+            expect(row).to_be_in_viewport()
+            expect(jump).to_have_count(0)
+
+        page.route("**/api/**", gate)
+
+        # a link's chat is still coming, and the reader taps Latest: the link does not take them back
+        expect(end).to_be_in_viewport()
+        page.evaluate(ANSWERED)
+        app.scroller("b => { b.scrollTop -= 1200; }")
+        expect(latest).to_be_visible()
+        if not screen:
+            app.open("scout")  # on a phone, tap goes back to the list
+            expect(app.chat).to_have_attribute("data-pane", main_thread("scout"))
+        holds = r"/stream\?.*after_event_id="
+        tap("birch")
+        asked()
+        latest.click()
+        expect(end).to_be_in_viewport()
+        answer()
+        shows(end)
+        expect(latest).to_have_count(0)
+
+        # a message far back: loading, then not loaded, then tried again
+        holds = "around_event_id"
+        tap("cedar")
+        expect(jump).to_have_text("Loading that message…")
+        drops = "around_event_id"
+        answer("abort")
+        expect(jump).to_contain_text("That message did not load.")
+        check(page.evaluate(FITS), "the page is wider than the screen")
+        if OUT:
+            page.screenshot(path=f"{OUT}/jump-failed-{label}.png")
+        drops = ""
+        jump.get_by_role("button", name="Retry").click()
+        shows(app.row("cedar"))
+
+        # two messages tapped: the older one's answer comes last
+        latest.click()
+        expect(end).to_be_in_viewport()
+        expect(app.chat.locator("[data-updating]")).to_have_count(0)
+        holds = "around_event_id"
+        tap("maple")
+        asked()
+        holds = ""
+        tap("cedar")
+        expect(app.row("cedar")).to_be_in_viewport()
+        answer()
+        shows(app.row("cedar"))
+
+        app.done()
+
+
 PHONE = {"viewport": {"width": 412, "height": 915}, "has_touch": True, "is_mobile": True}
 BOOT = "() => JSON.parse(document.getElementById('bots-next-data').textContent)"
 # the message at the top of what is read, and where it is

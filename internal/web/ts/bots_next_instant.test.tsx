@@ -438,6 +438,199 @@ describe("in a page", () => {
     expect([shown().updating, usable(frame(el, "c")), shown().open.toEnd]).toEqual([undefined, true, true]);
   });
 
+  // going to a message, or to the end, while answers are slow or fail
+  const around = (id: number): FakeEventSource[] => FakeEventSource.sources.filter((x) => x.url.includes(`around_event_id=${id}`));
+  const page = (es: FakeEventSource | undefined, of: number[]): void => {
+    es?.emit("history", { firstId: 1, lastId: 90, unreadId: 0 });
+    for (const id of of) es?.emit("message", msg(id));
+    es?.emit("ready", { at: 1 });
+  };
+  const tail = [80, 81, 90].map((id) => msg(id));
+  const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+  test("Latest, tapped while a link's chat is still coming, is not undone by the link", async () => {
+    begin();
+    come(last(), tail);
+    engine.router.go({ bot: "scout" });
+    engine.router.go({ bot: "chief", message: 80 }); // it is in the chat kept, whose stream is slow
+    engine.jumpToLatest("chief", TH);
+    come(last(), []);
+    await settle();
+    expect([shown().open.linked ?? false, ids()]).toEqual([false, [80, 81, 90]]);
+  });
+
+  test("nor is Latest from an old window, which shows the saved copy first", async () => {
+    save(thread([80, 81]));
+    begin();
+    come(last(), tail);
+    engine.store.set({ threads: { ...engine.store.get().threads, [TH]: { ...shown(), messages: [msg(4), msg(5)], windowed: true } } });
+    engine.router.go({ bot: "scout" });
+    engine.router.go({ bot: "chief", message: 4 });
+    engine.jumpToLatest("chief", TH);
+    expect(shown().updating).toBe(true);
+    come(last(), tail);
+    await settle();
+    expect([around(4).length, ids(), shown().open.toEnd]).toEqual([0, [80, 81, 90], true]);
+  });
+
+  test("Latest, tapped while a message further back is loading, wins over it", async () => {
+    begin();
+    come(last(), tail);
+    engine.router.go({ bot: "chief", message: 4 });
+    engine.jumpToLatest("chief", TH);
+    page(around(4)[0], [3, 4, 5]);
+    await settle();
+    expect(ids()).toEqual([80, 81, 90]);
+  });
+
+  test("of two messages tapped, the last one shows, whichever is answered first", async () => {
+    begin();
+    come(last(), tail);
+    engine.router.go({ bot: "chief", message: 4 });
+    engine.router.go({ bot: "chief", message: 40 });
+    page(around(40)[0], [39, 40, 41]);
+    await settle();
+    page(around(4)[0], [3, 4, 5]);
+    await settle();
+    expect([ids(), shown().open.id]).toEqual([[39, 40, 41], 40]);
+  });
+
+  // the older of two taps ends either way, while the newer one waits for the chat's own stream
+  const ended: [string, (es: FakeEventSource | undefined) => Promise<void>][] = [
+    ["answered", async (es) => { page(es, [3, 4, 5]); await settle(); }],
+    ["failed", async (es) => {
+      const now = Date.now;
+      Date.now = () => now() + 20_000;
+      try { es?.onerror?.(); await settle(); } finally { Date.now = now; }
+    }],
+  ];
+  /** drop loses the chat's stream, which connects again by itself. */
+  const drop = async (): Promise<void> => {
+    FakeEventSource.sources.findLast((x) => x.url.includes(`stream?thread=${TH}`) && !x.url.includes("around"))?.onerror?.();
+    await wait(400);
+  };
+
+  for (const [how, end] of ended) {
+    test(`a message newer than all here, tapped while an older one is loading, is gone to when that one has ${how}`, async () => {
+      begin();
+      come(last(), tail);
+      engine.router.go({ bot: "chief", message: 4 });
+      engine.router.go({ bot: "chief", message: 95 });
+      const live = last();
+      await end(around(4)[0]);
+      expect([ids(), engine.store.get().jump]).toEqual([[80, 81, 90], { threadId: TH, id: 95, failed: false }]);
+      come(live, [msg(95)]);
+      await settle();
+      expect([ids(), shown().open.id, engine.store.get().jump]).toEqual([[80, 81, 90, 95], 95, null]);
+    });
+
+    test(`one tapped while the chat connects again is gone to, when the one before has ${how}`, async () => {
+      begin();
+      come(last(), tail);
+      engine.router.go({ bot: "chief", message: 4 });
+      await drop();
+      const live = last();
+      engine.router.go({ bot: "chief", message: 40 });
+      await end(around(4)[0]);
+      expect([ids(), engine.store.get().jump]).toEqual([[80, 81, 90], { threadId: TH, id: 40, failed: false }]);
+      come(live, []);
+      page(around(40)[0], [39, 40, 41]);
+      await settle();
+      expect([ids(), shown().open.id, engine.store.get().jump]).toEqual([[39, 40, 41], 40, null]);
+    });
+
+    test(`a chat still held back for its first message shows, at a newer one tapped, when the first has ${how}`, async () => {
+      begin("/bots/chief?message=4");
+      come(last(), tail);
+      expect(ids()).toEqual([]);
+      engine.router.go({ bot: "chief", message: 95 });
+      const live = last();
+      await end(around(4)[0]);
+      expect(ids()).toEqual([]); // the newer one is still on its way
+      come(live, [...tail, msg(95)]);
+      await settle();
+      expect([ids(), shown().open.id, engine.store.get().jump]).toEqual([[80, 81, 90, 95], 95, null]);
+    });
+
+    test(`a notification of the open chat, tapped while a message is loading, shows what is new when that one has ${how}`, async () => {
+      const worker = document.createElement("div"); // stands in for the service worker
+      Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: worker });
+      begin("/bots/chief?message=4"); // held back until it is here
+      come(last(), tail, 90);
+      worker.dispatchEvent(Object.assign(new Event("message"), { data: { type: "open", path: "/bots/chief" }, ports: [] }));
+      await end(around(4)[0]);
+      expect([ids(), shown().open.id, shown().open.linked ?? false, engine.store.get().jump]).toEqual([[80, 81, 90], 90, false, null]);
+    });
+  }
+
+  test("a message tapped just after Latest is gone to, once the end is here", async () => {
+    begin("/bots/chief?message=4");
+    come(last(), tail);
+    page(around(4)[0], [3, 4, 5]);
+    await settle();
+    engine.jumpToLatest("chief", TH); // nothing is saved: the old window stays until the end is here
+    engine.router.go({ bot: "chief", message: 40 });
+    come(last(), tail);
+    page(around(40)[0], [39, 40, 41]);
+    await settle();
+    expect([ids(), shown().open.id]).toEqual([[39, 40, 41], 40]);
+  });
+
+  test("a message that is slow to come says so; one that does not come says that, and can be tried again", async () => {
+    begin();
+    come(last(), tail);
+    const el = draw();
+    const says = (): string | undefined => el.querySelector<HTMLElement>("[data-jump]")?.dataset.jump;
+    flushSync(() => engine.router.go({ bot: "chief", message: 4 }));
+    expect(says()).toBe(undefined); // a quick one says nothing
+    await wait(400);
+    flushSync(() => {});
+    expect(says()).toBe("loading");
+    around(4)[0]?.onerror?.();
+    await wait(600); // it asks once more by itself: a phone that changes networks drops what it was asking
+    expect([around(4).length, says()]).toEqual([2, "loading"]);
+    around(4)[1]?.onerror?.();
+    await settle();
+    flushSync(() => {});
+    expect([says(), ids()]).toEqual(["failed", [80, 81, 90]]);
+    flushSync(() => el.querySelector<HTMLButtonElement>("[data-jump] button")?.click());
+    expect(around(4)).toHaveLength(3);
+    page(around(4)[2], [3, 4, 5]);
+    await settle();
+    flushSync(() => {});
+    expect([says(), ids(), shown().open.id]).toEqual([undefined, [3, 4, 5], 4]);
+  });
+
+  test("one that has not come in all its time is not waited for a second time before it says so", async () => {
+    begin();
+    come(last(), tail);
+    engine.router.go({ bot: "chief", message: 4 });
+    const now = Date.now;
+    Date.now = () => now() + 20_000;
+    try {
+      around(4)[0]?.onerror?.();
+      await settle();
+      expect([around(4).length, engine.store.get().jump?.failed]).toEqual([1, true]);
+    } finally {
+      Date.now = now;
+    }
+  });
+
+  test("a chat opened at a message that does not come shows its newest, and says that it did not", async () => {
+    begin("/bots/chief?message=4");
+    const el = draw();
+    flushSync(() => come(last(), tail));
+    expect(ids()).toEqual([]);
+    around(4)[0]?.onerror?.();
+    await wait(600);
+    around(4)[1]?.onerror?.();
+    await settle();
+    flushSync(() => {});
+    expect([ids(), shown().open.linked ?? false, el.querySelector<HTMLElement>("[data-jump]")?.dataset.jump]).toEqual([[80, 81, 90], false, "failed"]);
+    flushSync(() => engine.router.go({ bot: "scout" }));
+    expect(engine.store.get().jump).toBe(null); // it goes with the chat
+  });
+
   const post = (id: string, over: Partial<BotStreamPost> = {}): BotStreamPost => ({ id, messageId: 0, reason: "decision", status: "posted", title: id, about: [{ id: 1, threadId: "th-back", text: "Where" }], ...over });
 
   test("what waits for a decision in a saved copy cannot be answered or dismissed there; the live chat says what still can", async () => {

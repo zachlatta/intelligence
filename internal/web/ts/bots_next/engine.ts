@@ -57,6 +57,13 @@ export interface Toast {
   warn: boolean;
 }
 
+/** Jump is a message the shown chat goes to that is not here yet; failed: it did not come. */
+export interface Jump {
+  threadId: string;
+  id: number;
+  failed: boolean;
+}
+
 export interface AppState {
   route: Route;
   roster: BotRosterRow[];
@@ -75,6 +82,7 @@ export interface AppState {
   offlineUpdated: string; // non-empty ISO time when viewing cached offline data (nothing looks live)
   bootRev: number; // increments when boot config (presets, dictation) is hydrated after offline start
   toast: Toast | null;
+  jump: Jump | null;
 }
 
 /** Chats kept on the page: switching back to one is instant, and its MCP Apps are not loaded again. */
@@ -90,6 +98,8 @@ const ECHO_MS = 3000;
 const WOKEN_MS = 30_000;
 /** An older page that has not come by then failed. */
 const OLDER_MS = 20_000;
+/** A message gone to whose answer was cut off is asked for once more after this: a phone that changes networks drops what it was asking. */
+const AGAIN_MS = 500;
 
 const CHAT_EVENTS = ["bot", "turns", "starts", "history", "message", "cards", "activity", "ready"] as const;
 
@@ -138,6 +148,7 @@ interface Chat {
   shownLink: number; // the message a link names, once the saved copy was opened at it
   moved: boolean; // the reader has scrolled in the saved copy, or sent something
   lacksPlace: boolean; // the saved copy does not go back to where the reader was
+  goes: number; // counts where the reader asked to go: an answer to an earlier one is dropped
 }
 
 export class Engine {
@@ -226,6 +237,7 @@ export class Engine {
       offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
       bootRev: 0,
       toast: null,
+      jump: null,
     });
   }
 
@@ -301,8 +313,10 @@ export class Engine {
     // the chat was open already: it still goes to what is new
     if (here && here === this.chat && bot && !to.message && here.threadId === (to.thread || bot.defaultThreadId)) {
       const t = this.threadOf(here.threadId);
-      if (here.awayId) this.publish(here.threadId, openAt(t, here.awayId, true));
-      else if (!here.entry) {
+      this.goTo(here, 0);
+      if (here.held) this.show(here); // it was not shown yet: it opens at what is new
+      else if (here.awayId) this.publish(here.threadId, openAt(t, here.awayId, true));
+      else if (!here.entry || !here.catching) {
         here.entry = "link";
         if (!here.catching) here.live.reopen();
       }
@@ -388,14 +402,11 @@ export class Engine {
   private follow(botId: string, threadId: string, entry: Chat["entry"] = "", linked = 0): void {
     if ((this.chat?.threadId ?? "") === threadId) {
       if (this.chat && linked && linked !== this.linkedTo) {
-        this.linkedTo = linked;
-        this.chat.linked = linked;
-        this.chat.shownLink = 0;
-        this.reachedUnread.delete(threadId);
+        this.goTo(this.chat, linked);
         if (!this.chat.catching) {
           const t = this.threadOf(threadId);
           if (!t.windowed && linked > lastMessageId(t)) this.chat.live.reopen();
-          else if (t.windowed && linked > t.lastId) this.jumpToLatest(botId, threadId);
+          else if (t.windowed && linked > t.lastId) this.leaveWindow(botId, threadId);
           else this.reach(this.chat, t, linked);
         }
       }
@@ -405,6 +416,7 @@ export class Engine {
     this.reachedUnread.delete(threadId);
     this.chat?.live.close();
     this.chat = null;
+    this.jump(null);
     this.resumeFrom = 0;
     this.places.save();
     if (!threadId) return;
@@ -415,9 +427,10 @@ export class Engine {
       this.store.set({ threads: { ...this.store.get().threads, [threadId]: emptyThread() } });
     }
     this.unread.add(botId);
-    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false };
+    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false, goes: 0 };
     this.chat = chat;
     this.showCached(chat);
+    if (linked && chat.shownLink !== linked) this.jump({ threadId, id: linked, failed: false });
     chat.live = openLive<BotSSEEventMap>({
       url: () => this.streamURL(botId, threadId),
       events: CHAT_EVENTS,
@@ -480,23 +493,22 @@ export class Engine {
   private received<K extends keyof BotSSEEventMap>(botId: string, threadId: string, name: K, data: BotSSEEventMap[K]): void {
     const chat = this.chat;
     if (!chat) return;
-    const was = chat.replacingTail ? (chat.opening ?? emptyThread()) : this.threadOf(threadId);
+    const replacing = chat.replacingTail;
+    const was = replacing ? (chat.opening ?? emptyThread()) : this.threadOf(threadId);
     let next = applyEvent(was, threadId, name, data);
     if (name === "ready") {
       chat.catching = false;
+      chat.held = false; // what it was held back for may have been left meanwhile
       if (this.store.get().declined[threadId] === "") {
         this.store.set({ declined: { ...this.store.get().declined, [threadId]: asks(next, threadId) } });
       }
-      if (chat.replacingTail) {
+      if (replacing) {
         chat.replacingTail = false;
+      }
+      if (replacing && !chat.linked) {
+        chat.entry = "";
+        chat.moved = false;
         const cur = this.store.get().threads[threadId] ?? emptyThread();
-        if (chat.linked > 0 && next.messages.some((m) => m.id === chat.linked)) {
-          next = this.opened(chat, next);
-          this.publish(threadId, next);
-          if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
-          this.markRead();
-          return;
-        }
         next = { ...next, open: openEnd(cur).open };
         this.publish(threadId, next);
         if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
@@ -538,42 +550,67 @@ export class Engine {
     const first = t.messages[0]?.id ?? 0;
     const last = lastMessageId(t);
     const inRange = first > 0 && first <= id && id <= last;
-    const load = inRange ? null : linked ? this.loadAround(chat.botId, chat.threadId, id) : id < first ? this.loadOlder(chat.botId, chat.threadId, id) : null;
-    const there = (): void => {
-      if (this.chat !== chat) return;
-      chat.held = false;
+    const go = ++chat.goes;
+    const load = inRange ? null : linked ? this.loadAround(chat, id) : id < first ? this.loadOlder(chat.botId, chat.threadId, id) : null;
+    const there = (came: boolean | void): void => {
+      if (this.chat !== chat || chat.goes !== go) return; // they went elsewhere meanwhile
       chat.entry = entry;
-      let t = this.threadOf(chat.threadId);
-      // messages loaded under a saved copy keep the row keys they had in it
-      if (this.store.get().threads[chat.threadId]?.updating && !t.windowed) t = { ...t, pagedBefore: 0 };
-      this.publish(chat.threadId, this.opened(chat, t));
-      this.markRead();
+      if (came === false) chat.linked = 0; // the chat opens, or stays, as it would without the link
+      this.show(chat);
+      if (came === false) this.jump({ threadId: chat.threadId, id, failed: true });
     };
     if (load) void load.then(there);
     else there();
   }
 
+  /** show shows what was held back of the chat, opened where it goes. */
+  private show(chat: Chat): void {
+    chat.held = false;
+    let t = this.threadOf(chat.threadId);
+    // messages loaded under a saved copy keep the row keys they had in it
+    if (this.store.get().threads[chat.threadId]?.updating && !t.windowed) t = { ...t, pagedBefore: 0 };
+    this.publish(chat.threadId, this.opened(chat, t));
+    this.markRead();
+  }
+
+  /** jump says which message the chat goes to, or that it did not come; null: none. */
+  jump(jump: Jump | null): void {
+    if (this.store.get().jump !== jump) this.store.set({ jump });
+  }
+
+  /** goTo notes that the reader now goes to message id, or 0: not to one. What they were on the way to no longer counts. */
+  private goTo(chat: Chat, id: number): void {
+    chat.goes++;
+    chat.linked = id;
+    chat.shownLink = 0;
+    this.jump(id ? { threadId: chat.threadId, id, failed: false } : null);
+    if (!id) return;
+    this.linkedTo = id;
+    this.reachedUnread.delete(chat.threadId);
+  }
+
   /** jumpToMessage jumps to message id in the currently shown thread (even if already on that route). */
   jumpToMessage(botId: string, threadId: string, id: number): void {
     if (!id || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
-    this.linkedTo = id;
-    this.chat.linked = id;
-    this.chat.shownLink = 0;
-    this.reachedUnread.delete(threadId);
+    this.goTo(this.chat, id);
     if (!this.chat.catching) this.reach(this.chat, this.threadOf(threadId), id);
   }
 
-  /** loadAround loads a window of messages centered on around (older + target + newer). */
-  private loadAround(botId: string, threadId: string, around: number): Promise<void> {
-    return aroundPage(botId, threadId, around).then(
-      ({ messages, firstId, lastId, unreadId }) => {
-        if (!messages.length) return;
-        this.publish(threadId, withWindow(this.threadOf(threadId), messages, firstId, lastId, unreadId));
-      },
-      () => {
-        void this.checkSignedIn();
-      },
-    );
+  /** loadAround loads a window of messages centered on around (older + target + newer), and answers whether they came. */
+  private async loadAround(chat: Chat, around: number, again = true): Promise<boolean> {
+    const { botId, threadId, goes } = chat;
+    const current = (): boolean => this.chat === chat && chat.goes === goes;
+    const asked = Date.now();
+    try {
+      const { messages, firstId, lastId, unreadId } = await aroundPage(botId, threadId, around);
+      if (messages.length && current()) this.publish(threadId, withWindow(this.threadOf(threadId), messages, firstId, lastId, unreadId));
+      return messages.length > 0;
+    } catch {
+      void this.checkSignedIn();
+      if (!again || Date.now() - asked >= OLDER_MS) return false;
+      await new Promise((r) => setTimeout(r, AGAIN_MS));
+      return current() && this.loadAround(chat, around, false);
+    }
   }
 
   /** loadNewer loads the next page of newer messages below a historical window. */
@@ -608,8 +645,19 @@ export class Engine {
     return s.offline || s.offlineUpdated !== "" || (typeof navigator !== "undefined" && !navigator.onLine);
   }
 
-  /** jumpToLatest leaves a historical window and restores the cached or live tail without ever emptying the chat, scrolling to the end. */
+  /** jumpToLatest goes to the end of the chat: what the reader was still on the way to no longer counts. */
   jumpToLatest(botId: string, threadId: string, forSend = false): void {
+    const chat = this.chat;
+    if (chat?.threadId !== threadId || chat.botId !== botId) return;
+    this.goTo(chat, 0);
+    if (chat.catching || chat.held) chat.moved = true; // what is new does not move them either
+    else chat.entry = "";
+    if (chat.held) this.show(chat);
+    this.leaveWindow(botId, threadId, forSend);
+  }
+
+  /** leaveWindow leaves a historical window and restores the cached or live tail without ever emptying the chat, scrolling to the end. */
+  private leaveWindow(botId: string, threadId: string, forSend = false): void {
     const t = this.threadOf(threadId);
     if (!t.windowed || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
     const cached = this.cache.loadThread(this.accountId, botId, threadId);
@@ -708,7 +756,10 @@ export class Engine {
       chat.moved = false;
       chat.lacksPlace = false;
     }
-    if (linked) return linked === shownLink && !t.windowed ? t : openAt(t, linked, true, true);
+    if (linked) {
+      this.jump(null);
+      return linked === shownLink && !t.windowed ? t : openAt(t, linked, true, true);
+    }
     if (!entry && !away) return t;
     if (back && !(t.unreadId && entry === "link")) return { ...t, open: { ...openAt(t, t.unreadId, false).open, back } };
     if (!t.unreadId) return entry && t.open.id ? openAt(t, 0, false) : t;

@@ -594,6 +594,9 @@ body.bots-next-body {
 #bots-next .top-1\/2 {
   top: calc(1 / 2 * 100%);
 }
+#bots-next .top-3 {
+  top: calc(var(--spacing, 0.25rem) * 3);
+}
 #bots-next .top-\[calc\(4rem\+env\(safe-area-inset-top\,0px\)\)\] {
   top: calc(4rem + env(safe-area-inset-top,0px));
 }
@@ -701,6 +704,9 @@ body.bots-next-body {
 }
 #bots-next .mt-9 {
   margin-top: calc(var(--spacing, 0.25rem) * 9);
+}
+#bots-next .-mr-2\.5 {
+  margin-right: calc(var(--spacing, 0.25rem) * -2.5);
 }
 #bots-next .mr-2\.5 {
   margin-right: calc(var(--spacing, 0.25rem) * 2.5);
@@ -891,6 +897,9 @@ body.bots-next-body {
 #bots-next .min-h-7 {
   min-height: calc(var(--spacing, 0.25rem) * 7);
 }
+#bots-next .min-h-9 {
+  min-height: calc(var(--spacing, 0.25rem) * 9);
+}
 #bots-next .min-h-11 {
   min-height: calc(var(--spacing, 0.25rem) * 11);
 }
@@ -936,6 +945,9 @@ body.bots-next-body {
 #bots-next .w-full {
   width: 100%;
 }
+#bots-next .w-max {
+  width: max-content;
+}
 #bots-next .max-w-56 {
   max-width: calc(var(--spacing, 0.25rem) * 56);
 }
@@ -956,6 +968,9 @@ body.bots-next-body {
 }
 #bots-next .max-w-\[85\%\] {
   max-width: 85%;
+}
+#bots-next .max-w-\[calc\(100\%-1\.5rem\)\] {
+  max-width: calc(100% - 1.5rem);
 }
 #bots-next .max-w-\[calc\(100vw-1\.5rem\)\] {
   max-width: calc(100vw - 1.5rem);
@@ -1373,6 +1388,9 @@ body.bots-next-body {
 }
 #bots-next .pt-\[env\(safe-area-inset-top\,0px\)\] {
   padding-top: env(safe-area-inset-top,0px);
+}
+#bots-next .pr-3\.5 {
+  padding-right: calc(var(--spacing, 0.25rem) * 3.5);
 }
 #bots-next .pb-1 {
   padding-bottom: var(--spacing, 0.25rem);

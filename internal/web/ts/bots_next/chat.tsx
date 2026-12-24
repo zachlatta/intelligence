@@ -20,6 +20,8 @@ const OLDER_SCREENS = 2;
 const FILL_SCREENS = 0.5;
 /** At most this many pages in a row: talk between bots may fold a thousand messages into one line. A reader who goes up gets as many again. */
 const FILL_PAGES = 2;
+/** A message gone to that has not come by then is said to be loading. */
+const REACHING_MS = 300;
 
 export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { botId: string; threadId: string; shown: boolean }): ReactNode {
   const engine = useEngine();
@@ -31,6 +33,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     const list = s.threadLists[botId];
     return list !== undefined && !list.some((t) => t.id === threadId);
   });
+  const jump = useApp((s) => (s.jump?.threadId === threadId ? s.jump : null));
   const outbox = useApp((s) => s.outbox.filter((m) => m.threadId === threadId));
   const items = useMemo(() => chatItems(thread, outbox), [thread, outbox]);
   const box = useRef<HTMLDivElement>(null);
@@ -188,8 +191,8 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   }, [newest, thread.windowed, thread.lastId, open.n]);
 
   const toEnd = useCallback(() => {
-    if (moreNewer) engine.jumpToLatest(botId, threadId);
-    else {
+    engine.jumpToLatest(botId, threadId);
+    if (!moreNewer) {
       engine.placed(threadId, { end: true }, true);
       scroller.current?.toEnd();
       if (shownRef.current) engine.reachedTail(botId, threadId);
@@ -254,6 +257,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : offlineSnapshot ? "Not saved on this device. Connect to load this chat." : "Loading…"}</p>}
           </div>
         </div>
+        {jump && <Reaching key={jump.id} failed={jump.failed} retry={() => engine.jumpToMessage(botId, threadId, jump.id)} dismiss={() => engine.jump(null)} />}
         {(!atEnd || moreNewer) && (
           <button type="button" onClick={toEnd} data-to-end
             className="tap absolute bottom-3 left-1/2 inline-flex h-9 -translate-x-1/2 items-center gap-1.5 rounded-full border border-solid border-line-strong bg-panel px-3.5 text-[13px] font-medium shadow-md">
@@ -295,6 +299,23 @@ function Newer({ failed, retry }: { failed: boolean; retry: () => void }): React
   return (
     <div data-newer={failed ? "failed" : "loading"} role="status" className="flex h-11 shrink-0 items-center justify-center gap-2 text-[13px] text-muted">
       {failed ? <>Newer messages did not load.<button type="button" onClick={retry} className={button}>Retry</button></> : "Loading newer messages…"}
+    </div>
+  );
+}
+
+/** Reaching says that the message the reader goes to is still loading, or did not load. One that comes quickly says nothing. */
+function Reaching({ failed, retry, dismiss }: { failed: boolean; retry: () => void; dismiss: () => void }): ReactNode {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setSlow(true), REACHING_MS);
+    return () => clearTimeout(t);
+  }, []);
+  if (!failed && !slow) return null;
+  return (
+    <div data-jump={failed ? "failed" : "loading"} role="status"
+      className="absolute left-1/2 top-3 z-10 flex min-h-9 w-max max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-solid border-line-strong bg-panel py-1 pl-3.5 pr-3.5 text-[13px] text-fg-2 shadow-md">
+      {failed ? <>That message did not load.<button type="button" onClick={retry} className="tap rounded-full border border-solid border-line-strong px-3 py-0.5 font-semibold text-fg hover:bg-raised">Retry</button>
+        <IconButton icon="close" label="Dismiss" onClick={dismiss} className="-mr-2.5" /></> : "Loading that message…"}
     </div>
   );
 }
