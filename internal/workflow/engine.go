@@ -1655,8 +1655,8 @@ type Move struct {
 	// base-check, next, skip: how the worktree's branch stands against origin's default branch, read
 	// by the CLI after fetching it; nil outside a git checkout
 	Base *runner.BaseCheck `json:"base,omitempty"`
-	// ask at a sign-off step, review at a V1 run's land step: the change the worktree holds, read by
-	// the CLI; nil outside a git checkout
+	// ask and skip at a sign-off step, review at a V1 run's land step: the change the worktree holds,
+	// read by the CLI; nil outside a git checkout
 	Change *SignoffChange `json:"change,omitempty"`
 	// land: how a V1 run's rebased commit stands against the approved change, read by the CLI in its
 	// worktree (land_rule.go)
@@ -1678,6 +1678,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return "", serr
 	} else {
 		m.Secrets = secrets
+	}
+	if m.Move == "skip" && m.Change != nil && m.Change.Head == "" {
+		m.Change = nil // no HEAD read: checkSignoffSkip says what to do when the step needs one
 	}
 	if err := validChange(m.Change); err != nil {
 		return "", err
@@ -2106,6 +2109,11 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			}
 			if !approved {
 				return "", conflict("this sign-off step requires an ask followed by an explicit human browser approval in Intelligence before advancing (plain replies, rejections, email replies, and API calls do not authorize advancing)")
+			}
+		}
+		if m.Move == "skip" && onSignoffStep(r) {
+			if err := checkSignoffSkip(ctx, tx, r, m.Change); err != nil {
+				return "", err
 			}
 		}
 		// A stale branch does not enter a gate that checks the base: from such a gate it goes back for

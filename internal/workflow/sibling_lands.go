@@ -425,6 +425,26 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if err := e.event(ctx, tx, r, "landed", ptr(r.Step), nil, text+"."); err != nil {
 		return "", err
 	}
+	// A run with a sign-off pushes only what its land step checked (land_rule.go): say when it did not.
+	needsLandCheck := slices.ContainsFunc(r.Def.Steps, func(s Step) bool { return s.Kind == KindSignoff })
+	if !needsLandCheck {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signoff_changes WHERE run_id = $1)`, r.ID).Scan(&needsLandCheck); err != nil {
+			return "", err
+		}
+	}
+	if needsLandCheck {
+		var checked bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM land_checks WHERE run_id = $1 AND head = $2 AND outcome = 'land')`, r.ID, l.Landed).Scan(&checked); err != nil {
+			return "", err
+		}
+		if !checked {
+			warn := fmt.Sprintf("Pushed %s without a passing intelligence workflow land check.", l.Landed)
+			if err := e.event(ctx, tx, r, "land_unchecked", ptr(r.Step), nil, warn); err != nil {
+				return "", err
+			}
+			return "Recorded: " + text + ". Warning (land_unchecked): " + warn, nil
+		}
+	}
 	return "Recorded: " + text + ".", nil
 }
 

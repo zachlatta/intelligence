@@ -157,7 +157,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if err == nil && m.Move == "landed" {
 			m.Landed, err = repoLandReport(ctx, getenv("PWD"), m.Landed)
 		}
-		if err == nil && (m.Move == "ask" || m.Move == "review") {
+		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip") {
 			m.Change = repoChange(ctx, getenv("PWD"))
 		}
 		if err == nil && m.Test != "" && agentSock(getenv) != "" {

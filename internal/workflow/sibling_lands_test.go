@@ -214,3 +214,28 @@ func TestNoticeTextAdvisesTargetedTestsAndNoFullSuite(t *testing.T) {
 		}
 	}
 }
+
+func TestTheCLISendsWorktreeHeadOnSkip(t *testing.T) {
+	t.Parallel()
+	s, _, moves := fakeServer(t, 200)
+	home := boxHome(t, s.URL)
+	work, _, before, _ := siblingRepos(t)
+	workHead := siblingGit(t, work, "rev-parse", "HEAD")
+
+	if code, _, errb := runCLIIn(t, home, work, "skip", "--run", "r1", "--why", "already approved"); code != 0 {
+		t.Fatalf("skip in worktree: %d %s", code, errb)
+	}
+	if code, _, errb := runCLIIn(t, home, t.TempDir(), "skip", "--run", "r1", "--why", "outside checkout"); code != 0 {
+		t.Fatalf("skip outside checkout: %d %s", code, errb)
+	}
+	got := *moves
+	if len(got) != 2 {
+		t.Fatalf("got %d moves, want 2", len(got))
+	}
+	if c := got[0].Change; c == nil || c.Head != workHead || c.Base != before || len(c.Patch) == 0 {
+		t.Fatalf("skip change in worktree = %+v, want head=%s base=%s with patch", c, workHead, before)
+	}
+	if got[1].Change != nil {
+		t.Fatalf("skip change outside checkout = %+v, want nil", got[1].Change)
+	}
+}

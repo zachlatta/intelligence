@@ -5146,6 +5146,12 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   file changed on the base branch matters only when the run changes one too.
 - **A repeated review counts for the commit it read.** If the base branch moves again before the push,
   `land` compares again from that commit.
+- **Skipping a sign-off step** needs no approval the first time. Once the run has asked for a sign-off,
+  `skip` sends the checkout's HEAD and is refused (409) unless the latest approval stands, was given
+  since the run last entered the step and is for that commit; the refusal says to ask again.
+- **A push with no check.** When a run with a sign-off reports a push (`landed`) of a commit that has no
+  `land_checks` row with outcome `land`, the push is still recorded and the other runs are told, and
+  a `land_unchecked` event names the commit.
 - **No recorded commit** (an approval from before this, or an ask made outside the checkout) leaves
   nothing to compare: `land` says so and the land step goes on as its text says.
 - **A hold.** An approver can make a run wait for another one: `land after run <id> lands` or `land

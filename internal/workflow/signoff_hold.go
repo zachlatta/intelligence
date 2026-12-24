@@ -30,7 +30,7 @@ const (
 )
 
 // SignoffChange is the change a run's checkout holds: HEAD, the base branch's commit it is on, and
-// its patch ids (runner.PatchIDs). The CLI reads it for an ask, and for a review at a land step.
+// its patch ids (runner.PatchIDs). The CLI reads it for an ask, a skip, and a review at a land step.
 type SignoffChange struct {
 	Head  string   `json:"head"`
 	Base  string   `json:"base"`
@@ -401,6 +401,58 @@ func validChange(c *SignoffChange) error {
 	}
 	if !commitRe.MatchString(c.Head) || (c.Base != "" && !commitRe.MatchString(c.Base)) || len(c.Patch) > runner.MaxPatchFiles {
 		return bad("the change is not one the CLI reads: run intelligence workflow in the run's worktree.")
+	}
+	return nil
+}
+
+// checkSignoffSkip refuses skipping a sign-off step after a prior signoff_changes row exists for
+// the run unless worktree HEAD is present and matches a currently standing approval on this step.
+func checkSignoffSkip(ctx context.Context, tx pgx.Tx, r run, c *SignoffChange) error {
+	var step int
+	var sha, holdState string
+	var approved bool
+	var approvedEventID int64
+	err := tx.QueryRow(ctx, `SELECT step, sha, approved_at IS NOT NULL, coalesce(approved_event_id, 0), hold_state
+		FROM signoff_changes WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, r.ID).Scan(&step, &sha, &approved, &approvedEventID, &holdState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if c == nil {
+		return conflict("cannot skip this sign-off step: worktree HEAD is missing after a prior sign-off. Run intelligence workflow ask --run %s from the run's worktree to ask for sign-off on the current commit instead of skipping.", r.ID)
+	}
+	if !approved || approvedEventID <= 0 {
+		return conflict("cannot skip this sign-off step: the latest sign-off is not approved. Ask for sign-off on the current commit (%s) with intelligence workflow ask --run %s instead of skipping.", shortSha(c.Head), r.ID)
+	}
+	if holdState != "" && holdState != holdReleased {
+		return conflict("cannot skip this sign-off step: the latest sign-off approval does not stand (hold is %s). Ask for sign-off on the current commit (%s) with intelligence workflow ask --run %s instead of skipping.", holdState, shortSha(c.Head), r.ID)
+	}
+	if step != r.Step {
+		return conflict("cannot skip this sign-off step: the latest sign-off approval is for another step. Ask for sign-off on the current commit (%s) with intelligence workflow ask --run %s instead of skipping.", shortSha(c.Head), r.ID)
+	}
+	var enteredID int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events
+		WHERE run_id = $1 AND to_step = $2 AND kind IN ('next', 'skip', 'back')`, r.ID, step).Scan(&enteredID); err != nil {
+		return err
+	}
+	if approvedEventID <= enteredID {
+		return conflict("cannot skip this sign-off step: the run re-entered this step after the latest sign-off approval. Ask for sign-off on the current commit (%s) with intelligence workflow ask --run %s instead of skipping.", shortSha(c.Head), r.ID)
+	}
+	var denied bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_events
+		WHERE run_id = $1 AND kind = 'denied' AND step = $2 AND id > $3)`, r.ID, step, approvedEventID).Scan(&denied); err != nil {
+		return err
+	}
+	if denied {
+		return conflict("cannot skip this sign-off step: the latest sign-off approval was denied. Ask for sign-off on the current commit (%s) with intelligence workflow ask --run %s instead of skipping.", shortSha(c.Head), r.ID)
+	}
+	if sha == "" {
+		return conflict("cannot skip this sign-off step: the latest sign-off approval recorded no commit. Ask for sign-off on the current commit (%s) with intelligence workflow ask --run %s instead of skipping.", shortSha(c.Head), r.ID)
+	}
+	if sha != c.Head {
+		return conflict("cannot skip this sign-off step: worktree HEAD %s differs from the approved commit %s. Ask for sign-off on the current commit with intelligence workflow ask --run %s instead of skipping.", shortSha(c.Head), shortSha(sha), r.ID)
 	}
 	return nil
 }
