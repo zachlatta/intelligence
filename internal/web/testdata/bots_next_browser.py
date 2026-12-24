@@ -146,6 +146,12 @@ class App:
         eventually(lambda: inner.evaluate(given) == panel.locator("html").evaluate(needs)
                    and outer.evaluate(given) == card.locator("html").evaluate(needs), "the card has its height")
 
+    def measure(self):
+        """What MEASURE sees, once nothing fades or slides in any more (what goes on for ever, as .breathe does, is let be)."""
+        self.page.wait_for_timeout(200)
+        return self.page.wait_for_function(f"""() => !document.getAnimations().some(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity)
+            && ({MEASURE})()""").json_value()
+
     def done(self):
         check(not self.errors, f"page errors: {self.errors}")
         check(self.page.evaluate("window.samePage === true"), "the page was loaded again")
@@ -2075,8 +2081,7 @@ def contrast(browser):
             where = f"{scheme} {'phone' if screen else 'desktop'}"
 
             def look(what):
-                app.page.wait_for_timeout(200)
-                got = app.page.evaluate(MEASURE)
+                got = app.measure()
                 check(len(got["text"]) > 3, f"{where} {what}: only {len(got['text'])} texts seen")
                 low = [t for t in got["text"] if t[0] < (15 if t[4] else 4.5)] + [["border", *b] for b in got["borders"] if b[0] < 3]
                 check(not low, f"{where} {what}: too little contrast: {low[:12]}")
@@ -2148,7 +2153,7 @@ def contrast(browser):
         app.page.wait_for_timeout(300)
         a, b, c = (app.page.locator(x).bounding_box() for x in [".login-alerts", ".nav-sw-btn", "[data-roster] input"])
         check(a["y"] + a["height"] <= b["y"] and abs((b["y"] + b["height"] / 2) - (c["y"] + c["height"] / 2)) < 2, f"the notice {a}, the page switcher {b} and the search box {c} are out of place")
-        got = app.page.evaluate(MEASURE)
+        got = app.measure()
         low = [t for t in got["text"] if t[0] < 4.5] + [b for b in got["borders"] if b[0] < 3]
         check(not low, f"the notice, {scheme}: too little contrast: {low}")
         app.open("scout") if not screen else app.roster("scout").tap()
