@@ -32,15 +32,8 @@ func (a *app) embedScheduleURL(accountID int64, scheduleID string) string {
 	return origin + "/embed/workflow-schedules/" + scheduleID + "?token=" + url.QueryEscape(tok)
 }
 
-// scheduleNeedsApproval: the schedule waits for the owner, as the schedules page offers Approve.
-func scheduleNeedsApproval(status string, approvedAt *time.Time) bool {
-	return status == schedule.StatusPendingApproval || (status == schedule.StatusPaused && approvedAt == nil)
-}
-
-func scheduleVersion(updatedAt time.Time) string {
-	return strconv.FormatInt(updatedAt.UnixMicro(), 10)
-}
-
+// parseScheduleVersion: microseconds, as Postgres keeps updated_at (schedule.Schedule.Version), so
+// an approval compares equal to the row it was read from.
 func parseScheduleVersion(v string) (time.Time, bool) {
 	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	if err != nil || n <= 0 {
@@ -185,7 +178,7 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 			data.NeedsApproval = s.NeedsApproval()
 			data.RunsMayEnd = s.RunsMayEnd
 			data.Staged = s.Status == schedule.StatusPaused && s.PendingModel == nil
-			data.Version = scheduleVersion(s.UpdatedAt)
+			data.Version = s.Version()
 			if data.NeedsApproval {
 				data.Token = tok
 			}

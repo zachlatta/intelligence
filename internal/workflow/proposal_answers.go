@@ -186,7 +186,7 @@ Quoted proposal context (JSON):
 		return bad("proposal discussion context is too large to dispatch")
 	}
 	o := state.Definition.Orchestrator
-	if group := groupRef(o.ModelGroup); group != "" {
+	if group := GroupRef(o.ModelGroup); group != "" {
 		m, err := e.SuggestGroupModelTx(ctx, tx, account, "proposal:"+p.ID, ModelRequest{Group: group, Host: location.Host})
 		if err != nil {
 			return err

@@ -294,7 +294,7 @@ func (d Definition) normalized() Definition {
 	if d.Resources != nil && *d.Resources == (ContainerResources{}) {
 		d.Resources = nil // names nothing: the same as leaving it out
 	}
-	d.Orchestrator.ModelGroup, d.Project.ModelGroup = groupRef(d.Orchestrator.ModelGroup), groupRef(d.Project.ModelGroup)
+	d.Orchestrator.ModelGroup, d.Project.ModelGroup = GroupRef(d.Orchestrator.ModelGroup), GroupRef(d.Project.ModelGroup)
 	if d.Project.Mode == ProjectFixed && d.Project.Directory != "" && !d.IsV2() { // V2: a URL, kept as written
 		d.Project.Directory = path.Clean(d.Project.Directory)
 	}
@@ -375,7 +375,7 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("only an email trigger has an email filter, not %s", d.Trigger)
 	case !d.IsV2() && d.Project.Mode == ProjectFixed && (d.Project.Directory == "" || !path.IsAbs(d.Project.Directory)):
 		return errors.New("a fixed project needs the absolute directory of its repository on the host")
-	case d.Project.Mode == ProjectMatch && blank(d.Project.Provider) && groupRef(d.Project.ModelGroup) == "":
+	case d.Project.Mode == ProjectMatch && blank(d.Project.Provider) && GroupRef(d.Project.ModelGroup) == "":
 		return errors.New("the project finder needs a provider or a modelGroup")
 	case d.Project.Mode == ProjectMatch && strings.TrimSpace(d.Project.Provider) == "antigravity" && !blank(d.Project.Thinking):
 		return errors.New("project finder: antigravity selects thinking level through the model ID; leave thinking empty")
@@ -391,7 +391,7 @@ func (d Definition) Validate() error {
 		return errors.New("a mapped project needs at least one route")
 	case d.Project.Mode == ProjectMap && (!blank(d.Project.Directory) || !blank(d.Project.ModelGroup) || !blank(d.Project.Provider) || !blank(d.Project.Model) || !blank(d.Project.Thinking) || !blank(d.Project.ServiceTier) || !blank(d.Project.Instructions)):
 		return errors.New("a mapped project must not set fixed directory or finder agent fields")
-	case blank(d.Orchestrator.Provider) && groupRef(d.Orchestrator.ModelGroup) == "":
+	case blank(d.Orchestrator.Provider) && GroupRef(d.Orchestrator.ModelGroup) == "":
 		return errors.New("the orchestrator needs a provider or a modelGroup")
 	case strings.TrimSpace(d.Orchestrator.Provider) == "antigravity" && !blank(d.Orchestrator.Thinking):
 		return errors.New("orchestrator: antigravity selects thinking level through the model ID; leave thinking empty")

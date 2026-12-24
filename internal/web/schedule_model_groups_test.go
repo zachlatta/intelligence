@@ -114,7 +114,7 @@ func TestHostKeysModelChangeKeepsTheScheduleFiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := *s.NextFireAt
-	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", `{"version":"`+scheduleVersion(s.UpdatedAt)+`"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", `{"version":"`+s.Version()+`"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("approve: %d %s", rec.Code, rec.Body)
 	}
 	want("approved", "active true / everyday_model waiting:none")

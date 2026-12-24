@@ -188,7 +188,7 @@ func (m Model) apply(p Patch) (Model, error) {
 		fixed = fixed || f != nil && strings.TrimSpace(*f) != ""
 	}
 	if p.ModelGroup != nil {
-		m.ModelGroup = groupToken(*p.ModelGroup)
+		m.ModelGroup = workflow.GroupRef(*p.ModelGroup)
 		if m.ModelGroup != "" {
 			if fixed {
 				return m, bad("give a modelGroup or a provider, model and thinking, not both")
@@ -205,11 +205,6 @@ func (m Model) apply(p Patch) (Model, error) {
 		}
 	}
 	return m, nil
-}
-
-// groupToken is the token s names a model group by, written alone or as {{token}}.
-func groupToken(s string) string {
-	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "{{"), "}}"))
 }
 
 // ModelChange is a change of only the model that a host key asked for on an approved schedule, which
@@ -620,7 +615,7 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 	now := s.now()
 	sc := Schedule{
 		WorkflowID: strings.TrimSpace(spec.WorkflowID), Name: spec.Name, Input: spec.Input, Host: spec.Host, Repo: spec.Repo,
-		ModelGroup: groupToken(spec.ModelGroup), Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, Cron: strings.TrimSpace(spec.Cron),
+		ModelGroup: workflow.GroupRef(spec.ModelGroup), Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, Cron: strings.TrimSpace(spec.Cron),
 		Timezone: strings.TrimSpace(spec.Timezone), RunAt: spec.At, Overlap: strings.TrimSpace(spec.Overlap),
 		QueuePriority:  strings.TrimSpace(spec.QueuePriority),
 		CatchUpSeconds: int(DefaultCatchUp / time.Second), MaxRuns: spec.MaxRuns, ExpiresAt: spec.ExpiresAt,

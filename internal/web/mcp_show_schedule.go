@@ -7,16 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/schedule"
 )
 
 func scheduleMCPTools() []mcpTool {
 	return []mcpTool{
-		{"show_schedule", "Show a workflow schedule in this account, by id or unique prefix, for the human to review: when they ask what needs their input, call this for each schedule waiting for approval (an agent's host key made or changed it: status pending_approval, or paused with approved_at NULL; or an approved one with pending_model set, which keeps firing with its current model while a new one waits). Returns id, name, status, needsApproval, scheduleURL and, while it needs approval and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that schedule, so the MCP App card frames an inline Approve button. It changes nothing; the embedURL only approves the version it shows (no pause, edit or delete).", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_schedules.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
+		{"show_schedule", "Show a workflow schedule in this account, by id or unique prefix, for the human to review: when they ask what needs their input, call this for each schedule waiting for approval (an agent's host key made or changed it: status pending_approval, or paused with approved_at NULL; or an approved one with pending_model set, which keeps firing with its current model while a new one waits). Returns id, name, status, needsApproval, scheduleURL and, while it needs approval and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that schedule, so the MCP App card frames an inline Approve button. It changes nothing; the embedURL only approves the version it shows (no pause, edit or delete).", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_schedules.ID, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 	}
 }
 
@@ -51,24 +51,20 @@ func (a *app) mcpShowSchedule(r *http.Request, account int64, ref string) (map[s
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	switch {
 	case ref == "":
-		return nil, errors.New("id is required: a workflow_schedules.id or a unique prefix of one")
+		return nil, errors.New("id is required: a workflow_schedules.ID or a unique prefix of one")
 	case !proposalPrefixRe.MatchString(ref):
 		return nil, errors.New("id must be a schedule id or a prefix of one")
 	}
-	rows, err := a.cfg.DB.Query(r.Context(), `SELECT id::text, name, status, approved_at, pending_model IS NOT NULL FROM workflow_schedules
+	rows, err := a.cfg.DB.Query(r.Context(), `SELECT id::text, name, status, approved_at, pending_model FROM workflow_schedules
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
 		ORDER BY (id::text = $2) DESC, created_at DESC LIMIT 2`, account, ref)
 	if err != nil {
 		return nil, err
 	}
-	type match struct {
-		id, name, status string
-		approvedAt       *time.Time
-		modelWaits       bool
-	}
-	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (match, error) {
-		var m match
-		return m, row.Scan(&m.id, &m.name, &m.status, &m.approvedAt, &m.modelWaits)
+	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (schedule.Schedule, error) {
+		var s schedule.Schedule
+		err := row.Scan(&s.ID, &s.Name, &s.Status, &s.ApprovedAt, &s.PendingModel)
+		return s, err
 	})
 	if err != nil {
 		return nil, err
@@ -76,15 +72,15 @@ func (a *app) mcpShowSchedule(r *http.Request, account int64, ref string) (map[s
 	switch {
 	case len(found) == 0:
 		return nil, fmt.Errorf("no workflow schedule matching %q in this account", ref)
-	case len(found) > 1 && found[0].id != ref:
+	case len(found) > 1 && found[0].ID != ref:
 		return nil, fmt.Errorf("id %q matches more than one schedule; use a longer prefix", ref)
 	}
 	s := found[0]
-	needs := scheduleNeedsApproval(s.status, s.approvedAt) || s.modelWaits
-	res := map[string]any{"id": s.id, "name": s.name, "status": s.status, "needsApproval": needs,
-		"scheduleURL": requestOrigin(a.cfg, r) + "/schedules/" + s.id}
+	needs := s.NeedsApproval()
+	res := map[string]any{"id": s.ID, "name": s.Name, "status": s.Status, "needsApproval": needs,
+		"scheduleURL": requestOrigin(a.cfg, r) + "/schedules/" + s.ID}
 	if needs {
-		if embedURL := a.embedScheduleURL(account, s.id); embedURL != "" {
+		if embedURL := a.embedScheduleURL(account, s.ID); embedURL != "" {
 			res["embedURL"] = embedURL
 		}
 	}

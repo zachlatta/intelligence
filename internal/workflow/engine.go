@@ -1255,10 +1255,10 @@ func checkWorkflowProviders(ctx context.Context, tx pgx.Tx, d Definition, needFi
 		return err
 	}
 	var providers []string // a model group offers no disabled provider
-	if groupRef(d.Orchestrator.ModelGroup) == "" {
+	if GroupRef(d.Orchestrator.ModelGroup) == "" {
 		providers = append(providers, d.Orchestrator.Provider)
 	}
-	if d.Project.Mode == ProjectMatch && needFinder && groupRef(d.Project.ModelGroup) == "" {
+	if d.Project.Mode == ProjectMatch && needFinder && GroupRef(d.Project.ModelGroup) == "" {
 		providers = append(providers, d.Project.Provider)
 	}
 	for _, provider := range providers {
