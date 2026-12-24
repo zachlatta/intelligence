@@ -617,6 +617,38 @@ func TestAGoalJoinsTheOpenPostOfItsGroup(t *testing.T) {
 	}
 }
 
+// A goal that joins a post older than an earlier question of its own, answered since, goes on with the decision.
+func TestAGoalWithAnEarlierAnswerJoinsAnOlderPost(t *testing.T) {
+	t.Parallel()
+	r := newGroupRig(t, "maple", "clover")
+	ids := r.filed("maple", "clover")
+	first := r.asksOf(r.turnID, "maple", ids["maple"])
+	turn, goal := r.goalTurn("New prompts")
+	r.waits(turn, goal) // a question of its own, behind the group's
+	thread := needsValue[string](t, r.d, `SELECT thread_id::text FROM bot_goals WHERE id = $1`, goal)
+	r.owner(http.MethodPost, "/api/bots/fern/messages", jsonBody(t, map[string]any{"text": "Go ahead.", "threadId": thread}), http.StatusCreated, nil)
+	turn = needsValue[string](t, r.d, `SELECT id::text FROM bot_turns WHERE goal_id = $1 ORDER BY created_at DESC LIMIT 1`, goal)
+	ts := r.h.(*testServer)
+	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, turn, "host-1", "agent-"+turn[:8]); err != nil {
+		t.Fatal(err)
+	}
+	if again := r.asksOf(turn, "clover", ids["clover"]); again.PostID != first.PostID {
+		t.Fatalf("asked of clover = %+v, want the group's post", again)
+	}
+	r.waits(turn, goal)
+	if got := needsValue[string](t, r.d, `SELECT string_agg(status, ' ' ORDER BY created_at) FROM bot_owner_posts WHERE goal_id = $1`, goal); got != "posted answered" {
+		t.Fatalf("the goal's posts are %q, want the older one open and its own answered", got)
+	}
+	r.batch("approve", ids["maple"], ids["clover"])
+	r.later()
+	if got, rows := r.goalIs(goal), needsRows(t, r.h); got != "active" || len(rows) != 0 {
+		t.Errorf("the goal is %q with the rows %+v, want it to go on", got, rows)
+	}
+	if n := len(r.heard(r.bot, "in the post")); n != 1 {
+		t.Errorf("the goal was told of the decision %d times, want once", n)
+	}
+}
+
 // What the owner writes to a post that a goal joined goes to the goal and to the thread that asked in it.
 func TestTheAnswerToAJoinedPostGoesToBoth(t *testing.T) {
 	t.Parallel()

@@ -165,11 +165,12 @@ func (p ownerPost) settledWords() string {
 const toldByRequest = "90 seconds"
 
 // settledGoals picks the decisions p, closed with their request, whose goal has not gone on and still waits,
-// with nothing left to answer: the request expired, was not the bot's own, or was a run's sign-off.
+// with nothing left to answer: the request expired, was not the bot's own, or was a run's sign-off. A later
+// question of the goal keeps it waiting only while that is open: a post it joined can be older than one answered since.
 const settledGoals = `p.reason = 'decision' AND p.request_outcome <> '' AND p.closed_at > now() - interval '7 days'
 	AND EXISTS (SELECT 1 FROM bot_goals w WHERE w.id = p.goal_id AND w.status = 'needs_input')
 	AND (p.request_kind = 'run' OR p.request_outcome NOT IN ('approved', 'not_now') OR p.closed_at <= now() - interval '` + toldByRequest + `')
-	AND NOT EXISTS (SELECT 1 FROM bot_owner_posts l WHERE l.goal_id = p.goal_id AND l.reason = 'decision' AND l.created_at > p.created_at)
+	AND NOT EXISTS (SELECT 1 FROM bot_owner_posts l WHERE l.goal_id = p.goal_id AND l.reason = 'decision' AND l.status IN ('waiting', 'posted') AND l.created_at > p.created_at)
 	AND NOT EXISTS (SELECT 1 FROM bot_turns n WHERE n.goal_id = p.goal_id AND n.created_at > p.closed_at)`
 
 // settlePostsTx closes b's decisions whose request is settled and which no trigger closed (it expired, or
@@ -183,7 +184,7 @@ func (s *Store) settlePostsTx(ctx context.Context, tx pgx.Tx, account int64, b B
 		  AND owner_request_outcome(p.request_kind, p.request_id, p.request_ask_id) <> ''`, b.ID); err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT `+postColumns+` FROM bot_owner_posts p WHERE p.bot_id = $1 AND `+settledGoals, b.ID)
+	rows, err := tx.Query(ctx, `SELECT `+postColumns+` FROM bot_owner_posts p WHERE p.bot_id = $1 AND `+settledGoals+` ORDER BY p.created_at DESC, p.id`, b.ID)
 	if err != nil {
 		return err
 	}
