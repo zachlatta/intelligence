@@ -7726,8 +7726,10 @@ origin (another site's request is refused with 403), and those with a body must 
   credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. An
   active devbox also gets `"git"` (its GitHub credentials), and a host with PDW access `"pdw"`:
   `{"baseUrl", "clientName", "token", "tokenId", "expiresAt"}`, its ephemeral PDW token (PDW
-  access, above; a PDW failure leaves it out and is logged, never failing the sync). 503 without
-  `INTELLIGENCE_SECRETS_KEY`.
+  access, above; a PDW failure leaves it out and is logged, never failing the sync). With
+  `DEVBOXES_PDW_INGEST_SECRET`, an active devbox also gets `"pdwIngest"`: `{"baseUrl", "secret",
+  "account"}`, its upload-only key, and may send `{"sessionUploader": {"running", "lastPassAt"}}`
+  instead of `{}`, kept on its `devbox_instances` row. 503 without `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its orchestrator (204).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
