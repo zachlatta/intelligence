@@ -19,7 +19,8 @@ type placementStep struct {
 	text   string
 	cmd    string
 	output string
-	failed bool
+	failed bool // it exited non-zero, as Paseo records it for Claude: the output is in the error
+	codex  bool // the same for Codex, whose output stays in the detail
 }
 
 // printedReply is what `intelligence bot reply` prints of m.
@@ -46,13 +47,18 @@ func (p *placedTurn) items(steps []placementStep) []map[string]any {
 			continue
 		}
 		// The status is all there is to go by: the command's exit code is often not recorded.
-		status := "completed"
-		if st.failed {
-			status = "failed"
+		output := strings.NewReplacer(fill...).Replace(st.output)
+		detail := map[string]any{"type": "shell", "command": st.cmd}
+		item := map[string]any{"type": "tool_call", "name": "Bash", "status": "completed", "detail": detail}
+		if st.failed || st.codex {
+			item["status"] = "failed"
 		}
-		out = append(out, map[string]any{"type": "tool_call", "name": "Bash", "status": status, "detail": map[string]any{
-			"type": "shell", "command": st.cmd, "output": strings.NewReplacer(fill...).Replace(st.output),
-		}})
+		if st.failed {
+			item["error"] = map[string]any{"type": "tool_result", "content": "Exit code 1\n" + output, "is_error": true}
+		} else {
+			detail["output"] = output
+		}
+		out = append(out, item)
 	}
 	return out
 }
@@ -199,6 +205,12 @@ func TestOnlyTextAfterThePlacedRepliesIsPosted(t *testing.T) {
 		"a later command of the call failed": {one, []placementStep{
 			{text: before}, {cmd: `intelligence bot reply --text @r.md; grep -q nope r.md`, output: "{json0}", failed: true}, {text: answer},
 		}, answer},
+		"a later command of the call failed, in Codex": {one, []placementStep{
+			{text: before}, {cmd: `intelligence bot reply --text @r.md; grep -q nope r.md`, output: "{json0}", codex: true}, {text: answer},
+		}, answer},
+		"a later command of the call failed after a shortened reply": {one, []placementStep{
+			{text: before}, {cmd: `intelligence bot reply --text @r.md | head -2; grep -q nope r.md`, output: "{\n  \"id\": {id0},\n", failed: true}, {text: answer},
+		}, answer},
 		"two replies in one call": {two, []placementStep{
 			{cmd: `intelligence bot reply --text @a.md | head -2 && intelligence bot reply --text @b.md | head -2`, output: "{\n  \"id\": {id0},\n{\n  \"id\": {id1},\n"}, {text: answer},
 		}, answer},
@@ -279,6 +291,7 @@ func TestASentBackReplyOrTheFinalTextIsPosted(t *testing.T) {
 	}{
 		"a final text after it":             {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: "The pump is on."}}, want: []string{"The pump is on."}},
 		"a final text after its first line": {steps: []placementStep{{cmd: send + " 2>&1 | head -1", output: back}, {text: "The pump is on."}}, want: []string{"The pump is on."}},
+		"a final text after it, in Codex":   {steps: []placementStep{{cmd: send, output: back, codex: true}, {text: "The pump is on."}}, want: []string{"The pump is on."}},
 		"text before it only":               {steps: []placementStep{{text: "Let me look."}, {cmd: send, output: back, failed: true}}, want: []string{longReply}},
 		"NO_REPLY after it":                 {steps: []placementStep{{cmd: send, output: back, failed: true}, {text: NoReply}}, want: []string{longReply}},
 		"its output thrown away":            {steps: []placementStep{{text: "Let me look."}, {cmd: send + " 2>/dev/null"}, {text: "The pump is on."}}, want: []string{longReply}},
