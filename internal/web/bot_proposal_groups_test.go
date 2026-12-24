@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -59,6 +60,26 @@ func proposeBotUpdateForTest(t *testing.T, h http.Handler, hostKey, slug, summar
 	}
 	decodeBotBody(t, rec.Body.Bytes(), &out)
 	return out.ID
+}
+
+// drawnGroup reads the one card Needs you draws for ids and returns the batch its Approve sends with
+// every bot ticked: exactly the members shown, each at the revision shown.
+func drawnGroup(t *testing.T, h http.Handler, ids ...string) approveProposalsBatchRequest {
+	t.Helper()
+	rows := needsRows(t, h)
+	if len(rows) != 1 || rows[0].BotUpdate == nil || rows[0].GroupCount != len(ids) {
+		t.Fatalf("needs_you = %+v, want one card for %d bots", rows, len(ids))
+	}
+	card := approveProposalsBatchRequest{Revisions: map[string]int{}}
+	for _, m := range rows[0].BotUpdate.Members {
+		card.IDs = append(card.IDs, m.ProposalID)
+		card.Revisions[m.ProposalID] = m.Revision
+	}
+	got, want := slices.Sorted(slices.Values(card.IDs)), slices.Sorted(slices.Values(ids))
+	if !slices.Equal(got, want) {
+		t.Fatalf("card's proposals = %v, want %v", got, want)
+	}
+	return card
 }
 
 // Proof #1: eight equal bot_update requests from the same asker are one row in needs_you and one count.
@@ -133,11 +154,11 @@ func TestBotUpdateGroupApproveWithOneLeftOut(t *testing.T) {
 		ids[slug] = proposeBotUpdateForTest(t, h, key, slug, "Turn off legacy prompt for "+name, map[string]any{"legacyPrompt": false}, nil, nil)
 	}
 
-	// Approve 3 of the 4, leaving cedar unticked.
-	payload, _ := json.Marshal(approveProposalsBatchRequest{
-		IDs:       []string{ids["fern"], ids["maple"], ids["clover"]},
-		Revisions: map[string]int{ids["fern"]: 1, ids["maple"]: 1, ids["clover"]: 1},
-	})
+	// Approve 3 of the card's 4, leaving cedar unticked.
+	card := drawnGroup(t, h, ids["fern"], ids["maple"], ids["clover"], ids["cedar"])
+	card.IDs = slices.DeleteFunc(card.IDs, func(id string) bool { return id == ids["cedar"] })
+	delete(card.Revisions, ids["cedar"])
+	payload, _ := json.Marshal(card)
 	rec := call(t, h, http.MethodPost, "/api/workflow-proposals/approve-batch", string(payload), sameOriginFetch)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve-batch = %d %s", rec.Code, rec.Body)
@@ -199,17 +220,14 @@ func TestBotUpdateGroupChangedAfterCardDrawnNotApproved(t *testing.T) {
 	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Update Maple", map[string]any{"legacyPrompt": false}, nil, nil)
 	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Update Clover", map[string]any{"legacyPrompt": false}, nil, nil)
 
-	// Card was drawn with fern@1, maple@1, clover@1.
-	// Before the owner clicks Approve:
+	card := drawnGroup(t, h, pFern, pMaple, pClover)
+	// Before the owner clicks Approve on that card:
 	// 1. maple's proposal is edited to revision 2.
 	needsExec(t, d, `UPDATE workflow_proposals SET revision = 2, summary = 'Edited Maple' WHERE id = $1`, pMaple)
 	// 2. a new matching proposal arrives for cedar.
 	pCedar := proposeBotUpdateForTest(t, h, key, "cedar", "Update Cedar", map[string]any{"legacyPrompt": false}, nil, nil)
 
-	payload, _ := json.Marshal(approveProposalsBatchRequest{
-		IDs:       []string{pFern, pMaple, pClover},
-		Revisions: map[string]int{pFern: 1, pMaple: 1, pClover: 1},
-	})
+	payload, _ := json.Marshal(card)
 	rec := call(t, h, http.MethodPost, "/api/workflow-proposals/approve-batch", string(payload), sameOriginFetch)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve-batch = %d %s", rec.Code, rec.Body)
@@ -235,6 +253,10 @@ func TestBotUpdateGroupChangedAfterCardDrawnNotApproved(t *testing.T) {
 	if st := needsValue[string](t, d, `SELECT status FROM workflow_proposals WHERE id = $1`, pCedar); st != "pending" {
 		t.Errorf("late-arriving cedar status = %q, want pending", st)
 	}
+	// Both wait on a card of their own, at the revisions they have now.
+	if next := drawnGroup(t, h, pMaple, pCedar); next.Revisions[pMaple] != 2 || next.Revisions[pCedar] != 1 {
+		t.Errorf("next card's revisions = %v, want maple at 2 and cedar at 1", next.Revisions)
+	}
 }
 
 // Proof #4: one bot that fails (stale) does not stop the rest of the group from succeeding.
@@ -252,15 +274,13 @@ func TestBotUpdateGroupOneFailedDoesNotStopRest(t *testing.T) {
 	pMaple := proposeBotUpdateForTest(t, h, key, "maple", "Update Maple", map[string]any{"legacyPrompt": false}, nil, nil)
 	pClover := proposeBotUpdateForTest(t, h, key, "clover", "Update Clover", map[string]any{"legacyPrompt": false}, nil, nil)
 
-	// Make maple stale by editing it directly before approving the group.
+	card := drawnGroup(t, h, pFern, pMaple, pClover)
+	// Make maple stale by editing it directly, after the card was drawn and before Approve.
 	if rec := call(t, h, http.MethodPut, "/api/bots/maple", `{"role":"Changed directly"}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("direct edit maple = %d %s", rec.Code, rec.Body)
 	}
 
-	payload, _ := json.Marshal(approveProposalsBatchRequest{
-		IDs:       []string{pFern, pMaple, pClover},
-		Revisions: map[string]int{pFern: 1, pMaple: 1, pClover: 1},
-	})
+	payload, _ := json.Marshal(card)
 	rec := call(t, h, http.MethodPost, "/api/workflow-proposals/approve-batch", string(payload), sameOriginFetch)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approve-batch = %d %s", rec.Code, rec.Body)
@@ -295,12 +315,13 @@ func TestBotUpdateGroupDifferentChangeOrAskerNotGrouped(t *testing.T) {
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 
-	for _, slug := range []string{"fern", "maple", "clover", "cedar", "willow"} {
+	for _, slug := range []string{"fern", "maple", "clover", "cedar", "willow", "sage"} {
 		name := strings.ToUpper(slug[:1]) + slug[1:]
 		createLegacyBotForTest(t, h, slug, name, "", slug != "clover")
 	}
-	// 1. fern: unknown asker on host-1, legacyPrompt true -> false
-	proposeBotUpdateForTest(t, h, key, "fern", "Change fern", map[string]any{"legacyPrompt": false}, nil, nil)
+	// 1. fern and sage: unknown asker on host-1, legacyPrompt true -> false (the one real group)
+	pFern := proposeBotUpdateForTest(t, h, key, "fern", "Change fern", map[string]any{"legacyPrompt": false}, nil, nil)
+	pSage := proposeBotUpdateForTest(t, h, key, "sage", "Change sage", map[string]any{"legacyPrompt": false}, nil, nil)
 	// 2. maple: same unknown asker, DIFFERENT change (legacyPrompt false + maxTurns 3)
 	proposeBotUpdateForTest(t, h, key, "maple", "Change maple", map[string]any{"legacyPrompt": false, "maxTurns": 3}, nil, nil)
 	// 3. clover: same unknown asker, DIFFERENT old->new direction (legacyPrompt false -> true)
@@ -311,12 +332,21 @@ func TestBotUpdateGroupDifferentChangeOrAskerNotGrouped(t *testing.T) {
 	proposeBotUpdateForTest(t, h, key, "willow", "Change willow", map[string]any{"legacyPrompt": false}, map[string]any{"proposedBy": "Orchard helper"}, nil)
 
 	if n := needsValue[int](t, d, `SELECT count(*) FROM needs_you WHERE NOT older`); n != 5 {
-		t.Fatalf("needs_you count = %d, want 5 separate ungrouped rows", n)
+		t.Fatalf("needs_you count = %d, want fern and sage's group and 4 separate rows", n)
 	}
+	grouped := 0
 	for _, r := range needsRows(t, h) {
-		if r.GroupCount != 1 {
-			t.Errorf("row %s unexpectedly grouped: groupCount=%d", r.ID, r.GroupCount)
+		if r.GroupCount == 1 {
+			continue
 		}
+		grouped++
+		if r.GroupCount != 2 || r.BotUpdate == nil || !slices.ContainsFunc(r.BotUpdate.Members, func(m needsYouBotMember) bool { return m.ProposalID == pFern }) ||
+			!slices.ContainsFunc(r.BotUpdate.Members, func(m needsYouBotMember) bool { return m.ProposalID == pSage }) {
+			t.Errorf("row %s = %+v, want only fern and sage grouped", r.ID, r)
+		}
+	}
+	if grouped != 1 {
+		t.Errorf("groups = %d, want 1", grouped)
 	}
 }
 
@@ -340,10 +370,7 @@ func TestBotUpdateGroupAgentTokenCannotApprove(t *testing.T) {
 		workflow.AgentHeader: "reviewer-agent",
 	}
 
-	batchBody, _ := json.Marshal(approveProposalsBatchRequest{
-		IDs:       []string{p1, p2},
-		Revisions: map[string]int{p1: 1, p2: 1},
-	})
+	batchBody, _ := json.Marshal(drawnGroup(t, h, p1, p2))
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals/approve-batch", string(batchBody), tokHdr); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 		t.Fatalf("agent token on approve-batch = %d %s, want 401/403", rec.Code, rec.Body)
 	}
