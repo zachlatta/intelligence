@@ -123,8 +123,7 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   if (v.ownerMain !== undefined) patch.ownerMain = v.ownerMain;
   if (v.legacyPrompt !== undefined) patch.legacyPrompt = v.legacyPrompt;
   if (v.commsWakes !== undefined) patch.commsWakesEnabled = v.commsWakes;
-  const turns = (v.maxTurns ?? "").trim();
-  if (turns !== "") patch.maxTurns = Number(turns);
+  if (v.maxTurns !== undefined) patch.maxTurns = Number(v.maxTurns.trim()); // emptied: 0, the default
   return patch;
 }
 
