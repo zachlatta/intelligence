@@ -331,6 +331,20 @@ func TestEnvironmentTryRoutes(t *testing.T) {
 	if passed(run, token, strings.Repeat("d", 40)) != "" || passed(other, otherToken, commit) != "" {
 		t.Error("a pass counts for another commit or run")
 	}
+	// The land service's own revert may put a file back untried; no other land of that commit may.
+	var revert, land int64
+	for kind, id := range map[string]*int64{"revert": &revert, "land": &land} {
+		if err := g.d.Owner.QueryRow(t.Context(), `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, attested, requested_at, kind, status, finished_at)
+			SELECT account_id, id, 'github.com/acme/app', 0, $2, '', now(), $3, 'failed', now() FROM workflow_runs WHERE id = $1 RETURNING id`,
+			run, strings.Repeat("e", 40), kind).Scan(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, want := range map[int64]bool{revert: true, land: false} {
+		if out := post(base+"/passed", token, map[string]any{"commit": strings.Repeat("e", 40), "land_request": id}, http.StatusOK); out["revert"] != want {
+			t.Errorf("land request %d: %v, want revert %v", id, out, want)
+		}
+	}
 	// No room: nothing is booked, whatever the run holds.
 	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET mem_total = 13::bigint << 30 WHERE name = 'host-a'`); err != nil {
 		t.Fatal(err)

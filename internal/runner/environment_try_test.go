@@ -358,8 +358,26 @@ func TestADeadHostClientsTryIsRemoved(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			g := newTryRig(t, map[string]string{})
-			g.begin(t)
-			m, err := NewManager(g.cfg) // the first is left as it is, as a killed process's containers are
+			// What a killed host client leaves: this process cannot be one, so it is laid out.
+			id := "feed0000-0000-4000-8000-00000000c0de"
+			dir := filepath.Join(g.dir, tryDirName)
+			writeFiles(t, dir, map[string]string{tryRecordName: `{"id":"` + id + `"}`, "work/app/README.md": "hello\n", "io/" + GatewayName: "{}"})
+			if err := os.Chmod(filepath.Join(dir, "work", "app"), 0o555); err != nil { // as a setup can leave one
+				t.Fatal(err)
+			}
+			g.srv.mu.Lock()
+			g.srv.tries = append(g.srv.tries, stubTry{ID: id})
+			g.srv.mu.Unlock()
+			g.eng.startEngine.mu.Lock()
+			g.eng.running["ir-feed00000000-g0"], g.eng.running["ir-feed00000000-g0-postgres"] = true, true
+			g.eng.startEngine.mu.Unlock()
+			if _, err := g.nw.Create(t.Context(), id, g.cfg.Policy); err != nil {
+				t.Fatal(err)
+			}
+			if len(g.tryContainers()) != 2 {
+				t.Fatalf("left %v", g.tryContainers())
+			}
+			m, err := NewManager(g.cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
