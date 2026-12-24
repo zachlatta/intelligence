@@ -297,39 +297,58 @@ func TestTheReplayKeepsTheNewestNotices(t *testing.T) {
 	p.wantReplayed("over the limit", ids[2:]...)
 }
 
-// The replay has the runs that wait on the owner: an ask, a parked sign-off and a failed run, but
-// not an answered one, one that runs again or one an agent answers.
-func TestTheReplayHasRunsThatWaitOnTheOwner(t *testing.T) {
+// The replay is the unread bot notices only: a run's notices have no read state, so failed runs and
+// asks would come back after every app update, whether they were looked at or not.
+func TestTheReplayHasNoRunNotices(t *testing.T) {
 	t.Parallel()
 	p := newPhoneStream(t)
 	wf := p.id(`INSERT INTO workflows (account_id, name, description, version, created_at, updated_at) VALUES ($1, 'Task', '', 1, now(), now()) RETURNING id::text`, p.account)
 	p.exec(`INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at) VALUES ($1, $2::uuid, 1, '{"steps":[{"title":"Do it"}]}', now())`, p.account, wf)
-	bot := p.bot("beta")
-	// The bot has a session that can answer its runs, so they wait on it and not on the owner.
-	p.exec(`INSERT INTO agent_approval_tokens
-		(account_id, bot_id, status, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, created_at,
-		 request_expires_at, scope, scope_value, actions, ttl_seconds, decided_at, expires_at, claimed_at, token_hash)
-		VALUES ($1, $2::uuid, 'approved', 'host-1', 'all', ARRAY['approve'], 3600, 'claim', now(), now() + interval '1 hour', 'all', '', ARRAY['approve'], 3600,
-		        now(), now() + interval '1 hour', now(), 'token')`, p.account, bot)
-	run := func(status, retryOf, owner string) string {
-		return p.id(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, step, status, retried_from_run_id, owner_bot_id, owner_bot_slug, created_at, updated_at)
-			VALUES ($1, $2::uuid, 1, 'host-1', 'T', 'x', 0, $3, nullif($4, '')::uuid, nullif($5, '')::uuid, CASE $5 WHEN '' THEN '' ELSE 'beta' END, now(), now()) RETURNING id::text`,
-			p.account, wf, status, retryOf, owner)
-	}
-	tell := func(kind, run string) int64 {
-		return p.event(webpush.NotificationEvent{Kind: kind, ConversationID: "workflow-" + run, ConversationTitle: "T", Title: kind, Body: "b",
+	tell := func(kind, status, title string) {
+		run := p.id(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
+			VALUES ($1, $2::uuid, 1, 'host-1', 'T', 'x', 0, $3, now(), now()) RETURNING id::text`, p.account, wf, status)
+		p.event(webpush.NotificationEvent{Kind: kind, ConversationID: "workflow-" + run, ConversationTitle: "T", Title: title, Body: "b",
 			URL: "/workflow-runs/" + run, Actions: []webpush.Action{{Action: "retry", Title: "Retry", URL: "/api/workflow-runs/" + run + "/retry"}}})
 	}
-	want := []int64{
-		tell("workflow_ask", run("waiting", "", "")),
-		tell("workflow_ask", run("parked_signoff", "", "")),
-		tell("workflow_failed", run("failed", "", "")),
+	waiting := p.urgent(p.bot("beta"), webpush.NotificationEvent{})
+	tell("workflow_failed", "failed", "Workflow run failed")
+	tell("workflow_failed", "failed", "Nothing ran")
+	tell("workflow_ask", "waiting", "Needs you")
+	tell("workflow_ask", "parked_signoff", "Sign-off")
+	p.wantReplayed("with runs that failed or wait", waiting)
+}
+
+// When more wait than a phone can show, the ordinary ones go first: an old emergency or urgent notice
+// is never pushed out by newer ordinary notices, by failed runs or by notices that were read.
+func TestTheReplayKeepsOldUrgentNoticesOverNewerOrdinaryOnes(t *testing.T) {
+	t.Parallel()
+	p := newPhoneStream(t)
+	tell := func(bot, urgency, level string) int64 {
+		return p.event(webpush.NotificationEvent{Kind: "bot_alert", ConversationID: "bot-" + bot, ConversationTitle: "Bot",
+			Title: "Bot", Body: "b", URL: "/bots/x", Urgency: urgency, AlertLevel: level})
 	}
-	tell("workflow_ask", run("running", "", ""))
-	tell("workflow_failed", run("running", "", ""))
-	tell("workflow_ask", run("parked_signoff", "", bot))
-	again := run("failed", "", "")
-	tell("workflow_failed", again)
-	run("running", again, "")
-	p.wantReplayed("runs", want...)
+	emergency := tell(p.bot("status"), "urgent", "emergency")
+	urgent := tell(p.bot("deploy"), "urgent", "")
+	p.exec(`UPDATE notification_events SET created_at = now() - interval '6 days' WHERE id = ANY ($1)`, []int64{emergency, urgent})
+
+	var ordinary []int64
+	for i := range unreadReplayLimit + 5 {
+		ordinary = append(ordinary, tell(p.bot(fmt.Sprintf("n%d", i)), "normal", ""))
+	}
+	seen := p.bot("seen")
+	msg := p.says(seen, p.mainThread(seen), "bot", "")
+	p.event(webpush.NotificationEvent{Kind: "bot_alert", ConversationID: "bot-" + seen, ConversationTitle: "Bot",
+		Title: "Bot", Body: "b", URL: "/bots/x", Urgency: "urgent", MessageID: msg})
+	p.read(seen, msg)
+	wf := p.id(`INSERT INTO workflows (account_id, name, description, version, created_at, updated_at) VALUES ($1, 'Task', '', 1, now(), now()) RETURNING id::text`, p.account)
+	p.exec(`INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at) VALUES ($1, $2::uuid, 1, '{"steps":[{"title":"Do it"}]}', now())`, p.account, wf)
+	for range 18 {
+		run := p.id(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, step, status, created_at, updated_at)
+			VALUES ($1, $2::uuid, 1, 'host-1', 'T', 'x', 0, 'failed', now(), now()) RETURNING id::text`, p.account, wf)
+		p.event(webpush.NotificationEvent{Kind: "workflow_failed", ConversationID: "workflow-" + run, ConversationTitle: "T",
+			Title: "Workflow run failed", Body: "b", URL: "/workflow-runs/" + run})
+	}
+
+	want := append([]int64{emergency, urgent}, ordinary[len(ordinary)-(unreadReplayLimit-2):]...)
+	p.wantReplayed("with more than the limit waiting", want...)
 }

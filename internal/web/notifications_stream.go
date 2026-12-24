@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -17,8 +18,9 @@ import (
 
 const notificationReplayLimit = 50
 
-// unreadReplayLimit is how many waiting notices an updated app gets back, the newest ones. Android
-// shows at most 50 notifications of one app (25 on Android 11) and refuses any after that.
+// unreadReplayLimit is how many unread bot notices an updated app gets back: emergencies first, then
+// urgent ones, then the others, the newest of each. Android shows at most 50 notifications of one app
+// (25 on Android 11) and refuses any after that.
 const unreadReplayLimit = 30
 
 // notificationReadWindow is how old a notice may be for its read state or its replay to be sent.
@@ -137,6 +139,8 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			return nil
 		}
 
+		// The bot notices still unread, for an app that was just updated. Never a run's: runs have no
+		// read state, so every failed one of the week would come back after each update.
 		flushUnreadReplay := func(upToID int64) error {
 			since := a.cfg.Now().Add(-notificationReadWindow)
 			rows, err := v.pool.Query(ctx, `SELECT latest.id, latest.kind, latest.conversation_id, latest.conversation_title, latest.title, latest.body, latest.url, latest.tag, latest.urgency, latest.alert_level, latest.created_at, latest.actions,
@@ -147,37 +151,16 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 					FROM notification_events ev
 					WHERE ev.id <= $1
 					  AND ev.created_at >= $2
-					  AND (
-						(ev.conversation_id LIKE 'bot-%'
-						 AND EXISTS (
-							SELECT 1 FROM bots b
-							WHERE 'bot-' || b.id::text = ev.conversation_id
-							  AND b.deleted_at IS NULL
-						 )
-						 AND NOT EXISTS (
-							SELECT 1 FROM notification_event_reads rd
-							WHERE rd.event_id = ev.id
-						 ))
-						OR (ev.kind = 'workflow_ask'
-						 AND EXISTS (
-							SELECT 1 FROM workflow_runs wr
-							JOIN workflow_run_wait_status ws ON ws.run_id = wr.id
-							WHERE 'workflow-' || wr.id::text = ev.conversation_id
-							  AND wr.status IN ('waiting', 'parked_signoff')
-							  AND ws.needs_owner
-						 ))
-						OR (ev.kind = 'workflow_failed'
-						 AND EXISTS (
-							SELECT 1 FROM workflow_runs wr
-							WHERE 'workflow-' || wr.id::text = ev.conversation_id
-							  AND wr.status = 'failed'
-							  AND NOT EXISTS (SELECT 1 FROM workflow_runs again WHERE again.retried_from_run_id = wr.id)
-						 ))
+					  AND ev.conversation_id LIKE 'bot-%'
+					  AND NOT EXISTS (
+						SELECT 1 FROM notification_event_reads rd
+						WHERE rd.event_id = ev.id
 					  )
 					ORDER BY ev.conversation_id, ev.urgency, ev.alert_level, ev.id DESC
 				) latest
-				LEFT JOIN bots b ON latest.conversation_id = 'bot-' || b.id::text
-				ORDER BY latest.id DESC
+				JOIN bots b ON latest.conversation_id = 'bot-' || b.id::text AND b.deleted_at IS NULL
+				ORDER BY CASE WHEN latest.alert_level = 'emergency' THEN 0 WHEN latest.urgency = 'urgent' THEN 1 ELSE 2 END,
+				         latest.id DESC
 				LIMIT $3`, upToID, since, unreadReplayLimit)
 			if err != nil {
 				return err
@@ -200,7 +183,8 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			if err := rows.Err(); err != nil {
 				return err
 			}
-			slices.Reverse(events) // oldest first, so the newest is on top in the shade
+			// Oldest first, so the newest is on top in the shade.
+			slices.SortFunc(events, func(a, b webpush.NotificationEvent) int { return cmp.Compare(a.ID, b.ID) })
 			for _, ev := range events {
 				if err := writeSSE(w, flusher, "unread_replay", "", ev); err != nil {
 					return err
