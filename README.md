@@ -4389,6 +4389,34 @@ held for another run, parked on an ask or stalled is no longer doing what it las
 line reads “Queued now. Last report: …” (Held for another run, Waiting, Stalled), and its page heads the line **Last**
 rather than **Now**, as it does a stale one. `workflow_run_activity.activity_superseded_by` is that
 rule in SQL.
+
+What is in flight, and what does it wait for, is one query:
+
+```sql
+SELECT name, owner, state, waits_on, head, needs_owner
+FROM workflow_runs_in_flight ORDER BY state, runs_behind DESC;
+```
+
+`workflow_runs_in_flight` has one row for each run that is not over, and only reads: nothing in the
+server acts on it. `state` is one of five:
+
+- `moving`: at work, starting or finding its project;
+- `paused`: it said so (`--paused`);
+- `queued`: for room on its host (`queue_position`);
+- `waiting`: for an answer, another run, a dependency, a model, its budget or its host;
+- `stalled`: it stopped and does not go on by itself (the watchdog gave up, or a dependency failed).
+
+`waits_on` names what it waits on directly: Zach or a bot, the run its approval is held for
+(`signoff_changes.hold_run_id`), its dependencies, or the run or party it named with `--waiting-on`.
+A run waits on another only if it gave the full id, and only while that run is live. `head` follows
+that through every run between, however many, and names the run or runs at the end with their
+state; `runs_behind` counts those that wait on a run, directly or not. So the runs to move first are
+`WHERE runs_behind > 0 AND head_run_ids = '{}'`. Runs that wait on each other have no head, and
+`head` says so. The state comes from what the server records, never from the words of
+`status_text`, which comes with its age and `status_current` (whether it still holds). The view builds
+on `workflow_run_wait_status`, `workflow_run_queue_priority`, `workflow_run_dependency_status` and
+`workflow_run_activity` and has no rules of its own for what those say. It holds no brief, question,
+error or command.
 The generated contract tells every orchestrator, including saved workflows, to report at
 step changes and during outside-party or long-job waits exceeding 10 minutes, saying what
 it is doing or waiting on, with no typed clock times or “since” annotations. New runs receive this contract; existing agents keep their prompts.
@@ -6557,6 +6585,7 @@ grants, across turns, with no token to keep:
   The `workflow_run_wait_status` view says for every run who it waits on now (`waiting_on`), whether
   that is Zach (`needs_owner`), and why a bot's run came back to them (`fallback_reason`,
   `fallback_notice`); the stall watchdog's sweep keeps the stored `activity_waiting_on` in step.
+  `workflow_runs_in_flight` puts that beside the run's state and the run at the head of its wait.
 - **An agent's runs.** A run that an agent started with its agent approval token
   (`workflow_runs.agent_token_id`) asks that agent first: while the token is live and lets it answer
   (`input`, or `approve` at a sign-off, in its scope), the run neither alerts Zach nor is in their

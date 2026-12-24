@@ -33,6 +33,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Workflow proposals, snapshots, expiry and decisions | `workflow_proposals`, `workflow_proposal_status` |
 | Proposal questions and agent answers | `workflow_proposal_comments` (filter proposal_id, order by id) |
 | Answer dispatch, command, agent, failure and completion | `workflow_proposal_questions`, `workflow_proposal_question_status` |
+| What is in flight: each open run's owner, state, what it waits on and the run at the head of that wait | `workflow_runs_in_flight` |
 | Runs, task input, current step, waiting note, errors | `workflow_runs` |
 | What needs the owner's input: proposals to review, runs waiting on a reply or sign-off | `workflow_proposal_status` (`effective_status = 'pending'`), `workflow_proposal_dependency_status`, `workflow_runs` (`status = 'waiting'`); see What needs owner input |
 | Request time and whether a reply is owed | `workflow_runs.requested_at`, `workflow_runs.answer_expected` |
@@ -220,6 +221,13 @@ SELECT id, at, kind, step, to_step, text
 FROM workflow_run_events
 WHERE run_id = '00000000-0000-4000-8000-000000000001' AND id > 0
 ORDER BY id LIMIT 100
+```
+
+What is in flight, and what does it wait for (the runs others wait for first within each state):
+
+```sql
+SELECT name, owner, state, waits_on, head, runs_behind, needs_owner, status_text, status_age_minutes, status_current
+FROM workflow_runs_in_flight ORDER BY state, runs_behind DESC LIMIT 100
 ```
 
 Find live and retained workflow agents by host and literal title substring:
