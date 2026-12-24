@@ -350,6 +350,9 @@ func (e *Engine) stopUnsaved(ctx context.Context, tx pgx.Tx, r run, msg string) 
 	if err := e.event(ctx, tx, r, "error", nil, nil, msg); err != nil {
 		return err
 	}
+	if err := e.noteUnansweredSteers(ctx, tx, r, Failed); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = $3, pending_command = NULL, start_retry_at = NULL,
 		start_retry_queued = false, resume_queued_at = NULL, queue_reason = '', updated_at = $4, finished_at = $4 WHERE id = $1`,
 		r.ID, Failed, msg, now); err != nil {

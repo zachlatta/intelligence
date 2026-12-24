@@ -791,6 +791,10 @@ func TestAReturnWhoseWorkIsNeverSavedStops(t *testing.T) {
 	f := newLogins(t)
 	f.allow("example/app")
 	run := f.running("/w/app")
+	asker := f.insertRun("seed-host", workflow.Succeeded, f.now) // steered into run, which owes it an answer
+	f.exec(`UPDATE workflow_runs SET answer_expected = true WHERE id = $1`, asker)
+	f.exec(`INSERT INTO workflow_run_answer_resolutions (run_id, account_id, kind, steered_to, reason, at) VALUES ($1, $2, 'steered', $3, '', $4)`,
+		asker, f.accountID, run, f.now)
 	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "fail", Why: "No login here.", BlockedBy: "credential"}); err != nil {
 		t.Fatal(err)
 	}
@@ -821,5 +825,8 @@ func TestAReturnWhoseWorkIsNeverSavedStops(t *testing.T) {
 	}
 	if n := f.str(`SELECT count(*) FROM commands WHERE kind = 'stop_run_agents'`); n != "1" {
 		t.Errorf("%s stops of its agents, want 1", n)
+	}
+	if n := f.str(`SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'steer_unanswered'`, asker); n != "1" {
+		t.Errorf("the run steered into it was told %s times that it is unanswered again, want once", n)
 	}
 }

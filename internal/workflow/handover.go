@@ -261,7 +261,7 @@ func (e *Engine) StoreHandover(ctx context.Context, account int64, runID, host, 
 	}
 	stored := false
 	defer func() {
-		if !stored { // with its pieces; what this misses, sweepHandovers deletes
+		if !stored { // with its pieces; what this misses, SweepHandovers deletes
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			_, _ = e.p.Exec(ctx, "DELETE FROM run_handovers WHERE id = $1 AND stored_at IS NULL", id)
