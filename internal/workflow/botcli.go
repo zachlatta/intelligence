@@ -846,36 +846,10 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "notify":
-		b, err := readText("--body", *body)
+		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, passOn: *passOn,
+			reason: *reason, request: *request, asked: *asked, about: *about}, readText)
 		if err != nil {
 			return usage(err)
-		}
-		req := map[string]any{"title": *title, "body": b, "urgency": *urgency}
-		if *withdrawPost != "" {
-			return withKey("/notify", map[string]any{"withdraw": *withdrawPost})
-		}
-		if *passOn != "" {
-			return withKey("/notify", map[string]any{"passOn": *passOn})
-		}
-		if *reason != "" {
-			req["reason"] = *reason
-		}
-		if *request != "" {
-			req["request"] = *request
-		}
-		if *asked != 0 {
-			req["asked"] = *asked
-		}
-		if *about != "" {
-			var ids []int64
-			for _, s := range strings.Split(*about, ",") {
-				id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-				if err != nil || id <= 0 {
-					return usage(errors.New("--about names messages by id: --about 12,15"))
-				}
-				ids = append(ids, id)
-			}
-			req["about"] = ids
 		}
 		return withKey("/notify", req)
 	case "done":
@@ -1065,4 +1039,45 @@ func (c agentTokenClient) botSQL(query string) int {
 	}
 	writeSQLTable(c.stdout, res)
 	return 0
+}
+
+type botNotifyArgs struct {
+	title, body, urgency, withdraw, passOn, reason, request, about string
+	asked                                                          int64
+}
+
+// botNotifyRequest is what bot notify sends: taking a post back or passing one on stands alone.
+func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, error)) (map[string]any, error) {
+	b, err := readText("--body", a.body)
+	if err != nil {
+		return nil, err
+	}
+	if a.withdraw != "" {
+		return map[string]any{"withdraw": a.withdraw}, nil
+	}
+	if a.passOn != "" {
+		return map[string]any{"passOn": a.passOn}, nil
+	}
+	req := map[string]any{"title": a.title, "body": b, "urgency": a.urgency}
+	if a.reason != "" {
+		req["reason"] = a.reason
+	}
+	if a.request != "" {
+		req["request"] = a.request
+	}
+	if a.asked != 0 {
+		req["asked"] = a.asked
+	}
+	if a.about != "" {
+		var ids []int64
+		for _, s := range strings.Split(a.about, ",") {
+			id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+			if err != nil || id <= 0 {
+				return nil, errors.New("--about names messages by id: --about 12,15")
+			}
+			ids = append(ids, id)
+		}
+		req["about"] = ids
+	}
+	return req, nil
 }

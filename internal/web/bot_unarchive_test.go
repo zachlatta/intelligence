@@ -10,7 +10,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// archivable makes a bot and answers it.
 func archivable(t *testing.T, h http.Handler, slug, name string, primary bool) bot.Bot {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{"slug": slug, "name": name, "primary": primary, "provider": "claude", "model": "claude-opus-5-5",
