@@ -130,9 +130,6 @@ func insert(ctx context.Context, q interface {
 	if actor.Kind == "" {
 		actor = ActorFrom(ctx)
 	}
-	if actor.Kind == "" {
-		actor.Kind = ActorServer
-	}
 	result := e.Result
 	if result == "" {
 		result = ResultDone

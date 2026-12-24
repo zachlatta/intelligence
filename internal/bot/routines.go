@@ -282,9 +282,10 @@ func saveMovedRoutine(ctx context.Context, tx pgx.Tx, r Routine, was string, now
 }
 
 // auditRoutineMove records that routine id went from status was to the one it has now: as the change
-// of the request ctx carries when someone asked for it, else as the server's own. A one-time routine's own way through its one run is left out: it ends as its
-// slot fires, and is active again while that run is retried, which bot_routine_firings and bot_turns
-// say; its being paused, or let go on after that, is recorded like any other's.
+// of the request ctx carries when someone asked for it, else as the server's own. A one-time
+// routine's own way through its one run is left out: it ends as its slot fires, and is active again
+// while that run is retried, which bot_routine_firings and bot_turns say; its being paused, or let
+// go on after that, is recorded like any other's.
 func auditRoutineMove(ctx context.Context, tx pgx.Tx, id, was string, asked bool, now time.Time) error {
 	r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1`, id))
 	if err != nil {

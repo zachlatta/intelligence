@@ -223,12 +223,13 @@ The hierarchy is hosts > workspaces > agents:
   Rows are kept for good: a trigger refuses every `UPDATE`, `DELETE` and `TRUNCATE`, and deleting a
   host or bot leaves its rows. The address is the last `X-Forwarded-For` entry, the one the reverse
   proxy adds. A new `POST`, `PUT`, `PATCH` or `DELETE` route needs an entry in `routeAuditPolicy`
-  (`internal/web/audit_coverage_test.go`): its trail, or why it needs none. The `security_invoker` view `audit_log` unions `audit_events` with `workflow_run_events`,
+  (`internal/web/audit_coverage_test.go`): its trail, or why it needs none. The `security_invoker`
+  view `audit_log` unions `audit_events` with `workflow_run_events`,
   `workflow_proposal_events`, `agent_approval_token_uses`, `secret_events`, `secret_policy_events`,
   `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`, and
   `gateway_budget_events`, which are not copied: those a request writes keep who made it in `caller`
-  (some rows from before that column have `actor_kind` `unknown`). Browse it on `/audit` (linked from **Account**), or query `audit_log` with
-  `intelligence sql`:
+  (some rows from before that column have `actor_kind` `unknown`). Browse it on `/audit` (linked from
+  **Account**), or query `audit_log` with `intelligence sql`:
 
   What happened to a host (including who removed it, which browser session/device, and how many saved
   chats were deleted with it):
@@ -7619,6 +7620,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /account`: the account's hosts (online, archived, when each joined and last used its key,
   with Archive or Unarchive and Remove), how to
   install one, the form that adds a host by its code, and the password form.
+- `GET /audit`: the audit log in plain words, newest first, 100 a page (linked from Account). Filters:
+  `?object=` (an id, or part of an id or name), `?actor=` (a kind, or `kind:id`) and `?steps=1` (every step
+  of workflow runs too); `?before=` is the event the page before ended with.
 - `GET /hosts/{host}/agents/{id}`: one agent's transcript as turns: messages rendered as Markdown
   (raw HTML shown as text, unsafe links dropped, file-share images loaded inline and other images named), thinking folded to
   a line, and runs of tool calls as a compact list that opens per call (commands with exit codes,
@@ -7667,6 +7671,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session
   cookie); 401 for a wrong username or password. `DELETE /api/session` signs it out.
+  `DELETE /api/sessions/{id}` signs out any one browser of the account by its `sessions.id` (204;
+  404 for one the account does not have).
   Both sign-in and account creation accept an optional `next` local path for session diagnostics.
 - `PUT /api/account/password` with `{"current", "password"}`: changes the password, signs every
   browser of the account out and this one in again (204).

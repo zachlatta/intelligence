@@ -28,7 +28,7 @@ func ParseDevice(ua string) string {
 		browser = "Firefox"
 	case strings.Contains(ua, "Chrome/") || strings.Contains(ua, "CriOS/") || strings.Contains(ua, "Chromium/"):
 		browser = "Chrome"
-	case strings.Contains(ua, "Safari/") && !strings.Contains(ua, "Chrome/"):
+	case strings.Contains(ua, "Safari/"):
 		browser = "Safari"
 	case strings.HasPrefix(ua, "curl/"):
 		browser = "curl"
@@ -63,7 +63,7 @@ func ParseDevice(ua string) string {
 		return osName
 	}
 	if len(ua) > 80 {
-		return ua[:80]
+		return strings.ToValidUTF8(ua[:80], "") // without the half of a character the cut may leave
 	}
 	return ua
 }

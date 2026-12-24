@@ -346,7 +346,8 @@ func lockWorkflowAccount(ctx context.Context, tx pgx.Tx, account int64) error {
 // applyWorkflowState is the sole workflow persistence path for direct writes and
 // reviewed approval/undo. The caller holds the account and current workflow locks.
 // Deletion preserves the definition version; creates, updates and restores save a
-// new immutable definition. Each is audited here (audit_events). All deletion paths use terminal status, not timestamps.
+// new immutable definition. Each is audited here (audit_events). All deletion paths use terminal
+// status, not timestamps.
 func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int64, id string, current, target *WorkflowState) (string, *WorkflowState, error) {
 	s := *target
 	at := e.Now()

@@ -1195,3 +1195,37 @@ func TestAuditRetryIsWhoeverAskedForIt(t *testing.T) {
 		}
 	}
 }
+
+// TestRevokingASessionIsTheAccountsOwn: a browser signs out another of its account by id, and no
+// other account's; what it cannot is refused, and recorded.
+func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	mine := h.(*testServer).acct.ID
+	bob := extraAccountFor(t, h, "bob")
+	session := func(account int64, hash string) (id string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, kind)
+			VALUES ($1, $2, now(), now() + interval '1 day', now(), 'browser') RETURNING id::text`, hash, account).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	other, bobs := session(mine, "other"), session(bob.ID, "bobs")
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{{other, http.StatusNoContent}, {other, http.StatusNotFound}, {bobs, http.StatusNotFound}, {"not-an-id", http.StatusNotFound}} {
+		if rec := call(t, h, http.MethodDelete, "/api/sessions/"+tc.id, "", nil); rec.Code != tc.want {
+			t.Errorf("revoke %s = %d %s, want %d", tc.id, rec.Code, rec.Body, tc.want)
+		}
+	}
+	var left, refused int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM sessions WHERE id::text = ANY($1)),
+		(SELECT count(*) FROM audit_events WHERE account_id = $2 AND action = 'session.revoke' AND result = 'refused')`, []string{other, bobs}, mine).Scan(&left, &refused); err != nil {
+		t.Fatal(err)
+	}
+	if left != 1 || refused != 3 {
+		t.Errorf("%d sessions left and %d refusals recorded, want bob's 1 and 3", left, refused)
+	}
+}

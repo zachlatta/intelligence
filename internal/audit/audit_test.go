@@ -86,6 +86,7 @@ func TestParseDeviceAndClientAddr(t *testing.T) {
 		{"Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0", "Firefox on Linux"},
 		{"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", "Edge on Windows"},
 		{"IntelligenceAndroid/1.0 (Pixel)", "Intelligence Android app"},
+		{strings.Repeat("a", 79) + "é", strings.Repeat("a", 79)}, // never cut through a character
 		{"", ""},
 	}
 	for _, tc := range cases {

@@ -173,3 +173,19 @@ func TestAuditWordsHaveTheirObject(t *testing.T) {
 		}
 	}
 }
+
+// TestAuditPageTakesAnyFilter: text Postgres refuses (half a character, a NUL) finds nothing rather
+// than failing the page, and a long filter is never cut through a character.
+func TestAuditPageTakesAnyFilter(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	name := strings.Repeat("a", 199)
+	addAudit(t, d, ts.acct.ID, 1, "browser", ts.acct.Username, "bot.delete", "bot", "bot-1", "done", `{"name":"`+name+`é"}`, `{}`, "")
+	if got := auditSays(t, h, "/audit?object="+url.QueryEscape(name+"é")); len(got) != 1 {
+		t.Errorf("a name whose 200th byte is inside a character found %d rows, want 1", len(got))
+	}
+	for _, query := range []string{"object=%ff", "object=%00", "actor=browser%3A%ff", "actor=%00", "before=%ff", "before=%00"} {
+		auditSays(t, h, "/audit?"+query)
+	}
+}

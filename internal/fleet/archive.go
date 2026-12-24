@@ -61,6 +61,9 @@ func (r *Registry) SetArchived(ctx context.Context, host string, archived bool, 
 		if err != nil {
 			return err
 		}
+		if archived == (was != nil) {
+			return nil
+		}
 		if !archived {
 			if _, err := tx.Exec(ctx, "UPDATE hosts SET archived_at = NULL WHERE name = $1", host); err != nil {
 				return err
@@ -75,11 +78,8 @@ func (r *Registry) SetArchived(ctx context.Context, host string, archived bool, 
 				Action:     "host.unarchive",
 				ObjectType: "host",
 				ObjectID:   host,
-				Summary:    map[string]any{"host": host, "before": map[string]any{"archived": was != nil}, "after": map[string]any{"archived": false}},
+				Summary:    map[string]any{"host": host, "before": map[string]any{"archived": true}, "after": map[string]any{"archived": false}},
 			})
-		}
-		if was != nil {
-			return nil
 		}
 		var runs int
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM workflow_runs WHERE host = $1 AND status IN "+activeRunStatuses, host).Scan(&runs); err != nil {

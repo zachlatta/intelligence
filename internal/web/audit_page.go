@@ -268,16 +268,21 @@ func (f auditFilter) url(before string) string {
 }
 
 func auditFilterFrom(q url.Values) auditFilter {
-	f := auditFilter{Object: strings.TrimSpace(q.Get("object")), Actor: strings.TrimSpace(q.Get("actor")), Steps: q.Get("steps") == "1"}
-	f.Object = f.Object[:min(len(f.Object), 200)]
+	f := auditFilter{Object: auditParam(q, "object"), Actor: auditParam(q, "actor"), Steps: q.Get("steps") == "1"}
+	f.Object = strings.ToValidUTF8(f.Object[:min(len(f.Object), 200)], "") // without the half of a character the cut may leave
 	f.Kind, f.ID, _ = strings.Cut(f.Actor, ":")
 	return f
+}
+
+// auditParam is q's name as text Postgres takes: no NUL and no invalid UTF-8.
+func auditParam(q url.Values, name string) string {
+	return strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(q.Get(name), ""), "\x00", ""))
 }
 
 func auditPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		f := auditFilterFrom(r.URL.Query())
-		before := r.URL.Query().Get("before")
+		before := auditParam(r.URL.Query(), "before")
 		rows, err := readAuditRows(r.Context(), v.pool, f, before)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

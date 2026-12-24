@@ -45,7 +45,7 @@ func (r *Registry) SetIntermittent(ctx context.Context, host string, intermitten
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnknownHost
 		}
-		if err != nil {
+		if err != nil || before == intermittent {
 			return err
 		}
 		if _, err := tx.Exec(ctx, "UPDATE hosts SET intermittent = $2 WHERE name = $1", host, intermittent); err != nil {
