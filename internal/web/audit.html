@@ -1,0 +1,71 @@
+{{define "audit"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audit log · Intelligence</title>
+{{template "css"}}
+<style>
+  .audit-filter { display: flex; flex-wrap: wrap; gap: .5rem .7rem; align-items: end; margin: 0 0 1rem; padding: .85rem 1.1rem; }
+  .audit-filter label { display: grid; gap: .25rem; margin: 0; font-size: 12.5px; flex: 1 1 14rem; min-width: 0; }
+  .audit-filter label.check { display: flex; flex-wrap: wrap; flex: 1 1 100%; gap: .45rem; align-items: center; font-weight: 400; }
+  .audit-filter label.check input { flex: none; min-width: 0; width: auto; margin: 0; }
+  .audit-filter input[type=search], .audit-filter select { width: 100%; min-width: 0; margin: 0; }
+  .audit-list { list-style: none; margin: 0; padding: 0; }
+  .audit-list > li { padding: .7rem 1.1rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .audit-list > li:first-child { border-top: 0; }
+  .audit-say { font-size: 14px; }
+  .audit-note { font-size: 13px; color: var(--fg-2); margin-top: .1rem; }
+  .audit-list details { font-size: 12.5px; margin-top: .1rem; }
+  .audit-list summary { cursor: pointer; color: var(--muted); width: max-content; padding: .15rem 0; }
+  .audit-list dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .9rem; margin: .4rem 0; }
+  .audit-list dt { color: var(--muted); }
+  .audit-list dd { margin: 0; min-width: 0; }
+  .audit-list pre { margin: .3rem 0 0; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: var(--radius); white-space: pre-wrap; font-size: 12px; }
+  .audit-more { display: flex; gap: .6rem; justify-content: center; margin: 1rem 0; }
+  @media (max-width: 40rem) {
+    .audit-filter { padding: .8rem; }
+    .audit-filter .btn { flex: 1; justify-content: center; }
+    .audit-list > li { padding: .7rem .85rem; }
+    .audit-list summary { padding: .45rem 0; }
+  }
+</style>
+</head>
+<body>
+{{template "top" "/account"}}
+<main class="container page mid" data-page="audit">
+<div class="page-head">
+  <div><h1>Audit log</h1>
+  <p class="sub">Who changed what in your account, when and from where, newest first. Nobody can edit or delete it.</p></div>
+  <a class="btn sm" href="/account">Account</a>
+</div>
+<form class="card audit-filter" id="audit-filter" method="get" action="/audit">
+  <label>What <input type="search" name="object" value="{{.Filter.Object}}" placeholder="A host, bot or workflow" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200"></label>
+  <label>Who <select name="actor">
+    <option value="">Anyone</option>
+    {{if .Filter.ID}}<option value="{{.Filter.Actor}}" selected>{{.ActorName}}</option>{{end}}
+    {{range .Kinds}}<option value="{{.Kind}}"{{if and (eq .Kind $.Filter.Kind) (not $.Filter.ID)}} selected{{end}}>{{.Label}}</option>{{end}}
+  </select></label>
+  <button class="btn primary">Filter</button>
+  {{if or .Filter.Object .Filter.Actor .Filter.Steps}}<a class="btn" href="/audit">Clear</a>{{end}}
+  <label class="check"><input type="checkbox" name="steps" value="1"{{if .Filter.Steps}} checked{{end}}> Show every step of workflow runs</label>
+</form>
+{{if .Rows}}<div class="card"><ol class="audit-list" id="audit-list">{{range .Rows}}
+  <li data-action="{{.Action}}">
+    <div class="audit-say"><a href="{{.WhoURL}}" title="Everything by the same actor">{{.Who}}</a> {{.Did}}{{.From}}{{if .Why}} <span class="badge red">{{.Why}}</span>{{end}}</div>
+    {{with .Gone}}<div class="audit-note">Deleted with it: {{.}}</div>{{end}}{{with .Changed}}<div class="audit-note">Changed: {{.}}</div>{{end}}
+    <details><summary title="Details">{{at .At "minute"}}</summary>
+      <dl><dt>Action</dt><dd><code>{{.Action}}</code></dd>
+        {{if .ObjectID}}<dt>On</dt><dd><a href="{{.ObjectURL}}">{{.ObjectType}} {{.ObjectID}}</a></dd>{{end}}
+        {{with .SessionID}}<dt>Session</dt><dd><code>{{.}}</code></dd>{{end}}
+        {{with .ClientAddr}}<dt>Address</dt><dd>{{.}}</dd>{{end}}
+        <dt>By</dt><dd>{{.ActorKind}} {{.ActorID}}</dd></dl>
+      {{with .Details}}<pre>{{.}}</pre>{{end}}
+    </details>
+  </li>{{end}}
+</ol></div>
+{{else}}<p class="empty-state">{{if or .Filter.Object .Filter.Actor .Paged}}Nothing matches.{{else}}Nothing yet.{{end}}</p>{{end}}
+{{if or .Older .Paged}}<div class="audit-more">{{if .Paged}}<a class="btn" href="{{.Newest}}">Newest</a>{{end}}{{with .Older}}<a class="btn" href="{{.}}" rel="next">Older</a>{{end}}</div>{{end}}
+</main>
+</body>
+</html>{{end}}

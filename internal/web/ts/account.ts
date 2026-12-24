@@ -3,6 +3,7 @@
 import { wireClientGatewayTokens } from "./lib/gatewaytokens";
 import { clearOfflineData } from "./lib/offline_clear";
 import { wireHostArchiveButtons } from "./lib/hostarchive";
+import { wireHostRemoveButtons } from "./lib/hostremove";
 import { wireSQLTokens } from "./lib/sqltokens";
 
 
@@ -210,21 +211,7 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
     });
   });
 
-  for (const b of document.querySelectorAll<HTMLButtonElement>("button.remove")) {
-    b.addEventListener("click", () => {
-      const host = b.dataset.host ?? "";
-      if (
-        !confirm(
-          "Remove " +
-            host +
-            "? Its key stops working, and what it reported is deleted. It asks to join again with a new code.",
-        )
-      ) {
-        return;
-      }
-      void send("DELETE", "/api/hosts/" + encodeURIComponent(host), null, null, () => location.reload());
-    });
-  }
+  wireHostRemoveButtons(document, document.getElementById("hosts-progress"));
 
   wireHostArchiveButtons(document, document.getElementById("hosts-progress"));
 

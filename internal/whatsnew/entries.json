@@ -1,5 +1,13 @@
 [
   {
+    "id": "audit-log",
+    "released": "2026-12-24",
+    "title": "Audit log: who changed what, when and from where",
+    "summary": "Account now links an Audit log (/audit): every change to your hosts, sign-ins, tokens, bots, workflows, schedules and settings in plain words, newest first, with the browser or agent that made it, what was deleted with it and attempts that were refused. Filter it by what changed or by who. Agents can ask the same with intelligence sql, from the audit_log view. Removing a host now also says how many saved agent chats go with it, and offers Archive to keep them.",
+    "media": "audit-log.png",
+    "mediaAlt": "The Audit log page on a local instance with throwaway data: You removed host host-old from Chrome on Mac, with 312 saved agent chats deleted, above an archived host, a failed sign-in, a sign-in from an iPhone and a changed bot, with filters for what and who."
+  },
+  {
     "id": "android-bot-bubbles",
     "released": "2026-12-24",
     "title": "Bot chats float as Android bubbles, one per bot",

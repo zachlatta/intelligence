@@ -457,6 +457,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /whats-new/media/{name}", whatsNewMedia())
 	mux.HandleFunc("GET /whats-new", a.page(func(v viewer) http.HandlerFunc { return whatsNewPage(cfg, v) }))
 	mux.HandleFunc("POST /api/whats-new/seen", a.write(a.markWhatsNewSeen))
+	mux.HandleFunc("GET /audit", a.page(func(v viewer) http.HandlerFunc { return auditPage(cfg, v) }))
 	mux.HandleFunc("GET /account", a.page(func(v viewer) http.HandlerFunc { return accountPage(cfg, v) }))
 	// hosts: joining an account, and their streams
 	mux.HandleFunc("POST /api/host-enrollments", a.enroll)

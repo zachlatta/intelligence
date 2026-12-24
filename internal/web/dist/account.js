@@ -237,6 +237,57 @@
     }
   }
 
+  // internal/web/ts/lib/hostremove.ts
+  var chats = (n) => n === 1 ? "1 saved agent chat" : n.toLocaleString("en-US") + " saved agent chats";
+  var removeWarning = (host, saved, archived) => "Its key stops working and everything " + host + " reported is deleted for good" + (saved > 0 ? ", including " + chats(saved) : ". It has no saved agent chats") + ". " + (saved > 0 ? archived ? "It is archived, which keeps them. " : "To keep them, archive the host instead. " : "") + "A removed host can only join again with a new code.";
+  function wireHostRemoveButtons(root, out, reload = () => location.reload()) {
+    const dialog = root.getElementById("remove-host");
+    if (!dialog)
+      return;
+    const part = (name) => dialog.querySelector("[data-part=" + name + "]");
+    const archive = part("archive");
+    const remove = part("remove");
+    const progress = part("progress");
+    let host = "";
+    for (const b of root.querySelectorAll("button.remove[data-host]")) {
+      b.addEventListener("click", () => {
+        host = b.dataset.host ?? "";
+        const saved = Number(b.dataset.chats ?? "0");
+        const archived = b.dataset.archived === "true";
+        part("title").textContent = "Remove " + host + "?";
+        part("warning").textContent = removeWarning(host, saved, archived);
+        remove.textContent = saved > 0 ? "Remove and delete " + chats(saved).replace(" saved agent", "") : "Remove";
+        archive.hidden = archived;
+        progress.textContent = "";
+        dialog.showModal();
+      });
+    }
+    part("cancel").addEventListener("click", () => dialog.close());
+    archive.addEventListener("click", () => {
+      archive.disabled = true;
+      setHostArchived(host, true, progress, reload).finally(() => {
+        archive.disabled = false;
+      });
+    });
+    remove.addEventListener("click", () => {
+      remove.disabled = true;
+      (async () => {
+        const res = await fetch("/api/hosts/" + encodeURIComponent(host), { method: "DELETE" });
+        if (res.ok) {
+          dialog.close();
+          if (out)
+            out.textContent = "";
+          reload();
+          return;
+        }
+        progress.className = "progress warn";
+        progress.textContent = (await res.text()).trim();
+      })().finally(() => {
+        remove.disabled = false;
+      });
+    });
+  }
+
   // internal/web/ts/lib/sqltokens.ts
   var jsonHeaders2 = { "Content-Type": "application/json" };
   function timeCell2(at, empty) {
@@ -569,15 +620,7 @@
         location.href = "/login";
       });
     });
-    for (const b of document.querySelectorAll("button.remove")) {
-      b.addEventListener("click", () => {
-        const host = b.dataset.host ?? "";
-        if (!confirm("Remove " + host + "? Its key stops working, and what it reported is deleted. It asks to join again with a new code.")) {
-          return;
-        }
-        send("DELETE", "/api/hosts/" + encodeURIComponent(host), null, null, () => location.reload());
-      });
-    }
+    wireHostRemoveButtons(document, document.getElementById("hosts-progress"));
     wireHostArchiveButtons(document, document.getElementById("hosts-progress"));
     for (const c of document.querySelectorAll("input.intermittent")) {
       c.addEventListener("change", () => {

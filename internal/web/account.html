@@ -34,9 +34,19 @@
     <td><input type="checkbox" class="intermittent" data-intermittent-host="{{.Host}}"{{if .Intermittent}} checked{{end}} aria-label="{{.Host}} comes and goes" title="Comes and goes (a laptop): new work only while it is up and reporting"></td>
     <td class="meta">{{ago $.Now .Joined}}</td><td class="meta">{{with .Used}}{{ago $.Now .}}{{else}}never{{end}}</td>
     <td class="actions">{{if .Archived}}<button class="btn ghost sm" type="button" data-unarchive-host="{{.Host}}">Unarchive</button>{{else}}<button class="btn ghost sm" type="button" data-archive-host="{{.Host}}" title="An old host: leave it out of Host monitoring and give it no new work, keeping its key and history">Archive</button>{{end}}
-      <button class="btn ghost sm remove" data-host="{{.Host}}" title="Delete it and everything it reported; its key stops working">Remove</button></td></tr>{{end}}</tbody>
+      <button class="btn ghost sm remove" data-host="{{.Host}}" data-chats="{{.Chats}}" data-archived="{{.Archived}}" title="Delete it and everything it reported, saved agent chats included; its key stops working">Remove</button></td></tr>{{end}}</tbody>
 </table></div></div>
 <p id="hosts-progress" class="progress" role="status"></p>
+<dialog id="remove-host" aria-labelledby="remove-host-title">
+  <h2 id="remove-host-title" data-part="title"></h2>
+  <p data-part="warning"></p>
+  <p class="progress" data-part="progress" role="status"></p>
+  <div class="form-actions">
+    <button type="button" class="btn primary" data-part="archive">Archive instead</button>
+    <button type="button" class="btn danger" data-part="remove">Remove</button>
+    <button type="button" class="btn ghost" data-part="cancel">Cancel</button>
+  </div>
+</dialog>
 {{else}}<p class="empty-state">No hosts yet.</p>{{end}}
 
 <h2 class="section-title" id="add">Add a host</h2>
@@ -91,6 +101,12 @@
   </tr>{{else}}<tr><td colspan="5" class="meta">No devices subscribed yet.</td></tr>{{end}}</tbody>
 </table></div></div>
 {{end}}
+
+<h2 class="section-title" id="audit">Audit log</h2>
+<div class="card form">
+  <p class="meta">Who changed what in your account, when and from where: hosts, sign-ins, tokens, bots, workflows and everything else, with what was deleted.</p>
+  <div class="form-actions"><a class="btn" href="/audit" id="audit-link">Open the audit log</a></div>
+</div>
 
 <h2 class="section-title" id="pdw">PDW for V2 workflows</h2>
 <div class="card form">
@@ -213,6 +229,11 @@
   .progress.warn { padding: .55rem .8rem; border-radius: var(--radius); border: 1px solid var(--red-line); background: var(--red-bg); white-space: pre-wrap; font-size: 13px; }
   .gateway-token-providers { border: 0; padding: 0; margin: .4rem 0 0; background: none; display: flex; gap: 1rem; flex-wrap: wrap; }
   .gateway-token-providers legend { padding: 0; margin-bottom: .3rem; font-weight: 600; }
+  #remove-host { width: min(30rem, calc(100vw - 2rem)); padding: 1.1rem 1.25rem; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--panel); color: var(--fg); }
+  #remove-host::backdrop { background: rgb(0 0 0 / .45); }
+  #remove-host h2 { margin: 0 0 .5rem; font-size: 16px; overflow-wrap: anywhere; }
+  #remove-host p { margin: 0 0 .8rem; overflow-wrap: anywhere; }
+  #remove-host .form-actions { flex-wrap: wrap; }
   pre { overflow-x: auto; padding: .5rem .7rem; border: 1px solid var(--line, #8884); border-radius: var(--radius); font-size: 13px; }
 </style>
 <script src="/account.js" defer></script>

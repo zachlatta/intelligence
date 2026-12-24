@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -74,12 +73,14 @@ type accountHost struct {
 	// draining or archived.
 	Intermittent bool
 	Availability string
-	Archived     bool // an old host put away (hosts.archived_at): Unarchive brings it back
+	Chats        int64 // saved agent chats, deleted with it
+	Archived     bool  // an old host put away (hosts.archived_at): Unarchive brings it back
 }
 
 // accountHostsSQL is the account's hosts, read through its own role (so only its own).
 const accountHostsSQL = `SELECT k.host, k.created_at, k.last_used_at, coalesce(s.online, false),
-	coalesce(s.intermittent, false), coalesce(s.availability, 'offline'), coalesce(s.archived, false)
+	coalesce(s.intermittent, false), coalesce(s.availability, 'offline'), coalesce(s.archived, false),
+	(SELECT count(*) FROM transcripts t WHERE t.host = k.host)
 	FROM host_keys k LEFT JOIN host_status s ON s.name = k.host ORDER BY k.host`
 
 type accountMCPToken struct {
@@ -107,15 +108,7 @@ func (c accountClientToken) CapText() string {
 	if c.CapTokens == nil {
 		return ""
 	}
-	digits := strconv.FormatInt(*c.CapTokens, 10)
-	var b strings.Builder
-	for i, d := range digits {
-		if i > 0 && (len(digits)-i)%3 == 0 {
-			b.WriteByte(',')
-		}
-		b.WriteRune(d)
-	}
-	return b.String()
+	return groupDigits(*c.CapTokens)
 }
 
 const accountClientTokensSQL = `SELECT id::text, name, host, providers, cap_tokens, minted_at, last_used_at, expires_at
@@ -204,7 +197,7 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		hosts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (accountHost, error) {
 			var b accountHost
-			return b, row.Scan(&b.Host, &b.Joined, &b.Used, &b.Online, &b.Intermittent, &b.Availability, &b.Archived)
+			return b, row.Scan(&b.Host, &b.Joined, &b.Used, &b.Online, &b.Intermittent, &b.Availability, &b.Archived, &b.Chats)
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
