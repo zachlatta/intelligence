@@ -55,20 +55,22 @@ func promptCases() map[string]PromptInput {
 
 // promptsBeforeChannels are the SHA-256 of each case's system and turn prompts, recorded by this test on
 // the server before Channels, never on this one: main at 5b506024 (including legacy_prompt and owner standing rules).
+// Three were recorded again for words that have nothing to do with Channels: who may delegate ("primary"), and a decision that
+// names its request ("owner_main, background" and "goes on"). Without those words they are as they were.
 var promptsBeforeChannels = map[string]string{
 	"chat":                        "e5c899c5a3113a9cd085f8655ce7461a9393c91294075d1726330acbceace92e",
 	"container":                   "d03f441f3b49ab565e5a0ccf24990cbdef60d3ab809da9be017f8ced22728ba8",
 	"heartbeat":                   "961164e6225ff52ba0a0f8f2302c44893fdf3c1e324af586319323c4f4ee952b",
 	"lanes":                       "526b22bbda2030589fc846dab2aeabe72156a14703312bf5fd938772e77d5c03",
-	"primary":                     "07b510ef81682073c5217d88f60efe9a5ac7fb6291495f2d02e9db86f102df6d",
+	"primary":                     "99d3ea371c24612d7cad8fa975e256d5920ecde39eb13b17a80a8a8956ad89c7",
 	"routine":                     "3205932cbb51ed08213510344425b7fa0fad94165920984a74e68cdcfc5fef9a",
 	"legacy_prompt":               "38d82e982dda6706af2e5810bdfce8eaa707e2ff87df8672e4af5c3f10a0111a",
 	"owner_rules":                 "c2831f655948b946a0b78db77a7adc36a2e887bd44536c398e155fbce4e357f0",
 	"owner_main, container":       "66071c4fe267998d386693df882a25faa8b5e8052bba64f02750d26b04fcbb20",
 	"owner_main, just turned off": "82b926f9dbe8f6b6dc77c90145b0a650bd8a805e8fd3d69ae53619c94799e514",
 	"broken lines":                "f5418e0a670e6b6b9d8678764204463f441dc8b000ac9421e166397a9f2df6f0",
-	"owner_main, background":      "4435785ffb9e05e8154c803c213a4e5bb1a741b21aecf9e3777477faa05fc932",
-	"owner_main, goes on":         "1c71d3332bc819bb7cf8ca4c51a2c9ce17ccd50c204c133046c1a9845d4fca14",
+	"owner_main, background":      "eda1250e81ece8b5a248cb02ed891d1f2a59cb02cb310cbf89b414dd672f738a",
+	"owner_main, goes on":         "6171f38f5e62f332831a66906f6540552acd64e4309a1b64da05df1baa66d93b",
 	"owner_main, for another":     "98760dbc95a9094827481521bddc4fb1e590c9e87371f385b86d7615c0f41466",
 	"owner_main, routine":         "eaaa0476981d087ab4d1afac75e5d270206da9866dc7d7fb153acb27794449bc",
 	"owner_main, main":            "1ee68ba929f0d12ded5ea4839266bb35db7aad87d3eabf0a49e944742a99479c",

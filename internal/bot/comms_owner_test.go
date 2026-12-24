@@ -276,7 +276,7 @@ func TestAReplyToATopicsPostGoesToTheTopic(t *testing.T) {
 	a := f.atWork(next, "agent-1")
 	has(t, "its prompt", asks(a.Prompt), "They answered you in your main chat", "> Turn it on, and ask @beta-bot to watch")
 	f.says(next, "It is on again.")
-	outcome := f.count1(`SELECT id::text FROM bot_owner_posts WHERE reason = 'asked' AND body = 'It is on again.' AND status = 'posted'`)
+	outcome := f.count1(`SELECT id::text FROM bot_owner_posts WHERE reason = 'asked' AND title = 'It is on again.' AND status = 'posted'`)
 
 	next = reply("And tomorrow?", outcome)
 	f.atWork(next, "agent-1")
