@@ -2931,6 +2931,11 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   The result lists the agents it archived (`parkedAgents`) and counts them (`archivedAgents`). A
   run waiting on Zach sends it; a `send_message` to a parked agent refreshes it first, along with
   the sub-agents named in its optional `unparkAgents`.
+- `stop_run_agents`: `runId`, `agentIds` (the run's orchestrator and project finder), and optionally
+  `keepAgent`, `workspaceId` and `knownAgents`. Stops an ended V1 run's agents and the commands they
+  left running (Stopping an ended run's agents, below). Only the workflow engine queues it: the
+  commands API refuses it. The result is `{"stopRun":{"agents","processes","notStopped","leftAlone",
+  "processesUnchecked"}}`.
 - `worktree_diff`: `workspaceId`. The host reads the workspace directory's uncommitted changes with
   `git status` and `git diff` against `HEAD` (staged, unstaged and untracked files), without
   changing the checkout or index. The result is `{"workspaceId","worktreeDiff"}`, where
@@ -4661,7 +4666,40 @@ so its final CLI reply returns before its workspace and agents are archived. It 
 restarts and temporary read failures until the cleanup command expires. The final reply tells
 it to archive any sub-agents it started outside this workspace, then end its turn. A failed
 orchestrator start also archives any workspace it made. Explicit `fail` and cancellation leave
-the workspace for inspection; cancellation stops the orchestrator.
+the workspace for inspection, and stop the run's agents.
+
+**Stopping an ended run's agents.** However a V1 run is canceled (its page, the API, a bot or
+approval token, a devbox teardown), the same transaction queues `stop_run_agents` for its host, so a cancel never waits
+for a host or fails because one is offline. The orchestrator's own `fail` and `cancel` queue it too, for its
+sub-agents only: it ends its own turn. A container run has none: its agents go with its container.
+
+- **Which agents.** The orchestrator or project finder, and every agent started from one of them by
+  parent id, however deep and in any workspace. The host reads the tree from its own Paseo daemon and
+  looks again until nothing of the run has worked for 30 seconds (at most 2 minutes), so a sub-agent
+  that was still being created, or an orchestrator that a stopped sub-agent's notice woke, is caught.
+  An orchestrator whose start is reported only after the run ended is stopped when the report comes.
+- **Never.** Another run's agents (one this run launched too), a bot's, or a person's own session,
+  also in the run's workspace, and any agent whose parents cannot all be followed to the run. One of
+  those that is working in the run's workspace is named in the history instead. An agent that gets a
+  message through Intelligence after the run ended is in use again, and left alone. A message typed
+  straight into Paseo in that first half minute is not known here, and its turn is stopped too.
+- **Interrupt only.** No agent is archived or deleted; transcripts, the worktree, its branch and
+  uncommitted files stay.
+- **Commands left running** (Linux hosts). An interrupt alone does not end them all: a background command
+  of Claude's survives it, and so does what `timeout` runs for Codex and Antigravity. So the host notes the
+  tree's commands before it interrupts, and ends those still there: SIGTERM, 5 seconds, SIGKILL,
+  each only after checking that the pid is still the process it noted. It ends only what it saw running under
+  a stopped agent's shell tool, in that command's own session and with that agent's `PASEO_AGENT_ID`; never the
+  agent's runtime, its MCP servers or the Paseo daemon. What detached itself (`setsid`, `nohup … &` whose shell has gone) may serve
+  others: it is left alone and named. A container a command started, and a sub-agent on another
+  host, are not seen at all.
+- **What the run says.** Its history gets one `agents_stopped` line: what was stopped, what could not
+  be, and what was left alone, by agents' titles and processes' short names, never a command line. The command's own `result`
+  (`stopRun`) has the same in `commands`.
+- **A host that is away** has an hour to come back and still stops them. After that nothing more is
+  tried: the history says that the host did not connect and the agents may still be working there. (A late answer from a
+  host that had the command is added.) A host whose client is older than this command gets an
+  ordinary `cancel_agent` for each agent of the run that Intelligence knows of, and the history says so.
 
 Cleanup is durable across server and host restarts, with a 24-hour expiry. `workflow_runs.archive_command`
 links to `commands` for its progress, error and result; the run page shows that status too. An archive
@@ -7777,7 +7815,7 @@ origin (another site's request is refused with 403), and those with a body must 
   access, above; a PDW failure leaves it out and is logged, never failing the sync). 503 without
   `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
-  stops its orchestrator (204).
+  stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
   "note", "deliverable", "into", "secrets", "blockedBy", "change", "check"}` and `Authorization: Bearer <the run's host's key>`:
   `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch) and `check` (how a V1 run's

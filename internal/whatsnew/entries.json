@@ -1,5 +1,13 @@
 [
   {
+    "id": "cancel-stops-agents",
+    "released": "2026-12-24",
+    "title": "Canceling a run stops its builders and checkers too",
+    "summary": "Cancel a run on a Paseo host, from any page or from the run itself, and Intelligence now stops every agent the run started that is still working, along with the commands those agents left running, such as tests. The run page's Activity then says in one line what was stopped and what was left alone. Agents, worktree, branch and files are all kept, and other runs, bots and your own sessions are not touched. A host that is offline stops them when it reconnects within an hour.",
+    "media": "cancel-stops-agents.png",
+    "mediaAlt": "A local run page with throwaway data for a canceled run named Rebuild the watering plan. Its Activity shows Run canceled, then: Stopped 2 agents and 3 processes they left running. Left alone: 1 detached process (notes-server)."
+  },
+  {
     "id": "urgent-alarm-and-emergency-notices",
     "released": "2026-12-23",
     "title": "Urgent bot notices sound like an alarm by day, stay quiet at night, and emergency notices can wake you",
