@@ -20,8 +20,9 @@ import (
 )
 
 // Saved copies: what a host keeps so that a start need not download it again, in savedCopiesDirName
-// under its state directory, which no container is given. This file is the store, which knows nothing
-// of what a copy holds; repocopy.go fills it with repositories, the only kind there is.
+// under its state directory, which no container is given. This file is the store, which knows of what a
+// copy holds only the branch and commit it is of; repocopy.go fills it with repositories, the only kind
+// there is.
 //
 //   - A copy is a directory named by its copyID, with a record (savedCopyRecord) that lists its files
 //     with their sizes and SHA-256. A file the record does not list is not part of the copy, so one
@@ -59,6 +60,7 @@ var (
 	errSavedCopyDamaged = errors.New("the saved copy was damaged")
 	errSavedCopyTooBig  = errors.New("over the size a saved copy may have")
 	errDiskLow          = errors.New("the host's disk is low")
+	errDiskUnread       = errors.New("the host's disk could not be read")
 
 	copyKeyRE       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	savedCopyFileRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -84,7 +86,7 @@ type savedFile struct {
 // savedCopyRecord is a copy's copy.json.
 type savedCopyRecord struct {
 	copyID
-	// Version is what the copy holds: for a repository its default branch and that branch's commit.
+	// Branch and Commit are what the copy is of: a repository's default branch and that branch's commit.
 	Branch      string      `json:"branch"`
 	Commit      string      `json:"commit"`
 	Files       []savedFile `json:"files"`
@@ -115,12 +117,16 @@ func newSavedCopies(stateDir string, now func() time.Time, logf func(string, ...
 
 func (s *savedCopies) path(id copyID) string { return filepath.Join(s.dir, id.key()) }
 
-// limits are the space one copy and all of them may take, and the free space under which the disk is low.
-func (s *savedCopies) limits() (one, all, floor int64, free int64) {
+// limits are the space one copy and all of them may take, the free space under which the disk is low, and
+// what is free now: errDiskUnread when the disk does not say.
+func (s *savedCopies) limits() (one, all, floor, free int64, err error) {
 	total, avail := s.disk(s.dir)
+	if total == 0 {
+		return 0, 0, 0, 0, errDiskUnread
+	}
 	tenth := int64(total / 10)
 	all, floor = min(savedCopyTotal, tenth), min(savedCopyFloor, tenth)
-	return all / 4, all, floor, int64(avail)
+	return all / 4, all, floor, int64(avail), nil
 }
 
 // lock takes the store's lock name, shared or exclusive, waiting for it until ctx ends. Closing the
@@ -425,7 +431,11 @@ func (s *savedCopies) prune(ctx context.Context, keep string) error {
 		sum += c.bytes()
 	}
 	for _, c := range kept {
-		_, all, floor, free := s.limits()
+		_, all, floor, free, err := s.limits()
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
 		if sum <= all && free >= floor {
 			break
 		}

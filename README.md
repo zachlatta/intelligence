@@ -2473,7 +2473,8 @@ anew, without what was taken out; it is made anew too once it has over 240 files
 start of its repository refreshes it. The disk is low under 20 GiB free, what the scheduler books for one
 run: then nothing is saved, and the copies refreshed longest ago go until it is not. All copies together
 take at most 20 GiB and one a quarter of that. On a disk under 200 GiB each 20 GiB is a tenth of the disk
-instead. A repository over the limit for one is remembered as such for 72 hours and downloaded each time.
+instead. When the disk cannot be read, nothing is saved and no copy goes for its space. A repository over
+the limit for one is remembered as such for 72 hours and downloaded each time.
 A copy is moved out of the way before it is removed, and only while no start is reading any.
 
 **State.** The `ready` phase in `run_container_events` says where the checkout is from and how long it
@@ -9060,7 +9061,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/v2/runs/{id}/credentials` with
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
-  "hard_expires_at", "idle_timeout_seconds"}` (`Cache-Control: no-store`); 403 when `image_digest`
+  "hard_expires_at", "idle_timeout_seconds", "account_id"}` (`Cache-Control: no-store`); 403 when `image_digest`
   is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.

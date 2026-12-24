@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -366,8 +367,17 @@ func TestASecondStartIsFromTheSavedCopy(t *testing.T) {
 			t.Errorf("git %v:\nfrom the copy\n%s\ndownloaded\n%s", args, a, b)
 		}
 	}
-	if a, b := tree(t, copied.checkout()), tree(t, plain.checkout()); len(a) == 0 || filepath.Base(copied.checkout()) != "app" || b["big-0"] == "" {
-		t.Error("no files")
+	// The files themselves, with their modes; Git's own are packed differently, and no inode is the same.
+	files := func(s started) map[string]string {
+		out := tree(t, s.checkout())
+		maps.DeleteFunc(out, func(name, _ string) bool { return strings.HasPrefix(name, ".git/") })
+		for name, v := range out {
+			out[name] = v[:strings.LastIndexByte(v, ' ')]
+		}
+		return out
+	}
+	if a, b := files(copied), files(plain); a["big-0"] == "" || !maps.Equal(a, b) {
+		t.Errorf("the files from the copy\n%v\ndownloaded\n%v", a, b)
 	}
 }
 
@@ -483,10 +493,10 @@ func TestARunCannotChangeTheCopy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "hooks", "post-checkout"), []byte("#!/bin/sh\ntouch "+c.m.saved.dir+"/hooked\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := tree(t, c.m.saved.path(c.id())); !mapsEqual(got, before) {
+	if got := tree(t, c.m.saved.path(c.id())); !maps.Equal(got, before) {
 		t.Errorf("the copy changed:\n%v\n%v", before, got)
 	}
-	if got := tree(t, other.checkout()); !mapsEqual(got, others) {
+	if got := tree(t, other.checkout()); !maps.Equal(got, others) {
 		t.Error("another run's checkout changed")
 	}
 
@@ -510,18 +520,6 @@ func TestARunCannotChangeTheCopy(t *testing.T) {
 	if s := c.start(t); !fromCopy(s) || exists(filepath.Join(c.m.saved.dir, "hooked")) {
 		t.Errorf("the next start: %q", s.detail)
 	}
-}
-
-func mapsEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }
 
 // Nothing in the store holds a login, a remote or a setting: it is pack files and one record.
@@ -701,10 +699,7 @@ func TestARestartInTheMiddleOfARefresh(t *testing.T) {
 		run := copyRun(c.n)
 		c.n++
 		asked, once := make(chan struct{}), sync.Once{}
-		if _, err := func() (started, error) {
-			s, err := c.begin(run, 0)
-			return s, err
-		}(); err != nil {
+		if _, err := c.begin(run, 0); err != nil {
 			t.Fatal(err)
 		}
 		c.settle()
@@ -855,6 +850,7 @@ func TestTheStoreKeepsItsLimits(t *testing.T) {
 		"a low disk":                              {total: 1000 * gb, free: gb, want: ""},
 		"a low disk while one is refreshed":       {total: 1000 * gb, free: gb, keep: true, want: "c"},
 		"a small disk":                            {total: 40 * gb, free: 5 * gb, want: "abc"},
+		"a disk that cannot be read":              {want: "abc"},
 		"too much together":                       {total: 25 << 10, free: 24 << 10, want: "bc"}, // a tenth is 2.5 KiB
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -885,7 +881,7 @@ func TestTheStoreKeepsItsLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = fill.Close() }()
-			if err := s.prune(t.Context(), keep); err != nil {
+			if err := s.prune(t.Context(), keep); (x.total > 0 && err != nil) || (x.total == 0 && !errors.Is(err, errDiskUnread)) {
 				t.Fatal(err)
 			}
 			got := ""
@@ -972,6 +968,48 @@ func TestTooBigOrNoRoomForACopy(t *testing.T) {
 	low.start(t)
 	if exists(low.m.saved.path(low.id())) {
 		t.Error("a copy on a low disk")
+	}
+}
+
+// A disk that cannot be read says nothing of a repository's size: nothing is saved, and it is not
+// remembered as too big, whether that is so from the beginning or only once the fetch is done.
+func TestADiskThatCannotBeRead(t *testing.T) {
+	t.Parallel()
+	c := newCopyRig(t)
+	for _, readable := range []int{0, 1} { // before the fetch, and after it: an empty store's prune does not look
+		asked := 0
+		c.m.saved.disk = func(string) (uint64, uint64) {
+			if asked++; asked <= readable {
+				return 1000 << 30, 500 << 30
+			}
+			return 0, 0
+		}
+		err := c.m.saved.refreshRepo(t.Context(), c.id(), copyLogin, originTip{"main", c.gh.head(t)}, "", c.cfg.gitConfig)
+		if !errors.Is(err, errDiskUnread) || exists(c.m.saved.path(c.id())) {
+			t.Errorf("readable %d times: %v", readable, err)
+		}
+	}
+}
+
+// What a refresh fetched and had no room for is off the disk at once, and the copy is as it was.
+func TestARefreshWithNoRoomLeavesNothing(t *testing.T) {
+	t.Parallel()
+	c := newCopyRig(t)
+	c.start(t)
+	before := c.record(t)
+	c.gh.write(t, "more", noise(9, 400<<10))
+	c.gh.push(t, "more")
+	c.m.saved.disk = func(string) (uint64, uint64) { return 20 << 20, 20 << 20 } // one copy: 512 KiB
+	err := c.m.saved.refreshRepo(t.Context(), c.id(), copyLogin, originTip{"main", c.gh.head(t)}, "", c.cfg.gitConfig)
+	if !errors.Is(err, errSavedCopyTooBig) {
+		t.Fatal(err)
+	}
+	if after := c.record(t); after.Commit != before.Commit {
+		t.Errorf("the copy moved to %s", after.Commit)
+	}
+	entries, err := os.ReadDir(filepath.Join(c.m.saved.path(c.id()), savedCopyData))
+	if err != nil || len(entries) != len(before.Files) {
+		t.Errorf("%d files, the record has %d: %v", len(entries), len(before.Files), err)
 	}
 }
 

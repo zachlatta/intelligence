@@ -273,7 +273,9 @@ func (s *savedCopies) refreshRepo(ctx context.Context, id copyID, login string, 
 	if err := s.prune(ctx, id.key()); err != nil {
 		s.logf("runner: cleaning up the saved copies: %v", err)
 	}
-	if _, _, floor, free := s.limits(); free < floor {
+	if _, _, floor, free, err := s.limits(); err != nil {
+		return err
+	} else if free < floor {
 		return errDiskLow
 	}
 	c, err := s.fresh(id)
@@ -303,8 +305,8 @@ func (s *savedCopies) addToRepo(ctx context.Context, fill *os.File, c savedCopyR
 	}
 	dir := s.path(c.copyID)
 	commit, err := s.fetchRepo(ctx, fill, filepath.Join(dir, savedCopyData), c.copyID, login, c.Branch, c.Commit, config)
-	if errors.Is(err, errSavedCopyTooBig) || errors.Is(err, errDiskLow) {
-		return true, err // the next refresh drops what was fetched
+	if errors.Is(err, errSavedCopyTooBig) || errors.Is(err, errDiskLow) || errors.Is(err, errDiskUnread) {
+		return true, errors.Join(err, s.dropUnlisted(c)) // the copy stays as it was
 	}
 	if err != nil {
 		return false, err
@@ -461,8 +463,10 @@ func (s *savedCopies) space(dir string) error {
 			sum += fi.Size()
 		}
 	}
-	one, _, floor, free := s.limits()
+	one, _, floor, free, err := s.limits()
 	switch {
+	case err != nil:
+		return err
 	case sum > one:
 		return errSavedCopyTooBig
 	case free < floor:
