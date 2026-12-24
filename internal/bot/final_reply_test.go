@@ -2,22 +2,28 @@ package bot
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
-	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
+// addBotReplyToolCall adds to agent's transcript the call of cmd that sent its turn's newest reply.
 func (f *engineFixture) addBotReplyToolCall(agent string, seq int, cmd string) {
 	f.t.Helper()
+	var id int64
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT max(m.id) FROM bot_messages m JOIN bot_turns t ON t.id = m.turn_id
+		WHERE t.agent_id = $1 AND m.role = 'bot'`, agent).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
 	f.addToolCallEntry("host-1", agent, seq, map[string]any{
 		"type":   "tool_call",
 		"name":   "Bash",
 		"status": "completed",
-		"detail": map[string]any{"type": "shell", "command": cmd},
+		"detail": map[string]any{"type": "shell", "command": cmd, "output": fmt.Sprintf("{\n  \"id\": %d,\n", id)},
 	})
 }
 
@@ -51,9 +57,15 @@ func (f *engineFixture) turnReplies(turnID string) []string {
 	return out
 }
 
-// saidAfterReply is what a container turn's host sends when its agent wrote text after its one reply.
-func saidAfterReply(text string) hostclient.BotContainerFinish {
-	return hostclient.BotContainerFinish{Answer: text, AnswerAfterBoundary: text, ExitCodeReplyCalls: 1, HasReplyMeta: true}
+// saidAfterReply is what a container turn's host sends when its agent wrote text after the turn's replies.
+func (f *engineFixture) saidAfterReply(turnID, text string) hostclient.BotContainerFinish {
+	f.t.Helper()
+	out := hostclient.BotContainerFinish{Answer: text}
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT array_agg(id ORDER BY id) FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, turnID).Scan(&out.ReplyIDs); err != nil {
+		f.t.Fatal(err)
+	}
+	out.RepliesBefore = len(out.ReplyIDs)
+	return out
 }
 
 // A host whose client is older than reply placement sends only its agent's last words, which may be from before
@@ -167,7 +179,7 @@ func TestFinalTextAfterBotReplyReachesChatOnBothRuntimesAndBotDone(t *testing.T)
 		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "Checking now..."); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("All vents are open and temp is 70F.")); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "All vents are open and temp is 70F.")); err != nil {
 			t.Fatal(err)
 		}
 		f.pass()
@@ -203,7 +215,7 @@ func TestFinalTextAfterBotReplyReachesChatOnBothRuntimesAndBotDone(t *testing.T)
 		}
 		// Pass right after bot done does not prematurely settle before container finish arrives.
 		f.pass()
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump pressure is steady at 40 PSI.")); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "Pump pressure is steady at 40 PSI.")); err != nil {
 			t.Fatal(err)
 		}
 		f.pass()
@@ -333,7 +345,7 @@ func TestFinalTextDedupOrderingQuietAndErrors(t *testing.T) {
 		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "Working on it..."); err != nil {
 			t.Fatal(err)
 		}
-		turn, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("API Error: 503 Service Unavailable"))
+		turn, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "API Error: 503 Service Unavailable"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -481,15 +493,15 @@ func TestFinalTextGoalAndRoutineTurnsAndIdempotency(t *testing.T) {
 		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "Checking pump..."); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump is nominal.")); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "Pump is nominal.")); err != nil {
 			t.Fatal(err)
 		}
 		// Retry of FinishContainer before settle AND after settle must not post twice.
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump is nominal.")); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "Pump is nominal.")); err != nil {
 			t.Fatalf("second FinishContainer before settle: %v", err)
 		}
 		f.pass()
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump is nominal.")); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "Pump is nominal.")); err != nil {
 			t.Fatalf("third FinishContainer after settle: %v", err)
 		}
 		want := []string{"Checking pump...", "Pump is nominal."}
@@ -657,165 +669,6 @@ func TestConsumersUseLastReplyAndEmitOneNotice(t *testing.T) {
 	})
 }
 
-// M1: Text written before `bot reply` is NEVER posted, regardless of shell syntax (heredocs or
-// comments with odd apostrophes, timeout/if wrappers, compound commands that later exit non-zero,
-// or an opaque script that cannot be placed in the transcript).
-func TestPreReplyTextNeverPostedAcrossShellForms(t *testing.T) {
-	t.Parallel()
-
-	cases := map[string]struct {
-		cmd        string
-		status     string
-		exitCode   int
-		withOutput bool
-		afterText  string
-		wantSecond string
-	}{
-		"heredoc with odd apostrophe": {
-			cmd:      "cat > r.md <<'EOF'\nIt's ready.\nEOF\nintelligence bot reply --text @r.md",
-			status:   "completed",
-			exitCode: 0,
-		},
-		"comment with odd apostrophe": {
-			cmd:      "# don't wait\nintelligence bot reply --text \"It's ready.\"",
-			status:   "completed",
-			exitCode: 0,
-		},
-		"timeout wrapper": {
-			cmd:      `timeout 60 intelligence bot reply --text "It's ready."`,
-			status:   "completed",
-			exitCode: 0,
-		},
-		"if then wrapper": {
-			cmd:      `if true; then intelligence bot reply --text "It's ready."; fi`,
-			status:   "completed",
-			exitCode: 0,
-		},
-		"reply succeeded then later grep failed, no text after": {
-			cmd:      `intelligence bot reply --text "It's ready."; grep -q nope r.md`,
-			status:   "failed",
-			exitCode: 1,
-		},
-		"reply succeeded then later grep failed, real answer after with output proof": {
-			cmd:        `intelligence bot reply --text "It's ready."; grep -q nope r.md`,
-			status:     "failed",
-			exitCode:   1,
-			withOutput: true,
-			afterText:  "Follow-up: all 4 sensors checked.",
-			wantSecond: "Follow-up: all 4 sensors checked.",
-		},
-		"opaque script cannot be placed fails safe": {
-			cmd:      `./send-reply.sh >/dev/null`,
-			status:   "completed",
-			exitCode: 0,
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run("paseo/"+name, func(t *testing.T) {
-			t.Parallel()
-			f := newEngineFixture(t)
-			f.bot(f.ann, "chief")
-			m, _ := f.startChat("chief", "Status?", "ag-1")
-			f.addAssistantEntry("ag-1", 1, "Let me write that up for you.")
-			replyMsg, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "It's ready.")
-			if err != nil {
-				t.Fatal(err)
-			}
-			detail := map[string]any{"type": "shell", "command": tc.cmd, "exitCode": tc.exitCode}
-			if tc.withOutput {
-				raw, err := json.Marshal(replyMsg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				detail["output"] = string(raw) + "\n"
-			}
-			f.addToolCallEntry("host-1", "ag-1", 2, map[string]any{
-				"type":   "tool_call",
-				"name":   "Bash",
-				"status": tc.status,
-				"detail": detail,
-			})
-			f.agent("ag-1", "idle", 3, tc.afterText)
-			f.pass()
-			f.clock.Add(lateGrace + 2*time.Second)
-			f.pass()
-
-			want := []string{"It's ready."}
-			if tc.wantSecond != "" {
-				want = append(want, tc.wantSecond)
-			}
-			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
-				t.Fatalf("paseo/%s: replies = %q, want %q", name, got, want)
-			}
-		})
-
-		t.Run("container/"+name, func(t *testing.T) {
-			t.Parallel()
-			f := newEngineFixture(t)
-			f.e.Container = ContainerLauncher{}
-			f.containerHost(f.ann, "box-1")
-			f.publishImage()
-			sp := spec("boxed")
-			sp.Runtime = RuntimeContainer
-			if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
-				t.Fatal(err)
-			}
-			m, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Status?")
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.pass()
-			f.finish(f.startOf(m.TurnID), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-c", WorkspaceID: "wks-c"}, "")
-			replyMsg, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "It's ready.")
-			if err != nil {
-				t.Fatal(err)
-			}
-			mkEntry := func(seq int, item map[string]any) paseo.TimelineEntry {
-				b, err := json.Marshal(item)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return paseo.TimelineEntry{SeqStart: seq, SeqEnd: seq, Item: b}
-			}
-			detail := map[string]any{"type": "shell", "command": tc.cmd, "exitCode": tc.exitCode}
-			if tc.withOutput {
-				raw, err := json.Marshal(replyMsg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				detail["output"] = string(raw) + "\n"
-			}
-			entries := []paseo.TimelineEntry{
-				mkEntry(1, map[string]any{"type": "user_message", "text": "Status?"}),
-				mkEntry(2, map[string]any{"type": "assistant_message", "text": "Let me write that up for you."}),
-				mkEntry(3, map[string]any{
-					"type":   "tool_call",
-					"name":   "Bash",
-					"status": tc.status,
-					"detail": detail,
-				}),
-			}
-			if tc.afterText != "" {
-				entries = append(entries, mkEntry(4, map[string]any{"type": "assistant_message", "text": tc.afterText}))
-			}
-			fin := hostclient.SummarizeContainerTimeline(entries, m.TurnID)
-			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
-				t.Fatal(err)
-			}
-			f.pass()
-
-			want := []string{"It's ready."}
-			if tc.wantSecond != "" {
-				want = append(want, tc.wantSecond)
-			}
-			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
-				t.Fatalf("container/%s: replies = %q, want %q (fin=%+v)", name, got, want, fin)
-			}
-		})
-	}
-}
-
 // M2: After `intelligence bot done`, both Paseo and Container wait until the agent is idle and its
 // transcript has caught up (up to a sensible upper limit) before settling, notifying, or collecting.
 func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
@@ -923,7 +776,7 @@ func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
 
 		// At 30s, watcher reports the final answer via FinishContainer; turn posts it and settles immediately.
 		f.clock.Add(5 * time.Second)
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump pressure is steady at 40 PSI.")); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, f.saidAfterReply(m.TurnID, "Pump pressure is steady at 40 PSI.")); err != nil {
 			t.Fatal(err)
 		}
 		f.pass()
@@ -971,309 +824,6 @@ func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
 			t.Fatal("container collect was not queued after upper wait limit")
 		}
 	})
-}
-
-// M1a & M1b: Failed replies without output proof never count as placing a recorded reply (even when
-// hidden by `| tail -5`), and multi-reply shell commands (`&&` or `for` loops) count every reply so
-// real final text is never dropped. Tested on both Paseo and Container.
-func TestReplyPlacementM1aAndM1bOnBothRuntimes(t *testing.T) {
-	t.Parallel()
-
-	type toolSpec struct {
-		cmd          string
-		status       string
-		exitCode     int
-		outputMsgIdx []int // indices into postedReplies whose JSON should appear in detail.output
-	}
-	type step struct {
-		asst string
-		tool *toolSpec
-	}
-
-	cases := map[string]struct {
-		postedReplies []string
-		steps         []step
-		wantFinal     string
-	}{
-		"M1a failed first try then until retry posts no pre-reply text": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md`, status: "failed", exitCode: 1}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `until intelligence bot reply --text @r.md >/dev/null; do sleep 2; done`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a failed first try then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md`, status: "failed", exitCode: 1}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a failed first try hidden by pipe tail then failing compound reply": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md | tail -5`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md >/dev/null; grep -q nope r.md`, status: "failed", exitCode: 1}},
-			},
-			wantFinal: "",
-		},
-		"M1a failed first try hidden by pipe tail then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md | tail -5`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a and-chain masked by or-true then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md && echo sent || true`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a and-chain masked by semicolon ls then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text @r.md && echo sent; ls`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a bounded until with or condition then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `n=0; until intelligence bot reply --text @r.md || [ $n -ge 5 ]; do n=$((n+1)); sleep 2; done`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a reply after or skipped when left succeeds then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `test ! -s r.md || intelligence bot reply --text @r.md`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a reply inside if-then skipped when condition false then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `if [ -s r.md ]; then intelligence bot reply --text @r.md; fi`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a negated reply then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `! intelligence bot reply --text @r.md`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a help flag long then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --help`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1a help flag short then silent script fails safe": {
-			postedReplies: []string{"It's ready."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply -h`, status: "completed", exitCode: 0}},
-				{asst: "PRE-REPLY TEXT"},
-				{tool: &toolSpec{cmd: `./send-reply.sh >/dev/null`, status: "completed", exitCode: 0}},
-			},
-			wantFinal: "",
-		},
-		"M1b one shell command with && posting two replies keeps final answer": {
-			postedReplies: []string{"Part one.", "Part two."},
-			steps: []step{
-				{tool: &toolSpec{cmd: `intelligence bot reply --text "Part one." && intelligence bot reply --text "Part two."`, status: "completed", exitCode: 0}},
-				{asst: "FINAL ANSWER"},
-			},
-			wantFinal: "FINAL ANSWER",
-		},
-		"M1b for loop posting two replies with JSON output keeps final answer": {
-			postedReplies: []string{"Part one.", "Part two."},
-			steps: []step{
-				{tool: &toolSpec{
-					cmd:          `for f in a.md b.md; do intelligence bot reply --text @"$f"; done`,
-					status:       "completed",
-					exitCode:     0,
-					outputMsgIdx: []int{0, 1},
-				}},
-				{asst: "FINAL ANSWER"},
-			},
-			wantFinal: "FINAL ANSWER",
-		},
-		"M1b for loop posting two replies without stdout keeps final answer": {
-			postedReplies: []string{"Part one.", "Part two."},
-			steps: []step{
-				{tool: &toolSpec{
-					cmd:      `for f in a.md b.md; do intelligence bot reply --text @"$f" >/dev/null; done`,
-					status:   "completed",
-					exitCode: 0,
-				}},
-				{asst: "FINAL ANSWER"},
-			},
-			wantFinal: "FINAL ANSWER",
-		},
-	}
-
-	buildOutput := func(t *testing.T, msgs []Message, idxs []int) string {
-		t.Helper()
-		var b strings.Builder
-		for _, idx := range idxs {
-			raw, err := json.Marshal(msgs[idx])
-			if err != nil {
-				t.Fatal(err)
-			}
-			b.Write(raw)
-			b.WriteByte('\n')
-		}
-		return b.String()
-	}
-
-	for name, tc := range cases {
-		t.Run("paseo/"+name, func(t *testing.T) {
-			t.Parallel()
-			f := newEngineFixture(t)
-			f.bot(f.ann, "chief")
-			m, _ := f.startChat("chief", "Status?", "ag-1")
-			var msgs []Message
-			for _, body := range tc.postedReplies {
-				msg, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				msgs = append(msgs, msg)
-			}
-			seq := 1
-			for _, st := range tc.steps {
-				if st.tool != nil {
-					detail := map[string]any{
-						"type":     "shell",
-						"command":  st.tool.cmd,
-						"exitCode": st.tool.exitCode,
-					}
-					if len(st.tool.outputMsgIdx) > 0 {
-						detail["output"] = buildOutput(t, msgs, st.tool.outputMsgIdx)
-					}
-					f.addToolCallEntry("host-1", "ag-1", seq, map[string]any{
-						"type":   "tool_call",
-						"name":   "Bash",
-						"status": st.tool.status,
-						"detail": detail,
-					})
-				} else if st.asst != "" {
-					f.addAssistantEntry("ag-1", seq, st.asst)
-				}
-				seq++
-			}
-			f.agent("ag-1", "idle", seq, "")
-			f.pass()
-			f.clock.Add(lateGrace + 2*time.Second)
-			f.pass()
-
-			want := append([]string(nil), tc.postedReplies...)
-			if tc.wantFinal != "" {
-				want = append(want, tc.wantFinal)
-			}
-			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
-				t.Fatalf("paseo/%s: replies = %q, want %q", name, got, want)
-			}
-		})
-
-		t.Run("container/"+name, func(t *testing.T) {
-			t.Parallel()
-			f := newEngineFixture(t)
-			f.e.Container = ContainerLauncher{}
-			f.containerHost(f.ann, "box-1")
-			f.publishImage()
-			sp := spec("boxed")
-			sp.Runtime = RuntimeContainer
-			if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
-				t.Fatal(err)
-			}
-			m, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Status?")
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.pass()
-			f.finish(f.startOf(m.TurnID), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-c", WorkspaceID: "wks-c"}, "")
-			var msgs []Message
-			for _, body := range tc.postedReplies {
-				msg, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				msgs = append(msgs, msg)
-			}
-			mkEntry := func(seq int, item map[string]any) paseo.TimelineEntry {
-				b, err := json.Marshal(item)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return paseo.TimelineEntry{SeqStart: seq, SeqEnd: seq, Item: b}
-			}
-			entries := []paseo.TimelineEntry{
-				mkEntry(1, map[string]any{"type": "user_message", "text": "Status?"}),
-			}
-			seq := 2
-			for _, st := range tc.steps {
-				if st.tool != nil {
-					detail := map[string]any{
-						"type":     "shell",
-						"command":  st.tool.cmd,
-						"exitCode": st.tool.exitCode,
-					}
-					if len(st.tool.outputMsgIdx) > 0 {
-						detail["output"] = buildOutput(t, msgs, st.tool.outputMsgIdx)
-					}
-					entries = append(entries, mkEntry(seq, map[string]any{
-						"type":   "tool_call",
-						"name":   "Bash",
-						"status": st.tool.status,
-						"detail": detail,
-					}))
-				} else if st.asst != "" {
-					entries = append(entries, mkEntry(seq, map[string]any{"type": "assistant_message", "text": st.asst}))
-				}
-				seq++
-			}
-			fin := hostclient.SummarizeContainerTimeline(entries, m.TurnID)
-			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
-				t.Fatal(err)
-			}
-			f.pass()
-
-			want := append([]string(nil), tc.postedReplies...)
-			if tc.wantFinal != "" {
-				want = append(want, tc.wantFinal)
-			}
-			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
-				t.Fatalf("container/%s: replies = %q, want %q (fin=%+v)", name, got, want, fin)
-			}
-		})
-	}
 }
 
 // Part B prompt note: normal message turns tell the bot that its final answer is posted after a

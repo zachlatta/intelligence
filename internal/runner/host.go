@@ -1895,18 +1895,17 @@ func (m *Manager) BotDir(turnID string) (string, error) {
 // BotTurnFinish is the payload a container host's watcher posts to POST /api/bot-turns/{id}/finish
 // when the container agent settles or stops.
 type BotTurnFinish struct {
-	Answer              string  `json:"answer,omitempty"`
-	ProvenReplyIDs      []int64 `json:"provenReplyIds,omitempty"`
-	AnswerAfterProven   string  `json:"answerAfterProven,omitempty"`
-	ExitCodeReplyCalls  int     `json:"exitCodeReplyCalls,omitempty"`
-	HasExitCodeLoop     bool    `json:"hasExitCodeLoop,omitempty"`
-	AnswerAfterBoundary string  `json:"answerAfterBoundary,omitempty"`
-	HasReplyMeta        bool    `json:"hasReplyMeta,omitempty"`
-	Error               string  `json:"error,omitempty"`
+	// Answer is the last text the agent wrote.
+	Answer string `json:"answer,omitempty"`
+	// ReplyIDs are the ids of bot replies its tool calls show, in order; the first RepliesBefore of them
+	// come before Answer. A host whose client is older sends neither.
+	ReplyIDs      []int64 `json:"replyIds,omitempty"`
+	RepliesBefore int     `json:"repliesBefore,omitempty"`
+	Error         string  `json:"error,omitempty"`
 }
 
 // FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
-// message after the last `bot reply`, or Error), with the turn's run credential.
+// message and where its replies stand, or Error), with the turn's run credential.
 func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTurnFinish) error {
 	r := m.get(turnID)
 	if r == nil || r.st.BotID == "" {

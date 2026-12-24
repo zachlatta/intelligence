@@ -6707,12 +6707,11 @@ turn settling asks for the next as soon as it is due:
   thread as its reply (outcome `replied`), even when the turn already posted an earlier reply —
   including a turn the agent ended with `intelligence bot done`, which waits until the agent is idle
   and its transcript has caught up (up to 2 minutes) before reading its final answer, notifying, or
-  collecting. Recorded replies are matched against `bot reply` tool calls in transcript order (including
-  heredocs, comments, shell wrappers, compound commands that later exit non-zero, and reply JSON
-  output), and if a recorded reply cannot be placed in the transcript nothing extra is posted rather
-  than risking posting pre-reply text. Nothing extra is posted when nothing was said after the last
-  `bot reply`,
-  when the text is empty, `HEARTBEAT_OK` or `NO_REPLY`, or when it is the same as or part of a reply
+  collecting. A recorded reply stands at the tool call whose command has `intelligence bot reply` and
+  whose output shows its `"id": N`, so output shortened with `head` or `grep` will do, or at any call
+  that shows its whole JSON (`internal/hostclient/bot_reply_calls.go`, for both runtimes).
+  A reply that cannot be placed, for example one sent to `/dev/null`, has nothing more posted after it.
+  Nothing extra is posted when nothing was said after the last `bot reply`, when the text is empty, `HEARTBEAT_OK` or `NO_REPLY`, or when it is the same as or part of a reply
   already posted in that turn (ignoring spaces and line breaks). When a turn has not replied yet, a
   routine's `HEARTBEAT_OK` or `NO_REPLY` (alone, or as the first or last word) posts nothing
   (`no_change`). The phone notice (still one notice for the turn), the bot list preview, Needs you,
@@ -6835,10 +6834,10 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   `intelligence-run-bot-<turn>-0`, labelled `workflow_id` `bot-<bot id>`, and asserts principal
   `bot:<bot id>`; an issuer that refuses that principal mints the child without one.
 - **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
-  timeline in transcript order, extracts the last `assistant_message` written after the turn's
-  last `intelligence bot reply` tool call along with reply-call counts, and posts `POST
-  /api/bot-turns/{id}/finish`. The server matches those counts against the turn's recorded replies
-  (failing safe if a recorded reply cannot be placed, or if a host's older client sent no counts) and
+  timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
+  of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
+  (`repliesBefore`). The server keeps only the ids it recorded for the turn (a host's older client sends
+  none, so nothing is posted after a reply) and
   posts the final answer unless the turn kept quiet, the answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn
   posted (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,

@@ -17,6 +17,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -1811,95 +1812,32 @@ func turnPostedReplyIDsTx(ctx context.Context, tx pgx.Tx, turnID string) (map[in
 	return ids, rows.Err()
 }
 
-// finalTranscriptTextTx reads t's transcript entries after t's starting transcript_seq in pure
-// transcript order (seq_start ASC) and returns the last non-empty assistant_message written after
-// the turn's last `intelligence bot reply` tool call (or "" if nothing was said after). When t has
-// recorded replies, it first matches exact recorded reply IDs from tool_call outputs; if any
-// recorded replies lack output proof, it counts only exit-code-proven `bot reply` invocations (and
-// non-failed loops when no later tool_call follows the text) while advancing the boundary on any
-// `bot reply` command, and fails safe (returns "") whenever placement remains ambiguous.
+// finalTranscriptTextTx is the last text t's agent wrote since the turn began (transcript_seq); once t has
+// replied, only if it was written after all of its replies (hostclient.AnswerAfterReplies), else "".
 func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, error) {
-	var seq int
-	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
-		return "", err
-	}
-	var recordedIDs map[int64]bool
-	if t.Replied {
-		var err error
-		if recordedIDs, err = turnPostedReplyIDsTx(ctx, tx, t.ID); err != nil {
-			return "", err
-		}
-	}
-	rows, err := tx.Query(ctx, `SELECT kind, text, item FROM transcript_entries
-		WHERE host = $1 AND agent_id = $2 AND seq_start > $3
-		  AND kind IN ('assistant_message', 'tool_call')
-		ORDER BY seq_start ASC`, t.Host, t.AgentID, seq)
+	rows, err := tx.Query(ctx, `SELECT e.item FROM transcript_entries e JOIN bot_turns t ON t.id = $3
+		WHERE e.host = $1 AND e.agent_id = $2 AND e.seq_start > t.transcript_seq
+		  AND e.kind IN ('assistant_message', 'tool_call')
+		ORDER BY e.seq_start`, t.Host, t.AgentID, t.ID)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	var textRaw, textAfterProven, textAfterBoundary string
-	matchedIDs := map[int64]bool{}
-	var extraExitCodeCalls int
-	var hasLoop, afterLastTool bool
-	for rows.Next() {
-		var kind, entryText string
-		var item []byte
-		if err := rows.Scan(&kind, &entryText, &item); err != nil {
-			return "", err
-		}
-		switch kind {
-		case "tool_call":
-			afterLastTool = false
-			info := hostclient.InspectBotReplyToolCall(item, t.ID)
-			matchedHere := 0
-			for _, id := range info.ProvenReplyIDs {
-				if recordedIDs[id] {
-					matchedHere++
-					matchedIDs[id] = true
-				}
-			}
-			if matchedHere > 0 {
-				textAfterProven = ""
-				textAfterBoundary = ""
-			}
-			if info.ExitCodeProven > 0 || info.ExitCodeProvenLoop {
-				if extra := info.ExitCodeProven - matchedHere; extra > 0 {
-					extraExitCodeCalls += extra
-				}
-				if info.ExitCodeProvenLoop {
-					hasLoop = true
-				}
-				textAfterBoundary = ""
-			}
-			if info.HasAnyReplyCommand {
-				textAfterBoundary = ""
-			}
-		case "assistant_message":
-			if trimmed := strings.TrimSpace(entryText); trimmed != "" {
-				textRaw = trimmed
-				textAfterProven = trimmed
-				textAfterBoundary = trimmed
-				afterLastTool = true
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
+	entries, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (e paseo.TimelineEntry, err error) {
+		err = r.Scan(&e.Item)
+		return e, err
+	})
+	if err != nil {
 		return "", err
 	}
-	if len(recordedIDs) == 0 {
-		return textRaw, nil
+	said := hostclient.SummarizeBotTurn(entries, t.ID)
+	if !t.Replied {
+		return said.Answer, nil
 	}
-	if len(matchedIDs) == len(recordedIDs) {
-		return textAfterProven, nil
+	recorded, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
+	if err != nil {
+		return "", err
 	}
-	remaining := len(recordedIDs) - len(matchedIDs)
-	if extraExitCodeCalls >= remaining || (hasLoop && afterLastTool) {
-		return textAfterBoundary, nil
-	}
-	// Fail safe: at least one recorded reply cannot be placed unambiguously in the transcript, so
-	// never risk posting text that may have been written before that reply.
-	return "", nil
+	return hostclient.AnswerAfterReplies(said, recorded), nil
 }
 
 type doneAgentState struct {

@@ -151,17 +151,14 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 // FinishContainer ends the container turn host is running once its agent finished: finish.Error
 // fails it; else its final text after the turn's last `bot reply` is posted as the bot's reply
 // unless already posted or quiet (HEARTBEAT_OK / NO_REPLY) or a reflection's, which is only its
-// summary, and the turn succeeds — unless the answer is a provider/API error, which fails the turn and retries it once. The server matches the
-// host's reply-call counts against the turn's recorded replies and fails safe (posts nothing extra)
-// if a recorded reply cannot be placed in the timeline, or if the host's client is older than those
-// counts (no finish.HasReplyMeta). If the turn already ended itself with `intelligence bot done`,
+// summary, and the turn succeeds — unless the answer is a provider/API error, which fails the turn
+// and retries it once. The server matches the reply ids the host saw against the turn's recorded
+// replies (hostclient.AnswerAfterReplies) and posts nothing extra if one of them was not seen, as when
+// the host's client is too old to send them. If the turn already ended itself with `intelligence bot done`,
 // FinishContainer still posts any trailing final answer while unsettled and is an idempotent no-op
 // once settled.
 func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID string, finish hostclient.BotContainerFinish) (Turn, error) {
 	errText := strings.TrimSpace(finish.Error)
-	rawAnswer := clipReply(finish.Answer)
-	afterProven := clipReply(finish.AnswerAfterProven)
-	afterBoundary := clipReply(finish.AnswerAfterBoundary)
 	var providerErr bool
 	var nonProviderFail bool
 	var alreadyDone bool
@@ -203,7 +200,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			nonProviderFail = true
 			return nil
 		}
-		if msg, ok := DetectProviderError(t.Provider, rawAnswer); ok {
+		if msg, ok := DetectProviderError(t.Provider, clipReply(finish.Answer)); ok {
 			providerErr = true
 			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, msg, now)
 			pushes = addPending(pushes, p)
@@ -216,35 +213,13 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			nonProviderFail = true
 			return nil
 		}
-		answer := rawAnswer
-		if t.Replied && !finish.HasReplyMeta {
-			answer = "" // an older client's last message may be from before the reply
-		} else if t.Replied {
-			recordedIDs, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
+		answer := clipReply(finish.Answer)
+		if t.Replied {
+			recorded, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
 			if err != nil {
 				return err
 			}
-			matched := 0
-			seen := map[int64]bool{}
-			for _, id := range finish.ProvenReplyIDs {
-				if recordedIDs[id] && !seen[id] {
-					seen[id] = true
-					matched++
-				}
-			}
-			remaining := len(recordedIDs) - matched
-			switch {
-			case len(recordedIDs) == 0:
-				answer = rawAnswer
-			case remaining == 0:
-				answer = afterProven
-			case finish.ExitCodeReplyCalls >= remaining || finish.HasExitCodeLoop:
-				answer = afterBoundary
-			default:
-				// Fail safe: at least one recorded reply cannot be placed unambiguously in the
-				// container timeline, so never risk posting text written before that reply.
-				answer = ""
-			}
+			answer = clipReply(hostclient.AnswerAfterReplies(finish, recorded))
 		}
 		if !needsFinalCheck(*t) || answer == "" {
 			return nil

@@ -158,7 +158,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers
 		case "error":
 			var finish BotContainerFinish
 			if tl, terr := c.Timeline(ctx, agentID, nil); terr == nil {
-				finish = SummarizeContainerTimeline(tl.Entries, turnID)
+				finish = SummarizeBotTurn(tl.Entries, turnID)
 			}
 			finish.Error = BotAgentErrored
 			w.finishBotContainerTurn(ctx, bc, turnID, finish)
@@ -178,7 +178,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers
 		if err != nil {
 			continue
 		}
-		w.finishBotContainerTurn(ctx, bc, turnID, SummarizeContainerTimeline(tl.Entries, turnID))
+		w.finishBotContainerTurn(ctx, bc, turnID, SummarizeBotTurn(tl.Entries, turnID))
 		return
 	}
 }
