@@ -553,7 +553,7 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 						if curHost != "" {
 							targetHost = curHost
 						}
-						has, err := repoReported(ctx, tx, targetHost, r)
+						_, has, err := namedRepoOn(ctx, tx, cur.Account, targetHost, d.Host, r)
 						if err != nil {
 							return err
 						}

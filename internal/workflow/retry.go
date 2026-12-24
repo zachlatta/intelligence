@@ -228,14 +228,13 @@ func hostReconnecting(ctx context.Context, tx pgx.Tx, host string) (bool, error)
 // passed since the retry was first due: a daemon that stopped talking to Intelligence otherwise held
 // every run made meanwhile for ReconnectWaitLimit and then failed it, while another host with the
 // same repository was connected and idle. Only a run that has started nothing (no agent and no
-// workspace), was never re-placed (replaced_at), and was not pinned to its host by a person (a host
-// chosen by hand, not host auto) moves, and only to a host that is ready for a retry, reports the
+// workspace), was never re-placed (replaced_at), and is not on a host someone named (pinned) moves, and only to a host that is ready for a retry, reports the
 // run's repository and has room. The move goes through moveRunHost (kind replace), with its reason
 // in workflow_run_host_moves and the run's events. The caller holds r.Host's queue lock and r's
 // row; another host's queue lock is only tried, never waited for (lock order is by name), so a
 // busy one is left for the next pass. ok says it moved; moved is r as it is now, due at at.
 func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at time.Time) (moved run, ok bool, _ error) {
-	if !r.nothingRan() || r.WorkspaceID != "" || r.HostChosen && !r.HostAuto || r.Runtime == RuntimeContainer {
+	if !r.nothingRan() || r.WorkspaceID != "" || r.pinned() || r.Runtime == RuntimeContainer {
 		return r, false, nil
 	}
 	since := due
@@ -296,7 +295,7 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	if err != nil {
 		return r, false, err
 	}
-	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority, rk.Tier)
+	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, repoRef{r.Host, r.Repo}, r.ProjectSelected, priority, rk.Tier)
 	if err != nil || to == "" {
 		return r, false, err
 	}
@@ -306,7 +305,7 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	}
 	why = strings.Replace(why, " was still ", " was ", 1)
 	reason := fmt.Sprintf("%s %d minutes after its start retry was due; %s is connected, reports %s and has room",
-		why, int(at.Sub(since).Minutes()), to, strings.Join(repos, " and "))
+		why, int(at.Sub(since).Minutes()), to, strings.Join(repoDirs(repos), " and "))
 	if err := e.moveRunHost(ctx, tx, r, to, "replace", reason); err != nil {
 		return r, false, err
 	}

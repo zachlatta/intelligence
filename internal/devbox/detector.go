@@ -705,8 +705,8 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 
 // queuedRuns is the account's unlaunched queued paseo runs on primary hosts that a burst devbox may
 // take (devbox_allows, over the directories the queue would ask about: workflow.runPlacementRepos),
-// oldest first: a run that will never move to a box is no reason for one, and neither is a V2
-// container run.
+// oldest first: a run that will never move to a box, as one on a host someone named, is no reason
+// for one, and neither is a V2 container run.
 func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int64) ([]queuedCandidate, error) {
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
 		FROM workflow_runs r
@@ -717,6 +717,7 @@ func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int6
 		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
 		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
 		  AND r.workspace_id = '' AND NOT r.started_by_hand
+		  AND r.host_named IS NOT TRUE
 		  AND NOT h.ephemeral
 		  AND devbox_allows(r.account_id, r.workflow_id, r.id, ARRAY(SELECT DISTINCT btrim(d) FROM unnest(ARRAY[
 			CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' END,

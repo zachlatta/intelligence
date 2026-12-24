@@ -42,7 +42,7 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		if peek.Runtime != "" && peek.Runtime != RuntimePaseo {
 			return fmt.Errorf("run %s uses runtime %q; only V1 paseo runs evacuate to a home host", runID, peek.Runtime)
 		}
-		homeHost, err := resolveHomeHost(ctx, tx, peek)
+		homeHost, err := resolveHomeHost(ctx, tx, peek, repoRef{peek.Host, peek.Repo})
 		if err != nil {
 			return err
 		}
@@ -84,7 +84,11 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			return err
 		}
 
-		est, err := repositoryMemory(ctx, tx, r.Account, homeHost, r.WorkflowID, r.Repo, r.ProjectSelected)
+		repo, requested, err := r.reposOn(ctx, tx, homeHost)
+		if err != nil {
+			return err
+		}
+		est, err := repositoryMemory(ctx, tx, r.Account, homeHost, r.WorkflowID, repo, r.ProjectSelected)
 		if err != nil {
 			return err
 		}
@@ -109,12 +113,15 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			    estimated_memory_bytes = $5,
 			    estimated_memory_source = $6,
 			    burst_accepted_at = NULL,
+			    repo = $8,
+			    requested_repo = $9,
+			    host_named = CASE WHEN host_named THEN NULL ELSE host_named END, -- not the host it was named for
 			    moved_at = $7,
 			    host_moves = host_moves + 1,
 			    updated_at = $7,
 			    finished_at = NULL
 			WHERE id = $1`,
-			r.ID, homeHost, homeHost != r.Def.Host, Queued, est.Bytes, est.Source, now); err != nil {
+			r.ID, homeHost, homeHost != r.Def.Host, Queued, est.Bytes, est.Source, now, repo, requested); err != nil {
 			return err
 		}
 
@@ -146,8 +153,8 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 // resolveHomeHost picks the non-ephemeral home host for r (r.ID may be empty: a run not made yet):
 //  1. The most recent non-ephemeral host r moved from in workflow_run_host_moves.
 //  2. The workflow definition's configured host (when named, owned, non-ephemeral, and not r.Host).
-//  3. Any non-ephemeral, unarchived host of r.Account (preferring one reporting r.Repo, then connected).
-func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+//  3. Any non-ephemeral, unarchived host of r.Account (preferring one with repo, then connected).
+func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repo repoRef) (string, error) {
 	var home string
 	err := tx.QueryRow(ctx, `SELECT c.host FROM (
 			SELECT m.from_host AS host, 1 AS rank, m.id FROM workflow_run_host_moves m WHERE m.run_id = NULLIF($1, '')::uuid
@@ -163,20 +170,30 @@ func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 		return "", err
 	}
 
-	var fallback string
-	err = tx.QueryRow(ctx, `SELECT k.host
+	rows, err := tx.Query(ctx, `SELECT k.host
 		FROM host_keys k
 		JOIN hosts h ON h.name = k.host
 		WHERE k.account_id = $1 AND k.host <> $2 AND NOT h.ephemeral AND h.archived_at IS NULL
-		ORDER BY
-			($3 <> '' AND EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = k.host AND hr.directory = $3)) DESC,
-			(h.stream_id IS NOT NULL AND h.connected) DESC,
-			k.host
-		LIMIT 1`, r.Account, r.Host, r.Repo).Scan(&fallback)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		ORDER BY (h.stream_id IS NOT NULL AND h.connected) DESC, k.host`, r.Account, r.Host)
+	if err != nil {
+		return "", err
 	}
-	return fallback, err
+	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(hosts) == 0 {
+		return "", err
+	}
+	if repo.dir != "" {
+		places, err := loadRepoPlaces(ctx, tx, r.Account)
+		if err != nil {
+			return "", err
+		}
+		for _, h := range hosts {
+			if _, ok := places.on(h, repo); ok {
+				return h, nil
+			}
+		}
+	}
+	return hosts[0], nil
 }
 
 // loadRescheduledResumeContext builds the handoff section included in OrchestratorPrompt when a

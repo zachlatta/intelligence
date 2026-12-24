@@ -341,9 +341,6 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				if err := ownsHost(ctx, tx, account, before.Definition.Host); err != nil {
 					return err
 				}
-				if r.Host == before.Definition.Host {
-					r.Host = "" // the workflow's own host is the default, not a choice
-				}
 				if r.Host == HostAuto {
 					// Placed when approved: the run's repository must be on some host of the account's.
 					norm := before.Definition.normalized()
@@ -353,12 +350,12 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 					}
 					if len(r.DependsOn) == 0 {
 						for _, repo := range required {
-							has, err := RepoReportedFor(ctx, tx, account, HostAuto, repo)
+							has, err := RepoReportedFor(ctx, tx, account, HostAuto, repo.dir)
 							if err != nil {
 								return err
 							}
 							if !has {
-								return bad("host auto: no host of this account's reports the repository %s", repo)
+								return bad("host auto: no host of this account's reports the repository %s", repo.dir)
 							}
 						}
 					}
@@ -366,8 +363,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 					if err := ownsHost(ctx, tx, account, r.Host); err != nil {
 						return err
 					}
-					if len(r.DependsOn) == 0 {
-						if err := hasFixedDirectory(ctx, tx, before.Definition.normalized(), r.Host); err != nil {
+					if len(r.DependsOn) == 0 && r.Host != before.Definition.Host {
+						if err := hasFixedDirectory(ctx, tx, account, before.Definition.normalized(), r.Host); err != nil {
 							return err
 						}
 					}
@@ -382,7 +379,7 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 						if r.Host != "" {
 							targetHost = r.Host
 						}
-						has, err := repoReported(ctx, tx, targetHost, r.Repo)
+						_, has, err := namedRepoOn(ctx, tx, account, targetHost, before.Definition.Host, r.Repo)
 						if err != nil {
 							return err
 						}

@@ -71,7 +71,7 @@
   <div class="fields">
     <div><label for="ws-host">Host</label>
       <select id="ws-host" name="host">
-        <option value=""{{if and .S (eq .S.Host "")}} selected{{end}}>the workflow's host</option>
+        <option value=""{{if and .S (eq .S.Host "")}} selected{{end}}>the workflow's host, or another when it is full</option>
         <option value="auto"{{if and .S (eq .S.Host "auto")}} selected{{end}}>any host with the repository and room</option>
         {{range .Hosts}}<option value="{{.}}"{{if $.S}}{{if eq . $.S.Host}} selected{{end}}{{end}}>{{.}}</option>{{end}}
       </select></div>

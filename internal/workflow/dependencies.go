@@ -526,6 +526,16 @@ func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, 
 	return extractRequestedRepoPrefix(r.Input), false, nil
 }
 
+// requestedRef is repo, from requestedRepoForRunTx, as the host it was named for knows it: r's own
+// host when it was asked for outright (requested_repo follows r as it moves), or when someone named
+// that host; the workflow's for a "Repo:" line of a run the queue placed.
+func (r run) requestedRef(repo string, explicit bool) repoRef {
+	if explicit || !r.HostAuto {
+		return repoRef{r.Host, repo}
+	}
+	return repoRef{r.Def.normalized().Host, repo}
+}
+
 // releaseDependentRunTx re-validates a dependent run at start time (after dependencies are satisfied
 // or overridden by a human) and admits it into the normal resource queue or launches it immediately.
 // Caller must hold lockQueue(ctx, tx, r.Host) and FOR UPDATE on r. For map-mode workflows with
@@ -603,14 +613,14 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 			return err
 		}
 		if requestedRepo != "" {
-			has, err := repoReported(ctx, tx, r.Host, requestedRepo)
+			local, has, err := repoOn(ctx, tx, r.Account, r.Host, r.requestedRef(requestedRepo, explicit))
 			if err != nil {
 				return err
 			}
 			switch {
 			case has:
 				selected = true
-				repo = requestedRepo
+				repo = local
 			case explicit:
 				return notReported(fmt.Sprintf("requested repository %s is not reported on host %s", requestedRepo, r.Host), requestedRepo)
 			}
@@ -618,9 +628,8 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		}
 	case ProjectFixed:
 		selected = true
-		repo = d.Project.Directory
 		var has bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", r.Host, repo).Scan(&has); err != nil {
+		if repo, has, err = repoOn(ctx, tx, r.Account, r.Host, repoRef{d.Host, d.Project.Directory}); err != nil {
 			return err
 		}
 		if !has {
@@ -636,8 +645,8 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 				}
 				return failStart("start-time validation failed: " + verifyErr.Error())
 			}
-			var hasTreeRepo bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", r.Host, d.Project.TreeSource.Directory).Scan(&hasTreeRepo); err != nil {
+			_, hasTreeRepo, err := repoOn(ctx, tx, r.Account, r.Host, repoRef{d.Host, d.Project.TreeSource.Directory})
+			if err != nil {
 				return err
 			}
 			if !hasTreeRepo {
@@ -654,15 +663,15 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		if err != nil {
 			return failStart("start-time validation failed: " + err.Error())
 		}
-		var has bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", r.Host, route.Directory).Scan(&has); err != nil {
+		local, has, err := repoOn(ctx, tx, r.Account, r.Host, repoRef{d.Host, route.Directory})
+		if err != nil {
 			return err
 		}
 		if !has {
 			return notReported(fmt.Sprintf("mapped repository %s is not reported on host %s", route.Directory, r.Host), "")
 		}
 		selected = true
-		repo = route.Directory
+		repo = local
 	}
 
 	estimate, err := repositoryMemory(ctx, tx, r.Account, r.Host, r.WorkflowID, repo, selected)

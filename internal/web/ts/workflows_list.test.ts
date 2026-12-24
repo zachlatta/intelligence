@@ -69,7 +69,7 @@ describe("workflows_list.ts", () => {
     const hostSel = dom.document.getElementById("task-host") as unknown as HTMLSelectElement;
     const errEl = dom.document.getElementById("task-error") as unknown as HTMLElement;
 
-    expect(hostSel.options[0]?.textContent).toBe("Workflow’s host (host-1)");
+    expect(hostSel.options[0]?.textContent).toBe("Workflow’s host (host-1), or another when it is full");
     expect(button.disabled).toBe(true);
 
     text.value = "task";

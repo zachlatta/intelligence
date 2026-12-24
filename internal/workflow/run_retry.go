@@ -25,7 +25,7 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 	}
 	var preWF, preInput, preHost string
 	var preHostChosen bool
-	if err := e.p.QueryRow(ctx, `SELECT workflow_id::text, input, host, host_chosen FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&preWF, &preInput, &preHost, &preHostChosen); err == nil {
+	if err := e.p.QueryRow(ctx, `SELECT workflow_id::text, input, host, host_chosen OR host_named IS TRUE FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&preWF, &preInput, &preHost, &preHostChosen); err == nil {
 		chosen := ""
 		if preHostChosen {
 			chosen = preHost
@@ -40,7 +40,7 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var workflowID, runHost string
 		var hostChosen bool
-		err := tx.QueryRow(ctx, `SELECT workflow_id::text, host, host_chosen FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&workflowID, &runHost, &hostChosen)
+		err := tx.QueryRow(ctx, `SELECT workflow_id::text, host, host_chosen OR host_named IS TRUE FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&workflowID, &runHost, &hostChosen)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -122,8 +122,13 @@ func retryRefusal(status, alreadyRetriedAs string) error {
 // The caller holds the workflow lock, the target host's queue lock, and failed's row lock.
 func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, failed run, automatic bool) (string, error) {
 	host := ""
-	if failed.HostChosen {
+	if failed.HostChosen || failed.HostNamed != nil && *failed.HostNamed {
 		host = failed.Host
+	}
+	named := failed.HostNamed
+	if failed.HostAuto {
+		nobody := false
+		named = &nobody
 	}
 	explicitRepo := strings.TrimSpace(failed.RequestedRepo)
 	if explicitRepo == "" {
@@ -153,7 +158,7 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 	if accepted {
 		ctx = WithDevboxAccepted(ctx)
 	}
-	retryCtx := withRetryOf(WithInitialSummary(ctx, normalizeProposalSummary(failedSummary)), failed.ID)
+	retryCtx := withHostNamed(withRetryOf(WithInitialSummary(ctx, normalizeProposalSummary(failedSummary)), failed.ID), named)
 	if !ov.IsZero() {
 		retryCtx = WithOrchestratorOverride(retryCtx, ov)
 	}
@@ -200,7 +205,7 @@ func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, acco
 	// A run started on a chosen host retries there. Take every queue a retry may add to before any
 	// run row (queue before run, as startNext), and the queues in name order.
 	chosen, err := tx.Query(ctx, `SELECT DISTINCT host FROM workflow_runs
-		WHERE workflow_id = $1 AND account_id = $2 AND status = $3 AND host_chosen AND finished_at >= $4`,
+		WHERE workflow_id = $1 AND account_id = $2 AND status = $3 AND (host_chosen OR host_named IS TRUE) AND finished_at >= $4`,
 		workflowID, account, Failed, since)
 	if err != nil {
 		return err

@@ -3760,16 +3760,39 @@ A workflow is the host it runs on, a trigger, a way to find the project, an orch
 (`internal/workflow`). Every run of it happens on its host, which must be one of the account's.
 A task can run elsewhere: the New task box on `/workflows` has a Host menu (the account's online
 hosts; offline ones are listed but disabled), and `POST /api/workflow-runs` takes an optional
-`"host"`, one of the account's. Empty, or the workflow's own host, keeps the workflow's. A run on
-another host records `workflow_runs.host_chosen`, and its Retry stays on that host. A fixed-project
-workflow runs on another host only when that host reports the directory (`host_repositories`). A run
-proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposals`, kept in
-`workflow_proposals.host`; empty is the workflow's); approval starts the run there.
+`"host"`, one of the account's. A host named this way, the workflow's own included, is kept
+(`workflow_runs.host_named` true): the run waits there however long, and only the owner moves it.
+Empty is the workflow's host when it has room, else another (Overflow, below). A run on another
+host than its workflow's records `workflow_runs.host_chosen`, and its Retry starts on that host,
+named or not as the failed run was. A run proposal can choose a host the same way (`"host"` on
+`POST /api/workflow-proposals`, kept in `workflow_proposals.host`), and so can a schedule; the run
+starts there.
+
+**One project, each host's own folder.** Hosts may keep a project in different places
+(`/srv/dev/example/app` on one, `/opt/dev/example/app` on another). It is the same project when both
+folders' origins (`host_repositories.origin_url`) name the same GitHub repository, whatever the form
+of the URL (`github_repository`). A run on a host works in that host's own folder: `workflow_runs.repo`
+and `requested_repo` change with the host. One rule (`internal/workflow/repo_places.go`) decides it
+for every path: a new run on a named host or on `auto`, a fixed or mapped project (its outline
+checkout too), a named repository, overflow, a re-placement, a move by hand, a dependent run's
+release, a retry, and a run sent home from a devbox. It never guesses. When either host has two
+folders of the repository, or the origin is unknown or not on GitHub, only the exact path matches,
+and a folder at the same path whose origin is another repository's never does. An agent approval
+token or a standing input scoped to a checkout's path covers that path only: it does not follow a
+run into another host's folder.
+
+**Overflow.** When nobody named a host (`host_named` false: a task, proposal, bot's run, follow-up or
+schedule that left it out, or `auto`), a run queued because its host has no room moves at the next
+pass of the queue (at most 15 seconds) to the first eligible host, as for host auto below, that has
+room by its own admission check, its reserves included. It keeps its place by age. Only a run that
+has done no work moves: not one that has started, was answered back into the queue, or came home from
+a devbox. A schedule's run overflows to permanent hosts only, never to a devbox. A run made by a
+server version before this rule has `host_named` NULL and waits first (Re-placing a long wait, below).
 
 **Host auto.** The host can also be `"auto"` (on `POST /api/workflow-runs`, a run proposal's
 `"host"`, MCP `propose_mutation`, or **Any host with room** in the New task Host menu). The queue then places the run
 (`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
-minute), not draining, away or a devbox still being set up, that reports the run's repository (a fixed project's directory, an
+minute), not draining, away or a devbox still being set up, that has the run's repository (a fixed project's directory, an
 explicit repo, a mapped route's directory, or a leading `Repo:` line; a matched project with none
 needs none, and its finder picks one of that host's) and that passes its own admission check (The
 run queue and Per-host admission overrides, below: room, or for an immediate run its hard
@@ -3783,7 +3806,7 @@ yet), and placed again when its dependencies are done, before its repository is 
 eligible host with its repository (one with room first), else, with none connected, a host of the
 account's that reports it; it fails only when no host of the account's reports its repository. It
 then moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
-retries stay on the host they ran on.
+retries start on the host they ran on.
 
 **A host that can run the plan's models.** Placement, re-placement and admission (every start,
 even by hand or at immediate priority) only use a host that can start the run's agents: its
@@ -3794,8 +3817,8 @@ that has not reported its catalog yet (a fresh devbox, before its daemon lists i
 none of them. A provider the deployment disables (`provider_plan_settings`) is not waited for: the
 start refuses it and fails the run. Host auto passes such a host over; a run on a named one waits
 there with a queue reason that names the host and the missing provider (or says the host has not
-reported its providers yet), and starts once the host reports it (or is re-placed after the long
-wait, below). A start error that
+reported its providers yet), and starts once the host reports it; one nobody pinned moves to a host
+that has them, as from a full host (Overflow, above). A start error that
 says a provider is disabled, not installed, not enabled, not found, not configured, missing or unknown (`Provider 'x' is
 disabled`) is permanent for that host: it is never retried there, and the host is recorded in
 `host_provider_refusals` (until its Paseo daemon restarts or reports that provider differently). A
@@ -3811,14 +3834,14 @@ answered back into the queue) in place: the same run, the same approved proposal
 (`workflow_proposals.started_run_id` is unchanged), its place in the old host's queue released in
 the same transaction, holding both hosts' queue locks in name order before the run's row. It
 joins the new host's queue in the place its age gives it, with its memory estimate recomputed for
-that host. The target must be one of the account's hosts that reports the run's repository (its
+that host. The target must be one of the account's hosts that has the run's repository (its
 fixed directory, the repository it asked for even before its project is selected, its selected
 one, or for a run still waiting on dependencies what its release will check; 400 otherwise);
-moving to its own host answers 409, unless it was `auto` (then it stays there for good). A run
+moving to its own host keeps it there for good, and answers 409 when it already is. A run
 that has started answers 409: running runs never move. Moving a run therefore never makes a
 second proposal or run. Every host change is a `moved` event and a row of
 `workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand, `auto` by the
-queue for a run on host auto, `replace` after a long wait, below, `burst` onto a ready devbox,
+queue for a run on host auto or one nobody named a host for, `replace` after a long wait, below, `burst` onto a ready devbox,
 `home` off a devbox it may not use, `reschedule` for a started run off a devbox, and `reason`);
 `workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
 
@@ -3858,7 +3881,8 @@ guessed from a task's text.
   other host has nowhere to send it, so there the ask waits as usual.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
-`"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
+`"repo"` (a directory the run's host reports in `host_repositories`, or another host's folder for a
+project it has, above) on `POST /api/workflow-runs`
 or `POST /api/workflow-proposals`. The run
 then skips the project finder and starts its orchestrator in that repository, whatever the task text
 mentions; the finder runs only when no repo is given. A task whose first line is `Repo: <directory>`
@@ -5274,11 +5298,13 @@ the run page says when it was queued, not started; the run page's **Start now** 
 whatever the host's load (`POST /api/workflow-runs/{id}/start`; for a queued retry the button reads
 **Start retry now** and sends the retry), and **Cancel run** cancels it.
 
-**Re-placing a long wait.** A run queued on a named host for longer than
+**Re-placing a long wait.** A run that may have been meant for its host, but is not known to be
+(`host_named` NULL, or one a devbox sent home), queued there for longer than
 `WORKFLOW_QUEUE_REPLACE_AFTER` (default `30m`; `0` or `off` turns it off), counted from its
 creation or its last move, is re-placed once on another eligible host (as for host auto: connected,
 available, with its repository) whose admission check admits it, while its own host does not: it
-moves in place as above, `replaced_at` records it, and it is never re-placed again. Runs started by
+moves in place as above, `replaced_at` records it, and it is never re-placed again. Runs on a host
+someone named, runs started by
 hand, start retries, answered runs back in the queue and runs that have started are never
 re-placed. Each queue pass re-places before it starts runs, so a moved run starts on its new host in
 the same pass.
@@ -8144,8 +8170,8 @@ Server:
   host's freshest root filesystem or capacity `DiskOf` reading before new runs queue (a size such as
   `10GiB`, `20GB` or `512MiB`, all binary units so `20GB` is 20 GiB; default `10GiB`; `0` or `off` turns it off).
   `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
-  a named host before the queue re-places it, once, on another eligible host with room (a Go
-  duration; default `30m`; `0` or `off` turns it off).
+  a host it may have been meant for before the queue re-places it, once, on another eligible host
+  with room (a Go duration; default `30m`; `0` or `off` turns it off).
 
 The version is stamped at build (`-X main.buildCommit`, from Coolify's `SOURCE_COMMIT` build
 argument); else `SOURCE_COMMIT` at run time, else Go's VCS stamp, else `dev`.

@@ -488,14 +488,15 @@ func ownsHost(ctx context.Context, tx pgx.Tx, account int64, host string) error 
 	return nil
 }
 
-// hasFixedDirectory refuses host, another than d's, when d always works in a directory host has
-// not reported: a fixed project's directory is the workflow host's, and another host must have it too.
-func hasFixedDirectory(ctx context.Context, tx pgx.Tx, d Definition, host string) error {
+// hasFixedDirectory refuses host, another than d's, when d always works in a project host has not
+// reported: a fixed project's directory is the workflow host's, and another host must have its own
+// folder for it (repo_places.go).
+func hasFixedDirectory(ctx context.Context, tx pgx.Tx, account int64, d Definition, host string) error {
 	if d.Project.Mode != ProjectFixed {
 		return nil
 	}
-	var has bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, d.Project.Directory).Scan(&has); err != nil {
+	_, has, err := repoOn(ctx, tx, account, host, repoRef{d.Host, d.Project.Directory})
+	if err != nil {
 		return err
 	}
 	if !has {
@@ -521,9 +522,10 @@ type run struct {
 	EstimatedMemory                              int64
 	EstimatedMemorySource                        string // where EstimatedMemory came from, for queue reasons
 	ProjectSelected                              bool
-	StartedByHand                                bool // Start now: it bypasses its host's queue until it has started
-	HostChosen                                   bool // started on a host other than its workflow's: its retries stay there
-	HostAuto                                     bool // host "auto": the queue places it on any eligible host with room
+	StartedByHand                                bool  // Start now: it bypasses its host's queue until it has started
+	HostChosen                                   bool  // started on a host other than its workflow's: its retries stay there
+	HostAuto                                     bool  // host "auto": the queue places it on any eligible host with room
+	HostNamed                                    *bool // whether someone named Host (host_named); nil when unknown
 	AnswerExpected                               bool
 	Name                                         string
 	Priority                                     string // the effective priority snapshotted at creation: normal or immediate
@@ -560,7 +562,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, coalesce(r.schedule_id::text, '')
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, coalesce(r.schedule_id::text, ''), r.host_named
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -570,7 +572,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ovProvider, &ovModel, &ovThinking, &r.ScheduleID)
+		&ovProvider, &ovModel, &ovThinking, &r.ScheduleID, &r.HostNamed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -720,8 +722,8 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 	if !owns {
 		return nil, bad("host %s is not one of this account's hosts", host)
 	}
-	var hasRepo bool
-	if err := e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, d.Project.TreeSource.Directory).Scan(&hasRepo); err != nil {
+	treeDir, hasRepo, err := repoOn(ctx, e.p, account, host, repoRef{d.Host, d.Project.TreeSource.Directory})
+	if err != nil {
 		return nil, err
 	}
 	if !hasRepo {
@@ -735,7 +737,7 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 		}
 		return nil, bad("treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, host)
 	}
-	content, err := e.fetchGitFileFromHost(ctx, host, d.Project.TreeSource.Directory, hdr.commitSHA, d.Project.TreeSource.Path)
+	content, err := e.fetchGitFileFromHost(ctx, host, treeDir, hdr.commitSHA, d.Project.TreeSource.Path)
 	if err != nil {
 		return nil, &Refusal{HostNotReady: outlineReadRetryable(err),
 			Msg: fmt.Sprintf("could not verify contract_tree against Git (%s@%s): %s", d.Project.TreeSource.Path, hdr.commitSHA, err)}
@@ -786,6 +788,33 @@ func (e *Engine) StartRunWithOverrideTx(ctx context.Context, tx pgx.Tx, account 
 		ctx = WithOrchestratorOverride(ctx, ov)
 	}
 	return e.startRunTx(ctx, tx, account, workflowID, input, "", requestedAt)
+}
+
+type hostNamedKey struct{}
+
+// withHostNamed says whether someone named the host a new run is started on (nil when unknown), when
+// its caller chose it without being asked to: a retry goes where the failed run went.
+func withHostNamed(ctx context.Context, named *bool) context.Context {
+	return context.WithValue(ctx, hostNamedKey{}, named)
+}
+
+// hostNamed says whether a new run's maker named chosen, the host it asked for.
+func hostNamed(ctx context.Context, chosen string) *bool {
+	if v, ok := ctx.Value(hostNamedKey{}).(*bool); ok {
+		return v
+	}
+	named := chosen != "" && chosen != HostAuto
+	return &named
+}
+
+// newRunRepo is host's own folder for dir, a repository named for a new run of d asked to run on
+// chosen, and whether host has it: the directory of that name on the host someone chose, else
+// whatever project the workflow's host knows by it (repo_places.go).
+func newRunRepo(ctx context.Context, tx pgx.Tx, account int64, d Definition, host, chosen, dir string) (string, bool, error) {
+	if host == chosen {
+		return namedRepoOn(ctx, tx, account, host, d.Host, dir)
+	}
+	return repoOn(ctx, tx, account, host, repoRef{d.Host, dir})
 }
 
 type orchestratorOverrideKey struct{}
@@ -893,6 +922,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		hostChosen = host != d.Host
+		named := hostNamed(ctx, chosen)
+		if named != nil && *named && host != chosen && chosen != "" {
+			named = nil // sent home from the burst devbox it was named for: nobody chose this host
+		}
 		title := explicitTitleFrom(ctx)
 		if title == "" {
 			title = taskName(input)
@@ -915,10 +948,15 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			selected := false
 			switch d.Project.Mode {
 			case ProjectFixed:
-				repo = d.Project.Directory
+				if repo, _, err = repoOn(ctx, tx, account, host, repoRef{d.Host, d.Project.Directory}); err != nil {
+					return err
+				}
 				selected = true
 			case ProjectMatch:
 				if explicitRepo != "" {
+					if explicitRepo, _, err = newRunRepo(ctx, tx, account, d, host, chosen, explicitRepo); err != nil {
+						return err
+					}
 					repo = explicitRepo
 				}
 			}
@@ -929,10 +967,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, created_at, updated_at,
 				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) RETURNING id::text`,
+				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING id::text`,
 				account, workflowID, version, host, title, initialSummary, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
-				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason).Scan(&id); err != nil {
+				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -973,7 +1011,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 
 		if hostChosen {
-			if err := hasFixedDirectory(ctx, tx, d, host); err != nil {
+			if err := hasFixedDirectory(ctx, tx, account, d, host); err != nil {
 				return err
 			}
 		}
@@ -982,7 +1020,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		switch d.Project.Mode {
 		case ProjectMatch:
 			if explicitRepo != "" {
-				has, err := repoReported(ctx, tx, host, explicitRepo)
+				local, has, err := newRunRepo(ctx, tx, account, d, host, chosen, explicitRepo)
 				if err != nil {
 					return err
 				}
@@ -994,25 +1032,28 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 					return bad("requested repository %s is not reported on host %s%s", explicitRepo, host, hint)
 				}
 				selected = true
-				repo = explicitRepo
+				explicitRepo = local
+				repo = local
 			} else if prefixRepo := extractRequestedRepoPrefix(input); prefixRepo != "" {
-				has, err := repoReported(ctx, tx, host, prefixRepo)
+				local, has, err := newRunRepo(ctx, tx, account, d, host, chosen, prefixRepo)
 				if err != nil {
 					return err
 				}
 				if has {
 					selected = true
-					repo = prefixRepo
+					repo = local
 				}
 			}
 		case ProjectFixed:
 			selected = true
-			repo = d.Project.Directory
+			if repo, _, err = repoOn(ctx, tx, account, host, repoRef{d.Host, d.Project.Directory}); err != nil {
+				return err
+			}
 		case ProjectMap:
 			var verifiedOutline, verifiedCommit string
 			if d.Project.TreeSource != nil {
-				var hasTreeRepo bool
-				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, d.Project.TreeSource.Directory).Scan(&hasTreeRepo); err != nil {
+				_, hasTreeRepo, err := repoOn(ctx, tx, account, host, repoRef{d.Host, d.Project.TreeSource.Directory})
+				if err != nil {
 					return err
 				}
 				if !hasTreeRepo {
@@ -1029,15 +1070,15 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			if err != nil {
 				return err
 			}
-			var has bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, route.Directory).Scan(&has); err != nil {
+			local, has, err := repoOn(ctx, tx, account, host, repoRef{d.Host, route.Directory})
+			if err != nil {
 				return err
 			}
 			if !has {
 				return bad("mapped repository %s is not reported on host %s", route.Directory, host)
 			}
 			selected = true
-			repo = route.Directory
+			repo = local
 		}
 		if err := lockQueue(ctx, tx, host); err != nil {
 			return err
@@ -1074,9 +1115,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))

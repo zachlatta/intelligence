@@ -323,9 +323,6 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 				return err
 			}
 			nextHost = wfHost
-			if wfHost == defHost {
-				nextHost = ""
-			}
 		}
 
 		if err := keepFirstRevisionTx(ctx, tx, proposalID); err != nil {

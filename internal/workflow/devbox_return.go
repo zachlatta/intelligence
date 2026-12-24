@@ -52,7 +52,7 @@ func (e *Engine) returnFromDevbox(ctx context.Context, tx pgx.Tx, r run, m Move)
 	if !credentialMove(m) {
 		return "", false, nil
 	}
-	home, err := resolveHomeHost(ctx, tx, r)
+	home, err := resolveHomeHost(ctx, tx, r, repoRef{r.Host, r.Repo})
 	if err != nil || home == "" {
 		return "", false, err // nowhere to go: the usual ask or failure
 	}

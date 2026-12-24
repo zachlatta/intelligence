@@ -301,7 +301,7 @@
     const host = taskWorkflow?.selectedOptions?.[0]?.dataset.host;
     const first = taskHost?.options?.[0];
     if (first)
-      first.textContent = host ? `Workflow’s host (${host})` : "Workflow’s host";
+      first.textContent = `Workflow’s host${host ? ` (${host})` : ""}, or another when it is full`;
   };
   taskWorkflow?.addEventListener("change", taskHostDefault);
   taskHostDefault();

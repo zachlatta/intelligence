@@ -53,25 +53,25 @@ func scheduledStart(ctx context.Context) bool {
 	return ok
 }
 
-// devboxWork is what the rule decides on: a workflow in the directories it works in, as run (""
+// devboxWork is what the rule decides on: a workflow in the projects it works in, as run (""
 // for a new run, or the run a new one retries).
 type devboxWork struct {
 	account    int64
 	workflowID string
 	run        string
-	dirs       []string
+	repos      []repoRef
 	scheduled  bool // a schedule is starting it: its run does not say so yet
 }
 
-// work is r in repos, the directories it needs (runPlacementRepos).
-func (r run) work(repos []string) devboxWork {
-	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, dirs: repos}
+// work is r in repos, the projects it needs (runPlacementRepos).
+func (r run) work(repos []repoRef) devboxWork {
+	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, repos: repos}
 }
 
 // newWork is a new run of workflowID in repos, started by ctx's caller.
-func newWork(ctx context.Context, account int64, workflowID string, repos []string) devboxWork {
+func newWork(ctx context.Context, account int64, workflowID string, repos []repoRef) devboxWork {
 	retryOf, _ := ctx.Value(retryOfKey{}).(string)
-	return devboxWork{account: account, workflowID: workflowID, run: retryOf, dirs: repos, scheduled: scheduledStart(ctx)}
+	return devboxWork{account: account, workflowID: workflowID, run: retryOf, repos: repos, scheduled: scheduledStart(ctx)}
 }
 
 type rowQuerier interface {
@@ -87,11 +87,11 @@ func IsDevbox(ctx context.Context, q rowQuerier, host string) (bool, error) {
 
 // devboxAllows says whether the system may put w on a burst devbox (devbox_allows).
 func devboxAllows(ctx context.Context, tx pgx.Tx, w devboxWork) (bool, error) {
-	if w.scheduled || len(w.dirs) == 0 {
+	if w.scheduled || len(w.repos) == 0 {
 		return false, nil
 	}
 	var ok bool
-	err := tx.QueryRow(ctx, "SELECT devbox_allows($1, $2, NULLIF($3, '')::uuid, $4::text[])", w.account, w.workflowID, w.run, w.dirs).Scan(&ok)
+	err := tx.QueryRow(ctx, "SELECT devbox_allows($1, $2, NULLIF($3, '')::uuid, $4::text[])", w.account, w.workflowID, w.run, repoDirs(w.repos)).Scan(&ok)
 	return ok, err
 }
 
@@ -120,11 +120,11 @@ func homeInstead(ctx context.Context, tx pgx.Tx, host string, d Definition, w de
 	if ok, err := devboxAllows(ctx, tx, w); err != nil || ok {
 		return host, err
 	}
-	repo := ""
-	if len(w.dirs) > 0 {
-		repo = w.dirs[0]
+	var repo repoRef
+	if len(w.repos) > 0 {
+		repo = w.repos[0]
 	}
-	return resolveHomeHost(ctx, tx, run{ID: w.run, Account: w.account, Host: host, Repo: repo, Def: d})
+	return resolveHomeHost(ctx, tx, run{ID: w.run, Account: w.account, Host: host, Def: d}, repo)
 }
 
 // newRunHost is the host a new run of d starts on, given host, which its caller named (chosen), its
@@ -152,10 +152,10 @@ func (e *Engine) newRunHost(ctx context.Context, tx pgx.Tx, account int64, workf
 		required, optional = nil, "" // routes read from Git later: unknown, so not allowed
 	}
 	if optional != "" {
-		if has, err := repoReported(ctx, tx, host, optional); err != nil {
+		if _, has, err := namedRepoOn(ctx, tx, account, host, d.Host, optional); err != nil {
 			return "", false, err
 		} else if has {
-			required = []string{optional}
+			required = []repoRef{{d.Host, optional}}
 		}
 	}
 	home, err := homeInstead(ctx, tx, host, d, newWork(ctx, account, workflowID, required))
@@ -211,10 +211,11 @@ func (e *Engine) offDevbox(ctx context.Context, tx pgx.Tx, r run) (left bool, ho
 	if ok, err := devboxAllows(ctx, tx, r.work(repos)); err != nil || ok {
 		return false, "", err
 	}
+	repo := repoRef{r.Host, r.Repo}
 	if len(repos) > 0 && r.Repo == "" {
-		r.Repo = repos[0] // for the choice of home; moveRunHost leaves the run's own alone
+		repo = repos[0]
 	}
-	home, err := resolveHomeHost(ctx, tx, r)
+	home, err := resolveHomeHost(ctx, tx, r, repo)
 	if err != nil {
 		return false, "", err
 	}
@@ -284,7 +285,7 @@ func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string, preApproved
 	if box, err := IsDevbox(ctx, tx, r.Host); err != nil || !box {
 		return err
 	}
-	if home, err := resolveHomeHost(ctx, tx, r); err != nil || home == "" {
+	if home, err := resolveHomeHost(ctx, tx, r, repoRef{r.Host, r.Repo}); err != nil || home == "" {
 		return err
 	}
 	const login = "This run is on a burst devbox, which has no PDW, vault or other login, and nobody is asked for one here. " +

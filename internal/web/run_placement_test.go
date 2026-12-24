@@ -134,8 +134,9 @@ func TestAutoPlacementPicksTheHostWithRoom(t *testing.T) {
 	}
 }
 
-// A run queued on a named host longer than the re-place wait moves to another host with the
-// repository and room, once. Before the wait, and after it has been re-placed, it stays.
+// A queued run whose maker is not known to have left its host open (host_named NULL: the server
+// version before that column made it) moves to another host with the repository and room after the
+// re-place wait, once. Before the wait, and after it has been re-placed, it stays.
 func TestALongQueuedRunIsRePlacedOnce(t *testing.T) {
 	t.Parallel()
 	f := newPlacementFleet(t)
@@ -151,6 +152,7 @@ func TestALongQueuedRunIsRePlacedOnce(t *testing.T) {
 			t.Fatalf("run on full host-a = %v, want queued", s)
 		}
 	}
+	ownerExec(t, f.d, `UPDATE workflow_runs SET host_named = NULL`)
 
 	f.load(t, "host-b", 10, 0.2) // room on host-b, but neither has waited long
 	for _, run := range []string{first, second} {
@@ -228,7 +230,11 @@ func TestAMoveLeavesExactlyOneRun(t *testing.T) {
 		t.Fatalf("approved run = %v, want queued on full host-a", s)
 	}
 
-	// Refused: a host without the repository, a host not the account's, and nothing to move to.
+	// Refused: a host without the repository, a host not the account's, and nothing to move to: the
+	// run is already kept on host-a, which nobody had named for it before.
+	if code, body := moveHost(t, f.h, run, "host-a"); code != http.StatusOK || !strings.Contains(body, "kept on host-a") {
+		t.Fatalf("keep on its own host = %d %s", code, body)
+	}
 	if code, body := moveHost(t, f.h, run, "host-c"); code != http.StatusBadRequest || !strings.Contains(body, "/w/app") {
 		t.Fatalf("move to host-c = %d %s, want 400 naming /w/app", code, body)
 	}

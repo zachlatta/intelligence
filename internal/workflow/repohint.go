@@ -79,18 +79,13 @@ func rankReportedRepos(want string, dirs []string, limit int) ([]string, int) {
 	return sorted[:limit], len(sorted) - limit
 }
 
-// repoReported says whether host reports dir.
-func repoReported(ctx context.Context, q repoQuerier, host, dir string) (bool, error) {
-	var has bool
-	err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, dir).Scan(&has)
-	return has, err
-}
-
-// RepoReportedFor says whether dir is a repository host reports, or, for host auto, one any of
+// RepoReportedFor says whether dir is a repository host has, by that name or in its own folder for
+// the project the account's other hosts know by it (repo_places.go), or, for host auto, one any of
 // account's hosts reports.
 func RepoReportedFor(ctx context.Context, q repoQuerier, account int64, host, dir string) (bool, error) {
 	if host != HostAuto {
-		return repoReported(ctx, q, host, dir)
+		_, has, err := namedRepoOn(ctx, q, account, host, "", dir)
+		return has, err
 	}
 	var has bool
 	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories hr JOIN host_keys k ON k.host = hr.host

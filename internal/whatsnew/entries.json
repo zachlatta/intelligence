@@ -1,5 +1,13 @@
 [
   {
+    "id": "runs-move-to-a-free-computer",
+    "released": "2026-12-24",
+    "title": "Runs move to a free computer by themselves",
+    "summary": "When a workflow's computer is full, its waiting runs now go to another of your computers that has room right away, instead of waiting half an hour. This covers tasks, bots' runs and schedules. It works even when the project is in a different folder there: Intelligence matches projects by their GitHub repository. To keep a run on one computer, pick that computer in the Host menu under New task on Workflows (/workflows), or on a schedule (/schedules). A run's page (/workflow-runs) shows when it moved and why.",
+    "media": "runs-move-to-a-free-computer.png",
+    "mediaAlt": "A workflow run's page on a local instance with throwaway data: the run's history says it was queued on host-1, which had no room, and moved to host-2, which had, and names the project's folder there."
+  },
+  {
     "id": "host-queue-priority-and-schedule-order",
     "released": "2026-12-24",
     "title": "Host queue priority for scheduled, approved, landing, and resumed runs",
