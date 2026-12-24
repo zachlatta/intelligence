@@ -16,8 +16,8 @@ import (
 // The primary bot keeps About you (owner_rules.go) up to date as the owner talks, with no approval:
 // it adds or rewrites lines during a turn, and the other bots pass on what the owner tells them as
 // notes for it. As the text reaches every bot, the server checks that each change rests on the owner's
-// own words: the turn answers only them, or the bot names a message of theirs. What a web page, an email,
-// a routine or another agent says is never enough by itself.
+// own words: the turn answers only them, or another bot passed them on in a note that still waits. What a
+// web page, an email, a routine or another agent says is never enough, whatever message it has the bot name.
 
 const (
 	maxProfileReason = 300 // characters
@@ -36,7 +36,8 @@ type ProfileEdit struct {
 	Replace bool // Content, rather than Append
 	Reason  string
 	// EvidenceMessage is the owner's message it rests on (bot_messages.id), and Notes the pending notes
-	// it deals with, which rest on one each. A turn that answers only the owner needs neither.
+	// it adds, which rest on one each. A turn that answers only the owner needs neither; any other needs a
+	// pending note, or the message of one (profileEvidenceTx).
 	EvidenceMessage int64
 	Notes           []int64
 }
@@ -62,7 +63,7 @@ type ProfileNote struct {
 const (
 	errNotSteward = "only your primary bot writes About you: pass it on with `intelligence bot profile note`"
 	errNoSteward  = "no primary bot keeps About you up to date: tell the owner they can edit it in /bots (About you), or mark a bot as Primary in its Settings (without Use legacy prompt) to keep it for them"
-	errNoEvidence = "About you changes only on the owner's own words, and this turn does not answer just them: name the message where they said it with --evidence-message <bot_messages.id>, or the note with --note <id>"
+	errNoEvidence = "About you changes only on the owner's own words, and this turn does not answer just them: it can only add what another bot passed on, with --note <id> of a note that waits. Leave the rest for a turn where the owner says it"
 )
 
 // TurnCaller is who runs a command in a turn: the host that runs the turn, and the agent there, when it
@@ -117,22 +118,16 @@ func (s *Store) EditProfile(ctx context.Context, c TurnCaller, e ProfileEdit) (P
 		if !b.Primary {
 			return forbidden(errNotSteward)
 		}
+		var adds []int64
 		var err error
 		edit.actor, edit.turn = "bot:"+b.Slug, t.ID
-		if edit.evidence, err = profileEvidenceTx(ctx, tx, c.Account, t, e.EvidenceMessage, e.Notes); err != nil {
+		if edit.evidence, adds, err = profileEvidenceTx(ctx, tx, c.Account, t, e.EvidenceMessage, e.Notes); err != nil {
 			return err
 		}
 		if out.OwnerRules, out.Changed, err = saveOwnerRulesTx(ctx, tx, c.Account, edit, now); err != nil {
 			return err
 		}
-		if len(e.Notes) > 0 {
-			return closeNotesTx(ctx, tx, c.Account, t.ID, "added", e.Notes, now)
-		}
-		// The message may be a note's: with one alone, that is the one it added.
-		_, err = tx.Exec(ctx, `UPDATE bot_owner_profile_notes SET status = 'added', closed_at = $3, closed_turn_id = $4::uuid
-			WHERE id = (SELECT min(id) FROM bot_owner_profile_notes WHERE account_id = $1 AND owner_message_id = $2 AND status = 'pending' HAVING count(*) = 1)`,
-			c.Account, edit.evidence, now, t.ID)
-		return err
+		return closeNotesTx(ctx, tx, c.Account, t.ID, "added", adds, now)
 	})
 	return out, err
 }
@@ -204,28 +199,64 @@ func (s *Store) AddProfileNote(ctx context.Context, c TurnCaller, text string, o
 	return out, err
 }
 
-// profileEvidenceTx is the owner's message that a change of About you in turn t rests on: the one
-// named, else the first note's, else the last of a turn that answers only the owner. With none it is
-// refused. Every note must be pending.
-func profileEvidenceTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, message int64, notes []int64) (int64, error) {
-	if message != 0 {
-		return message, ownerSaidTx(ctx, tx, account, message, "")
+// profileEvidenceTx is the owner's message that a change of About you in turn t rests on, and the pending
+// notes it adds. In a turn that answers only the owner, that is the message named, else the first note's,
+// else the turn's last. Any other turn may be following someone else's words, and can look up an old
+// message of the owner's to name: it needs a pending note, or the message one rests on. As the change
+// closes the note, each lets one through.
+func profileEvidenceTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, message int64, notes []int64) (evidence int64, adds []int64, err error) {
+	own, err := onlyOwnerTx(ctx, tx, t)
+	if err != nil {
+		return 0, nil, err
 	}
-	if len(notes) > 0 {
-		err := tx.QueryRow(ctx, `SELECT owner_message_id FROM bot_owner_profile_notes WHERE account_id = $1 AND id = $2 AND status = 'pending'`, account, notes[0]).Scan(&message)
+	var rests []int64 // the message of each note
+	for _, id := range notes {
+		var on int64
+		err := tx.QueryRow(ctx, `SELECT owner_message_id FROM bot_owner_profile_notes WHERE account_id = $1 AND id = $2 AND status = 'pending'`, account, id).Scan(&on)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, errNotPending(notes[0])
+			return 0, nil, errNotPending(id)
 		}
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		return message, ownerSaidTx(ctx, tx, account, message, "")
+		if err := ownerSaidTx(ctx, tx, account, on, ""); err != nil {
+			return 0, nil, err
+		}
+		rests = append(rests, on)
 	}
-	message, err := onlyOwnerTx(ctx, tx, t)
-	if err == nil && message == 0 {
-		err = forbidden(errNoEvidence)
+	switch {
+	case message == 0 && len(rests) > 0:
+		return rests[0], notes, nil
+	case message == 0 && own == 0:
+		return 0, nil, forbidden(errNoEvidence)
+	case message == 0:
+		return own, nil, nil
 	}
-	return message, err
+	if err := ownerSaidTx(ctx, tx, account, message, ""); err != nil {
+		return 0, nil, err
+	}
+	if len(notes) > 0 {
+		if own == 0 && !slices.Contains(rests, message) {
+			return 0, nil, forbidden(errNoEvidence)
+		}
+		return message, notes, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id FROM bot_owner_profile_notes WHERE account_id = $1 AND owner_message_id = $2 AND status = 'pending' ORDER BY id`, account, message)
+	if err != nil {
+		return 0, nil, err
+	}
+	waiting, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	switch {
+	case err != nil:
+		return 0, nil, err
+	case len(waiting) == 1:
+		return message, waiting, nil
+	case own != 0: // which of several it adds is not known, and it needs none
+		return message, nil, nil
+	case len(waiting) == 0:
+		return 0, nil, forbidden(errNoEvidence)
+	}
+	return 0, nil, conflict("notes %v all rest on message %d: name the one this adds with --note <id>", waiting, message)
 }
 
 // ownerWroteSQL is the condition on a bot_messages row m that the owner wrote it themselves, signed in.

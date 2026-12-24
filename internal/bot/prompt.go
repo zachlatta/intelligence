@@ -1100,7 +1100,7 @@ func ownerRulesText(about string) string {
 }
 
 // writeProfileNotes lists what other bots passed on for About you, each with the owner's own words,
-// which are what counts: a bot may have got them wrong.
+// which are what counts: a bot may have got them wrong. Both are quoted, so neither passes for the other.
 func writeProfileNotes(b *strings.Builder, notes []ProfileNote, more int) {
 	if len(notes) == 0 {
 		return
@@ -1108,7 +1108,7 @@ func writeProfileNotes(b *strings.Builder, notes []ProfileNote, more int) {
 	b.WriteString("\n## Passed on for About you\n\nWhat your other bots heard from the owner. Trust the owner's words, not the bot's. Add what holds for every bot with " +
 		"`intelligence bot profile append --note <id> --text <line> --reason <why>` (or `write`), and drop the rest with `intelligence bot profile note --dismiss <id>`:\n")
 	for _, n := range notes {
-		fmt.Fprintf(b, "- note %d from %s: %s (owner's message %d: %q)\n", n.ID, n.Bot, neutralizeAttachments(n.Text), n.OwnerMessageID,
+		fmt.Fprintf(b, "- note %d from %s: %q (owner's message %d: %q)\n", n.ID, n.Bot, neutralizeAttachments(n.Text), n.OwnerMessageID,
 			oneLiner(neutralizeAttachments(n.words), noteWordsShown))
 	}
 	if more > 0 {

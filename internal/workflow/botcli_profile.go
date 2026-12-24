@@ -18,7 +18,8 @@ import (
 const botProfileUsage = `  intelligence bot profile get [--turn <id>] [--json]
       Any bot or agent (this host's key, or a token's with --token-file or --token). The text goes to standard output, and
       its sha256 to standard error.
-  In the primary bot's turn, on the owner's own words only: a turn that answers just them, a note, or a message of theirs:
+  In the primary bot's turn, on the owner's own words only: in a turn that answers just them, or to add a note that waits
+  (--note, or --evidence-message with the message it rests on; each note once):
   intelligence bot profile append [--turn <id>] --text <line>|@<file>|- --reason <why> [--evidence-message <message id>] [--note <id>[,...]]
       Adds the lines it does not have yet at its end.
   intelligence bot profile write [--turn <id>] --content <text>|@<file>|- --expect <sha256>|new --reason <why>
