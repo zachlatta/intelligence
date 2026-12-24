@@ -264,9 +264,9 @@ type run struct {
 	// tries is the run's `intelligence environment try` (environment_try.go), and try the one this
 	// is the container of, nil for a run's own.
 	tries tryState
+	try   *envTry
 	// checking holds the services a repair run's checks have for now (checkEnvironmentFor): one at a time.
 	checking chan struct{}
-	try      *envTry
 }
 
 // Manager keeps one container per run on this host; each run's state is also on disk (run.json),
