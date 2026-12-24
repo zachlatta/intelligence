@@ -27,8 +27,9 @@ import (
 // (holding a synthetic `intelligence` shim) to PATH.
 type procEngine struct {
 	startEngine
-	ioDir  string
-	binDir string
+	ioDir    string
+	binDir   string
+	pathOnly bool
 }
 
 func (e *procEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (ExecResult, error) {
@@ -41,7 +42,11 @@ func (e *procEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (E
 		}
 	}
 	cmd := exec.CommandContext(ctx, mapped[0], mapped[1:]...)
-	cmd.Env = append(os.Environ(), "PATH="+e.binDir+":"+os.Getenv("PATH"))
+	path := e.binDir + ":" + os.Getenv("PATH")
+	if e.pathOnly {
+		path = e.binDir
+	}
+	cmd.Env = append(os.Environ(), "PATH="+path)
 	out, err := cmd.CombinedOutput()
 	res := ExecResult{Output: string(out)}
 	var ee *exec.ExitError
