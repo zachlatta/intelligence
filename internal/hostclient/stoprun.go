@@ -203,7 +203,6 @@ func (w *Watcher) writtenToSince(ag paseo.Agent, ended, endedHere time.Time) boo
 	return true // also while such a message is on its way: the next look can tell
 }
 
-// agentStop is one stop_run_agents as it runs.
 type agentStop struct {
 	w                *Watcher
 	args             StopRunAgentsArgs

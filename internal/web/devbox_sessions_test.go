@@ -112,7 +112,6 @@ func TestBrokerSyncDeliversIngestKeyToBurstDevboxesOnly(t *testing.T) {
 	}
 }
 
-// fakePDWIngest records what the uploader posts.
 type fakePDWIngest struct {
 	mu    sync.Mutex
 	lines []string // each transcript line of each batch
@@ -156,7 +155,9 @@ func (f *fakePDWIngest) got(text string) int {
 // written just before the teardown arrives, before the leases end and the disk is wiped; the key
 // is in no log, history row or command. Only systemctl is a stand-in, so the test never touches a
 // unit of the host it runs on. INTELLIGENCE_TEST_PDW_CLI names the binary; else pdw on PATH.
-func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) { // not parallel: it reads the log
+//
+// Not parallel: it reads the process-wide log.
+func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 	pdwBin := pdwCLI()
 	if pdwBin == "" {
 		t.Skip("no pdw CLI (INTELLIGENCE_TEST_PDW_CLI or PATH)")

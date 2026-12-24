@@ -13,7 +13,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// sentQueries records the statements a pool sends.
 type sentQueries struct{ sent []pgx.TraceQueryStartData }
 
 func (s *sentQueries) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {

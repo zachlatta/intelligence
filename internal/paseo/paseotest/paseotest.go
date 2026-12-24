@@ -161,7 +161,7 @@ func (f *Daemon) OnCancel(fn func(agent string) bool) { f.mu.Lock(); f.onCancel 
 func (f *Daemon) WriteTo(id string, at time.Time) {
 	f.mu.Lock()
 	if i := f.find(f.agents, id); i >= 0 {
-		f.agents[i]["lastUserMessageAt"] = at.UTC().Format("2006-01-02T15:04:05.000Z")
+		f.agents[i]["lastUserMessageAt"] = at.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	}
 	f.mu.Unlock()
 	f.MoveAgent(id, "running")
@@ -687,7 +687,7 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 			f.agents[i]["status"] = "running"
 			// Only a client's message sets this: the daemon records an agent's, or a notice that a
 			// sub-agent finished, as a tool call (measured on Paseo 0.21.6).
-			f.agents[i]["lastUserMessageAt"] = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+			f.agents[i]["lastUserMessageAt"] = time.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 			if f.live {
 				f.writeLocked(ag, map[string]any{"type": "user_message", "text": msg["text"], "clientMessageId": msg["messageId"]}, false)
 				f.agents[i]["updatedAt"] = f.now()
