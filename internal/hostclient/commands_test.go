@@ -1410,3 +1410,146 @@ func TestSendMessageRefreshesErroredLeasedAntigravityAgent(t *testing.T) {
 		t.Fatalf("send_agent_message_request = %v, want agy-err", msgs)
 	}
 }
+
+func TestRefreshAgentSkipsBusyAgent(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	d.SetAgents(
+		map[string]any{"id": "agy-run", "workspaceId": "w1", "provider": "antigravity", "status": "running"},
+		map[string]any{"id": "agy-init", "workspaceId": "w1", "provider": "antigravity", "status": "initializing"},
+	)
+	w := watcher(t, d)
+	eventually(t, w, "2 agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+
+	for _, id := range []string{"agy-run", "agy-init"} {
+		res, err := execute(t, w, RefreshAgentKind, fmt.Sprintf(`{"agentId":%q}`, id))
+		if err != nil {
+			t.Fatalf("refresh_agent(%s) failed: %v", id, err)
+		}
+		if res.AgentID != id || res.WorkspaceID != "w1" {
+			t.Fatalf("refresh_agent(%s) = %+v, want AgentID=%s WorkspaceID=w1", id, res, id)
+		}
+	}
+	if got := d.Requests("refresh_agent_request"); len(got) != 0 {
+		t.Fatalf("refresh_agent reloaded busy agent(s): %v", got)
+	}
+}
+
+func TestAntigravityRestartAfterRotationLazyReloadsOnSendAndBotTurn(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	botsDir := t.TempDir()
+	const botID = "00000000-0000-4000-8000-000000000002"
+	const turn1 = "00000000-0000-4000-8000-000000000021"
+	const turn2 = "00000000-0000-4000-8000-000000000022"
+	botDir := filepath.Join(botsDir, botID)
+	envHash := botEnvFingerprint(map[string]string{
+		botIDEnv:     botID,
+		botTurnIDEnv: turn1,
+		botDirEnv:    botDir,
+	})
+	d.SetAgents(
+		map[string]any{"id": "agy-msg", "workspaceId": "w1", "provider": "antigravity", "status": "idle"},
+		map[string]any{
+			"id":          "agy-bot",
+			"workspaceId": "w1",
+			"cwd":         botDir,
+			"provider":    "antigravity",
+			"model":       "gemini-4-neon",
+			"status":      "idle",
+			"labels": map[string]any{
+				botLabel:        botID,
+				botEnvHashLabel: envHash,
+			},
+		},
+		map[string]any{"id": "agy-untouched", "workspaceId": "w1", "provider": "antigravity", "status": "idle"},
+	)
+
+	c1, dir, rotate := leasedAntigravityClient(t, d, "tok-1")
+	eventually(t, c1.Watcher, "3 agents on c1", func(s PaseoStatus) bool { return len(s.Agents) == 3 })
+	rotate("tok-2")
+	if got := d.Requests("refresh_agent_request"); len(got) != 0 {
+		t.Fatalf("on rotation before restart: refreshes = %d, want 0", len(got))
+	}
+
+	// Simulate hostclient restart: fresh Client/Watcher/LeaseSync against the same daemon and lease dir.
+	synced := make(chan struct{}, 8)
+	c2 := hostRig(t, newStreamServer(t), d, func(b *Client) {
+		b.Watcher.Credentials = &dir
+		b.Watcher.BotsDir = botsDir
+		b.Leases = &LeaseSync{
+			Dir:   dir,
+			Every: time.Hour,
+			Logf:  t.Logf,
+			Fetch: func(context.Context) ([]devboxsecrets.Lease, error) {
+				select {
+				case synced <- struct{}{}:
+				default:
+				}
+				return []devboxsecrets.Lease{
+					{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"access_token":"tok-2"}`)},
+				}, nil
+			},
+		}
+	})
+	eventually(t, c2.Watcher, "3 agents on c2", func(s PaseoStatus) bool { return len(s.Agents) == 3 })
+	select {
+	case <-synced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restarted client did not sync leases")
+	}
+	if err := c2.Leases.SyncOnce(t.Context()); err != nil {
+		t.Fatalf("restarted SyncOnce: %v", err)
+	}
+	if got := d.Requests("refresh_agent_request"); len(got) != 0 {
+		t.Fatalf("after restart and unchanged sync: refreshes = %d, want 0", len(got))
+	}
+
+	// Delivering send_message to agy-msg reloads ONLY agy-msg once.
+	if _, err := execute(t, c2.Watcher, SendMessageKind, `{"agentId":"agy-msg","text":"after restart"}`); err != nil {
+		t.Fatalf("send_message after restart failed: %v", err)
+	}
+	refreshes := d.Requests("refresh_agent_request")
+	if len(refreshes) != 1 || refreshes[0]["agentId"] != "agy-msg" {
+		t.Fatalf("after send_message: refreshes = %v, want 1 for agy-msg", refreshes)
+	}
+
+	// A second message to agy-msg after its turn finishes needs 0 additional reloads.
+	d.MoveAgent("agy-msg", "idle")
+	eventually(t, c2.Watcher, "agy-msg idle", func(s PaseoStatus) bool {
+		for _, a := range s.Agents {
+			if a.ID == "agy-msg" {
+				return a.Status == "idle"
+			}
+		}
+		return false
+	})
+	if _, err := execute(t, c2.Watcher, SendMessageKind, `{"agentId":"agy-msg","text":"second turn"}`); err != nil {
+		t.Fatalf("second send_message failed: %v", err)
+	}
+	if got := d.Requests("refresh_agent_request"); len(got) != 1 {
+		t.Fatalf("after second send_message: refreshes = %d, want 1", len(got))
+	}
+
+	// Delivering bot_turn_start reusing agy-bot reloads ONLY agy-bot once; agy-untouched stays at 0.
+	raw, _ := json.Marshal(BotTurnStartArgs{
+		BotID:        botID,
+		TurnID:       turn2,
+		Provider:     "antigravity",
+		Model:        "gemini-4-neon",
+		Prompt:       "full prompt",
+		TurnPrompt:   "after restart",
+		ReuseAgentID: "agy-bot",
+	})
+	res, err := execute(t, c2.Watcher, BotTurnStartKind, string(raw))
+	if err != nil {
+		t.Fatalf("bot_turn_start after restart failed: %v", err)
+	}
+	if !res.Reused || res.AgentID != "agy-bot" {
+		t.Fatalf("bot_turn_start res = %+v, want Reused=true AgentID=agy-bot", res)
+	}
+	refreshes = d.Requests("refresh_agent_request")
+	if len(refreshes) != 2 || refreshes[1]["agentId"] != "agy-bot" {
+		t.Fatalf("after bot_turn_start: refreshes = %v, want 2 (agy-msg, agy-bot)", refreshes)
+	}
+}

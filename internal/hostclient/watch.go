@@ -94,6 +94,7 @@ type Watcher struct {
 	wake     chan struct{}
 
 	// lazy Antigravity lease rotation tracking and per-agent delivery/reload serialization
+	agySeeded   bool
 	agyLeaseGen uint64
 	agyAgentGen map[string]uint64
 	agentLocks  map[string]*agentLockEntry
@@ -675,17 +676,52 @@ func (w *Watcher) lockAgent(ctx context.Context, agentID string) (func(), error)
 	}
 }
 
+// seedAntigravityLeaseState initializes the Antigravity rotation generation before LeaseSync
+// starts. If an Antigravity lease file already exists on disk (such as after a hostclient restart
+// or self-update), pre-existing idle agents have unknown token freshness and lazily reload once on
+// their next turn delivery without eagerly waking idle agents.
+func (w *Watcher) seedAntigravityLeaseState(dir string) {
+	hasLease := dir != "" && len(readAntigravityLeaseFiles(dir)) > 0
+	w.mu.Lock()
+	w.agySeeded = true
+	if hasLease && w.agyLeaseGen == 0 {
+		w.agyLeaseGen = 1
+	}
+	w.mu.Unlock()
+}
+
+func (w *Watcher) ensureAntigravitySeeded() {
+	w.mu.Lock()
+	seeded := w.agySeeded
+	creds := w.Credentials
+	w.mu.Unlock()
+	if seeded || creds == nil {
+		return
+	}
+	hasLease := creds.Path != "" && len(readAntigravityLeaseFiles(creds.Path)) > 0
+	w.mu.Lock()
+	if !w.agySeeded {
+		w.agySeeded = true
+		if hasLease && w.agyLeaseGen == 0 {
+			w.agyLeaseGen = 1
+		}
+	}
+	w.mu.Unlock()
+}
+
 // NoteAntigravityRotated records that an existing leased Antigravity OAuth token file on disk was
 // replaced with fresh bytes. Idle Antigravity agents are not reloaded eagerly; each agent is
 // reloaded lazily right before its next turn delivery if it is still idle/errored and has not yet
 // been started or reloaded since this rotation.
 func (w *Watcher) NoteAntigravityRotated() {
 	w.mu.Lock()
+	w.agySeeded = true
 	w.agyLeaseGen++
 	w.mu.Unlock()
 }
 
 func (w *Watcher) antigravityLeaseGen() uint64 {
+	w.ensureAntigravitySeeded()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.agyLeaseGen

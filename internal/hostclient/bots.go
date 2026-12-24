@@ -635,6 +635,7 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	}
 	needRefresh := ag.Status == "closed" || !ag.ArchivedAt.IsZero()
 	if !needRefresh && ag.Provider == "antigravity" && ag.Status == "idle" {
+		w.ensureAntigravitySeeded()
 		w.mu.Lock()
 		needRefresh = w.agyLeaseGen > 0 && w.agyAgentGen[ag.ID] < w.agyLeaseGen
 		w.mu.Unlock()

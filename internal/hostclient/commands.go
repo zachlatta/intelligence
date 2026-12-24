@@ -728,6 +728,10 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 				return r, fmt.Errorf("Agent not found: %s", a.AgentID)
 			}
 			r.WorkspaceID = ag.WorkspaceID
+			if ag.ArchivedAt.IsZero() && busy(ag.Status) {
+				// Never reload an agent while a turn is running or initializing.
+				return r, nil
+			}
 			gen := w.antigravityLeaseGen()
 			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
 				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
@@ -1035,6 +1039,7 @@ func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID
 // before reloading and never reloads an agent while a turn is running or initializing.
 // Caller must hold lockAgent(agentID).
 func (w *Watcher) refreshLeasedAntigravityBeforeSend(ctx context.Context, c *paseo.Client, agentID string) error {
+	w.ensureAntigravitySeeded()
 	w.mu.Lock()
 	ag, live := w.agents[agentID]
 	gen := w.agyLeaseGen

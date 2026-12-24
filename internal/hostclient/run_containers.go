@@ -424,6 +424,11 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 		case RenameAgentKind:
 			return r, c.RenameAgent(ctx, a.AgentID, a.Title)
 		case RefreshAgentKind:
+			unlock, err := w.lockAgent(ctx, run+":"+a.AgentID)
+			if err != nil {
+				return r, err
+			}
+			defer unlock()
 			// As on the host's own daemon: resume a parked agent, or say it is gone.
 			ag, err := c.InspectAgent(ctx, a.AgentID)
 			if err != nil {
@@ -435,6 +440,10 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 				return r, fmt.Errorf("Agent not found: %s", a.AgentID)
 			}
 			r.WorkspaceID = ag.WorkspaceID
+			if ag.ArchivedAt.IsZero() && busy(ag.Status) {
+				// Never reload an agent while a turn is running or initializing.
+				return r, nil
+			}
 			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
 				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
 				return r, err
@@ -443,6 +452,11 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 		case WatchAgentKind:
 			return r, c.SetAgentLabels(ctx, a.AgentID, map[string]string{LiveLabel: a.Live})
 		case SendMessageKind:
+			unlock, err := w.lockAgent(ctx, run+":"+a.AgentID)
+			if err != nil {
+				return r, err
+			}
+			defer unlock()
 			behavior := paseo.Steer
 			if a.Behavior == Interrupt {
 				behavior = paseo.Interrupt

@@ -148,6 +148,9 @@ func (b *Client) Run(ctx context.Context) error {
 				b.Watcher.NoteAntigravityRotated()
 			}
 		}
+		if b.Watcher != nil {
+			b.Watcher.seedAntigravityLeaseState(b.Leases.Dir.Path)
+		}
 		runs = append(runs, b.Leases.Run)
 	}
 	if b.Resources != nil {

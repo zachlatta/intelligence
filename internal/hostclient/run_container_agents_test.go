@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
@@ -84,5 +86,74 @@ func TestAgentCommandsRunInTheRunsContainer(t *testing.T) {
 	}
 	if _, err := ParseCommand(CreateAgentKind, json.RawMessage(`{"runContainer":"nope","cwd":"/work/home","provider":"claude"}`)); err == nil {
 		t.Fatal("a malformed runContainer was accepted")
+	}
+}
+
+func TestRunContainerRefreshAgentSkipsBusyAgentAndSerializesWithSend(t *testing.T) {
+	t.Parallel()
+	d := paseotest.New(t, paseoTestToken)
+	rc := &paseoRunContainers{daemons: map[string]*paseotest.Daemon{rcRun: d}, clients: map[string]*paseo.Client{}}
+	t.Cleanup(func() {
+		for _, c := range rc.clients {
+			c.Close()
+		}
+	})
+	d.SetAgents(
+		map[string]any{"id": "rc-run", "workspaceId": "w1", "provider": "antigravity", "status": "running"},
+		map[string]any{"id": "rc-init", "workspaceId": "w1", "provider": "antigravity", "status": "initializing"},
+		map[string]any{"id": "rc-idle", "workspaceId": "w1", "provider": "antigravity", "status": "idle"},
+	)
+	w := &Watcher{RunContainers: rc}
+
+	for _, id := range []string{"rc-run", "rc-init"} {
+		args := `{"runContainer":"` + rcRun + `","agentId":"` + id + `"}`
+		res, err := w.Execute(t.Context(), Command{ID: "ref-" + id, Kind: RefreshAgentKind, Args: json.RawMessage(args)})
+		if err != nil {
+			t.Fatalf("refresh_agent(%s) in run container failed: %v", id, err)
+		}
+		if res.AgentID != id || res.WorkspaceID != "w1" {
+			t.Fatalf("refresh_agent(%s) = %+v, want AgentID=%s WorkspaceID=w1", id, res, id)
+		}
+	}
+	if got := d.Requests("refresh_agent_request"); len(got) != 0 {
+		t.Fatalf("run-container refresh_agent reloaded busy agent(s): %v", got)
+	}
+
+	// Concurrent send_message and refresh_agent on an idle run-container agent must serialize so
+	// refresh never kills a turn that send_message already started (and send never runs mid-refresh).
+	d.Delay("refresh_agent_request", 50*time.Millisecond)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		args := `{"runContainer":"` + rcRun + `","agentId":"rc-idle","text":"go"}`
+		_, err := w.Execute(t.Context(), Command{ID: "rc-send", Kind: SendMessageKind, Args: json.RawMessage(args)})
+		errs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		args := `{"runContainer":"` + rcRun + `","agentId":"rc-idle"}`
+		_, err := w.Execute(t.Context(), Command{ID: "rc-ref", Kind: RefreshAgentKind, Args: json.RawMessage(args)})
+		errs <- err
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent run-container command failed: %v", err)
+		}
+	}
+	refreshes := d.Requests("refresh_agent_request")
+	sends := d.Requests("send_agent_message_request")
+	if len(sends) != 1 {
+		t.Fatalf("send_agent_message_request = %d, want 1", len(sends))
+	}
+	// Either send ran first (making agent running -> 0 reloads) or refresh ran strictly before send.
+	if len(refreshes) > 1 {
+		t.Fatalf("refreshes = %d, want 0 or 1", len(refreshes))
+	}
+	if len(refreshes) == 1 && reqSeq(t, refreshes[0]) >= reqSeq(t, sends[0]) {
+		t.Fatalf("refresh (%v) ran after send_message (%v)", refreshes[0]["requestId"], sends[0]["requestId"])
 	}
 }
