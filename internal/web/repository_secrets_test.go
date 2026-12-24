@@ -281,6 +281,12 @@ func TestRepositorySecretGrantRoutes(t *testing.T) {
 	if got := fmt.Sprint(rows(`SELECT action FROM audit_events WHERE object_id = '` + grant + `' ORDER BY id`)); got != "[[proxy_secret.grant] [proxy_secret.revoke]]" {
 		t.Fatalf("audited: %s", got)
 	}
+	audit := call(t, g.h, http.MethodGet, "/audit", "", nil).Body.String()
+	for _, want := range []string{"let a repository use a proxy secret", "stopped a repository from using a proxy secret"} {
+		if !strings.Contains(audit, want) {
+			t.Errorf("the audit page lacks %q", want)
+		}
+	}
 
 	// An entry that is not proxy-only is refused, whatever the review.
 	call(t, g.h, http.MethodPost, "/api/secret-catalog", `{"name":"search-key","vault_item_id":"`+proxyTestItem+`","delivery_default":"exec_env","sensitivity":"high"}`, sameOriginFetch)

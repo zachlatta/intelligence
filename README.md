@@ -874,6 +874,10 @@ no catalog entry, grants nothing and has no key for a value.
   `proxy`, and its `why`, cut at 500 bytes). It never fails the start: with a broker that is unset
   or down, or a secret that is ungranted or not in the catalog, the run goes on without it, and the
   server logs names and statuses only. A name the workflow declares too keeps the workflow's request.
+- **Static proxy secrets only.** For an entry of another engine (`github_app`, `pdw`) the broker
+  records no request and answers `ungranted`, whatever is granted to the account; those engines also
+  ignore a repository's request recorded before the entry was registered. A static entry whose grant
+  pins a delivery into the container is refused too: a repository's request is delivered by proxy only.
 - **Where it stands.** The run's page names each secret the file asks for and links to the page
   where it is granted when the run does not get it. In SQL: `run_repository_secrets` (one run's:
   `not_registered`, `ungranted` or `granted`, and `requested`), `repository_secret_requests` (each
@@ -891,6 +895,8 @@ no catalog entry, grants nothing and has no key for a value.
   `principal_kind` `repo` and `principal` `github.com/<owner>/<repo>`. A grant with no expiry or
   another delivery, or one under the repository's other names (its last element or clone URL),
   which the broker might pick instead, is 409 until revoked; the same `DELETE` ends it.
+- **An account-wide grant counts.** One that already covers a static proxy secret also satisfies a
+  repository's request for it, with no grant to the repository; the page says so.
 - **What it reaches.** Every V2 run that works in the repository and asks for the secret, whichever
   workflow started it; a workflow's own grant still decides for that workflow's runs. A run whose
   pinned file lists secrets has the gateway's `secrets` route on its token, so its agents call

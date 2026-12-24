@@ -444,6 +444,11 @@ func (a *auditRow) say(names auditNames, me string) {
 		plain := strings.NewReplacer("_", " ", ".", ": ", "-", " ").Replace(a.Action)
 		words = [2]string{"did “" + plain + "” on %s", "do “" + plain + "” on %s"}
 	}
+	if _, repo := a.Summary["repo"].(string); repo && strings.HasPrefix(a.Action, "proxy_secret.") {
+		for i := range words {
+			words[i] = strings.Replace(words[i], "a workflow", "a repository", 1)
+		}
+	}
 	did := words[0]
 	if a.Result == audit.ResultRefused {
 		did = "tried to " + words[1]

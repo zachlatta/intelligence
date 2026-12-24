@@ -123,6 +123,7 @@ SELECT e.run_id,
            WHEN EXISTS (
                SELECT 1 FROM secret_grants sg
                WHERE sg.catalog_id = c.id AND sg.revoked_at IS NULL AND (sg.expires_at IS NULL OR sg.expires_at > now())
+                 AND c.engine = 'static' AND coalesce(sg.delivery, 'proxy') = 'proxy' -- all a repository's request is given
                  AND (sg.principal_kind = 'account_default'
                       OR (sg.principal_kind = 'workflow' AND sg.principal = r.workflow_id::text)
                       OR (sg.principal_kind = 'repo' AND sg.principal IN (r.repo, regexp_replace(r.repo, '^.*/', ''), lower(r.repo_url))))
@@ -137,7 +138,7 @@ CROSS JOIN LATERAL jsonb_array_elements(
 LEFT JOIN secret_catalog c ON c.account_id = e.account_id AND c.name = s.v ->> 'name';
 
 COMMENT ON VIEW run_repository_secrets IS
-    'Each secret the environment.yaml a run pinned asks for, by name and reason, never a value: requested (the run asked the secret broker), and state for that run now: not_registered (no such catalog entry), ungranted, or granted (a live grant of its workflow, repository or account; its approval may still be waiting).';
+    'Each secret the environment.yaml a run pinned asks for, by name and reason, never a value: requested (the run asked the secret broker), and state for that run now: not_registered (no such catalog entry), ungranted, or granted (a static entry with a live proxy grant of its workflow, repository or account; its approval may still be waiting).';
 
 -- Which of the workflows Intelligence comes with a workflow is ('' for one of the account's own).
 -- It stays when the owner renames or edits the workflow, and when they delete it, so a deleted one

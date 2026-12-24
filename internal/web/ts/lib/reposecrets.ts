@@ -129,6 +129,10 @@ function stateBadges(q: RepoRequest | undefined, a: RepoAccess | undefined): str
   const badge = (cls: string, text: string): string => `<span class="badge${cls ? ` ${cls}` : ""}">${esc(text)}</span>`;
   if (q?.catalog_status === "not_registered") return badge("orange", "not registered yet");
   if (q?.catalog_status === "ineligible" || (a && !a.eligible)) return badge("orange", "not grantable here");
+  if (a && (a.state === "none" || a.state === "expired")) {
+    const wide = (a.other_grants || []).find((g) => g.principal_kind === "account_default" && (g.delivery || "proxy") === "proxy");
+    if (wide) return badge("green", "granted to the whole account");
+  }
   if (!a || a.state === "none") return badge("orange", "not granted");
   if (a.state === "expired") return badge("orange", "grant expired");
   if (a.state === "broader") return badge("green", "granted, broader");

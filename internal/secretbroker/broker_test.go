@@ -250,7 +250,13 @@ func TestFetchRefusesWhatWasNotRequestedOrGranted(t *testing.T) {
 	if _, err := f.b.Evaluate(ctx, 1, Owner{RunID: f.run}, []Requested{{Name: "acme/OTHER", Source: "repo"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := fetch("acme/OTHER"); err != nil {
+	if err := fetch("acme/OTHER"); !errors.As(err, &denied) || !strings.Contains(err.Error(), "by proxy only") {
+		t.Fatalf("a repository's request put a value in the container: %v", err)
+	}
+	// Its workflow's request does, with the same grant.
+	f.request(t, 1, f.otherRun, "acme/OTHER")
+	tok, _ = f.mint(t, 1, f.otherRun, "c2")
+	if _, err := f.b.Fetch(ctx, FetchRequest{RunToken: tok, Host: "host-a", ContainerID: "c2", Name: "acme/OTHER"}); err != nil {
 		t.Fatalf("requested and granted: %v", err)
 	}
 }

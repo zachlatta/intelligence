@@ -195,3 +195,117 @@ func TestRepositoryGrantRefusals(t *testing.T) {
 		t.Fatalf("beside an account-wide grant: %+v %v", a, err)
 	}
 }
+
+// fromRepo asks for name as f.run's repository's file does, and says what it comes to.
+func (f fixture) fromRepo(t *testing.T, name string) string {
+	t.Helper()
+	ds, err := f.b.Evaluate(ctx, 1, Owner{RunID: f.run}, []Requested{{Name: name, Source: "repo", Delivery: "proxy", Why: "the tests use it"}})
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("%+v %v", ds, err)
+	}
+	return ds[0].Status
+}
+
+func (f fixture) requests(t *testing.T, name string) int {
+	t.Helper()
+	var n int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_requests WHERE run_id = $1 AND name = $2`, f.run, name).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// A repository's file cannot ask for another repository, even one granted to the whole account with
+// no approval, nor with a request made before the entry was registered.
+func TestARepositoryCannotAskForAnotherRepository(t *testing.T) {
+	t.Parallel()
+	const private = "github.com/example/private"
+	for _, early := range []bool{false, true} {
+		f, gh := githubSetup(t)
+		want := 0
+		if early {
+			if got := f.fromRepo(t, private); got != "unknown" {
+				t.Fatalf("not registered: %s", got)
+			}
+			want = 1
+		}
+		f.catalog(t, 1, CatalogEntry{Name: private, Engine: "github_app", Sensitivity: "low", Approval: "none"})
+		f.grant(t, 1, GrantSpec{Catalog: private, PrincipalKind: "account_default"})
+		if got := f.fromRepo(t, private); got != "ungranted" || f.requests(t, private) != want {
+			t.Fatalf("early %v: %s with %d requests", early, got, f.requests(t, private))
+		}
+		tok, _ := f.mint(t, 1, f.run, "c1")
+		var denied *DeniedError
+		if _, err := f.b.GitHubCredential(ctx, GitHubCredentialRequest{RunToken: tok, Host: "host-a", ContainerID: "c1", Repo: private}); !errors.As(err, &denied) {
+			t.Fatalf("early %v: %v", early, err)
+		}
+		if early {
+			// The stale row does not become the workflow's: that run stays refused.
+			if ds := f.request(t, 1, f.run, private); ds[0].Status != "ungranted" {
+				t.Fatalf("after a stale request: %+v", ds)
+			}
+		}
+		if mints, _, _ := gh.state(); len(mints) != 0 {
+			t.Fatalf("minted %+v", mints)
+		}
+	}
+}
+
+// Nor for PDW: its request is not recorded, so a workflow's read-only one is never kept out by it.
+func TestARepositoryCannotAskForPDW(t *testing.T) {
+	t.Parallel()
+	for _, early := range []bool{false, true} {
+		f := setupPDW(t, "read")
+		if _, err := f.d.Owner.Exec(ctx, `DELETE FROM secret_requests WHERE run_id = $1`, f.run); err != nil {
+			t.Fatal(err)
+		}
+		f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "account_default"})
+		if early { // as recorded before the entry was registered
+			if _, err := f.d.Owner.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, name, delivery, source) VALUES (1, $1, 'pdw', 'proxy', 'repo')`, f.run); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := f.fromRepo(t, "pdw"); got != "ungranted" {
+			t.Fatalf("early %v: %s", early, got)
+		}
+		_, _, gw := f.gateway(t, 0, "pdw")
+		var denied *DeniedError
+		if _, err := f.b.PDWToken(ctx, sqlCall(gw)); !errors.As(err, &denied) || f.pdw.mintCount() != 0 {
+			t.Fatalf("early %v: %v, %d mints", early, err, f.pdw.mintCount())
+		}
+		if early {
+			continue
+		}
+		if f.requests(t, "pdw") != 0 {
+			t.Fatal("the repository's request was recorded")
+		}
+		ds, err := f.b.Evaluate(ctx, 1, Owner{RunID: f.run}, []Requested{{Name: "pdw", Source: "workflow", Access: "read"}})
+		if err != nil || ds[0].Status != "granted" || ds[0].Access != "read" {
+			t.Fatalf("the workflow's own: %+v %v", ds, err)
+		}
+	}
+}
+
+// A grant that puts a static value in the container serves a workflow's request, never a
+// repository's; an account-wide proxy grant serves both.
+func TestARepositorysRequestIsDeliveredByProxyOnly(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.catalog(t, 1, CatalogEntry{Name: "example/ENV_KEY", VaultItemID: "item-api", DeliveryDefault: "exec_env", Sensitivity: "low"})
+	id := f.grant(t, 1, GrantSpec{Catalog: "example/ENV_KEY", PrincipalKind: "account_default", Delivery: "exec_env"})
+	if got := f.fromRepo(t, "example/ENV_KEY"); got != "ungranted" {
+		t.Fatalf("pinned to the container: %s", got)
+	}
+	tok, _ := f.mint(t, 1, f.run, "c1")
+	var denied *DeniedError
+	if _, err := f.b.Fetch(ctx, FetchRequest{RunToken: tok, Host: "host-a", ContainerID: "c1", Name: "example/ENV_KEY"}); !errors.As(err, &denied) {
+		t.Fatalf("fetched: %v", err)
+	}
+	if err := f.admin.RevokeGrant(ctx, 1, "zach", id); err != nil {
+		t.Fatal(err)
+	}
+	f.grant(t, 1, GrantSpec{Catalog: "example/ENV_KEY", PrincipalKind: "account_default", Delivery: "proxy"})
+	if got := f.fromRepo(t, "example/ENV_KEY"); got != "granted" {
+		t.Fatalf("an account-wide proxy grant: %s", got)
+	}
+}

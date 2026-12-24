@@ -582,6 +582,11 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
       return badge("orange", "not registered yet");
     if (q?.catalog_status === "ineligible" || a && !a.eligible)
       return badge("orange", "not grantable here");
+    if (a && (a.state === "none" || a.state === "expired")) {
+      const wide = (a.other_grants || []).find((g) => g.principal_kind === "account_default" && (g.delivery || "proxy") === "proxy");
+      if (wide)
+        return badge("green", "granted to the whole account");
+    }
     if (!a || a.state === "none")
       return badge("orange", "not granted");
     if (a.state === "expired")

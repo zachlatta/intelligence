@@ -435,10 +435,10 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	run := rt.Owner.args()
 	var asked *string
 	err = b.DB.QueryRow(ctx, `SELECT access FROM secret_requests
-		WHERE run_id = $1::uuid AND name = $2`,
+		WHERE run_id = $1::uuid AND name = $2 AND source <> 'repo'`,
 		run, pol.name).Scan(&asked)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pol, &DeniedError{Reason: pol.name + " was not requested by this run's workflow or repository"}
+		return pol, &DeniedError{Reason: pol.name + " was not requested by this run's workflow"}
 	}
 	if err != nil {
 		return pol, err

@@ -307,6 +307,17 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 		run := o.args()
 		out = out[:0]
 		for _, req := range reqs {
+			var engine string // "": not in the catalog
+			err := tx.QueryRow(ctx, `SELECT engine FROM secret_catalog WHERE account_id = $1 AND name = $2`, account, req.Name).Scan(&engine)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if req.Source == "repo" && engine != "" && engine != "static" {
+				// A repository's file asks for static proxy secrets only: another repository or PDW is
+				// its workflow's to ask for, whatever is granted to the account. Nothing is recorded.
+				out = append(out, Decision{Name: req.Name, Status: "ungranted"})
+				continue
+			}
 			if _, err := tx.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why, access)
 				VALUES ($1, $2, $3, nullif($4, ''), $5, $6, nullif($7, '')) ON CONFLICT DO NOTHING`,
 				account, run, req.Name, req.Delivery, req.Source, req.Why, req.Access); err != nil {
@@ -326,15 +337,29 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 			case err != nil:
 				return err
 			}
-			d.Delivery, d.Approval = r.delivery, r.approval
-			if r.Engine == "pdw" {
-				// What the run asked for when it was first recorded: a repeated request changes nothing.
+			if req.Source == "repo" && r.delivery != "proxy" {
+				d.Status = "ungranted" // the grant pins a delivery into the container (policy)
+				out = append(out, d)
+				continue
+			}
+			if r.Engine != "static" {
+				// What the run asked for when it was first recorded: a repeated request changes nothing,
+				// and one its repository made before the entry was registered counts for nothing.
 				var asked *string
-				if err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id = $1::uuid AND name = $2`, run, req.Name).Scan(&asked); err != nil {
+				err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id = $1::uuid AND name = $2 AND source <> 'repo'`, run, req.Name).Scan(&asked)
+				if errors.Is(err, pgx.ErrNoRows) {
+					d.Status = "ungranted"
+					out = append(out, d)
+					continue
+				}
+				if err != nil {
 					return err
 				}
-				d.Access = effectiveAccess(r.grant.Access, asked)
+				if r.Engine == "pdw" {
+					d.Access = effectiveAccess(r.grant.Access, asked)
+				}
 			}
+			d.Delivery, d.Approval = r.delivery, r.approval
 			switch r.approval {
 			case "none":
 				d.Status = "granted"
@@ -610,9 +635,10 @@ func (b *Broker) policy(ctx context.Context, q querier, rt root, name, want stri
 	}
 	run := rt.Owner.args()
 	var requested *string
-	err = q.QueryRow(ctx, `SELECT delivery FROM secret_requests
+	var source string
+	err = q.QueryRow(ctx, `SELECT delivery, source FROM secret_requests
 		WHERE run_id = $1::uuid AND name = $2`,
-		run, name).Scan(&requested)
+		run, name).Scan(&requested, &source)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return resolved{}, "", &DeniedError{Reason: name + " was not requested by this run's workflow or repository"}
 	}
@@ -632,6 +658,8 @@ func (b *Broker) policy(ctx context.Context, q querier, rt root, name, want stri
 		return resolved{}, "", &DeniedError{Reason: name + " is a GitHub repository, not a secret: git reaches it through intelligence git-credential or the gateway's /git/ route"}
 	case r.Engine == "pdw":
 		return resolved{}, "", &DeniedError{Reason: name + " is PDW: the broker mints a PDW token for the gateway's /pdw/ route, never a value"}
+	case source == "repo" && r.delivery != "proxy":
+		return resolved{}, "", &DeniedError{Reason: name + " is granted as " + r.delivery + ": a repository's request is delivered by proxy only"}
 	case gateway && r.delivery != "proxy":
 		return resolved{}, "", &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
 	case !gateway && r.delivery == "proxy":
