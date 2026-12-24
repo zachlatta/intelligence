@@ -301,15 +301,13 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 - ` + "`intelligence bot goal ls [--status open|all]`" + `
 - ` + "`intelligence bot goal show <id-or-prefix>`" + `
 - ` + "`intelligence bot goal create --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds N] [--stall-limit N]`" + `: start (or queue) a goal
-- ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record your per-round checkpoint before finishing a goal round
+- ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record each round before it ends
 - ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `
 `)
 	writeOpenGoals(&b, in.OpenGoals, false)
 	if bt.CommsWakesEnabled { // off leaves the prompt as it was before Channels
 		b.WriteString(channelsPrompt)
 	}
-	setUp := "- \"Set up <repo>\" means the \"Set up a repository\" workflow: launch it with `--repo github.com/<owner>/<name>` and answer with\n" +
-		"  the run's link, where the owner talks to it. If your session cannot launch it there, propose that run instead\n"
 	b.WriteString(`
 ## Workflow runs: your agent session
 
@@ -322,8 +320,8 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 - ` + "`intelligence bot runs cancel --run <id> (--replaced-by <UUID> | --finished-in <UUID> | --dropped-because '<why>')`" + ` (own runs, needs launch)
 - A sign-off approves the change, not its base: never send a run back only to rebase. To land after another, approve
   with ` + "`--hold 'land after run <id> lands'`" + ` (or ` + "`\"land after run <id>'s watch ends\"`" + `, never a time)
-- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + ` (safe to retry)
-` + setUp + `- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: those the session covers. Never approve your own or edited ones.
+- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + ` (safe to retry). "Set up <repo>": launch "Set up a repository" with --repo, reply with its link; else propose it
+- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: those the session covers. Never approve your own or edited ones.
 `)
 	if len(in.History) > 0 {
 		b.WriteString("\n## Recent conversation history\n\nThe thread's other messages, oldest first. They were answered already, " +
