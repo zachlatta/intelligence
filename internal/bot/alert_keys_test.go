@@ -142,6 +142,22 @@ func TestDeviceAlertKeyLifecycleAndDelivery(t *testing.T) {
 	if n := countRows(t, f, `SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
 		t.Fatalf("notification_events count = %d, want 1", n)
 	}
+
+	// Making and revoking a key are each on the audit log once, without the key.
+	for range 2 {
+		if _, err := f.s.RevokeAlertKey(f.ctx, f.ann, b.ID, key.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, action := range []string{"bot_alert_key.create", "bot_alert_key.revoke"} {
+		if n := f.scalar(`SELECT count(*) FROM audit_events WHERE account_id = $1 AND action = $2 AND object_id = $3
+			AND summary->>'device_name' = 'garage-ups' AND summary->>'bot_id' = $4`, f.ann, action, key.ID, b.ID); n != 1 {
+			t.Errorf("%s is on the audit log %d times, want once", action, n)
+		}
+	}
+	if n := f.scalar(`SELECT count(*) FROM audit_events WHERE position($1 in summary::text) > 0`, key.Key); n != 0 {
+		t.Errorf("the raw key is in %d audit rows", n)
+	}
 }
 
 func TestDeviceAlertConcurrentIdempotency(t *testing.T) {
