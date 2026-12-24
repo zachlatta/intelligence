@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
@@ -50,11 +51,15 @@ type LeaseSync struct {
 	OnAntigravityRotated func(context.Context)
 	Every                time.Duration // default 1m
 	Logf                 func(format string, args ...any)
+
+	syncing sync.Mutex // one sync at a time: two would write the same files
 }
 
 // SyncOnce fetches the leases and applies them. A failed fetch changes nothing: the files the
 // devbox holds stay good until their tokens end.
 func (s *LeaseSync) SyncOnce(ctx context.Context) error {
+	s.syncing.Lock()
+	defer s.syncing.Unlock()
 	var bundle LeaseBundle
 	var err error
 	if s.FetchBundle != nil {

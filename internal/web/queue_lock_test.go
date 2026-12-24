@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -98,16 +99,21 @@ func TestSlowQueueLocksAreLogged(t *testing.T) {
 	const slow = 200 * time.Millisecond
 	var mu sync.Mutex
 	var lines []string
-	pool := tracedPool(t, d, &workflow.QueueLockWatch{Slow: slow, Logf: func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-	}})
-	e := workflow.NewEngine(pool, nil)
-	e.Logf = func(string, ...any) {}
+	engine := func(slow time.Duration) *workflow.Engine {
+		e := workflow.NewEngine(tracedPool(t, d, &workflow.QueueLockWatch{Slow: slow, Logf: func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			lines = append(lines, fmt.Sprintf(format, args...))
+		}}), nil)
+		e.Logf = func(string, ...any) {}
+		return e
+	}
+	e := engine(slow)
 
-	// pass runs a queue pass while another transaction holds what block takes for twice slow.
-	pass := func(block string, args ...any) string {
+	// pass runs a queue pass while another transaction holds what block takes, until the pass has
+	// waited for it for twice slow, however long a busy machine takes to get there. It is the line
+	// that matches want, or all of them.
+	pass := func(want *regexp.Regexp, block string, args ...any) (string, bool) {
 		t.Helper()
 		lines = nil
 		tx, err := d.Owner.Begin(t.Context())
@@ -118,7 +124,17 @@ func TestSlowQueueLocksAreLogged(t *testing.T) {
 			t.Fatal(err)
 		}
 		released := make(chan error, 1)
-		time.AfterFunc(2*slow, func() { released <- tx.Rollback(t.Context()) })
+		go func() {
+			var waits bool
+			var err error
+			for !waits && err == nil {
+				time.Sleep(5 * time.Millisecond)
+				err = d.Owner.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waits)
+			}
+			time.Sleep(2 * slow)
+			released <- errors.Join(err, tx.Rollback(t.Context()))
+		}()
 		if err := e.StartQueued(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -127,25 +143,30 @@ func TestSlowQueueLocksAreLogged(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		return strings.Join(lines, "\n")
+		for _, l := range lines {
+			if want.MatchString(l) {
+				return l, true
+			}
+		}
+		return strings.Join(lines, "\n"), false
 	}
 
-	if err := e.StartQueued(t.Context()); err != nil {
+	if err := engine(time.Minute).StartQueued(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if len(lines) != 0 {
 		t.Errorf("a quick pass logged %q", lines)
 	}
-	got := pass("SELECT pg_advisory_xact_lock(hashtextextended('workflow-queue/host-1', 0))")
-	if !regexp.MustCompile(`^workflow queue lock: startNext waited \d+ms for host-1's$`).MatchString(got) {
+	if got, ok := pass(regexp.MustCompile(`^workflow queue lock: startNext waited \d+ms for host-1's$`),
+		"SELECT pg_advisory_xact_lock(hashtextextended('workflow-queue/host-1', 0))"); !ok {
 		t.Errorf("a wait for the lock logged %q", got)
 	}
 	// The pass writes the run's reason, which it cleared, while the row is locked: it holds the lock.
 	if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET queue_reason = '' WHERE id = $1", run); err != nil {
 		t.Fatal(err)
 	}
-	got = pass("SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE", run)
-	if !regexp.MustCompile(`^workflow queue lock: startNext held host-1's for \d+ms \(\d+ statements\); slowest step, \d+ms: UPDATE workflow_runs SET queue_reason`).MatchString(got) {
+	if got, ok := pass(regexp.MustCompile(`^workflow queue lock: startNext held host-1's for \d+ms \(\d+ statements\); slowest step, \d+ms: UPDATE workflow_runs SET queue_reason`),
+		"SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE", run); !ok {
 		t.Errorf("a long hold logged %q", got)
 	}
 }

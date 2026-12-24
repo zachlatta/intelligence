@@ -451,7 +451,6 @@ type unarchiveProposal struct {
 	Slug string `json:"slug"`
 }
 
-// prepareUnarchiveTx is PrepareProposalTx for bot_unarchive.
 func (s *Store) prepareUnarchiveTx(ctx context.Context, tx pgx.Tx, account int64, ref, baseUpdatedAt string, raw json.RawMessage) (string, []byte, []byte, error) {
 	b, archived, err := lockArchivedOr(ctx, tx, account, ref)
 	if err != nil {
