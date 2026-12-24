@@ -124,7 +124,38 @@
     });
   }
 
+  // internal/web/ts/lib/pagestyles.ts
+  var AGAIN_MS = [500, 1000, 2000];
+  function wasLost(link) {
+    try {
+      return !link.sheet?.cssRules;
+    } catch {
+      return true;
+    }
+  }
+  function askAgain(link, [ms, ...rest]) {
+    if (ms === undefined)
+      return;
+    setTimeout(() => {
+      const next = link.cloneNode();
+      next.addEventListener("error", () => {
+        if (wasLost(next))
+          askAgain(next, rest);
+      }, { once: true });
+      link.replaceWith(next);
+    }, ms);
+  }
+  function restoreStyles(again = AGAIN_MS) {
+    for (const link of document.querySelectorAll("link[rel=stylesheet]"))
+      if (wasLost(link))
+        askAgain(link, again);
+  }
+
   // internal/web/ts/pageload.ts
+  if (document.readyState === "complete")
+    restoreStyles();
+  else
+    addEventListener("load", () => restoreStyles(), { once: true });
   if (document.querySelector("nav.topnav")) {
     let report = function() {
       const nav = performance.getEntriesByType && performance.getEntriesByType("navigation")[0];

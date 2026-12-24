@@ -146,8 +146,13 @@ class App:
         eventually(lambda: inner.evaluate(given) == panel.locator("html").evaluate(needs)
                    and outer.evaluate(given) == card.locator("html").evaluate(needs), "the card has its height")
 
+    def styled(self):
+        """Waits until the page has its style sheets: the rules of one that did not come cannot be read."""
+        self.page.wait_for_function("""() => [...document.querySelectorAll('link[rel=stylesheet]')].every(l => { try { return l.sheet.cssRules.length; } catch { return false; } })""")
+
     def measure(self):
         """What MEASURE sees, once nothing fades or slides in any more (what goes on for ever, as .breathe does, is let be)."""
+        self.styled()
         self.page.wait_for_timeout(200)
         return self.page.wait_for_function(f"""() => !document.getAnimations().some(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity)
             && ({MEASURE})()""").json_value()
@@ -2148,8 +2153,14 @@ def contrast(browser):
     control("sql", q="INSERT INTO login_incidents (host, provider, login, reason, source, opened_at, last_seen_at) VALUES ('host-1', 'codex', 'sam@example.com', 'login_expired', 'transcript', now(), now())")
     for scheme, screen in [("dark", PHONE), ("dark", {}), ("light", PHONE)]:
         app = App(browser, ROOT, color_scheme=scheme, **screen)
+        lost = []  # its own style sheet, the first time, as when the network changes while the page loads
+        app.page.route("**/bots_next.css", lambda route: route.continue_() if lost else (lost.append(route.request.url), route.abort("connectionreset")))
+        app.page.reload(wait_until="domcontentloaded")
+        app.page.evaluate("window.samePage = true")
         notice = app.page.locator(".login-alert")
         expect(notice).to_contain_text("sam@example.com")
+        app.styled()
+        check(len(lost) == 1, f"lost {lost}")
         app.page.wait_for_timeout(300)
         a, b, c = (app.page.locator(x).bounding_box() for x in [".login-alerts", ".nav-sw-btn", "[data-roster] input"])
         check(a["y"] + a["height"] <= b["y"] and abs((b["y"] + b["height"] / 2) - (c["y"] + c["height"] / 2)) < 2, f"the notice {a}, the page switcher {b} and the search box {c} are out of place")

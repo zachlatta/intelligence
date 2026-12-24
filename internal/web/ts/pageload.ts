@@ -1,7 +1,11 @@
 // Every page reports how long it took to load (its navigation timing) to POST /api/page-loads,
 // once, after its load event. It sends the page's path, never its query; the server stores the
-// route pattern that serves it (page_loads).
+// route pattern that serves it (page_loads). A style sheet that the page lost meanwhile is asked for again.
 import { reportPageLoad } from "./api/client";
+import { restoreStyles } from "./lib/pagestyles";
+
+if (document.readyState === "complete") restoreStyles();
+else addEventListener("load", () => restoreStyles(), { once: true });
 
 if (document.querySelector("nav.topnav")) {
   const ms = (v: number | undefined): number => Math.max(0, Math.round((v || 0) * 100) / 100);
