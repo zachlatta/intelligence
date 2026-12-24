@@ -6695,11 +6695,17 @@ turn settling asks for the next as soon as it is due:
   When more may be on its way (the last entry is not text, or is over half a second older than the idle), it waits
   for it, for at most 30 seconds. A status that never catches up, or has no time, is believed once the host has still
   reported it 2 minutes after the turn's last news, so such a turn ends within about 3 minutes. Unless
-  the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
-  its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
-  bot done` has its final answer read when it settles, a second later); a routine's `HEARTBEAT_OK`
-  or `NO_REPLY` (alone, or as the first or last word) posts nothing (`no_change`). It fails when its
-  agent errors or stops for 10 minutes without
+  the turn kept quiet (`no_change`), its final `assistant_message` written **after** its last
+  `intelligence bot reply` call (in transcript order, never host-vs-server clocks) is posted to the
+  thread as its reply (outcome `replied`), even when the turn already posted an earlier reply —
+  including a turn the agent ended with `intelligence bot done`, which has its final answer read when
+  it settles, a second later. Nothing extra is posted when nothing was said after the last `bot reply`,
+  when the text is empty, `HEARTBEAT_OK` or `NO_REPLY`, or when it is the same as or part of a reply
+  already posted in that turn (ignoring spaces and line breaks). When a turn has not replied yet, a
+  routine's `HEARTBEAT_OK` or `NO_REPLY` (alone, or as the first or last word) posts nothing
+  (`no_change`). The phone notice (still one notice for the turn), the bot list preview, Needs you,
+  the answer returned to another bot that asked, and MCP cards all use the turn's last reply. It fails
+  when its agent errors or stops for 10 minutes without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
   pause. A report sent while the host's Paseo daemon is away has no agents, so a missing agent may still
   be at work: only one missing for 5 minutes without a break ends its turn, with the last it said, or as
@@ -6816,13 +6822,18 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   bot is not archived. Its PDW child is
   `intelligence-run-bot-<turn>-0`, labelled `workflow_id` `bot-<bot id>`, and asserts principal
   `bot:<bot id>`; an issuer that refuses that principal mints the child without one.
-- **Its end.** The host watches the agent: idle twice in a row, it posts `POST
-  /api/bot-turns/{id}/finish {"answer"}`, the agent's last message (posted as the reply unless the
-  turn already replied or kept quiet, as Reconciling does); an errored or closed agent posts
-  `{"error"}` (an errored one with its last message as `answer`) and fails the turn; an answer that is
-  a provider's error fails it and retries it once, as above. The reconciler leaves running container turns to this (and to
-  the 2-hour timeout). Settling's `bot_workspace_collect` (with `container`) reads `/work/bot`
-  back as Settling does, then removes the container.
+- **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
+  timeline in transcript order, keeps only the last `assistant_message` written after the turn's
+  last successful `intelligence bot reply` shell tool call, and posts `POST /api/bot-turns/{id}/finish
+  {"answer"}`. The server posts `answer` unless the turn kept quiet, `answer` is empty or
+  `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn posted (ignoring spaces and line
+  breaks) — including when the agent already ended itself with `intelligence bot done` (settling waits
+  briefly for `finish` before collecting the container, and duplicate `finish` calls are no-ops). An
+  errored or closed agent posts `{"error"}` (an errored one with its last message as `answer`) and
+  fails the turn; an answer that is a provider's error fails it and retries it once, as above. The
+  reconciler leaves running container turns to this (and to the 2-hour timeout). Settling's
+  `bot_workspace_collect` (with `container`) reads `/work/bot` back as Settling does, then removes the
+  container.
 - **Canceled.** A container turn canceled (or whose bot is archived) after a host took it has its
   container, and so its agent, removed: once its start command has finished, so the removal never
   overtakes the container's creation, the engine queues `bot_workspace_collect` with `container`

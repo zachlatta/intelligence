@@ -625,44 +625,53 @@ func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, ki
 // embedURLs stripped). Returns true if any new invocation was inserted. msgID 0 records them on the
 // turn alone: a topic's turn has no bot_messages row.
 func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, msgID int64, now time.Time) (bool, error) {
+	moved := false
+	if msgID > 0 {
+		tag, err := tx.Exec(ctx, `UPDATE bot_mcp_app_invocations SET message_id = $2
+			WHERE turn_id = $1 AND message_id IS NOT NULL AND message_id <> $2`, t.ID, msgID)
+		if err != nil {
+			return false, err
+		}
+		moved = tag.RowsAffected() > 0
+	}
 	if t.Host == "" || t.AgentID == "" {
-		return false, nil
+		return moved, nil
 	}
 	var seq int
 	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
-		return false, err
+		return moved, err
 	}
 	rows, err := tx.Query(ctx, `SELECT item FROM transcript_entries
 		WHERE host = $1 AND agent_id = $2 AND seq_start > $3 AND kind = 'tool_call'
 		ORDER BY seq_start ASC`, t.Host, t.AgentID, seq)
 	if err != nil {
-		return false, err
+		return moved, err
 	}
 	var items [][]byte
 	for rows.Next() {
 		var item []byte
 		if err := rows.Scan(&item); err != nil {
 			rows.Close()
-			return false, err
+			return moved, err
 		}
 		items = append(items, item)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return false, err
+		return moved, err
 	}
 	if len(items) == 0 {
-		return false, nil
+		return moved, nil
 	}
 
 	existingRows, err := tx.Query(ctx, `SELECT `+mcpAppColumns+` FROM bot_mcp_app_invocations
 		WHERE message_id = $1 OR $1 = 0 AND turn_id = $2 AND message_id IS NULL ORDER BY created_at, id`, msgID, t.ID)
 	if err != nil {
-		return false, err
+		return moved, err
 	}
 	existing, err := pgx.CollectRows(existingRows, func(r pgx.CollectableRow) (MCPAppInvocation, error) { return scanMCPApp(r) })
 	if err != nil {
-		return false, err
+		return moved, err
 	}
 	seen := make(map[string]string, len(existing))
 	outliner := 0 // the Outliner's cards take no place of the others
@@ -673,7 +682,7 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 		seen[invocationDedupKey(inv.Server, inv.ResourceURI, inv.ToolName, inv.ToolResult)] = inv.ID
 	}
 	count := len(existing) - outliner
-	added, full := false, false
+	added, full := moved, false
 
 	for _, item := range items {
 		ext, ok := ExtractMCPAppFromToolCall(item)

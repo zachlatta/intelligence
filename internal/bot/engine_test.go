@@ -308,12 +308,12 @@ func TestEngineRunsAChatTurnPostsItsAnswerAndSyncsItsWorkspace(t *testing.T) {
 	if _, extra = f.turn(m2.TurnID); extra["transcript_seq"] != float64(2) {
 		t.Fatalf("baseline = %v", extra["transcript_seq"])
 	}
-	// A reply the bot posted itself is not posted again.
+	// A reply the bot posted itself is not posted again when its final text repeats it.
 	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1", Reused: true}, "")
 	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m2.TurnID, "Next week is quiet."); err != nil {
 		t.Fatal(err)
 	}
-	f.agent("agent-1", "idle", 3, "Posted my reply.")
+	f.agent("agent-1", "idle", 3, "Next week is quiet.")
 	f.pass()
 	f.clock.Add(15 * time.Second)
 	f.pass()

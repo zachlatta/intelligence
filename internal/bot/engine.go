@@ -28,19 +28,20 @@ import (
 
 // Engine limits.
 const (
-	startTTL         = 10 * time.Minute
-	collectTTL       = 10 * time.Minute
-	gateTTL          = 5 * time.Minute
-	defaultSettle    = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
-	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
-	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
-	idlePoll         = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
-	defaultTimeout   = 2 * time.Hour    // a turn running longer fails
-	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long without a break ends (missingFor)
-	silentIdleGrace  = 10 * time.Minute // an idle agent that never answered this long ends its turn
-	maxSentFileBytes = 12 << 20         // the bot files one bot_turn_start carries
-	engineBatch      = 50
-	maxHostWhys      = 3 // the hosts whose reasons a turn no host can run gives
+	startTTL           = 10 * time.Minute
+	collectTTL         = 10 * time.Minute
+	gateTTL            = 5 * time.Minute
+	defaultSettle      = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
+	containerDoneGrace = 15 * time.Second // how long settleTurn waits after `bot done` for a container watcher to report trailing final text before collecting the container
+	steerGrace         = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
+	steerTTL           = 2 * time.Minute  // a steered follow-up's send_message lives this long
+	idlePoll           = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
+	defaultTimeout     = 2 * time.Hour    // a turn running longer fails
+	agentGoneGrace     = 5 * time.Minute  // a running turn whose agent is missing this long without a break ends (missingFor)
+	silentIdleGrace    = 10 * time.Minute // an idle agent that never answered this long ends its turn
+	maxSentFileBytes   = 12 << 20         // the bot files one bot_turn_start carries
+	engineBatch        = 50
+	maxHostWhys        = 3 // the hosts whose reasons a turn no host can run gives
 )
 
 // ErrNoHost: no host of the account can run the bot's turn now; it stays queued.
@@ -446,6 +447,13 @@ func (e *Engine) settle() time.Duration {
 		return e.Settle
 	}
 	return defaultSettle
+}
+
+func (e *Engine) containerDoneSettle() time.Duration {
+	if e.Settle > 0 {
+		return e.Settle
+	}
+	return containerDoneGrace
 }
 
 func (e *Engine) timeout() time.Duration {
@@ -1662,10 +1670,10 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string, i
 	return e.settleTurn(ctx, account, id)
 }
 
-// finalize ends a running turn whose agent finished: its final answer, unless it already replied
-// or kept quiet, is posted to its thread (a routine's HEARTBEAT_OK or NO_REPLY posts nothing),
-// and it succeeds — unless the turn's last assistant message is a provider/API error (even if the
-// bot replied earlier in the turn), in which case the turn fails and is retried once.
+// finalize ends a running turn whose agent finished: its final text (after the turn's last
+// `bot reply`, if any) is posted to its thread unless already posted or quiet (HEARTBEAT_OK /
+// NO_REPLY), and the turn succeeds — unless its last assistant message is a provider/API error
+// (even if the bot replied earlier in the turn), in which case the turn fails and is retried once.
 func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 	var kick bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
@@ -1690,7 +1698,7 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 			}
 		}
 		outcome := t.Outcome
-		if needsAnswer(t) {
+		if needsFinalCheck(t) {
 			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
 			if err != nil {
 				return nil, err
@@ -1719,7 +1727,7 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 	if kick {
 		e.Kick()
 	}
-	return e.settleTurn(ctx, account, id)
+	return e.settleTurnChecked(ctx, account, id, true)
 }
 
 // lastTurnAssistantMessage reads the last non-empty assistant_message or error entry written by
@@ -1738,29 +1746,102 @@ func lastTurnAssistantMessage(ctx context.Context, tx pgx.Tx, t Turn) (string, e
 	return strings.TrimSpace(text), err
 }
 
-// needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read. A reply
-// that was sent back (Held) is its answer.
-func needsAnswer(t Turn) bool {
-	return !t.Replied && !t.Held && t.Outcome != "no_change" && t.AgentID != ""
+// needsFinalCheck reports whether turn t should have its final transcript text checked: every
+// non-quiet turn with an agent (except a topic turn that has already taken its final answer, which
+// posts its final answer once via finalAnswerInTopicTx). A reply that was sent back (Held) is its answer.
+func needsFinalCheck(t Turn) bool {
+	if t.Held || t.Outcome == "no_change" || t.AgentID == "" {
+		return false
+	}
+	if t.Kind == KindComms {
+		return !t.Replied
+	}
+	return true
 }
 
-// takeFinalAnswer reads the last assistant_message t's agent wrote after the turn began
-// (transcript_seq): a provider/API error returns ("", errMsg, nil) without posting; a routine's
-// HEARTBEAT_OK or NO_REPLY is outcome no_change and posts nothing; a reflection's text is its summary and
-// is not posted either; any other text is posted to t's thread as the bot's reply (outcome replied). No
-// answer: ("", "", nil).
-func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (outcome, providerErr string, err error) {
+// normalizeReplyText collapses all Unicode whitespace runs (spaces, tabs, line breaks) into single
+// spaces so dedup ignores spacing and line-break differences.
+func normalizeReplyText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// alreadyPostedInTurnTx reports whether candidate is empty or is the same as, or part of, any bot
+// reply already posted in turnID (ignoring spaces and line breaks).
+func alreadyPostedInTurnTx(ctx context.Context, tx pgx.Tx, turnID, candidate string) (bool, error) {
+	norm := normalizeReplyText(candidate)
+	if norm == "" {
+		return true, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT body FROM bot_messages
+		WHERE turn_id = $1 AND role = 'bot' AND author <> 'goal-engine'`, turnID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return false, err
+		}
+		if strings.Contains(normalizeReplyText(body), norm) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// finalTranscriptTextTx reads t's transcript entries after t's starting transcript_seq in pure
+// transcript order (seq_start ASC) and returns the last non-empty assistant_message written after
+// the turn's last successful `intelligence bot reply` tool call (or "" if nothing was said after).
+func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, error) {
 	var seq int
 	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
-		return "", "", err
+		return "", err
 	}
+	rows, err := tx.Query(ctx, `SELECT kind, text, item FROM transcript_entries
+		WHERE host = $1 AND agent_id = $2 AND seq_start > $3
+		  AND kind IN ('assistant_message', 'tool_call')
+		ORDER BY seq_start ASC`, t.Host, t.AgentID, seq)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
 	var text string
-	err = tx.QueryRow(ctx, `SELECT text FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND seq_start > $3
-		AND kind = 'assistant_message' AND text <> '' ORDER BY seq_start DESC LIMIT 1`, t.Host, t.AgentID, seq).Scan(&text)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	for rows.Next() {
+		var kind, entryText string
+		var item []byte
+		if err := rows.Scan(&kind, &entryText, &item); err != nil {
+			return "", err
+		}
+		switch kind {
+		case "tool_call":
+			if hostclient.IsBotReplyToolCall(item) {
+				text = ""
+			}
+		case "assistant_message":
+			if trimmed := strings.TrimSpace(entryText); trimmed != "" {
+				text = trimmed
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+// takeFinalAnswer reads the last assistant_message t's agent wrote after the turn's last
+// `intelligence bot reply` (in transcript order): a provider/API error returns ("", errMsg, nil)
+// without posting; when t has not replied yet, a routine's HEARTBEAT_OK or NO_REPLY is outcome
+// no_change and posts nothing; when t already replied, empty text, NO_REPLY/HEARTBEAT_OK, or text
+// already posted (or part of a posted reply, ignoring spaces and line breaks) posts nothing extra;
+// a reflection's text is its summary and is not posted either; any other final text is posted to t's
+// thread as the bot's reply (outcome replied).
+func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (outcome, providerErr string, err error) {
+	text, err := finalTranscriptTextTx(ctx, tx, t)
+	if err != nil {
 		return "", "", err
 	}
-	text = strings.TrimSpace(text)
 	if msg, ok := DetectProviderError(t.Provider, text); ok {
 		return "", msg, nil
 	}
@@ -1768,24 +1849,37 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		outcome, err := keepReflectionTx(ctx, tx, t, text)
 		return outcome, "", err
 	}
-	quiet, err := keepsQuietTx(ctx, tx, t, text)
-	if err != nil {
-		return "", "", err
-	}
-	switch {
-	case quiet && t.Kind == KindComms && t.Outcome == "replied": // it has said it in its topic
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
-		return "replied", "", err
-	case quiet:
-		return "no_change", "", nil
-	case text == "":
-		return "", "", nil
-	}
-	if len(text) > maxMessageBytes {
-		text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
-	}
-	if t.Kind == KindComms {
-		return "replied", "", finalAnswerInTopicTx(ctx, tx, account, t, text, now)
+	if t.Replied {
+		if text == "" || isQuiet(text) {
+			return "", "", nil
+		}
+		if len(text) > maxMessageBytes {
+			text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+		}
+		dup, err := alreadyPostedInTurnTx(ctx, tx, t.ID, text)
+		if err != nil || dup {
+			return "", "", err
+		}
+	} else {
+		quiet, err := keepsQuietTx(ctx, tx, t, text)
+		if err != nil {
+			return "", "", err
+		}
+		switch {
+		case quiet && t.Kind == KindComms && t.Outcome == "replied": // it has said it in its topic
+			_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
+			return "replied", "", err
+		case quiet:
+			return "no_change", "", nil
+		case text == "":
+			return "", "", nil
+		}
+		if len(text) > maxMessageBytes {
+			text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+		}
+		if t.Kind == KindComms {
+			return "replied", "", finalAnswerInTopicTx(ctx, tx, account, t, text, now)
+		}
 	}
 	a := turnActor(t)
 	var msgID int64
@@ -1901,6 +1995,10 @@ func hasUnansweredOwnerMessageTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, 
 // owner of its reply when they had a message in the turn (bot_reply for a chat turn, bot_alert for
 // another) and it sent no notice yet, as the bot's notify policy and quiet hours allow.
 func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error {
+	return e.settleTurnChecked(ctx, account, id, false)
+}
+
+func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string, answerChecked bool) error {
 	var kick bool // once committed, so the pass it asks for sees the turn queued here
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		kick = false
@@ -1910,10 +2008,10 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		}
 		var runtime, collect, lane string
 		var ownFolder bool
-		var settled *time.Time
+		var settled, idleSince *time.Time
 		var baseJSON []byte
-		if err := tx.QueryRow(ctx, `SELECT runtime, coalesce(collect_command_id::text, lane_collect_command_id::text, ''), lane_id::text, own_folder, settled_at, base_files
-			FROM bot_turns WHERE id = $1`, t.ID).Scan(&runtime, &collect, &lane, &ownFolder, &settled, &baseJSON); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT runtime, coalesce(collect_command_id::text, lane_collect_command_id::text, ''), lane_id::text, own_folder, settled_at, idle_since, base_files
+			FROM bot_turns WHERE id = $1`, t.ID).Scan(&runtime, &collect, &lane, &ownFolder, &settled, &idleSince, &baseJSON); err != nil {
 			return nil, err
 		}
 		if !ownFolder {
@@ -1933,18 +2031,29 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			return nil, nil
 		}
 		var out []pending
-		if t.Status == TurnSucceeded && needsAnswer(t) && t.Kind != KindReflect { // a reflection that ended itself has no more to say
-			// it ended itself (intelligence bot done) without replying: its final answer is read
-			// as finalize reads it, once the transcript has had Settle to arrive
+		postedFinal := false
+		saysMore := t.Kind != KindReflect // a reflection that ended itself has no more to say
+		if t.Status == TurnSucceeded && runtime == RuntimeContainer && t.Outcome != "no_change" && saysMore && idleSince == nil {
+			// A container turn ended itself (`intelligence bot done`) before its watcher called
+			// FinishContainer: wait briefly so any trailing final text can arrive before the
+			// container is collected and removed.
+			if wait := e.containerDoneSettle(); t.FinishedAt != nil && now.Sub(*t.FinishedAt) < wait {
+				e.wakeIn(wait - now.Sub(*t.FinishedAt))
+				return nil, nil
+			}
+		}
+		if !answerChecked && runtime == RuntimePaseo && t.Status == TurnSucceeded && needsFinalCheck(t) && saysMore {
+			// It ended itself (`intelligence bot done`), or settled after a restart: check its
+			// final transcript text as finalize does, once the transcript has had Settle to arrive.
 			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {
 				e.wakeIn(e.settle() - now.Sub(*t.FinishedAt))
 				return nil, nil
 			}
-			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
+			lastMsg, err := lastTurnAssistantMessage(ctx, tx, t)
 			if err != nil {
 				return nil, err
 			}
-			if provErr != "" {
+			if provErr, ok := DetectProviderError(t.Provider, lastMsg); ok {
 				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
 				if err != nil {
 					return nil, err
@@ -1952,16 +2061,32 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 				kick = retried
 				out = addPending(out, p)
 				t.Status, t.Outcome, t.Replied = TurnFailed, "failed", false
-			} else if o != "" {
-				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, o); err != nil {
+			} else {
+				o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
+				if err != nil {
 					return nil, err
 				}
-				t.Outcome, t.Replied = o, o == "replied"
-				if err := publish(ctx, tx, account, t.BotID); err != nil {
-					return nil, err
+				if provErr != "" {
+					retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
+					if err != nil {
+						return nil, err
+					}
+					kick = retried
+					out = addPending(out, p)
+					t.Status, t.Outcome, t.Replied = TurnFailed, "failed", false
+				} else if o != "" {
+					if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, o); err != nil {
+						return nil, err
+					}
+					t.Outcome, t.Replied = o, o == "replied"
+					postedFinal = o == "replied"
+					if err := publish(ctx, tx, account, t.BotID); err != nil {
+						return nil, err
+					}
 				}
 			}
-		} else if t.Kind != KindComms && t.Replied && t.Host != "" && t.AgentID != "" {
+		}
+		if !postedFinal && t.Status == TurnSucceeded && t.Kind != KindComms && t.Replied && t.Host != "" && t.AgentID != "" {
 			msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
 			if err != nil {
 				return nil, err

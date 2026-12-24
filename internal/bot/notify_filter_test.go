@@ -422,6 +422,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		if _, err := f.s.Done(f.ctx, f.ann, "host-1", id, ""); err != nil {
 			t.Fatal(err)
 		}
+		f.clock.Add(2 * time.Second)
 		f.pass()
 		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
 			t.Fatalf("bot_reply notices after Retry = %d, want 1", n)
@@ -488,6 +489,7 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
 			t.Fatal(err)
 		}
+		f.clock.Add(2 * time.Second)
 		f.pass()
 		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
 			t.Fatalf("bot_reply notices after late-start revival = %d, want 1", n)

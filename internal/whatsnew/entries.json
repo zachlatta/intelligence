@@ -1,5 +1,13 @@
 [
   {
+    "id": "final-text-always-reaches-chat",
+    "released": "2026-12-24",
+    "title": "A bot's final answer always reaches its chat, even after an early reply",
+    "summary": "When a bot posts an early progress line during a turn and finishes with its real answer as final text, that final answer now reaches the chat too (on both V1 Paseo and V2 container runtimes, and after intelligence bot done). Only words written after the turn's last reply are posted, duplicates (ignoring spacing and line breaks), NO_REPLY, and HEARTBEAT_OK are skipped, and your phone notice (still one notice), the Bots list preview, Needs you, answers returned to another bot, and MCP cards all use the last reply.",
+    "media": "final-text-always-reaches-chat.png",
+    "mediaAlt": "Caretaker's chat on Bots (/bots) on a local instance with throwaway data: after the owner asks about the greenhouse sensors, the bot's early line ('Checking the greenhouse sensors now...') is followed by its final answer ('All four beds look good...'), and the Bots list preview on the left shows the final answer."
+  },
+  {
     "id": "new-bots-owner-main-chat",
     "released": "2026-12-24",
     "title": "New bots start with a main chat that is only you and the bot",
