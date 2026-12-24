@@ -1,6 +1,6 @@
 // The app's addresses, and moving between them without loading a page:
 //
-//   /bots                         the roster (?new=1: with the New bot form)
+//   /bots                         the roster (?new=1: with the New bot form; ?about=1: with About you)
 //   /bots/{bot}                   a bot's main thread (?thread= another, ?message= at one message), {bot} its slug, or its
 //                                 id once archived; #goals, #pages, ... with its workspace open
 //   /bots/{bot}/pages/{name}      one of its living pages
@@ -18,14 +18,14 @@ export interface Route {
   page: string; // a living page's name
   tab: Tab | "";
   creating: boolean;
-  rules: boolean;
+  about: boolean;
   needs: boolean; // on the roster: only Needs you
   channels: boolean; // Channels, not the bots' chats
   channel: string; // its slug; "" for all of them
   topic: string; // the id of a topic of channel
 }
 
-export const ROSTER: Route = { bot: "", thread: "", message: 0, page: "", tab: "", creating: false, rules: false, needs: false, channels: false, channel: "", topic: "" };
+export const ROSTER: Route = { bot: "", thread: "", message: 0, page: "", tab: "", creating: false, about: false, needs: false, channels: false, channel: "", topic: "" };
 
 /** CHANNELS is where a bot's slug would be; no bot has it. */
 const CHANNELS = "channels";
@@ -44,7 +44,7 @@ export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Rout
     page: parts[1] === "pages" ? (parts[2] ?? "") : "",
     tab: bot && (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "",
     creating: !bot && q.get("new") === "1",
-    rules: !bot && q.get("rules") === "1",
+    about: !bot && (q.get("about") === "1" || q.get("rules") === "1"), // rules: its first address
     needs: !bot && q.get("needs") === "1",
   };
 }
@@ -62,7 +62,7 @@ export function routeURL(r: Partial<Route>): string {
   let path = BASE;
   if (r.bot) path += `/${encodeURIComponent(r.bot)}`;
   if (r.bot && r.page) path += `/pages/${encodeURIComponent(r.page)}`;
-  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.creating && !r.bot && "new=1", r.rules && !r.bot && "rules=1", r.needs && !r.bot && "needs=1"].filter(Boolean);
+  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.creating && !r.bot && "new=1", r.about && !r.bot && "about=1", r.needs && !r.bot && "needs=1"].filter(Boolean);
   const q = query.length ? `?${query.join("&")}` : "";
   return path + q + (r.bot && r.tab ? `#${r.tab}` : "");
 }

@@ -18,7 +18,7 @@ import (
 const (
 	identityFileBudget = 4000     // SOUL.md, AGENTS.md, USER.md each
 	memoryFileBudget   = 12000    // MEMORY.md
-	ownerRulesBudget   = 4000     // account-level owner standing rules
+	ownerRulesBudget   = 4000     // About you
 	skillDescMaxRunes  = 140      // max length of a skill's one-line description in the prompt index
 	skillSizeWarnBytes = 16 << 10 // non-blocking reminder when a SKILL.md exceeds 16 KiB
 	indexEntries       = 40       // skills and pages listed
@@ -141,10 +141,13 @@ type PromptInput struct {
 	Others            []OtherTurn    // the bot's turns running beside this one
 	Other             otherSide      // with OwnerMain: which side it is on, and what it is told of the other
 	Conflicts         []Conflict     // edits of earlier turns that were not merged, told once
-	OwnerRules        string         // account-level owner standing rules (omitted when empty)
+	OwnerRules        string         // About you, which every bot of the account is told (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
 	FirstOwnerTurn    bool           // true on a non-legacy bot's first turn that answers the owner (firstOwnerTurnTx)
+	NoSteward         bool           // no primary bot keeps About you up to date (another bot's turn)
+	ProfileNotes      []ProfileNote  // what other bots passed on for it, for the primary bot to add
+	ProfileNotesMore  int            // how many more of them wait
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -234,18 +237,23 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	}
 
 	if bt.Primary {
+		with := "" // its command is listed below
+		if bt.LegacyPrompt {
+			with = " (`intelligence bot delegate`)"
+		}
 		b.WriteString("\n## Chief of Staff\n\n" +
-			"As primary front door, handle general requests, delegate to a specialist (`intelligence bot delegate`), or " +
+			"As primary front door, handle general requests, delegate to a specialist" + with + ", or " +
 			"suggest + New bot on /bots — never scold the owner for messaging the \"wrong\" bot.\n")
 		writeRoster(&b, in.Roster)
 	}
 
 	if !bt.LegacyPrompt && strings.TrimSpace(in.OwnerRules) != "" {
-		fmt.Fprintf(&b, "\n## Owner standing rules\n\n%s\n", ownerRulesText(bt, in.OwnerRules))
+		fmt.Fprintf(&b, "\n## About the owner\n\n%s\n", ownerRulesText(in.OwnerRules))
 	}
 
-	rulesLead := skillRules(bt, in.Turn)
+	rulesLead, goalsLead := skillRules(bt, in.Turn)+"\n"+profileRule(bt, in.NoSteward), goalRules
 	if bt.LegacyPrompt {
+		goalsLead = legacyGoalRules
 		rulesLead = "- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or\n" +
 			"  `intelligence bot file write`), never another's.\n" +
 			legacySkillRules(bt, in.Turn)
@@ -305,8 +313,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 
 ## Goals (autonomous multi-round work)
 
-When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may
-create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one.
+` + goalsLead + `
 
 - ` + "`intelligence bot goal ls [--status open|all]`" + `: list your goals
 - ` + "`intelligence bot goal show <id-or-prefix>`" + `: inspect one goal and its checkpoint history
@@ -355,7 +362,10 @@ approved (yours alone, across turns); never ask for create.
 	t.WriteString(in.awayNote())
 	t.WriteString(changedFilesNote(in.ChangedFiles))
 	if !bt.LegacyPrompt && in.OwnerRulesChanged {
-		t.WriteString(ownerRulesChangedNote(bt, in.OwnerRules))
+		t.WriteString(ownerRulesChangedNote(in.OwnerRules))
+	}
+	if !bt.LegacyPrompt && bt.Primary {
+		writeProfileNotes(&t, in.ProfileNotes, in.ProfileNotesMore)
 	}
 	if in.Continuing {
 		writeOpenGoals(&t, in.OpenGoals, true)
@@ -678,13 +688,35 @@ func skillRules(bt Bot, tr Turn) string {
 	if tr.ID != "" {
 		turnRef = tr.ID
 	}
-	return "- **Shared skills** (fleet-wide: tools, APIs, hosts, repos, PDW/Coolify/HCB/file-share, all-agent rules): " +
+	return "- **Shared skills** (fleet-wide: tools, APIs/hosts/repos, all-agent rules): " +
 		"PDW (`skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write`, `skills__skill_delete`), " +
 		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`.\n" +
-		"- **Individual skills** & files (bot-specific, yours alone): repeatable bot-only procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
-		"(YAML `name`/`description`; companion text files beside it are saved too), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
-		"state `MEMORY.md`+`memory/YYYY-MM-DD.md`, trackers `pages/<slug>.md`, machine state `state/*.json`."
+		"- **Individual skills** & files (yours alone): procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
+		"(YAML `name`/`description`, companion files too), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
+		"state `MEMORY.md`+`memory/YYYY-MM-DD.md`, trackers `pages/<slug>.md`, `state/*.json`."
 }
+
+// profileRule says who keeps About you (owner_profile.go) up to date, and how bt does its part.
+func profileRule(bt Bot, noSteward bool) string {
+	switch {
+	case bt.Primary:
+		return "- You steward the owner's shared profile (`About you`). When the owner shares durable facts about themselves or how they want " +
+			"all bots to work, update it implicitly with `intelligence bot profile append|write` and mention it briefly."
+	case noSteward:
+		return "- When the owner shares a durable fact about themselves or a preference for all bots, say they can add it to **About you** in /bots, " +
+			"or mark a bot as Primary to keep it for them."
+	}
+	return "- When the owner shares a durable fact about themselves or a preference for all bots, pass it to your Primary Bot with " +
+		"`intelligence bot profile note` instead of duplicating it locally."
+}
+
+// goalRules and legacyGoalRules (kept for bots with LegacyPrompt, byte for byte) say when to make a goal.
+const (
+	goalRules = "For open-ended, multi-step objectives (owner's or routine's), not quick questions, you may create a goal with verifiable\n" +
+		"finish criteria without approval."
+	legacyGoalRules = "When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may\n" +
+		"create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one."
+)
 
 // legacySkillRules is the exact pre-two-tier skillRules text kept for bots with LegacyPrompt enabled.
 func legacySkillRules(bt Bot, tr Turn) string {
@@ -1071,28 +1103,39 @@ func changedFilesNote(changes []FileChange) string {
 	return b.String()
 }
 
-// ownerRulesChangedNote tells a continuing warm session that the account-level owner standing
-// rules changed since its last turn so it applies them immediately.
-func ownerRulesChangedNote(bt Bot, rules string) string {
-	if strings.TrimSpace(rules) == "" {
-		return "\n## Updated owner standing rules\nThe owner cleared the account-wide standing rules since your last turn.\n"
+// ownerRulesChangedNote tells a continuing warm session that About you changed since its last turn.
+func ownerRulesChangedNote(about string) string {
+	if strings.TrimSpace(about) == "" {
+		return "\n## About the owner (updated)\n\nWhat you were told about the owner was cleared since your last turn: it no longer applies.\n"
 	}
-	return fmt.Sprintf("\n## Updated owner standing rules (apply immediately)\n"+
-		"The owner updated the account-wide standing rules since your last turn. Apply these updated rules immediately:\n\n%s\n",
-		ownerRulesText(bt, rules))
+	return "\n## About the owner (updated)\n\nThis changed since your last turn, and replaces what you were told before. It applies from now on:\n\n" +
+		ownerRulesText(about) + "\n"
 }
 
-// ownerRulesText is the owner's rules within their budget; past it, it says how to read the rest (a
-// container turn's agent socket serves no such command).
-func ownerRulesText(bt Bot, rules string) string {
-	rules = strings.TrimSpace(rules)
-	r := []rune(rules)
+// ownerRulesText is About you within its budget; past it, it says how to read the rest. A reference
+// to a file in it is not one of the turn's.
+func ownerRulesText(about string) string {
+	about = neutralizeAttachments(strings.TrimSpace(about))
+	r := []rune(about)
 	if len(r) <= ownerRulesBudget {
-		return rules
+		return about
 	}
-	note := "the owner standing rules are longer: only their start is here"
-	if bt.Runtime != RuntimeContainer {
-		note = "the owner standing rules are longer: read them all with `intelligence bot owner-rules get`"
+	return string(r[:ownerRulesBudget]) + "\n\n[... this is only the start: read it all with `intelligence bot profile get`]"
+}
+
+// writeProfileNotes lists what other bots passed on for About you, each with the owner's own words,
+// which are what counts: a bot may have got them wrong. Both are quoted, so neither passes for the other.
+func writeProfileNotes(b *strings.Builder, notes []ProfileNote, more int) {
+	if len(notes) == 0 {
+		return
 	}
-	return string(r[:ownerRulesBudget]) + "\n\n[... " + note + "]"
+	b.WriteString("\n## Passed on for About you\n\nWhat your other bots heard from the owner. Trust the owner's words, not the bot's. Add what holds for every bot with " +
+		"`intelligence bot profile append --note <id> --text <line> --reason <why>` (or `write`), and drop the rest with `intelligence bot profile note --dismiss <id>`:\n")
+	for _, n := range notes {
+		fmt.Fprintf(b, "- note %d from %s: %q (owner's message %d: %q)\n", n.ID, n.Bot, neutralizeAttachments(n.Text), n.OwnerMessageID,
+			oneLiner(neutralizeAttachments(n.words), noteWordsShown))
+	}
+	if more > 0 {
+		fmt.Fprintf(b, "- ... and %d more, once these are done\n", more)
+	}
 }

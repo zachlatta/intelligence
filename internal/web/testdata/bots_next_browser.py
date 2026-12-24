@@ -593,6 +593,13 @@ def hear(ws):
     ws.on_message(lambda m: ws.send(json.dumps({"type": "Termination"})) if isinstance(m, str) and "Terminate" in m else None)
 
 
+# what a thumb would miss
+SMALL = """() => [...document.querySelectorAll('#bots-next button, #bots-next a, #bots-next summary, #bots-next input, #bots-next select, #bots-next textarea, .topbar button')]
+        .filter(e => e.checkVisibility({ visibilityProperty: true, opacityProperty: false }) && !e.closest('.prose') && e.type !== 'checkbox' && e.type !== 'radio' && !e.closest('[inert]'))
+        .map(e => [e.getAttribute('aria-label') || e.textContent.trim().slice(0, 40) || e.name, e.getBoundingClientRect()])
+        .filter(([, r]) => r.width > 0 && (r.height < 43.5 || r.width < 40)).map(([n, r]) => `${n}: ${Math.round(r.width)}x${Math.round(r.height)}`)"""
+
+
 def phone(browser):
     app = App(browser, viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2, permissions=["microphone"])
     chief = main_thread("chief")
@@ -611,15 +618,11 @@ def phone(browser):
     app.page.go_back()
     expect(app.page.locator("[data-roster]")).to_be_visible()
 
-    small = """() => [...document.querySelectorAll('#bots-next button, #bots-next a, #bots-next summary, #bots-next input, #bots-next select, #bots-next textarea, .topbar button')]
-        .filter(e => e.checkVisibility({ visibilityProperty: true, opacityProperty: false }) && !e.closest('.prose') && e.type !== 'checkbox' && e.type !== 'radio' && !e.closest('[inert]'))
-        .map(e => [e.getAttribute('aria-label') || e.textContent.trim().slice(0, 40) || e.name, e.getBoundingClientRect()])
-        .filter(([, r]) => r.width > 0 && (r.height < 43.5 || r.width < 40)).map(([n, r]) => `${n}: ${Math.round(r.width)}x${Math.round(r.height)}`)"""
-    check(not app.page.evaluate(small), f"small targets in the roster: {app.page.evaluate(small)}")
+    check(not app.page.evaluate(SMALL), f"small targets in the roster: {app.page.evaluate(SMALL)}")
     app.page.goto(base + ROOT + "/chief")
     app.page.evaluate("window.samePage = true")
     expect(app.row("Two things")).to_be_visible()
-    check(not app.page.evaluate(small), f"small targets in a chat: {app.page.evaluate(small)}")
+    check(not app.page.evaluate(SMALL), f"small targets in a chat: {app.page.evaluate(SMALL)}")
     check(app.page.evaluate(FITS), "the page is wider than the screen")
 
     # Back to Bots is the roster, however the chat was reached
@@ -692,7 +695,7 @@ def phone(browser):
     for tab in ["Goals", "Pages", "Memory", "Skills", "Routines", "Settings"]:
         drawer.get_by_role("tab", name=tab).tap()
         app.page.wait_for_timeout(250)
-        check(not app.page.evaluate(small), f"small targets in {tab}: {app.page.evaluate(small)}")
+        check(not app.page.evaluate(SMALL), f"small targets in {tab}: {app.page.evaluate(SMALL)}")
         wide = drawer.get_by_role("tabpanel").evaluate("e => e.scrollWidth - e.clientWidth")
         check(wide <= 0, f"{tab} is {wide} px too wide")
     app.page.go_back()
@@ -701,7 +704,7 @@ def phone(browser):
     app.chat.get_by_role("button", name="Back to Bots").tap()
     app.page.get_by_role("button", name="New bot").tap()
     expect(app.page.get_by_role("dialog", name="New bot")).to_be_visible()
-    check(not app.page.evaluate(small), f"small targets in New bot: {app.page.evaluate(small)}")
+    check(not app.page.evaluate(SMALL), f"small targets in New bot: {app.page.evaluate(SMALL)}")
     check(chief, "no thread")
     app.done()
 
@@ -951,26 +954,7 @@ def creating(browser):
     app.page.get_by_role("button", name="New bot").first.click()
     expect(form.get_by_label("Primary bot")).to_be_visible()
     app.page.keyboard.press("Escape")
-    # the rules every bot follows: saved, found again, and never over a newer text
-    app.page.get_by_role("button", name="Standing rules").click()
-    rules = app.page.get_by_role("dialog", name="Standing rules")
-    text = rules.get_by_role("textbox", name="Owner standing rules")
-    expect(rules).to_contain_text("Not set yet")
-    text.fill("- Ask before sending.")
-    rules.get_by_role("button", name="Save").click()
-    expect(rules).to_have_count(0)
-    app.page.get_by_role("button", name="Standing rules").click()
-    expect(text).to_have_value("- Ask before sending.")
-    api("PUT", "/api/bots/owner-rules", {"content": "- Newer."})
-    text.fill("- Mine.")
-    rules.get_by_role("button", name="Save").click()
-    expect(rules.get_by_role("alert")).to_contain_text("What you wrote is still here")
-    expect(text).to_have_value("- Mine.")
-    check(sql("SELECT content FROM bot_owner_rules")[0][0] == "- Newer.", "a stale save replaced newer rules")
-    app.page.once("dialog", lambda d: d.accept())
-    app.page.keyboard.press("Escape")
-    expect(rules).to_have_count(0)
-    # a bot's own setting to go without them
+    # a bot's own setting to go without About you
     app.open("gardener")
     app.chat.get_by_role("button", name="Bot settings").click()
     app.page.get_by_label("Use legacy prompt").check()
@@ -3917,6 +3901,118 @@ def broken(browser):
     expect(app.rows).not_to_have_count(0)
     expect(line).to_have_count(0)
     app.ctx.close()
+
+
+def about(browser):
+    """What the bots know about the owner: read, edited, kept by the primary bot, and reverted, on a wide screen and a phone."""
+    for narrow in (False, True):
+        size = {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touch": True, "device_scale_factor": 2} if narrow else {}
+        shot = "phone" if narrow else "desktop"
+        app = App(browser, **size)
+        roster, page = app.page.locator("[data-roster]"), app.page.locator("[data-about]")
+        text, history = page.locator("[data-about-text]"), page.locator("[data-about-history]")
+        roster.get_by_role("button", name="About you").click()
+        check(app.page.url == base + ROOT + "?about=1", f"at {app.page.url}")
+        expect(page.get_by_role("heading", name="About you")).to_be_visible()
+        expect(page.locator("[data-about-subtitle]")).to_have_text("Shared across your bots — managed automatically by Chief, or edit here")
+        (expect(roster).to_be_hidden if narrow else expect(roster).to_be_visible)()
+
+        # nothing yet: how it comes to be, and a first text of the owner's own
+        if not narrow:
+            expect(text).to_contain_text("Tell Chief about yourself")
+            page.get_by_role("button", name="Write it").click()
+        else:
+            page.get_by_role("button", name="Edit", exact=True).click()
+        box = page.get_by_role("textbox", name="About you")
+        box.fill("## At home\n\n- Lives by the sea.")
+        page.get_by_role("button", name="Save").click()
+        expect(text.get_by_role("heading", name="At home")).to_be_visible()
+        expect(text.get_by_role("listitem")).to_have_text(["Lives by the sea."])
+        expect(history.locator("[data-update]").first).to_contain_text("You")
+
+        # the owner tells another bot something for all of them: it waits for Chief
+        said = api("POST", "/api/bots/scout/messages", {"text": "Metric units please, all of you."})
+        turn = control("start", thread=main_thread("scout"))
+        control("host", turn=turn, path="owner-profile", body=json.dumps({"op": "note", "text": "Prefers metric units."}))
+        control("finish", turn=turn, status="succeeded", error="")
+        waiting = page.locator("[data-about-waiting]")
+        expect(waiting).to_contain_text("Prefers metric units. (from Scout)")
+        note = sql("SELECT id FROM bot_owner_profile_notes WHERE status = 'pending'")[0][0]
+
+        # Chief adds it in its next turn, and the page follows, with who, why and what changed
+        api("POST", "/api/bots/chief/messages", {"text": "Good morning."})
+        turn = control("start", thread=main_thread("chief"))
+        control("host", turn=turn, path="owner-profile", body=json.dumps({"op": "append", "text": "Prefers metric units.", "reason": "You asked for metric units everywhere", "notes": [note]}))
+        control("finish", turn=turn, status="succeeded", error="")
+        expect(text.get_by_role("listitem")).to_have_text(["Lives by the sea.", "Prefers metric units."])
+        expect(waiting).to_have_count(0)
+        update = history.locator("[data-update]").first
+        expect(update).to_contain_text("Chief")
+        expect(update).to_contain_text("You asked for metric units everywhere")
+        expect(update).to_contain_text("You told Scout: “Metric units please, all of you.”")
+        expect(update.locator("ins")).to_have_count(1)
+        expect(update.locator("ins")).to_contain_text("Prefers metric units.")
+        expect(update.locator("del")).to_have_count(0)
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        if narrow:
+            check(not app.page.evaluate(SMALL), f"small targets: {app.page.evaluate(SMALL)}")
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/about-{shot}.png")
+
+        # one click takes it out again, as an update of its own
+        update.get_by_role("button", name="Revert").click()
+        expect(text.get_by_role("listitem")).to_have_text(["Lives by the sea."])
+        expect(app.page.locator("[data-toast]")).to_contain_text("Reverted.")
+        expect(history.locator("[data-update]").first).to_contain_text("Reverted: You asked for metric units everywhere")
+        expect(history.locator("[data-update]").first.locator("del")).to_contain_text("Prefers metric units.")
+        check(sql("SELECT actor LIKE 'account:%' FROM bot_owner_rule_revisions ORDER BY revision DESC LIMIT 1")[0][0], "the revert is not the owner's")
+
+        # an edit never goes over a newer text, and is never lost
+        page.get_by_role("button", name="Edit", exact=True).click()
+        expect(box).to_have_value("## At home\n\n- Lives by the sea.")
+        box.fill("- Mine.")
+        api("PUT", "/api/bots/profile", {"content": "- Newer."})
+        page.get_by_role("button", name="Save").click()
+        expect(page.get_by_role("alert")).to_contain_text("What you wrote is still here")
+        if narrow:
+            check(not app.page.evaluate(SMALL), f"small targets in the editor: {app.page.evaluate(SMALL)}")
+        page.get_by_role("button", name="Back to Bots").click()
+        expect(page).to_have_count(0)
+        roster.get_by_role("button", name="About you").click()
+        expect(box).to_have_value("- Mine.")
+        app.page.once("dialog", lambda d: d.accept())
+        page.get_by_role("button", name="Cancel").click()
+        expect(text.get_by_role("listitem")).to_have_text(["Newer."])
+
+        # the update whose lines a later one took: it goes with all after it
+        first = history.locator("[data-update]").filter(has_text="Lives by the sea.").last
+        first.get_by_role("button", name="Revert").click()
+        expect(first.get_by_role("alert")).to_contain_text("changed or undone since")
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/about-stuck-{shot}.png")
+        first.get_by_role("button", name="Go back to before it").click()
+        expect(history.locator("[data-update]").first).to_contain_text("and every update after it")
+
+        # what it was told on: the owner's own message, in its chat
+        history.get_by_role("link", name="Scout").first.click()
+        expect(app.chat.locator("article[data-key]").filter(has_text="Metric units please").first).to_be_visible()
+        check(f"message={said['id']}" in app.page.url, f"at {app.page.url}")
+        app.page.go_back()
+        expect(page).to_be_visible()
+        page.get_by_role("button", name="Back to Bots").click()
+        expect(roster).to_be_visible()
+        app.done()
+
+        # its address opens it, and says which bots are not told
+        api("PUT", "/api/bots/profile", {"content": "- Likes tea."})
+        api("PUT", "/api/bots/chief", {"legacyPrompt": True})
+        app = App(browser, path=ROOT + "?about=1", **size)
+        page = app.page.locator("[data-about]")
+        expect(page.locator("[data-about-text]")).to_contain_text("Likes tea.")
+        expect(page.locator("[data-about-subtitle]")).to_have_text("Shared across your bots")
+        expect(page.locator("[data-about-untold]")).to_contain_text("Not told any of this: Chief.")
+        api("PUT", "/api/bots/chief", {"legacyPrompt": False})
+        app.done()
 
 
 def owner_main(browser):

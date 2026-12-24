@@ -227,14 +227,14 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		}
 		return args
 	}
-	if args := firstTurn("Before"); strings.Contains(args.Prompt, "Owner standing rules") || strings.Contains(args.Prompt, "fleet-wide") {
+	if args := firstTurn("Before"); strings.Contains(args.Prompt, "About the owner") || strings.Contains(args.Prompt, "fleet-wide") {
 		t.Errorf("a bot on the legacy prompt got the new one:\n%s", args.Prompt)
 	}
 	approve(`{"operation":"bot_update","botSlug":"example-bot","summary":"Use the new prompt","bot":{"legacyPrompt":false}}`)
 	if got := isLegacy("example-bot"); got != false {
 		t.Errorf("after the update proposal legacy_prompt = %v", got)
 	}
-	if args := firstTurn("After"); !strings.Contains(args.Prompt, "## Owner standing rules\n\n- By the CLI.") || !strings.Contains(args.Prompt, "fleet-wide") {
+	if args := firstTurn("After"); !strings.Contains(args.Prompt, "## About the owner\n\n- By the CLI.") || !strings.Contains(args.Prompt, "fleet-wide") {
 		t.Errorf("after the owner approved the new prompt, the bot's lacks the rules:\n%s", args.Prompt)
 	}
 	denied("turning legacyPrompt on", http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true}`)

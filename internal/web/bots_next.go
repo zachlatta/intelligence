@@ -300,7 +300,7 @@ func botsNextMoved(w http.ResponseWriter, r *http.Request) {
 
 // botsNextPage is GET /bots, /bots/{slug} (?thread=) and /bots/{slug}/pages/{name}: the app's
 // shell. A living page's address also carries that page, rendered here, which is where the app
-// takes every page's HTML from.
+// takes every page's HTML from; and /bots?about=1 carries About you.
 func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -341,6 +341,14 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 				data["Title"], data["BotID"], data["Name"], data["File"] = name, b.ID, name, f
 				data["UpdatedAt"] = f.UpdatedAt.UTC().Format(time.RFC3339)
 			}
+		}
+		if r.URL.Path == "/bots" && r.URL.Query().Get("about") == "1" {
+			var about botFileRow
+			if err := v.pool.QueryRow(ctx, `SELECT coalesce((SELECT content FROM bot_owner_rules), '')`).Scan(&about.Content); err != nil {
+				fail(err)
+				return
+			}
+			data["Title"], data["About"] = "About you", about
 		}
 		roster, needs, err := readBotsHome(ctx, v.pool)
 		if err != nil {

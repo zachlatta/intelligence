@@ -1,6 +1,7 @@
 // The app's layout: the roster beside (on a phone, instead of) the chat, and what opens over them.
 
 import { useEffect, useRef, type ReactNode } from "react";
+import { AboutYou } from "./about";
 import { Channels } from "./channels";
 import { ChatPane } from "./chat";
 import { Engine } from "./engine";
@@ -8,13 +9,12 @@ import { NewBot } from "./forms";
 import { NeedsYou } from "./needsyou";
 import { Reader } from "./reader";
 import { Roster, Welcome } from "./roster";
-import { StandingRulesDialog } from "./standing_rules";
 import { cx, EngineContext, Link, useApp, useEngine } from "./ui";
 import { Views } from "./views";
 import { Workspace } from "./workspace";
 
 // The bundle's names are short ones: these are what an error report (guard.tsx) says it failed in.
-for (const [name, part] of Object.entries({ Layout, Roster, Views, NeedsYou, Channels, ChatPane, Reader, Workspace, NewBot, StandingRulesDialog })) {
+for (const [name, part] of Object.entries({ Layout, Roster, Views, NeedsYou, Channels, ChatPane, Reader, Workspace, NewBot, AboutYou })) {
   Object.defineProperty(part, "name", { value: name });
 }
 
@@ -29,27 +29,28 @@ function Layout(): ReactNode {
   const bot = useApp((s) => engine.botOf(s.route.bot, s.roster));
   const threadId = bot ? route.thread || bot.defaultThreadId : "";
   const inChat = route.bot !== "";
+  const covered = inChat || route.about; // on a phone, by what is open
   useEffect(() => {
     // logins.js and hostalerts.js put what needs attention first: it stays there
     const alert = /^⚠ [^·]+ · /.exec(document.title)?.[0] ?? "";
-    document.title = `${alert}${route.page || bot?.name || (route.channels ? "Channels" : "Bots")} · Intelligence`;
-    document.body.dataset.view = inChat || route.channel ? "chat" : "roster";
-  }, [route.page, bot?.name, inChat, route.channels, route.channel]);
+    document.title = `${alert}${route.page || bot?.name || (route.channels ? "Channels" : route.about ? "About you" : "Bots")} · Intelligence`;
+    document.body.dataset.view = covered || route.channel ? "chat" : "roster";
+  }, [route.page, bot?.name, route.about, covered, route.channels, route.channel]);
   // the panes keep one order on the page: moving a pane would load its MCP Apps again
   const ordered = [...panes].sort((a, b) => (a.threadId < b.threadId ? -1 : 1));
   return (
     <div className="flex h-full">
       {route.channels && <Channels />}
-      <Roster shown={!inChat && !route.channels} hidden={route.channels} />
-      <main hidden={route.channels} className={cx("absolute inset-0 min-w-0 flex-1 md:relative", !inChat && "max-md:invisible")}>
+      <Roster shown={!covered && !route.channels} hidden={route.channels} />
+      <main hidden={route.channels} className={cx("absolute inset-0 min-w-0 flex-1 md:relative", !covered && "max-md:invisible")}>
         {ordered.map((p) => <ChatPane key={p.threadId} botId={p.botId} threadId={p.threadId} shown={p.threadId === threadId && !route.page} />)}
-        {!inChat && <Welcome />}
+        {!covered && <Welcome />}
+        {route.about && <AboutYou />}
         {inChat && !bot && <NotFound />}
         {bot && route.page && <Reader key={`${bot.id}/${route.page}`} bot={bot} name={route.page} />}
       </main>
       {bot && route.tab && !route.page && <Workspace key={bot.id} bot={bot} threadId={threadId} tab={route.tab} />}
       {route.creating && <NewBot onClose={() => engine.router.back({})} />}
-      {route.rules && <StandingRulesDialog onClose={() => engine.router.back({})} />}
       <Toast />
     </div>
   );

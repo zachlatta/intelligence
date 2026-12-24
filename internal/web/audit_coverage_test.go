@@ -165,6 +165,9 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"DELETE /api/broker/hosts/{host}":      {Trail: "audit_events"},
 
 	// --- Bots, routines, files, owner rules, goals ---
+	"PUT /api/bots/profile":                                  {Trail: "bot_owner_rule_revisions"},
+	"POST /api/bots/profile/revert":                          {Trail: "bot_owner_rule_revisions"},
+	"POST /api/bot-turns/{id}/owner-profile":                 {Trail: "bot_owner_rule_revisions", ExemptReason: "a write to About you is audited; a note another bot leaves for it, and its dismissal, stay on bot_owner_profile_notes with the turn"},
 	"PUT /api/bots/owner-rules":                              {Trail: "bot_owner_rule_revisions"},
 	"POST /api/bots":                                         {Trail: "audit_events"},
 	"PUT /api/bots/{id}":                                     {Trail: "audit_events"},

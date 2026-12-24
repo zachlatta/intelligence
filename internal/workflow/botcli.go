@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -28,12 +27,8 @@ Read (this host's key, through /api/sql):
   intelligence bot ls
   intelligence bot show <slug|id>
 
-Read the owner's standing rules, which every bot follows (this host's key, or a token's with --token-file or --token):
-  intelligence bot owner-rules get [--json]
-
-Change the owner's standing rules, as the owner only (no agent token or host key may; /bots, Standing rules, does it too).
-The file holds the value of the intelligence_session cookie of a signed-in browser (or set INTELLIGENCE_SESSION_COOKIE):
-  intelligence bot owner-rules set --content <text>|@<file>|- [--expect <sha256>|new] --session-file <path>
+About you, the owner's profile that every bot is told ("owner-rules get|set" is its older name):
+` + botProfileUsage + `
 
 Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --token-file <path>,
 --token <request id>, or the only saved one; intelligence agent-token request ... --actions create,input):
@@ -78,8 +73,8 @@ include --reason saying which request of the owner's this belongs to, and make t
   intelligence bot propose create --slug <slug> --name <name> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [...]
   intelligence bot propose update <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>] [...]
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
-      [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without the owner's
-      standing rules: only the owner changes it (/bots, Settings) or approves it, never an agent token.
+      [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without About
+      you: only the owner changes it (/bots, Settings) or approves it, never an agent token.
   intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
@@ -213,7 +208,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, delete, propose, message, owner-rules, file, routine, reply, quiet, notify, done, fail, session or runs"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, message, profile, file, routine, reply, quiet, notify, done, fail, session or runs"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -223,8 +218,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, done, fail, session, runs, comms and page")
+	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, profile, done, fail, session, runs, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -232,7 +227,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return botCommsCLI(c, cmd, rest, inContainer, stdin, usage)
 	}
 	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose" || cmd == "owner-rules") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose" || cmd == "profile" || cmd == "owner-rules") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -299,6 +294,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	preempt := fs.Bool("preempt", false, "")
 	jsonOut := fs.Bool("json", false, "")
 	sessionFile := str("session-file")
+	evidenceMessage, ownerMessage := fs.Int64("evidence-message", 0, ""), fs.Int64("owner-message", 0, "")
+	notes, dismiss := str("note"), str("dismiss")
 	pos, err := botFlags(fs, rest)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -450,29 +447,19 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			body["slug"] = *slug
 		}
 		return withToken(http.MethodPost, "/api/bots/"+ref+"/unarchive", body)
-	case "owner-rules":
-		switch sub {
-		case "get":
-			token := "" // this host's key
-			if *tokenFile != "" || *tokenID != "" {
-				if token, err = tok(); err != nil {
-					fmt.Fprintln(stderr, err)
-					return 1
+	case "profile", "owner-rules":
+		return c.profile(botProfileArgs{
+			cmd: cmd, sub: sub, visited: visited, json: *jsonOut, inTurn: inContainer || *turn != "",
+			text: *text, content: *content, expect: *expect, reason: *reason, sessionFile: *sessionFile,
+			evidenceMessage: *evidenceMessage, ownerMessage: *ownerMessage, notes: *notes, dismiss: *dismiss,
+			readText: readText, turnPath: turnPath,
+			token: func() (string, error) {
+				if *tokenFile == "" && *tokenID == "" {
+					return "", nil // this host's key
 				}
-			}
-			return c.ownerRulesGet(token, *jsonOut)
-		case "set":
-			if !visited["content"] {
-				return usage(errors.New("owner-rules set needs --content <text>|@<file>|-"))
-			}
-			text, err := readText("--content", *content)
-			if err != nil {
-				return usage(err)
-			}
-			return c.ownerRulesSet(*sessionFile, text, *expect)
-		default:
-			return usage(fmt.Errorf("owner-rules %q: want get or set", sub))
-		}
+				return tok()
+			},
+		})
 	case "propose":
 		sum, err := readText("--summary", *summary)
 		if err != nil || strings.TrimSpace(sum) == "" {
@@ -867,13 +854,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			req["asked"] = *asked
 		}
 		if *about != "" {
-			var ids []int64
-			for _, s := range strings.Split(*about, ",") {
-				id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-				if err != nil || id <= 0 {
-					return usage(errors.New("--about names messages by id: --about 12,15"))
-				}
-				ids = append(ids, id)
+			ids, err := idList("--about", *about)
+			if err != nil {
+				return usage(err)
 			}
 			req["about"] = ids
 		}

@@ -183,6 +183,19 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"page", "read", "--turn", testTurn, "beta-bot", "pages/plan.md"}, "", "POST", "/api/bot-turns/" + testTurn + "/peer-page", "Bearer test-host-key", map[string]any{"bot": "beta-bot", "path": "pages/plan.md"}},
 		{[]string{"done", "--turn", testTurn, "--summary", "ok"}, "", "POST", "/api/bot-turns/" + testTurn + "/done", "Bearer test-host-key", nil},
 		{[]string{"fail", "--turn", testTurn, "--error", "broke"}, "", "POST", "/api/bot-turns/" + testTurn + "/fail", "Bearer test-host-key", map[string]any{"error": "broke"}},
+		// About you (README, Bots: About you): the primary bot's changes, another bot's note, and whoever reads it
+		{[]string{"profile", "append", "--turn", testTurn, "--text", "Prefers metric units.", "--reason", "Said so"}, "", "POST", "/api/bot-turns/" + testTurn + "/owner-profile", "Bearer test-host-key",
+			map[string]any{"op": "append", "text": "Prefers metric units.", "reason": "Said so", "evidenceMessage": nil, "notes": nil}},
+		{[]string{"profile", "append", "--turn", testTurn, "--text", "-", "--reason", "Told ops", "--note", "3, 4", "--evidence-message", "12"}, "Likes tea.", "POST", "/api/bot-turns/" + testTurn + "/owner-profile", "Bearer test-host-key",
+			map[string]any{"text": "Likes tea.", "notes": []any{3.0, 4.0}, "evidenceMessage": 12.0}},
+		{[]string{"profile", "write", "--turn", testTurn, "--content", "", "--expect", "abc", "--reason", "Cleared"}, "", "POST", "/api/bot-turns/" + testTurn + "/owner-profile", "Bearer test-host-key",
+			map[string]any{"op": "write", "content": "", "expectSha256": "abc", "reason": "Cleared"}},
+		{[]string{"profile", "note", "--turn", testTurn, "--text", "Likes tea.", "--owner-message", "12"}, "", "POST", "/api/bot-turns/" + testTurn + "/owner-profile", "Bearer test-host-key",
+			map[string]any{"op": "note", "text": "Likes tea.", "ownerMessage": 12.0}},
+		{[]string{"profile", "note", "--turn", testTurn, "--dismiss", "3"}, "", "POST", "/api/bot-turns/" + testTurn + "/owner-profile", "Bearer test-host-key",
+			map[string]any{"op": "dismiss", "notes": []any{3.0}}},
+		{[]string{"profile", "get", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/owner-profile", "Bearer test-host-key", map[string]any{"op": "get"}},
+		{[]string{"profile", "get"}, "", "GET", "/api/bots/profile", "Bearer test-host-key", nil},
 		// its agent session (README, Bots: Agent sessions), with the host's key, for the turn
 		{[]string{"session", "request", "--turn", testTurn, "--workflow", testWorkflow, "--actions", "approve,deny,input,launch", "--ttl", "7d", "--reason", "Manage the docs runs"},
 			"", "POST", "/api/bot-turns/" + testTurn + "/agent-session", "Bearer test-host-key",
@@ -217,6 +230,19 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			if !reflect.DeepEqual(got.body[k], v) {
 				t.Errorf("%v: body %s = %#v, want %#v", c.args, k, got.body[k], v)
 			}
+		}
+	}
+
+	// What a profile command lacks is said, with the help of profile alone, and nothing is sent.
+	for _, c := range []struct{ args, want string }{
+		{"append --text Tea", "--reason"}, {"append --reason Why", "--text"}, {"write --content x --reason Why", "--expect"},
+		{"write --expect new --reason Why", "--content"}, {"append --text Tea --reason Why --note x", "--note 12,15"},
+		{"note", "--text"}, {"note --dismiss 0", "--dismiss 12,15"}, {"set", "--content"}, {"rm", "want get"},
+	} {
+		before := len(calls())
+		code, _, errOut := run("", append([]string{"profile"}, strings.Fields(c.args+" --turn "+testTurn)...)...)
+		if first, _, _ := strings.Cut(errOut, "\n"); code != 2 || !strings.Contains(first, c.want) || strings.Contains(errOut, "intelligence bot create") || len(calls()) != before {
+			t.Errorf("profile %s = %d %q, want its help and %q", c.args, code, first, c.want)
 		}
 	}
 
@@ -366,14 +392,14 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, nil)
 	}
-	for _, args := range [][]string{{"reply", "--text", "hi"}, {"delegate", "--to", "ops", "--text", "check disk"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
+	for _, args := range [][]string{{"profile", "get"}, {"reply", "--text", "hi"}, {"delegate", "--to", "ops", "--text", "check disk"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
 		{"routine", "ls"}, {"routine", "pause", testTurn}, {"session", "status"},
 		{"runs", "approve", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
 	}
-	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/delegate", "POST /v2/bot-turns/" + testTurn + "/quiet",
+	want := []string{"POST /v2/bot-turns/" + testTurn + "/owner-profile", "POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/delegate", "POST /v2/bot-turns/" + testTurn + "/quiet",
 		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/routines",
 		"POST /v2/bot-turns/" + testTurn + "/routines", "POST /v2/bot-turns/" + testTurn + "/agent-session",
 		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/comms/read", "POST /v2/bot-turns/" + testTurn + "/peer-page",

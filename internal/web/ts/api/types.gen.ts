@@ -463,6 +463,11 @@ export interface RevokeBotAlertKeyResponse {
   revoked: boolean;
 }
 
+export interface BotOwnerProfileRevertRequest {
+  revision: number;
+  andLater?: boolean;
+}
+
 export interface BotRunResponse {
   turnId: string;
 }

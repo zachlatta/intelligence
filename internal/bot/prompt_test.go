@@ -583,33 +583,33 @@ func TestPromptSkillDescriptionsCompanionCountAndSizeNote(t *testing.T) {
 	}
 }
 
-func TestPromptOwnerStandingRulesAndWarmRefresh(t *testing.T) {
+func TestPromptAboutTheOwnerAndWarmRefresh(t *testing.T) {
 	t.Parallel()
 	bt := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "alpha-bot", Name: "Alpha"}
 	tr := Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"}
 
-	// Empty rules: omitted completely from system and turn prompts.
+	// Nothing written: omitted completely from system and turn prompts.
 	sysEmpty, turnEmpty := BuildPrompt(PromptInput{Bot: bt, Turn: tr})
-	if strings.Contains(sysEmpty, "Owner standing rules") || strings.Contains(turnEmpty, "owner standing rules") {
-		t.Error("empty owner rules should be omitted completely")
+	if strings.Contains(sysEmpty, "About the owner") || strings.Contains(turnEmpty, "About the owner") {
+		t.Error("an empty profile should be omitted completely")
 	}
 
-	// Non-empty rules: injected into system prompt; long rules clipped at 4,000 chars.
+	// Written: in the system prompt; a long one clipped at 4,000 characters.
 	longRule := strings.Repeat("a", ownerRulesBudget+500)
 	sysLong, _ := BuildPrompt(PromptInput{Bot: bt, Turn: tr, OwnerRules: longRule})
-	if !strings.Contains(sysLong, "## Owner standing rules\n\n") || !strings.Contains(sysLong, "[... the owner standing rules are longer: read them all with `intelligence bot owner-rules get`]") {
-		t.Errorf("long owner rules not injected or not clipped:\n%s", sysLong)
+	if !strings.Contains(sysLong, "\n## About the owner\n\n"+strings.Repeat("a", ownerRulesBudget)+"\n\n[... this is only the start: read it all with `intelligence bot profile get`]") {
+		t.Errorf("a long profile is not there or not clipped:\n%s", sysLong)
 	}
 
-	// Warm session notified when rules change.
+	// A warm session is told of a change.
 	_, turnUpdated := BuildPrompt(PromptInput{Bot: bt, Turn: tr, OwnerRules: "- Always use UTC.", OwnerRulesChanged: true})
-	if !strings.Contains(turnUpdated, "## Updated owner standing rules (apply immediately)") || !strings.Contains(turnUpdated, "- Always use UTC.") {
-		t.Errorf("warm session turn prompt missing updated owner rules:\n%s", turnUpdated)
+	if !strings.Contains(turnUpdated, "## About the owner (updated)") || !strings.Contains(turnUpdated, "- Always use UTC.") {
+		t.Errorf("warm session turn prompt missing the updated profile:\n%s", turnUpdated)
 	}
 
-	// Warm session notified when rules are cleared.
+	// And when it is cleared.
 	_, turnCleared := BuildPrompt(PromptInput{Bot: bt, Turn: tr, OwnerRules: "", OwnerRulesChanged: true})
-	if !strings.Contains(turnCleared, "cleared the account-wide standing rules") {
+	if !strings.Contains(turnCleared, "was cleared since your last turn") {
 		t.Errorf("warm session turn prompt missing cleared notice:\n%s", turnCleared)
 	}
 }

@@ -403,6 +403,9 @@ func openGoalThreadTx(ctx context.Context, tx pgx.Tx, b Bot, title, objective, c
 	switch createdBy {
 	case GoalCreatedByOwner:
 		origin = OriginOwner
+		if !strings.HasPrefix(actorName, ownerActorPrefix) { // an agent's token made it: not the owner's words
+			origin = OriginExternalUntrusted
+		}
 	case GoalCreatedByRoutine:
 		origin = OriginRoutine
 	}

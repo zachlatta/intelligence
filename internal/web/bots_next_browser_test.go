@@ -23,6 +23,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // botsNextDemo is a server with a few throwaway bots, and what a browser driver needs to play the
@@ -224,6 +225,13 @@ func (demo *botsNextDemo) asHost(ctx context.Context, path string, body any) err
 	for name, value := range hostJSON(demo.hostKey) {
 		req.Header.Set(name, value)
 	}
+	if turn, ok := strings.CutPrefix(path, "/api/bot-turns/"); ok { // the turn's own agent runs it
+		var agent string
+		if err := demo.d.Owner.QueryRow(ctx, `SELECT agent_id FROM bot_turns WHERE id = $1`, turn[:36]).Scan(&agent); err != nil {
+			return err
+		}
+		req.Header.Set(workflow.AgentHeader, agent)
+	}
 	rec := httptest.NewRecorder()
 	anon(demo.h).ServeHTTP(rec, req)
 	if rec.Code/100 != 2 {
@@ -385,7 +393,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

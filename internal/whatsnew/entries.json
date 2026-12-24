@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-about-you",
+    "released": "2026-12-24",
+    "title": "About you: tell one bot, and all your bots know",
+    "summary": "In Bots (/bots), the person button beside + New bot now opens About you: what your bots know about you and how you like them to work. It replaces Standing rules, and what you wrote there is still in it. Your primary bot keeps it up to date as you talk, and your other bots pass on what you tell them. Only your own words change it, never an email, a web page or another agent. History shows each update, why it was made and what changed, and Revert takes it out in one click. A bot with Use legacy prompt on is not told any of it until you turn that off in its Settings.",
+    "media": "bots-about-you.png",
+    "mediaAlt": "About you in the Bots app on a local instance with throwaway data: shared across your bots, managed automatically by Chief, or edit here. Below the four lines about the owner, History shows Chief added Prefers metric units because the owner told Travel, for all their bots, with the message quoted and a Revert button."
+  },
+  {
     "id": "bot-device-alert-keys",
     "released": "2026-12-24",
     "title": "Send phone alerts from a trusted device, even with every host offline",
