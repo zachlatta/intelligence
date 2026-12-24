@@ -5347,7 +5347,7 @@ owner in a `USER.md`; one a bot has stays its own.
   <sha256> --reason <why>` replaces the text it read (409 when it changed since). The bot mentions it in its answer.
 - *Only on the owner's own words*, which the server checks: the turn is a chat turn whose every message
   is the owner's (`--evidence-message <id>` may then name an earlier message the owner wrote themselves, signed in).
-  Any other turn (a routine, a goal's round, another agent's message, or the owner's joined by one) may be following
+  Any other turn (a routine, a goal's round, a topic in Channels, another agent's message, or the owner's joined by one) may be following
   what an email, a page or an agent told it, and could look up any old message of the owner's to name, so it changes
   About you only to add a pending note of another bot's, below: with `--note <id>`, or `--evidence-message` with the message
   the note rests on (409 when several notes do). The change closes the note, so each works once. Without one it is refused

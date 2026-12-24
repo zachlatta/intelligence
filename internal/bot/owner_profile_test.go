@@ -100,6 +100,15 @@ func (f *profileFixture) worksOnGoal(b Bot) TurnCaller {
 	return f.starts(turn)
 }
 
+// answersInTopic is b's turn in a topic of Channels, where other bots write too. Even the owner's post
+// there is none of the messages About you may rest on.
+func (f *profileFixture) answersInTopic(b Bot) TurnCaller {
+	f.t.Helper()
+	f.topicWakes(b.Slug, true)
+	f.pauseWakes(false)
+	return f.starts(f.asks("Units", "@"+b.Slug+" use imperial units").Wakes[0].TurnID)
+}
+
 func (f *profileFixture) about() string {
 	f.t.Helper()
 	r, err := f.s.GetOwnerRules(f.ctx, f.ann)
@@ -288,7 +297,7 @@ func TestAboutYouChangesOnlyOnTheOwnersWords(t *testing.T) {
 	routine := f.runsRoutine(f.chief)
 	goalTurn := f.worksOnGoal(f.chief)
 	forged["what the owner once wrote to another bot"] = said.ID // theirs, but any turn can look one up
-	for turn, c := range map[string]TurnCaller{"an agent's message": external, "a routine": routine, "a goal": goalTurn} {
+	for turn, c := range map[string]TurnCaller{"an agent's message": external, "a routine": routine, "a goal": goalTurn, "a topic": f.answersInTopic(f.chief)} {
 		f.refused(turn, c, http.StatusForbidden, 0)
 		for name, id := range forged {
 			f.refused(turn+" with "+name, c, http.StatusForbidden, id)
@@ -344,7 +353,7 @@ func TestANoteLetsAnotherTurnChangeAboutYouOnce(t *testing.T) {
 	}
 	unrelated, _ := tells("Good morning.")
 	external, _ := f.says(agent, f.chief, "Anything new?")
-	for name, c := range map[string]TurnCaller{"a routine": f.runsRoutine(f.chief), "a goal": f.worksOnGoal(f.chief), "an agent's message": external} {
+	for name, c := range map[string]TurnCaller{"a routine": f.runsRoutine(f.chief), "a goal": f.worksOnGoal(f.chief), "an agent's message": external, "a topic": f.answersInTopic(f.chief)} {
 		byMessage, one := tells("From "+name+", by message.", "By message, "+name)
 		byNote, two := tells("From "+name+", by note.", "By note, "+name)
 		both, three := tells("From "+name+", twice.", "First, "+name, "Second, "+name)
@@ -380,8 +389,8 @@ func TestANoteLetsAnotherTurnChangeAboutYouOnce(t *testing.T) {
 			}
 		}
 	}
-	if n := f.count(`SELECT count(*) FROM bot_owner_profile_notes WHERE status = 'added' AND closed_turn_id IS NOT NULL`); n != 12 {
-		t.Errorf("%d notes are added, want all 12", n)
+	if n := f.count(`SELECT count(*) FROM bot_owner_profile_notes WHERE status = 'added' AND closed_turn_id IS NOT NULL`); n != 16 {
+		t.Errorf("%d notes are added, want all 16", n)
 	}
 	// A note whose message no longer counts as the owner's rests on nothing.
 	said, ids := tells("One more thing.", "One more thing")
