@@ -3,6 +3,7 @@ package hostwatch_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -157,14 +158,17 @@ func TestFeedNeedsNoPDWAndGoesToTheHostsAccount(t *testing.T) {
 // hanging is a PDW that never answers: it holds each call until the check's time runs out.
 type hanging struct {
 	f    *fixture
-	seen chan int
+	seen chan error // for each call, what was wrong with the feed while it was held, or nil
 }
 
 func (h *hanging) Notify(ctx context.Context, _ hostwatch.Notice) error {
 	// what another connection sees while the call is held: only what is committed
-	n := -1
-	_ = h.f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notification_events`).Scan(&n)
-	h.seen <- n
+	var n int
+	err := h.f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events`).Scan(&n)
+	if err == nil && n != 1 {
+		err = fmt.Errorf("%d feed rows committed, want 1", n)
+	}
+	h.seen <- err
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -173,12 +177,25 @@ func TestAHangingPDWNeitherDelaysNorRollsBackTheFeed(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	now := t0.Add(11 * time.Minute)
-	h := &hanging{f: f, seen: make(chan int, 8)}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = f.watcher(h, &now).Check(ctx)
-	if n := <-h.seen; n != 1 {
-		t.Fatalf("feed rows committed while PDW was being called: %d, want 1", n)
+	h := &hanging{f: f, seen: make(chan error, 8)}
+	// The check's time runs out once PDW has been called, however long a loaded machine takes to
+	// get there. The outer limit only ends a check that would never call it.
+	ctx, runOut := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer runOut()
+	w := f.watcher(h, &now)
+	checked := make(chan error, 1)
+	go func() { checked <- w.Check(ctx) }()
+	select {
+	case err := <-h.seen:
+		if err != nil {
+			t.Fatalf("the feed while PDW was being called: %v", err)
+		}
+	case err := <-checked:
+		t.Fatalf("the check ended without calling PDW: %v", err)
+	}
+	runOut()
+	if err := <-checked; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the check whose time ran out: %v", err)
 	}
 	if got := f.feed(); len(got) != 1 {
 		t.Fatalf("feed after PDW hung: %+v", got)
