@@ -91,6 +91,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "chief", "bgModel": "claude-haiku-5-5", "template": "chief-of-staff"}},
 		{[]string{"create", "--slug", "scout", "--name", "Scout", "--model-group", "frontier_models_model", "--bg-model-group", "Claude Opus 5.5"},
 			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "scout", "modelGroup": "frontier_models_model", "bgModelGroup": "Claude Opus 5.5", "provider": ""}},
+		{[]string{"create", "--slug", "canary", "--name", "Canary", "--model-group", "frontier_models_model", "--max-turns", "1"},
+			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "canary", "maxTurns": 1.0}},
 		{[]string{"update", "chief", "--name", "Chief 2", "--model-group", "frontier_models_model", "--runtime", "container", "--primary=true"},
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"name": "Chief 2", "modelGroup": "frontier_models_model", "runtime": "container", "primary": true}},
 		{[]string{"create", "--slug", "chief", "--name", "Chief", "--provider", "claude", "--model", "m", "--model-group", "main", "--prefer-model"},

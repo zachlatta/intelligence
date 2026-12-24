@@ -276,13 +276,14 @@ func TestABotsTurnsAreCappedWithAPlaceForChat(t *testing.T) {
 	}
 }
 
-// A bot whose owner set no limit runs one turn at a time: a chat message queued while a goal's round
-// runs starts no second turn. Running more at once is opted into, per bot (maxTurns).
+// A legacy bot whose max_turns is NULL runs one turn at a time: a chat message queued while a
+// goal's round runs starts no second turn.
 func TestABotWithNoLimitSetRunsNoChatBesideAGoalRound(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
 	f.bot(f.ann, "chief")
+	f.maxTurns("chief", 0)
 	if n := f.count(`SELECT count(*) FROM bots WHERE max_turns IS NULL`); n != 1 {
 		t.Fatal("the bot has a limit of its own")
 	}

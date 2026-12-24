@@ -56,8 +56,8 @@ func TestABotsTurnsAtOnceAreRaisedByProposal(t *testing.T) {
 					(SELECT coalesce(max_turns::text, 'default') FROM bot_status WHERE slug = 'other')`).Scan(&got, &other); err != nil {
 					t.Fatal(err)
 				}
-				if got != helper || other != "default" {
-					t.Fatalf("%s: helper runs %s turns at once and the other bot %s, want %s and default", when, got, other, helper)
+				if got != helper || other != "2" {
+					t.Fatalf("%s: helper runs %s turns at once and the other bot %s, want %s and 2", when, got, other, helper)
 				}
 			}
 			var p struct {
@@ -67,7 +67,7 @@ func TestABotsTurnsAtOnceAreRaisedByProposal(t *testing.T) {
 			if res := propose(t, h); json.Unmarshal([]byte(res), &p) != nil || p.ID == "" || !strings.HasSuffix(p.ApprovalURL, "/workflow-proposals/"+p.ID) {
 				t.Fatalf("proposal = %s", res)
 			}
-			check("before approval", "default")
+			check("before approval", "2")
 			if rec := call(t, h, http.MethodGet, "/workflow-proposals/"+p.ID, "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Turns at once") {
 				t.Fatalf("review page = %d, want it to show the change", rec.Code)
 			}
@@ -78,10 +78,10 @@ func TestABotsTurnsAtOnceAreRaisedByProposal(t *testing.T) {
 			if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p.ID+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 				t.Fatalf("undo = %d %s", rec.Code, rec.Body)
 			}
-			check("once undone", "default")
+			check("once undone", "2")
 		})
 	}
-	if bot.DefaultMaxTurns != 1 {
-		t.Errorf("a bot runs %d turns at once by default, want 1", bot.DefaultMaxTurns)
+	if bot.DefaultMaxTurns != 1 || bot.NewBotDefaultMaxTurns != 2 {
+		t.Errorf("DefaultMaxTurns = %d, NewBotDefaultMaxTurns = %d, want 1 and 2", bot.DefaultMaxTurns, bot.NewBotDefaultMaxTurns)
 	}
 }

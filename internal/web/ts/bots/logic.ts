@@ -45,6 +45,7 @@ export interface BotFormValues {
   runtime: string;
   host: string;
   notifyPolicy: string;
+  maxTurns?: string;
   quietStart: string;
   quietEnd: string;
   quietTz: string;
@@ -62,7 +63,7 @@ function quietHours(v: BotFormValues, browserTz: string): BotQuietHours {
 export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
   const fg = splitModel(v.model);
   const bg = splitModel(v.bgModel);
-  return {
+  const spec: BotSpec = {
     slug: (v.slug ?? "").trim() || slugify(v.name),
     name: v.name.trim(),
     emoji: v.emoji.trim(),
@@ -88,6 +89,9 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     quietHours: quietHours(v, browserTz),
     files: {},
   };
+  const turns = (v.maxTurns ?? "").trim();
+  if (turns !== "") spec.maxTurns = Number(turns);
+  return spec;
 }
 
 /** botPatch is the settings form as PUT /api/bots/{id}'s body: every field it shows. */
@@ -119,6 +123,8 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   if (v.ownerMain !== undefined) patch.ownerMain = v.ownerMain;
   if (v.legacyPrompt !== undefined) patch.legacyPrompt = v.legacyPrompt;
   if (v.commsWakes !== undefined) patch.commsWakesEnabled = v.commsWakes;
+  const turns = (v.maxTurns ?? "").trim();
+  if (turns !== "") patch.maxTurns = Number(turns);
   return patch;
 }
 

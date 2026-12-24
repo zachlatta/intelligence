@@ -173,4 +173,12 @@ describe("logic", () => {
     has(botPatch(form({ legacyPrompt: false })), { legacyPrompt: false });
     expect("legacyPrompt" in botPatch(form())).toBe(false);
   });
+
+  test("botSpec and botPatch include maxTurns only when set", () => {
+    has(botSpec(form({ maxTurns: "2" })), { maxTurns: 2 });
+    has(botSpec(form({ maxTurns: "1" })), { maxTurns: 1 });
+    expect("maxTurns" in botSpec(form({ maxTurns: "" }))).toBe(false);
+    has(botPatch(form({ maxTurns: "3" })), { maxTurns: 3 });
+    expect("maxTurns" in botPatch(form({ maxTurns: "" }))).toBe(false);
+  });
 });

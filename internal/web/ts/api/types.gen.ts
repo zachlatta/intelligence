@@ -218,6 +218,7 @@ export interface BotSpec {
   repo: string;
   repoUrl: string;
   notifyPolicy: string;
+  maxTurns?: number;
   quietHours?: BotQuietHours | null;
   files: Record<string, string>;
 }

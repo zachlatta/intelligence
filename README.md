@@ -5377,20 +5377,22 @@ other. A turn goes `queued`, `starting` (a host took it),
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
 
-**Lanes** (`internal/bot/lanes.go`). A bot runs one turn at a time until its owner lets it run more
-(`bots.max_turns`, below). Then it chats while it works: its turns run one at a time in
+**Lanes** (`internal/bot/lanes.go`). Newly created bots default to two turns at once
+(`bot.NewBotDefaultMaxTurns`: 2, one place always kept for chat; pass `maxTurns: 1` for a
+single-lane bot, and existing bots with `bots.max_turns IS NULL` stay at `bot.DefaultMaxTurns`: 1).
+With more than one, a bot chats while it works: its turns run one at a time in
 each lane, and lanes run at once. A thread's chat and goal turns are one lane, and each routine's
 turns are a lane of their own (`bot_turns.lane_id`), so neither a goal's long round in its own
 thread nor a routine holds up the main chat. The rules:
 
 - *One active turn per lane*: the unique index `bot_turns_one_active` on `(bot_id, lane_id)`. The
   server starts a turn once, under the bot's row lock, however many turns the bot runs.
-- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; NULL is the default,
-  `bot.DefaultMaxTurns`: 1, one turn at a time, each in the bot's main folder, chat first). More is
-  opted into, bot by bot; 3 is a goal, a routine and a chat (an agent is a process of several
-  hundred MB, and the smallest hosts have 16 GiB for every bot and workflow). With more than one,
-  one of the places is always chat's: goal rounds and routines never take the last. It holds
-  from the next turn on, with no restart.
+- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; new bots start at 2 via
+  `bot.NewBotDefaultMaxTurns`, while legacy rows with NULL stay at `bot.DefaultMaxTurns`: 1, one
+  turn at a time, each in the bot's main folder, chat first). Higher caps can be set per bot; 3 is
+  a goal, a routine and a chat (an agent is a process of several hundred MB, and the smallest hosts
+  have 16 GiB for every bot and workflow). With more than one, one of the places is always chat's:
+  goal rounds and routines never take the last. It holds from the next turn on, with no restart.
 - *Raising it for one bot*. The owner: `PUT /api/bots/{id} {"maxTurns": 3}`, or with an agent token
   that has `bot_edit`, `intelligence bot update <bot> --max-turns 3`. An agent proposes it for the
   owner to approve, with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":

@@ -16,7 +16,7 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
   return {
     name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"), legacyPrompt: d.has("legacyPrompt"), modelGroup: v("modelGroup"),
     bgModelGroup: v("bgModelGroup"), preferModel: v("useFirst") === "model", bgPreferModel: v("bgUseFirst") === "model", model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
-    runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
+    runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), maxTurns: v("maxTurns"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
     quietTz: v("quietTz"), repo: v("repo"), repoUrl: v("repoUrl"), ...(d.has("commsShown") ? { commsWakes: d.has("commsWakes") } : {}),
   };
 }
@@ -54,7 +54,7 @@ function useChoices(): Choices | string {
 }
 
 /** ModelFields are what both forms say about how a bot runs. */
-function ModelFields({ now, choices }: { now: Defaults; choices: Choices | string }): ReactNode {
+function ModelFields({ now, choices, isNew }: { now: Defaults; choices: Choices | string; isNew?: boolean }): ReactNode {
   if (typeof choices === "string") return <p className="meta">{choices}</p>; // the choices first: a select cannot start on one it does not have
   const { groups, hosts, models } = choices;
   const options = groups.map((g) => <option key={String(g[0])} value={String(g[0])}>{String(g[1])}</option>);
@@ -77,6 +77,9 @@ function ModelFields({ now, choices }: { now: Defaults; choices: Choices | strin
         <Field label="Runtime"><select name="runtime" defaultValue={now.runtime ?? "paseo"}><option value="paseo">V1 Paseo (an agent on an enrolled host)</option><option value="container">V2 Container</option></select></Field>
         <Field label="Host"><select name="host" defaultValue={now.host ?? ""}><option value="">any connected host</option>{hosts.map((h) => <option key={String(h[0])}>{String(h[0])}</option>)}
           {now.host && !hosts.some((h) => h[0] === now.host) && <option>{now.host}</option>}</select></Field>
+        <Field label="Turns at once" hint="1 always kept for chat; new bots default to 2">
+          <input name="maxTurns" type="number" min={1} max={20} placeholder={isNew ? "2" : "1 (default)"} defaultValue={now.maxTurns ?? (isNew ? "2" : "")} />
+        </Field>
       </div>
       <div className={FIELDS}>
         <Field label="Notifications"><select name="notifyPolicy" defaultValue={now.notifyPolicy ?? "important"}><option value="important">important (normal and urgent)</option><option value="all">all</option><option value="urgent_only">urgent only</option><option value="none">none</option></select></Field>
@@ -160,7 +163,7 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
               <Field label="Slug" hint="its address"><input name="slug" className="mono" pattern="[a-z0-9][a-z0-9\-]{0,47}" placeholder="auto-generated" value={slug ?? (name ? slugify(name) : "")} onChange={(e) => setSlug(e.target.value || null)} /></Field>
               <Field label="Emoji"><input name="emoji" maxLength={16} value={emoji} onChange={(e) => setEmoji(e.target.value)} /></Field>
             </div>
-            <ModelFields now={{}} choices={choices} />
+            <ModelFields now={{}} choices={choices} isNew />
           </div>
         </details>
         {problem && <p role="alert" className="text-red">{problem}</p>}
@@ -181,7 +184,7 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
   const now: Defaults = {
     name: at(0), emoji: at(1), role: at(2), primary: r[3] === true, modelGroup: at(4), bgModelGroup: at(5), model: both(at(6), at(7)), thinking: at(8),
     bgModel: both(at(9), at(10)), bgThinking: at(11), runtime: at(12), host: at(13), notifyPolicy: at(14), quietStart: at(15), quietEnd: at(16),
-    quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true,
+    quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true, maxTurns: at(25),
   };
   return <SettingsForm bot={bot} now={now} />;
 }

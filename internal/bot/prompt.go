@@ -144,6 +144,7 @@ type PromptInput struct {
 	OwnerRules        string         // account-level owner standing rules (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
+	FirstOwnerTurn    bool           // true on a non-legacy bot's first owner message before any prior turn succeeded
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -244,10 +245,12 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	}
 
 	rulesLead := skillRules(bt, in.Turn)
+	fastAck := "\n- Fast ack: for >20s tool work (research, multi-step queries, launching runs), send a 1-line `intelligence bot reply` of what you're checking first; quick answers: one short reply (<30s)."
 	if bt.LegacyPrompt {
 		rulesLead = "- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or\n" +
 			"  `intelligence bot file write`), never another's.\n" +
 			legacySkillRules(bt, in.Turn)
+		fastAck = ""
 	}
 
 	b.WriteString(`
@@ -261,7 +264,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   - Fine here: your files, one quick safe action (rerun, message, setting) and urgent safety (heat, locks); if it grows,
     stop and hand it over.
   - Every brief: owner's words, facts and where checked, limits (money, messages, access) and proof of done; verify
-    that proof yourself before reporting done. Spending, message and access approvals still apply.
+    that proof yourself before reporting done. Spending, message and access approvals still apply.` + fastAck + `
 
 ## Writing to the owner
 
@@ -454,6 +457,13 @@ approved (yours alone, across turns); never ask for create.
 			used += len(body)
 			t.WriteString(boundNote(m))
 			fmt.Fprintf(&t, "\n[%s, %s]\n%s\n", saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), body)
+		}
+		if in.FirstOwnerTurn && !bt.LegacyPrompt {
+			t.WriteString("\n## First-turn setup\n" +
+				"This is your first message from the owner. Act on what they asked right away instead of asking redundant setup questions.\n" +
+				"- Tailor `SOUL.md` (clear role/mission), `USER.md` (relevant owner context), and `AGENTS.md` (domain boundaries) to match their request.\n" +
+				"- If their request implies a repeatable bot-specific procedure, create your first `" + hostclient.BotSkillPath("<name>") + "` (with YAML `name` and `description` frontmatter). Keep fleet-wide tool/API/host/repo knowledge in PDW shared skills.\n" +
+				"- If their request implies a recurring check, set up (or propose, if scope/cadence needs confirmation) the right routine using a lightweight `--gate` command when possible.\n")
 		}
 		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.\n")
 	default:
@@ -654,12 +664,11 @@ func skillRules(bt Bot, tr Turn) string {
 	if tr.ID != "" {
 		turnRef = tr.ID
 	}
-	return "- **Shared skills** (fleet-wide: tools, APIs, hosts, repos, PDW/Coolify/HCB/file-share, all-agent rules): " +
+	return "- **Shared skills** (fleet-wide: tools/APIs/hosts/repos/all-agent rules): " +
 		"PDW (`skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write`, `skills__skill_delete`), " +
-		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`.\n" +
-		"- **Individual skills** & files (bot-specific, yours alone): repeatable bot-only procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
-		"(YAML `name`/`description`; companion text files beside it are saved too), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
-		"state `MEMORY.md`+`memory/YYYY-MM-DD.md`, trackers `pages/<slug>.md`, machine state `state/*.json`."
+		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <why>`.\n" +
+		"- **Individual skills** (bot-only, yours): `" + hostclient.BotSkillPath("<name>") + "` " +
+		"(YAML `name`/`description`, companion files), `SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/YYYY-MM-DD.md`, `pages/<slug>.md`, `state/*.json`."
 }
 
 // legacySkillRules is the exact pre-two-tier skillRules text kept for bots with LegacyPrompt enabled.

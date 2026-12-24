@@ -777,6 +777,13 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			if in.History, err = threadHistory(ctx, tx, b, t); err != nil {
 				return nil, err
 			}
+			if !b.LegacyPrompt && t.Kind == "message" && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner || m.copyOf != 0 }) {
+				var hadSucceeded bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND id <> $2 AND status = 'succeeded')`, b.ID, t.ID).Scan(&hadSucceeded); err != nil {
+					return nil, err
+				}
+				in.FirstOwnerTurn = !hadSucceeded
+			}
 		}
 		// Inject open goals into every turn's prompt to prevent duplicate self-created goals.
 		ogRows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
@@ -933,6 +940,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			prevFiles := prevTurnFiles(prevBaseJSON, prevWroteJSON, prevEndJSON)
 			warmIn := in
 			warmIn.Continuing = true
+			warmIn.FirstOwnerTurn = false
 			warmIn.AwayFor = now.Sub(prevLastAt)
 			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
 			warmIn.OwnerRulesChanged = !b.LegacyPrompt && prevOwnerRulesHash != curOwnerRulesHash

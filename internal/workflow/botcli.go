@@ -42,7 +42,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model] [--bg-prefer-model]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>]             (needs create; primary also needs bot_edit)
+      New bots default to 2 parallel turns (1 always reserved for chat); pass --max-turns 1 for one turn at a time.
       A model group (its token, name or id: read model_groups) gives each new session the group's best
       eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
@@ -54,7 +55,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]   (needs bot_edit)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
-      while a goal or routine runs. The default is 1, one turn at a time; 0 goes back to it.
+      while a goal or routine runs. New bots default to 2; 0 resets to the legacy default of 1.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
@@ -337,6 +338,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
 			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
 		setBools(spec, visited)
+		if visited["max-turns"] {
+			spec["maxTurns"] = *maxTurns
+		}
 		return spec
 	}
 	buildUpdatePatch := func() map[string]any {
