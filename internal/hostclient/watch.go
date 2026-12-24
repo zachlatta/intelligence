@@ -53,6 +53,8 @@ type Watcher struct {
 	// HeaderWipe, set only on a devbox (HOST_DEVBOX_WIPE=on), runs devbox_header_wipe: it destroys
 	// the LUKS header under / (LiveHeaderWipe). Nil: the host refuses the command.
 	HeaderWipe func(ctx context.Context) error
+	// SessionUploader, set only on a devbox, runs devbox_upload_sessions (sessionupload.go).
+	SessionUploader *SessionUploader
 	// DevboxOps, set only on a devbox (HOST_DEVBOX_WIPE=on), enables devbox_sync_ssh,
 	// devbox_ensure_repo, and devbox_check_readiness. Nil: the host refuses those commands.
 	DevboxOps *DevboxOps

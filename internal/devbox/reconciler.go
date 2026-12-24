@@ -133,7 +133,10 @@ type Reconciler struct {
 	// SSHAuthorizedKeys are extra OpenSSH public keys authorized on every provisioned/verified
 	// devbox in addition to fleet hosts' reported ssh_public_key values.
 	SSHAuthorizedKeys []string
-	Now               func() time.Time
+	// SessionUploads: the server gives boxes PDW's upload-only key, so a box once ready sends its
+	// last agent sessions before its teardown, and its uploader is watched (sessionupload.go).
+	SessionUploads bool
+	Now            func() time.Time
 
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
@@ -563,8 +566,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 	}
 
-	// Start teardown (revoke broker leases + enter wiping) for boxes whose runs have finished
-	// evacuating or canceling.
+	// Start teardown (last session upload, then revoke broker leases + enter wiping) for boxes whose
+	// runs have finished evacuating or canceling.
 	if len(boxesToTeardown) > 0 {
 		if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 			var tdLocked bool
@@ -572,7 +575,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 				return err
 			}
 			for _, b := range boxesToTeardown {
-				if err := startTeardownTx(ctx, tx, b.id, b.hostName, b.reason, now); err != nil {
+				if err := r.beginTeardownTx(ctx, tx, b.id, b.hostName, b.reason, now); err != nil {
 					return err
 				}
 			}
@@ -585,6 +588,10 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	// Phase 1.5: automatic readiness verification (SSH trust sync, requested repo clones, readiness checks).
 	if err := r.processVerifications(ctx, now); err != nil {
 		return err
+	}
+
+	if err := r.watchUploaders(ctx, now); err != nil && ctx.Err() == nil {
+		log.Printf("devbox session uploads: %v", err)
 	}
 
 	// Boxes whose Create a restart interrupted: go on with them. Neither this nor the clones below
@@ -629,7 +636,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 	// Load all non-terminal instances.
 	rows, err := tx.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id,
 		hourly_usd, monthly_usd, state, created_at, ready_at, idle_since, idle_timeout_min,
-		hard_expires_at, spend_cap_usd, hard_cap_warned_at, jsonb_array_length(repos)
+		hard_expires_at, spend_cap_usd, hard_cap_warned_at, jsonb_array_length(repos), final_upload_started_at IS NOT NULL
 		FROM devbox_instances
 		WHERE state NOT IN ('deleted', 'failed')
 		ORDER BY created_at`)
@@ -653,12 +660,13 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		spendCapUSD        float64
 		hardCapWarnedAt    *time.Time
 		repoCount          int
+		lastUpload         bool
 	}
 	instances, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (instRow, error) {
 		var v instRow
 		err := row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID,
 			&v.hourlyUSD, &v.monthlyUSD, &v.state, &v.createdAt, &v.readyAt, &v.idleSince, &v.idleTimeoutMin,
-			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt, &v.repoCount)
+			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt, &v.repoCount, &v.lastUpload)
 		return v, err
 	})
 	if err != nil {
@@ -675,6 +683,14 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 
 		// Already tearing down: handled by Phase 2.
 		if inst.state == "wiping" || inst.state == "deleting" {
+			continue
+		}
+
+		// Its teardown has begun and waits only for its last session upload.
+		if inst.lastUpload {
+			if err := r.lastUploadTx(ctx, tx, inst.id, inst.hostName, now); err != nil {
+				return nil, nil, nil, err
+			}
 			continue
 		}
 
@@ -834,7 +850,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		}
 
 		if !now.Before(idleSince.Add(idleTimeout)) {
-			if err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", now); err != nil {
+			if err := r.beginTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", now); err != nil {
 				return nil, nil, nil, err
 			}
 		} else if !now.Before(idleSince.Add(idleTimeout-drainLead)) && inst.state != "draining" {
@@ -898,7 +914,7 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, id, hos
 		return nil, nil, err
 	}
 	if len(started) == 0 {
-		if err := startTeardownTx(ctx, tx, id, hostName, reason, now); err != nil {
+		if err := r.beginTeardownTx(ctx, tx, id, hostName, reason, now); err != nil {
 			return nil, nil, err
 		}
 		return nil, nil, nil

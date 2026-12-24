@@ -68,8 +68,9 @@ What is in it, matching the primary agent host:
   swapping those files.
 - The PDW agent-sessions uploader, as on the primary agent host
   (`personal-data-warehouse-agent-sessions-upload.service`, a user unit running `pdw ingest
-  agent-sessions --watch 300s`). Its env file, `/run/devbox-secrets/pdw-ingest.env`, arrives at
-  boot; until then the unit is skipped, and its `.path` unit starts it when the file appears.
+  agent-sessions --watch 300s`). Its env file, `/run/devbox-secrets/pdw-ingest.env`, comes with the
+  box's first lease sync when the server has an upload key; until then the unit is skipped, and its
+  `.path` unit starts it when the file appears (Session uploads, below).
 - Tailscale, Go, Node, Bun, uv, gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
   `codex` and `paseo` (npm), all at the primary agent host's versions. `agy` and `pdw` have no public pinned
   download, so the build copies them from its own `PATH` (or `DEVBOX_AGY`/`DEVBOX_PDW`) and
@@ -320,6 +321,27 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   the README's Subscription broker). Its agents reach PDW (`DEVBOXES_PDW_URL`, else `PDW_URL`)
   directly: the agent proxy refuses any host that is not a provider's. Placement does not count on
   this token: work that needs PDW still stays off boxes.
+- **Session uploads.** With `DEVBOXES_PDW_INGEST_SECRET` (PDW's upload-only signing key) and
+  `DEVBOXES_PDW_INGEST_ACCOUNT` (the account the uploads are filed under; `pdw ingest
+  agent-sessions` refuses to run without one) set on the server, each box sends its agents' Claude
+  Code, Codex, pi and Antigravity sessions to PDW (`DEVBOXES_PDW_URL`, else `PDW_URL`) as they are
+  written. The lease sync gives the key to active burst devboxes only, never to a long-lived host,
+  and the host client writes it RAM-only as `pdw-ingest.env` (`PDW_API_URL`, `PDW_INGEST_SECRET` and
+  `AGENT_SESSIONS_ACCOUNT`), which starts the uploader unit. The server refuses to start on a key
+  shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ADMIN_TOKEN`,
+  `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes upload nothing.
+  The teardown of a box that was ever ready, for whatever reason, sends the last sessions before
+  anything is revoked: once its runs have ended or been evacuated and their agents stopped, the
+  reconciler queues `devbox_upload_sessions`, and the host client stops the uploader and runs `pdw
+  ingest agent-sessions --mode incremental` once (at most 90 s). The box stays `draining` with its
+  leases until the answer, for at most 2 minutes (or half the wipe budget, if shorter) and never past
+  `hard_expires_at`; if the upload fails, hangs or never starts, the box is wiped all the same. How it
+  went is a line in
+  `devbox_instance_events`: `last session upload: sent (12 new lines)`, `failed (...)`, `timed out`
+  or `skipped (...)`. While a box is ready, each lease sync reports whether the uploader runs and
+  when it last finished a pass (`devbox_instances.pdw_upload_running`, `pdw_upload_last_pass_at`);
+  one that is not running, or has finished no pass for 15 minutes, shows in `pdw_upload_problem` and
+  in the box's history, and the box stays ready.
 - **SSH trust material.** `devbox-install` reports the box's Ed25519 host public key and SHA256
   fingerprint, which Intelligence stores on `devbox_instances` and distributes to enrolled fleet
   hosts over their stream (written to `~/.config/intelligence/devbox_known_hosts` and a managed

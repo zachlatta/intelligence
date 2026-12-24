@@ -100,6 +100,9 @@ const (
 	// DevboxPushBranchKind commits any uncommitted work and pushes a run's worktree branch to
 	// origin before an expiring devbox is wiped. Only devbox teardown queues it.
 	DevboxPushBranchKind = "devbox_push_branch"
+	// DevboxUploadSessionsKind: a devbox stops its PDW uploader and sends its agents' last session
+	// lines before it is wiped (sessionupload.go). Only devbox teardown queues it.
+	DevboxUploadSessionsKind = "devbox_upload_sessions"
 )
 
 // DevboxPushBranchArgs identifies a workflow run's worktree and branch to push before teardown.
@@ -256,6 +259,8 @@ type CommandResult struct {
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
 	Gate                 *BotGateResult      `json:"gate,omitempty"`            // bot_gate_run: the gate's verdict (bots.go)
 	StopRun              *StopRunResult      `json:"stopRun,omitempty"`         // stop_run_agents: what it stopped and left alone
+
+	SessionUpload *SessionUploadResult `json:"sessionUpload,omitempty"` // devbox_upload_sessions: how the last upload ended
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -416,6 +421,9 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 	case DevboxHeaderWipeKind:
 		var a HeaderWipeArgs
 		return a, decode(&a)
+	case DevboxUploadSessionsKind:
+		var a UploadSessionsArgs
+		return a, decode(&a)
 	case DevboxSyncSSHKind:
 		var a DevboxSyncSSHArgs
 		if err := decode(&a); err != nil {
@@ -504,6 +512,13 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if _, ok := parsed.(HeaderWipeArgs); ok {
 		return CommandResult{}, w.headerWipe(ctx)
+	}
+	if _, ok := parsed.(UploadSessionsArgs); ok {
+		if w.SessionUploader == nil {
+			return CommandResult{}, errors.New("this host is not a devbox (HOST_DEVBOX_WIPE is not on)")
+		}
+		res := w.SessionUploader.Final(ctx)
+		return CommandResult{SessionUpload: &res}, nil
 	}
 	if a, ok := parsed.(DevboxSyncSSHArgs); ok {
 		return w.devboxSyncSSH(a)

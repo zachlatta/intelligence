@@ -1,4 +1,4 @@
-# Starts the uploader when provisioning writes its env file into RAM.
+# Starts the uploader when the host client's lease sync writes its env file into RAM.
 [Unit]
 Description=Start the PDW agent-sessions uploader once its env file arrives
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -632,6 +633,15 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if c.DevboxReconciler == nil || c.DevboxDetector == nil {
 		t.Fatalf("expected Reconciler and Detector, got rec=%v det=%v", c.DevboxReconciler, c.DevboxDetector)
 	}
+	if c.DevboxReconciler.SessionUploads {
+		t.Fatal("last session uploads are on with no upload key")
+	}
+	ingest := maps.Clone(full)
+	maps.Copy(ingest, map[string]string{"DEVBOXES_PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_INGEST_ACCOUNT": "person@example.com",
+		"DEVBOXES_PDW_INGEST_SECRET": "test-ingest-key-aaaaaaaaaaaaaaaaaaaaa"})
+	if c, err := serverConfig(env(ingest)); err != nil || !c.DevboxReconciler.SessionUploads {
+		t.Fatalf("last session uploads are off with an upload key: %v", err)
+	}
 	// the image catalog: the provider installs its active image; nobody may publish by default
 	if robot.ActiveImage == nil || c.DevboxReconciler.Images == nil || c.DevboxReconciler.Images.MayPublish("host-1") {
 		t.Fatalf("image catalog not wired: ActiveImage %v, Images %+v", robot.ActiveImage != nil, c.DevboxReconciler.Images)
@@ -918,5 +928,33 @@ func TestServerConfigParsesRuntimeImagePublishers(t *testing.T) {
 	}
 	if !slices.Equal(c.RuntimeImagePublishers, []string{"builder-1", "builder-2"}) {
 		t.Errorf("RuntimeImagePublishers = %v", c.RuntimeImagePublishers)
+	}
+}
+
+// The upload-only PDW key is off by default, turns on the reconciler's last upload with it, and a
+// server refuses to start on one that is too short or is another PDW token it holds.
+func TestServerConfigReadsDevboxPDWIngest(t *testing.T) {
+	const key = "test-ingest-key-aaaaaaaaaaaaaaaaaaaaa"
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
+	c, err := serverConfig(env(base))
+	if err != nil || c.DevboxPDWIngest != nil {
+		t.Fatalf("unset: %v %v", c.DevboxPDWIngest, err)
+	}
+	base["DEVBOXES_PDW_URL"] = "https://pdw.example.com"
+	base["DEVBOXES_PDW_INGEST_ACCOUNT"] = "person@example.com"
+	base["DEVBOXES_PDW_INGEST_SECRET"] = key
+	if c, err = serverConfig(env(base)); err != nil || c.DevboxPDWIngest == nil || c.DevboxPDWIngest.Secret != key {
+		t.Fatalf("set: %v %v", c.DevboxPDWIngest, err)
+	}
+	for name, set := range map[string][2]string{
+		"short":           {"DEVBOXES_PDW_INGEST_SECRET", "short"},
+		"the admin token": {"DEVBOXES_PDW_ADMIN_TOKEN", key},
+	} {
+		m := maps.Clone(base)
+		m[set[0]] = set[1]
+		m["INTELLIGENCE_SECRETS_KEY"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		if _, err := serverConfig(env(m)); err == nil || strings.Contains(err.Error(), key) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

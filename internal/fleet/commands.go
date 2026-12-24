@@ -95,7 +95,8 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 		case hostclient.StopRunAgentsKind:
 			// ends processes, on the word of whoever names the run's agents: only the engine does
 			return &BadCommandError{errors.New("stop_run_agents is queued only when a workflow run ends")}
-		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxPushBranchKind:
+		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxPushBranchKind,
+			hostclient.DevboxUploadSessionsKind:
 			return &BadCommandError{fmt.Errorf("%s is queued only by devbox management", kind)}
 		}
 		if a, ok := parsed.(hostclient.AgentArgs); ok {

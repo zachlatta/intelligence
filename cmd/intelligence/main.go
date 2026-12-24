@@ -239,6 +239,9 @@ type serverSettings struct {
 	// DEVBOXES_PDW_ADMIN_TOKEN (with PDW_URL or DEVBOXES_PDW_URL, and INTELLIGENCE_SECRETS_KEY)
 	// gives each host the broker leases to with PDW access an ephemeral PDW token (pdwtokens).
 	DevboxPDW *pdwtokens.Config
+	// DEVBOXES_PDW_INGEST_SECRET and DEVBOXES_PDW_INGEST_ACCOUNT (with PDW_URL or DEVBOXES_PDW_URL)
+	// let each burst devbox upload its agent sessions to PDW, and nothing else (pdwtokens.ParseIngest).
+	DevboxPDWIngest *devboxsecrets.PDWIngest
 	// INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS (V2): a gateway token's token cap when none is asked
 	// for and its workflow has no baseline yet; unset: runcreds.DefaultCapTokens.
 	GatewayDefaultCapTokens int64
@@ -380,6 +383,12 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	}
 	if c.DevboxPDW != nil && c.SecretBox == nil {
 		return c, errors.New("DEVBOXES_PDW_ADMIN_TOKEN needs INTELLIGENCE_SECRETS_KEY to seal the tokens it mints")
+	}
+	if c.DevboxPDWIngest, err = pdwtokens.ParseIngest(getenv); err != nil {
+		return c, err
+	}
+	if c.DevboxReconciler != nil {
+		c.DevboxReconciler.SessionUploads = c.DevboxPDWIngest != nil
 	}
 	c.DevboxGitToken = strings.TrimSpace(getenv("DEVBOXES_GITHUB_TOKEN"))
 	c.DevboxGitUserName = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_NAME"))
@@ -687,7 +696,7 @@ func serve(ctx context.Context) error {
 			WorkflowContainerRuntime: c.WorkflowContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
-			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,
+			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,
 			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
 			RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket),
 			SecretRequests: secretRequests(c.BrokerSocket)}),
@@ -1057,9 +1066,12 @@ func runHost(ctx context.Context) error {
 		dir := devboxsecrets.Dir{Path: path, RequireRAM: runtime.GOOS == "linux", Home: home}
 		meters.BrokerDir = dir.Path
 		b.SwitchLogin = hostclient.SwitchWithLeases(dir, b.SwitchLogin)
+		if c.DevboxWipe { // the devbox image's PDW agent-sessions uploader (sessionupload.go)
+			b.Watcher.SessionUploader = &hostclient.SessionUploader{Home: home, EnvFile: dir.PDWIngestPath()}
+		}
 		b.Leases = &hostclient.LeaseSync{
 			Dir:         dir,
-			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys),
+			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys, b.Watcher.SessionUploader.Status),
 			GitHome:     home,
 			PDWHome:     home, // an ephemeral PDW token signs in ~/.config/pdw (pdwtokens)
 		}

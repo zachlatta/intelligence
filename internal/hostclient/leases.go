@@ -23,6 +23,8 @@ type LeaseBundle struct {
 	Leases []devboxsecrets.Lease         `json:"leases"`
 	Git    *devboxsecrets.GitCredentials `json:"git,omitempty"`
 	PDW    *devboxsecrets.PDWCredentials `json:"pdw,omitempty"`
+	// PDWIngest is a burst devbox's upload-only PDW key, for its agent-sessions uploader.
+	PDWIngest *devboxsecrets.PDWIngest `json:"pdwIngest,omitempty"`
 }
 
 // LeaseSync keeps a devbox's leased subscription credentials (internal/subbroker) current in its
@@ -64,7 +66,7 @@ func (s *LeaseSync) SyncOnce(ctx context.Context) error {
 		return err
 	}
 	prevAgy := readAntigravityLeaseFiles(s.Dir.Path)
-	changed, err := s.Dir.ApplyBundle(bundle.Leases, bundle.Git, bundle.PDW, time.Now())
+	changed, err := s.Dir.ApplyBundle(bundle.Leases, bundle.Git, bundle.PDW, bundle.PDWIngest, time.Now())
 	if err != nil {
 		return err
 	}
@@ -155,15 +157,16 @@ func (s *LeaseSync) Run(ctx context.Context) {
 
 // FetchLeases asks the server for this host's leases (POST /api/broker/leases/sync) with its key.
 func FetchLeases(client *http.Client, server string, keys *Keys) func(context.Context) ([]devboxsecrets.Lease, error) {
-	fetch := FetchLeaseBundle(client, server, keys)
+	fetch := FetchLeaseBundle(client, server, keys, nil)
 	return func(ctx context.Context) ([]devboxsecrets.Lease, error) {
 		b, err := fetch(ctx)
 		return b.Leases, err
 	}
 }
 
-// FetchLeaseBundle asks the server for this host's leases and optional devbox Git credentials.
-func FetchLeaseBundle(client *http.Client, server string, keys *Keys) func(context.Context) (LeaseBundle, error) {
+// FetchLeaseBundle asks the server for this host's leases and a devbox's optional Git and PDW
+// credentials. uploader, if set, says how a devbox's session uploader is doing, sent along.
+func FetchLeaseBundle(client *http.Client, server string, keys *Keys, uploader func(context.Context) *SessionUploaderStatus) func(context.Context) (LeaseBundle, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -173,7 +176,17 @@ func FetchLeaseBundle(client *http.Client, server string, keys *Keys) func(conte
 		if err != nil {
 			return LeaseBundle{}, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/api/broker/leases/sync", bytes.NewReader([]byte("{}")))
+		var ask struct {
+			SessionUploader *SessionUploaderStatus `json:"sessionUploader,omitempty"`
+		}
+		if uploader != nil {
+			ask.SessionUploader = uploader(ctx)
+		}
+		askBody, err := json.Marshal(ask)
+		if err != nil {
+			return LeaseBundle{}, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/api/broker/leases/sync", bytes.NewReader(askBody))
 		if err != nil {
 			return LeaseBundle{}, err
 		}
@@ -192,11 +205,12 @@ func FetchLeaseBundle(client *http.Client, server string, keys *Keys) func(conte
 			Leases *[]devboxsecrets.Lease        `json:"leases"`
 			Git    *devboxsecrets.GitCredentials `json:"git,omitempty"`
 			PDW    *devboxsecrets.PDWCredentials `json:"pdw,omitempty"`
+			Ingest *devboxsecrets.PDWIngest      `json:"pdwIngest,omitempty"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil || out.Leases == nil {
 			return LeaseBundle{}, fmt.Errorf("lease sync: unreadable answer")
 		}
-		return LeaseBundle{Leases: *out.Leases, Git: out.Git, PDW: out.PDW}, nil
+		return LeaseBundle{Leases: *out.Leases, Git: out.Git, PDW: out.PDW, PDWIngest: out.Ingest}, nil
 	}
 }
 

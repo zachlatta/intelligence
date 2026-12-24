@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
@@ -60,9 +62,11 @@ func (a *app) enrollBrokerLogin(acct accounts.Account, host string) http.Handler
 
 // syncBrokerLeases: POST /api/broker/leases/sync {}, with a host's key: {"leases": [...]}, each
 // live lease of that host with its credential file (access token, no refresh token); "git", an
-// active devbox's GitHub credentials; and "pdw", its ephemeral PDW token when the broker gives it
-// PDW access (internal/pdwtokens). A PDW failure is logged and leaves "pdw" out, never failing the
-// sync: the host keeps the token it holds until that ends.
+// active devbox's GitHub credentials; "pdwIngest", the upload-only PDW key of an active devbox's
+// agent-sessions uploader; and "pdw", its ephemeral PDW token when the broker gives it PDW access
+// (internal/pdwtokens). A PDW failure is logged and leaves "pdw" out, never failing the sync: the
+// host keeps the token it holds until that ends. A devbox may say how its uploader is doing:
+// {"sessionUploader": {"running", "lastPassAt"}}, kept on its devbox_instances row.
 func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	acct, host, ok := a.hostCaller(w, r)
@@ -78,7 +82,7 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 		ls = []subbroker.Lease{}
 	}
 	resp := map[string]any{"leases": ls}
-	if a.cfg.DevboxGitToken != "" {
+	if a.cfg.DevboxGitToken != "" || a.cfg.DevboxPDWIngest != nil {
 		var isActiveDevbox bool
 		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT EXISTS(
 			SELECT 1 FROM devbox_instances d
@@ -86,7 +90,14 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 			WHERE d.account_id = $1 AND d.host_name = $2
 			  AND h.ephemeral
 			  AND d.state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')
-		)`, acct.ID, host).Scan(&isActiveDevbox); err == nil && isActiveDevbox {
+		)`, acct.ID, host).Scan(&isActiveDevbox); err != nil {
+			isActiveDevbox = false
+		}
+		if isActiveDevbox && a.cfg.DevboxPDWIngest != nil {
+			resp["pdwIngest"] = a.cfg.DevboxPDWIngest
+			a.keepUploaderStatus(w, r, acct.ID, host)
+		}
+		if isActiveDevbox && a.cfg.DevboxGitToken != "" {
 			resp["git"] = devboxsecrets.GitCredentials{
 				Token:     a.cfg.DevboxGitToken,
 				Host:      "github.com",
@@ -104,6 +115,30 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, resp)
+}
+
+// keepUploaderStatus records what a devbox's lease sync says of its session uploader, which the
+// devbox reconciler watches. A sync that says nothing, or nothing readable, changes nothing.
+func (a *app) keepUploaderStatus(w http.ResponseWriter, r *http.Request, account int64, host string) {
+	var req struct {
+		SessionUploader *hostclient.SessionUploaderStatus `json:"sessionUploader"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req) != nil || req.SessionUploader == nil {
+		return
+	}
+	var last *time.Time
+	if at := req.SessionUploader.LastPassAt; !at.IsZero() {
+		if now := a.cfg.Now(); at.After(now) { // the box's clock is ahead
+			at = now
+		}
+		last = &at
+	}
+	if _, err := a.cfg.DB.Exec(r.Context(), `UPDATE devbox_instances
+		SET pdw_upload_running = $3, pdw_upload_last_pass_at = greatest(pdw_upload_last_pass_at, $4)
+		WHERE account_id = $1 AND host_name = $2 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed')`,
+		account, host, req.SessionUploader.Running, last); err != nil {
+		log.Printf("devbox session uploads: %s: %v", host, err)
+	}
 }
 
 // issueBrokerLeases: POST /api/broker/leases {"host", "hours"} (default 8, at most 24), signed in:

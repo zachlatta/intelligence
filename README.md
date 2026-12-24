@@ -474,6 +474,8 @@ The hierarchy is hosts > workspaces > agents:
   request per run.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
+  `final_upload_started_at` and, of its PDW session uploader, `pdw_upload_running`,
+  `pdw_upload_last_pass_at` and `pdw_upload_problem` (`deploy/devbox/README.md`, Session uploads),
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
   `reboot`, `unlock` or `connect`; and what a restarted server resumes provisioning from:
   `spec_json`, `provider_order_id` and the lease `create_token`/`create_lease_until`, with
@@ -600,7 +602,9 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   five minutes later; when PDW cannot mint, the host keeps the one it holds. Teardown (with the
   leases) or leaving the broker revokes it here at once and in PDW within a minute; a box that dies
   without a teardown holds a token that ends on its own. Each devbox's agents reach PDW directly,
-  not through the agent proxy (Ephemeral devboxes, below).
+  not through the agent proxy (Ephemeral devboxes, below). This token cannot sign session uploads:
+  with `DEVBOXES_PDW_INGEST_SECRET`, burst devboxes, and no other host, also get an upload-only key
+  in the same sync, as `pdw-ingest.env` (`deploy/devbox/README.md`, Session uploads).
 
 ### Run credentials (V2)
 
@@ -8439,8 +8443,10 @@ origin (another site's request is refused with 403), and those with a body must 
   credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. An
   active devbox also gets `"git"` (its GitHub credentials), and a host with PDW access `"pdw"`:
   `{"baseUrl", "clientName", "token", "tokenId", "expiresAt"}`, its ephemeral PDW token (PDW
-  access, above; a PDW failure leaves it out and is logged, never failing the sync). 503 without
-  `INTELLIGENCE_SECRETS_KEY`.
+  access, above; a PDW failure leaves it out and is logged, never failing the sync). With
+  `DEVBOXES_PDW_INGEST_SECRET`, an active devbox also gets `"pdwIngest"`: `{"baseUrl", "secret",
+  "account"}`, its upload-only key, and may send `{"sessionUploader": {"running", "lastPassAt"}}`
+  instead of `{}`, kept on its `devbox_instances` row. 503 without `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
@@ -8974,7 +8980,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly, as does PDW's host
   (`DEVBOXES_PDW_URL`, else `PDW_URL`) on its own. With `DEVBOXES_PDW_ADMIN_TOKEN` (a PDW secret
   that may mint and revoke tokens; it needs `INTELLIGENCE_SECRETS_KEY`) each box's `pdw` is signed
-  in with its own ephemeral token (Subscription broker's PDW access, above). Every box of an account also presents
+  in with its own ephemeral token (Subscription broker's PDW access, above). With
+  `DEVBOXES_PDW_INGEST_SECRET` and `DEVBOXES_PDW_INGEST_ACCOUNT` each box sends its agent sessions to
+  PDW while it lives, and the last of them before its disk is wiped. Every box of an account also presents
   one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;

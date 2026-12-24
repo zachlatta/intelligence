@@ -3,6 +3,7 @@ package devboxsecrets
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -451,7 +452,7 @@ func TestApplyBundleWritesAndWipesGitCredentials(t *testing.T) {
 	leases := []Lease{{Provider: "claude", Login: "a@example.com", Slot: 1, Active: true, File: []byte(`{"t":"1"}`)}}
 	git := &GitCredentials{Token: "tok_example_value", Host: "example.com", Username: "x-access-token"}
 
-	changed, err := d.ApplyBundle(leases, git, nil, time.Now())
+	changed, err := d.ApplyBundle(leases, git, nil, nil, time.Now())
 	if err != nil || !changed {
 		t.Fatalf("ApplyBundle = %v, %v; want true, nil", changed, err)
 	}
@@ -463,12 +464,12 @@ func TestApplyBundleWritesAndWipesGitCredentials(t *testing.T) {
 		t.Fatalf("git-credentials = %q, want %q", got, want)
 	}
 	// Re-applying identical state reports no change.
-	changed, err = d.ApplyBundle(leases, git, nil, time.Now())
+	changed, err = d.ApplyBundle(leases, git, nil, nil, time.Now())
 	if err != nil || changed {
 		t.Fatalf("second ApplyBundle = %v, %v; want false, nil", changed, err)
 	}
 	// Dropping git credentials wipes the file while keeping provider leases.
-	changed, err = d.ApplyBundle(leases, nil, nil, time.Now())
+	changed, err = d.ApplyBundle(leases, nil, nil, nil, time.Now())
 	if err != nil || !changed {
 		t.Fatalf("ApplyBundle(nil) = %v, %v; want true, nil", changed, err)
 	}
@@ -504,7 +505,7 @@ func TestApplyBundleWritesAndWipesPDWConfig(t *testing.T) {
 	d := Dir{Path: t.TempDir()}
 	exp := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
 	pdw := &PDWCredentials{BaseURL: "https://pdw.example.com", ClientName: "devbox-1", Token: "pdw_tok_secret", TokenID: "tok", ExpiresAt: exp}
-	changed, err := d.ApplyBundle(nil, nil, pdw, time.Now())
+	changed, err := d.ApplyBundle(nil, nil, pdw, nil, time.Now())
 	if err != nil || !changed {
 		t.Fatalf("ApplyBundle = %v, %v", changed, err)
 	}
@@ -523,13 +524,93 @@ func TestApplyBundleWritesAndWipesPDWConfig(t *testing.T) {
 	if st, err := os.Stat(d.PDWConfigPath()); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v %v", st.Mode(), err)
 	}
-	if changed, err := d.ApplyBundle(nil, nil, pdw, time.Now()); err != nil || changed {
+	if changed, err := d.ApplyBundle(nil, nil, pdw, nil, time.Now()); err != nil || changed {
 		t.Fatalf("same token again = %v, %v; want no change", changed, err)
 	}
-	if changed, err := d.ApplyBundle(nil, nil, nil, time.Now()); err != nil || !changed {
+	if changed, err := d.ApplyBundle(nil, nil, nil, nil, time.Now()); err != nil || !changed {
 		t.Fatalf("no token = %v, %v", changed, err)
 	}
 	if _, err := os.Lstat(d.PDWConfigPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pdw config kept after the server stopped sending it: %v", err)
+	}
+}
+
+// The upload-only PDW key is kept as the uploader unit's env file in RAM: written 0600 with nothing
+// else leased, never with a PDW bearer token, and wiped when the server stops sending it.
+func TestApplyBundleWritesAndWipesPDWIngestEnv(t *testing.T) {
+	t.Parallel()
+	d := Dir{Path: t.TempDir()}
+	ingest := &PDWIngest{BaseURL: "https://pdw.example.com", Secret: "test-ingest-key-aaaaaaaaaaaaaaaaaaaaa", Account: "person@example.com"}
+	if changed, err := d.ApplyBundle(nil, nil, nil, ingest, time.Now()); err != nil || !changed {
+		t.Fatalf("ApplyBundle = %v, %v", changed, err)
+	}
+	want := "PDW_API_URL=https://pdw.example.com\nPDW_INGEST_SECRET=test-ingest-key-aaaaaaaaaaaaaaaaaaaaa\nAGENT_SESSIONS_ACCOUNT=person@example.com\n"
+	if got := read(t, d.PDWIngestPath()); got != want || strings.Contains(got, "PDW_SECRET_TOKEN") {
+		t.Fatalf("pdw-ingest.env = %q, want %q", got, want)
+	}
+	if filepath.Base(d.PDWIngestPath()) != "pdw-ingest.env" {
+		t.Fatalf("the image's uploader unit does not read %s", d.PDWIngestPath())
+	}
+	if st, err := os.Stat(d.PDWIngestPath()); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", st.Mode(), err)
+	}
+	if changed, err := d.ApplyBundle(nil, nil, nil, ingest, time.Now()); err != nil || changed {
+		t.Fatalf("same key again = %v, %v; want no change", changed, err)
+	}
+	if s := fmt.Sprintf("%v %+v %s", ingest, *ingest, ingest); strings.Contains(s, ingest.Secret) {
+		t.Fatalf("printing the key shows it: %s", s)
+	}
+	// a value that would add a line of its own to the file is not written
+	bad := *ingest
+	bad.Account = "person@example.com\nPDW_SECRET_TOKEN=x"
+	if _, err := d.ApplyBundle(leases("claude"), nil, nil, &bad, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(d.PDWIngestPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a multi-line value was written: %v", err)
+	}
+	for _, rest := range [][]Lease{leases("claude"), nil} { // with leases still held, and at teardown with none
+		if _, err := d.ApplyBundle(leases("claude"), nil, nil, ingest, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := d.ApplyBundle(rest, nil, nil, nil, time.Now()); err != nil || !changed {
+			t.Fatalf("no key = %v, %v", changed, err)
+		}
+		if _, err := os.Lstat(d.PDWIngestPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pdw-ingest.env kept after the server stopped sending it: %v", err)
+		}
+	}
+}
+
+// A fresh devbox has no Codex sessions or Antigravity brain yet. The transcripts an agent on a
+// leased login writes must still land in the user's own directories, where the PDW uploader reads
+// them, and not in the lease's RAM directory, which is wiped with it.
+func TestLoginDirsShareTranscriptsOnAFreshBox(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	for _, dir := range []string{".codex", ".gemini/antigravity-cli"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := Dir{Path: t.TempDir(), Home: home}
+	if _, err := d.Apply([]Lease{
+		{Provider: "codex", Login: "a@example.com", File: []byte(`{"tokens":{"access_token":"c1"}}`)},
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"token":{"access_token":"g1"}}`)},
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for in, shared := range map[string]string{
+		"codex/a@example.com/sessions":          ".codex/sessions",
+		"codex/a@example.com/archived_sessions": ".codex/archived_sessions",
+		filepath.Join("agy", "a@example.com", "home", ".gemini", "antigravity-cli", "brain"): ".gemini/antigravity-cli/brain",
+	} {
+		if err := os.WriteFile(filepath.Join(d.Path, in, "t.jsonl"), []byte("line"), 0o600); err != nil {
+			t.Errorf("%s: %v", in, err)
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(home, shared, "t.jsonl")); err != nil || string(b) != "line" {
+			t.Errorf("a transcript written in %s is not in ~/%s: %v", in, shared, err)
+		}
 	}
 }
