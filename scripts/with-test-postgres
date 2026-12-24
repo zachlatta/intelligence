@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Run a command with TEST_DATABASE_URL pointing at a local Postgres 18 in Docker.
 #   scripts/with-test-postgres go test -race ./...
+#   scripts/with-test-postgres --package go test -race ./internal/whatsnew
+#
+# It takes this host's test capacity first (scripts/with-test-capacity): a full suite's, or with
+# --package one package's.
 #
 # By default, reuses a warm tmpfs-backed container (intelligence-test-pg-warm on 127.0.0.1:15432)
 # so repeated runs skip Postgres startup and share pre-migrated dbtest slots.
@@ -22,8 +26,13 @@
 # Set INTELLIGENCE_TEST_PG_RESET=1 to force recreating the warm container.
 # Logins still use SCRAM-SHA-256 with real passwords, but with one hash iteration instead of 4096.
 set -euo pipefail
+package=""
+if [ "${1:-}" = --package ]; then
+  package=--package
+  shift
+fi
 if [ "${INTELLIGENCE_TEST_CAPACITY_HELD:-}" != 1 ]; then
-  exec scripts/with-test-capacity "$0" "$@"
+  exec scripts/with-test-capacity $package "$0" "$@"
 fi
 
 # container_addr prints container $1's bridge address, if the host can reach Postgres there.

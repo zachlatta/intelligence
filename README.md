@@ -483,6 +483,10 @@ The hierarchy is hosts > workspaces > agents:
 - Approved changes and holds: `signoff_changes` (what each sign-off ask showed, its approval and its
   hold), `land_checks` (each commit about to land against the approved change) and the view
   `land_approvals` (the approval each run lands on).
+- Who is next to land: `landing_places` (the run of each repository whose full test suite goes first
+  on its host, since when, when the place runs out, and why it ended: at most one unreleased row per
+  repository) and the view `landing_place_directories` (the checkouts of the runs that hold one now,
+  which the test command reads: Test capacity).
 - The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
   to land a commit: the lease's repository key, the step, the commit and the run's newest attested
   commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
@@ -8952,32 +8956,63 @@ that still holds the files; the server cannot recover them from a path alone.
 
 ## Test capacity
 
-`make test` holds one of two host-wide leases for its entire suite, including `go vet`, `make lint`,
-and Postgres (`scripts/with-test-postgres`). Direct `scripts/with-test-postgres` calls use the same
-lease; nested calls share it. To run a full suite against an existing test database, use `make test`
-with `TEST_DATABASE_URL` set, or `scripts/with-test-capacity go test -race -timeout=30m ./...`.
-Reviewers use these leased entry points too. The entire web package is heavy; run
-`scripts/with-test-capacity go test -race -timeout=30m ./internal/web` for it.
-To run one package's tests with race detection against the shared warm Postgres (or a one-shot
-container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), use `make test-pkg PKG=./internal/whatsnew`.
-This also holds a host-wide lease.
-Narrow tests with `-run` can run directly during iteration. `make test` bounds concurrency and Go
-heap (`GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12`) so two concurrent leases stay within a safe
-memory envelope, and sets a 30-minute package timeout so a slow shared host does not hit Go's
-ten-minute default.
+One full test suite runs at a time on a host, and the run that is next to land goes first.
+`make test`, `make test-full` and `make test-docker` take the lock themselves
+(`scripts/with-test-capacity`, `internal/testcapacity`), for the whole suite, `go vet`, `make lint`
+and Postgres included, so nobody has to remember a `flock` and nobody should add one.
 
-`scripts/with-test-capacity` uses standard-library Go advisory file locks in `/var/lock`, shared
-across users and worktrees. Existing files open without `O_CREATE`, so Linux
-`protected_regular` does not reject another user's lease in the shared sticky directory.
-Missing files use exclusive creation and readable permissions. It prints **waiting for test capacity (2 host-wide slots)** while
-blocked, then **test capacity acquired**. These messages are visible in terminal output and
-agent transcripts. The wrapper and suite inherit the lock descriptor; exiting or crashing releases
-it when the last holder exits. It never evicts another suite. Lock files must not be deleted while
-suites run. These local process leases are independent of workflow admission and application state.
-They supplement the existing CPU, memory and load admission limits; they do not alter those
-thresholds, FIFO reservations or startup retry limits, and do not start an admission-waiting run.
-Test subprocesses inherit the agent environment, so normal host resource reports still charge
-their work to that agent and admission continues to observe that load.
+- **What takes the full-suite lock.** Everything run through `scripts/with-test-capacity <command>`
+  or `scripts/with-test-postgres <command>`, unless it says `--package`. A suite run against an
+  existing database (`TEST_DATABASE_URL`) and a custom one
+  (`scripts/with-test-capacity go test -race -timeout=30m ./...`) take it the same way.
+- **What shares the two lighter slots.** One package's tests: `make test-pkg PKG=./internal/web`
+  (against the shared warm Postgres, or a one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`),
+  `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`. They are short and use
+  a fraction of a suite's memory, and holding them behind a full suite would stop everybody's work
+  for its length. A command that names every package (`./...`) is a full suite whatever it says. A running
+  suite takes one of the two slots, so a host runs one suite and one package, or two packages, never
+  three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB -p
+  6 -parallel 12`) for two at once. A suite that has the lock and lacks a slot gets the next one,
+  ahead of the packages in line. Narrow tests with `-run` can run directly.
+- **The line.** Suites go in the order they came. While one waits it prints who runs now, who is ahead
+  and why, again whenever that changes; `make test-line` (`scripts/with-test-capacity --status`)
+  prints the line at any time. Each command keeps a ticket in the lock directory, locked for as long as it lives, so a dead one's
+  counts for nothing. It never stops a suite that runs.
+- **The landing run goes first.** Its suite runs before every waiting one, and again when it failed
+  and runs again: it keeps its place, not the lock, so an idle host never waits for it. Which run is
+  landing comes from the server, not from the command: the server gives each repository's landing
+  place to one run (`landing_places`; `internal/workflow/landing_place.go`), one at its land step,
+  whose sign-off stands and is not held for another run, that runs and waits for nothing. Of
+  several, it is the one that most of the others say they wait on, then the one approved first. The
+  place is over when the run reports its push (`landed`), leaves the land step, is held, says it
+  waits on another run (`status --waiting-on <run id>`), fails, is canceled or finishes, or stalls;
+  and it runs out by itself 45 minutes after the run's last move or status report, so a landing run
+  that dies holds nobody up. The command reads `landing_place_directories` with `intelligence sql`
+  and puts first the suite that runs in the landing run's own checkout, which no other run's does.
+  It asks when several suites wait, every 10 seconds.
+- **Without the server** (no answer in 5 seconds, no `intelligence` command, an older server, CI)
+  suites run in the plain order they came, and the line says why. The last answer stands for 5
+  minutes, since a deploy restarts the server.
+- **The changeover.** Agents used to wrap suites by hand in `flock /tmp/<host>-full-suite.lock`. A
+  suite takes that lock too (`INTELLIGENCE_TEST_LEGACY_LOCK` names another, `off` none), so a
+  checkout without this command and one with it exclude each other. Inside such a wrapper the
+  command sees that the wrapper around it holds the old lock, by the descriptor it inherited or, on Linux,
+  by the lock's holder being its ancestor, and does not wait for itself; it says to leave the
+  wrapper out. A suite still wrapped by hand has its turn from the old lock, in that lock's order:
+  the landing run cannot pass it. An old checkout's `make test` with no wrapper takes only a slot, as before.
+
+The locks are standard-library Go advisory file locks (`flock`) in `/var/lock`, shared across users
+and worktrees: `intelligence-full-suite.lock` and the slots `intelligence-heavy-test-0.lock` and
+`-1.lock`. Existing files open without `O_CREATE`, so Linux `protected_regular` does not reject
+another user's lease in the shared sticky directory. Missing files use exclusive creation and
+readable permissions. The command prints **test capacity acquired** when it starts. The wrapper and
+its suite inherit the lock descriptors, so a killed wrapper frees the lock only when its test
+processes are gone. Lock files must not be deleted while suites run. These local process leases are
+independent of workflow admission and application state. They supplement the existing CPU, memory
+and load admission limits; they do not alter those thresholds, FIFO reservations or startup retry
+limits, and do not start an admission-waiting run. Test subprocesses inherit the agent environment,
+so normal host resource reports still charge their work to that agent and admission continues to
+observe that load.
 
 Every checkout must use this entry point to participate. Direct unwrapped `go test` calls and
 container builds with separate filesystems cannot share a host-local lock. For another operating
@@ -8985,8 +9020,8 @@ system or container, provision one shared, readable lock directory and set
 `INTELLIGENCE_TEST_CAPACITY_DIR` consistently for every runner, mounting it into containers if
 needed. The directory must already exist. Inside a V2 run container (`INTELLIGENCE_RUNNER_IO` set),
 whose root is read-only and whose own CPU and memory limits bound its suites, the leases default to
-the container's temp directory. `INTELLIGENCE_TEST_CAPACITY_HELD` is an internal marker
-for nested entry points; do not set it yourself.
+the container's temp directory, and there is no old lock. `INTELLIGENCE_TEST_CAPACITY_HELD` is an
+internal marker for nested entry points, which share the lease around them; do not set it yourself.
 
 ## Configuration
 

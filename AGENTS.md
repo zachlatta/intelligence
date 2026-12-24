@@ -8,14 +8,19 @@ Read `README.md` first.
 - `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with its golangci-lint and nilaway
   wall `make lint-go`, and `go test -race ./...` against the warm tmpfs Postgres container, or a
   one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`) passes before every commit. Use `make test-full` for an uncached `-count=1` run.
-- Builders and reviewers run heavy suites through the host-wide lease: use `make test` or
-  `make test-full`, including with `TEST_DATABASE_URL` set. For a custom full suite, use
-  `scripts/with-test-capacity go test -race -timeout=30m ./...`. The whole web package is also
-  heavy: run it through that wrapper. Narrow package tests with `-run` can run directly while
-  iterating. Do not bypass the lease with an unwrapped full `go test -race ./...`.
-- Run a single package against the shared warm Postgres (or ephemeral with
-  `INTELLIGENCE_TEST_PG_EPHEMERAL=1`) under the same lease with
-  `make test-pkg PKG=./internal/whatsnew`. Run `make test` before committing.
+- One full suite runs at a time on a host. `make test`, `make test-full` and `make test-docker` take
+  the host's full-suite lock themselves, with or without `TEST_DATABASE_URL`: never wrap them in a
+  `flock`, and never set `INTELLIGENCE_TEST_CAPACITY_HELD`. For a custom full suite, use
+  `scripts/with-test-capacity go test -race -timeout=30m ./...`. Do not run an unwrapped full
+  `go test -race ./...`.
+- The run that Intelligence says is next to land goes first; everyone else keeps the order they came
+  in. The waiting command prints who runs, who is ahead and why: report that, not a guess, and do not
+  stop and start it again, which loses your place. `make test-line` prints the line at any time.
+- One package's tests need only one of the host's two lighter slots: `make test-pkg
+  PKG=./internal/whatsnew` (the shared warm Postgres, or ephemeral with
+  `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), or `scripts/with-test-capacity --package go test ...`. The whole
+  web package is heavy: run it that way. Narrow package tests with `-run` can run directly while
+  iterating. Run `make test` before committing.
 - Run `make preflight` before you hand off (end a step, ask for review, push), and fix everything it
   reports: private strings in any outgoing commit, a missing What's New entry, a migration ordered
   before ones on `origin/main`, a stale `internal/web/dist`, a GNU-only option added to a shell
@@ -29,7 +34,7 @@ Read `README.md` first.
   Alpine, where `sha256sum`, `sed`, `grep`, `tar`, `find` and the rest are BusyBox's, not GNU's, so
   a test can pass `make test` and still fail there, and then nothing deploys. CI runs that stage
   too. Reproduce it locally with `docker build --target test .`; builders and reviewers run it as
-  `make test-docker`, the same build under the host-wide lease. Do so when you change a shell
+  `make test-docker`, the same build under the host's full-suite lock. Do so when you change a shell
   script a test runs or a test that depends on the host's tools. In a script a test runs, use only options GNU and BusyBox both
   take (`make preflight` and `make lint` flag the others, with the portable form); end a line
   that only ever runs on a GNU host with `# gnu-only: <where it runs>`.

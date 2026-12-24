@@ -174,7 +174,7 @@ func stepRules(d Definition, i int, v Vars) string {
 	case baseCheckGate(d, i):
 		rules = "\n\n" + v.fill(BaseCheckRule)
 	case d.Steps[i].ID == LandStepID && !d.IsV2(): // a V2 run's land service reports its lands
-		rules = "\n\n" + v.fill(LandApprovalRule) + "\n\n" + v.fill(LandReportRule)
+		rules = "\n\n" + v.fill(LandApprovalRule) + "\n\n" + v.fill(LandReportRule) + "\n\n" + v.fill(LandingPlaceRule)
 	case d.Steps[i].Kind == KindSignoff:
 		rules = "\n\n" + v.fill(SignoffHoldRule)
 	}
