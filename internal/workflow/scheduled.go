@@ -65,6 +65,10 @@ func (e *Engine) StartScheduledRunTx(ctx context.Context, tx pgx.Tx, account int
 	if err != nil {
 		return "", err
 	}
+	// A V1 run is made with it (its place in the queue needs it); a V2 run gets it here.
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET schedule_id = $2 WHERE id = $1 AND account_id = $3 AND schedule_id IS NULL", id, sr.ScheduleID, account); err != nil {
+		return "", err
+	}
 	return id, nil
 }
 

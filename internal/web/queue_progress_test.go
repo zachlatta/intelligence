@@ -292,7 +292,7 @@ func TestQueueProgressUpgradeReestimatesFinders(t *testing.T) {
 	done := startRun(t, h, createWorkflow(t, h, workflow.Starting), "finished")
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET estimated_memory_bytes=4294967296;
 		UPDATE workflow_runs SET status='canceled', finished_at=now() WHERE id='`+done+`';
-		ALTER TABLE workflow_runs DROP COLUMN started_by_hand;
+		ALTER TABLE workflow_runs DROP COLUMN started_by_hand CASCADE; -- and the later views that read it
 		DELETE FROM schema_migrations WHERE version='0043_workflow_queue_progress'`); err != nil {
 		t.Fatal(err)
 	}
