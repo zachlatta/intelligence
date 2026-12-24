@@ -30,7 +30,8 @@ import (
 // The owner may then raise it to full access, the same as a V1 run's agents have on PDW's tools
 // API, with a second decision (full_access_at on the same grant, whose access stays read, so a
 // broker that predates it gives read). It covers the runs created from then on whose workflow names
-// no pdw or write, and never lifts an approval, a stricter grant or a workflow that names read.
+// no pdw or write and that the server recorded as admitted with write, and never lifts an approval,
+// what another grant decides or a workflow that names read.
 
 var (
 	// ErrStale: the account's PDW grants or policy changed since the owner reviewed them.
@@ -287,7 +288,7 @@ func name(e StandingException) string {
 	return e.PrincipalKind + " " + e.Principal
 }
 
-const standingFullScope = "full PDW access, the same as V1 runs, for every V2 workflow's runs created from now on that do not name read or none; PDW's own review still decides each mutation, and stricter grants keep deciding"
+const standingFullScope = "full PDW access, the same as V1 runs, for every V2 workflow's runs created from now on that do not name read or none; PDW's own review still decides each mutation, and other grants keep deciding for their runs"
 
 // EnableStandingFullPDW raises the account's standing read-only PDW to full access: the V2 runs
 // created from now on whose workflow does not name read or none reach every tool a V1 run's agents

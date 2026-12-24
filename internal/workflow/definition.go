@@ -474,6 +474,7 @@ type Vars struct {
 	OnDevbox                 bool         // the run is on a burst devbox, which has none of the account's logins
 	ResumeContext            string       // optional handoff context when resuming a run moved off a devbox
 	PDWAccess                string       // a V2 run's PDW access as its container was admitted (none, read or write); "" when not recorded
+	PDWAwaiting              bool         // the owner has yet to approve PDW for the run: PDWAccess is what it has once they do
 }
 
 func (v Vars) fill(s string) string {
@@ -627,7 +628,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"Preserve scratch needed by later steps. A worker reports back and ends its turn; the orchestrator owns reuse and archiving. " +
 		"After a successful ask, end your turn and wait for the reply message; do not poll or create a wakeup.\n\n" +
 		PublicRepoRule + "\n\n")
-	if r := pdwRule(d, v.PDWAccess); r != "" {
+	if r := pdwRule(d, v.PDWAccess, v.PDWAwaiting); r != "" {
 		b.WriteString(r + "\n\n")
 	}
 	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done, failed or canceled.\n\n")

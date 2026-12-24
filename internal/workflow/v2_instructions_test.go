@@ -193,6 +193,18 @@ func TestV2RunsGetPDWStartup(t *testing.T) {
 			if orch, _ := v2Prompts(t, d, v); strings.Count(orch, "PDW in this V2 run: its agents have "+want) != 1 || !strings.Contains(orch, startup) {
 				t.Errorf("a run that asked for %q and was admitted with %s is not told %q", asked, admitted, want)
 			}
+			// Waiting for the owner's approval, it is told it has none yet, then what it will have.
+			if admitted == PDWNone {
+				continue
+			}
+			v.PDWAwaiting = true
+			orch, _ := v2Prompts(t, d, v)
+			if strings.Contains(orch, "PDW in this V2 run: its agents have "+want) ||
+				strings.Count(orch, "PDW in this V2 run: its agents have no access yet: the owner has not approved PDW for this run") != 1 ||
+				strings.Count(orch, "Once they approve it, its agents have "+want) != 1 {
+				t.Errorf("a waiting run that asked for %q is not told it has none until approved, then %q", asked, want)
+			}
+			v.PDWAwaiting = false
 		}
 	}
 	v.PDWAccess = ""

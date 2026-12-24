@@ -58,10 +58,10 @@ func TestPDWStandingReadRoutes(t *testing.T) {
 	}
 	body := `{"confirm":true,"review_token":"` + token + `","transition_grant_ids":["` + grant + `"]}`
 
-	if rec := call(t, anon(h), http.MethodPost, path, body, map[string]string{"Authorization": "Bearer " + key}); rec.Code != http.StatusUnauthorized {
+	if rec := call(t, anon(h), http.MethodPost, path, body, map[string]string{"Authorization": "Bearer " + key}); rec.Code != http.StatusForbidden {
 		t.Fatalf("host key: %d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, anon(h), http.MethodPost, path, body, nil); rec.Code != http.StatusUnauthorized {
+	if rec := call(t, anon(h), http.MethodPost, path, body, sameOriginFetch); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("signed out: %d %s", rec.Code, rec.Body)
 	}
 	if rec := call(t, h, http.MethodPost, path, body, map[string]string{"Sec-Fetch-Site": "cross-site"}); rec.Code != http.StatusForbidden {
@@ -159,12 +159,16 @@ func TestPDWStandingFullRoutes(t *testing.T) {
 	otherCookie := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
 	refusals := func(method, body string, other int) {
 		t.Helper()
+		hostKey := http.StatusForbidden
+		if method == http.MethodDelete {
+			hostKey = http.StatusUnauthorized
+		}
 		for _, tc := range []struct {
 			name string
 			rec  *httptest.ResponseRecorder
 			want int
 		}{
-			{"host key", call(t, anon(h), method, path, body, map[string]string{"Authorization": "Bearer " + key}), http.StatusUnauthorized},
+			{"host key", call(t, anon(h), method, path, body, map[string]string{"Authorization": "Bearer " + key}), hostKey},
 			{"signed out", call(t, anon(h), method, path, body, sameOriginFetch), http.StatusUnauthorized},
 			{"cross-site", call(t, h, method, path, body, map[string]string{"Sec-Fetch-Site": "cross-site"}), http.StatusForbidden},
 			{"another account", call(t, anon(h), method, path, body, sameOriginFetch, otherCookie), other},
@@ -176,6 +180,12 @@ func TestPDWStandingFullRoutes(t *testing.T) {
 		}
 	}
 	refusals(http.MethodPost, allow, http.StatusConflict)
+	// The owner's own session does not turn it on beside a key, or from outside a page of this site.
+	for name, headers := range map[string]map[string]string{"a key beside the session": {"Authorization": "Bearer " + key, "Sec-Fetch-Site": "same-origin"}, "no page of this site": nil} {
+		if rec := call(t, h, http.MethodPost, path, allow, headers); rec.Code != http.StatusForbidden {
+			t.Errorf("%s: %d %s, want 403", name, rec.Code, rec.Body)
+		}
+	}
 	for body, want := range map[string]int{strings.Replace(allow, `"confirm":true,`, "", 1): http.StatusBadRequest,
 		`{"access":"full","confirm":true,"review_token":"` + token("review_token") + `"}`: http.StatusConflict} {
 		if rec := call(t, h, http.MethodPost, path, body, sameOriginFetch); rec.Code != want {

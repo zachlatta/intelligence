@@ -29,7 +29,8 @@ var (
 func (a *app) pdwSettingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /settings/pdw", a.page(func(v viewer) http.HandlerFunc { return pdwSettingsPage }))
 	mux.HandleFunc("GET /pdw_settings.js", pdwSettingsScript)
-	mux.HandleFunc("POST /api/pdw/standing-read", a.write(a.enableStandingPDWRead))
+	// Only the owner, from a page of this site, may turn it on; turning it off asks no more than write.
+	mux.HandleFunc("POST /api/pdw/standing-read", a.browserWrite(a.enableStandingPDWRead))
 	mux.HandleFunc("DELETE /api/pdw/standing-read", a.write(a.revokeStandingPDWRead))
 }
 

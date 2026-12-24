@@ -183,9 +183,9 @@
       const n = r.children_since_issuer ?? 0;
       issuer = `sealed ${esc(when(r.issuer_sealed_at))}. Since then it minted ${n} run token${n === 1 ? "" : "s"}${r.last_child_minted_at ? `, the last ${esc(when(r.last_child_minted_at))}` : ""}. Whether it can mint for a given workflow is known only when one of its runs asks: PDW decides which workflows the issuer may act for.`;
       const un = r.unasserted_workflows || [];
-      issuer += " Where PDW declines to let it assert a workflow, the run still gets an ordinary read-only agent token, so this is not a limit on which workflows read.";
+      issuer += " Where PDW declines to let it assert a workflow, the run still gets an ordinary agent token, with the run's own access, so this is not a limit on which workflows reach PDW.";
       if (un.length)
-        issuer += ` It minted without asserting ${un.map((w) => esc(w)).join(", ")}: those runs read as plain agent tokens.`;
+        issuer += ` It minted without asserting ${un.map((w) => esc(w)).join(", ")}: those runs reach PDW as plain agent tokens.`;
     }
     return `<dl class="pdw-facts" id="pdw-standing-status-grid" style="margin:.2rem 0 .5rem"><dt><b>Saved policy</b></dt><dd id="pdw-saved">${saved}</dd><dt><b>Secret broker</b></dt><dd id="pdw-broker">${broker}</dd><dt><b>PDW issuer</b></dt><dd id="pdw-issuer">${issuer}</dd></dl>`;
   }
@@ -204,17 +204,26 @@
   }
   function fullHTML(s) {
     const r = s.row;
-    if (!r || r.state !== "on" || r.blocked_reason)
+    if (!r || r.state !== "on")
       return "";
+    const back = `<button type="button" class="btn sm" id="pdw-full-revoke">Return to read-only</button></div>`;
+    if (r.blocked_reason) {
+      if (r.full_state !== "on")
+        return "";
+      const decides = r.blocked_reason === "account_grant" ? "the account-wide grant above decides for every run" : "the account's PDW policy asks for approval of every use";
+      return `<div id="pdw-full"><p id="pdw-full-status"><span class="badge">full access on, not in effect</span> Full access is saved (turned on by ${esc(r.full_access_by || "")} ${esc(when(r.full_access_at))}), but no run gets it while ${decides}. It applies again, to V2 runs that started since then, once standing read is in effect again.</p>
+    ${back}`;
+    }
     const broker = r.broker_enforces_full ? "The secret broker enforces it." : "<b>Not confirmed:</b> no secret broker that enforces full access has reported in the last 5 minutes. Until one does, runs get read-only.";
     const keep = r.read_workflows.length ? ` These workflows say read-only themselves and keep it: ${r.read_workflows.map((w) => esc(w)).join(", ")}.` : "";
     if (r.full_state === "on") {
-      return `<div id="pdw-full"><p id="pdw-full-status"><span class="status st-done">full access saved</span> V2 runs that started since ${esc(when(r.full_access_at))} have the same PDW tools as V1 runs, unless a grant above or their workflow says less. Turned on by ${esc(r.full_access_by || "")}. <span id="pdw-full-broker">${broker}</span>${keep}</p>
-    <button type="button" class="btn sm" id="pdw-full-revoke">Return to read-only</button></div>`;
+      return `<div id="pdw-full"><p id="pdw-full-status"><span class="status st-done">full access saved</span> V2 runs that started since ${esc(when(r.full_access_at))} have the same PDW tools as V1 runs, unless a grant above decides for them or their workflow says read-only. Turned on by ${esc(r.full_access_by || "")}. <span id="pdw-full-broker">${broker}</span>${keep}</p>
+    ${back}`;
     }
+    const moved = r.superseded.length ? ` So do the workflows whose own read-only grants you moved to standing read: ${r.superseded.map((g) => esc(g.workflow_name || g.principal)).join(", ")}.` : "";
     return `<div id="pdw-full"><p id="pdw-full-status" style="margin:.8rem 0 .3rem"><b>Full access, the same as V1 runs</b> <span class="badge">off</span></p>
     <div id="pdw-full-review" class="banner note"><b>You are about to allow</b> full PDW access for V2 runs that start from now on: every PDW tool and every connected tool, writes and proposals included. PDW's own review and approval rules decide each mutation, as they do for V1 runs; a connected tool that writes without PDW's review acts at once.
-    <p style="margin:.4rem 0 0">It covers workflows whose Runs ask for PDW is Default or Read and write.${keep} Grants above keep deciding for their runs, and runs already started stay read-only. No run can approve a mutation, manage tokens or use another run's access. <span id="pdw-full-broker">${broker}</span></p></div>
+    <p style="margin:.4rem 0 0">Workflows whose Runs ask for PDW is Default or Read and write get it.${moved}${keep} Grants above keep deciding for their runs, and runs already started stay read-only. No run can approve a mutation, manage tokens or use another run's access. <span id="pdw-full-broker">${broker}</span></p></div>
     <label class="check" style="margin-top:.5rem"><input type="checkbox" id="pdw-full-confirm"${s.fullConfirmed ? " checked" : ""}> I understand that new V2 runs can use every PDW tool, writes included, without asking me first.</label>
     <div style="margin-top:.5rem"><button type="button" class="btn sm primary" id="pdw-full-enable"${s.fullConfirmed ? "" : " disabled"}>Allow full PDW access</button></div></div>`;
   }
@@ -264,7 +273,7 @@
     ${moving.length ? `It also moves ${moving.length === 1 ? "this grant" : `these ${moving.length} grants`} to standing read: ${moving.map((e) => esc(who(e))).join(", ")}.` : "No grant is moved."}
     ${r.exceptions.length - moving.length ? ` ${r.exceptions.length - moving.length} other grant${r.exceptions.length - moving.length === 1 ? " keeps" : "s keep"} deciding for their runs.` : ""}
     Write access, other secrets, SSH and runs already started are not changed.
-    <p style="margin:.4rem 0 0" id="pdw-standing-assertion"><b>The issuer does not limit which workflows read.</b> When PDW declines to let the issuer assert a workflow's identity, the secret broker still mints that run an ordinary read-only agent token (without the workflow's identity), so the issuer's list of workflows it may act for is not a project or workflow access restriction: every V2 workflow covered here can read. What limits it is this choice, the read-only proxy and the grants above.</p></div>
+    <p style="margin:.4rem 0 0" id="pdw-standing-assertion"><b>The issuer does not limit which workflows read.</b> When PDW declines to let the issuer assert a workflow's identity, the secret broker still mints that run an ordinary agent token (without the workflow's identity, and read-only by the proxy), so the issuer's list of workflows it may act for is not a project or workflow access restriction: every V2 workflow covered here can read. What limits it is this choice, the read-only proxy and the grants above.</p></div>
     <label class="check" style="margin-top:.5rem"><input type="checkbox" id="pdw-standing-confirm"${s.confirmed ? " checked" : ""}> I understand that every current and future V2 workflow's new runs can read my PDW data without asking me first.</label>
     <div style="display:flex;gap:.4rem;margin-top:.5rem"><button type="button" class="btn sm primary" id="pdw-standing-enable"${s.confirmed ? "" : " disabled"}>Allow standing read-only PDW</button></div>`);
     return parts.join("");

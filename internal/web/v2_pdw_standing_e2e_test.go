@@ -105,11 +105,10 @@ func TestV2StandingFullPDWEndToEnd(t *testing.T) {
 	if a := g.createArgs(runs["none"]); strings.Join(a.Routes, ",") != "ssh" || strings.Contains(g.orchestratorPrompt(runs["none"]), "PDW in this V2 run") {
 		t.Errorf("a workflow that names none has PDW: routes %v", a.Routes)
 	}
-	ch.older.Store(true)
+	predates := func(d *secretbroker.Decision) { d.StandingFull = false }
+	ch.answer.Store(&predates)
 	older := start("default")["default"]
-	if p := g.orchestratorPrompt(older); !strings.Contains(p, "its agents have read-only access") {
-		t.Error("a run an older broker admitted is told it has more than read")
-	}
+	expect("a run an older broker admitted", older, false, "read-only access")
 
 	decide(http.MethodDelete, map[string]any{"access": "full", "grant_id": s.GrantID})
 	expect("turned off", runs["default"], false, "full access, read and write")
@@ -131,7 +130,7 @@ func TestV2StandingFullPDWEndToEnd(t *testing.T) {
 	if n := g.count(`SELECT count(*) FROM secret_events WHERE run_id = $1 AND kind = 'deny' AND secret_name = 'pdw'`, runs["default"]); n != 2 {
 		t.Errorf("%d refusals recorded for the run, want the two after it was turned off", n)
 	}
-	if n := g.count(`SELECT count(*) FROM secret_requests WHERE run_id = $1 AND by_default AND access = 'read' AND admitted_access = 'write'`, runs["default"]); n != 1 {
+	if n := g.count(`SELECT count(*) FROM secret_requests WHERE run_id = $1 AND access = 'read' AND admitted_access = 'write'`, runs["default"]); n != 1 {
 		t.Error("the run's request does not record the access it was admitted with")
 	}
 }

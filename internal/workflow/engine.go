@@ -1332,16 +1332,19 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 
 // admittedPDW is the PDW access the secret broker gave a V2 run as its container was admitted, which
 // is before its orchestrator starts: none when it asked for none of the account's (no PDW set up, or
-// no broker answered), "" when it was not recorded.
-func admittedPDW(ctx context.Context, tx pgx.Tx, run string) (string, error) {
-	var access string
-	err := tx.QueryRow(ctx, `SELECT coalesce(sr.admitted_access, '') FROM secret_requests sr
+// no broker answered), "" when it was not recorded. One admitted waiting for the owner's approval has
+// none if they denied it since, and is still waiting (awaiting) until they approve it.
+func admittedPDW(ctx context.Context, tx pgx.Tx, run string) (access string, awaiting bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT CASE WHEN sr.admitted_awaiting AND a.status = 'denied' THEN 'none' ELSE coalesce(sr.admitted_access, '') END,
+			sr.admitted_awaiting AND coalesce(a.status, 'pending') = 'pending'
+		FROM secret_requests sr
 		JOIN secret_catalog c ON c.account_id = sr.account_id AND c.name = sr.name AND c.engine = 'pdw'
-		WHERE sr.run_id = $1::uuid`, run).Scan(&access)
+		LEFT JOIN secret_approvals a ON a.catalog_id = c.id AND a.run_id = sr.run_id AND a.scope = 'per_run'
+		WHERE sr.run_id = $1::uuid`, run).Scan(&access, &awaiting)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return PDWNone, nil
+		return PDWNone, false, nil
 	}
-	return access, err
+	return access, awaiting, err
 }
 
 func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
@@ -1374,7 +1377,7 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
 			return nil, err
 		}
-	} else if v.PDWAccess, err = admittedPDW(ctx, tx, r.ID); err != nil {
+	} else if v.PDWAccess, v.PDWAwaiting, err = admittedPDW(ctx, tx, r.ID); err != nil {
 		return nil, err
 	}
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {

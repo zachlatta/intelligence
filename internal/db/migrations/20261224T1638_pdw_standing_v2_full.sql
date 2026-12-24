@@ -18,17 +18,17 @@ ALTER TABLE secret_grants
 COMMENT ON COLUMN secret_grants.full_access_at IS
     'On the standing grant (principal_kind v2_workflows) only: the owner (full_access_by) raised it to full PDW access, the same as V1 runs, for V2 runs created from this time whose workflow does not name read or none; NULL: read only';
 
--- A run whose workflow names no pdw asks for read, and for full access where the account's standing
--- access gives it; one that names read asks for read, whatever is standing. The server writes both
--- columns as it admits the run's container; the broker reads by_default and cannot write it.
+-- What the server admitted a run's container with, from the broker's answer. The broker gives standing
+-- full access only to a run admitted with write, so one a server that predates full access admitted
+-- (both columns unset) keeps read, as does one whose workflow names read.
 ALTER TABLE secret_requests
-    ADD COLUMN by_default boolean NOT NULL DEFAULT false,
-    ADD COLUMN admitted_access text CHECK (admitted_access IN ('none', 'read', 'write'));
+    ADD COLUMN admitted_access text CHECK (admitted_access IN ('none', 'read', 'write')),
+    ADD COLUMN admitted_awaiting boolean NOT NULL DEFAULT false;
 
-COMMENT ON COLUMN secret_requests.by_default IS
-    'PDW only: the workflow names no pdw, so read is the default and standing full access may raise it; false: the workflow named the access itself';
 COMMENT ON COLUMN secret_requests.admitted_access IS
-    'PDW only: the access the secret broker said the run has as its container was last admitted (none: no grant, or denied), which its orchestrator is told; NULL: not recorded. The broker decides every request again';
+    'PDW only: the access the run was last admitted with, as the secret broker answered (none: no grant, or denied), or will have once approved (admitted_awaiting); its orchestrator is told it, and standing full access needs it to be write; NULL: not recorded. The broker decides every request again';
+COMMENT ON COLUMN secret_requests.admitted_awaiting IS
+    'PDW only: when last admitted, the run was waiting for the owner''s approval of PDW for it, so it had no access yet (secret_approvals says what they decided)';
 
 ALTER TABLE secret_policy_events DROP CONSTRAINT secret_policy_events_action_check;
 ALTER TABLE secret_policy_events ADD CONSTRAINT secret_policy_events_action_check CHECK (action IN (
@@ -98,10 +98,10 @@ SELECT w.id AS workflow_id,
        (gov.n > 1 AND (gov.access IS NULL OR gov.approval IS NULL OR gov.delivery IS NULL)) AS coverage_ambiguous,
        CASE
            WHEN NOT e.runs_get_pdw THEN 'none'
-           -- Standing full access, for runs no approval stands before: a workflow that names no pdw
-           -- asks for it, and one whose grant was moved to standing access follows it.
-           WHEN d.declared = 'read' AND NOT (d.by_default AND coalesce(st.enforced_full, false) AND gov.approval IS NOT DISTINCT FROM 'none') THEN 'read'
-           WHEN g.superseded_at IS NOT NULL AND g.access = 'read' AND NOT (gov.kind = 'standing' AND coalesce(st.enforced_full, false)) THEN 'read' -- a moved grant keeps its read cap
+           -- Where standing access decides, a workflow that names no pdw and one whose grant was
+           -- moved to it get what it gives, full access included; no other grant raises a default.
+           WHEN d.declared = 'read' AND NOT (d.by_default AND gov.kind = 'standing') THEN 'read'
+           WHEN g.superseded_at IS NOT NULL AND g.access = 'read' AND gov.kind <> 'standing' THEN 'read' -- a moved grant keeps its read cap
            ELSE gov.access -- NULL: the matching grants differ (coverage_ambiguous)
        END AS effective_access,
        CASE

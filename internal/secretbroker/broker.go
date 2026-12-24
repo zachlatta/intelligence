@@ -178,16 +178,18 @@ type resolved struct {
 	grant    grant
 	delivery string
 	approval string
-	// full: the account's standing full PDW covers this run and no approval stands before it, so a
-	// run whose workflow names no pdw has write access (access).
+	// full: standing access decides for this run, raised to full before the run was created, and no
+	// approval stands before it, so a run admitted with write has it (access).
 	full bool
 }
 
-// access is what a pdw entry gives a run that asked for asked, by default or because its workflow
-// names it: standing full access raises only the default.
-func (r resolved) access(asked *string, byDefault bool) string {
-	if r.full && byDefault {
-		asked = nil
+// access is what a pdw entry gives a run that asked for asked and was admitted with admitted, what
+// the server recorded (secret_requests.admitted_access; "" when nothing did). Standing full access is
+// only for a run recorded as admitted with write: a server that predates it records nothing, and one
+// that knows it records read for a workflow that names read, so both keep what the grant gives.
+func (r resolved) access(asked *string, admitted string) string {
+	if r.full && admitted == "write" {
+		return "write"
 	}
 	return effectiveAccess(r.grant.Access, asked)
 }
@@ -270,12 +272,8 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 		if r.approval, err = b.standingApproval(ctx, q, r, p); err != nil {
 			return r, err
 		}
-	}
-	// Full access never rides on an approval: the owner was asked to approve read-only PDW there.
-	r.full = full && r.approval == "none"
-	if r.full && g.Kind == standingKind {
-		write := "write"
-		r.grant.Access = &write
+		// Full access never rides on an approval: the owner was asked to approve read-only PDW there.
+		r.full = full && r.approval == "none"
 	}
 	return r, nil
 }
@@ -303,9 +301,10 @@ type Decision struct {
 	Approval   string `json:"approval,omitempty"`
 	ApprovalID string `json:"approval_id,omitempty"`
 	Access     string `json:"access,omitempty"` // a pdw entry's: read or write
-	// DefaultAccess is a pdw entry's access when the run's workflow named none, where standing full
-	// access makes it more than Access: write. The caller, which knows that, records it (by_default).
-	DefaultAccess string `json:"default_access,omitempty"`
+	// StandingFull: standing full access decides for this run of a pdw entry, so it has write access,
+	// more than Access, once the caller records that it admitted it so (secret_requests.admitted_access):
+	// a server that knows full access does, unless the run's workflow names read itself.
+	StandingFull bool `json:"standing_full,omitempty"`
 }
 
 const maxRequests = 64
@@ -359,10 +358,7 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 				if err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id = $1::uuid AND name = $2`, run, req.Name).Scan(&asked); err != nil {
 					return err
 				}
-				d.Access = r.access(asked, false)
-				if w := r.access(asked, true); w != d.Access {
-					d.DefaultAccess = w
-				}
+				d.Access, d.StandingFull = r.access(asked, ""), r.full
 			}
 			switch r.approval {
 			case "none":

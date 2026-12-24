@@ -82,21 +82,28 @@ var v2PDWAccess = map[string]string{
 	PDWWrite: "its agents have full access, read and write, the same tools as a V1 run's: every PDW tool and connected tool, proposals included. " +
 		"PDW's own review and approval rules still decide each mutation, and the owner may return the run to read-only at any time, from the next call on.",
 	PDWRead: "its agents have read-only access: PDW's read tools. Writes, proposals, notifications and other connections' tools are refused.",
-	PDWNone: "its agents have no access now: no grant of the owner's covers this run, so every call is refused unless the owner grants it later.",
+	PDWNone: "its agents have no access now: no grant of the owner's covers this run, or they denied it, so every call is refused unless the owner grants it later.",
 }
 
+// awaitingApproval comes before what v2PDWAccess says when the run waits for the owner's approval.
+const awaitingApproval = "its agents have no access yet: the owner has not approved PDW for this run, and every call is refused " +
+	"(intelligence_approval_pending) until they do. Once they approve it, "
+
 // pdwRule is the PDW rule a run of d gets in its orchestrator prompt, with the access it was
-// admitted with ("": not recorded, so only what it asked for is said): "" for a V1 workflow or one
-// that opts out of PDW.
-func pdwRule(d Definition, admitted string) string {
+// admitted with ("": not recorded, so only what it asked for is said), or will have once the owner
+// approves it (awaiting): "" for a V1 workflow or one that opts out of PDW.
+func pdwRule(d Definition, admitted string, awaiting bool) string {
 	asked := d.EffectivePDW()
 	if asked == "" {
 		return ""
 	}
 	access, ok := v2PDWAccess[admitted]
-	if !ok {
+	switch {
+	case !ok:
 		access = "it asked for " + map[string]string{PDWRead: "read-only", PDWWrite: "read and write"}[asked] +
 			" access, and has it only where the workflow's owner grants it."
+	case awaiting && admitted != PDWNone:
+		access = awaitingApproval + access
 	}
 	return strings.ReplaceAll(V2PDWRule, "{{access}}", access)
 }

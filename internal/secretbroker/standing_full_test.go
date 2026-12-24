@@ -52,9 +52,23 @@ func (f fullRig) workflow(t *testing.T, declared string) string {
 	return wf
 }
 
-// start is a run of wf created now and admitted as the server admits it: its request evaluated,
-// then by_default recorded. It answers the run and what the broker said of it.
+// start is a run of wf created now and admitted as the server admits it: its request evaluated, then
+// the access it was admitted with recorded. It answers the run and what the broker said of it.
 func (f fullRig) start(t *testing.T, wf, declared string) (string, Decision) {
+	t.Helper()
+	run, d := f.startOlder(t, wf, declared)
+	access := d.Access
+	if d.StandingFull && declared != "read" {
+		access = "write"
+	}
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE secret_requests SET admitted_access = nullif($2, '') WHERE run_id = $1`, run, access); err != nil {
+		t.Fatal(err)
+	}
+	return run, d
+}
+
+// startOlder is start by a server that predates full access: it only evaluates the run's request.
+func (f fullRig) startOlder(t *testing.T, wf, declared string) (string, Decision) {
 	t.Helper()
 	run := f.runAt(t, 1, wf, "container", f.clk.now())
 	access := declared
@@ -62,9 +76,6 @@ func (f fullRig) start(t *testing.T, wf, declared string) (string, Decision) {
 		access = "read"
 	}
 	d := f.decideAs(t, 1, run, access)
-	if _, err := f.d.Owner.Exec(ctx, `UPDATE secret_requests SET by_default = $2 WHERE run_id = $1`, run, declared == ""); err != nil {
-		t.Fatal(err)
-	}
 	tok, _, err := f.creds.Mint(ctx, runcredsMint(run))
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +138,7 @@ func TestStandingFullPDWCoversNewRunsUntilTurnedOff(t *testing.T) {
 	f.turnOnRead(t, f.standing(t, 1).Exceptions[i].ID)
 	f.clk.add(time.Second)
 	early, d := f.start(t, plain, "")
-	if d.Access != "read" || d.DefaultAccess != "" {
+	if d.Access != "read" || d.StandingFull {
 		t.Fatalf("with standing read alone: %+v", d)
 	}
 	f.expect(t, "standing read alone", early, "read")
@@ -138,16 +149,20 @@ func TestStandingFullPDWCoversNewRunsUntilTurnedOff(t *testing.T) {
 		t.Fatalf("turned on: %+v", s)
 	}
 	runs := map[string]string{}
-	for _, tc := range []struct{ name, wf, declared, access, byDefault, reaches string }{
-		{"names no pdw", plain, "", "read", "write", "read write"},
-		{"names read", reader, "read", "read", "write", "read"},
-		{"names write", writer, "write", "write", "", "read write"},
-		{"grant moved to standing access", moved, "", "read", "write", "read write"},
-		{"stricter grant of its own", stricter, "", "read", "", ""}, // waits for the owner's approval of the run
+	for _, tc := range []struct {
+		name, wf, declared string
+		full               bool
+		reaches            string
+	}{
+		{"names no pdw", plain, "", true, "read write"},
+		{"names read", reader, "read", true, "read"},
+		{"names write", writer, "write", true, "read write"},
+		{"grant moved to standing access", moved, "", true, "read write"},
+		{"stricter grant of its own", stricter, "", false, ""}, // waits for the owner's approval of the run
 	} {
 		run, d := f.start(t, tc.wf, tc.declared)
 		runs[tc.name] = run
-		if d.Access != tc.access || d.DefaultAccess != tc.byDefault {
+		if d.Access != "read" || d.StandingFull != tc.full {
 			t.Errorf("%s: decision %+v", tc.name, d)
 		}
 		f.expect(t, tc.name, run, tc.reaches)
@@ -166,6 +181,9 @@ func TestStandingFullPDWCoversNewRunsUntilTurnedOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expect(t, "a run approved for read, its grant revoked", runs["stricter grant of its own"], "read")
+	if d := f.decideAs(t, 1, runs["stricter grant of its own"], "read"); d.Status != "granted" || d.StandingFull {
+		t.Errorf("a run approved for read, admitted again in a new container: %+v, want read", d)
+	}
 
 	if s, err := f.admin.RevokeStandingFullPDW(ctx, 1, "zach", s.GrantID); err != nil || s.State != "on" || s.FullState != "off" || s.FullAccessAt != nil || f.policyEvents(t, 1, "standing_full_revoked") != 1 {
 		t.Fatalf("turned off: %+v %v", s, err)
@@ -190,25 +208,34 @@ func TestStandingFullPDWCoversNewRunsUntilTurnedOff(t *testing.T) {
 	}
 }
 
-// Every other grant that decides for a run keeps deciding with full access on: a repository's or the
-// account's read grant keeps its runs read-only, per_run approval still waits and then gives read,
-// and one that allows writes with no approval gives a workflow that names no pdw what it allows. A
-// read cap kept from a moved grant still holds under a repository's.
+// Another grant that decides for a run decides just as it does without full access, whichever way it
+// differs: a repository's or the account's read grant keeps its runs read-only, one that allows
+// writes gives them only to a workflow that names write, per_run approval still waits, and a read
+// cap kept from a moved grant still holds under a repository's. The workflow's panel says the same,
+// and the owner can turn full access off while another grant decides.
 func TestStandingFullPDWLeavesOtherGrantsDeciding(t *testing.T) {
 	t.Parallel()
+	repo := func(access string) GrantSpec {
+		return GrantSpec{PrincipalKind: "repo", Principal: "acme", Access: access}
+	}
 	for _, tc := range []struct {
-		name  string
-		grant GrantSpec
-		low   bool // the catalog asks for no approval
-		move  bool // the workflow's own read grant was moved to standing access
-		want  string
-		off   string
+		name     string
+		grant    GrantSpec
+		declared string // the workflow's pdw
+		low      bool   // the catalog asks for no approval
+		move     bool   // the workflow's own read grant was moved to standing access
+		reaches  string // with full access on, and off again
+		panel    string // the panel's effective_access
 	}{
-		{name: "repository read", grant: GrantSpec{PrincipalKind: "repo", Principal: "acme", Access: "read"}, low: true, want: "read", off: "read"},
-		{name: "account read", grant: GrantSpec{PrincipalKind: "account_default", Access: "read"}, low: true, want: "read", off: "read"},
-		{name: "repository write, approval per run", grant: GrantSpec{PrincipalKind: "repo", Principal: "acme", Access: "write"}, want: "", off: ""},
-		{name: "repository write", grant: GrantSpec{PrincipalKind: "repo", Principal: "acme", Access: "write"}, low: true, want: "read write", off: "read"},
-		{name: "repository write over a moved read grant", grant: GrantSpec{PrincipalKind: "repo", Principal: "acme", Access: "write"}, low: true, move: true, want: "read", off: "read"},
+		{name: "repository read", grant: repo("read"), low: true, reaches: "read", panel: "read"},
+		{name: "repository read, names write", grant: repo("read"), declared: "write", low: true, reaches: "read", panel: "read"},
+		{name: "account read", grant: GrantSpec{PrincipalKind: "account_default", Access: "read"}, low: true, reaches: "read", panel: "read"},
+		{name: "account write", grant: GrantSpec{PrincipalKind: "account_default", Access: "write"}, low: true, reaches: "read", panel: "read"},
+		{name: "account write, names write", grant: GrantSpec{PrincipalKind: "account_default", Access: "write"}, declared: "write", low: true, reaches: "read write", panel: "write"},
+		{name: "repository write, approval per run", grant: repo("write"), reaches: "", panel: "read"},
+		{name: "repository write", grant: repo("write"), low: true, reaches: "read", panel: "read"},
+		{name: "repository write, names write", grant: repo("write"), declared: "write", low: true, reaches: "read write", panel: "write"},
+		{name: "repository write over a moved read grant", grant: repo("write"), low: true, move: true, reaches: "read", panel: "read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -218,7 +245,8 @@ func TestStandingFullPDWLeavesOtherGrantsDeciding(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			wf := f.workflow(t, "")
+			wf := f.workflowOf(t, 1)
+			f.v2(t, 1, wf, tc.declared, "https://github.com/example/acme")
 			var move []string
 			if tc.move {
 				until := f.clk.now().Add(time.Hour)
@@ -232,12 +260,21 @@ func TestStandingFullPDWLeavesOtherGrantsDeciding(t *testing.T) {
 			s := f.turnOnFull(t)
 			tc.grant.Catalog = "pdw"
 			f.grant(t, 1, tc.grant)
-			run, _ := f.start(t, wf, "")
-			f.expect(t, "on", run, tc.want)
+			if err := f.b.ReportStatus(ctx); err != nil {
+				t.Fatal(err)
+			}
+			run, d := f.start(t, wf, tc.declared)
+			if d.StandingFull {
+				t.Errorf("admission: %+v, want the other grant's own access", d)
+			}
+			f.expect(t, "on", run, tc.reaches)
+			if a := f.access(t, 1, wf); a.EffectiveAccess != tc.panel || !a.StandingFull {
+				t.Errorf("the panel says %+v, want %s", a, tc.panel)
+			}
 			if _, err := f.admin.RevokeStandingFullPDW(ctx, 1, "zach", s.GrantID); err != nil {
 				t.Fatal(err)
 			}
-			f.expect(t, "off", run, tc.off)
+			f.expect(t, "off", run, tc.reaches)
 		})
 	}
 }
@@ -305,14 +342,22 @@ func TestStandingFullPDWRefusals(t *testing.T) {
 
 // Releases that do not know full access fail closed. PDW settings and a workflow's panel say
 // nothing of it until a broker that enforces it reports; the saved grant still reads as read, so an
-// older broker gives read; and this broker on a schema without it gives read too.
+// older broker gives read; and this broker gives read to a run an older server admitted, which
+// records no admission, and on a schema without it.
 func TestStandingFullPDWMixedReleases(t *testing.T) {
 	t.Parallel()
 	f := setupStanding(t)
-	plain, reader := f.workflow(t, ""), f.workflow(t, "read")
+	plain, reader, writer := f.workflow(t, ""), f.workflow(t, "read"), f.workflow(t, "write")
 	f.turnOnRead(t)
 	f.turnOnFull(t)
 	run, _ := f.start(t, plain, "")
+	for declared, wf := range map[string]string{"": plain, "write": writer} {
+		older, d := f.startOlder(t, wf, declared)
+		if d.Access != "read" {
+			t.Errorf("an older server is told a workflow that names %q has %q, want read", declared, d.Access)
+		}
+		f.expect(t, "an older server's run, workflow names "+declared, older, "read")
+	}
 
 	panel := func(wf string) string { return f.access(t, 1, wf).EffectiveAccess }
 	report := func(caps ...string) {
@@ -348,15 +393,15 @@ func TestStandingFullPDWMixedReleases(t *testing.T) {
 		t.Fatalf("the standing grant reads as %q to an older broker (%v), want read", access, err)
 	}
 	f.expect(t, "this broker and schema", run, "read write")
-	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE secret_requests DROP COLUMN by_default`); err != nil {
+	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE secret_requests DROP COLUMN admitted_access`); err != nil {
 		t.Fatal(err)
 	}
-	f.expect(t, "no by_default", run, "read")
+	f.expect(t, "no admitted_access", run, "read")
 	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE secret_grants DROP COLUMN full_access_at CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	f.expect(t, "the schema before it", run, "read")
-	if d := f.decideAs(t, 1, f.runAt(t, 1, plain, "container", f.clk.now()), "read"); d.Status != "granted" || d.Access != "read" || d.DefaultAccess != "" {
+	if d := f.decideAs(t, 1, f.runAt(t, 1, plain, "container", f.clk.now()), "read"); d.Status != "granted" || d.Access != "read" || d.StandingFull {
 		t.Fatalf("admission on the schema before it: %+v", d)
 	}
 }

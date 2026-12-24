@@ -925,7 +925,7 @@ other grant and only:
   deciding, so a stricter grant stays effective, and an account-wide grant blocks turning it on;
 - for a run whose own per-run PDW approval was never asked (one denied or pending still decides);
 - read only: the access is forced to read, and PDW's write tools stay refused (`PDWAllows`). Each
-  run's child token is minted as above (at most 8 hours, idle 30 minutes, revoked with the run); where PDW declines to let the issuer assert the workflow, it is an ordinary read-only agent child, so the issuer's assertion list is not a workflow or project access restriction, and the page says so before the owner confirms).
+  run's child token is minted as above (at most 8 hours, idle 30 minutes, revoked with the run); where PDW declines to let the issuer assert the workflow, it is an ordinary agent child, held to the run's own access, so the issuer's assertion list is not a workflow or project access restriction, and the page says so before the owner confirms).
 
 The owner reviews every live grant it would sit under (`exceptions`) and may move selected
 read-only workflow grants of V2 workflows to it in the same decision: a moved grant is
@@ -934,7 +934,8 @@ before; a read-only one still caps the workflow's later runs at read, whatever g
 for them, past its own expiry too, until it is revoked or restored. A write grant, a
 repository's, a V1 workflow's, and any grant while a live repository
 grant allows writes (access `write` or unset) cannot be moved. Routes (signed-in browser session,
-same-origin JSON; a host or API key gets 401):
+same-origin JSON; a host or API key gets 401, or 403 from the `POST`, which only a page of this site
+can send, with no key beside the session):
 
 - `POST /api/pdw/standing-read {"confirm": true, "review_token", "transition_grant_ids"}` turns it
   on. `review_token` is `pdw_standing_read.review_token` as reviewed: a change to the catalog's
@@ -961,7 +962,9 @@ full access:
 - where the workflow names no `"pdw"` (the editor's Default) or `"pdw": "write"`. One that names
   `read` or `none` keeps that. A workflow grant moved to standing access follows it;
 - only where standing access decides: a workflow, repository or account grant, or a run's own PDW
-  approval, still decides as above.
+  approval, still decides as above and gives what it gave before. While an account-wide grant decides
+  for every run, the page says full access is not in effect and can still turn it off;
+- only for a run the server recorded as admitted with write (`secret_requests.admitted_access`).
 
 PDW's own review and approval rules still decide each mutation, but a connected tool that writes
 without PDW's review acts at once. The run's child token is still a PDW `agent` one that never
@@ -974,13 +977,15 @@ routes change it, and `/api/sql` reads it in `pdw_standing_full`:
 - `DELETE /api/pdw/standing-read {"access": "full", "grant_id"}` returns every run to read on its
   next request. Revoking standing read ends both.
 
-`secret_requests` keeps what a run was admitted with: `by_default` (its workflow named no `"pdw"`)
-and `admitted_access` (`none`, `read` or `write`, as the broker answered), which its orchestrator is
-told. `secret_policy_events` records `standing_full_enabled` and `standing_full_revoked`.
+`secret_requests` keeps what a run was admitted with: `admitted_access` (`none`, `read` or `write`,
+as the broker answered) and `admitted_awaiting` (it waited for the owner's approval, so that is what
+it has once they approve). Its orchestrator is told it: a run still waiting is told it has no access
+yet. `secret_policy_events` records `standing_full_enabled` and `standing_full_revoked`.
 
 **Mixed releases.** A broker that predates standing read matches no `v2_workflows` grant and reads a
 moved grant as live, so runs keep their per-run approval (it fails closed); one that predates full
-access gives read, and so does a new one before the migration. Each broker that knows them
+access gives read, and so does a new one before the migration, or to a run that a server which
+predates full access admitted (it records no `admitted_access`). Each broker that knows them
 writes its version and capabilities (`standing_v2_read`, `standing_v2_full`) to
 `secret_broker_status` every minute for each account with PDW; PDW settings says each is enforced
 only when a broker that knows it reported in the last 5 minutes, and otherwise that it is saved but
@@ -1042,8 +1047,8 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
   other. A V2 workflow requests it with `"access": "read"` at admission, by default or when it
   names `"pdw": "read"` (`"pdw": "write"` with `"access": "write"`; `"pdw": "none"`, nothing), and a grant may
-  pin `read`; either one makes the run's access read (`Decision.access`), but for a default request
-  under standing full access (above). Without either it is
+  pin `read`; either one makes the run's access read (`Decision.access`), but for a run
+  admitted under standing full access (above). Without either it is
   `write`: PDW's own review gate still decides every mutation.
 - **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
   `/pdw/` route, once per request: the `igt_` must be live, from its host, derived from a live run

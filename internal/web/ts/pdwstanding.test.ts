@@ -67,7 +67,7 @@ describe("PDW settings: standing read-only access", () => {
     expect(html).toContain("Write access, other secrets, SSH and runs already started are not changed");
     // before confirming: the issuer's assertion list is not an access restriction (pdwMint fallback)
     expect(html).toContain('id="pdw-standing-assertion"');
-    expect(html).toContain("ordinary read-only agent token");
+    expect(html).toContain("ordinary agent token (without the workflow's identity, and read-only by the proxy)");
     expect(html).toContain("not a project or workflow access restriction");
     expect(html.indexOf("pdw-standing-assertion") < html.indexOf("pdw-standing-confirm")).toBe(true);
 
@@ -141,7 +141,8 @@ describe("PDW settings: saved policy, broker enforcement and issuer reach", () =
     expect(html).toContain("enforced: a secret broker that knows standing read (v9)");
     expect(html).toContain("minted 0 run tokens.");
     expect(html).toContain("known only when one of its runs asks");
-    expect(html).toContain("not a limit on which workflows read");
+    expect(html).toContain("not a limit on which workflows reach PDW");
+    expect(html).not.toContain("read-only agent token");
     expect(html).toContain("without asserting Nightly &lt;digest&gt;");
     expect(html).not.toContain("every workflow can");
   });
@@ -185,6 +186,29 @@ describe("PDW settings: full access over standing read", () => {
     expect(html).toContain("say read-only themselves and keep it: Nightly &lt;digest&gt;");
     expect(html).toContain("No run can approve a mutation");
     expect(standingHTML(state(row(on), { fullConfirmed: true }))).not.toMatch(/id="pdw-full-enable" disabled/);
+    expect(html).not.toContain("moved to standing read");
+  });
+
+  test("before confirming, the workflows whose grants were moved to standing read are named as getting it", () => {
+    const moved = { id: G1, principal: "p", workflow_name: "Pilot <one>", access: "read", approval: "per_run", expires_at: null, superseded_at: "2026-12-20T12:00:00Z", superseded_by: "owner" };
+    const html = standingHTML(state(row({ ...on, superseded: [moved] })));
+    expect(html).toContain("So do the workflows whose own read-only grants you moved to standing read: Pilot &lt;one&gt;.");
+  });
+
+  test("on while another policy decides: said to be not in effect, and it can still be returned to read-only", () => {
+    const saved = { ...on, full_state: "on" as const, full_access_at: "2026-12-21T12:00:00Z", full_access_by: "owner", broker_enforces_full: true };
+    for (const [reason, why] of [
+      ["account_grant", "the account-wide grant above decides for every run"],
+      ["catalog_per_use", "the account's PDW policy asks for approval of every use"],
+    ] as const) {
+      const html = standingHTML(state(row({ ...saved, blocked_reason: reason })));
+      expect(html).toContain("full access on, not in effect");
+      expect(html).toContain(`no run gets it while ${why}`);
+      expect(html).toContain('id="pdw-full-revoke"');
+      expect(html).toContain('id="pdw-standing-revoke"');
+      expect(html).not.toContain("have the same PDW tools as V1 runs");
+      expect(html).not.toContain('id="pdw-full-enable"');
+    }
   });
 
   test("saved is not called enforced until a broker that knows it reports", () => {
