@@ -1,0 +1,123 @@
+package hostclient
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+)
+
+func timelineEntry(t *testing.T, seq int, item map[string]any) paseo.TimelineEntry {
+	t.Helper()
+	b, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paseo.TimelineEntry{SeqStart: seq, SeqEnd: seq, Item: b}
+}
+
+func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
+	t.Parallel()
+	replyTool := func(seq int, cmd string) paseo.TimelineEntry {
+		return timelineEntry(t, seq, map[string]any{
+			"type":   "tool_call",
+			"name":   "Bash",
+			"status": "completed",
+			"detail": map[string]any{"type": "shell", "command": cmd},
+		})
+	}
+	asst := func(seq int, text string) paseo.TimelineEntry {
+		return timelineEntry(t, seq, map[string]any{"type": "assistant_message", "text": text})
+	}
+	user := func(seq int, text string) paseo.TimelineEntry {
+		return timelineEntry(t, seq, map[string]any{"type": "user_message", "text": text})
+	}
+
+	// Text before `intelligence bot reply` with nothing after it is NOT final text.
+	beforeOnly := []paseo.TimelineEntry{
+		user(1, "Check the greenhouse."),
+		asst(2, "Let me check the sensors first."),
+		replyTool(3, `intelligence bot reply --text "All sensors are green."`),
+	}
+	if got := lastAnswer(beforeOnly); got != "" {
+		t.Fatalf("beforeOnly lastAnswer = %q, want empty", got)
+	}
+
+	// Text after `intelligence bot reply` IS final text, even when there was also text before it.
+	afterReply := []paseo.TimelineEntry{
+		user(1, "Check the greenhouse."),
+		asst(2, "Let me check the sensors first."),
+		replyTool(3, `intelligence bot reply --text "Checking now..."`),
+		asst(4, "Greenhouse is 72F and humidity is 55%."),
+	}
+	if got := lastAnswer(afterReply); got != "Greenhouse is 72F and humidity is 55%." {
+		t.Fatalf("afterReply lastAnswer = %q, want final answer", got)
+	}
+
+	// Multiple bot reply commands: only text after the LAST one counts.
+	twoReplies := []paseo.TimelineEntry{
+		user(1, "Run checks."),
+		replyTool(2, `/usr/local/bin/intelligence bot reply --text "Step 1"`),
+		asst(3, "Working on step 2..."),
+		replyTool(4, `FOO=1 intelligence bot reply --text "Step 2 done."`),
+	}
+	if got := lastAnswer(twoReplies); got != "" {
+		t.Fatalf("twoReplies lastAnswer = %q, want empty", got)
+	}
+
+	// Failed bot reply tool call does not clear prior assistant text.
+	failedReply := []paseo.TimelineEntry{
+		user(1, "Check."),
+		asst(2, "Here is the answer."),
+		timelineEntry(t, 3, map[string]any{
+			"type":   "tool_call",
+			"name":   "Bash",
+			"status": "error",
+			"detail": map[string]any{"type": "shell", "command": `intelligence bot reply --text "nope"`},
+		}),
+	}
+	if got := lastAnswer(failedReply); got != "Here is the answer." {
+		t.Fatalf("failedReply lastAnswer = %q, want prior answer", got)
+	}
+
+	// Non-zero exitCode on shell tool call also does not clear prior assistant text.
+	nonZeroExit := []paseo.TimelineEntry{
+		user(1, "Check."),
+		asst(2, "Here is the fallback answer."),
+		timelineEntry(t, 3, map[string]any{
+			"type":   "tool_call",
+			"name":   "Bash",
+			"status": "completed",
+			"detail": map[string]any{"type": "shell", "command": `intelligence bot reply --text "nope"`, "exitCode": 1},
+		}),
+	}
+	if got := lastAnswer(nonZeroExit); got != "Here is the fallback answer." {
+		t.Fatalf("nonZeroExit lastAnswer = %q, want prior answer", got)
+	}
+
+	// Shell command that only prints "intelligence bot reply" in quotes is not a reply call.
+	echoOnly := []paseo.TimelineEntry{
+		user(1, "Check."),
+		asst(2, "Still the final answer."),
+		replyTool(3, `echo "use intelligence bot reply; to post"`),
+	}
+	if got := lastAnswer(echoOnly); got != "Still the final answer." {
+		t.Fatalf("echoOnly lastAnswer = %q, want prior answer", got)
+	}
+
+	// Piped and bash -lc invocations ARE recognized as bot reply calls.
+	for name, cmd := range map[string]string{
+		"pipe":    `printf 'done' | intelligence bot reply`,
+		"bash-lc": `bash -lc 'intelligence bot reply --text "done"'`,
+		"and-cmd": `intelligence bot reply --text "a; b" && intelligence bot done`,
+	} {
+		entries := []paseo.TimelineEntry{
+			user(1, "Go."),
+			asst(2, "Thinking aloud..."),
+			replyTool(3, cmd),
+		}
+		if got := lastAnswer(entries); got != "" {
+			t.Fatalf("%s: lastAnswer = %q, want empty", name, got)
+		}
+	}
+}

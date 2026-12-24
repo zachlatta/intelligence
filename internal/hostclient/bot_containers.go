@@ -187,7 +187,8 @@ func (w *Watcher) finishBotContainerTurn(ctx context.Context, bc BotContainers, 
 	}
 }
 
-// lastAnswer is the text of the last assistant message after the last user message.
+// lastAnswer is the text of the last assistant message after the last user message and after the
+// turn's last successful `intelligence bot reply` shell tool call, in transcript order.
 func lastAnswer(entries []paseo.TimelineEntry) string {
 	text := ""
 	for _, e := range entries {
@@ -201,6 +202,10 @@ func lastAnswer(entries []paseo.TimelineEntry) string {
 		switch it.Type {
 		case "user_message":
 			text = ""
+		case "tool_call":
+			if IsBotReplyToolCall(e.Item) {
+				text = ""
+			}
 		case "assistant_message", "error":
 			if strings.TrimSpace(it.Text) != "" {
 				text = it.Text
@@ -208,6 +213,217 @@ func lastAnswer(entries []paseo.TimelineEntry) string {
 		}
 	}
 	return strings.TrimSpace(text)
+}
+
+// IsBotReplyToolCall reports whether item (a Paseo transcript `tool_call` JSON object) is a
+// shell tool call that ran `intelligence bot reply` without failing.
+func IsBotReplyToolCall(item []byte) bool {
+	var it struct {
+		Type   string          `json:"type"`
+		Status string          `json:"status"`
+		Error  json.RawMessage `json:"error"`
+		Detail struct {
+			Type     string `json:"type"`
+			Command  string `json:"command"`
+			ExitCode *int   `json:"exitCode"`
+		} `json:"detail"`
+		Input struct {
+			Command string `json:"command"`
+		} `json:"input"`
+	}
+	if json.Unmarshal(item, &it) != nil {
+		return false
+	}
+	if it.Type != "" && it.Type != "tool_call" {
+		return false
+	}
+	if strings.EqualFold(it.Status, "failed") || strings.EqualFold(it.Status, "error") {
+		return false
+	}
+	if errRaw := strings.TrimSpace(string(it.Error)); errRaw != "" && errRaw != "null" && errRaw != `""` {
+		return false
+	}
+	if it.Detail.ExitCode != nil && *it.Detail.ExitCode != 0 {
+		return false
+	}
+	if it.Detail.Type != "" && it.Detail.Type != "shell" {
+		return false
+	}
+	cmd := cmp.Or(it.Detail.Command, it.Input.Command)
+	return isBotReplyCommand(cmd, 0)
+}
+
+func isBotReplyCommand(command string, depth int) bool {
+	if depth > 2 || strings.TrimSpace(command) == "" {
+		return false
+	}
+	for _, seg := range splitShellSegments(command) {
+		words := splitShellWords(seg)
+		for len(words) > 0 {
+			w := strings.TrimLeft(words[0], "(")
+			if w == "" {
+				words = words[1:]
+				continue
+			}
+			words[0] = w
+			if isEnvAssignment(w) || w == "env" || w == "command" || w == "exec" {
+				words = words[1:]
+				continue
+			}
+			break
+		}
+		if len(words) < 3 {
+			continue
+		}
+		prog := words[0]
+		if i := strings.LastIndex(prog, "/"); i >= 0 {
+			prog = prog[i+1:]
+		}
+		if (prog == "sh" || prog == "bash" || prog == "zsh") && len(words) >= 3 {
+			for i := 1; i+1 < len(words); i++ {
+				if strings.HasPrefix(words[i], "-") && strings.Contains(words[i], "c") {
+					if isBotReplyCommand(words[i+1], depth+1) {
+						return true
+					}
+					break
+				}
+			}
+			continue
+		}
+		if prog != "intelligence" {
+			continue
+		}
+		var sub []string
+		for _, tok := range words[1:] {
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			sub = append(sub, tok)
+			if len(sub) == 2 {
+				break
+			}
+		}
+		if len(sub) == 2 && sub[0] == "bot" && sub[1] == "reply" {
+			return true
+		}
+	}
+	return false
+}
+
+func isEnvAssignment(w string) bool {
+	k, _, ok := strings.Cut(w, "=")
+	if !ok || k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitShellSegments(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if quote == 0 && c == '\\' {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if quote == '"' && c == '\\' && i+1 < len(s) {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == ';' || c == '\n' || c == '|' || c == '&' {
+			if seg := strings.TrimSpace(cur.String()); seg != "" {
+				out = append(out, seg)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if seg := strings.TrimSpace(cur.String()); seg != "" {
+		out = append(out, seg)
+	}
+	return out
+}
+
+func splitShellWords(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	inWord := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			inWord = true
+			continue
+		}
+		if quote == 0 && c == '\\' {
+			escaped = true
+			inWord = true
+			continue
+		}
+		if quote == '"' && c == '\\' && i+1 < len(s) {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			inWord = true
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			if inWord {
+				out = append(out, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inWord = true
+	}
+	if inWord {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // collectBotContainer reads the turn's /work/bot back, then removes its container. A container

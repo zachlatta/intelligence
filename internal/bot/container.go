@@ -149,26 +149,59 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 }
 
 // FinishContainer ends the container turn host is running once its agent finished: errText fails
-// it; else answer, the agent's last message, is posted as the bot's reply unless the turn already
-// replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing) or is a reflection's, which
-// is only its summary, and it succeeds —
-// unless answer is a provider/API error, which fails the turn and retries it once.
+// it; else answer (the agent's last message after the turn's last `bot reply`) is posted as the
+// bot's reply unless already posted or quiet (HEARTBEAT_OK / NO_REPLY) or a reflection's, which is only
+// its summary, and the turn succeeds —
+// unless answer is a provider/API error, which fails the turn and retries it once. If the turn
+// already ended itself with `intelligence bot done`, FinishContainer still posts any trailing
+// final answer while unsettled and is an idempotent no-op once settled.
 func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
 	errText = strings.TrimSpace(errText)
 	answer = strings.TrimSpace(answer)
 	if len(answer) > maxMessageBytes {
 		answer = strings.ToValidUTF8(answer[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
 	}
-	if errText != "" && errText != hostclient.BotAgentErrored {
-		return s.Fail(ctx, account, host, turnID, errText)
-	}
 	var providerErr bool
 	var nonProviderFail bool
+	var alreadyDone bool
 	var pushes []pending
-	out, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	out, err := s.moveTurn(ctx, account, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		providerErr = false
 		nonProviderFail = false
+		alreadyDone = false
 		pushes = nil
+		if host == "" || t.Host != host {
+			return ErrNotFound
+		}
+		switch t.Status {
+		case TurnStarting:
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'running', running_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return err
+			}
+			t.Status = TurnRunning
+		case TurnRunning:
+		case TurnSucceeded:
+			alreadyDone = true
+			var settled *time.Time
+			if err := tx.QueryRow(ctx, `SELECT settled_at FROM bot_turns WHERE id = $1`, t.ID).Scan(&settled); err != nil {
+				return err
+			}
+			if settled != nil {
+				return nil // already settled: idempotent no-op
+			}
+		default:
+			return conflict("turn %s is %s: a host acts only for a turn it is running", t.ID, t.Status)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = coalesce(idle_since, $2) WHERE id = $1`, t.ID, now); err != nil {
+			return err
+		}
+		if errText != "" && errText != hostclient.BotAgentErrored {
+			if alreadyDone {
+				return nil // the turn already succeeded via `bot done`
+			}
+			nonProviderFail = true
+			return nil
+		}
 		if msg, ok := DetectProviderError(t.Provider, answer); ok {
 			providerErr = true
 			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, msg, now)
@@ -176,13 +209,19 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			return err
 		}
 		if errText != "" {
+			if alreadyDone {
+				return nil
+			}
 			nonProviderFail = true
 			return nil
 		}
-		if !needsAnswer(*t) || answer == "" {
+		if !needsFinalCheck(*t) || answer == "" {
 			return nil
 		}
 		if t.Kind == KindReflect {
+			if alreadyDone { // one that ended itself has no more to say
+				return nil
+			}
 			outcome, err := keepReflectionTx(ctx, tx, *t, answer)
 			if err != nil {
 				return err
@@ -190,19 +229,29 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			_, err = tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, outcome)
 			return err
 		}
-		quiet, err := keepsQuietTx(ctx, tx, *t, answer)
-		if err != nil {
-			return err
-		}
-		if quiet && t.Kind == KindComms && t.Outcome == "replied" { // it has said it in its topic
-			return nil
-		}
-		if quiet {
-			_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)
-			return err
-		}
-		if t.Kind == KindComms {
-			return finalAnswerInTopicTx(ctx, tx, account, *t, answer, now)
+		if t.Replied {
+			if isQuiet(answer) {
+				return nil
+			}
+			dup, err := alreadyPostedInTurnTx(ctx, tx, t.ID, answer)
+			if err != nil || dup {
+				return err
+			}
+		} else {
+			quiet, err := keepsQuietTx(ctx, tx, *t, answer)
+			if err != nil {
+				return err
+			}
+			if quiet && t.Kind == KindComms && t.Outcome == "replied" { // it has said it in its topic
+				return nil
+			}
+			if quiet {
+				_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)
+				return err
+			}
+			if t.Kind == KindComms {
+				return finalAnswerInTopicTx(ctx, tx, account, *t, answer, now)
+			}
 		}
 		a := turnActor(*t)
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
@@ -212,7 +261,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
 		return err
 	})
 	if err != nil {
@@ -224,6 +273,9 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 	}
 	if nonProviderFail {
 		return s.Fail(ctx, account, host, turnID, errText)
+	}
+	if alreadyDone {
+		return out, nil
 	}
 	t, err := s.Done(ctx, account, host, turnID, "")
 	if err != nil {

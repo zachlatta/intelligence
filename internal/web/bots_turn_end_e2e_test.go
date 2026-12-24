@@ -127,7 +127,7 @@ func TestTurnsEndWithTheirWholeAnswerWhileReportsAreLate(t *testing.T) {
 				time.Sleep(delay / 2)
 			}
 			reply(whole)
-			say(agent, "Sent.")
+			say(agent, bot.NoReply)
 		}},
 		{name: "warm agent, quick answer", want: whole, only: true, work: func(id, agent string) { say(agent, whole) }},
 		{name: "warm agent, ends on a tool call", want: whole, only: true, work: func(id, agent string) {

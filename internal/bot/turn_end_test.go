@@ -266,7 +266,7 @@ func TestCaseCTurnStaysOpenAfterAnEarlyReply(t *testing.T) {
 				f.after(2 * time.Second)
 				f.open("after its second reply")
 
-				f.entry("agent-1", 14, f.clock.Now(), said("Sent."))
+				f.entry("agent-1", 14, f.clock.Now(), said(NoReply))
 				f.report("agent-1", "idle", f.ago(0))
 				f.after(0)
 				f.open("before it settled")
@@ -433,7 +433,7 @@ func TestARepliedTurnStaysOpenOnAnOldIdle(t *testing.T) {
 	f.entry("agent-1", 3, f.clock.Now(), used("shell", "completed"))
 	f.after(10 * time.Second)
 	f.open("with an old idle")
-	f.entry("agent-1", 4, f.clock.Now(), said("Sent."))
+	f.entry("agent-1", 4, f.clock.Now(), said(NoReply))
 	f.report("agent-1", "idle", f.ago(0))
 	f.after(0)
 	f.after(time.Second)
