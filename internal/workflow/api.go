@@ -19,6 +19,13 @@ import (
 // AgentHeader names the calling Paseo agent (PASEO_AGENT_ID) on host-key CLI requests.
 const AgentHeader = "X-Paseo-Agent-Id"
 
+// HostKeyHeader and BotTurnHeader go with a message an agent sends a bot with its approval token
+// (`intelligence bot message` in a bot's turn): this host's key and the turn, which show where it comes from.
+const (
+	HostKeyHeader = "X-Intelligence-Host-Key"
+	BotTurnHeader = "X-Intelligence-Bot-Turn"
+)
+
 // APIActor identifies the scoped workflow API key performing an action.
 type APIActor struct {
 	KeyID   string

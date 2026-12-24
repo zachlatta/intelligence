@@ -15,20 +15,54 @@ import (
 // once, wanting no answer; and the outcome of what the owner asked for reaches them in the main chat of
 // the bot they asked, whichever bot, goal or run it went through (the asked_message_id each carries along).
 
-// askingTurnTx is the bot's turn an agent with a token sends a message from, if it is one, and the
-// owner's message that turn works for.
-func askingTurnTx(ctx context.Context, tx pgx.Tx, account int64, actor Actor) (turn string, asked int64, err error) {
-	if actor.TokenID == "" || !uuidRe.MatchString(actor.TokenID) {
-		return "", 0, nil
+// askingTurnTx is the bot's turn an agent with a token sends a message to bot to from, the owner's message
+// that turn works for, and, with no turn or none its answer can go back to, why. The turn is the one the agent
+// names, and only when all else fits it: the host whose key came with the token runs it now, on that agent (or
+// has not said yet on which), and no other bot's agent asked for the token. A bot's token outlives the agent
+// that asked for it, so its bot is the one asking_bot finds. A container's turn is never named here:
+// it needs its run token (botTurnBound in internal/web).
+func askingTurnTx(ctx context.Context, tx pgx.Tx, account int64, actor Actor, to string) (turn string, asked int64, lost string, err error) {
+	if !uuidRe.MatchString(actor.TokenID) {
+		return "", 0, "", nil
 	}
-	err = tx.QueryRow(ctx, `SELECT t.id::text, coalesce(t.asked_message_id, 0) FROM agent_approval_tokens k JOIN bot_turns t ON t.account_id = k.account_id
-			AND (t.bot_id = k.bot_id OR t.agent_id <> '' AND t.host = k.requested_host AND t.agent_id = k.requested_agent_id)
-		WHERE k.id = $1::uuid AND k.account_id = $2 AND t.status IN ('starting', 'running')
-		ORDER BY t.agent_id <> '' AND t.agent_id = $3 DESC, t.started_at DESC LIMIT 1`, actor.TokenID, account, cleanAgentID(actor.AgentID)).Scan(&turn, &asked)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", 0, nil
+	if actor.Host == "" || actor.SendingTurn == "" {
+		return "", 0, "the server was not shown which bot's turn sent it, if one did", nil
 	}
-	return turn, asked, err
+	notRunning := "the turn it names is not running on this host"
+	if !uuidRe.MatchString(actor.SendingTurn) {
+		return "", 0, notRunning, nil
+	}
+	var bot, name, agent string
+	var live, ownerMain, others bool
+	err = tx.QueryRow(ctx, `SELECT t.id::text, coalesce(t.asked_message_id, 0), t.bot_id::text, b.name, b.owner_main, t.agent_id, t.status IN ('starting', 'running'),
+			coalesce(asker.bot_id, t.bot_id) <> t.bot_id
+		FROM bot_turns t JOIN bots b ON b.id = t.bot_id JOIN agent_approval_tokens k ON k.id = $1::uuid AND k.account_id = t.account_id
+		LEFT JOIN LATERAL asking_bot(k.account_id, k.bot_id, k.requested_host, k.requested_agent_id, k.requested_agent_id, k.created_at) asker ON true
+		WHERE t.id = $2::uuid AND t.account_id = $3 AND t.host = $4 AND t.runtime <> 'container'`, actor.TokenID, actor.SendingTurn, account, actor.Host).
+		Scan(&turn, &asked, &bot, &name, &ownerMain, &agent, &live, &others)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return "", 0, notRunning, nil
+	case err != nil:
+		return "", 0, "", err
+	case others:
+		return "", 0, "its token was asked for by another bot than the one whose turn it names", nil
+	case agent != "" && agent != cleanAgentID(actor.AgentID):
+		return "", 0, "the turn it names is another agent's", nil
+	case !live:
+		return "", 0, "the turn it names has ended", nil
+	case bot == to:
+		lost = "a bot's message to itself is not sent an answer"
+	case !ownerMain:
+		lost = name + " does not have \"Only you and the bot in the main chat\" on"
+	}
+	return turn, asked, lost, nil
+}
+
+// lostAnswerNote tells the sender of message id, which wants an answer, that none will come back and why.
+func lostAnswerNote(id int64, why string) string {
+	return fmt.Sprintf("The answer will not come back by itself: %s. The message was sent. Read what comes of it with: "+
+		`intelligence sql "SELECT a.body FROM bot_messages m JOIN bot_messages a ON a.turn_id = m.turn_id AND a.role = 'bot' WHERE m.id = %d ORDER BY a.id"`, why, id)
 }
 
 // askedOfTx is the bot the owner sent message id to ("" when it is gone).

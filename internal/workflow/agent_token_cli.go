@@ -395,6 +395,7 @@ type agentTokenClient struct {
 	stdout, stderr io.Writer
 	client         *http.Client
 	sleep          func(time.Duration)
+	botTurn        string // the bot's turn it runs in, shown with this host's key beside a token (HostKeyHeader)
 }
 
 // agentTokenDir is where claim secrets and tokens are kept, mode 700.
@@ -465,6 +466,10 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	}
 	if agent := strings.TrimSpace(c.getenv("PASEO_AGENT_ID")); agent != "" {
 		req.Header.Set(AgentHeader, agent)
+	}
+	if c.botTurn != "" {
+		req.Header.Set(HostKeyHeader, key)
+		req.Header.Set(BotTurnHeader, c.botTurn)
 	}
 	if idem != "" {
 		req.Header.Set("Idempotency-Key", idem)

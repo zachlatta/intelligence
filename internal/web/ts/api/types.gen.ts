@@ -308,6 +308,7 @@ export interface BotMessage {
   turnId?: string;
   clientMessageId?: string;
   createdAt: string;
+  answerNote?: string;
 }
 
 export interface BotFile {

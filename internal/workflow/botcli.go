@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,7 +62,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot delete <bot>                                                        (needs bot_delete)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
-      asks for none. --urgent goes before the bot's other background work.
+      asks for none. It goes to the turn that sends this (--turn, else as for the commands of a turn, below);
+      when the server cannot tell which that is, it says so on stderr. --urgent goes before the bot's other background work.
   intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create or bot_edit)
   intelligence bot file rm <bot> --path <path>                                         (needs create or bot_edit)
 
@@ -487,7 +489,21 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return usage(errors.Join(errors.New("message needs --text <text>|@<file>|-"), err))
 		}
-		return withToken(http.MethodPost, "/api/bots/"+ref+"/messages", withSending(map[string]any{"text": msg, "threadId": *thread}))
+		t, err := tok()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		c.botTurn = cmp.Or(strings.TrimSpace(*turn), currentBotTurn(getenv))
+		a := c.do(http.MethodPost, "/api/bots/"+ref+"/messages", t, withSending(map[string]any{"text": msg, "threadId": *thread}))
+		code := c.printJSON(a)
+		var sent struct {
+			AnswerNote string `json:"answerNote"`
+		}
+		if code == 0 && json.Unmarshal(a.body, &sent) == nil && sent.AnswerNote != "" {
+			fmt.Fprintln(stderr, sent.AnswerNote)
+		}
+		return code
 	case "routine":
 		// newRoutine is a new routine's fields, from its flags (with a token or in a turn).
 		newRoutine := func() (map[string]any, error) {
