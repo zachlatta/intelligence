@@ -3211,11 +3211,12 @@ def search(browser):
         # Opening a between-bots result shows it (unfolded)
         if screen:
             app.chat.get_by_role("button", name="Back to Bots").click()
+        # the result for these words, not the one of the search before, which stays until its answer is here
         box.fill("handoff note")
-        expect(hits).to_have_count(1)
-        hits.first.locator("a").click()
+        page.locator(f"[data-search-message='{between_msg_id}'] a").click()
         between_el = app.chat.locator(f"article[data-message-id='{between_msg_id}']")
-        expect(between_el).to_be_visible()
+        expect(page).to_have_url(re.compile(f"message={between_msg_id}$"))
+        expect(between_el).to_be_in_viewport()
         expect(between_el).to_contain_text("handoff note")
 
         # Opening an archived bot result opens the archived bot's chat
@@ -3275,7 +3276,10 @@ def search(browser):
             expect(app.chat.locator(f"article[data-message-id='{target_id}']")).to_be_in_viewport()
             expect(app.chat.locator("[data-to-end]")).to_be_visible()
             app.chat.locator("[data-to-end]").click()
-            # R1: Latest scrolls all the way to the bottom (hides Latest button) and clears unread
+            # R1: Latest scrolls all the way to the bottom (hides Latest button) and clears unread, once the live
+            # chat is there: the saved copy it shows until then may lack the unread messages, and reads nothing
+            expect(app.row("Unread news 2")).to_be_in_viewport()
+            expect(app.chat.locator("[data-updating]")).to_have_count(0)
             expect(app.chat.locator("[data-to-end]")).to_have_count(0)
             dist = page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); return b.scrollHeight - b.clientHeight - b.scrollTop; }")
             check(dist <= 5, f"{label}: Latest did not scroll to the end (dist={dist})")
