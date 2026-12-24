@@ -16,8 +16,6 @@ function keyStatus(k: AlertKeyRow): { label: string; tone: string } {
 export function AlertKeys({ bot }: { bot: BotRosterRow }): ReactNode {
   const engine = useEngine();
   const { rows, error } = useQuery(alertKeysQuery(bot.id));
-  const [deviceName, setDeviceName] = useState("");
-  const [ttlDays, setTtlDays] = useState("90");
   const [busy, setBusy] = useState(false);
   const [revokingId, setRevokingId] = useState("");
   const [created, setCreated] = useState<BotAlertKey | null>(null);
@@ -38,10 +36,8 @@ export function AlertKeys({ bot }: { bot: BotRosterRow }): ReactNode {
   const create = async (e: FormEvent<HTMLFormElement>): Promise<void> => {
     e.preventDefault();
     const form = e.currentTarget;
-    const fd = new FormData(form);
-    const name = (deviceName || String(fd.get("deviceName") ?? "")).trim();
-    const daysRaw = (String(fd.get("ttlDays") ?? "") || ttlDays).trim();
-    const days = Number(daysRaw || "90");
+    const d = new FormData(form);
+    const name = String(d.get("deviceName") ?? "").trim();
     if (!name) {
       setProblem("Enter a device name.");
       return;
@@ -54,13 +50,11 @@ export function AlertKeys({ bot }: { bot: BotRosterRow }): ReactNode {
       const res = await fetchJSON<BotAlertKey, CreateBotAlertKeyRequest>(
         "POST",
         `/api/bots/${encodeURIComponent(bot.id)}/alert-keys`,
-        { deviceName: name, ttlDays: days },
+        { deviceName: name, ttlDays: Number(d.get("ttlDays")) },
         { redirectOnUnauthorized: true },
       );
       engine.haptics.play("confirm");
       setCreated(res);
-      setDeviceName("");
-      setTtlDays("90");
       form.reset();
       setNote(`Alert key created for ${res.deviceName}.`);
       await refresh();
@@ -128,8 +122,6 @@ export function AlertKeys({ bot }: { bot: BotRosterRow }): ReactNode {
                 placeholder="e.g. garage-ups"
                 autoComplete="off"
                 required
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
               />
             </label>
             <label className="flex flex-col gap-1">
@@ -141,8 +133,7 @@ export function AlertKeys({ bot }: { bot: BotRosterRow }): ReactNode {
                 min={1}
                 max={365}
                 required
-                value={ttlDays}
-                onChange={(e) => setTtlDays(e.target.value)}
+                defaultValue={90}
               />
             </label>
           </div>

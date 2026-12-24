@@ -3,10 +3,8 @@ package bot
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,11 +226,6 @@ func randomAlertToken() string {
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
 func formatDeviceAlertTitle(botName, deviceName, title string) string {
 	bn := clipText(webpush.PlainTitle(botName), 48)
 	if bn == "" {
@@ -278,7 +271,7 @@ func (s *Store) CreateAlertKey(ctx context.Context, account int64, botRef, devic
 		out.BotID = b.ID
 		return tx.QueryRow(ctx, `INSERT INTO bot_alert_keys (account_id, bot_id, device_name, key_prefix, key_hash, created_at, expires_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id::text`,
-			account, b.ID, cleanDevice, prefix, sha256Hex(raw), now, expiresAt).Scan(&out.ID)
+			account, b.ID, cleanDevice, prefix, SHA256(raw), now, expiresAt).Scan(&out.ID)
 	})
 	if err != nil {
 		return AlertKey{}, err
@@ -316,7 +309,7 @@ func (s *Store) AuthenticateAlertKey(ctx context.Context, rawKey string) (AlertK
 	if !strings.HasPrefix(rawKey, AlertKeyPrefix) {
 		return AlertKeyAuth{}, ErrAlertKeyInvalid
 	}
-	wantHash := sha256Hex(rawKey)
+	wantHash := SHA256(rawKey)
 	var (
 		auth       AlertKeyAuth
 		storedHash string
@@ -365,8 +358,8 @@ func (s *Store) AuthenticateAlertKey(ctx context.Context, rawKey string) (AlertK
 // remains in notification_events. A nil error does not guarantee phone connectivity, third-party
 // push relay delivery, OS/DND override, an Android banner while that bot's chat is open on screen
 // (ConversationNotifier suppresses banners when isConversationVisible is true, and device alerts
-// are not written as chat messages), or that unread earlier alerts for the same bot and urgency
-// remain separate (Android and Web Push replace notifications sharing the same bot tag/urgency).
+// are not written as chat messages), or that unread earlier alerts for the same bot remain
+// separate (Android replaces one of the same bot and urgency; Web Push, any of the same bot).
 func (s *Store) SendDeviceAlert(ctx context.Context, auth AlertKeyAuth, req DeviceAlertRequest) (DeviceAlertResult, error) {
 	id, title, body, urgency, err := cleanAlertRequest(req)
 	if err != nil {
