@@ -287,6 +287,7 @@ func (l *Link) session(ctx context.Context) error {
 			}
 		case CommandFrame:
 			if f.Command != nil {
+				f.Command.arrived()
 				select {
 				case l.commands <- *f.Command:
 				case <-ctx.Done():

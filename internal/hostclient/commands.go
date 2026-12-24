@@ -42,6 +42,15 @@ type Command struct {
 	// ServerTime is the server's clock as it sent this, so a host whose own is off can still tell
 	// what happened before CreatedAt (stop_run_agents). Zero from a server that does not say.
 	ServerTime time.Time `json:"serverTime,omitzero"`
+	// received is when it came here, on this host's clock: before it waited for anything.
+	received time.Time
+}
+
+// arrived notes when the command came, unless that is known.
+func (c *Command) arrived() {
+	if c.received.IsZero() {
+		c.received = time.Now()
+	}
 }
 
 // CommandUpdate is a command's progress: running, then succeeded (with Result) or failed (with Error).
@@ -484,7 +493,7 @@ func checkCommandText(v any) error {
 }
 
 func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, error) {
-	received := time.Now()
+	cmd.arrived()
 	parsed, err := ParseCommand(cmd.Kind, cmd.Args)
 	if err != nil {
 		return CommandResult{NotStarted: cmd.Kind == BotTurnStartKind}, err
@@ -535,10 +544,10 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	switch a := parsed.(type) { // before they go: stop_run_agents leaves an agent in use again alone
 	case AgentArgs:
 		if cmd.Kind == SendMessageKind {
-			defer w.noteMessage(a.AgentID, cmd.CreatedAt)()
+			w.noteMessage(a.AgentID, cmd.CreatedAt)
 		}
 	case ContinueEmailArgs:
-		defer w.noteMessage(a.AgentID, cmd.CreatedAt)()
+		w.noteMessage(a.AgentID, cmd.CreatedAt)
 	}
 	c := w.waitClient(ctx, cmd)
 	if c == nil {
@@ -612,7 +621,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		} else if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
 			return beforeSend("refresh_agent", err)
 		}
-		if err := c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer); err != nil {
+		if err := w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer); err != nil {
 			result.FailureStage = "send_message"
 			return result, err
 		}
@@ -705,7 +714,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		return res, err
 	case StopRunAgentsArgs:
-		return w.stopRunAgents(ctx, cmd, a, received)
+		return w.stopRunAgents(ctx, cmd, a)
 	case ParkAgentsArgs:
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
@@ -817,9 +826,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 				return r, err
 			}
 			if a.Behavior == Interrupt {
-				return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Interrupt)
+				return r, w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Interrupt)
 			}
-			return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer)
+			return r, w.sendMessage(ctx, c, cmd, a.AgentID, a.Text, paseo.Steer)
 		}
 	}
 	return CommandResult{}, fmt.Errorf("unknown command kind %q", cmd.Kind)
@@ -1184,6 +1193,7 @@ const keepFinished = 1000
 
 // Handle starts cmd unless it is running or finished. It returns at once.
 func (r *Runner) Handle(ctx context.Context, cmd Command) {
+	cmd.arrived()
 	r.mu.Lock()
 	if r.running == nil {
 		r.running, r.finished = map[string]bool{}, map[string]CommandUpdate{}

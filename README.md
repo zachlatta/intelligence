@@ -4688,8 +4688,9 @@ sub-agents only: it ends its own turn. A container run has none: its agents go w
   a sub-agent finished, does not change that time. The host asks again just before it interrupts and
   before each round of signals. The limits: a message that comes in the moment between that look and
   the interrupt is stopped with the turn; one within 5 seconds of the agent's own start counts as its
-  first prompt; and one sent before the run ended that Paseo hands over only afterwards can count as
-  new, so its agent is left working and named.
+  first prompt, and one within a second of Intelligence handing over a message from before the run
+  ended counts as that message; and one sent before the run ended that Paseo itself hands over only
+  afterwards can count as new, so its agent is left working and named.
 - **A follow-up** that goes on with the ended run's orchestrator is sent to the host only once that
   run's stop has finished or expired.
 - **Interrupt only.** No agent is archived or deleted; transcripts, the worktree, its branch and

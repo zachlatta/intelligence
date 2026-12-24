@@ -52,9 +52,12 @@ const (
 	stopLimit = 2 * time.Minute
 	// stopInterrupt bounds one interrupt: the daemon answers once the turn has ended.
 	stopInterrupt = 30 * time.Second
-	// promptSettles is how long after it is sent a prompt may still be recorded: nearly always under
-	// two seconds, as measured. An agent's first prompt, or a message of ours, is known by it.
+	// promptSettles is how long after an agent's start its first prompt may still be recorded: nearly
+	// always under two seconds, as measured.
 	promptSettles = 5 * time.Second
+	// sendSettles is the same for a message to an agent that is there: the daemon records it as it
+	// answers.
+	sendSettles = time.Second
 )
 
 func parseStopRunAgents(decode func(any) error) (any, error) {
@@ -132,32 +135,43 @@ func (t runTree) owner(ag paseo.Agent) ownership {
 	}
 }
 
-// sentMessage is the newest message this client sent an agent: when it was created on the server,
-// and when, on this host's clock, it went out and was answered (to zero: not yet).
-type sentMessage struct{ created, from, to time.Time }
+// messageSend is this client handing the daemon a message: when that was created on the server, and
+// when, on this host's clock, it went out and was answered (to zero: not yet).
+type messageSend struct{ created, from, to time.Time }
 
-// noteMessage remembers that agentID is being sent a message created at at, for stop_run_agents: an
-// ended run's agent that someone writes to afterwards is in use again, from before the daemon
-// records the message. The func it returns notes that the message has been sent.
-func (w *Watcher) noteMessage(agentID string, at time.Time) (sent func()) {
+// noteMessage remembers that agentID has a message created at at, for stop_run_agents: an ended
+// run's agent that someone writes to afterwards is in use again, from before the message goes out.
+func (w *Watcher) noteMessage(agentID string, at time.Time) {
 	if at.IsZero() {
-		return func() {}
+		return
 	}
-	m := &sentMessage{created: at, from: time.Now()}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.messaged == nil {
-		w.messaged = map[string]*sentMessage{}
+		w.messaged, w.sends = map[string]time.Time{}, map[string]*messageSend{}
 	}
-	maps.DeleteFunc(w.messaged, func(_ string, o *sentMessage) bool { return at.Sub(o.created) > 24*time.Hour })
-	if o := w.messaged[agentID]; o == nil || at.After(o.created) {
-		w.messaged[agentID] = m
+	maps.DeleteFunc(w.messaged, func(_ string, t time.Time) bool { return at.Sub(t) > 24*time.Hour })
+	maps.DeleteFunc(w.sends, func(_ string, m *messageSend) bool { return !m.to.IsZero() && time.Since(m.to) > 24*time.Hour })
+	if at.After(w.messaged[agentID]) {
+		w.messaged[agentID] = at
 	}
-	return func() {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		m.to = time.Now()
+}
+
+// sendMessage hands cmd's message to the daemon, and remembers when: the daemon's record of a message
+// from then is this one. The time it waited here before (sendQueued) is not part of it, as
+// what the daemon records meanwhile is someone else's.
+func (w *Watcher) sendMessage(ctx context.Context, c *paseo.Client, cmd Command, agentID, text, during string) error {
+	m := &messageSend{created: cmd.CreatedAt, from: time.Now()}
+	w.mu.Lock()
+	if w.sends != nil {
+		w.sends[agentID] = m
 	}
+	w.mu.Unlock()
+	err := c.SendMessage(ctx, agentID, text, cmd.ID, during)
+	w.mu.Lock()
+	m.to = time.Now()
+	w.mu.Unlock()
+	return err
 }
 
 // writtenToSince reports whether someone wrote to ag after its run ended: at ended on the server's
@@ -169,24 +183,24 @@ func (w *Watcher) writtenToSince(ag paseo.Agent, ended, endedHere time.Time) boo
 		return false
 	}
 	w.mu.Lock()
-	var sent sentMessage
-	if m := w.messaged[ag.ID]; m != nil {
+	created := w.messaged[ag.ID]
+	var sent messageSend
+	if m := w.sends[ag.ID]; m != nil {
 		sent = *m
 	}
 	w.mu.Unlock()
 	last := ag.LastUserMessageAt
 	switch {
-	case sent.created.After(ended):
+	case created.After(ended):
 		return true
 	case !last.After(endedHere):
 		return false
 	case !ag.CreatedAt.IsZero() && last.Before(ag.CreatedAt.Add(promptSettles)):
 		return false // its first prompt, in a start the run's end overtook
-	case !sent.created.IsZero() && !last.Before(sent.from.Truncate(time.Millisecond)) &&
-		(sent.to.IsZero() || last.Before(sent.to.Add(promptSettles))):
-		return false // a message from before the run ended that this host got late
+	case !sent.to.IsZero() && !last.Before(sent.from.Truncate(time.Millisecond)) && last.Before(sent.to.Add(sendSettles)):
+		return false // a message from before the run ended that went out only afterwards
 	}
-	return true
+	return true // also while such a message is on its way: the next look can tell
 }
 
 // agentStop is one stop_run_agents as it runs.
@@ -246,10 +260,10 @@ func (s *agentStop) look(ctx context.Context, c *paseo.Client, server string) (w
 	return working, idle, nil
 }
 
-// stopRunAgents runs stop_run_agents, received at received. It looks at the daemon's live agents
+// stopRunAgents runs stop_run_agents. It looks at the daemon's live agents
 // again and again until nothing of the run has worked for stopQuiet: each pass notes the tree's
 // commands, interrupts what works, and ends the noted commands of the agents that no longer do.
-func (w *Watcher) stopRunAgents(ctx context.Context, cmd Command, a StopRunAgentsArgs, received time.Time) (CommandResult, error) {
+func (w *Watcher) stopRunAgents(ctx context.Context, cmd Command, a StopRunAgentsArgs) (CommandResult, error) {
 	quiet := cmp.Or(w.StopQuiet, stopQuiet)
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(w.StopLimit, stopLimit))
 	defer cancel()
@@ -257,7 +271,7 @@ func (w *Watcher) stopRunAgents(ctx context.Context, cmd Command, a StopRunAgent
 	s := &agentStop{w: w, args: a, ended: cmd.CreatedAt, endedHere: cmd.CreatedAt,
 		parents: map[string]*paseo.Agent{}, ours: map[string]bool{}, left: map[string]string{}}
 	if !cmd.ServerTime.IsZero() { // else an older server: its clock and this host's are taken to agree
-		s.endedHere = received.Add(-cmd.ServerTime.Sub(cmd.CreatedAt))
+		s.endedHere = cmd.received.Add(-cmd.ServerTime.Sub(cmd.CreatedAt))
 	}
 	interrupted := map[string]bool{}    // agents whose turn an interrupt ended
 	working := map[string]paseo.Agent{} // the run's agents still working at the last look, whose interrupt failed

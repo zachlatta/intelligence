@@ -1,6 +1,7 @@
 package hostclient
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -266,6 +267,91 @@ func TestStopRunAgentsAllowsForTheHostsClock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The time the server takes to acknowledge that the command runs is no part of its journey here: what
+// someone writes meanwhile, or wrote after the run ended, stays after it.
+func TestStopRunAgentsCountsFromTheCommandsArrival(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	d.SetAgents(runAgent("orch", "w1", "idle"))
+	w := stopWatcher(t, d)
+	ended := time.Now().Add(-300 * time.Millisecond)
+	d.WriteTo("orch", ended.Add(200*time.Millisecond))
+	u := &updates{}
+	r := &Runner{Exec: w.Execute, Report: func(ctx context.Context, up CommandUpdate) error {
+		if up.Status == CommandRunning {
+			time.Sleep(time.Second) // a slow acknowledgment
+		}
+		return u.report(ctx, up)
+	}}
+	r.Handle(t.Context(), Command{ID: "s", Kind: StopRunAgentsKind, CreatedAt: ended, ServerTime: time.Now(), Args: json.RawMessage(stopArgs)})
+	r.Wait()
+	if got := interrupts(d); len(got) != 0 || !slices.Equal(u.statuses(), []string{"s:running", "s:succeeded"}) {
+		t.Errorf("interrupted %v (%v): it was written to after the run ended", got, u.statuses())
+	}
+}
+
+// A message from before the run ended that waits for the turn, or is on its way, is not what someone
+// typed in Paseo since. Once it has gone out it is itself, and starts a turn of the ended run.
+func TestStopRunAgentsTellsAWaitingMessageFromWhatSomeoneTyped(t *testing.T) {
+	t.Parallel()
+	queued := func(t *testing.T, w *Watcher) (gone func()) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = w.Execute(ctx, Command{ID: "q", Kind: SendMessageKind, CreatedAt: time.Now().Add(-time.Second),
+				Args: json.RawMessage(`{"agentId":"orch","text":"later","behavior":"queue"}`)})
+		}()
+		return func() { cancel(); <-done }
+	}
+	t.Run("someone typed while it waits", func(t *testing.T) {
+		t.Parallel()
+		d := daemon(t)
+		d.SetAgents(runAgent("orch", "w1", "running"))
+		w := stopWatcher(t, d)
+		defer queued(t, w)()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			w.mu.Lock()
+			waits := len(w.queues["orch"]) == 1
+			w.mu.Unlock()
+			if waits {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the message never waited")
+			}
+		}
+		ended := time.Now()
+		d.WriteTo("orch", ended.Add(50*time.Millisecond))
+		if _, err := w.Execute(t.Context(), Command{ID: "s", Kind: StopRunAgentsKind, CreatedAt: ended, ServerTime: time.Now(), Args: json.RawMessage(stopArgs)}); err != nil {
+			t.Fatal(err)
+		}
+		if got := interrupts(d); len(got) != 0 || len(d.Requests("send_agent_message_request")) != 0 {
+			t.Errorf("interrupted %v: someone had typed to it since", got)
+		}
+	})
+	t.Run("it went out after the run ended", func(t *testing.T) {
+		t.Parallel()
+		d := daemon(t)
+		d.SetAgents(runAgent("orch", "w1", "idle"))
+		w := stopWatcher(t, d)
+		eventually(t, w, "orch", func(s PaseoStatus) bool { return len(s.Agents) == 1 })
+		ended := time.Now()
+		defer queued(t, w)()
+		for deadline := time.Now().Add(5 * time.Second); len(d.Requests("send_agent_message_request")) == 0; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the message never went out")
+			}
+		}
+		if _, err := w.Execute(t.Context(), Command{ID: "s", Kind: StopRunAgentsKind, CreatedAt: ended, ServerTime: time.Now(), Args: json.RawMessage(stopArgs)}); err != nil {
+			t.Fatal(err)
+		}
+		if got := interrupts(d); !slices.Equal(got, []string{"orch"}) {
+			t.Errorf("interrupted %v, want the turn the ended run's own message started", got)
+		}
+	})
 }
 
 // An agent's first prompt is recorded a moment after it starts: that is no one using it again.

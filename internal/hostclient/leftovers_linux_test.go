@@ -301,18 +301,19 @@ func TestACommandThatDetachesAfterItWasNotedIsLeftAlone(t *testing.T) {
 // From then on it is theirs, with what it runs.
 func TestStopRunAgentsLeavesAnAgentWrittenToDuringASlowInterruptAlone(t *testing.T) {
 	t.Parallel()
-	ps := agentProcs(t, "resting", "claude")
+	// An id no other test uses: they all see these real processes in /proc.
+	ps := agentProcs(t, "slow-resting", "claude")
 	before := survivors(ps)
 	d := daemon(t)
-	d.SetAgents(runAgent("orch", "w1", "running"), runAgent("resting", "w1", "idle", parentLabel, "orch"),
-		runAgent("below", "w1", "idle", parentLabel, "resting"))
+	d.SetAgents(runAgent("orch", "w1", "running"), runAgent("slow-resting", "w1", "idle", parentLabel, "orch"),
+		runAgent("below", "w1", "idle", parentLabel, "slow-resting"))
 	w := stopWatcher(t, d)
 	w.mu.Lock()
 	w.status.PID = os.Getpid() // this test plays the daemon the runtimes are under
 	w.mu.Unlock()
 	d.OnCancel(func(id string) bool {
 		if id == "orch" {
-			d.WriteTo("resting", stopAt.Add(time.Minute)) // typed in Paseo: no command of ours
+			d.WriteTo("slow-resting", stopAt.Add(time.Minute)) // typed in Paseo: no command of ours
 			d.MoveAgent("below", "running")
 			time.Sleep(300 * time.Millisecond)
 		}
@@ -325,7 +326,7 @@ func TestStopRunAgentsLeavesAnAgentWrittenToDuringASlowInterruptAlone(t *testing
 	if got := survivors(ps); !slices.Equal(got, before) || r.Processes != 0 {
 		t.Errorf("ended %d of the commands of an agent in use again; still there: %v", r.Processes, got)
 	}
-	if got := strings.Join(r.LeftAlone, "\n"); !strings.Contains(got, `"Agent resting"`) || !strings.Contains(got, `"Agent below"`) || len(r.NotStopped) != 0 {
+	if got := strings.Join(r.LeftAlone, "\n"); !strings.Contains(got, `"Agent slow-resting"`) || !strings.Contains(got, `"Agent below"`) || len(r.NotStopped) != 0 {
 		t.Errorf("result = %+v, want both agents named as left alone", r)
 	}
 }
