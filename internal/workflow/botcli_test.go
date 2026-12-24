@@ -141,6 +141,7 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"routine", "rm", "--turn", testTurn, testTurn},
 			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "delete", "id": testTurn}},
 		{[]string{"reply", "--turn", testTurn, "--text", "Done."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Done."}},
+		{[]string{"reply", "--turn", testTurn, "--ack", "--text", "Checking now."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Checking now.", "ack": true}},
 		{[]string{"advise", "--turn", testTurn, "--id", testWorkflow, "--revision", "2", "--verdict", "approve", "--reason", "Looks safe and bounded."},
 			"", "POST", "/api/bot-turns/" + testTurn + "/advise", "Bearer test-host-key", map[string]any{"id": testWorkflow, "revision": 2.0, "verdict": "approve", "reason": "Looks safe and bounded."}},
 		{[]string{"advise", "--turn", testTurn, testWorkflow, "--verdict", "look_first", "--reason", "Check the target repo first."},

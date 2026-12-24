@@ -513,7 +513,7 @@ func turnMessageIDTx(ctx context.Context, tx pgx.Tx, turnID string) int64 {
 	}
 	var id int64
 	_ = tx.QueryRow(ctx, `SELECT coalesce(
-		(SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1),
+		(SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot' AND NOT ack ORDER BY id DESC LIMIT 1),
 		(SELECT coalesce(trigger_message_id, 0) FROM bot_turns WHERE id = $1),
 		0)`, turnID).Scan(&id)
 	return id
@@ -777,12 +777,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			if in.History, err = threadHistory(ctx, tx, b, t); err != nil {
 				return nil, err
 			}
-			if !b.LegacyPrompt && t.Kind == "message" && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner || m.copyOf != 0 }) {
-				var hadSucceeded bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND id <> $2 AND status = 'succeeded')`, b.ID, t.ID).Scan(&hadSucceeded); err != nil {
+			if !b.LegacyPrompt && t.Kind == "message" && hasOwnerMessage(in.Messages) {
+				if in.FirstOwnerTurn, err = firstOwnerTurnTx(ctx, tx, b.ID, t.ID); err != nil {
 					return nil, err
 				}
-				in.FirstOwnerTurn = !hadSucceeded
 			}
 		}
 		// Inject open goals into every turn's prompt to prevent duplicate self-created goals.
@@ -940,7 +938,6 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			prevFiles := prevTurnFiles(prevBaseJSON, prevWroteJSON, prevEndJSON)
 			warmIn := in
 			warmIn.Continuing = true
-			warmIn.FirstOwnerTurn = false
 			warmIn.AwayFor = now.Sub(prevLastAt)
 			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
 			warmIn.OwnerRulesChanged = !b.LegacyPrompt && prevOwnerRulesHash != curOwnerRulesHash
@@ -1151,6 +1148,18 @@ func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b
 	}
 	// The suggestion goes with the refused start, so why does not name it.
 	return "", false, &Error{Status: 409, Msg: strings.TrimSuffix(choice.Message, " Suggestion "+choice.SuggestionID+".")}
+}
+
+// firstOwnerTurnTx reports whether turn is the bot's first to start with a message of the owner's: no
+// other that did has succeeded or is at work. One that failed or was canceled does not count, nor does one
+// of another bot's or agent's that the owner's message only joined on the way (steerTx), which was
+// told nothing of a first turn. The bot's row lock has two that start at once see each other.
+func firstOwnerTurnTx(ctx context.Context, tx pgx.Tx, botID, turn string) (bool, error) {
+	var first bool
+	err := tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM bot_turns p JOIN bot_messages m ON m.turn_id = p.id
+		WHERE p.bot_id = $1 AND p.id <> $2 AND p.kind = 'message' AND p.status IN ('starting', 'running', 'succeeded')
+			AND m.role = 'user' AND m.steer_command_id IS NULL AND (m.origin_class = 'owner' OR m.copy_of_message_id IS NOT NULL))`, botID, turn).Scan(&first)
+	return first, err
 }
 
 // threadHistory is the thread's messages other than turn's new ones, oldest first: at most
@@ -1779,7 +1788,7 @@ func turnHasOwnerMessageTx(ctx context.Context, tx pgx.Tx, turnID string) (bool,
 
 // hasUnansweredOwnerMessageTx reports whether turn t (including any owner message that joined a
 // retry after the first try replied) has an owner message newer than the latest bot reply on t or
-// its first try.
+// its first try. An ack is no reply.
 func hasUnansweredOwnerMessageTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 	var prevID *string
 	if t.RetryOfTurnID != nil && *t.RetryOfTurnID != "" {
@@ -1787,7 +1796,7 @@ func hasUnansweredOwnerMessageTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, 
 	}
 	var lastReplyID int64
 	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM bot_messages
-		WHERE role = 'bot' AND (turn_id = $1::uuid OR ($2::uuid IS NOT NULL AND turn_id = $2::uuid))`,
+		WHERE role = 'bot' AND NOT ack AND (turn_id = $1::uuid OR ($2::uuid IS NOT NULL AND turn_id = $2::uuid))`,
 		t.ID, prevID).Scan(&lastReplyID); err != nil {
 		return false, err
 	}
@@ -1947,7 +1956,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 				if hasOwner {
 					var replyMsgID int64
 					var body string
-					err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body)
+					err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' AND NOT ack ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body)
 					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 						return nil, err
 					}

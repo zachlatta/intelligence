@@ -89,7 +89,8 @@ make the first line of --summary say in plain words what changes for the owner, 
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
-  intelligence bot reply --turn <id> --text <text>|@<file>|-
+  intelligence bot reply [--ack] --turn <id> --text <text>|@<file>|-
+      --ack posts a short progress acknowledgment without replacing your final answer or blocking follow-up steering.
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
       [--urgent] [--no-answer]   (primary bot only; depth 1; its answer comes back by itself, once, unless --no-answer)
@@ -276,6 +277,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	maxTurns := fs.Int("max-turns", 0, "")
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
+	ack := fs.Bool("ack", false, "")
 	preempt := fs.Bool("preempt", false, "")
 	jsonOut := fs.Bool("json", false, "")
 	sessionFile := str("session-file")
@@ -681,7 +683,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return usage(errors.Join(errors.New("reply needs --text <text>|@<file>|-"), err))
 		}
-		return withKey("/reply", map[string]string{"text": msg})
+		req := map[string]any{"text": msg}
+		if *ack {
+			req["ack"] = true
+		}
+		return withKey("/reply", req)
 	case "advise":
 		reqID := strings.TrimSpace(*goalIDFlag)
 		if reqID == "" && len(pos) > 0 {

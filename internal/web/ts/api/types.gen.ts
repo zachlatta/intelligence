@@ -729,6 +729,7 @@ export interface BotStreamMessage {
   body: string;
   html: string;
   turnId: string;
+  ack?: boolean;
   backupModel?: string;
   backupFor?: string;
   clientMessageId?: string;

@@ -124,6 +124,8 @@ type botStreamMessage struct {
 	Body        string `json:"body"`
 	HTML        string `json:"html"`
 	TurnID      string `json:"turnId"`
+	// Ack is a bot's word of what it is checking, before its answer: its turn works on (bot_messages.ack).
+	Ack bool `json:"ack,omitempty"`
 	// BackupModel is the provider/model that wrote a reply in place of BackupFor, the bot's own model
 	// (or model group), which could not run (bot_turns.backup_for); both empty otherwise.
 	BackupModel string `json:"backupModel,omitempty"`
@@ -483,7 +485,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	if !newest {
 		order = "ASC"
 	}
-	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
+	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at, m.ack,
 			s.from_owner, s.sender, CASE WHEN m.role = 'bot' AND t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, CASE WHEN m.role = 'bot' THEN coalesce(t.backup_for, '') ELSE '' END,
 			bs.between_bots AND NOT h.is_background, -- there it is all there is, so nothing is folded
 			coalesce(o.id, 0), coalesce(o.thread_id::text, ''),
@@ -503,7 +505,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
 		var of botStreamRef
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.BetweenBots, &of.ID, &of.ThreadID, &m.WaitedUntil); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.Ack, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.BetweenBots, &of.ID, &of.ThreadID, &m.WaitedUntil); err != nil {
 			return m, err
 		}
 		if of.ID != 0 { // the owner's own words, passed on

@@ -50,7 +50,7 @@ func turnSaidTx(ctx context.Context, tx pgx.Tx, t Turn) (string, int64, error) {
 			t.ID, t.RetryOfTurnID).Scan(&body)
 		return clipText(body, maxReportRunes), 0, err
 	}
-	err := tx.QueryRow(ctx, `SELECT body, id FROM bot_messages WHERE role = 'bot' AND turn_id IN ($1::uuid, $2::uuid) AND author <> 'goal-engine' ORDER BY id DESC LIMIT 1`,
+	err := tx.QueryRow(ctx, `SELECT body, id FROM bot_messages WHERE role = 'bot' AND NOT ack AND turn_id IN ($1::uuid, $2::uuid) AND author <> 'goal-engine' ORDER BY id DESC LIMIT 1`,
 		t.ID, t.RetryOfTurnID).Scan(&body, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", 0, nil

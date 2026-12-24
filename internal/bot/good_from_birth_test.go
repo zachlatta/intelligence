@@ -69,7 +69,11 @@ func TestNewBotDefaultsToTwoMaxTurnsWithoutChangingExistingBots(t *testing.T) {
 	for _, badVal := range []int{-1, 21} {
 		bs := spec("bad-turns")
 		bs.MaxTurns = badVal
-		wantStatus(t, func() error { _, err := f.s.Create(f.ctx, f.ann, owner, bs); return err }(), 400)
+		_, err := f.s.Create(f.ctx, f.ann, owner, bs)
+		wantStatus(t, err, 400)
+		if !strings.Contains(err.Error(), "2 for new bots") {
+			t.Errorf("bad maxTurns error = %q, want mention of new-bot default 2", err)
+		}
 	}
 
 	// A brand-new bot can answer chat while a goal round runs.
@@ -153,7 +157,8 @@ func TestNewBotDefaultsToTwoMaxTurnsWithoutChangingExistingBots(t *testing.T) {
 }
 
 // Non-legacy bots get first-turn onboarding guidance on their very first owner message and the
-// fast-acknowledgment rule in their shared rules; legacy_prompt bots get neither.
+// fast-acknowledgment rule on owner-message turns only (never on routines, goals, heartbeats,
+// other-bot messages, or legacy_prompt bots).
 func TestPromptFirstTurnOnboardingAndFastAck(t *testing.T) {
 	t.Parallel()
 	bt := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "scout", Name: "Scout", Runtime: RuntimePaseo, MaxTurns: 2}
@@ -161,17 +166,15 @@ func TestPromptFirstTurnOnboardingAndFastAck(t *testing.T) {
 	msgs := []Message{{ID: 1, Role: "user", Origin: OriginOwner, Body: "Track weekly server backups and alert me if one fails."}}
 
 	sys, firstTurn := BuildPrompt(PromptInput{Bot: bt, Turn: tr, Messages: msgs, FirstOwnerTurn: true})
-	for _, want := range []string{
-		">20s",
-		"intelligence bot reply",
-		"<30s",
-	} {
-		if !strings.Contains(sys, want) {
-			t.Errorf("system prompt lacks fast-ack guidance %q", want)
-		}
+	if strings.Contains(sys, ">20s") || strings.Contains(sys, "--ack") {
+		t.Errorf("fast-ack rule must not be in shared system prompt:\n%s", sys)
 	}
 	for _, want := range []string{
+		">20s",
+		"intelligence bot reply --ack",
+		"<30s",
 		"## First-turn setup",
+		"keep what is already specific",
 		"SOUL.md",
 		"USER.md",
 		"AGENTS.md",
@@ -181,21 +184,38 @@ func TestPromptFirstTurnOnboardingAndFastAck(t *testing.T) {
 		"--gate",
 	} {
 		if !strings.Contains(firstTurn, want) {
-			t.Errorf("first-turn prompt lacks onboarding guidance %q:\n%s", want, firstTurn)
+			t.Errorf("first-turn prompt lacks %q:\n%s", want, firstTurn)
 		}
 	}
 
-	// Subsequent turns omit first-turn setup.
+	// Subsequent owner-message turns keep fast-ack but omit first-turn setup.
 	_, laterTurn := BuildPrompt(PromptInput{Bot: bt, Turn: tr, Messages: msgs, FirstOwnerTurn: false})
 	if strings.Contains(laterTurn, "## First-turn setup") {
 		t.Errorf("non-first turn should not include First-turn setup:\n%s", laterTurn)
+	}
+	if !strings.Contains(laterTurn, "intelligence bot reply --ack") {
+		t.Errorf("owner-message turn missing fast-ack guidance:\n%s", laterTurn)
+	}
+
+	// Routine, goal, heartbeat, and other-bot turns never get fast-ack or first-turn setup.
+	for name, in := range map[string]PromptInput{
+		"routine":   {Bot: bt, Turn: Turn{ID: tr.ID, Kind: "routine"}, Routine: &Routine{Name: "Sweep", Instructions: "Check."}},
+		"goal":      {Bot: bt, Turn: Turn{ID: tr.ID, Kind: "goal"}, Goal: &Goal{ID: "77777777-8888-4999-8aaa-000000000000", Title: "Audit"}},
+		"heartbeat": {Bot: bt, Turn: Turn{ID: tr.ID, Kind: "heartbeat"}},
+		"other bot": {Bot: bt, Turn: tr, Messages: []Message{{ID: 2, Role: "user", Origin: OriginBot, Author: "bot:chief", Body: "Status?"}}},
+		"ext agent": {Bot: bt, Turn: tr, Messages: []Message{{ID: 3, Role: "user", Origin: OriginExternalUntrusted, Author: "agent:x", Body: "Ping"}}},
+	} {
+		s, tp := BuildPrompt(in)
+		if strings.Contains(s, "--ack") || strings.Contains(tp, "--ack") || strings.Contains(tp, ">20s") || strings.Contains(tp, "## First-turn setup") {
+			t.Errorf("%s turn unexpectedly included fast-ack or first-turn setup:\n%s", name, tp)
+		}
 	}
 
 	// Legacy prompt bots omit both fast-ack and first-turn setup.
 	legacy := bt
 	legacy.LegacyPrompt = true
 	legSys, legTurn := BuildPrompt(PromptInput{Bot: legacy, Turn: tr, Messages: msgs, FirstOwnerTurn: true})
-	if strings.Contains(legSys, ">20s") || strings.Contains(legTurn, "## First-turn setup") {
+	if strings.Contains(legSys, ">20s") || strings.Contains(legTurn, ">20s") || strings.Contains(legTurn, "--ack") || strings.Contains(legTurn, "## First-turn setup") {
 		t.Errorf("legacy prompt bot should omit fast-ack and first-turn setup")
 	}
 
@@ -259,11 +279,11 @@ func TestFreshUnpinnedBotFirstTurnPlacementOnboardingAndSecondTurn(t *testing.T)
 	if host1 != "ready-host" || a1.Provider != "claude" || a1.Model != "claude-opus-5-5" {
 		t.Fatalf("first turn placed on %s with %s/%s, want ready-host claude/claude-opus-5-5", host1, a1.Provider, a1.Model)
 	}
-	if !strings.Contains(a1.TurnPrompt, "## First-turn setup") {
-		t.Errorf("first turn TurnPrompt missing First-turn setup:\n%s", a1.TurnPrompt)
+	if !strings.Contains(a1.TurnPrompt, "## First-turn setup") || !strings.Contains(a1.TurnPrompt, "intelligence bot reply --ack") {
+		t.Errorf("first turn TurnPrompt missing First-turn setup or fast-ack:\n%s", a1.TurnPrompt)
 	}
-	if !strings.Contains(a1.Prompt, ">20s") || !strings.Contains(a1.Prompt, "several threads at once") {
-		t.Errorf("first turn Prompt missing fast-ack or multi-turn guidance")
+	if !strings.Contains(a1.Prompt, "several threads at once") {
+		t.Errorf("first turn Prompt missing multi-turn guidance")
 	}
 
 	// Finish turn 1; turn 2 continues warm on ready-host and does not repeat First-turn setup.
@@ -277,4 +297,301 @@ func TestFreshUnpinnedBotFirstTurnPlacementOnboardingAndSecondTurn(t *testing.T)
 	if strings.Contains(a2.TurnPrompt, "## First-turn setup") {
 		t.Errorf("second turn unexpectedly repeated First-turn setup:\n%s", a2.TurnPrompt)
 	}
+	if !strings.Contains(a2.TurnPrompt, "intelligence bot reply --ack") {
+		t.Errorf("second owner turn missing fast-ack guidance:\n%s", a2.TurnPrompt)
+	}
+}
+
+// botSaid is what the bot posted for turn, oldest first.
+func (f *engineFixture) botSaid(turn string) []string {
+	f.t.Helper()
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id`, turn)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	said, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return said
+}
+
+// Sending an ack reply on a Paseo turn posts the short ack to the thread without marking the turn
+// replied: an owner follow-up still steers into the running turn, the real final answer is posted
+// when the agent finishes, and the phone notification carries the real final answer (not the ack).
+func TestAckReplyPreservesFinalAnswerSteeringAndPhoneNotificationPaseo(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+
+	m1 := f.post("chief", "Check all three backup servers and report status.")
+	f.pass()
+	f.run(m1.TurnID, "agent-1")
+
+	ack, err := f.s.AckReply(f.ctx, f.ann, "host-1", m1.TurnID, "Checking the backup servers now.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack.Body != "Checking the backup servers now." {
+		t.Fatalf("ack = %+v", ack)
+	}
+	turn, _ := f.turn(m1.TurnID)
+	if turn.Replied || turn.Outcome != "" {
+		t.Fatalf("turn after ack = replied:%v outcome:%q, want false and empty", turn.Replied, turn.Outcome)
+	}
+	if len(f.push.msgs) != 0 {
+		t.Fatalf("ack triggered premature phone push: %+v", f.push.msgs)
+	}
+
+	// Owner sends a follow-up while the turn is working: it must steer into the running agent.
+	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Also check the archive host.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.TurnID != m1.TurnID {
+		t.Fatalf("follow-up queued new turn %s instead of steering into %s", m2.TurnID, m1.TurnID)
+	}
+	steers := f.commands(hostclient.SendMessageKind)
+	if len(steers) != 1 {
+		t.Fatalf("expected 1 steer command, got %d", len(steers))
+	}
+	if text := string(steers[0].Args); !strings.Contains(text, "an `--ack` is not one") {
+		t.Errorf("the follow-up does not say that an ack is no answer: %s", text)
+	}
+	f.finish(steers[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+
+	// Agent finishes and posts its real final answer via transcript; finalize + settleTurn must
+	// post the final answer and notify the phone with it (not the ack).
+	f.clock.Add(steerGrace + time.Second)
+	f.agent("agent-1", "idle", 2, "All three backup servers and archive are green.")
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+
+	turn, _ = f.turn(m1.TurnID)
+	if turn.Status != TurnSucceeded || !turn.Replied || turn.Outcome != "replied" {
+		t.Fatalf("finished turn = %+v, want succeeded and replied", turn)
+	}
+	bodies := f.botSaid(m1.TurnID)
+	if len(bodies) != 2 || bodies[0] != "Checking the backup servers now." || bodies[1] != "All three backup servers and archive are green." {
+		t.Fatalf("bot messages = %q, want ack then final answer", bodies)
+	}
+	if len(f.push.msgs) != 1 || !strings.Contains(f.push.msgs[0].Body, "All three backup servers and archive are green.") {
+		t.Fatalf("phone push = %+v, want 1 push with real final answer", f.push.msgs)
+	}
+
+	// If a turn sends only an ack and then fails before answering, it still counts as unanswered
+	// so the owner receives a failure notice instead of silently treating the ack as an answer.
+	f.collect(m1.TurnID, nil)
+	m3 := f.post("chief", "Check the secondary cluster.")
+	f.pass()
+	f.run(m3.TurnID, "agent-2")
+	if _, err := f.s.AckReply(f.ctx, f.ann, "host-1", m3.TurnID, "Looking at secondary cluster."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", m3.TurnID, "connection reset"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.push.msgs) != 2 || !strings.Contains(f.push.msgs[1].Body, "Your message was not answered") {
+		t.Fatalf("failed ack-only turn push = %+v, want failure notice", f.push.msgs)
+	}
+	if n := f.count(`SELECT count(*) FROM needs_you WHERE kind = 'failed' AND id = $1`, m3.TurnID); n != 1 {
+		t.Errorf("the message that only an ack was said to is in needs_you %d times, want 1", n)
+	}
+}
+
+// Sending an ack reply on a container turn leaves replied=false so FinishContainer still posts the
+// real final answer and notifies the phone with it.
+func TestAckReplyPreservesFinalAnswerAndPhoneNotificationContainer(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.e.Container = ContainerLauncher{}
+	f.publishImage()
+	f.containerHost(f.ann, "box-1")
+
+	sp := spec("box")
+	sp.Runtime = RuntimeContainer
+	if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+		t.Fatal(err)
+	}
+	m := f.post("box", "Audit the nightly logs.")
+	f.pass()
+	cmd, _ := f.turnStartArgs(t, m.TurnID)
+	f.finish(cmd, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-box", AgentID: "agent-box"}, "")
+
+	if _, err := f.s.AckReply(f.ctx, f.ann, "box-1", m.TurnID, "Reading the nightly logs now."); err != nil {
+		t.Fatal(err)
+	}
+	turn, _ := f.turn(m.TurnID)
+	if turn.Replied || turn.Outcome != "" {
+		t.Fatalf("container turn after ack = replied:%v outcome:%q, want false and empty", turn.Replied, turn.Outcome)
+	}
+	if len(f.push.msgs) != 0 {
+		t.Fatalf("container ack triggered premature push: %+v", f.push.msgs)
+	}
+
+	// A container's agent takes no message on the way: a follow-up waits for a turn of its own.
+	m2 := f.post("box", "And the weekly ones.")
+	if m2.TurnID == "" || m2.TurnID == m.TurnID {
+		t.Fatalf("follow-up to a container turn = turn %q, want one of its own", m2.TurnID)
+	}
+
+	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Nightly logs are clean: zero errors.", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+
+	turn, _ = f.turn(m.TurnID)
+	if turn.Status != TurnSucceeded || !turn.Replied || turn.Outcome != "replied" {
+		t.Fatalf("finished container turn = %+v, want succeeded and replied", turn)
+	}
+	bodies := f.botSaid(m.TurnID)
+	if len(bodies) != 2 || bodies[0] != "Reading the nightly logs now." || bodies[1] != "Nightly logs are clean: zero errors." {
+		t.Fatalf("container bot messages = %q, want ack then final answer", bodies)
+	}
+	if len(f.push.msgs) != 1 || !strings.Contains(f.push.msgs[0].Body, "Nightly logs are clean: zero errors.") {
+		t.Fatalf("container phone push = %+v, want 1 push with real final answer", f.push.msgs)
+	}
+
+	// The follow-up is acked and answered in its turn.
+	f.collect(m.TurnID, nil)
+	f.pass()
+	cmd, _ = f.turnStartArgs(t, m2.TurnID)
+	f.finish(cmd, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-box", AgentID: "agent-box-2"}, "")
+	if _, err := f.s.AckReply(f.ctx, f.ann, "box-1", m2.TurnID, "Reading the weekly logs."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m2.TurnID, "The weekly logs are clean too.", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	if said := f.botSaid(m2.TurnID); len(said) != 2 || said[1] != "The weekly logs are clean too." {
+		t.Fatalf("follow-up's messages = %q, want ack then answer", said)
+	}
+	if len(f.push.msgs) != 2 || !strings.Contains(f.push.msgs[1].Body, "The weekly logs are clean too.") {
+		t.Fatalf("follow-up's phone push = %+v, want its answer", f.push.msgs)
+	}
+}
+
+// FirstOwnerTurn triggers on the real first owner message even after routines or bot-to-bot turns
+// already succeeded, runs only once when two first owner messages start concurrently, and retries
+// if the first owner-message turn fails before succeeding.
+func TestFirstOwnerTurnScopingAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("after routine and bot-to-bot turns", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.laneHosts()
+		f.bot(f.ann, "helper")
+
+		// 1. A routine turn succeeds first.
+		r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "helper", RoutineSpec{Name: str("Warmup"), Instructions: str("Check."), Every: str("1h")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := f.s.RunRoutine(f.ctx, f.ann, owner, "helper", r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		f.run(rt, "agent-r")
+		f.end(rt, nil)
+
+		// 2. A bot-to-bot message turn succeeds next.
+		agent := Token(f.token(f.ann, "input"), "")
+		bm, err := f.s.PostMessage(f.ctx, f.ann, agent, "helper", "", "Ping from another agent.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		_, ba := f.turnStartArgs(t, bm.TurnID)
+		if strings.Contains(ba.TurnPrompt, "## First-turn setup") {
+			t.Errorf("non-owner turn should not get First-turn setup:\n%s", ba.TurnPrompt)
+		}
+		f.run(bm.TurnID, "agent-b")
+		f.end(bm.TurnID, nil)
+
+		// 3. Real first owner message STILL gets First-turn setup.
+		om := f.post("helper", "Own our weekly vendor renewals.")
+		f.pass()
+		_, oa := f.turnStartArgs(t, om.TurnID)
+		if !strings.Contains(oa.TurnPrompt, "## First-turn setup") {
+			t.Errorf("real first owner message missed First-turn setup after routine/bot turns:\n%s", oa.TurnPrompt)
+		}
+		if oa.ReuseAgentID != "agent-b" {
+			t.Errorf("first owner turn continues %q, want the warm agent-b, which must be told too", oa.ReuseAgentID)
+		}
+		f.run(om.TurnID, "agent-b")
+		f.end(om.TurnID, nil)
+		next := f.post("helper", "And the monthly ones.")
+		f.pass()
+		if _, na := f.turnStartArgs(t, next.TurnID); strings.Contains(na.TurnPrompt, "## First-turn setup") {
+			t.Errorf("second owner message got First-turn setup again:\n%s", na.TurnPrompt)
+		}
+	})
+
+	t.Run("joined another bot's turn first", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "helper")
+		bm, err := f.s.PostMessage(f.ctx, f.ann, Token(f.token(f.ann, "input"), ""), "helper", "", "Ping from another agent.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		f.run(bm.TurnID, "agent-b")
+		if m := f.post("helper", "Hello there."); m.TurnID != bm.TurnID {
+			t.Fatalf("owner message went to turn %s, want it steered into %s", m.TurnID, bm.TurnID)
+		}
+		f.finish(f.commands(hostclient.SendMessageKind)[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+		f.end(bm.TurnID, nil)
+		om := f.post("helper", "Own our weekly vendor renewals.")
+		f.pass()
+		if _, a := f.turnStartArgs(t, om.TurnID); !strings.Contains(a.TurnPrompt, "## First-turn setup") {
+			t.Errorf("owner's first turn missed First-turn setup:\n%s", a.TurnPrompt)
+		}
+	})
+
+	t.Run("concurrent first owner messages", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.laneHosts()
+		f.bot(f.ann, "helper") // max_turns = 2 by default
+		side := f.thread("helper", "Side")
+		t1 := f.say("helper", "", "First message in main.")
+		t2 := f.say("helper", side, "Simultaneous message in side.")
+		f.pass()
+		_, a1, ok1 := f.started(t1)
+		_, a2, ok2 := f.started(t2)
+		if !ok1 || !ok2 {
+			t.Fatalf("expected both turns to start with max_turns=2 (ok1=%v ok2=%v)", ok1, ok2)
+		}
+		has1 := strings.Contains(a1.TurnPrompt, "## First-turn setup")
+		has2 := strings.Contains(a2.TurnPrompt, "## First-turn setup")
+		if has1 == has2 {
+			t.Fatalf("expected exactly one concurrent first owner turn to get First-turn setup, got has1=%v has2=%v", has1, has2)
+		}
+	})
+
+	t.Run("retries after failed first owner turn", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "helper")
+		m1 := f.post("helper", "Track home energy bills.")
+		f.pass()
+		f.run(m1.TurnID, "agent-1")
+		if _, err := f.s.Fail(f.ctx, f.ann, "host-1", m1.TurnID, "network error"); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		f.collect(m1.TurnID, nil)
+
+		m2 := f.post("helper", "Try again: track home energy bills.")
+		f.pass()
+		_, a2 := f.turnStartArgs(t, m2.TurnID)
+		if !strings.Contains(a2.TurnPrompt, "## First-turn setup") {
+			t.Errorf("owner turn after failed first turn missed First-turn setup:\n%s", a2.TurnPrompt)
+		}
+	})
 }

@@ -638,16 +638,25 @@ func (a *app) dismissBotPost(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// botTurnReply: POST /api/bot-turns/{id}/reply {"text"}: 201 the bot's message.
+// botTurnReply: POST /api/bot-turns/{id}/reply {"text", "ack"?}: 201 the bot's message.
 func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Text string `json:"text"`
+			Ack  bool   `json:"ack"`
 		}
 		if !decodeBot(w, r, &req) {
 			return
 		}
-		m, err := a.bots.Reply(r.Context(), acct.ID, host, r.PathValue("id"), req.Text)
+		var (
+			m   bot.Message
+			err error
+		)
+		if req.Ack {
+			m, err = a.bots.AckReply(r.Context(), acct.ID, host, r.PathValue("id"), req.Text)
+		} else {
+			m, err = a.bots.Reply(r.Context(), acct.ID, host, r.PathValue("id"), req.Text)
+		}
 		if err != nil {
 			botAnswer(w, err)
 			return

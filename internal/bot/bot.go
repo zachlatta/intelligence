@@ -516,7 +516,7 @@ func normalize(b *Bot, quiet QuietHours) error {
 		return bad("notify policy is all, important, urgent_only or none, not %q", b.NotifyPolicy)
 	}
 	if b.MaxTurns < 0 || b.MaxTurns > maxMaxTurns {
-		return bad("maxTurns is 1 to %d turns at once, or 0 for the default (%d)", maxMaxTurns, DefaultMaxTurns)
+		return bad("maxTurns is 1 to %d turns at once, or 0 for the default (%d for new bots; %d for existing)", maxMaxTurns, NewBotDefaultMaxTurns, DefaultMaxTurns)
 	}
 	if b.OwnerMain && b.sharesCheckout() {
 		return bad("its main chat cannot be only you and the bot while its turns share one checkout: two would edit it at once. Take its repository off first")
@@ -938,10 +938,14 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	if err != nil {
 		return "", "", err
 	}
+	posted := "If you already posted with `intelligence bot reply`, reply again for this."
+	if !b.LegacyPrompt {
+		posted = "If you already posted your answer with `intelligence bot reply` (an `--ack` is not one), reply again for this."
+	}
 	text := fmt.Sprintf("--- Follow-up in turn %s (bot %s) ---\n\n[%s, %s]\n%s\n\n"+
 		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
-		"answer (posted to the thread for you). If you already posted with `intelligence bot reply`, reply again for this.\n",
-		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
+		"answer (posted to the thread for you). %s\n",
+		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body, posted)
 	tells := b.OwnerMain && thread == b.DefaultThreadID && m.Origin == OriginOwner && seen != nil
 	if tells { // what came into the chat after the turn began, which the owner may be speaking of
 		var o otherSide

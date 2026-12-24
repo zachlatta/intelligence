@@ -239,7 +239,7 @@ The hierarchy is hosts > workspaces > agents:
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
-  `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
@@ -5372,7 +5372,11 @@ turn's agent (`send_message`, `steer`, headed with the turn's id and asking for 
 both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
 (`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
 steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
-other. A turn goes `queued`, `starting` (a host took it),
+other. Before longer work on an owner's message the bot says in a line what it is checking
+(`intelligence bot reply --ack`, `bot_messages.ack`): that is no reply, so follow-ups still steer
+into the turn and its answer is still posted and notified. The turn prompt asks for it only when the
+turn has a message of the owner's, and never of a `legacy_prompt` bot; the first such turn
+(`firstOwnerTurnTx`) is also told to shape the bot's own files. A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
@@ -5507,8 +5511,9 @@ cannot have it (400), as its two sides would share the checkout. With it on:
 - *The owner never waits for it.* The place `max_turns` keeps for chat is the main chat's alone.
   In the background, within one thread too, the owner's answers and urgent messages go first, then other
   messages, then goal rounds and routines (`turnRank`). A
-  bot that runs one turn at a time (`max_turns` 1, the default) runs one in the background and the
-  main chat's beside it, so the owner's message starts at once. On a host whose client is older than
+  bot that runs one turn at a time (existing bots with `max_turns` NULL or explicit `1`, while new
+  bots default to `2`) runs one in the background and the main chat's beside it, so the owner's
+  message starts at once. On a host whose client is older than
   lanes the two share the bot's main folder. When background work
   has waited an hour for a start, the owner is told once (`bots.stall_told_at`).
   `bot_turns.from_owner` says whether a waiting turn keeps the owner waiting.
@@ -5563,8 +5568,8 @@ containers and model groups:
   made (`threadId`): its rounds, progress and questions are there, and a reply there answers it.
   The main chat gets one short line with a link when a goal starts, needs input, pauses or finishes
   (the background, with `owner_main`: The main chat, above).
-  It stays free to chat only for a bot with `owner_main`, or one that may run more than one turn at a time (`maxTurns` above 1,
-  and on the `paseo` runtime no repository: Lanes, above); for any other, the default, a message
+  It stays free to chat only for a bot with `owner_main`, or one that may run more than one turn at a time (`maxTurns` above 1 — the default for new bots is 2 —
+  and on the `paseo` runtime no repository: Lanes, above); for single-lane bots (`maxTurns` 1 or legacy NULL, or a shared Paseo checkout), a message
   there waits for the round at work, and the answer to `/goal` says so. A goal made before this keeps the thread it had. A bot works on one goal at a
   time; the others wait their turn.
 - **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
@@ -5943,7 +5948,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
@@ -5961,7 +5966,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
-| `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
+| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`); with `"ack": true`, posts a short word of what it is checking, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |

@@ -129,7 +129,7 @@ function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
   if (at < 0) messages.push(m);
   else messages.splice(at, 0, m);
   const next = { ...t, messages };
-  if (m.role === "bot" && m.turnId) {
+  if (m.role === "bot" && m.turnId && !m.ack) {
     // what its live bubble was showing becomes this reply; its steps stay above it
     const was = t.live[m.turnId];
     next.posted = { ...t.posted, [m.turnId]: { text: was?.text ?? t.posted[m.turnId]?.text ?? "", steps: was?.steps ?? t.posted[m.turnId]?.steps ?? [] } };
@@ -431,7 +431,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   };
   const arrived = new Set<string>();
   // the message that says its turn failed or could not start: the owner's last one in it, which no
-  // fold hides, else its last one
+  // fold hides, or the bot's ack after it, else its last one
   const lastOfTurn = new Map<string, number>();
   const asked = new Map<string, number>(); // the same, of the messages to the bot
   const owners = new Set<string>(); // turns with a message of the owner's
@@ -441,12 +441,12 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     if (!m.turnId) continue;
     if (m.fromOwner) owners.add(m.turnId);
     const says = m.fromOwner || !owners.has(m.turnId);
-    if (says) lastOfTurn.set(m.turnId, m.id);
+    if (says || m.ack) lastOfTurn.set(m.turnId, m.id);
     if (m.role !== "user") continue;
     if (says) asked.set(m.turnId, m.id);
     askers.set(m.turnId, [...(askers.get(m.turnId) ?? []), m]);
   }
-  const replied = new Set(t.messages.filter((m) => m.role !== "user" && m.turnId).map((m) => m.turnId));
+  const replied = new Set(t.messages.filter((m) => m.role !== "user" && m.turnId && !m.ack).map((m) => m.turnId));
   const starts = new Map(t.starts.map((s) => [s.turnId, s]));
   const posts = new Map((t.bot?.posts ?? []).map((p) => [p.id, p])); // as they are now
   const working = t.turns.some((x) => RUNNING.has(x.status));
@@ -462,7 +462,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     }
   };
   const lay = (m: BotStreamMessage): void => {
-    const reply = m.role === "bot" && m.turnId !== "" && m.id >= t.pagedBefore;
+    const reply = m.role === "bot" && m.turnId !== "" && !m.ack && m.id >= t.pagedBefore;
     const first = reply && !replies.has(m.turnId);
     const key = reply ? replyKey(m.turnId) : m.clientMessageId ? `c-${m.clientMessageId}` : `m-${m.id}`;
     if (reply) replies.set(m.turnId, (replies.get(m.turnId) ?? 0) + 1);
