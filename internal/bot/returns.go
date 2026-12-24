@@ -85,6 +85,10 @@ func toBotTx(ctx context.Context, tx pgx.Tx, b Bot, turn, id, thread, text strin
 	return true, publish(ctx, tx, b.Account, a.ID)
 }
 
+// answerGoesBack: message m, which turn s of bot a sent, wants the answer of the turn that has it sent back.
+const answerGoesBack = `m.role = 'user' AND NOT m.no_answer AND m.answer_to_message_id IS NULL AND s.bot_id <> m.bot_id
+	AND a.owner_main AND a.deleted_at IS NULL`
+
 // returnAnswersTx sends what finished turn t of b answered back to the bots whose messages it had, each
 // once: to the thread each asked from. Not to one that wants no answer, that b wrote to itself in the
 // turn, or whose message was itself an answer. A turn that kept quiet returns nothing; one that failed, why.
@@ -92,8 +96,7 @@ func returnAnswersTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Tim
 	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (s.bot_id, s.thread_id, coalesce(m.asked_message_id, 0)) m.id, s.bot_id::text, s.thread_id::text,
 			coalesce(m.asked_message_id, 0), s.goal_id IS NULL
 		FROM bot_messages m JOIN bot_turns s ON s.id = m.from_turn_id JOIN bots a ON a.id = s.bot_id
-		WHERE m.turn_id = $1 AND m.role = 'user' AND NOT m.no_answer AND m.answer_to_message_id IS NULL AND s.bot_id <> m.bot_id
-		  AND a.owner_main AND a.deleted_at IS NULL
+		WHERE m.turn_id = $1 AND `+answerGoesBack+`
 		  AND NOT EXISTS (SELECT 1 FROM bot_messages r WHERE r.answer_to_message_id = m.id)
 		  AND NOT EXISTS (SELECT 1 FROM bot_messages r WHERE r.from_turn_id = $1 AND r.bot_id = s.bot_id)
 		ORDER BY s.bot_id, s.thread_id, coalesce(m.asked_message_id, 0), m.id DESC`, t.ID)
@@ -154,6 +157,7 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 	if err != nil {
 		return nil, false, err
 	}
+	var lost string // text, for the owner, when t could not even start
 	if t.Status == TurnFailed {
 		again, err := triedAgainTx(ctx, tx, t)
 		if err != nil || again {
@@ -169,6 +173,12 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 				return nil, woken, err
 			}
 			text = "There is news on this, but my turn to tell you of it failed. " + words
+			if t.StartFailed {
+				if lost, err = workNotStartedTx(ctx, tx, t.AskedMessageID); err != nil {
+					return nil, false, err
+				}
+				lost += " " + words
+			}
 		}
 	}
 	if text == "" {
@@ -185,7 +195,7 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 	if !b.OwnerMain {
 		return nil, false, nil
 	}
-	p, err := askedPostTx(ctx, tx, b, t, ownerPost{ThreadID: t.ThreadID, Asked: t.AskedMessageID, About: []int64{said}}, text, now)
+	p, err := askedPostTx(ctx, tx, b, t, ownerPost{ThreadID: t.ThreadID, Asked: t.AskedMessageID, About: []int64{said}}, cmp.Or(lost, text), now)
 	return p, false, err
 }
 

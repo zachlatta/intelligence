@@ -5699,7 +5699,10 @@ turn settling asks for the next as soon as it is due:
   server lacks), or it is not certain (a start sent with no answer, or an older host's failure), the
   turn is `failed` with `start_failed` (and `start_uncertain`), and the owner gets a `bot_alert`
   (unless the 10-minute delayed-start alert already went out for this start attempt): for
-  a message, a one-time routine, or a recurring routine's first run in a row to fail so. `POST
+  a message, a one-time routine, or a recurring routine's first run in a row to fail so. When a message's turn
+  only worked for something the owner had asked in another chat, the bot they asked hears of it first, with
+  the switch of The main chat (`owner_main`) on; if no turn of that bot can start either, or without the switch,
+  the owner is told that their message was answered but the work behind it could not start. `POST
   /api/bots/{id}/turns/{tid}/retry` queues that same turn again (a message's turn that did run, and
   failed without a reply, is replaced by a new one instead, `retry_of_turn_id`, which takes its
   messages and is told what it is, once; one that failed at its provider is tried on another model,

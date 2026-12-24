@@ -112,7 +112,8 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 }
 
 // startFailedNoticeTx tells the owner of a turn given up on: a message's, a one-time routine's, or
-// a recurring routine's first in a row. A goal says so itself when it pauses.
+// a recurring routine's first in a row. A goal says so itself when it pauses. Of a message's that worked for
+// something they asked another chat, the bot they asked hears first.
 func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (*pending, error) {
 	if t.Kind == "goal" {
 		return nil, nil
@@ -121,6 +122,22 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		return nil, topicTurnFailedTx(ctx, tx, account, t, "it could not start", now)
 	}
 	body := "Your message was not answered: the bot could not start. Open the chat to retry it."
+	if t.Kind == "message" && t.AskedMessageID != 0 {
+		own, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+		if err != nil {
+			return nil, err
+		}
+		if !own { // it worked behind the chat they wrote to
+			heard, err := askedBotHearsOfStartTx(ctx, tx, account, t.ID, now)
+			if err != nil || heard {
+				return nil, err
+			}
+			if body, err = workNotStartedTx(ctx, tx, t.AskedMessageID); err != nil {
+				return nil, err
+			}
+			body += " Open the chat to retry it."
+		}
+	}
 	if t.Kind != "message" {
 		if t.RoutineID == nil {
 			return nil, nil
@@ -166,6 +183,53 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		return nil, err
 	}
 	return p, nil
+}
+
+// askedBotHearsOfStartTx reports whether the bot the owner asked hears that turn id, at work on it, could not
+// start, before they do: by itself (askedBotHearsTx), or woken here. Nothing of the turn is then left to tell of.
+func askedBotHearsOfStartTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (bool, error) {
+	t, err := lockTurn(ctx, tx, account, id) // with why it failed
+	if err != nil {
+		return false, err
+	}
+	hears, err := askedBotHearsTx(ctx, tx, t)
+	if err != nil {
+		return false, err
+	}
+	if hears && !t.Reports { // only if it goes back to the bot that wrote to it (returnAnswersTx); else nothing says so at once
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages m JOIN bot_turns s ON s.id = m.from_turn_id JOIN bots a ON a.id = s.bot_id
+			WHERE m.turn_id = $1 AND `+answerGoesBack+`)`, t.ID).Scan(&hears); err != nil {
+			return false, err
+		}
+	}
+	if !hears {
+		b, err := loadBotAny(ctx, tx, account, t.BotID)
+		if err != nil {
+			return false, err
+		}
+		words, err := untoldWordsTx(ctx, tx, b.Name, t)
+		if err != nil {
+			return false, err
+		}
+		if hears, err = wakeAskedTx(ctx, tx, account, t.AskedMessageID, words, now); err != nil || !hears {
+			return false, err
+		}
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_delayed_since = NULL WHERE id = $1`, t.ID, now)
+	return true, err
+}
+
+// workNotStartedTx tells the owner that work on their message asked could not start, and whether the chat they
+// wrote it in answered them.
+func workNotStartedTx(ctx context.Context, tx pgx.Tx, asked int64) (string, error) {
+	var answered bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages m JOIN bot_messages r ON r.turn_id = m.turn_id AND r.role = 'bot' WHERE m.id = $1)`, asked).Scan(&answered); err != nil {
+		return "", err
+	}
+	if answered {
+		return "Your message was answered, but the work behind it could not start.", nil
+	}
+	return "The work behind your message could not start.", nil
 }
 
 // requeueTurnTx puts turn id back in the queue as if it had never started, to be tried at at (nil:
