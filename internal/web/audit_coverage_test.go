@@ -203,6 +203,18 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-turns/{id}/proposals/{proposal}/{action}": {Trail: "agent_approval_token_uses"},
 	"POST /api/bot-turns/{id}/workflows/{workflow}/runs":     {Trail: "agent_approval_token_uses"},
 
+	// --- Channels ---
+	"PUT /api/comms/settings":                      {Trail: "audit_events"},
+	"POST /api/comms/channels":                     {Trail: "audit_events"},
+	"POST /api/comms/topics":                       {ExemptReason: "messages in Channels, kept in comms_messages; message text must not be copied to audit_events"},
+	"POST /api/comms/topics/{topic}/messages":      {ExemptReason: "messages in Channels, kept in comms_messages; message text must not be copied to audit_events"},
+	"POST /api/comms/topics/{topic}/resolve":       {ExemptReason: "each resolve, change of the decision and reopening is a message of the topic (comms_messages: who, when, what was decided)"},
+	"POST /api/comms/topics/{topic}/reopen":        {ExemptReason: "each resolve, change of the decision and reopening is a message of the topic (comms_messages: who, when, what was decided)"},
+	"POST /api/comms/topics/{topic}/read":          {ExemptReason: "UI unread cursor update, kept in comms_reads"},
+	"POST /api/comms/messages/{message}/reactions": {ExemptReason: "emoji reaction to a chat message, kept in comms_reactions; changes no setting and wakes no bot"},
+	"POST /api/bot-turns/{id}/comms/{op}":          {ExemptReason: "a bot's reads, messages, reactions and resolves in Channels; what it says and resolves is in comms_messages with its turn"},
+	"POST /api/bot-turns/{id}/peer-page":           {ExemptReason: "reads another bot's page; writes nothing"},
+
 	// --- Devboxes, spending limits, and images ---
 	"POST /api/devbox/proposals":                                {ExemptReason: "creates a pending devbox quote/proposal in devbox_proposals; approve/deny are audited"},
 	"POST /api/devbox/proposals/{id}/approve":                   {Trail: "audit_events"},

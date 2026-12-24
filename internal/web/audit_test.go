@@ -1196,6 +1196,77 @@ func TestAuditRetryIsWhoeverAskedForIt(t *testing.T) {
 	}
 }
 
+// TestAuditRecordsChannelsSettings: the switches that say which bots may set others to work, and a new
+// channel, are recorded with who changed them. What is said in a topic is not, nor is a switch that
+// was that way already.
+func TestAuditRecordsChannelsSettings(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	do := func(method, path, body string) map[string]any {
+		t.Helper()
+		rec := call(t, h, method, path, body, sameOriginFetch)
+		out := map[string]any{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code >= 300 {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+		}
+		return out
+	}
+	bot := do("POST", "/api/bots", `{"slug":"helper","name":"Helper","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`)["id"].(string)
+	_, last := auditOf(t, d, 0)
+
+	do("PUT", "/api/comms/settings", `{"paused":true}`) // the default
+	do("PUT", "/api/comms/settings", `{"paused":false}`)
+	do("PUT", "/api/comms/settings", `{"paused":false}`)
+	do("PUT", "/api/bots/helper", `{"commsWakesEnabled":true}`)
+	channel := do("POST", "/api/comms/channels", `{"name":"Garden Plans","description":"WORDS"}`)["id"].(string)
+	topic := do("POST", "/api/comms/topics", `{"channel":"garden-plans","topic":"WORDS","text":"WORDS"}`)["topic"].(map[string]any)["id"].(string)
+	do("POST", "/api/comms/topics/"+topic+"/resolve", `{"decision":"WORDS"}`)
+	do("POST", "/api/comms/topics/"+topic+"/reopen", `{}`)
+
+	var got string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(concat_ws(' ', action, object_type, object_id, 'by', actor_kind, actor_id, account_id, summary->>'slug',
+			summary->'changed_fields', summary->'before'->>'paused', summary->'after'->>'paused',
+			summary->'before'->>'comms_wakes_enabled', summary->'after'->>'comms_wakes_enabled'), E'\n' ORDER BY id), '')
+		FROM audit_events WHERE id > $1`, last).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	by := fmt.Sprintf(" by browser %s %d ", ts.acct.Username, ts.acct.ID)
+	want := strings.Join([]string{
+		"bot_comms.update bot_comms bot_comms_settings" + by + `["paused"] true false`,
+		"bot.update bot " + bot + by + `helper ["commsWakesEnabled"] false true`,
+		"comms_channel.create comms_channel " + channel + by + "garden-plans",
+	}, "\n")
+	if got != want {
+		t.Errorf("recorded\n%s\nwant\n%s", got, want)
+	}
+	var words int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit_events WHERE summary::text LIKE '%WORDS%'`).Scan(&words); err != nil || words != 0 {
+		t.Errorf("%d rows hold what was said (%v)", words, err)
+	}
+	page := call(t, h, http.MethodGet, "/audit", "", nil).Body.String()
+	for _, said := range []string{"changed whether bots can wake each other in Channels", "created channel Garden Plans"} {
+		if !strings.Contains(page, said) {
+			t.Errorf("/audit does not say %q", said)
+		}
+	}
+
+	// A change that cannot be recorded does not happen.
+	if _, err := d.Owner.Exec(t.Context(), `CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$;
+		CREATE TRIGGER no_audit BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION no_audit()`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][3]string{{"PUT", "/api/comms/settings", `{"paused":true}`}, {"POST", "/api/comms/channels", `{"name":"Lost"}`}} {
+		if rec := call(t, h, c[0], c[1], c[2], sameOriginFetch); rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s %s unrecorded = %d %s, want 500", c[0], c[1], rec.Code, rec.Body)
+		}
+	}
+	var kept bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT NOT (SELECT bot_comms_paused FROM bot_comms_settings) AND NOT EXISTS (SELECT 1 FROM comms_channels WHERE slug = 'lost')`).Scan(&kept); err != nil || !kept {
+		t.Errorf("a change that was not recorded was kept (%v)", err)
+	}
+}
+
 // TestRevokingASessionIsTheAccountsOwn: a browser signs out another of its account by id, and no
 // other account's; what it cannot is refused, and recorded.
 func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {

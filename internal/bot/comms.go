@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -210,16 +211,28 @@ func CommsPaused(ctx context.Context, q Reader, account int64) (bool, error) {
 	return paused, err
 }
 
-// SetCommsPaused pauses, or lets go, the wakes that bots' posts ask for.
+// SetCommsPaused pauses, or lets go, the wakes that bots' posts ask for, and records the change.
 func (s *Store) SetCommsPaused(ctx context.Context, account int64, actor Actor, paused bool) error {
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		now := s.now()
 		if err := ensureCommsTx(ctx, tx, account, now); err != nil {
 			return err
 		}
+		var was bool
+		if err := tx.QueryRow(ctx, `SELECT bot_comms_paused FROM bot_comms_settings WHERE account_id = $1 FOR UPDATE`, account).Scan(&was); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_comms_settings SET bot_comms_paused = $2, updated_by = $3, updated_at = $4 WHERE account_id = $1`,
 			account, paused, actor.Name, now); err != nil {
 			return err
+		}
+		if paused != was {
+			if err := audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot_comms.update", ObjectType: "bot_comms", ObjectID: "bot_comms_settings",
+				Summary: map[string]any{"before": map[string]any{"paused": was}, "after": map[string]any{"paused": paused}, "changed_fields": []string{"paused"}},
+			}); err != nil {
+				return err
+			}
 		}
 		return publishComms(ctx, tx, account)
 	})
@@ -262,6 +275,12 @@ func (s *Store) CreateChannel(ctx context.Context, account int64, actor Actor, s
 			return conflict("there is a channel %s already", slug)
 		}
 		if err != nil {
+			return err
+		}
+		if err := audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(account), Action: "comms_channel.create", ObjectType: "comms_channel", ObjectID: out.ID,
+			Summary: map[string]any{"slug": slug, "name": name},
+		}); err != nil {
 			return err
 		}
 		return publishComms(ctx, tx, account)

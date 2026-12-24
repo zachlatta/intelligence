@@ -205,8 +205,8 @@ The hierarchy is hosts > workspaces > agents:
   when, and from where?" across the whole account without touching secrets, tokens, passwords, key
   hashes, message text or file contents. `audit_events` records state changes not already covered by
   domain trails (hosts, host keys, browser sign-in/sign-out/failed sign-in/session revocation, agent
-  tokens, connected devices, account and settings changes, bots and routines, workflows and
-  schedules, broker lease hosts, spending limits, and server cleanups) in the **same transaction** as
+  tokens, connected devices, account and settings changes, bots and routines, Channels'
+  settings and new channels, workflows and schedules, broker lease hosts, spending limits, and server cleanups) in the **same transaction** as
   the change, so a change that cannot be recorded does not happen: who (`actor_kind`, `actor_id`; a
   browser's session, device and address), what (`action`, `object_type`, `object_id`), names and
   metadata before and after (`summary`; a field that can hold a secret or text is only named, in

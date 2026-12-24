@@ -831,7 +831,8 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 // files and instructions are named, never copied.
 func auditBot(ctx context.Context, tx pgx.Tx, action string, before *Bot, after Bot, now time.Time) error {
 	state := func(b Bot) map[string]any {
-		return map[string]any{"name": b.Name, "status": b.Status, "runtime": b.Runtime, "host": b.Host, "primary": b.Primary, "model": b.Model}
+		return map[string]any{"name": b.Name, "status": b.Status, "runtime": b.Runtime, "host": b.Host, "primary": b.Primary, "model": b.Model,
+			"comms_wakes_enabled": b.CommsWakesEnabled}
 	}
 	summary := map[string]any{"slug": after.Slug, "name": after.Name, "after": state(after)}
 	if before != nil {

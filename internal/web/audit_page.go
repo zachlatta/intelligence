@@ -129,6 +129,8 @@ var auditWords = map[string][2]string{
 	"bot_routine.auto_pause":                {"paused routine %s", "pause routine %s"},
 	"bot_routine.auto_resume":               {"let routine %s go on", "let routine %s go on"},
 	"bot_routine.auto_end":                  {"ended routine %s", "end routine %s"},
+	"bot_comms.update":                      {"changed whether bots can wake each other in Channels", "change whether bots can wake each other in Channels"},
+	"comms_channel.create":                  {"created channel %s", "create a channel"},
 	"bot_file.write":                        {"wrote bot file %s", "write bot file %s"},
 	"bot_file.delete":                       {"deleted bot file %s", "delete bot file %s"},
 	"bot_owner_rules.update":                {"changed the standing rules for bots", "change the standing rules for bots"},
