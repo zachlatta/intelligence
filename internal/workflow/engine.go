@@ -1678,7 +1678,11 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	} else {
 		m.Secrets = secrets
 	}
-	if err := validChange(m.Change); err != nil {
+	if m.Move == "skip" && m.Change != nil && m.Change.Head == "" {
+		if (m.Change.Base != "" && !commitRe.MatchString(m.Change.Base)) || len(m.Change.Patch) > runner.MaxPatchFiles {
+			return "", bad("the change is not one the CLI reads: run intelligence workflow in the run's worktree.")
+		}
+	} else if err := validChange(m.Change); err != nil {
 		return "", err
 	}
 	if !uuidRe.MatchString(runID) {
@@ -2089,6 +2093,11 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			}
 			if !approved {
 				return "", conflict("this sign-off step requires an ask followed by an explicit human browser approval in Intelligence before advancing (plain replies, rejections, email replies, and API calls do not authorize advancing)")
+			}
+		}
+		if m.Move == "skip" && onSignoffStep(r) {
+			if err := checkSignoffSkip(ctx, tx, r, m.Change); err != nil {
+				return "", err
 			}
 		}
 		// A stale branch does not enter a gate that checks the base: from such a gate it goes back for

@@ -503,3 +503,351 @@ func TestTheServerRefusesALandWithNoTestsRun(t *testing.T) {
 		t.Errorf("%d land checks recorded, want none", n)
 	}
 }
+
+func TestSignoffSkipRefusedWhenPriorSignoffNotStandingForHead(t *testing.T) {
+	t.Parallel()
+
+	postMove := func(g *signoffRig, runID string, payload map[string]any) (int, string) {
+		t.Helper()
+		rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+runID+"/moves",
+			mustJSON(t, payload), map[string]string{"Authorization": "Bearer " + keyOf(t, g.h, "host-1")})
+		return rec.Code, rec.Body.String()
+	}
+
+	t.Run("first-time skip with no prior signoff_changes succeeds", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3})
+		r.must(r.orch, "next", "--summary", "built")
+		r.must(r.orch, "next", "--summary", "passed")
+		r.at("signoff")
+		r.must(r.orch, "skip", "--why", "trivial change, no sign-off needed")
+		r.at("land")
+	})
+
+	t.Run("skip succeeds when latest signoff is standing and matches HEAD", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		r.approve("")
+		r.at("signoff")
+		r.must(r.orch, "skip", "--why", "already approved on this commit")
+		r.at("land")
+	})
+
+	t.Run("skip succeeds when released hold matches HEAD", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		other := g.start(map[string]string{"other.txt": "other\n"}).approved()
+		r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		r.approve("land after run " + other.id + " lands")
+		other.lands()
+		r.at("signoff")
+		r.must(r.orch, "skip", "--why", "hold released on this commit")
+		r.at("land")
+	})
+
+	t.Run("skip refused when HEAD changed after approval", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		r.approve("")
+		r.commit(map[string]string{"app.txt": appLine3 + "extra\n"})
+		newHead := e2eGit(t, r.work, "rev-parse", "HEAD")
+		code, out := postMove(g, r.id, map[string]any{
+			"move":   "skip",
+			"why":    "already approved",
+			"change": map[string]any{"head": newHead},
+		})
+		if code != http.StatusConflict || !strings.Contains(out, "ask") {
+			t.Fatalf("skip with changed HEAD: %d %s, want 409 telling run to ask", code, out)
+		}
+		if cliCode, cliOut := r.cli(r.orch, "skip", "--why", "already approved"); cliCode == 0 || !strings.Contains(cliOut, "409") {
+			t.Fatalf("CLI skip with changed HEAD: exit %d %s, want 409", cliCode, cliOut)
+		}
+		r.at("signoff")
+	})
+
+	t.Run("skip refused when HEAD is missing or empty after approval", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		r.approve("")
+		// Missing change object altogether.
+		code, out := postMove(g, r.id, map[string]any{"move": "skip", "why": "already approved"})
+		if code != http.StatusConflict || !strings.Contains(out, "ask") {
+			t.Fatalf("skip with missing change: %d %s, want 409", code, out)
+		}
+		// Empty HEAD inside change object.
+		code, out = postMove(g, r.id, map[string]any{"move": "skip", "why": "already approved", "change": map[string]any{"head": ""}})
+		if code != http.StatusConflict || !strings.Contains(out, "ask") {
+			t.Fatalf("skip with empty HEAD: %d %s, want 409", code, out)
+		}
+		r.at("signoff")
+	})
+
+	t.Run("skip refused when latest signoff is unapproved", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		// Plain reply without approve:true leaves signoff_changes unapproved.
+		if code, out := r.answer(map[string]any{"text": "Need a small change first."}); code != http.StatusNoContent {
+			t.Fatalf("plain reply: %d %s", code, out)
+		}
+		r.at("signoff")
+		head := e2eGit(t, r.work, "rev-parse", "HEAD")
+		code, out := postMove(g, r.id, map[string]any{"move": "skip", "why": "skip anyway", "change": map[string]any{"head": head}})
+		if code != http.StatusConflict {
+			t.Fatalf("skip on unapproved signoff: %d %s, want 409", code, out)
+		}
+		r.at("signoff")
+	})
+
+	t.Run("skip refused when latest signoff is denied", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		// Case 1: denied via agent token on the open ask.
+		r1 := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		_, token := issueAgentToken(t, g.h, keyOf(t, g.h, "host-1"), `{"scope":"all","actions":["approve","deny"],"ttl":"1h","reason":"review"}`)
+		rec := call(t, anon(g.h), http.MethodPost, "/api/agent-token/runs/"+r1.id+"/deny", mustJSON(t, map[string]string{"text": "No."}), tokenJSON(token))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("deny: %d %s", rec.Code, rec.Body)
+		}
+		r1.at("signoff")
+		head1 := e2eGit(t, r1.work, "rev-parse", "HEAD")
+		if code, out := postMove(g, r1.id, map[string]any{"move": "skip", "why": "skip denied", "change": map[string]any{"head": head1}}); code != http.StatusConflict {
+			t.Fatalf("skip after agent-token deny: %d %s, want 409", code, out)
+		}
+		r1.at("signoff")
+
+		// Case 2: denied event recorded on the same step after an approval.
+		r2 := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		r2.approve("")
+		r2.at("signoff")
+		if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text)
+			SELECT id, account_id, now(), 'denied', step, 'Revoked' FROM workflow_runs WHERE id = $1`, r2.id); err != nil {
+			t.Fatal(err)
+		}
+		head2 := e2eGit(t, r2.work, "rev-parse", "HEAD")
+		if code, out := postMove(g, r2.id, map[string]any{"move": "skip", "why": "skip after post-approval denial", "change": map[string]any{"head": head2}}); code != http.StatusConflict {
+			t.Fatalf("skip after post-approval denied event: %d %s, want 409", code, out)
+		}
+		r2.at("signoff")
+	})
+
+	t.Run("skip refused when run was sent back and re-entered signoff", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		// Sent back from land to signoff without changing HEAD.
+		r.must(r.orch, "back", "signoff", "--why", "re-check signoff")
+		r.at("signoff")
+		head := e2eGit(t, r.work, "rev-parse", "HEAD")
+		code, out := postMove(g, r.id, map[string]any{"move": "skip", "why": "old approval still matches", "change": map[string]any{"head": head}})
+		if code != http.StatusConflict {
+			t.Fatalf("skip after back to signoff: %d %s, want 409", code, out)
+		}
+		r.at("signoff")
+	})
+
+	t.Run("skip refused when hold is waiting, broken, or withdrawn", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		other := g.start(map[string]string{"other.txt": "other\n"})
+
+		// Withdrawn hold: plain reply during waiting hold resumes run on signoff with hold_state='withdrawn'.
+		withdrawn := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		withdrawn.approve("land after run " + other.id + " lands")
+		if code, out := withdrawn.answer(map[string]any{"text": "Hold off on this."}); code != http.StatusNoContent {
+			t.Fatalf("reply withdrawing hold: %d %s", code, out)
+		}
+		withdrawn.at("signoff")
+		headW := e2eGit(t, withdrawn.work, "rev-parse", "HEAD")
+		if code, out := postMove(g, withdrawn.id, map[string]any{"move": "skip", "why": "skip withdrawn", "change": map[string]any{"head": headW}}); code != http.StatusConflict {
+			t.Fatalf("skip on withdrawn hold: %d %s, want 409", code, out)
+		}
+		withdrawn.at("signoff")
+
+		// Waiting hold: refused both while waiting and if running.
+		waiting := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		waiting.approve("land after run " + other.id + " lands")
+		headWait := e2eGit(t, waiting.work, "rev-parse", "HEAD")
+		if code, out := postMove(g, waiting.id, map[string]any{"move": "skip", "why": "skip waiting", "change": map[string]any{"head": headWait}}); code != http.StatusConflict {
+			t.Fatalf("skip while waiting on hold: %d %s, want 409", code, out)
+		}
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'running' WHERE id = $1`, waiting.id); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := postMove(g, waiting.id, map[string]any{"move": "skip", "why": "skip running waiting hold", "change": map[string]any{"head": headWait}}); code != http.StatusConflict {
+			t.Fatalf("skip when running with hold_state=waiting: %d %s, want 409", code, out)
+		}
+
+		// Broken hold: refused when other run fails (and when latest row itself has hold_state='broken').
+		broken := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+		broken.approve("land after run " + other.id + " lands")
+		other.must(other.orch, "fail", "--why", "upstream broken")
+		if code, out := broken.answer(map[string]any{"text": "Noted."}); code != http.StatusNoContent {
+			t.Fatalf("reply after broken hold: %d %s", code, out)
+		}
+		broken.at("signoff")
+		headB := e2eGit(t, broken.work, "rev-parse", "HEAD")
+		if code, out := postMove(g, broken.id, map[string]any{"move": "skip", "why": "skip broken hold re-ask", "change": map[string]any{"head": headB}}); code != http.StatusConflict {
+			t.Fatalf("skip after broken hold re-ask: %d %s, want 409", code, out)
+		}
+		// Direct check when latest signoff_changes row itself has hold_state='broken'.
+		if _, err := g.d.Owner.Exec(t.Context(), `DELETE FROM signoff_changes WHERE run_id = $1 AND approved_at IS NULL`, broken.id); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := postMove(g, broken.id, map[string]any{"move": "skip", "why": "skip broken hold row", "change": map[string]any{"head": headB}}); code != http.StatusConflict {
+			t.Fatalf("skip when latest row has hold_state=broken: %d %s, want 409", code, out)
+		}
+		broken.at("signoff")
+	})
+}
+
+func TestLandedFlagsUncheckedPushOnSignoffRuns(t *testing.T) {
+	t.Parallel()
+
+	uncheckedEvents := func(g *signoffRig, runID string) []string {
+		t.Helper()
+		rows, err := g.d.Owner.Query(t.Context(), `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'land_unchecked' ORDER BY id`, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+
+	t.Run("signoff workflow without land_checks emits land_unchecked and still records landed and notifies siblings", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		sibling := g.start(map[string]string{"sib.txt": "sib\n"})
+		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		base := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "origin/main"))
+		pushed := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "HEAD"))
+		e2eGit(t, r.work, "push", "-q", "origin", "HEAD:main")
+
+		out := r.must("worker", "landed", "--range", base+".."+pushed)
+		if !strings.Contains(out, "land_unchecked") || !strings.Contains(out, "Told 1 other live run") {
+			t.Fatalf("landed output = %q, want land_unchecked warning and sibling notification", out)
+		}
+		if got := r.events("landed"); got != 1 {
+			t.Fatalf("landed events = %d, want 1", got)
+		}
+		evs := uncheckedEvents(g, r.id)
+		if len(evs) != 1 || !strings.Contains(evs[0], pushed) {
+			t.Fatalf("land_unchecked events = %q, want 1 naming %s", evs, pushed)
+		}
+		if n := countRows(t, g.d, `SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'agentId' = $1`, sibling.orch); n != 1 {
+			t.Fatalf("sibling notifications = %d, want 1", n)
+		}
+	})
+
+	t.Run("signoff workflow with passing land_check for older SHA still emits land_unchecked for newer pushed SHA", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		// Pass land check on the approved SHA.
+		out := r.must("worker", "land")
+		if !strings.Contains(out, "git push origin HEAD:main") {
+			t.Fatalf("land output = %q", out)
+		}
+		// Add a new unapproved commit after land check and push it directly.
+		base := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "origin/main"))
+		r.commit(map[string]string{"app.txt": appLine3 + "sneaky\n"})
+		newer := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "HEAD"))
+		e2eGit(t, r.work, "push", "-q", "origin", "HEAD:main")
+
+		landedOut := r.must("worker", "landed", "--range", base+".."+newer)
+		if !strings.Contains(landedOut, "land_unchecked") {
+			t.Fatalf("landed output = %q, want land_unchecked warning", landedOut)
+		}
+		if got := r.events("landed"); got != 1 {
+			t.Fatalf("landed events = %d, want 1", got)
+		}
+		evs := uncheckedEvents(g, r.id)
+		if len(evs) != 1 || !strings.Contains(evs[0], newer) {
+			t.Fatalf("land_unchecked events = %q, want 1 naming %s", evs, newer)
+		}
+	})
+
+	t.Run("signoff workflow with passing land_check for exact pushed SHA does not emit land_unchecked", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		out := r.must("worker", "land")
+		if !strings.Contains(out, "git push origin HEAD:main") {
+			t.Fatalf("land output = %q", out)
+		}
+		base := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "origin/main"))
+		pushed := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "HEAD"))
+		e2eGit(t, r.work, "push", "-q", "origin", "HEAD:main")
+
+		landedOut := r.must("worker", "landed", "--range", base+".."+pushed)
+		if strings.Contains(landedOut, "land_unchecked") {
+			t.Fatalf("landed output unexpectedly mentions land_unchecked: %q", landedOut)
+		}
+		if got := r.events("landed"); got != 1 {
+			t.Fatalf("landed events = %d, want 1", got)
+		}
+		if evs := uncheckedEvents(g, r.id); len(evs) != 0 {
+			t.Fatalf("land_unchecked events = %q, want none", evs)
+		}
+	})
+
+	t.Run("workflow without KindSignoff step and no signoff_changes does not emit land_unchecked, but with signoff_changes row does", func(t *testing.T) {
+		t.Parallel()
+		g := newSignoffRig(t, "app")
+		noSignoffDef := workflow.Starting
+		noSignoffDef.Trigger = workflow.TriggerManual
+		noSignoffDef.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+		noSignoffDef.Steps = []workflow.Step{
+			{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build."},
+			{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Push."},
+		}
+		g.wf = createWorkflow(t, g.h, noSignoffDef)
+
+		// Without any signoff_changes row: no land_unchecked.
+		clean := g.start(map[string]string{"app.txt": appLine3})
+		clean.must(clean.orch, "next", "--summary", "built")
+		base1 := strings.TrimSpace(e2eGit(t, clean.work, "rev-parse", "origin/main"))
+		pushed1 := strings.TrimSpace(e2eGit(t, clean.work, "rev-parse", "HEAD"))
+		e2eGit(t, clean.work, "push", "-q", "origin", "HEAD:main")
+		out1 := clean.must("worker", "landed", "--range", base1+".."+pushed1)
+		if strings.Contains(out1, "land_unchecked") {
+			t.Fatalf("non-signoff landed output mentions land_unchecked: %q", out1)
+		}
+		if evs := uncheckedEvents(g, clean.id); len(evs) != 0 {
+			t.Fatalf("non-signoff land_unchecked events = %q, want none", evs)
+		}
+
+		// With a signoff_changes row (even though workflow has no KindSignoff step): emits land_unchecked.
+		withRow := g.start(map[string]string{"other.txt": "other\n"})
+		withRow.must(withRow.orch, "next", "--summary", "built")
+		base2 := strings.TrimSpace(e2eGit(t, withRow.work, "rev-parse", "origin/main"))
+		pushed2 := strings.TrimSpace(e2eGit(t, withRow.work, "rev-parse", "HEAD"))
+		if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO signoff_changes (account_id, run_id, step, sha, base, created_at)
+			SELECT account_id, id, 0, $2, $3, now() FROM workflow_runs WHERE id = $1`, withRow.id, pushed2, base2); err != nil {
+			t.Fatal(err)
+		}
+		e2eGit(t, withRow.work, "push", "-q", "origin", "HEAD:main")
+		out2 := withRow.must("worker", "landed", "--range", base2+".."+pushed2)
+		if !strings.Contains(out2, "land_unchecked") {
+			t.Fatalf("signoff_changes run landed output = %q, want land_unchecked warning", out2)
+		}
+		if got := withRow.events("landed"); got != 1 {
+			t.Fatalf("landed events = %d, want 1", got)
+		}
+		if evs := uncheckedEvents(g, withRow.id); len(evs) != 1 || !strings.Contains(evs[0], pushed2) {
+			t.Fatalf("land_unchecked events = %q, want 1 naming %s", evs, pushed2)
+		}
+	})
+}
