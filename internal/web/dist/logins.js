@@ -155,6 +155,24 @@
     const d = new Date(iso);
     return isNaN(d) ? "" : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   };
+  var DISMISSED = "login-alerts-dismissed";
+  function alertKey(a) {
+    const ends = Math.round(Date.parse(a.expires_at) / 3600000);
+    return JSON.stringify([a.kind, a.host, a.provider, a.login, a.incident_id ? "incident " + a.incident_id : "ends " + (ends || "")]);
+  }
+  function dismissed() {
+    try {
+      const kept = JSON.parse(localStorage.getItem(DISMISSED) ?? "[]");
+      return Array.isArray(kept) ? kept.filter((k) => typeof k === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+  function keepDismissed(keys) {
+    try {
+      localStorage.setItem(DISMISSED, JSON.stringify(keys));
+    } catch {}
+  }
   var plural = (n, one, many) => n + " " + (n === 1 ? one : many);
   var providerNames = { claude: "Claude", codex: "Codex", muse: "Muse", antigravity: "Antigravity" };
   var providerName = (p) => providerNames[p] || p;
@@ -230,17 +248,29 @@
       });
       box.append(fixed);
     }
+    const dismiss = el("button", "btn sm ghost", "Dismiss");
+    dismiss.type = "button";
+    dismiss.title = "Hide this note in this browser. The login is not changed; a new problem with it shows again.";
+    dismiss.addEventListener("click", () => {
+      const key = alertKey(a);
+      keepDismissed([...dismissed().filter((k) => k !== key), key]);
+      const wrap = box.parentElement;
+      box.remove();
+      if (!wrap?.querySelector(".login-alert.broken") && document.title.startsWith(BROKEN_TITLE)) {
+        document.title = document.title.slice(BROKEN_TITLE.length);
+      }
+      if (!wrap?.childElementCount)
+        wrap?.remove();
+    });
+    box.append(dismiss);
     return box;
   }
+  var BROKEN_TITLE = "⚠ Login broken · ";
   async function alerts() {
     const rows = await sql(`SELECT kind, incident_id, host, provider, login, label, reason, message, fix, command, first_step, source,
     since, expires_at, interrupted, waiting, recovered, stuck FROM login_alerts ORDER BY kind, since`);
-    if (!rows || !rows.length)
+    if (!rows)
       return;
-    const top = document.querySelector("header.topbar");
-    if (!top || document.querySelector(".login-alerts"))
-      return;
-    const wrap = el("div", "container login-alerts");
     const keys = [
       "kind",
       "incident_id",
@@ -261,16 +291,23 @@
       "recovered",
       "stuck"
     ];
-    let broken = 0;
-    for (const row of rows) {
-      const a = Object.fromEntries(keys.map((k, i) => [k, row[i]]));
-      if (a.kind === "broken")
-        broken++;
-      wrap.append(note(a));
-    }
+    const all = rows.map((row) => Object.fromEntries(keys.map((k, i) => [k, row[i]])));
+    const kept = dismissed();
+    const current = new Set(all.map(alertKey));
+    const hidden = kept.filter((k) => current.has(k));
+    if (hidden.length < kept.length)
+      keepDismissed(hidden);
+    const shown = all.filter((a) => !hidden.includes(alertKey(a)));
+    if (!shown.length)
+      return;
+    const top = document.querySelector("header.topbar");
+    if (!top || document.querySelector(".login-alerts"))
+      return;
+    const wrap = el("div", "container login-alerts");
+    wrap.append(...shown.map(note));
     top.after(wrap);
-    if (broken && !document.title.startsWith("⚠"))
-      document.title = "⚠ Login broken · " + document.title;
+    if (shown.some((a) => a.kind === "broken") && !document.title.startsWith("⚠"))
+      document.title = BROKEN_TITLE + document.title;
   }
   var statusWords = {
     waiting: "Waiting for a working login",

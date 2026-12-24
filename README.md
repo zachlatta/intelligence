@@ -6939,7 +6939,9 @@ stopped once a working login is active, and asks for the fix.
   The note has the fix (How to fix, with the command, and Copy command) and, for a broken login,
   Mark fixed, which calls `POST /api/login-incidents/{id}/resolve` with JSON
   `{"note"}` (204; 404 outside the account; 400 for a bad note) and lets the waiting agents carry
-  on. A broken login also puts “⚠ Login broken” in the tab's title. The Plans page lists the last
+  on. Dismiss on any note hides it in this browser only (`localStorage`), changing nothing about the
+  login: that alert stays hidden until it ends, and a new incident or a new end of the sign-in shows.
+  A broken login also puts “⚠ Login broken” in the tab's title, until its note is dismissed. The Plans page lists the last
   50 interrupted agents with what Intelligence did about each.
 
 The fix text and the command come from SQL functions (`login_fix`, `login_fix_command`,

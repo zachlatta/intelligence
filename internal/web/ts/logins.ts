@@ -5,8 +5,9 @@
 // it: the steps, the command to copy (login_alerts.command: for a login cswap manages, the whole
 // safe sequence, which signs in inside a throwaway CLAUDE_CONFIG_DIR and imports into cswap, never
 // over the live login; otherwise only the first step, labelled so), and Mark fixed
-// (POST /api/login-incidents/{id}/resolve) for when the host's meter cannot tell that it works again. On the Plans page it also fills the
-// history of interrupted agents (#login-history) from agent_interruptions.
+// (POST /api/login-incidents/{id}/resolve) for when the host's meter cannot tell that it works again.
+// Dismiss only hides the note, in this browser: the login stays as it is. On the Plans page it also
+// fills the history of interrupted agents (#login-history) from agent_interruptions.
 
 import { querySQLRowsOrNull, resolveLoginIncident } from "./api/client";
 
@@ -44,6 +45,31 @@ const when = (iso: string): string => {
   const d = new Date(iso);
   return isNaN(d) ? "" : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 };
+
+// What Dismiss hid in this browser: a JSON array of alert keys.
+const DISMISSED = "login-alerts-dismissed";
+
+// The same alert keeps its key from page to page; a new incident or a new end of the sign-in gets
+// another. since is no part of it: each meter read, and each refresh the broker fails, moves it. The
+// end counts to the hour, as a refresh can move it by seconds.
+function alertKey(a: LoginAlert): string {
+  const ends = Math.round(Date.parse(a.expires_at) / 3600000);
+  return JSON.stringify([a.kind, a.host, a.provider, a.login, a.incident_id ? "incident " + a.incident_id : "ends " + (ends || "")]);
+}
+
+// Storage can be off or full. Then Dismiss hides the note on this page alone.
+function dismissed(): string[] {
+  try {
+    const kept: unknown = JSON.parse(localStorage.getItem(DISMISSED) ?? "[]");
+    return Array.isArray(kept) ? kept.filter((k) => typeof k === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function keepDismissed(keys: string[]): void {
+  try { localStorage.setItem(DISMISSED, JSON.stringify(keys)); } catch { /* storage off or full */ }
+}
 
 const plural = (n: number, one: string, many: string): string => n + " " + (n === 1 ? one : many);
 
@@ -113,26 +139,45 @@ function note(a: LoginAlert): HTMLDivElement {
     });
     box.append(fixed);
   }
+  const dismiss = el("button", "btn sm ghost", "Dismiss");
+  dismiss.type = "button";
+  dismiss.title = "Hide this note in this browser. The login is not changed; a new problem with it shows again.";
+  dismiss.addEventListener("click", () => {
+    const key = alertKey(a);
+    keepDismissed([...dismissed().filter((k) => k !== key), key]);
+    const wrap = box.parentElement;
+    box.remove();
+    if (!wrap?.querySelector(".login-alert.broken") && document.title.startsWith(BROKEN_TITLE)) {
+      document.title = document.title.slice(BROKEN_TITLE.length);
+    }
+    if (!wrap?.childElementCount) wrap?.remove();
+  });
+  box.append(dismiss);
   return box;
 }
+
+const BROKEN_TITLE = "⚠ Login broken · ";
 
 async function alerts(): Promise<void> {
   const rows = await sql(`SELECT kind, incident_id, host, provider, login, label, reason, message, fix, command, first_step, source,
     since, expires_at, interrupted, waiting, recovered, stuck FROM login_alerts ORDER BY kind, since`);
-  if (!rows || !rows.length) return;
+  if (!rows) return;
+  const keys = ["kind", "incident_id", "host", "provider", "login", "label", "reason", "message", "fix", "command", "first_step",
+    "source", "since", "expires_at", "interrupted", "waiting", "recovered", "stuck"];
+  const all = rows.map((row) => Object.fromEntries(keys.map((k, i) => [k, row[i]])) as unknown as LoginAlert);
+  // An alert that ended is forgotten, so the same login failing again shows again.
+  const kept = dismissed();
+  const current = new Set(all.map(alertKey));
+  const hidden = kept.filter((k) => current.has(k));
+  if (hidden.length < kept.length) keepDismissed(hidden);
+  const shown = all.filter((a) => !hidden.includes(alertKey(a)));
+  if (!shown.length) return;
   const top = document.querySelector("header.topbar");
   if (!top || document.querySelector(".login-alerts")) return;
   const wrap = el("div", "container login-alerts");
-  const keys = ["kind", "incident_id", "host", "provider", "login", "label", "reason", "message", "fix", "command", "first_step",
-    "source", "since", "expires_at", "interrupted", "waiting", "recovered", "stuck"];
-  let broken = 0;
-  for (const row of rows) {
-    const a = Object.fromEntries(keys.map((k, i) => [k, row[i]])) as unknown as LoginAlert;
-    if (a.kind === "broken") broken++;
-    wrap.append(note(a));
-  }
+  wrap.append(...shown.map(note));
   top.after(wrap);
-  if (broken && !document.title.startsWith("⚠")) document.title = "⚠ Login broken · " + document.title;
+  if (shown.some((a) => a.kind === "broken") && !document.title.startsWith("⚠")) document.title = BROKEN_TITLE + document.title;
 }
 
 const statusWords: Record<string, string> = { waiting: "Waiting for a working login", resumed: "Resumed", parent_notified: "Handed to its parent",

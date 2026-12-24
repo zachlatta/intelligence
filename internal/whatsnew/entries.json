@@ -1,5 +1,13 @@
 [
   {
+    "id": "dismiss-login-warnings",
+    "released": "2026-12-24",
+    "title": "Dismiss a login warning",
+    "summary": "The notes at the top of every page about a login that stopped working, or whose sign-in ends soon, now have a Dismiss button. It hides that one warning in the browser you are using, on every page, and changes nothing about the login. If the login breaks again later, or a warned one stops working, a new warning shows. Copy command and Mark fixed work as before.",
+    "media": "dismiss-login-warnings.png",
+    "mediaAlt": "The top of a page on a local instance with throwaway data: a red note says a Claude login on host-1 stopped working, with Copy command, Mark fixed and Dismiss buttons, and an orange note says another login ends soon, with Copy command and Dismiss buttons."
+  },
+  {
     "id": "devbox-spend-limits",
     "released": "2026-12-24",
     "title": "Set your devbox spend limits in Settings",

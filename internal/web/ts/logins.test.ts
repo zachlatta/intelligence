@@ -195,6 +195,145 @@ describe("logins.ts", () => {
     expect(got.notes[0]?.text).toContain("Claude login ada@example.com held by the subscription broker ends");
   });
 
+  // One browser over several page loads: each load runs logins.ts afresh over what it kept.
+  async function browser(run: (b: {
+    load: (alerts: unknown[][] | null) => Promise<string[]>;
+    shown: () => string[];
+    press: (note: number, button: string) => Promise<void>;
+    posts: unknown[];
+  }) => Promise<void>): Promise<void> {
+    const dom = installDom({ url: "https://intelligence.test/" });
+    try {
+      Object.defineProperty(dom.document, "readyState", { configurable: true, value: "complete" });
+      const posts: unknown[] = [];
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: { clipboard: { writeText: async (s: string) => void posts.push(["clipboard", s]) } },
+      });
+      let alerts: unknown[][] | null = [];
+      (globalThis as Record<string, unknown>).fetch = async (url: string) => {
+        if (url !== "/api/sql") {
+          posts.push(url);
+          return { ok: true, status: 204 };
+        }
+        return { ok: alerts !== null, status: alerts ? 200 : 500, json: async () => ({ rows: alerts ?? [] }) };
+      };
+      const notes = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>(".login-alert")];
+      const shown = (): string[] => notes().map((n) => n.querySelector("b")?.textContent?.split(" ")[2] ?? "");
+      await run({
+        posts,
+        shown,
+        load: async (rows) => {
+          alerts = rows;
+          document.title = "Hosts · Intelligence";
+          document.body.innerHTML = `<header class="topbar"></header>`;
+          loadTSModule("logins.ts");
+          await tick(5);
+          return shown();
+        },
+        press: async (note, button) => {
+          const b = [...(notes()[note]?.querySelectorAll("button") ?? [])].find((x) => x.textContent === button);
+          if (!b) throw new Error(`note ${note} has no ${button}`);
+          b.click();
+          await tick(5);
+        },
+      });
+    } finally {
+      await dom.cleanup();
+    }
+  }
+  const change = (row: unknown[], at: Record<number, unknown>): unknown[] => row.map((v, i) => (i in at ? at[i] : v));
+  const ID = 1, HOST = 2, LOGIN = 4, SINCE = 12, EXPIRES = 13, INTERRUPTED = 14;
+  const ada = "ada@example.com", grace = "grace@example.com";
+
+  test("Dismiss hides that alert at once and on later pages, and nothing else", async () => {
+    await browser(async (b) => {
+      expect(await b.load([broken, expiring])).toEqual([ada, grace]);
+      expect(document.title).toBe("⚠ Login broken · Hosts · Intelligence");
+      await b.press(0, "Dismiss");
+      expect(b.shown()).toEqual([grace]);
+      expect(document.title).toBe("Hosts · Intelligence");
+      expect(await b.load([broken, expiring])).toEqual([grace]);
+      expect(document.title).toBe("Hosts · Intelligence");
+      await b.press(0, "Dismiss");
+      expect(document.querySelector(".login-alerts")).toBeNull();
+      expect(await b.load([broken, expiring])).toEqual([]);
+      expect(b.posts).toEqual([]); // the incident stays open: nothing is told to the server
+    });
+  });
+
+  test("a dismissed alert stays hidden as its host and the broker read it again", async () => {
+    // a meter read moves an expiring login's since; a failed refresh moves a broken broker login's
+    const broker = change(broken, { [ID]: null, [HOST]: "broker", [LOGIN]: "broker@example.com", 5: "broker@example.com", 11: "broker" });
+    await browser(async (b) => {
+      await b.load([broken, expiring, broker]);
+      for (let i = 0; i < 3; i++) await b.press(0, "Dismiss");
+      const later = "2026-11-19T09:00:00Z";
+      expect(await b.load([
+        change(broken, { [INTERRUPTED]: 9 }),
+        change(expiring, { [SINCE]: later, [EXPIRES]: "2026-11-20T21:26:53Z" }),
+        change(broker, { [SINCE]: later }),
+      ])).toEqual([]);
+    });
+  });
+
+  test("a new incident, expiry, kind, host or login still shows", async () => {
+    await browser(async (b) => {
+      await b.load([broken, expiring]);
+      await b.press(0, "Dismiss");
+      await b.press(0, "Dismiss");
+      expect(await b.load([broken, expiring, change(broken, { [ID]: 9 })])).toEqual([ada]);
+      expect(await b.load([broken, expiring, change(expiring, { [EXPIRES]: "2026-12-20T21:26:50Z" })])).toEqual([grace]);
+      expect(await b.load([broken, expiring, change(expiring, { [HOST]: "host-2" })])).toEqual([grace]);
+      expect(await b.load([broken, expiring, change(expiring, { 0: "broken", [ID]: 10 })])).toEqual([grace]);
+      expect(await b.load([broken, expiring, change(expiring, { [LOGIN]: "mary@example.com", 5: "mary@example.com" })])).toEqual(["mary@example.com"]);
+    });
+  });
+
+  test("an alert that ended is forgotten, so the same one coming back shows; a failed read forgets nothing", async () => {
+    await browser(async (b) => {
+      await b.load([expiring]);
+      await b.press(0, "Dismiss");
+      expect(await b.load(null)).toEqual([]);
+      expect(await b.load([expiring])).toEqual([]);
+      expect(await b.load([])).toEqual([]);
+      expect(await b.load([expiring])).toEqual([grace]);
+    });
+  });
+
+  test("Dismiss works where the browser keeps nothing, or keeps nonsense", async () => {
+    await browser(async (b) => {
+      for (const bad of ["{", "7", "null", '{"a":1}']) {
+        localStorage.setItem("login-alerts-dismissed", bad);
+        expect(await b.load([expiring])).toEqual([grace]);
+      }
+      const refuse = (): never => {
+        throw new Error("QuotaExceededError");
+      };
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: refuse, setItem: refuse } });
+      expect(await b.load([broken, expiring])).toEqual([ada, grace]);
+      await b.press(1, "Dismiss");
+      expect(b.shown()).toEqual([ada]);
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, get: refuse });
+      expect(await b.load([broken, expiring])).toEqual([ada, grace]);
+      await b.press(0, "Dismiss");
+      expect(b.shown()).toEqual([grace]);
+    });
+  });
+
+  test("Copy command and Mark fixed work beside Dismiss", async () => {
+    await browser(async (b) => {
+      await b.load([broken, expiring]);
+      const buttons = [...document.querySelectorAll(".login-alert")].map((n) => [...n.querySelectorAll("button")].map((x) => x.textContent));
+      expect(buttons).toEqual([["Copy command", "Mark fixed", "Dismiss"], ["Copy command", "Dismiss"]]);
+      await b.press(0, "Copy command");
+      await b.press(0, "Mark fixed");
+      expect(b.posts).toEqual([["clipboard", cmd], "/api/login-incidents/7/resolve"]);
+      expect(b.shown()).toEqual([grace]);
+      expect(await b.load([broken])).toEqual([ada]); // Mark fixed is the server's to say, not remembered here
+    });
+  });
+
   test("does nothing when there are no login alerts", async () => {
     const got = await runLogins([]);
     expect(got).toEqual({ title: "Hosts · Intelligence", notes: [], posts: [] });
