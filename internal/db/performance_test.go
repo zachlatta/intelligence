@@ -160,7 +160,10 @@ func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 					scan += "\n" + next
 				}
 				// Likewise the lookup of a run's capture of a bot's kept agent, driven by that agent's id.
-				if strings.Contains(scan, "agent_id = k.agent_id") {
+				if keptAgentLookup(lines, i, scan) {
+					if !strings.Contains(scan, "host = 'h'") {
+						t.Errorf("%s: the lookup of a kept agent's captures reads every host's:\n%s", q, plan)
+					}
 					continue
 				}
 				scans = append(scans, scan)
@@ -184,6 +187,34 @@ func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 			t.Errorf("%s filters on rebuilt JSON:\n%s", q, plan)
 		}
 	}
+}
+
+// keptAgentLookup says whether the scan at lines[i] of a plan looks up the captures (h_1) of a bot's
+// kept agent (k) by that agent's id. The planner tests the id in the scan, or in a join around it.
+func keptAgentLookup(lines []string, i int, scan string) bool {
+	if strings.Contains(scan, "agent_id = k.agent_id") {
+		return true
+	}
+	if !strings.Contains(lines[i], " on workflow_run_agents h_1 ") {
+		return false
+	}
+	inner := strings.Index(lines[i], "->")
+	for j := i - 1; j >= 0; j-- {
+		node := strings.Index(lines[j], "->")
+		if node < 0 || node >= inner {
+			continue
+		}
+		inner = node
+		for _, l := range lines[j+1 : i] {
+			if strings.Contains(l, "->") {
+				break
+			}
+			if strings.Contains(l, "(h_1.agent_id = k.agent_id)") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // The rewritten recorded views give exactly the rows the JSON-rebuilt ones did: live agents and
