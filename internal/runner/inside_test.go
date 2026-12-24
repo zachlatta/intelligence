@@ -610,7 +610,7 @@ func TestSuperviseWritesThePDWStartupReminder(t *testing.T) {
 			t.Errorf("%s holds %q, want the PDW startup reminder", f, s)
 		}
 	}
-	for _, want := range []string{`pdw call skills__skill_read --data '{"name":"start-here"}'`, "End of start-here.",
+	for _, want := range []string{`pdw call skills__skill_read --output text --data '{"name":"start-here","format":"markdown"}'`, "End of start-here.",
 		"intelligence_approval_pending", "never ask for a PDW token", "not curl", "no separate check of its last line",
 		"do not retry it in a loop", "intelligence_forbidden"} {
 		if !strings.Contains(PDWStartup, want) {

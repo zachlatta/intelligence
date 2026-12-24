@@ -271,13 +271,13 @@ func TestPDWRouteTakesThePDWCLIsBearer(t *testing.T) {
 	t.Parallel()
 	h, toks := newSecretHarness(t, nil, [][]string{{"pdw"}})
 	tok := toks[0]
-	// What `pdw call skills__skill_read --data '{"name":"start-here"}'` sends.
-	resp, body := h.do(t, "POST", "", "/pdw/api/tools/skills__skill_read", "intelligence-run:"+tok, strings.NewReader(`{"name":"start-here"}`))
+	// What `pdw call skills__skill_read --output text --data '{"name":"start-here","format":"markdown"}'` sends.
+	resp, body := h.do(t, "POST", "", "/pdw/api/tools/skills__skill_read", "intelligence-run:"+tok, strings.NewReader(`{"name":"start-here","format":"markdown"}`))
 	if resp.StatusCode != 200 || body != "ok" {
 		t.Fatalf("the pdw CLI's bearer: %d %s", resp.StatusCode, body)
 	}
 	saw := h.upstreamSaw()
-	if len(saw) != 1 || saw[0].Header.Get("Authorization") != "Bearer run-client:"+h.pdw || saw[0].Path != "/pdw-base/api/tools/skills__skill_read" {
+	if len(saw) != 1 || saw[0].Header.Get("Authorization") != "Bearer run-client:"+h.pdw || saw[0].Path != "/pdw-base/api/tools/skills__skill_read" || saw[0].Body != `{"name":"start-here","format":"markdown"}` {
 		t.Fatalf("upstream saw %+v", saw)
 	}
 	// The broker judges the tool from the path the CLI sent, less the route.

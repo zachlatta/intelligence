@@ -93,8 +93,12 @@ func (p *fakePDWUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if tool == "skills__skill_read" && in["name"] == "start-here" {
-			skill, _ := json.Marshal(map[string]any{"name": "start-here", "body": startHereBody})
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"content": []map[string]string{{"type": "text", "text": string(skill)}}}})
+			text := startHereBody
+			if in["format"] != "markdown" {
+				skill, _ := json.Marshal(map[string]any{"name": "start-here", "body": startHereBody})
+				text = string(skill)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"content": []map[string]string{{"type": "text", "text": text}}}})
 			return
 		}
 		_, _ = io.WriteString(w, `{"ok":true,"data":{}}`)
@@ -330,7 +334,7 @@ func (g *v2Rig) grantsOf() []string {
 	return out
 }
 
-const startHereCall = `{"name":"start-here"}`
+const startHereCall = `{"name":"start-here","format":"markdown"}`
 
 // A V2 workflow that never opted into PDW gets it as a V1 run's agents do, end to end, through
 // the run's own route only: its container's agents are told at startup to read start-here with
@@ -398,14 +402,14 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 	for _, name := range []string{"granted", "pending", "denied", "missing"} {
 		run := runs[name]
 		b, err := os.ReadFile(filepath.Join(g.runHome(run), ".claude", "CLAUDE.md"))
-		if err != nil || !strings.Contains(string(b), `pdw call skills__skill_read --data '{"name":"start-here"}'`) {
+		if err != nil || !strings.Contains(string(b), runner.PDWStartupCall) {
 			t.Fatalf("the %s run's agents are not told to read start-here at startup (%v): %s", name, err, b)
 		}
 		env := g.agentEnv(run)
 		if env["PDW_SECRET_TOKEN"] != runner.RelayPlaceholder || !strings.HasPrefix(env["PDW_API_URL"], "http://127.0.0.1:") {
 			t.Fatalf("the %s run's pdw is not on its relay: PDW_API_URL %q", name, env["PDW_API_URL"])
 		}
-		if p := g.orchestratorPrompt(run); !strings.Contains(p, `pdw call skills__skill_read --data '{"name":"start-here"}'`) {
+		if p := g.orchestratorPrompt(run); !strings.Contains(p, runner.PDWStartupCall) {
 			t.Fatalf("the %s run's orchestrator is not told about PDW's startup read", name)
 		}
 	}
@@ -452,11 +456,11 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 	if cli == "" {
 		t.Log("no pdw CLI (INTELLIGENCE_TEST_PDW_CLI or PATH): the startup read through the real CLI is not run here")
 	} else {
-		code, out := g.pdwRun(cli, runs["granted"], "call", "skills__skill_read", "--data", startHereCall)
-		if code != 0 || !strings.Contains(out, "# Start here") || !strings.Contains(out, "End of start-here.") {
-			t.Fatalf("the granted run's pdw call skills__skill_read: exit %d: %s", code, out)
+		code, out := g.pdwRun(cli, runs["granted"], "call", "skills__skill_read", "--output", "text", "--data", startHereCall)
+		if code != 0 || !strings.Contains(out, "# Start here") || !strings.Contains(out, "End of start-here.") || strings.HasPrefix(strings.TrimSpace(out), "{") {
+			t.Fatalf("the granted run's pdw call skills__skill_read --output text: exit %d: %s", code, out)
 		}
-		t.Logf("pdw call skills__skill_read through the granted run's route: exit 0, %d bytes, ends with the closing line", len(out))
+		t.Logf("pdw call skills__skill_read --output text through the granted run's route: exit 0, %d bytes, ends with the closing line", len(out))
 		if code, out := g.pdwRun(cli, runs["granted"], "list", "skills"); code != 0 || !strings.Contains(out, "skills__skill_read") {
 			t.Fatalf("the granted run's pdw list: exit %d: %s", code, out)
 		}
@@ -468,7 +472,7 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 		t.Fatalf("the pending run's start-here read: %d %s %s", code, typ, body)
 	}
 	if cli != "" {
-		if code, out := g.pdwRun(cli, runs["pending"], "call", "skills__skill_read", "--data", startHereCall); code != 1 || !strings.Contains(out, "intelligence_approval_pending") {
+		if code, out := g.pdwRun(cli, runs["pending"], "call", "skills__skill_read", "--output", "text", "--data", startHereCall); code != 1 || !strings.Contains(out, "intelligence_approval_pending") {
 			t.Fatalf("the pending run's pdw call: exit %d: %s", code, out)
 		}
 	}
@@ -487,7 +491,7 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 		t.Fatalf("the approved run's start-here read: %d %s", code, body)
 	}
 	if cli != "" {
-		if code, out := g.pdwRun(cli, runs["pending"], "call", "skills__skill_read", "--data", startHereCall); code != 0 || !strings.Contains(out, "End of start-here.") {
+		if code, out := g.pdwRun(cli, runs["pending"], "call", "skills__skill_read", "--output", "text", "--data", startHereCall); code != 0 || !strings.Contains(out, "End of start-here.") {
 			t.Fatalf("the approved run's pdw call: exit %d: %s", code, out)
 		}
 	}
@@ -502,7 +506,7 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 		t.Fatalf("the denied run's start-here read: %d %s %s", code, typ, body)
 	}
 	if cli != "" {
-		if code, out := g.pdwRun(cli, runs["denied"], "call", "skills__skill_read", "--data", startHereCall); code != 1 ||
+		if code, out := g.pdwRun(cli, runs["denied"], "call", "skills__skill_read", "--output", "text", "--data", startHereCall); code != 1 ||
 			!strings.Contains(out, "intelligence_forbidden") || strings.Contains(out, "intelligence_approval_pending") {
 			t.Fatalf("the denied run's pdw call: exit %d: %s", code, out)
 		}

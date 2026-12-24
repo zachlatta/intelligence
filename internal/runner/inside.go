@@ -1099,7 +1099,7 @@ func loopbackNoProxy(noProxy string) string {
 
 // PDWStartupCall is how an agent reads the start-here skill at startup, as a V1 host's agents are
 // told to in their own user-level instructions.
-const PDWStartupCall = `pdw call skills__skill_read --data '{"name":"start-here"}'`
+const PDWStartupCall = `pdw call skills__skill_read --output text --data '{"name":"start-here","format":"markdown"}'`
 
 // PDWHowToRead is how an agent reads start-here in a run: with the guest pdw CLI exactly as
 // written, which reaches PDW through the run's own route, once, whole. A live run read it with a

@@ -169,7 +169,7 @@ func TestV1InstructionsHaveNoV2Rules(t *testing.T) {
 func TestV2RunsGetPDWStartup(t *testing.T) {
 	t.Parallel()
 	v := Vars{Run: "run-1", Input: "Fix it", Repo: "https://github.com/example/app", Branch: "wf-x"}
-	startup := `pdw call skills__skill_read --data '{"name":"start-here"}'`
+	startup := `pdw call skills__skill_read --output text --data '{"name":"start-here","format":"markdown"}'`
 	for _, tc := range []struct{ pdw, access string }{{"", "read-only"}, {PDWRead, "read-only"}, {PDWWrite, "read and write"}} {
 		d := clone(Starting)
 		d.PDW = tc.pdw

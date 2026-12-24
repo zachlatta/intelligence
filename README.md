@@ -2005,7 +2005,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   such as `pdw`. When the run's gateway token carries the `pdw` route (every V2 workflow's unless
   it opts out with `"pdw": "none"`), the container gets `INTELLIGENCE_RUNNER_PDW=on`, and the runner
   writes the startup reminder a V1 host's own instructions give its agents (`runner.PDWStartup`:
-  read the start-here skill once with the pdw CLI, `pdw call skills__skill_read`, exactly as written
+  read the start-here skill once with the pdw CLI, `pdw call skills__skill_read --output text --data '{"name":"start-here","format":"markdown"}'`, exactly as written
   (never curl or `PDW_API_URL` directly), whole and unpiped, with no excerpt or separate check of its
   last line; on `intelligence_approval_pending` carry on without retrying in a loop, on
   `intelligence_forbidden` not at all; never ask for a PDW token, a grant or an approval, or use a
