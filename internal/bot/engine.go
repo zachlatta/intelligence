@@ -1645,9 +1645,10 @@ func lastTurnAssistantMessage(ctx context.Context, tx pgx.Tx, t Turn) (string, e
 	return strings.TrimSpace(text), err
 }
 
-// needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read.
+// needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read. A reply
+// that was sent back (Held) is its answer.
 func needsAnswer(t Turn) bool {
-	return !t.Replied && t.Outcome != "no_change" && t.AgentID != ""
+	return !t.Replied && !t.Held && t.Outcome != "no_change" && t.AgentID != ""
 }
 
 // takeFinalAnswer reads the last assistant_message t's agent wrote after the turn began

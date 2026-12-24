@@ -126,6 +126,9 @@ type Store struct {
 	// Gate, when set (NewEngine), queues a routine's gate command before a scheduled slot wakes an
 	// agent; nil fires gated routines straight away.
 	Gate GateFunc
+	// ReplyWords is the most words of a reply the owner is to see at once: a longer one is sent back to the
+	// bot once (tooLongTx). 0: none is.
+	ReplyWords int
 }
 
 func (s *Store) now() time.Time {
@@ -185,7 +188,8 @@ type Bot struct {
 	PreferModel   bool `json:"preferModel"`
 	BGPreferModel bool `json:"bgPreferModel"`
 	// LegacyPrompt keeps a bot on the pre-two-tier prompt layout (bare skill paths, old skill rules)
-	// and the old rules on replies to the owner, and omits account-level owner standing rules.
+	// and the old rules on replies to the owner, and omits account-level owner standing rules. Its long
+	// replies are not sent back (tooLongTx).
 	LegacyPrompt bool   `json:"legacyPrompt"`
 	Runtime      string `json:"runtime"`
 	Host         string `json:"host"`
@@ -925,7 +929,7 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	var noting bool
 	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id, t.main_seen_id, t.note_command_id IS NOT NULL FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
-		  AND NOT t.replied AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
+		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued')
 		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread).Scan(&turn, &host, &agent, &seen, &noting)
 	if errors.Is(err, pgx.ErrNoRows) {

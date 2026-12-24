@@ -174,6 +174,16 @@ func TestServerConfigReadsTheSecretBrokerRoleFromItsURL(t *testing.T) {
 	}
 }
 
+func TestServerConfigReadsTheBotReplyLengthCheck(t *testing.T) {
+	t.Parallel()
+	for v, want := range map[string]int{"": 60, "on": 60, " off ": 0, "maybe": -1} {
+		c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://owner@db/app", "READONLY_DATABASE_URL": "postgres://reader:pw@db/app", "BOT_REPLY_LENGTH_CHECK": v}))
+		if (err != nil) != (want < 0) || err == nil && c.BotReplyWords != want {
+			t.Errorf("%q: %d words (%v), want %d", v, c.BotReplyWords, err, want)
+		}
+	}
+}
+
 func TestServerConfigParsesHostMonitoringOrder(t *testing.T) {
 	base := func(order string) map[string]string {
 		m := map[string]string{

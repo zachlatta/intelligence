@@ -298,7 +298,7 @@ func TestR4ProviderErrorAndGateAlertsArePlainTextBotNameFirstWithUrgency(t *test
 		&retryTurn.Replied, &retryTurn.NotifyCount, &retryTurn.Host, &retryTurn.Provider, &retryTurn.Model, &retryTurn.AgentID,
 		&retryTurn.Summary, &retryTurn.Error, &retryTurn.CreatedAt, &retryTurn.StartedAt, &retryTurn.FinishedAt,
 		&retryTurn.StartFailures, &retryTurn.StartRetryAt, &retryTurn.StartFailed, &retryTurn.StartUncertain,
-		&retryTurn.RetryOfTurnID, &retryTurn.ExcludeModel, &retryTurn.FromOwner, &retryTurn.AskedMessageID, &retryTurn.Reports, &retryTurn.TopicID); err != nil {
+		&retryTurn.RetryOfTurnID, &retryTurn.ExcludeModel, &retryTurn.FromOwner, &retryTurn.AskedMessageID, &retryTurn.Reports, &retryTurn.TopicID, &retryTurn.Held); err != nil {
 		t.Fatal(err)
 	}
 

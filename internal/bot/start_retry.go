@@ -72,7 +72,7 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		u := now.Add(startRetryFor)
 		until = &u
 	}
-	acted := t.AgentID != "" || t.Replied || t.NotifyCount > 0 || t.Outcome != ""
+	acted := t.AgentID != "" || t.Replied || t.Held || t.NotifyCount > 0 || t.Outcome != ""
 	if f.certain && !f.permanent && !acted && now.Before(*until) {
 		at := now.Add(retryGap(startRetryFor-until.Sub(now), oneTime))
 		if at.After(*until) {

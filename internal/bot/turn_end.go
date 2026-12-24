@@ -38,7 +38,7 @@ func runningTurns(ctx context.Context, q interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }, id string) ([]running, error) {
 	rows, err := q.Query(ctx, `SELECT t.id::text, t.account_id, t.host, t.agent_id, t.runtime, t.outcome, coalesce(a.status, ''), a.id IS NOT NULL,
-			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied, coalesce(x.answered, false),
+			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied OR t.reply_held_at IS NOT NULL, coalesce(x.answered, false),
 			t.note_command_id IS NOT NULL OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
 			greatest(t.noted_at, (SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id)),
 			a.updated_at, x.at, h.report_received_at, x.received_at,

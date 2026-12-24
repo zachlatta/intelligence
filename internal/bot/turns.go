@@ -81,12 +81,14 @@ type Turn struct {
 	Reports        bool  `json:"reports,omitempty"`
 	// TopicID is the topic a comms turn answers in (comms.go).
 	TopicID *string `json:"topicId,omitempty"`
+	// Held: its reply was sent back as too long, and is posted when the turn ends with no other (tooLongTx).
+	Held bool `json:"-"`
 }
 
 const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
 	notify_count, host, provider, model, agent_id, summary, error, created_at, started_at, finished_at,
 	start_failures, ` + startDue + `, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model,
-	from_owner, coalesce(asked_message_id, 0), reports, topic_id::text`
+	from_owner, coalesce(asked_message_id, 0), reports, topic_id::text, reply_held_at IS NOT NULL AND NOT replied`
 
 // startDue is when a queued turn's next start is due (NULL: at once). A topic's turn has it in a
 // column of its own: a server from before Channels, which must not start one, reads start_retry_at.
@@ -96,7 +98,7 @@ func scanTurn(row pgx.Row) (Turn, error) {
 	var t Turn
 	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
 		&t.NotifyCount, &t.Host, &t.Provider, &t.Model, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
-		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel, &t.FromOwner, &t.AskedMessageID, &t.Reports, &t.TopicID)
+		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel, &t.FromOwner, &t.AskedMessageID, &t.Reports, &t.TopicID, &t.Held)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -236,33 +238,49 @@ func turnActor(t Turn) Actor {
 }
 
 // Reply posts text to the thread of the turn host is running, as the bot; in a topic's turn, to the topic.
+// One that is too long for the owner is sent back once instead (tooLongTx), but not a topic's.
 func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
 	text, err := checkBody(text)
 	if err != nil {
 		return Message{}, err
 	}
 	var out Message
+	var refusal error
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		a := turnActor(*t)
 		if t.Kind == KindComms {
+			a := turnActor(*t)
 			posted, err := replyInTopicTx(ctx, tx, account, *t, text, now)
 			out = Message{ID: posted.Message.ID, BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
 			return err
 		}
-		out = Message{BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
-			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&out.ID); err != nil {
+		var err error
+		if refusal, err = s.tooLongTx(ctx, tx, *t, text, now); err != nil || refusal != nil {
 			return err
 		}
-		if _, err := captureTurnMCPAppsTx(ctx, tx, account, *t, out.ID, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+		out, err = postReplyTx(ctx, tx, *t, text, now)
 		return err
 	})
+	if err == nil && refusal != nil {
+		return Message{}, refusal
+	}
+	return out, err
+}
+
+// postReplyTx posts text to turn t's thread as its reply.
+func postReplyTx(ctx context.Context, tx pgx.Tx, t Turn, text string, now time.Time) (Message, error) {
+	a := turnActor(t)
+	out := Message{BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
+		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, t.Account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&out.ID); err != nil {
+		return out, err
+	}
+	if _, err := captureTurnMCPAppsTx(ctx, tx, t.Account, t, out.ID, now); err != nil {
+		return out, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
+		return out, err
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
 	return out, err
 }
 
@@ -284,6 +302,9 @@ func (s *Store) Quiet(ctx context.Context, account int64, host, turnID, summary 
 	return s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		if t.Replied || t.Kind == KindComms && t.Outcome == "replied" {
 			return conflict("turn %s already replied: it changed something", t.ID)
+		}
+		if t.Held {
+			return conflict("the reply of turn %s was sent back, not dropped: send it again, or it is posted as it is", t.ID)
 		}
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change', summary = CASE WHEN $2 = '' THEN summary ELSE $2 END WHERE id = $1`, t.ID, summary)
 		return err
@@ -326,6 +347,7 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 			_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, *t.RoutineID)
 			return err
 		}
+		t.Replied = t.Replied || t.Held // posted as its status changed
 		p, err := finishFailedRetryNoticeTx(ctx, tx, account, *t, errText, false, now)
 		pushes = addPending(pushes, p)
 		return err

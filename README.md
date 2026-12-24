@@ -5350,7 +5350,7 @@ changes it, either way, or approves a proposal that does (`intelligence bot prop
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
 start, which reads every new message. A follow-up to the thread's running chat turn (a `paseo`
-turn whose agent is `running`, that has neither replied nor ended itself, with no turn queued
+turn whose agent is `running`, that has neither replied, nor had its reply sent back, nor ended itself, with no turn queued
 behind it, and the message attaches no file) joins that turn instead: it is steered into the
 turn's agent (`send_message`, `steer`, headed with the turn's id and asking for one answer to
 both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
@@ -5444,6 +5444,27 @@ it; a heading, bold or quoted "Details" (in a draft, say) stays in view.
   all in view opens them (`&find=` in its address has the words).
 - *Only for the owner*: what a bot answers another bot, what bots and agents write to it, and the
   owner's own messages are shown and passed on as written.
+
+**Length of a reply** (`internal/bot/reply_length.go`). A reply to the owner whose part in view (above its
+details) has more than 60 words is sent back to the bot once: `intelligence bot reply` fails (422) and says
+why, and how to use details. The second try is posted, whatever its length.
+
+- *What counts*: words in view, but for quoted lines (`>`) and blocks of code, which drafts come in. A
+  long list the owner asked for is sent back once, and posted when the bot sends it again as it is.
+- *No reply is lost, or waits for more than that one try*: the first is kept in `bot_turns.held_reply`
+  (`reply_held_at` says when it was sent back). It is posted when the turn ends, however it does, with no
+  second try (the trigger `bot_turn_post_held_reply`, so whichever server ends it), or after two minutes. Until
+  then a new message gets a turn of its own, and what the owner says in the main chat is told to the next one.
+- *Only for the owner*: the first reply of a turn with a message of theirs. Not a reply to another bot,
+  a routine's, one in a topic of Channels, or one in the background to the owner's words passed on. Nor any reply of a bot with
+  `legacy_prompt`, whose prompt does not say how to be short: once that is off, both hold for it.
+- *A final answer* that does not go through that command cannot be sent back without another turn, so it is
+  posted as it is. One that follows a reply that was sent back is not posted: that reply is.
+- *To turn it off*: `BOT_REPLY_LENGTH_CHECK=off`, and restart the server. What was sent back by then is still posted.
+  How often it sends one back, and what the second try took: `SELECT date(t.reply_held_at) AS day, count(*),
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY m.created_at - t.reply_held_at) AS median_wait FROM bot_turns t
+  JOIN LATERAL (SELECT min(created_at) AS created_at FROM bot_messages WHERE turn_id = t.id AND role = 'bot') m
+  ON true WHERE t.reply_held_at IS NOT NULL GROUP BY 1 ORDER BY 1`.
 
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
 `main_words.go`). A bot's main chat can be only its owner and the bot. The switch is per bot and off
@@ -5959,7 +5980,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
-| `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
+| `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
@@ -8010,6 +8031,9 @@ Server:
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
   `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
+- `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
+  in view is too long for the owner is sent back to the bot once (Length of a reply, above). Anything else
+  stops the server.
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.

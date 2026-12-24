@@ -190,6 +190,7 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		WHERE id = $1`, t.ID, why, now); err != nil {
 		return false, nil, err
 	}
+	t.Replied = t.Replied || t.Held // posted as its status changed
 	if t.RetryOfTurnID == nil {
 		b, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil && !errors.Is(err, ErrNotFound) {
