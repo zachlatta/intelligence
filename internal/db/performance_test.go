@@ -159,6 +159,10 @@ func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 					}
 					scan += "\n" + next
 				}
+				// Likewise the lookup of a run's capture of a bot's kept agent, driven by that agent's id.
+				if strings.Contains(scan, "agent_id = k.agent_id") {
+					continue
+				}
 				scans = append(scans, scan)
 			}
 			if len(scans) == 0 {

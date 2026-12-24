@@ -238,7 +238,7 @@ func TestAnAgentOfARunAndABotIsRecordedOnce(t *testing.T) {
 	}
 }
 
-// Another account reads none of it, and it goes with its host, and with the account whose bot it was.
+// Another account reads none of it, and it goes with its host, and with its bot.
 func TestAnArchivedBotAgentIsItsAccountsAndGoesWithIt(t *testing.T) {
 	t.Parallel()
 	for _, gone := range []string{"host", "bot"} {
@@ -275,7 +275,7 @@ func TestAnArchivedBotAgentIsItsAccountsAndGoesWithIt(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				if _, err := d.Owner.Exec(ctx, `DELETE FROM accounts WHERE id = (SELECT account_id FROM bots WHERE id = $1)`, bot); err != nil {
+				if _, err := d.Owner.Exec(ctx, `DELETE FROM bots WHERE id = $1`, bot); err != nil {
 					t.Fatal(err)
 				}
 				record(t, r, without(full(), "a1"), t1.Add(2*time.Minute)) // the host still reports

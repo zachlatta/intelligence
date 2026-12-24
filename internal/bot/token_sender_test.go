@@ -83,7 +83,7 @@ func TestATokensAnswerComesBackThoughAnOlderAgentAskedForIt(t *testing.T) {
 	if n := f.answersTo(b); n != 0 {
 		t.Errorf("%d answers to the answer", n)
 	}
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND asked_message_id = $1 AND body = 'It leaves at noon.'`, asked.ID); n != 1 {
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND asked_message_id = $1 AND title = 'It leaves at noon.'`, asked.ID); n != 1 {
 		t.Errorf("the owner heard it %d times, want once", n)
 	}
 	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status IN ('queued', 'starting', 'running')`); n != 0 {
@@ -295,7 +295,7 @@ func TestATokensMessageIsAnsweredOnceOrNotAtAll(t *testing.T) {
 		"user external_untrusted: Your line?", "bot bot: I told Alpha.", "user bot: Thanks.")
 	f.does(f.queued(b.BackgroundThreadID), "agent-b", "It is settled.")
 	f.does(f.queued(a.BackgroundThreadID), "agent-bg", "Settled with Beta.")
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'asked' AND body = 'Settled with Beta.'`, a.ID); n != 1 {
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'asked' AND title = 'Settled with Beta.'`, a.ID); n != 1 {
 		t.Errorf("the owner heard of it %d times, want once", n)
 	}
 	for range 3 {
