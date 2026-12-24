@@ -2965,19 +2965,28 @@ def saved_cards(browser):
     app.done()
 
 
-# What the page itself says of its paints, apart from the app: when it was tapped, the first frame from then on that has the
-# words of another chat than before (and the first with no saved copy's), and the browser's own times of what it painted.
+# What the page itself says of its paints, apart from the app: when it was tapped (or went back), the first frame from then on
+# that has the words of another chat than before (and the first with no saved copy's), a moment after each that no right time of
+# it can be past, and the browser's own times of what it painted. That moment is a timer set in the next frame: it runs after
+# any set in the frame itself, which is what the app takes its time in, however busy the machine is.
 LOOK = """() => {
-    const look = window.look = { tap: 0, from: '', shown: 0, live: 0, events: [], lcp: 0 };
+    const look = window.look = { tap: 0, from: '', shown: 0, shownBy: 0, live: 0, liveBy: 0, events: [], lcp: 0 };
     const pane = () => document.querySelector('section[data-shown]')?.dataset.pane ?? '';
-    addEventListener('click', e => { if (e.isTrusted) Object.assign(look, { tap: e.timeStamp, from: pane(), shown: 0, live: 0 }); }, true);
+    let taps = 0;
+    const went = e => { if (e.isTrusted) Object.assign(look, { tap: e.timeStamp, from: pane(), shown: 0, shownBy: 0, live: 0, liveBy: 0 }), taps++; };
+    addEventListener('click', went, true);
+    addEventListener('popstate', went, true);
+    const mark = (name, at, tap = taps) => {
+        look[name] = at;
+        requestAnimationFrame(() => setTimeout(() => { if (tap === taps) look[name + 'By'] = performance.now(); }));
+    };
     new PerformanceObserver(l => look.events.push(...l.getEntries().filter(e => e.name === 'click').map(e => [e.startTime, e.duration]))).observe({ type: 'event', durationThreshold: 16, buffered: true });
     new PerformanceObserver(l => l.getEntries().forEach(e => { if (e.element?.closest('section[data-shown] article, section[data-shown] [role=log]')) look.lcp ||= e.renderTime; })).observe({ type: 'largest-contentful-paint', buffered: true });
     const frame = () => {
         const chat = document.querySelector('section[data-shown]'), at = performance.now();
         const there = chat && pane() !== look.from && (chat.querySelector('article[data-message-id]') || chat.textContent.includes('No messages in this thread yet'));
-        if (there && !look.shown) look.shown = at;
-        if (there && !look.live && !chat.querySelector('[data-updating]')) look.live = at;
+        if (there && !look.shown) mark('shown', at);
+        if (there && !look.live && !chat.querySelector('[data-updating]')) mark('live', at);
         requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
@@ -2988,12 +2997,13 @@ def openings(browser):
     """Each opening of a chat is one row of times that agree with what the browser says of its paints, however it was opened and whatever it showed first; so is one left early, and one that failed. Nothing of the chat is in them."""
     phone = {"viewport": {"width": 412, "height": 915}, "has_touch": True, "is_mobile": True}
     rows = lambda: sql("SELECT opened, source, outcome, shown_ms, ready_ms, ended_ms FROM bot_chat_openings ORDER BY id")
-    sent, seen, close = [], [0], []
+    sent, unsent, seen, close = [], [], [0], []
 
     def start(path):
         app = App(browser, "/account", wait=False, **phone)
         app.page.add_init_script(f"({LOOK})()")
         app.page.on("request", lambda r: sent.append(r.post_data) if r.url.endswith("/api/bot-chat-openings") else None)
+        app.page.on("requestfailed", lambda r: unsent.append(r.post_data) if r.url.endswith("/api/bot-chat-openings") else None)
         visit(app, path)
         return app
 
@@ -3009,35 +3019,40 @@ def openings(browser):
         app.page.locator("[data-hero] a" if slug == "chief" else f"li[data-bot={slug}] a").first.tap()
 
     def one(app, what, want):
-        """The next row, which is want and the only new one; and how near its times are to the page's own."""
+        """The next row, which is want and the only new one, and when it was seen. Its times are the page's own: not before the frame that has the rows, nor past the moment after it."""
         eventually(lambda: app.page.wait_for_timeout(50) or len(rows()) > seen[0], f"a row for {what}")
+        came = time.monotonic()
         app.page.wait_for_timeout(300)
         new = rows()[seen[0]:]
         check(len(new) == 1 and new[0][:3] == want, f"{what}: {new}, want one {want}")
         seen[0] += 1
         _, _, outcome, shown, ready, ended = new[0]
-        look = app.page.evaluate("window.look")
-        start = 0 if want[0] == "load" else look["tap"]
         line = f"{what}: recorded shown {shown} ready {ready} ended {ended}"
-        if shown is not None:
-            mine = look["shown"] - start
-            line += f"; frames say shown {mine:.1f}"
-            close.append(shown - mine)
-            check(-2 <= shown - mine <= 100, f"{line}: they differ")
-        if ready is not None and want[1] != "memory":
-            mine = look["live"] - start
-            line += f", live {mine:.1f}"
-            close.append(ready - mine)
-            check(-2 <= ready - mine <= 100, f"{line}: they differ")
-        paint = [d for at, d in look["events"] if at == look["tap"]] if want[0] == "switch" and want[1] != "stream" else []
-        if want[0] == "load" and look["lcp"]:
-            line += f"; the browser's largest paint {look['lcp']:.1f}"
-            check(abs(shown - look["lcp"]) <= 100, f"{line}: they differ")
-        if paint:
-            line += f"; the browser's tap to next paint {paint[0]} (in steps of 8)"
-            check(abs(shown - paint[0]) <= 100, f"{line}: they differ")
+        for name, got in [("shown", shown), ("live", ready if want[1] != "memory" else None)]:
+            if got is None:
+                continue
+            app.page.wait_for_function(f"window.look.{name}By")
+            look = app.page.evaluate("window.look")
+            start = 0 if want[0] == "load" else look["tap"]
+            first, last = look[name] - start, look[f"{name}By"] - start
+            line += f"; frames say {name} {first:.1f}, by {last:.1f}"
+            close.append(got - first)
+            check(first - 2 <= got <= last, f"{line}: {name} is not between them")
+            if name == "shown":
+                # the browser says when what was painted got to the screen, in steps of up to 8 ms: not before that frame
+                paint = [("tap to next paint", d) for at, d in look["events"] if want[0] == "switch" and want[1] != "stream" and at == look["tap"]]
+                paint += [("largest paint", look["lcp"])] if want[0] == "load" and look["lcp"] else []
+                for whose, at in paint:
+                    line += f"; the browser's {whose} {at:.1f}"
+                    check(at >= first - 8, f"{line}: painted before the frame that has the rows")
         print(line)
-        return new[0]
+        return new[0], came
+
+    def waited(what, got, least, began, by):
+        """The time waited is at least what this test waited, and at most what passed here from before the tap until it had ended."""
+        most = (by - began) * 1000
+        print(f"{what}: waited {got[5]}, of {least} to {most:.1f}")
+        check(least <= got[5] <= most, f"{what}: waited {got[5]}, not {least} to {most:.1f}")
 
     chief, scout = lambda a: a.row("Two things"), lambda a: a.row("Please review this example token request.")
     app = start(f"{ROOT}/chief")
@@ -3053,9 +3068,7 @@ def openings(browser):
     app.page.go_back()
     app.page.go_back()
     expect(scout(app)).to_be_visible()
-    eventually(lambda: len(rows()) == seen[0] + 1, "a row for the browser's Back")
-    check(rows()[-1][:3] == ["switch", "memory", "ready"] and rows()[-1][3] < 500, f"Back: {rows()[-1]}")
-    seen[0] += 1
+    one(app, "the browser's Back", ["switch", "memory", "ready"])
     visit(app, ROOT)
     tap(app, "chief")
     one(app, "a switch to a saved copy", ["switch", "saved", "ready"])
@@ -3064,7 +3077,7 @@ def openings(browser):
     app.done()
 
     # the stream is slow: a chat with a copy shows at once and is live late, one without shows late
-    how, held = [0], []
+    how, held = [""], []
 
     def slowly(route):
         if how[0] == "hold":
@@ -3072,29 +3085,45 @@ def openings(browser):
         elif how[0] == "fail":
             route.abort()
         else:
-            time.sleep(how[0])
             route.continue_()
+
+    def late(app, copy):
+        """Open Chief, whose stream comes 1.5 s late, and not before a saved copy shows; when it was let through, from the tap."""
+        how[0] = "hold"
+        tap(app, "chief")
+        app.page.wait_for_timeout(1500)
+        if copy:
+            app.page.wait_for_function("window.look.shownBy")
+        eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+        how[0] = ""
+        at = app.page.evaluate("performance.now() - window.look.tap")
+        for route in held:
+            route.continue_()
+        held.clear()
+        return at
 
     app = start(ROOT)
     app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), slowly)
-    how[0] = 1.5
-    tap(app, "chief")
-    got = one(app, "a switch over a stream 1.5 s late", ["switch", "stream", "ready"])
-    check(1500 <= got[3] < 3000, f"the slowed stream is not in {got}")
+    let = late(app, copy=False)
+    got, _ = one(app, "a switch over a stream 1.5 s late", ["switch", "stream", "ready"])
+    check(1500 <= let <= got[3], f"the stream let through at {let} is not in {got}")
     visit(app, ROOT)
-    tap(app, "chief")
-    got = one(app, "a switch to a saved copy over a stream 1.5 s late", ["switch", "saved", "ready"])
-    check(got[3] < 500 and 1500 <= got[4] < 3000, f"the slowed stream is not in {got}")
+    let = late(app, copy=True)
+    got, _ = one(app, "a switch to a saved copy over a stream 1.5 s late", ["switch", "saved", "ready"])
+    check(got[3] <= let <= got[4] and got[4] >= 1500, f"not shown before the stream was let through at {let}, and live after: {got}")
     back(app)
 
     # left before its messages show
     how[0] = "hold"
+    began = time.monotonic()
     tap(app, "scout")
     app.page.wait_for_timeout(700)
     back(app)
-    got = one(app, "one left after 0.7 s", ["switch", "stream", "left"])
-    check(700 <= got[5] < 1500, f"the time waited is not in {got}")
+    by = time.monotonic()
+    got, _ = one(app, "one left after 0.7 s", ["switch", "stream", "left"])
+    waited("one left", got, 700, began, by)
     # the page is hidden before they do: another app, say
+    began = time.monotonic()
     tap(app, "scout")
     app.page.wait_for_timeout(400)
     app.page.evaluate("""() => {
@@ -3103,29 +3132,37 @@ def openings(browser):
         delete document.visibilityState;
         document.dispatchEvent(new Event('visibilitychange'));
     }""")
-    got = one(app, "one hidden after 0.4 s", ["switch", "stream", "hidden"])
-    check(400 <= got[5] < 1200, f"the time waited is not in {got}")
+    by = time.monotonic()
+    got, _ = one(app, "one hidden after 0.4 s", ["switch", "stream", "hidden"])
+    waited("one hidden", got, 400, began, by)
     back(app)
     # another page of Intelligence is opened before they do
+    began = time.monotonic()
     tap(app, "scout")
     app.page.wait_for_timeout(300)
     app.page.goto(base + "/account")
+    by = time.monotonic()
     visit(app, ROOT)  # the next Bots page reports it
-    got = one(app, "one left for another page after 0.3 s", ["switch", "stream", "left"])
-    check(300 <= got[5] < 1200, f"the time waited is not in {got}")
+    got, _ = one(app, "one left for another page after 0.3 s", ["switch", "stream", "left"])
+    waited("one left for another page", got, 300, began, by)
     # its stream cannot be reached
     how[0] = "fail"
+    began = time.monotonic()
     tap(app, "scout")
-    got = one(app, "one that failed", ["switch", "stream", "failed"])
-    check(1300 <= got[5] < 4000, f"the time waited is not in {got}")
+    got, came = one(app, "one that failed", ["switch", "stream", "failed"])
+    waited("one that failed", got, 1300, began, came)
     # nor can the server: it says so once it is back
     back(app)
-    how[0] = 0
+    how[0] = ""
     control("down")
+    before = len(unsent)
+    began = time.monotonic()
     tap(app, "scout")
-    app.page.wait_for_timeout(2500)
+    eventually(lambda: app.page.wait_for_timeout(20) or len(unsent) > before, "a report that the server away did not get")
+    by = time.monotonic()
     control("up")
-    got = one(app, "one that failed with the server away, reported after", ["switch", "stream", "failed"])
+    got, _ = one(app, "one that failed with the server away, reported after", ["switch", "stream", "failed"])
+    waited("one that failed with the server away", got, 1300, began, by)
     expect(scout(app)).to_have_count(1)
     back(app)
     # an empty chat
