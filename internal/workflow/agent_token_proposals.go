@@ -925,7 +925,7 @@ func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.
 	if e.BotProposals == nil {
 		return bad("bot proposals are not enabled on this server")
 	}
-	// The owner's standing rules, and which bots go without them, are never an agent token's to change.
+	// About you (the owner's shared profile), and which bots go without it, are never an agent token's to change.
 	var was, will struct {
 		LegacyPrompt bool `json:"legacyPrompt"`
 	}
@@ -933,7 +933,7 @@ func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.
 		return err
 	}
 	if was != will && op != "bot_delete" {
-		return forbidden("this proposal changes legacyPrompt, which takes a bot off the owner's standing rules: only Zach approves it")
+		return forbidden("this proposal changes legacyPrompt, which keeps About you from a bot: only Zach approves it")
 	}
 	botID := ""
 	if bid != nil {

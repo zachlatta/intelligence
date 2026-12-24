@@ -60,7 +60,7 @@ One binary, with these commands:
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
   run's container: its agent socket serves only the run's own moves.
-- `intelligence bot ls|show|create|message|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
+- `intelligence bot ls|show|create|message|profile|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
   `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
   `advise`, `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
@@ -235,11 +235,13 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: The owner's standing rules, below), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: About you, below), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
-  `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  delete), `bot_owner_rules` (About you: what every bot of the account knows about its owner),
+  `bot_owner_rule_revisions` (each version of it: who wrote it, why, in which turn and on which of the
+  owner's messages) and `bot_owner_profile_notes` (what other bots passed on for the primary bot to add): Bots, About
+  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
@@ -1871,7 +1873,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side. A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
+  `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|owner-profile|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
   and Agent sessions).
@@ -5332,18 +5334,48 @@ approval token) or `system` (a template). Creating a bot seeds `SOUL.md`, `AGENT
 `MEMORY.md` from its template (`blank`, `chief-of-staff` or `monitor`); `files` in the request
 replace any of them.
 
-**The owner's standing rules.** One text of at most 16 KiB for the whole account (`bot_owner_rules`,
-each version kept in `bot_owner_rule_revisions`), which every bot's prompt carries as `## Owner
-standing rules` (its first 4,000 characters; nothing when it is empty), but for a bot with `legacy_prompt` (below). A continuing session is told
-the new text at its next turn after a change (`bot_turns.owner_rules_hash`). As every bot follows
-them, only the owner writes them: **Standing rules** beside + New bot on `/bots`, `PUT
-/api/bots/owner-rules`, or `intelligence bot owner-rules set --content @rules.md --session-file
-<path>` with a signed-in browser's session cookie value. An agent token, whatever its actions, and a
-host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`; a refused read, `bot_owner_rules_read`). Any bot reads
-them (`intelligence bot owner-rules get`, or `/api/sql`). A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
-prompt** in its Settings; true for each bot made before the setting came, false for a new one) keeps the prompt from before them: no standing
-rules, its skills as bare paths, and the earlier skill rules, byte for byte
-(`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that takes a bot off the rules, only the owner
+**About you** (`internal/bot/owner_rules.go`, `owner_profile.go`). One text of at most 16 KiB for the
+whole account: who the owner is and how they want every bot to work. It is kept in `bot_owner_rules`,
+the name it began with as the standing rules, each version in `bot_owner_rule_revisions`. Every bot's
+prompt carries it as `## About the owner` (its first 4,000 characters, then how to read the rest;
+nothing when it is empty), but for a bot with `legacy_prompt` (below). A continuing session is told the new text at
+its next turn after a change (`bot_turns.owner_rules_hash`). New bots are not seeded with facts about the
+owner in a `USER.md`; one a bot has stays its own.
+
+- *The primary bot keeps it*, with no approval, in its own turn: `intelligence bot profile append --text
+  <line> --reason <why>` adds the lines it does not have yet, and `profile write --content <text> --expect
+  <sha256> --reason <why>` replaces the text it read (409 when it changed since). The bot mentions it in its answer.
+- *Only on the owner's own words*, which the server checks: the turn is a chat turn whose every message
+  is the owner's, or `--evidence-message <id>` names a message the account's owner wrote themselves, signed in, or
+  `--note <id>` a pending note, which rests on one. Any other turn (a routine, a goal's round, another agent's
+  message, or the owner's joined by one) and any other bot is refused (403). A message an agent's token wrote is
+  never the owner's, nor is the opening message of a goal it made. The server cannot tell
+  whether the change says what the message says: each version keeps the message, and the History shows it.
+- *Other bots pass it on*: `intelligence bot profile note --text <line>` leaves a note
+  (`bot_owner_profile_notes`) that rests on the owner's message in that turn, or on one to that same bot that
+  `--owner-message <id>` names. It wakes and tells nobody; the same note is kept once, and 20 of a bot's wait at
+  most (429). Each turn of the primary bot is given the 10 oldest, with the owner's words, and adds them (`--note`) or drops
+  them (`profile note --dismiss <id>`). With no primary bot, or one on the legacy prompt, a note is refused (409),
+  and the bot tells the owner where to write it themselves.
+- *One host runs many bots with one key*, so a command from an agent that says it is not the turn's own
+  (`X-Paseo-Agent-Id`, as the CLI sends it) is refused (403). That stops a mistaken `--turn`, not a program on the
+  host that lies about itself: the host's key speaks for every turn it runs, as for all of `intelligence bot`.
+- *The owner* reads and edits it under **About you**, beside + New bot on `/bots` (`/bots?about=1`). Its History says who made
+  each update, why, on which of their messages and what changed, and **Revert** takes one out in one click, as an
+  update of its own, keeping later ones (`POST /api/bots/profile/revert`); when a later one changed the same lines, it
+  offers to go back to before it. The page also names what waits to be added and the bots that are not told.
+- *Outside a turn only the owner's browser session writes it*: that page, `PUT /api/bots/profile`, or `intelligence bot
+  profile set --content @about.md --session-file <path>` with a signed-in browser's session cookie value. An agent
+  token, whatever its actions, an MCP token and a host key are refused (403), and an agent token's attempt is recorded
+  (`bot_owner_rules_edit`; a refused read, `bot_owner_rules_read`). Any bot reads it (`intelligence bot profile get`, or
+  `/api/sql`).
+- *Its first names go on working*: `/api/bots/owner-rules` and `intelligence bot owner-rules get|set`. The server from before
+  About you runs on the same tables, with what was written since.
+
+A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
+prompt** in its Settings; true for each bot made before the setting came, false for a new one) keeps the prompt from before it: nothing
+of About you, its skills as bare paths, and the earlier skill rules, byte for byte
+(`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that keeps About you from a bot, only the owner
 changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>
 --legacy-prompt`): an agent token is refused (403), also when it creates a bot or approves a proposal.
 
@@ -5732,7 +5764,7 @@ turn settling asks for the next as soon as it is due:
   turn or not: Claude Code's `CLAUDE.md` or `CLAUDE.local.md`, Codex's `AGENTS.override.md`), an
   index of its own skills (each with its `SKILL.md` frontmatter `description`, else its first line of
   text, how many companion files it has, and a note when a `SKILL.md` is over 16 KiB), pages and
-  recent memory, the owner's standing rules (above), the rules (fleet-wide skills in PDW via
+  recent memory, About you (above), the rules (fleet-wide skills in PDW via
   `skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write` and
   `skills__skill_delete`, with provenance naming the bot, turn ID and reason; bot-specific skills and
   files in its own directory), the `intelligence bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
@@ -5928,8 +5960,9 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
-| `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
-| `PUT /api/bots/owner-rules` `{"content", "expectSha256"?}` | owner only | 200 the rules saved, with a revision; 409 when they are not the ones `expectSha256` names (`new`: never set), 413 past 16 KiB, 403 for any agent token or host key |
+| `GET /api/bots/profile` | owner, any token of scope `all`, a host key | 200 About you (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never written). `GET` and `PUT /api/bots/owner-rules` are the same two routes |
+| `PUT /api/bots/profile` `{"content", "expectSha256"?}` | owner only | 200 About you as saved, with a revision unless it says the same; 409 when it is not the one `expectSha256` names (`new`: never written), 413 past 16 KiB, 403 for any token or host key |
+| `POST /api/bots/profile/revert` `{"revision", "andLater"?}` | owner only | 200 About you without that update (`andLater`: nor any after it), as a new revision; 409 when later ones changed the same lines or nothing of it is left, 403 for any token or host key |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
@@ -5951,6 +5984,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?}`, or `{"withdraw"}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
+| `GET /api/bot-turns/{id}/owner-profile`, `POST` `{"op": "get"\|"append"\|"write"\|"note"\|"dismiss", ...}` | the turn's host | About you: any bot reads it; the primary bot appends (`text`, `reason`), writes (`content`, `expectSha256`, `reason`), both with `evidenceMessage`? and `notes`?, and dismisses `notes`; any other bot leaves a `note` (`text`, `ownerMessage`?). 403 when it does not rest on the owner's own words (About you, above) |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |

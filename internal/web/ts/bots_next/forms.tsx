@@ -209,7 +209,7 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
       <Field label="Role"><textarea name="role" rows={3} maxLength={2000} className="min-h-0" defaultValue={now.role} /></Field>
       <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} onChange={() => engine.haptics.play("tick")} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
       <label className="check"><input type="checkbox" name="ownerMain" defaultChecked={now.ownerMain} onChange={() => engine.haptics.play("tick")} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
-      <label className="check"><input type="checkbox" name="legacyPrompt" defaultChecked={now.legacyPrompt} onChange={() => engine.haptics.play("tick")} /> Use legacy prompt (keep the previous prompt format and omit account standing rules)</label>
+      <label className="check"><input type="checkbox" name="legacyPrompt" defaultChecked={now.legacyPrompt} onChange={() => engine.haptics.play("tick")} /> Use legacy prompt (keep the previous prompt format; the bot is not told About you)</label>
       <input type="hidden" name="commsShown" />
       <label className="check"><input type="checkbox" name="commsWakes" defaultChecked={now.commsWakes} onChange={() => engine.haptics.play("tick")} /> Topics in Channels may wake it. Off: no topic wakes it, not even you, and its instructions do not mention Channels</label>
       <ModelFields now={now} choices={choices} />

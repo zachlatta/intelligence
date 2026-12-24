@@ -89,15 +89,15 @@ func TestOwnerRulesWarmSessionRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Turn 1: fresh session includes ## Owner standing rules.
+	// Turn 1: fresh session includes ## About the owner.
 	m1, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Hello")
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.pass()
 	c1, a1 := f.turnStartArgs(t, m1.TurnID)
-	if !strings.Contains(a1.Prompt, "## Owner standing rules\n\n- Rule v1: keep replies short.") {
-		t.Fatalf("turn 1 prompt missing owner standing rules:\n%s", a1.Prompt)
+	if !strings.Contains(a1.Prompt, "## About the owner\n\n- Rule v1: keep replies short.") {
+		t.Fatalf("turn 1 prompt missing About you:\n%s", a1.Prompt)
 	}
 	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
 	f.agent("agent-1", "idle", 2, "Hi there.")
@@ -107,7 +107,7 @@ func TestOwnerRulesWarmSessionRefresh(t *testing.T) {
 	f.pass()
 	f.collectAll(t)
 
-	// Turn 2: owner rules unchanged -> warm session gets NO updated standing rules notice.
+	// Turn 2: About you unchanged -> the warm session is told nothing of it.
 	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Still good?")
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func TestOwnerRulesWarmSessionRefresh(t *testing.T) {
 	if a2.ReuseAgentID != "agent-1" {
 		t.Fatalf("turn 2 ReuseAgentID = %q, want agent-1", a2.ReuseAgentID)
 	}
-	if strings.Contains(a2.TurnPrompt, "Updated owner standing rules") {
+	if strings.Contains(a2.TurnPrompt, "About the owner (updated)") {
 		t.Fatalf("turn 2 TurnPrompt unexpectedly mentions updated owner rules:\n%s", a2.TurnPrompt)
 	}
 	f.finish(c2, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
@@ -128,7 +128,7 @@ func TestOwnerRulesWarmSessionRefresh(t *testing.T) {
 	f.pass()
 	f.collectAll(t)
 
-	// Owner updates standing rules -> Turn 3 stays warm and TurnPrompt tells it to apply updated rules.
+	// The owner edits it -> Turn 3 stays warm and its TurnPrompt has the new text.
 	if _, err := f.s.PutOwnerRules(f.ctx, f.ann, owner, "- Rule v2: never email without approval.", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -141,16 +141,16 @@ func TestOwnerRulesWarmSessionRefresh(t *testing.T) {
 	if a3.ReuseAgentID != "agent-1" {
 		t.Fatalf("turn 3 ReuseAgentID = %q, want agent-1", a3.ReuseAgentID)
 	}
-	if !strings.Contains(a3.TurnPrompt, "## Updated owner standing rules (apply immediately)") ||
+	if !strings.Contains(a3.TurnPrompt, "## About the owner (updated)") ||
 		!strings.Contains(a3.TurnPrompt, "- Rule v2: never email without approval.") {
-		t.Fatalf("turn 3 TurnPrompt missing updated owner standing rules:\n%s", a3.TurnPrompt)
+		t.Fatalf("turn 3 TurnPrompt missing updated About you:\n%s", a3.TurnPrompt)
 	}
 }
 
 func TestOwnerRulesRejectsNonOwnerActorAndLegacyBotSkipsRules(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	// Store-level defense-in-depth: agent token actor cannot write owner standing rules.
+	// Store-level defense-in-depth: agent token actor cannot write About you.
 	if _, err := f.s.PutOwnerRules(f.ctx, f.ann, Token("11111111-2222-4333-8444-555555555555", "agent-1"), "injected", ""); Status(err) != http.StatusForbidden {
 		t.Fatalf("token PutOwnerRules = %v (status %d), want 403", err, Status(err))
 	}
@@ -168,8 +168,8 @@ func TestOwnerRulesRejectsNonOwnerActorAndLegacyBotSkipsRules(t *testing.T) {
 	}
 	f.pass()
 	c1, a1 := f.turnStartArgs(t, m1.TurnID)
-	if strings.Contains(a1.Prompt, "Owner standing rules") || strings.Contains(a1.Prompt, "Account rule v1") {
-		t.Fatalf("legacy bot turn 1 prompt should omit owner standing rules:\n%s", a1.Prompt)
+	if strings.Contains(a1.Prompt, "About the owner") || strings.Contains(a1.Prompt, "Account rule v1") {
+		t.Fatalf("legacy bot turn 1 prompt should omit About you:\n%s", a1.Prompt)
 	}
 	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-legacy"}, "")
 	f.agent("agent-legacy", "idle", 2, "Hi.")
@@ -188,7 +188,7 @@ func TestOwnerRulesRejectsNonOwnerActorAndLegacyBotSkipsRules(t *testing.T) {
 	}
 	f.pass()
 	_, a2 := f.turnStartArgs(t, m2.TurnID)
-	if strings.Contains(a2.TurnPrompt, "Updated owner standing rules") || strings.Contains(a2.TurnPrompt, "Account rule v2") {
-		t.Fatalf("legacy bot warm turn should omit updated owner standing rules:\n%s", a2.TurnPrompt)
+	if strings.Contains(a2.TurnPrompt, "About the owner (updated)") || strings.Contains(a2.TurnPrompt, "Account rule v2") {
+		t.Fatalf("legacy bot warm turn should omit updated About you:\n%s", a2.TurnPrompt)
 	}
 }

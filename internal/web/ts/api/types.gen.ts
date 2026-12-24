@@ -397,6 +397,11 @@ export interface BotOwnerRulesRequest {
   expectSha256?: string;
 }
 
+export interface BotOwnerProfileRevertRequest {
+  revision: number;
+  andLater?: boolean;
+}
+
 export interface BotRunResponse {
   turnId: string;
 }

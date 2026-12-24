@@ -30,10 +30,10 @@ const (
 	// ActionBotGateTestCommand runs a gate command of the caller's own once: as much as adding a
 	// routine with that gate, so it needs what that needs.
 	ActionBotGateTestCommand = "bot_gate_test_command"
-	// ActionBotOwnerRulesEdit writes the owner's standing rules. No grant allows it (it is not in
-	// TokenGrants): every bot follows them, so only the owner writes them. It names a refused attempt.
+	// ActionBotOwnerRulesEdit edits or reverts About you (owner_rules.go). No grant allows it (it is not
+	// in TokenGrants): every bot is told it, so an agent's token never writes it. It names a refused attempt.
 	ActionBotOwnerRulesEdit = "bot_owner_rules_edit"
-	// ActionBotOwnerRulesRead reads them, which any token of scope all may; it names a refused attempt.
+	// ActionBotOwnerRulesRead reads it, which any token of scope all may; it names a refused attempt.
 	ActionBotOwnerRulesRead = "bot_owner_rules_read"
 )
 

@@ -28,8 +28,7 @@ import (
 const maxBotRequest = 2 << 20
 
 func (a *app) botRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/bots/owner-rules", a.botOwnerRulesGet)
-	mux.HandleFunc("PUT /api/bots/owner-rules", a.botOwnerRulesPut)
+	a.ownerProfileRoutes(mux)
 	mux.HandleFunc("POST /api/bots", a.botCaller(bot.ActionBotCreate, a.createBot))
 	mux.HandleFunc("PUT /api/bots/{id}", a.botCaller(bot.ActionBotUpdate, a.updateBot))
 	mux.HandleFunc("DELETE /api/bots/{id}", a.botCaller(bot.ActionBotDelete, a.deleteBot))
@@ -99,12 +98,6 @@ type botFileRequest struct {
 	Path         string `json:"path"`
 	Content      string `json:"content"`
 	ExpectSHA256 string `json:"expectSha256"`
-}
-
-// botOwnerRulesRequest is PUT /api/bots/owner-rules.
-type botOwnerRulesRequest struct {
-	Content      string `json:"content"`
-	ExpectSHA256 string `json:"expectSha256,omitempty"`
 }
 
 // botRunResponse is POST /api/bots/{id}/routines/{rid}/run's answer.
@@ -343,102 +336,6 @@ func (a *app) putBotFile(account int64, actor bot.Actor) http.HandlerFunc {
 			return
 		}
 		botJSON(w, http.StatusOK, f)
-	}
-}
-
-// botOwnerRulesGet: GET /api/bots/owner-rules returns the account's shared standing rules.
-// Readable by the owner browser session, any account-scoped agent approval token, or a host key.
-func (a *app) botOwnerRulesGet(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if raw, ok := bearerOf(r); ok {
-		if strings.HasPrefix(raw, workflow.AgentTokenPrefix) {
-			t, err := a.wf.AgentTokenByToken(r.Context(), raw)
-			if errors.Is(err, workflow.ErrAgentTokenInvalid) {
-				workflowMessage(w, http.StatusUnauthorized, err.Error())
-				return
-			}
-			if err != nil {
-				botAnswer(w, err)
-				return
-			}
-			signedInAs(r, t.Account)
-			actor := bot.Token(t.ID, r.Header.Get(workflow.AgentHeader))
-			if err := bot.TokenScopeAllows(t.Scope); err != nil {
-				botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, bot.ActionBotOwnerRulesRead, "", err))
-				return
-			}
-			rules, err := a.bots.GetOwnerRules(r.Context(), t.Account)
-			if err != nil {
-				botAnswer(w, err)
-				return
-			}
-			botJSON(w, http.StatusOK, rules)
-			return
-		}
-		acct, _, ok := a.hostCaller(w, r)
-		if !ok {
-			return
-		}
-		rules, err := a.bots.GetOwnerRules(r.Context(), acct.ID)
-		if err != nil {
-			botAnswer(w, err)
-			return
-		}
-		botJSON(w, http.StatusOK, rules)
-		return
-	}
-	a.read(func(v viewer) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			rules, err := a.bots.GetOwnerRules(r.Context(), v.acct.ID)
-			if err != nil {
-				botAnswer(w, err)
-				return
-			}
-			botJSON(w, http.StatusOK, rules)
-		}
-	})(w, r)
-}
-
-// botOwnerRulesPut: PUT /api/bots/owner-rules is owner-only (browser session). Agent tokens
-// (even with bot_edit) and host keys are refused with 403 Forbidden to prevent cross-bot prompt injection.
-func (a *app) botOwnerRulesPut(w http.ResponseWriter, r *http.Request) {
-	if raw, ok := bearerOf(r); ok {
-		w.Header().Set("Cache-Control", "no-store")
-		if strings.HasPrefix(raw, workflow.AgentTokenPrefix) {
-			t, err := a.wf.AgentTokenByToken(r.Context(), raw)
-			if errors.Is(err, workflow.ErrAgentTokenInvalid) {
-				workflowMessage(w, http.StatusUnauthorized, err.Error())
-				return
-			}
-			if err != nil {
-				botAnswer(w, err)
-				return
-			}
-			signedInAs(r, t.Account)
-			actor := bot.Token(t.ID, r.Header.Get(workflow.AgentHeader))
-			refusal := &bot.Error{Status: http.StatusForbidden, Msg: "owner standing rules can only be updated by the account owner, not an agent approval token"}
-			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, bot.ActionBotOwnerRulesEdit, "", refusal))
-			return
-		}
-		workflowMessage(w, http.StatusForbidden, "owner standing rules can only be updated by the account owner")
-		return
-	}
-	a.write(a.botOwner(a.putBotOwnerRules))(w, r)
-}
-
-// putBotOwnerRules: PUT /api/bots/owner-rules updates the account's shared standing rules.
-func (a *app) putBotOwnerRules(account int64, actor bot.Actor) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req botOwnerRulesRequest
-		if !decodeBot(w, r, &req) {
-			return
-		}
-		rules, err := a.bots.PutOwnerRules(r.Context(), account, actor, req.Content, req.ExpectSHA256)
-		if err != nil {
-			botAnswer(w, err)
-			return
-		}
-		botJSON(w, http.StatusOK, rules)
 	}
 }
 

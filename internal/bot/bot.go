@@ -146,7 +146,12 @@ type Actor struct {
 }
 
 // Owner's content is the account's own words (origin owner).
-func Owner(username string) Actor { return Actor{Name: "account:" + username, Origin: OriginOwner} }
+func Owner(username string) Actor {
+	return Actor{Name: ownerActorPrefix + username, Origin: OriginOwner}
+}
+
+// ownerActorPrefix begins the name of the owner's actor, and so the author of each message they wrote.
+const ownerActorPrefix = "account:"
 
 // Token is an agent acting through an agent approval token on the owner's behalf: what it writes
 // is never the owner's own words, so it is external_untrusted.
@@ -185,7 +190,7 @@ type Bot struct {
 	PreferModel   bool `json:"preferModel"`
 	BGPreferModel bool `json:"bgPreferModel"`
 	// LegacyPrompt keeps a bot on the pre-two-tier prompt layout (bare skill paths, old skill rules)
-	// and omits account-level owner standing rules.
+	// and omits About you (owner_rules.go).
 	LegacyPrompt bool   `json:"legacyPrompt"`
 	Runtime      string `json:"runtime"`
 	Host         string `json:"host"`
@@ -544,9 +549,9 @@ func isUnique(err error, constraint string) bool {
 	return errors.As(err, &pg) && pg.Code == "23505" && (constraint == "" || pg.ConstraintName == constraint)
 }
 
-// errLegacyPromptOwnerOnly: legacyPrompt decides whether a bot follows the owner's standing rules, so
-// like the rules themselves (PutOwnerRules) it is not an agent token's to change, either way.
-var errLegacyPromptOwnerOnly = forbidden("only the account's owner changes legacyPrompt, which takes a bot off the owner's standing rules: propose it (intelligence bot propose update) for them to approve")
+// errLegacyPromptOwnerOnly: legacyPrompt decides whether a bot is told About you (owner_rules.go), so
+// like that text (PutOwnerRules) it is not an agent token's to change, either way.
+var errLegacyPromptOwnerOnly = forbidden("only the account's owner changes legacyPrompt, which keeps About you from a bot: propose it (intelligence bot propose update) for them to approve")
 
 // Create makes a bot, its default thread and its starter files (the template's, replaced by any
 // spec.Files gives), each file with its first revision. An agent's token must carry create; it

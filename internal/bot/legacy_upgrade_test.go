@@ -41,7 +41,7 @@ func (f *engineFixture) beforeMigration(suffix string) {
 }
 
 // Upgrading changes no bot that is there: its first turn after it goes on with the session it had, on
-// the prompt it had byte for byte (the golden one), though the owner has standing rules by then. A bot
+// the prompt it had byte for byte (the golden one), though About you is written by then. A bot
 // made afterwards has the new prompt and the rules, and so has the old one once its owner says so.
 func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 	t.Parallel()
@@ -131,7 +131,7 @@ func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 	if first.ReuseAgentID != "agent-before" {
 		t.Errorf("the first turn after the upgrade continues %q, want the session from before", first.ReuseAgentID)
 	}
-	const rules = "## Owner standing rules\n\n- Ask before sending."
+	const rules = "## About the owner\n\n- Ask before sending."
 	// A bot made after the upgrade has the new prompt from its first turn.
 	if _, err := f.s.PutFile(f.ctx, f.ann, owner, "new-bot", hostclient.BotSkillPath("alpha"), "---\nname: alpha\ndescription: Alpha summary\n---\nBody.", "new"); err != nil {
 		t.Fatal(err)

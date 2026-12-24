@@ -873,13 +873,22 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
-		var ownerRulesContent, curOwnerRulesHash string
+		var curOwnerRulesHash string
 		if !b.LegacyPrompt {
-			ownerRulesContent, curOwnerRulesHash, err = loadOwnerRulesTx(ctx, tx, account)
+			about, err := ownerRulesOf(ctx, tx, account)
 			if err != nil {
 				return nil, err
 			}
-			in.OwnerRules = ownerRulesContent
+			in.OwnerRules, curOwnerRulesHash = about.Content, ownerRulesHash(about.Content)
+			if b.Primary {
+				if in.ProfileNotes, in.ProfileNotesMore, err = pendingProfileNotesTx(ctx, tx, account); err != nil {
+					return nil, err
+				}
+			} else if steward, err := hasStewardTx(ctx, tx, account); err != nil {
+				return nil, err
+			} else {
+				in.NoSteward = !steward
+			}
 		}
 		rulesHash := SharedRulesHash(b)
 		// Require a recorded matching rules hash so pre-migration sessions without one start
