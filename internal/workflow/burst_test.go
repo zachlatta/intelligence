@@ -10,10 +10,10 @@ import (
 
 const testGiB = int64(1 << 30)
 
-// oldRules are the limits every run was held to before heavy starts had checks of their own.
-func oldRules() Limits {
+// checkedLimits are the default ones with the checks of heavy starts on.
+func checkedLimits() Limits {
 	l := DefaultLimits()
-	l.HeavyMemPeaks, l.SpaceHeavyStarts, l.PressurePct, l.SwapGrowthPct = 0, false, 0, 0
+	l.HeavyStartChecks = true
 	return l
 }
 
@@ -37,7 +37,7 @@ var (
 func TestTheTwoLargestPeaksCountUntilTheirRunsEnd(t *testing.T) {
 	t.Parallel()
 	// 24 GiB with 14 used. Long started, each of the three may still grow by 4 GiB.
-	c := capacity{limits: DefaultLimits(), cores: jobCores, m: minute{MemTotal: 24 * testGiB, MemMin: 10 * testGiB}}
+	c := capacity{limits: checkedLimits(), cores: jobCores, m: minute{MemTotal: 24 * testGiB, MemMin: 10 * testGiB}}
 	for _, id := range []string{"a", "b", "c"} {
 		c.runs = append(c.runs, hostRun{ID: id, Active: true, Estimate: 5 * testGiB, Resident: testGiB})
 	}
@@ -64,7 +64,7 @@ func TestTheTwoLargestPeaksCountUntilTheirRunsEnd(t *testing.T) {
 
 func TestHeavyRunsStartOneAtATime(t *testing.T) {
 	t.Parallel()
-	c := capacity{limits: DefaultLimits(), cores: jobCores, m: minute{MemTotal: 32 * testGiB, MemMin: 24 * testGiB}, runs: []hostRun{
+	c := capacity{limits: checkedLimits(), cores: jobCores, m: minute{MemTotal: 32 * testGiB, MemMin: 24 * testGiB}, runs: []hostRun{
 		{ID: "long", Active: true, Estimate: 14 * testGiB, Resident: testGiB},
 		{ID: "new", Active: true, Starting: true, Reserving: true, Estimate: 3 * testGiB},
 	}}
@@ -130,7 +130,7 @@ func TestShortOfMemoryTakesMoreThanOneMinuteAndEndsAfterFiveClear(t *testing.T) 
 		{"swap growing slowly", nil, []float64{8, 8.2, 8.4, 8.6, 8.8, 9, 9.2, 9.4}, false},
 		{"swap shrinking", nil, []float64{20, 16, 12, 8}, false},
 	} {
-		if got := DefaultLimits().shortOfMemory(memoryMinutes(tc.pressure, tc.swap)); got != tc.want {
+		if got := checkedLimits().shortOfMemory(memoryMinutes(tc.pressure, tc.swap)); got != tc.want {
 			t.Errorf("%s: short of memory = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -138,7 +138,7 @@ func TestShortOfMemoryTakesMoreThanOneMinuteAndEndsAfterFiveClear(t *testing.T) 
 
 func TestOnlyHeavyRunsWaitWhileTheHostIsShortOfMemory(t *testing.T) {
 	t.Parallel()
-	c := capacity{limits: DefaultLimits(), cores: jobCores, short: true, m: minute{MemTotal: 64 * testGiB, MemMin: 50 * testGiB},
+	c := capacity{limits: checkedLimits(), cores: jobCores, short: true, m: minute{MemTotal: 64 * testGiB, MemMin: 50 * testGiB},
 		runs: []hostRun{{ID: "a", Active: true, Estimate: 3 * testGiB, Resident: testGiB}}}
 	if why := starts(c, heavyRun); !strings.Contains(why, "short of memory") {
 		t.Errorf("heavy run = %q", why)
@@ -154,10 +154,47 @@ func TestOnlyHeavyRunsWaitWhileTheHostIsShortOfMemory(t *testing.T) {
 	}
 }
 
+// By default the checks hold nobody: the queue logs whom they would have held, and why.
+func TestTheChecksOfHeavyStartsAreOffByDefault(t *testing.T) {
+	t.Parallel()
+	c := capacity{host: "host-1", limits: DefaultLimits(), cores: jobCores, m: minute{MemTotal: 24 * testGiB, MemMin: 10 * testGiB}}
+	for _, id := range []string{"a", "b", "c"} {
+		c.runs = append(c.runs, hostRun{ID: id, Active: true, Estimate: 5 * testGiB, Resident: testGiB})
+	}
+	starting, short := c, c
+	starting.m = minute{MemTotal: 32 * testGiB, MemMin: 24 * testGiB}
+	starting.runs = []hostRun{{ID: "long", Active: true, Estimate: 14 * testGiB, Resident: testGiB},
+		{ID: "new", Active: true, Starting: true, Reserving: true, Estimate: 3 * testGiB}}
+	short.short = true
+	for why, c := range map[string]capacity{"the 2 largest to come": c, "heavy runs start one at a time": starting, "short of memory": short} {
+		var logged []string
+		e := Engine{Logf: func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }}
+		if held := starts(c, heavyRun); held != "" {
+			t.Errorf("off, a heavy run waits: %s", held)
+		}
+		e.logUnheld(&c, heavyRun)
+		if len(logged) != 1 || !strings.Contains(logged[0], "run=k decision=would_hold") || !strings.Contains(logged[0], why) {
+			t.Errorf("logged %q, want that it would have been held: %s", logged, why)
+		}
+		c.limits = checkedLimits()
+		if held := starts(c, heavyRun); !strings.Contains(held, why) {
+			t.Errorf("on, a heavy run waits because %q, want %q", held, why)
+		}
+		e.logUnheld(&c, heavyRun)
+		c.limits = DefaultLimits()
+		for _, k := range notHeavy {
+			e.logUnheld(&c, k)
+		}
+		if len(logged) != 1 {
+			t.Errorf("logged for a run that was held or is not heavy: %q", logged[1:])
+		}
+	}
+}
+
 // A run that only the checks of heavy starts keep waiting never holds a light or a scheduled one.
 func TestAHeavyRunsOwnChecksHoldOnlyHeavyRuns(t *testing.T) {
 	t.Parallel()
-	c := capacity{host: "host-1", limits: DefaultLimits(), cores: jobCores, m: minute{MemTotal: 32 * testGiB, MemMin: 24 * testGiB}, runs: []hostRun{
+	c := capacity{host: "host-1", limits: checkedLimits(), cores: jobCores, m: minute{MemTotal: 32 * testGiB, MemMin: 24 * testGiB}, runs: []hostRun{
 		{ID: "long", Active: true, Estimate: 14 * testGiB, Resident: testGiB, Created: time.Unix(1, 0)},
 		{ID: "later", Active: true, Starting: true, Reserving: true, Estimate: 3 * testGiB, Created: time.Unix(9, 0)},
 	}}
@@ -373,8 +410,8 @@ func burstHour() []replayRun {
 func TestReplayOfABurstHourKeepsMemoryFree(t *testing.T) {
 	t.Parallel()
 	const minutes = 480
-	before, oldRuns := replay(oldRules(), minutes, burstHour())
-	after, newRuns := replay(DefaultLimits(), minutes, burstHour())
+	before, oldRuns := replay(DefaultLimits(), minutes, burstHour())
+	after, newRuns := replay(checkedLimits(), minutes, burstHour())
 	logReplay(t, "a burst hour", before[:110], after[:110])
 	o, n := totals(before, oldRuns), totals(after, newRuns)
 	t.Logf("old: %+v\nnew: %+v", o, n)
@@ -418,8 +455,8 @@ func calmHour() []replayRun {
 
 func TestReplayOfACalmHourHoldsNoRunBack(t *testing.T) {
 	t.Parallel()
-	before, oldRuns := replay(oldRules(), 75, calmHour())
-	after, newRuns := replay(DefaultLimits(), 75, calmHour())
+	before, oldRuns := replay(DefaultLimits(), 75, calmHour())
+	after, newRuns := replay(checkedLimits(), 75, calmHour())
 	logReplay(t, "a calm hour", before, after)
 	t.Logf("old: %+v\nnew: %+v", totals(before, oldRuns), totals(after, newRuns))
 	for i, r := range newRuns {
@@ -427,7 +464,7 @@ func TestReplayOfACalmHourHoldsNoRunBack(t *testing.T) {
 			t.Errorf("%s came at minute %d: started at %d by the old rules, %d by the new", r.name, r.comes, oldRuns[i].started, r.started)
 		}
 	}
-	every := DefaultLimits()
+	every := checkedLimits()
 	every.HeavyMemPeaks = 100
 	_, whole := replay(every, 75, calmHour())
 	if !slices.ContainsFunc(whole, func(r replayRun) bool { return r.started == notStarted }) {

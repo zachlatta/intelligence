@@ -142,6 +142,7 @@ func TestWhatEndsALandingPlace(t *testing.T) {
 	}{
 		{"it waits on another run", `UPDATE workflow_runs SET activity_waiting_on = (SELECT id::text FROM workflow_runs WHERE title = 'Change: b') WHERE id = $1`, "gave_up"},
 		{"it went back to an earlier step", `UPDATE workflow_runs SET step = 0 WHERE id = $1`, "gave_up"},
+		{"it asks for another sign-off", `INSERT INTO signoff_changes (account_id, run_id, step, created_at) SELECT account_id, id, step - 2, now() FROM workflow_runs WHERE id = $1`, "gave_up"},
 		{"it failed", `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`, "ended"},
 		{"it was canceled", `UPDATE workflow_runs SET status = 'canceled', finished_at = now() WHERE id = $1`, "ended"},
 		{"it finished", `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`, "ended"},
@@ -187,7 +188,8 @@ func TestAQuietLandingPlaceRunsOut(t *testing.T) {
 	g.want("b", "it is back, but the place is another's")
 }
 
-// A run held by its approval, one whose sign-off nobody answered, one that waits for a person, and
+// A run held by its approval, one whose sign-off nobody answered, one that never had a sign-off, one
+// whose approval no longer stands, one that waits for a person, and
 // one on another repository are not next, whatever they say.
 func TestWhoNeverHoldsTheLandingPlace(t *testing.T) {
 	t.Parallel()
@@ -196,6 +198,11 @@ func TestWhoNeverHoldsTheLandingPlace(t *testing.T) {
 	g.exec(`UPDATE signoff_changes SET hold_kind = 'lands', hold_state = 'waiting' WHERE run_id = $1`, g.runs["held"])
 	g.atLand("unapproved")
 	g.exec(`UPDATE signoff_changes SET approved_at = NULL, approved_event_id = NULL WHERE run_id = $1`, g.runs["unapproved"])
+	g.atLand("never asked") // it reached the land step with no sign-off, skipped or not in its workflow
+	g.exec(`DELETE FROM signoff_changes WHERE run_id = $1`, g.runs["never asked"])
+	g.atLand("sent back") // its approval is of before it came back to its sign-off step
+	g.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step)
+		SELECT r.id, r.account_id, $2, 'back', r.step, s.step FROM workflow_runs r JOIN signoff_changes s ON s.run_id = r.id WHERE r.id = $1`, g.runs["sent back"], g.now)
 	g.atLand("waits for a row")
 	g.exec(`UPDATE workflow_runs SET activity_waiting_on = 'the landing order' WHERE id = $1`, g.runs["waits for a row"])
 	g.atLand("building")

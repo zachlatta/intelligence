@@ -70,9 +70,11 @@ type Limits struct {
 	// a resumed or normal (tier 5/6) run is waiting in the queue before the oldest waiting
 	// tier-5/6 run gets a fairness turn ahead of the next scheduled run (0 disables fairness promotion).
 	ScheduledBurstCap int
-	// The rest hold only heavy starts (capacity.heavy): never a scheduled run, a light one or one
-	// measured light. Zero turns each off. See burst.go.
-	//
+	// HeavyStartChecks holds heavy starts (capacity.heavy: never a scheduled run, a light one or one
+	// measured light) to the checks of burst.go, set by the fields below (zero turns one off). Off
+	// (the default), the queue only logs which starts they would have held
+	// (WORKFLOW_QUEUE_HEAVY_START_CHECKS).
+	HeavyStartChecks bool
 	// HeavyMemPeaks is MemPeaks for a heavy start.
 	HeavyMemPeaks int
 	// SpaceHeavyStarts lets one heavy run start at a time: the next waits until a minute shows it.
@@ -543,10 +545,13 @@ func (c *capacity) fits(k candidate, alone bool) string {
 // make a run measured light (a finder's is 1 GiB, and a build may follow). It obeys every other
 // limit, the host's own CPU and load overrides and reserved CPUs included.
 //
-// A heavy start then passes the checks of its own (heavyWait).
+// With HeavyStartChecks a heavy start then passes the checks of its own (heavyWait).
 func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReason string) {
 	if blockReason, admitReason = c.fitsLimits(k, alone); blockReason != "" {
 		return blockReason, ""
+	}
+	if !c.limits.HeavyStartChecks {
+		return "", admitReason
 	}
 	if why := c.heavyWait(k, alone); why != "" {
 		return c.host + " is near capacity: " + why, ""
@@ -1150,7 +1155,11 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 			return logDecision(heldFor(len(ahead), host, q), "")
 		}
 	}
-	return logDecision(c.fitsDecision(k, false))
+	reason, admit := c.fitsDecision(k, false)
+	if reason == "" {
+		e.logUnheld(c, k)
+	}
+	return logDecision(reason, admit)
 }
 
 // logAdmissionStage logs why a run was admitted at stage (start, resume, retry...).
@@ -1421,6 +1430,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			}
 			continue
 		}
+		e.logUnheld(c, k)
 		admitReason = admit
 		priorityReason = rk.Reason
 		pick, why = &r, host+" has room ("+admitReason+")"

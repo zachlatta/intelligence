@@ -2,9 +2,11 @@ package workflow
 
 // Heavy starts, when many runs come together. A run takes half an hour or more to reach its peak
 // (a build, a test suite), so runs admitted while a host looks free all grow later, at once. The
-// limits every run is held to (fitsLimits) then find out too late. A heavy start is therefore also
-// held to three checks here. A scheduled run, a light run and a run measured light are not heavy:
-// they never wait at these checks, nor behind a run that waits at them.
+// limits every run is held to (fitsLimits) then find out too late. With Limits.HeavyStartChecks a
+// heavy start is therefore also held to three checks here; without, which is the default, the queue
+// only logs which starts they would have held (logUnheld). A scheduled run, a light run and a run
+// measured light are not heavy: they never wait at these checks, nor behind a run that waits at
+// them.
 
 import (
 	"context"
@@ -79,6 +81,17 @@ func (c *capacity) heavyWait(k candidate, alone bool) string {
 			c.memoryNeeds(k, p)
 	}
 	return ""
+}
+
+// logUnheld logs that k starts only because the checks of heavy starts are off, and why they would
+// have held it.
+func (e *Engine) logUnheld(c *capacity, k candidate) {
+	if c.limits.HeavyStartChecks {
+		return
+	}
+	if why := c.heavyWait(k, false); why != "" {
+		e.logAdmission(c.host, k.ID, "would_hold", why, c.overrides.logSummary())
+	}
 }
 
 // holdsFor says whether the queue holds k for q ahead of it: q would have room but for the runs

@@ -5771,9 +5771,7 @@ the runs going), `WORKFLOW_QUEUE_LOAD_PER_CPU` (1.5), or `WORKFLOW_QUEUE_MIN_DIS
 `10GiB`; `0` or `off` turns it off: the host's freshest root filesystem or capacity `DiskOf` free
 space must stay at or above this floor, otherwise runs queue with `"<host> is low on disk: 1.8 GiB
 free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back
-to back for as long as all their peaks fit at once, and light runs as many as fit; past that, heavy
-runs start one at a time (Many runs at once, below), and the rest queue
-until the host has made them and a newer minute shows their load. The reason says it in plain words: “host-1 is near
+to back, as many as fit, and the rest queue until the host has made them and a newer minute shows their load. The reason says it in plain words: “host-1 is near
 capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%)”, or “over
 100%” when the projection is past all of it.
 
@@ -5866,12 +5864,16 @@ Project selection is recorded before a capacity wait. `queued_at_creation` disti
 initial submission from a run that already started finding its project and later requeued;
 its initial Started event is only shown as Submitted for an initial queue.
 
-**Many runs at once.** A run takes from a few minutes to more than half an hour to reach its peak, so
-runs that arrive together while a host looks free all grow later, together. The limits above see
-that too late. A **heavy** start (`internal/workflow/burst.go`) is therefore held to three more
-checks. A run is heavy when it needs more than a light run's 1.5 GiB, no schedule started it and its
-workflow is not measured light (below). Scheduled, light and measured-light runs never wait at these
-checks, nor behind a run that only these checks keep waiting; neither do runs that skip the queue.
+**Many runs at once.** A run takes from a few minutes to more than half an hour to reach its peak,
+so runs that arrive together while a host looks free all grow later, together. The limits above see
+that too late. Three more checks for **heavy** starts (`internal/workflow/burst.go`) are for that.
+**They are off by default**, since they also make normal runs wait longer:
+`WORKFLOW_QUEUE_HEAVY_START_CHECKS=on` turns them on, for every host, when the server starts. While
+off they hold nobody, and the server's log says of each run that starts past them which one would
+have held it and why (`workflow admission: … decision=would_hold`). A run is heavy when it needs
+more than a light run's 1.5 GiB, no schedule started it and its workflow is not measured light
+(below). Scheduled, light and measured-light runs never wait at these checks, nor behind a run that
+only these checks keep waiting; neither do runs that skip the queue.
 
 - **The two largest peaks.** Its own peak must fit beside the two largest peaks still to come, not
   only the largest, under `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%). A peak counts until its run ends,
@@ -5891,8 +5893,8 @@ checks, nor behind a run that only these checks keep waiting; neither do runs th
 With no run going, none of the three holds a run: waiting would free nothing. They hold only starts,
 and never stop, park or slow down a run that is going.
 
-**Runs that wait give their room back.** These keep no room for a peak to come; the memory they do
-use is in the measured minute and still counts:
+**Runs that wait give their room back**, with those checks on or off. These keep no room for a peak
+to come; the memory they do use is in the measured minute and still counts:
 
 - a run waiting on Zach, or parked for a sign-off (`waiting`, `parked_signoff`);
 - a run that waits on another live run (`status --waiting-on <run id>`; any other text after
@@ -9038,7 +9040,8 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   and runs again: it keeps its place, not the lock, so an idle host never waits for it. Which run is
   landing comes from the server, not from the command: the server gives each repository's landing
   place to one run (`landing_places`; `internal/workflow/landing_place.go`), one at its land step,
-  whose sign-off stands and is not held for another run, that runs and waits for nothing. Of
+  whose sign-off stands and is not held for another run, that runs and waits for nothing. A run
+  without a standing approval never gets it, also one whose workflow has no sign-off or skipped it. Of
   several, it is the one that most of the others say they wait on, then the one approved first. The
   place is over when the run reports its push (`landed`), leaves the land step, is held, says it
   waits on another run (`status --waiting-on <run id>`), fails, is canceled or finishes, or stalls;
@@ -9323,6 +9326,9 @@ Server:
   `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
   a host it may have been meant for before the queue re-places it, once, on another eligible host
   with room (a Go duration; default `30m`; `0` or `off` turns it off).
+  `WORKFLOW_QUEUE_HEAVY_START_CHECKS`: `on` (or `1`) holds heavy runs that come together to three
+  more checks (Many runs at once, above); default `off` (or `0`), which only logs what they would
+  have held.
 
 The version is stamped at build (`-X main.buildCommit`, from Coolify's `SOURCE_COMMIT` build
 argument); else `SOURCE_COMMIT` at run time, else Go's VCS stamp, else `dev`.

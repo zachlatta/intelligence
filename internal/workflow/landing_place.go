@@ -5,7 +5,7 @@ package workflow
 // repository's landing place (landing_places), and the test command on each host runs its full suite
 // before every waiting one. The place comes from what the server knows of the runs, so no run can
 // take it by saying so: the claim on a repository's deploy is a name each run makes up, and runs
-// that land do not always hold it.
+// that land do not always hold it. A run without a standing sign-off approval never gets it.
 //
 // A V2 run lands through the land service, under its own lease, and tests in its own container.
 
@@ -39,7 +39,7 @@ type landingRun struct {
 	id, repo, status string
 	account          int64
 	atLand           bool
-	approved         bool // its sign-off stands and is not held for another run, or it never needed one
+	approved         bool // its sign-off stands and is not held for another run (land_approvals)
 	landed           bool // it reported its push since it came to the land step
 	waitingOn        string
 	life             time.Time // its last move or status report
@@ -88,9 +88,9 @@ func (e *Engine) ReconcileLandingPlaces(ctx context.Context) error {
 		rows, err := tx.Query(ctx, `SELECT r.id::text, r.account_id, r.status, coalesce(p.repo, ''), r.repo, r.host,
 				coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), ''),
 				at.land AND r.finished_at IS NULL,
-				a.run_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM signoff_changes s WHERE s.run_id = r.id),
+				a.run_id IS NOT NULL,
 				EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind = 'landed' AND l.id > coalesce(came.id, 0)),
-				btrim(r.activity_waiting_on), GREATEST(r.activity_updated_at, came.at, r.created_at), coalesce(a.approved_at, came.at, r.created_at),
+				btrim(r.activity_waiting_on), GREATEST(r.activity_updated_at, came.at, r.created_at), coalesce(a.approved_at, r.created_at),
 				(SELECT count(*) FROM workflow_runs w JOIN workflow_versions wv USING (workflow_id, version)
 					WHERE w.account_id = r.account_id AND w.finished_at IS NULL AND lower(btrim(w.activity_waiting_on)) = r.id::text
 					AND wv.definition->'steps'->w.step->>'id' = $1),

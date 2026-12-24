@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// burstHost is host-1 with a queue a test drives minute by minute.
+// burstHost is host-1 with a queue a test drives minute by minute, the checks of heavy starts on.
 type burstHost struct {
 	t     *testing.T
 	d     dbtest.DB
@@ -24,11 +25,18 @@ type burstHost struct {
 	clock *fakeClock
 }
 
-func newBurstHost(t *testing.T) burstHost {
+func newBurstHost(t *testing.T, opts ...func(*Config)) burstHost {
 	t.Helper()
+	limits := workflow.DefaultLimits()
+	limits.HeavyStartChecks = true
 	d := dbtest.New(t)
 	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.Now, c.QueueInterval, c.QueueLimits = clock.Now, time.Hour, &limits
+		for _, o := range opts {
+			o(c)
+		}
+	})
 	return burstHost{t: t, d: d, h: h, b: sendReport(t, h, wfReport()), clock: clock}
 }
 
@@ -244,6 +252,64 @@ func TestTenRunsArrivingTogether(t *testing.T) {
 			t.Logf("%s waits: %s", name, f.reason(id))
 		}
 	}
+}
+
+// With the server's own limits the checks of heavy starts are off: runs that come together start
+// together, whatever peaks are to come and though the host is short of memory, as they did before
+// there were any. The log says which they would have held, both of a run that starts as it comes and
+// of one that leaves the queue.
+func TestHeavyRunsStartTogetherUnlessTheirChecksAreOn(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var logged []string
+	f := newBurstHost(t, func(c *Config) {
+		c.QueueLimits = nil
+		c.AdmissionLogf = func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			logged = append(logged, fmt.Sprintf(format, args...))
+		}
+	})
+	wouldHold := func(run, why string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.ContainsFunc(logged, func(l string) bool {
+			return strings.Contains(l, "run="+run+" decision=would_hold") && strings.Contains(l, why)
+		}) {
+			t.Errorf("the log does not say that %s would have been held, %s:\n%s", run, why, strings.Join(logged, "\n"))
+		}
+	}
+	wf := fixedWorkflow(t, f.h) // no history: 4 GiB each
+	const total = 16 * gib
+	f.report(total, 0, nil)
+	f.going(wf, "orch-a")
+	f.going(wf, "orch-b")
+	begun := map[string]int64{"orch-a": gib, "orch-b": gib}
+	f.minute(total, 8*gib, begun)
+	if next := startRun(t, f.h, wf, "comes third"); f.status(next) != workflow.StartingOrchestrator {
+		t.Fatalf("off, a heavy run waits: %s", f.reason(next))
+	}
+	wouldHold("(new)", "the 2 largest to come")
+	startedOrchestrator(t, f.b, "orch-c")
+
+	begun["orch-c"] = gib
+	f.minute(total, 14*gib, begun)
+	queued := startRun(t, f.h, wf, "comes to a full host")
+	if f.status(queued) != workflow.Queued {
+		t.Fatal("a full host started a run")
+	}
+	for range 2 {
+		f.minute(total, 14*gib, begun)
+		if _, err := f.d.Owner.Exec(t.Context(), `UPDATE host_minutes SET psi_mem_some = 25 WHERE minute = $1`, f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.minute(total, 7*gib, begun)
+	if got := f.status(queued); got == workflow.Queued {
+		t.Fatalf("off, a heavy run waits on a host with room: %s", f.reason(queued))
+	}
+	wouldHold(queued, "short of memory")
 }
 
 // A run that says it waits on another (status --waiting-on) keeps no room for its peak meanwhile, so
