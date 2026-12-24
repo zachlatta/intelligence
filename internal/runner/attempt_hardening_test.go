@@ -768,33 +768,16 @@ func TestAttemptAliveScriptFailsClosedOnToolFailure(t *testing.T) {
 		return rc, string(out)
 	}
 
-	// Locate a standalone `false` binary that still exits non-zero when invoked through a symlink
-	// named "tr". Using symlinks avoids writing-then-executing new files under parallel test forks
-	// (preventing Linux ETXTBSY). On argv[0]-dispatched multicall binaries (like Alpine BusyBox
-	// where /bin/false -> /bin/busybox), invoking via a "tr" symlink would run real tr, so we
-	// detect that and fall back to a script under a shim-only PATH (so sh can never fall through
-	// to system tr even on ETXTBSY).
-	falseBin := ""
-	if p, err := exec.LookPath("false"); err == nil {
-		probeTr := filepath.Join(t.TempDir(), "tr")
-		if os.Symlink(p, probeTr) == nil {
-			probeCmd := exec.Command(probeTr, `\000`, `\n`)
-			probeCmd.Stdin = strings.NewReader("probe\x00ok")
-			if probeCmd.Run() != nil {
-				falseBin = p
-			}
-		}
-	}
-	installFailingShim := func(dir, name string) {
+	// Hold ForkLock while a shim is open for writing so a process another parallel test forks
+	// meanwhile cannot inherit the descriptor and make running it fail with "text file busy"
+	// (as in deploy/devbox/unlock_test.go's copyExe).
+	installFailingShim := func(dir, name string, exitCode int) {
 		t.Helper()
-		dst := filepath.Join(dir, name)
-		if falseBin != "" {
-			if err := os.Symlink(falseBin, dst); err != nil {
-				t.Fatal(err)
-			}
-			return
-		}
-		if err := os.WriteFile(dst, []byte("#!/bin/sh\nexit 128\n"), 0o755); err != nil {
+		script := fmt.Sprintf("#!/bin/sh\nexit %d\n", exitCode)
+		syscall.ForkLock.RLock()
+		err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755)
+		syscall.ForkLock.RUnlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -808,22 +791,23 @@ func TestAttemptAliveScriptFailsClosedOnToolFailure(t *testing.T) {
 	// invoking sed/cut/grep or misreporting dead.
 	failTextTools := t.TempDir()
 	for _, tool := range []string{"sed", "cut", "grep"} {
-		installFailingShim(failTextTools, tool)
+		installFailingShim(failTextTools, tool, 128)
 	}
 	if rc, out := runAlive(failTextTools + ":" + os.Getenv("PATH")); rc != 0 || strings.TrimSpace(out) != "alive" {
 		t.Fatalf("failing sed/cut/grep shims: rc=%d out=%q, want 0/alive", rc, out)
 	}
 
-	// Failing tr shim and missing tr (both using a shim-only PATH so dash/ash can never fall
+	// Failing tr shims and missing tr (all using a shim-only PATH so dash/ash can never fall
 	// through to system tr): MUST exit non-zero and NEVER print "dead" exit 0!
-	failTr := t.TempDir()
-	installFailingShim(failTr, "tr")
-	missingTr := t.TempDir()
+	failTr1, failTr128, missingTr := t.TempDir(), t.TempDir(), t.TempDir()
+	installFailingShim(failTr1, "tr", 1)
+	installFailingShim(failTr128, "tr", 128)
 	for _, tc := range []struct {
 		name string
 		dir  string
 	}{
-		{"failing tr shim", failTr},
+		{"failing tr (exit 1)", failTr1},
+		{"failing tr (exit 128)", failTr128},
 		{"missing tr", missingTr},
 	} {
 		rc, out := runAlive(tc.dir)
@@ -853,7 +837,7 @@ func TestAttemptAliveScriptFailsClosedOnToolFailure(t *testing.T) {
 	}
 	failAll := t.TempDir()
 	for _, tool := range []string{"tr", "sed", "cut", "grep"} {
-		installFailingShim(failAll, tool)
+		installFailingShim(failAll, tool, 128)
 	}
 	if rc, out := runAlive(failAll); rc != 0 || strings.TrimSpace(out) != "dead" {
 		t.Fatalf("killed process with failing shims: rc=%d out=%q, want 0/dead", rc, out)
