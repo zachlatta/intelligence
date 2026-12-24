@@ -169,3 +169,85 @@ func TestTheEndOfARunComesBackToTheBotWhosePostNamedIt(t *testing.T) {
 		t.Errorf("the bot heard of the run's end %d times, want once", n)
 	}
 }
+
+// A decision about a request goes out at both levels, at the ordinary one and, from a bot that may, as an
+// emergency: each is posted and told at its own level, and is its request's row until that is settled.
+func TestADecisionAboutARequestGoesOutAtEachLevel(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.onBot("helper", "Helper")
+	allow := true
+	if _, err := f.s.Update(f.ctx, f.ann, owner, "helper", Patch{AllowEmergencyNotices: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	proposal, _, _, permission := f.seedPendingTargets(f.ann)
+	turn := f.post1("helper", owner, NewMessage{Text: "Watch the house", ThreadID: b.BackgroundThreadID}).TurnID
+	f.pass()
+	f.run(turn, "agent-bg")
+	state := func(post string) string {
+		return f.count1(`SELECT status || ' ' || urgency || ' ' || request_kind || ' ' || request_outcome FROM bot_owner_posts WHERE id = '` + post + `'`)
+	}
+	ask := func(title, urgency, request, event, posted string) string {
+		t.Helper()
+		n := f.notify(turn, Notice{Title: title, Body: "It cannot wait long.", Reason: ReasonDecision, Urgency: urgency, Request: request})
+		if !n.Notified || n.Post != PostPosted {
+			t.Fatalf("%s: %+v, want it posted and told", title, n)
+		}
+		if got := f.count1(`SELECT urgency || ' ' || alert_level FROM notification_events WHERE title LIKE '%` + title + `%'`); got != event {
+			t.Errorf("%s: told as %q, want %q", title, got, event)
+		}
+		if got := state(n.PostID); got != posted {
+			t.Errorf("%s: post = %q, want %q", title, got, posted)
+		}
+		if c := f.count(`SELECT count(*) FROM needs_you WHERE id = $1 AND post_id = $2 AND post_title = $3`, request, n.PostID, title); c != 1 {
+			t.Errorf("%s: its request's row does not have its words", title)
+		}
+		return n.PostID
+	}
+	ordinary := ask("Start the repair?", UrgencyNormal, proposal, "normal ", "posted normal proposal ")
+	emergency := ask("Let me open the door?", UrgencyEmergency, permission, "urgent emergency", "posted emergency permission ")
+	if n := f.count(`SELECT count(*) FROM needs_you WHERE kind = 'decision'`); n != 0 {
+		t.Errorf("%d decisions have a row beside their request's", n)
+	}
+
+	f.exec(`UPDATE agent_approval_tokens SET status = 'denied', decided_at = now(), decided_by = 'account:ann' WHERE id = $1`, permission)
+	if got := state(emergency); got != "withdrawn emergency permission not_now" {
+		t.Errorf("the emergency, settled = %q", got)
+	}
+	if got := state(ordinary); got != "posted normal proposal " {
+		t.Errorf("the ordinary one, as the emergency is settled = %q", got)
+	}
+	f.exec(`UPDATE workflow_proposals SET status = 'rejected', decided_at = now() WHERE id = $1`, proposal)
+	if got := state(ordinary); got != "withdrawn normal proposal not_now" {
+		t.Errorf("the ordinary one, settled = %q", got)
+	}
+}
+
+// An emergency about a request that an open decision is about already goes out too: it is one row still, with
+// the newest words, and both posts close as the request is settled.
+func TestAnEmergencyAboutTheSameRequestIsOneRow(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.onBot("helper", "Helper")
+	allow := true
+	if _, err := f.s.Update(f.ctx, f.ann, owner, "helper", Patch{AllowEmergencyNotices: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	proposal, _, _, _ := f.seedPendingTargets(f.ann)
+	first := f.asksOwner("helper", "May I start? https://example.com/workflow-proposals/"+proposal)
+	f.clock.Add(time.Minute)
+	w := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "The pipes"}).TurnID
+	f.pass()
+	f.run(w, "agent-pipes")
+	n := f.notify(w, Notice{Title: "A pipe burst: start now?", Body: "The hall is wet.", Reason: ReasonDecision, Urgency: UrgencyEmergency, Request: proposal})
+	if !n.Notified || n.Post != PostPosted {
+		t.Fatalf("the emergency = %+v", n)
+	}
+	if c := f.count(`SELECT count(*) FROM needs_you WHERE kind = 'decision' OR id = $1 AND post_id <> $2`, proposal, n.PostID); c != 0 {
+		t.Error("the request's row does not have the emergency's words, or a post has a row of its own")
+	}
+	f.exec(`UPDATE workflow_proposals SET status = 'rejected', decided_at = now() WHERE id = $1`, proposal)
+	if c := f.count(`SELECT count(*) FROM bot_owner_posts WHERE id IN ($1::uuid, $2::uuid) AND status = 'withdrawn' AND request_outcome = 'not_now'`, first, n.PostID); c != 2 {
+		t.Errorf("%d of the 2 posts closed with their request", c)
+	}
+}
