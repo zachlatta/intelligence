@@ -173,7 +173,7 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
 		var err error
-		d, err = e.launcher(b.Runtime).RunGate(ctx, sp, GateSpec{Account: account, Bot: b, Now: now, PreferHost: prefer, Args: args})
+		d, err = e.launcher(b.Runtime).RunGate(ctx, sp, GateSpec{Account: account, Bot: b, Now: now, PreferHost: prefer, Args: args, Before: r.deadline()})
 		return err
 	})
 	return d.CommandID, err
@@ -241,7 +241,8 @@ const gateErrorAlertAfter = 3
 // gated follows a finished bot_gate_run (gateOutcome): a waking verdict queues the routine's turn
 // with what the gate said; a quiet one records gate_skipped (no model cost); a gate that failed is
 // gate_failed with why and counts toward the routine's pause (and alerts after repeated errors),
-// unless it never ran (gateRetryTx).
+// unless it never ran (gateRetryTx). A one-time routine past its TooLateAfter by then expires instead, unless
+// its gate was quiet: then there was nothing to do.
 func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		var firing int64
@@ -267,11 +268,25 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 			}
 			// A gate that never ran, or whose host never said what it found, is no failure of the routine's.
 			if c.result.Gate == nil {
-				p, err := gateRetryTx(ctx, tx, account, routineID, now)
+				p, x, err := gateRetryTx(ctx, tx, account, routineID, now)
 				if err != nil {
 					return nil, err
 				}
+				if x != nil {
+					return nil, wakeForExpiredTx(ctx, tx, account, botID, []expired{*x}, now)
+				}
 				return addPending(nil, p), publish(ctx, tx, account, botID)
+			}
+			r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1 FOR UPDATE`, routineID))
+			if err != nil {
+				return nil, err
+			}
+			if r.tooLateAt(now) { // while its gate ran: its bot decides, with no word to the owner of the gate
+				x, err := expireRoutineTx(ctx, tx, account, r, "", now)
+				if err != nil {
+					return nil, err
+				}
+				return nil, wakeForExpiredTx(ctx, tx, account, botID, []expired{x}, now)
 			}
 			var gateErrors int
 			var alertedAt *time.Time
@@ -315,6 +330,16 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1 FOR UPDATE`, routineID))
 		if err != nil {
 			return nil, err
+		}
+		if r.tooLateAt(now) { // while its gate ran
+			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET gate_summary = $2 WHERE id = $1`, firing, summary); err != nil {
+				return nil, err
+			}
+			x, err := expireRoutineTx(ctx, tx, account, r, "", now)
+			if err != nil {
+				return nil, err
+			}
+			return nil, wakeForExpiredTx(ctx, tx, account, botID, []expired{x}, now)
 		}
 		var data any
 		if len(g.Data) > 0 && json.Valid(g.Data) {

@@ -398,6 +398,11 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 		} else {
 			body = fmt.Sprintf("Your message was not answered after retrying: %s", detail)
 		}
+		if missed, _, err := missedOfTurnTx(ctx, tx, t.ID); err != nil {
+			return nil, err
+		} else if len(missed) > 0 && !t.FromOwner {
+			body = missedNotice(missed, "The bot did not get to decide what still needs doing: "+detail)
+		}
 	default:
 		var name string
 		if t.RoutineID != nil {

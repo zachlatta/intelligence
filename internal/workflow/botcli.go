@@ -84,9 +84,11 @@ include --reason saying which request of the owner's this belongs to, and make t
   intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
-      (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
+      (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
       [--max-failures <n>] [--status active|paused] [--posts-to-main]    (needs create; --posts-to-main also bot_edit)
+      From --too-late-after on, one that has not run (its bot could not start, say) never does: it ends, and its bot
+      is woken to decide whether anything still needs doing.
       With the bot's --owner-main, a routine's posts go to its background; --posts-to-main sends them to the main
       chat, for the owner to read.
       A routine runs in a session of its own unless --isolated=false shares the bot's chat session.
@@ -135,11 +137,12 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       [--expect <sha256>|new] [--query <words>] [--prefix <dir/>]
   intelligence bot routine ls --turn <id>
   intelligence bot routine create --turn <id> --name <name> --instructions <text>|@<file>|-
-      (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
+      (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
       [--max-failures <n>] [--status active|paused]  (its own session unless --isolated=false)
   intelligence bot routine update --turn <id> <routine id> [--name <name>] [--instructions <text>|@<file>|-]
       [--cron '<expr>' | --every <duration> | --at <RFC 3339>] [--tz <zone>] [--gate <command>]
+      [--too-late-after <RFC 3339>, or "" for none]
       [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground] [--max-failures <n>]
       [--status active|paused]
   intelligence bot routine pause|resume|rm --turn <id> <routine id>
@@ -278,7 +281,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 	}
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
-	modelClass, routineStatus := str("model-class"), str("status")
+	modelClass, routineStatus, tooLateAfter := str("model-class"), str("status"), str("too-late-after")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
 	verdict := str("verdict")
 	revision := fs.Int("revision", 0, "")
@@ -601,7 +604,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if visited["posts-to-main"] {
 				spec["postsToMain"] = *postsToMain
 			}
-			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
+			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus,
+				"tooLateAfter": *tooLateAfter} {
 				if v != "" {
 					spec[k] = v
 				}
@@ -696,6 +700,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
 				"gate": {"gateCommand", *gate}, "overlap": {"overlapPolicy", *overlap},
 				"model-class": {"modelClass", *modelClass}, "status": {"status", *routineStatus},
+				"too-late-after": {"tooLateAfter", *tooLateAfter},
 			} {
 				if visited[flagName] {
 					req[pair.key] = pair.val

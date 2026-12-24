@@ -237,6 +237,44 @@ func tokenUses(t *testing.T, h http.Handler, raw string) string {
 	return *out
 }
 
+// A one-time routine takes a deadline over the API, answers with it, and loses it when given "" or made to
+// recur; one that makes no sense is a 400.
+func TestBotRoutineTooLateAfterAPI(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"test-bot","name":"Test Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	const routines = "/api/bots/test-bot/routines"
+	for body, says := range map[string]string{
+		`{"name":"a","instructions":"x","every":"1h","tooLateAfter":"2036-01-02T11:00:00Z"}`:                "runs once",
+		`{"name":"a","instructions":"x","cron":"0 7 * * *","tooLateAfter":"2036-01-02T11:00:00Z"}`:          "runs once",
+		`{"name":"a","instructions":"x","at":"2036-01-02T11:00:00Z","tooLateAfter":"2036-01-02T11:00:00Z"}`: "is not after",
+		`{"name":"a","instructions":"x","at":"2036-01-02T11:00:00Z","tooLateAfter":"noon"}`:                 "RFC 3339",
+	} {
+		if rec := call(t, h, http.MethodPost, routines, body, sameOriginFetch); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), says) {
+			t.Errorf("%s = %d %s, want a 400 saying %q", body, rec.Code, rec.Body, says)
+		}
+	}
+	rec := call(t, h, http.MethodPost, routines, `{"name":"a","instructions":"x","at":"2036-01-02T09:00:00-05:00","tooLateAfter":"2036-01-02T10:00:00-05:00"}`, sameOriginFetch)
+	var r bot.Routine
+	decodeBotBody(t, rec.Body.Bytes(), &r)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"tooLateAfter":"2036-01-02T15:00:00Z"`) {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	if code, res := sqlPost(t, h, q(`SELECT too_late_after = '2036-01-02T15:00:00Z' FROM bot_routines`)); code != http.StatusOK || res.Rows[0][0] != true {
+		t.Fatalf("read back = %d %+v", code, res.Rows)
+	}
+	for _, body := range []string{`{"tooLateAfter":""}`, `{"every":"1h"}`} {
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE bot_routines SET too_late_after = run_at + interval '1 hour'`); err != nil {
+			t.Fatal(err)
+		}
+		if rec := call(t, h, http.MethodPut, routines+"/"+r.ID, body, sameOriginFetch); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "tooLateAfter") {
+			t.Errorf("%s = %d %s", body, rec.Code, rec.Body)
+		}
+	}
+}
+
 // TestBotTokensNeedScopeAll: a token granted only for a repository, a workflow, selected
 // workflows or a run reaches no bot, whatever its actions: each attempt is refused (403) and
 // audited, and nothing changes.

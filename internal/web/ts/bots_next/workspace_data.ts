@@ -112,7 +112,8 @@ export function originLabel(origin: string): string {
 
 export function routinesQuery(botId: string): string {
   return `SELECT id::text, name, instructions, coalesce(cron, ''), tz, gate_command, overlap_policy, model_class, status, status_reason,
-every_seconds, run_at, next_at, isolated_session, max_consecutive_failures, fired, skipped, posts_to_main
+every_seconds, run_at, next_at, isolated_session, max_consecutive_failures, fired, skipped, posts_to_main,
+(SELECT r.too_late_after FROM bot_routines r WHERE r.id = bot_routine_status.id)
 FROM bot_routine_status WHERE bot_id = ${sqlLiteral(botId)}::uuid
 ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auto_paused' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, created_at LIMIT 200`;
 }
@@ -130,6 +131,7 @@ export interface RoutineRow {
   statusReason: string;
   everySeconds: number | null;
   runAt: string;
+  tooLateAfter: string;
   nextAt: string;
   isolated: boolean;
   maxFailures: number;
@@ -143,7 +145,7 @@ export function routineRow(r: unknown[]): RoutineRow {
   return {
     id: text(0), name: text(1), instructions: text(2), cron: text(3), tz: text(4), gate: text(5), overlap: text(6), modelClass: text(7),
     status: text(8), statusReason: text(9), everySeconds: r[10] == null ? null : Number(r[10]), runAt: text(11), nextAt: text(12),
-    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true,
+    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true, tooLateAfter: text(18),
   };
 }
 
@@ -165,6 +167,8 @@ export function firingLabel(status: string, turnStatus: string): [string, string
       return ["gate running", "blue"];
     case "skipped":
       return ["skipped", "orange"];
+    case "expired":
+      return ["too late · did not run", "orange"];
   }
   switch (turnStatus) {
     case "failed":

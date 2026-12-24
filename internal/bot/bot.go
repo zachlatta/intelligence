@@ -981,6 +981,7 @@ type Message struct {
 	fromTurn                  string
 	noAnswer, urgent, reports bool
 	untold                    bool
+	aside                     bool   // it waits its turn: it joins no turn at work, and has none that waits tried sooner or longer (too_late.go)
 	passedOn                  string // the title of the post it answers, whose thread has a copy of it
 
 	// turnStatus is why a recalled message has no answer (threadHistory): its turn failed, was
@@ -991,7 +992,7 @@ type Message struct {
 // queueMessageTurn is the queued message turn of thread that message msg (by author, attaching
 // ids) joins: the thread's queued one while its files stay within the shared limits, else a new one. One
 // that reports has a turn to itself.
-func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, reports bool, now time.Time) (string, error) {
+func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, reports, aside bool, now time.Time) (string, error) {
 	var turn string
 	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' AND NOT reports AND NOT $2
 		ORDER BY created_at LIMIT 1`, thread, reports).Scan(&turn)
@@ -1002,6 +1003,9 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 			return "", jerr
 		}
 		if join {
+			if aside {
+				return turn, nil
+			}
 			// The owner is here now: a turn whose start failed is tried again at once, for a while more.
 			_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_retry_at = NULL, start_retry_until = greatest(start_retry_until, $2)
 				WHERE id = $1 AND start_failures > 0`, turn, now.Add(startRetryFor))
@@ -1023,7 +1027,7 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 // returns the turn and that command; "" when m is not steered. The engine follows the command
 // (Engine.steered): undelivered, m is queued for a turn after all.
 func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, now time.Time) (turn, command string, err error) {
-	if len(ids) > 0 || m.reports {
+	if len(ids) > 0 || m.reports || m.aside {
 		return "", "", nil
 	}
 	var host, agent string
@@ -1307,7 +1311,7 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out M
 		return Message{}, err
 	}
 	if turn == "" {
-		if turn, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, out.Author, ids, out.reports, now); err != nil {
+		if turn, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, out.Author, ids, out.reports, out.aside, now); err != nil {
 			return Message{}, err
 		}
 	}

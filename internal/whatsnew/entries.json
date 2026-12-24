@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-routine-too-late-after",
+    "released": "2026-12-24",
+    "title": "Say when a one-time bot routine is too late to run",
+    "summary": "A bot routine that runs once can now have a Too late after time, in its form in a bot's Routines tab on /bots (or --too-late-after in the bot command line). If it could not run by then, it ends instead of running late, and the bot is woken once to look at how things are and decide whether anything still needs doing. You get a notice, naming the routine, only if the bot cannot start. Run now still works afterwards.",
+    "media": "bot-routine-too-late-after.png",
+    "mediaAlt": "The Routines tab of Example Bot on a local instance with throwaway data: Send the agenda runs once at 9:00 AM and is too late after 10:00 AM, and Remind about the parcel has ended, expired past its too-late time."
+  },
+  {
     "id": "pdw-standing-full",
     "released": "2026-12-24",
     "title": "Give V2 workflows the same PDW access as V1",

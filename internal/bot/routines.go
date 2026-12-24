@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -58,17 +59,18 @@ type Routine struct {
 	NextAt                 *time.Time `json:"nextAt,omitempty" tstype:"string"`
 	CreatedBy              string     `json:"createdBy"`
 	CreatedAt              time.Time  `json:"createdAt" tstype:"string"`
+	TooLateAfter           *time.Time `json:"tooLateAfter,omitempty" tstype:"string"` // a one-time routine's: from then on it is not run (too_late.go)
 }
 
 const routineColumns = `id::text, bot_id::text, name, instructions, coalesce(cron, ''), every_seconds, run_at, tz, gate_command,
 	isolated_session, overlap_policy, model_class, max_consecutive_failures, consecutive_failures, status, status_reason, next_at,
-	created_by, created_at, posts_to_main`
+	created_by, created_at, posts_to_main, too_late_after`
 
 func scanRoutine(row pgx.Row) (Routine, error) {
 	var r Routine
 	err := row.Scan(&r.ID, &r.BotID, &r.Name, &r.Instructions, &r.Cron, &r.EverySeconds, &r.RunAt, &r.TZ, &r.GateCommand,
 		&r.IsolatedSession, &r.OverlapPolicy, &r.ModelClass, &r.MaxConsecutiveFailures, &r.ConsecutiveFailures, &r.Status,
-		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt, &r.PostsToMain)
+		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt, &r.PostsToMain, &r.TooLateAfter)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -76,13 +78,14 @@ func scanRoutine(row pgx.Row) (Routine, error) {
 }
 
 // RoutineSpec is a new routine (POST /api/bots/{id}/routines), or with Patch a change to one.
-// Every is a Go duration (30m, 2h); At is RFC 3339.
+// Every is a Go duration (30m, 2h); At and TooLateAfter are RFC 3339.
 type RoutineSpec struct {
 	Name                   *string `json:"name"`
 	Instructions           *string `json:"instructions"`
 	Cron                   *string `json:"cron"`
 	Every                  *string `json:"every"`
 	At                     *string `json:"at"`
+	TooLateAfter           *string `json:"tooLateAfter"` // with at only; "" is no deadline
 	TZ                     *string `json:"tz"`
 	GateCommand            *string `json:"gateCommand"`
 	IsolatedSession        *bool   `json:"isolatedSession"`
@@ -246,7 +249,7 @@ func (spec RoutineSpec) apply(r *Routine, now time.Time) error {
 	if _, ok := c.next(now); !ok && (spec.Status == nil || *spec.Status != RoutinePaused) {
 		return bad("this cadence never fires again")
 	}
-	return nil
+	return spec.applyTooLate(r)
 }
 
 // activate sets r's next slot after now.
@@ -267,9 +270,9 @@ func activate(r *Routine, now time.Time) {
 func saveRoutine(ctx context.Context, tx pgx.Tx, r Routine, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_routines SET name = $2, instructions = $3, cron = nullif($4, ''), every_seconds = $5, run_at = $6, tz = $7,
 			gate_command = $8, isolated_session = $9, overlap_policy = $10, model_class = $11, max_consecutive_failures = $12,
-			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17, posts_to_main = $18
+			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17, posts_to_main = $18, too_late_after = $19
 		WHERE id = $1`, r.ID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession,
-		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now, r.PostsToMain)
+		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now, r.PostsToMain, r.TooLateAfter)
 	return err
 }
 
@@ -360,10 +363,10 @@ func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, botID string, 
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
 			isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
-			created_at, updated_at, posts_to_main)
-		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19) RETURNING id::text`,
+			created_at, updated_at, posts_to_main, too_late_after)
+		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19, $20) RETURNING id::text`,
 		account, botID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
-		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain).Scan(&r.ID); err != nil {
+		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain, r.TooLateAfter).Scan(&r.ID); err != nil {
 		return Routine{}, err
 	}
 	return lockRoutine(ctx, tx, account, botID, r.ID)
@@ -836,16 +839,18 @@ func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref,
 // FireDue fires every account's active routines whose next slot has come, once per slot (a slot
 // missed while the server was down fires once, as the newest), and moves each to its next slot;
 // a one-time routine ends (one whose run waits to be tried again stays as it is, and one whose
-// gate no host could take is tried again: gateRetryTx). It returns how many slots it fired or skipped.
+// gate no host could take is tried again: gateRetryTx). One past its TooLateAfter is not fired but
+// expired, with its bot woken (expireDue). It returns how many slots it fired, skipped or expired.
 func (s *Store) FireDue(ctx context.Context) (int, error) {
 	now := s.now()
-	n := 0
+	n, expireErr := s.expireDue(ctx, now)
 	for {
 		done := 0
 		var pushes []pending
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+			missed := map[string][]expired{} // by bot
 			rows, err := tx.Query(ctx, `SELECT `+routineColumns+`, account_id FROM bot_routines
-				WHERE status = 'active' AND (next_at IS NULL OR next_at <= $1)
+				WHERE status = 'active' AND (next_at IS NULL OR next_at <= $1 AND NOT `+pastTooLate("bot_routines", "$1")+`)
 				  AND NOT (next_at IS NULL AND run_at IS NOT NULL AND EXISTS (SELECT 1 FROM bot_turns t
 					WHERE t.routine_id = bot_routines.id AND t.status IN ('queued', 'starting', 'running')))
 				ORDER BY next_at NULLS FIRST LIMIT $2 FOR UPDATE SKIP LOCKED`, now, fireBatch)
@@ -861,7 +866,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 				var d due
 				err := rows.Scan(&d.r.ID, &d.r.BotID, &d.r.Name, &d.r.Instructions, &d.r.Cron, &d.r.EverySeconds, &d.r.RunAt, &d.r.TZ,
 					&d.r.GateCommand, &d.r.IsolatedSession, &d.r.OverlapPolicy, &d.r.ModelClass, &d.r.MaxConsecutiveFailures,
-					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.r.PostsToMain, &d.account)
+					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.r.PostsToMain, &d.r.TooLateAfter, &d.account)
 				if err != nil {
 					rows.Close()
 					return err
@@ -924,9 +929,12 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 					return err
 				}
 				if strings.HasPrefix(reason, gateRefused) {
-					p, err := gateRetryTx(ctx, tx, d.account, r.ID, now)
+					p, x, err := gateRetryTx(ctx, tx, d.account, r.ID, now)
 					if err != nil {
 						return err
+					}
+					if x != nil {
+						missed[r.BotID] = append(missed[r.BotID], *x)
 					}
 					pushes = addPending(pushes, p)
 				}
@@ -934,15 +942,20 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 					return err
 				}
 			}
+			for _, bot := range slices.Sorted(maps.Keys(missed)) {
+				if err := wakeForExpiredTx(ctx, tx, missed[bot][0].account, bot, missed[bot], now); err != nil {
+					return err
+				}
+			}
 			done = len(list)
 			return nil
 		})
 		if err != nil {
-			return n, err
+			return n, errors.Join(expireErr, err)
 		}
 		s.sendPushes(ctx, pushes)
 		if done < fireBatch {
-			return n, nil
+			return n, expireErr
 		}
 	}
 }

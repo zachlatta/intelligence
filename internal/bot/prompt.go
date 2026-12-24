@@ -298,9 +298,13 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	} else {
 		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them")
 	}
+	routines := routineLine
+	if bt.LegacyPrompt {
+		routines = legacyRoutineLine
+	}
 	b.WriteString(`
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
-- ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: your own routines (active at once; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `, ` + "`update|pause|resume|rm <id>`" + `)
+` + routines + `
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early`)
 	if bt.Primary {
 		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off work (or a goal) to a specialist (primary only; not another bot's request)")
@@ -531,10 +535,16 @@ func (in PromptInput) missedNote() string {
 }
 
 // lateNote tells a turn that starts long after it was due that it is late: a one-time routine's to
-// check that its job is still wanted, any other whose start had failed that things may have changed.
+// check that its job is still wanted, any other whose start had failed that things may have changed. It
+// tells a run of a one-time routine past its TooLateAfter so, too.
 func (in PromptInput) lateNote() string {
 	if in.Now.IsZero() {
 		return ""
+	}
+	if r := in.Routine; r != nil && r.tooLateAt(in.Now) { // run by hand: the scheduler does not
+		return fmt.Sprintf("\nThis one-time job is past its deadline: it was due at %s and is too late after %s, %s ago, and was started all the same. "+
+			"Before you do anything, check that it is still wanted and has not been done since. If it is not, do none of it, and say so in a sentence.\n",
+			r.RunAt.UTC().Format(time.RFC3339), r.TooLateAfter.UTC().Format(time.RFC3339), formatDurationShort(in.Now.Sub(*r.TooLateAfter).Milliseconds()))
 	}
 	if r := in.Routine; r != nil && r.RunAt != nil && in.Scheduled {
 		if d := in.Now.Sub(*r.RunAt); d > lateAfter {
@@ -728,6 +738,14 @@ func legacySkillRules(bt Bot, tr Turn) string {
 		"  - **Individual skills** (yours: `" + hostclient.BotSkillPath("<name>") + "`).\n" +
 		"  - On a shared write, edit or delete, pass `provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <why, concisely>`."
 }
+
+// routineLine and legacyRoutineLine (kept for bots with LegacyPrompt, byte for byte) are the routine command.
+const (
+	routineLine = "- `intelligence bot routine ls|create|update|pause|resume|rm <id>`: your routines (active at once; " +
+		"`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339> [--too-late-after <RFC3339>])`)"
+	legacyRoutineLine = "- `intelligence bot routine ls|create|update|pause|resume|rm`: your own routines (active at once; " +
+		"`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`, `update|pause|resume|rm <id>`)"
+)
 
 // ownerReplyRules says how long a reply to the owner is, and what of it goes in its details (SplitDetails).
 const ownerReplyRules = `- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing

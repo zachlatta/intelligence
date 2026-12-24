@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -136,6 +138,58 @@ func TestCommandsExpire(t *testing.T) {
 	r.UpdateCommand(ctx, "host-1", hostclient.CommandUpdate{ID: lost.ID, Status: hostclient.CommandSucceeded}, t1.Add(12*time.Minute))
 	if c, _ := r.Command(ctx, lost.ID); c.Status != hostclient.CommandSucceeded || c.Error != "" {
 		t.Errorf("late result: %+v", c)
+	}
+}
+
+// A command with a deliver_by goes to no host from then on: one still queued expires at that time, and one a
+// host never answered for is not sent again. One that a host runs keeps its whole expiry.
+func TestCommandsAreDeliveredByTheirTime(t *testing.T) {
+	t.Parallel()
+	r := commandRig(t)
+	by := t1.Add(time.Minute)
+	queue := func(agent string) Command {
+		t.Helper()
+		var c Command
+		if err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+			var err error
+			c, err = EnqueueByTx(ctx, tx, "host-1", hostclient.ArchiveAgentKind, json.RawMessage(`{"agentId":"`+agent+`"}`), 10*time.Minute, &by, t1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	sent, running := queue("a1"), queue("a2")
+	if got, _ := r.Claim(ctx, "host-1", ClaimOptions{}, by.Add(-time.Second)); len(got) != 2 {
+		t.Fatalf("just before its time: %+v", got)
+	}
+	r.UpdateCommand(ctx, "host-1", hostclient.CommandUpdate{ID: running.ID, Status: hostclient.CommandRunning}, by.Add(-time.Second))
+	queued, untaken := queue("a3"), queue("a4")
+	if err := r.ExpireUndelivered(ctx, untaken.ID, by.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := r.Command(ctx, untaken.ID); c.Status != hostclient.CommandQueued {
+		t.Fatalf("expired before its time: %+v", c)
+	}
+	for _, id := range []string{sent.ID, running.ID, untaken.ID} {
+		if err := r.ExpireUndelivered(ctx, id, by); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := r.Claim(ctx, "host-1", ClaimOptions{Replay: true}, by); len(got) != 1 || got[0].ID != running.ID {
+		t.Fatalf("at its time the host was given %+v, want only what it runs", got)
+	}
+	for id, want := range map[string]string{sent.ID: hostclient.CommandSent, running.ID: hostclient.CommandRunning, queued.ID: hostclient.CommandExpired, untaken.ID: hostclient.CommandExpired} {
+		c, _ := r.Command(ctx, id)
+		if c.Status != want || want == hostclient.CommandExpired && (!c.FinishedAt.Equal(by) || !c.SentAt.IsZero() || c.Error == "") {
+			t.Errorf("%s: %+v, want %s", id, c, want)
+		}
+	}
+	r.Claim(ctx, "host-1", ClaimOptions{}, t1.Add(10*time.Minute))
+	for _, id := range []string{sent.ID, running.ID} {
+		if c, _ := r.Command(ctx, id); c.Status != hostclient.CommandExpired || !c.FinishedAt.Equal(c.ExpiresAt) {
+			t.Errorf("%s at its expiry: %+v", id, c)
+		}
 	}
 }
 

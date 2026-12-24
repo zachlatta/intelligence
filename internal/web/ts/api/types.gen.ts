@@ -369,6 +369,7 @@ export interface BotRoutineSpec {
   cron?: string | null;
   every?: string | null;
   at?: string | null;
+  tooLateAfter?: string | null;
   tz?: string | null;
   gateCommand?: string | null;
   isolatedSession?: boolean | null;
@@ -400,6 +401,7 @@ export interface BotRoutine {
   nextAt?: string;
   createdBy: string;
   createdAt: string;
+  tooLateAfter?: string;
 }
 
 export interface BotThreadRequest {

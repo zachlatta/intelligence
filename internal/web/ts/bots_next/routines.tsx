@@ -44,7 +44,7 @@ function RoutineCard({ base, routine: r, onEdit }: { base: string; routine: Rout
     <article data-routine={r.id} className="rounded-xl border border-solid border-line p-3.5">
       <h3 className="flex flex-wrap items-center gap-1.5 text-[14.5px] font-semibold">{r.name} <span className={cx("badge", color)}>{label}</span><span className="badge">{r.modelClass} model</span>{r.isolated && <span className="badge">isolated</span>}{r.postsToMain && <span className="badge">posts to the main chat</span>}</h3>
       <p className="meta mt-1">
-        {cadenceText(r)}{r.runAt && <> at <Time at={r.runAt} /></>}{r.cron && ` (${r.tz})`}{r.nextAt && <> · next <Time at={r.nextAt} /></>} · {r.fired} fired, {r.skipped} skipped{r.statusReason && ` · ${r.statusReason}`}
+        {cadenceText(r)}{r.runAt && <> at <Time at={r.runAt} /></>}{r.tooLateAfter && <> · too late after <Time at={r.tooLateAfter} /></>}{r.cron && ` (${r.tz})`}{r.nextAt && <> · next <Time at={r.nextAt} /></>} · {r.fired} fired, {r.skipped} skipped{r.statusReason && ` · ${r.statusReason}`}
       </p>
       {r.gate && <p className="meta mt-1 wrap-anywhere">Gate (runs first, no model): <code>{r.gate}</code></p>}
       <p className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-subtle p-2.5 text-[13px] wrap-anywhere">{r.instructions}</p>
@@ -128,7 +128,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
     const d = new FormData(e.currentTarget);
     const v = (name: string): string => String(d.get(name) ?? "");
     const spec = routineSpec({
-      name: v("name"), instructions: v("instructions"), cadence, cron: v("cron"), tz: v("tz"), every: v("every"), at: v("at"), gateCommand: v("gateCommand"),
+      name: v("name"), instructions: v("instructions"), cadence, cron: v("cron"), tz: v("tz"), every: v("every"), at: v("at"), tooLateAfter: v("tooLateAfter"), gateCommand: v("gateCommand"),
       overlapPolicy: v("overlapPolicy"), modelClass: v("modelClass"), maxConsecutiveFailures: v("maxConsecutiveFailures"), isolatedSession: d.has("isolatedSession"), postsToMain: d.has("postsToMain"),
     }, browserTz());
     const ok = await engine.attempt(() => fetchJSON<BotRoutine, BotRoutineSpec>(r ? "PUT" : "POST", r ? `${base}/routines/${encodeURIComponent(r.id)}` : `${base}/routines`, spec,
@@ -154,7 +154,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
       </div>
       {cadence === "cron" && <div className={FIELDS}><Field label="Cron"><input name="cron" className="mono" placeholder="0 7 * * *" defaultValue={r?.cron} /></Field><Field label="Time zone"><input name="tz" placeholder={browserTz()} defaultValue={r?.cron ? r.tz : ""} /></Field></div>}
       {cadence === "every" && <Field label="Every" hint="at least 1m"><input name="every" className="mono" placeholder="1h" defaultValue={r?.everySeconds != null ? everyText(r.everySeconds) : ""} /></Field>}
-      {cadence === "at" && <Field label="At"><input name="at" type="datetime-local" defaultValue={r?.runAt ? localInputValue(r.runAt) : ""} /></Field>}
+      {cadence === "at" && <div className={FIELDS}><Field label="At"><input name="at" type="datetime-local" defaultValue={r?.runAt ? localInputValue(r.runAt) : ""} /></Field><Field label="Too late after" hint="optional: from then on it does not run, and the bot is told"><input name="tooLateAfter" type="datetime-local" defaultValue={r?.tooLateAfter ? localInputValue(r.tooLateAfter) : ""} /></Field></div>}
       <div className="flex flex-wrap items-end gap-2 *:first:flex-1 *:first:basis-44">
         <Field label="Gate command" hint={'optional: runs first at no model cost; its last line must be {"wakeAgent": true|false}, at exit 0, or the slot fails'}><input name="gateCommand" className="mono" defaultValue={r?.gate} /></Field>
         <button type="button" className="btn" disabled={gate.busy} title="Run this command once on the bot's host now: no model, no turn, nothing saved" onClick={testGate}>{gate.busy ? "Testing…" : "Test gate"}</button>

@@ -101,6 +101,12 @@ func passOutageTx(ctx context.Context, tx pgx.Tx, bot string, itself bool, now t
 	return err
 }
 
+// delayedTurn is the condition on a turn t that it has been unable to start since before $1 (as of $2).
+const delayedTurn = `(t.status = 'queued' AND t.start_delayed_since <= $1
+		     OR t.status = 'failed' AND t.start_failed AND t.start_delayed_since <= $1 AND t.finished_at > $2::timestamptz - interval '1 day'
+		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
+		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))`
+
 // delayedSQL is what has been unable to start since before $1 (as of $2), and the owner may not
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
@@ -109,10 +115,7 @@ func passOutageTx(ctx context.Context, tx pgx.Tx, bot string, itself bool, now t
 const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread,
 			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic FROM bot_turns t
-		 WHERE (t.status = 'queued' AND t.start_delayed_since <= $1
-		     OR t.status = 'failed' AND t.start_failed AND t.start_delayed_since <= $1 AND t.finished_at > $2::timestamptz - interval '1 day'
-		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
-		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))
+		 WHERE ` + delayedTurn + `
 		   AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
 		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false FROM bot_routines r
@@ -122,7 +125,7 @@ const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.
 	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL`
 
 // alertDelayed alerts the owner of each account with something delayed (delayedSQL) that no alert
-// of the outage covers yet.
+// of the outage covers yet, and of the expired routines a bot has been unable to hear of (alertMissedTx).
 func (e *Engine) alertDelayed(ctx context.Context) error {
 	now := e.Store.now()
 	// An outage that goes on is kept whole: the bot its alert named may be paused, and the others not.
@@ -168,6 +171,10 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE`, account); err != nil {
 		return nil, err
 	}
+	ps, named, err := alertMissedTx(ctx, tx, account, now)
+	if err != nil {
+		return nil, err
+	}
 	// Each bot's newest delay decides: one that began after an outage passed is of another.
 	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, x.thread, x.msg_id, x.topic, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
 			EXISTS (SELECT 1 FROM bot_start_outages a WHERE a.account_id = $3 AND a.told_at IS NOT NULL AND a.passed_at IS NULL)
@@ -199,13 +206,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 	if _, err := tx.Exec(ctx, `UPDATE bot_start_outages SET seen_at = $2 WHERE bot_id = ANY($1::uuid[]) AND seen_at < $2::timestamptz - interval '1 hour'`, seen, now); err != nil {
 		return nil, err
 	}
-	if len(tell) == 0 {
-		return nil, nil
-	}
-	ids := make([]string, len(tell))
-	for i, d := range tell {
-		ids[i] = d.id
-	}
+	var ids []string
 	mark := func(told, passed any) error {
 		_, err := tx.Exec(ctx, `INSERT INTO bot_start_outages (bot_id, account_id, told_at, passed_at, seen_at)
 			SELECT id, $2, $3, $4, $5 FROM unnest($1::uuid[]) id
@@ -213,8 +214,22 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 			ids, account, told, passed, now)
 		return err
 	}
+	if !open && len(named) > 0 { // the alert that named a bot's expired routines says that it cannot start
+		tell = slices.DeleteFunc(tell, func(d delayedBot) bool { return slices.Contains(named, d.id) })
+		ids = named
+		if err := mark(now, nil); err != nil {
+			return nil, err
+		}
+	}
+	if len(tell) == 0 {
+		return ps, nil
+	}
+	ids = make([]string, len(tell))
+	for i, d := range tell {
+		ids[i] = d.id
+	}
 	if open { // the outage's alert covers them
-		return nil, mark(nil, nil)
+		return ps, mark(nil, nil)
 	}
 	bots := make([]Bot, len(tell))
 	for i, d := range tell {
@@ -242,10 +257,10 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 				  AND start_delayed_since IS NOT NULL`, ids, now); err != nil {
 				return nil, err
 			}
-			return addPending(nil, p), mark(now, nil)
+			return addPending(ps, p), mark(now, nil)
 		}
 	}
-	return nil, mark(now, now) // none may notify: they hold back no other bot's alert
+	return ps, mark(now, now) // none may notify: they hold back no other bot's alert
 }
 
 // delayedNotice is the alert of bot b, delayed as d, and of the others.

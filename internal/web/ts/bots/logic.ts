@@ -142,7 +142,7 @@ export function matchesRosterFilter(haystack: string, query: string): boolean {
   return terms.every((t) => hay.includes(t));
 }
 
-/** RoutineFormValues are the routine form's fields. at is a datetime-local value (the browser's zone). */
+/** RoutineFormValues are the routine form's fields. at and tooLateAfter are datetime-local values (the browser's zone). */
 export interface RoutineFormValues {
   name: string;
   instructions: string;
@@ -151,6 +151,7 @@ export interface RoutineFormValues {
   tz: string;
   every: string;
   at: string;
+  tooLateAfter: string; // of a routine that runs once; "" for none
   gateCommand: string;
   overlapPolicy: string;
   modelClass: string;
@@ -173,8 +174,10 @@ export function routineSpec(v: RoutineFormValues, browserTz = "UTC"): BotRoutine
   const max = v.maxConsecutiveFailures.trim();
   if (max !== "") spec.maxConsecutiveFailures = Number(max);
   if (v.cadence === "every") spec.every = v.every.trim();
-  else if (v.cadence === "at") spec.at = v.at ? new Date(v.at).toISOString() : "";
-  else {
+  else if (v.cadence === "at") {
+    spec.at = v.at ? new Date(v.at).toISOString() : "";
+    spec.tooLateAfter = v.tooLateAfter ? new Date(v.tooLateAfter).toISOString() : "";
+  } else {
     spec.cron = v.cron.trim();
     spec.tz = v.tz.trim() || browserTz;
   }

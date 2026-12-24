@@ -3371,7 +3371,9 @@ two rely on that memory alone: a repeat that reaches a host which restarted in b
 makes a second schedule or run. A
 command not finished by its expiry (10 minutes by default) is `expired`: never delivered, or
 delivered with no result (it may have run). A host does not start an expired command, and a result
-that arrives after expiry replaces it.
+that arrives after expiry replaces it. One with a `deliver_by` (a bot's one-time routine with a
+`tooLateAfter`) is sent to no host from then on, for the first time or again, unless the host has said it runs
+it; still `queued` then, it is `expired` at that time. A host that has it keeps the whole expiry.
 
 ### Schedules
 
@@ -6359,11 +6361,31 @@ session**, checked for a new routine, in the Routines tab's form; the CLI sends 
 `--isolated` is given), `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
 default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
 turns in a row; 0 never). `bot_routine_firings` keeps one row per scheduled slot (unique), fired or
-skipped and why, and each manual run. Routines start active at once without owner approval, whether
+skipped and why, and each manual run. One that runs once may say when it is too late to (`tooLateAfter`, below).
+Routines start active at once without owner approval, whether
 created by the owner, through an agent approval token or by a bot itself during a turn (which can
 also update, pause, resume and delete its own routines). A routine whose turns (or gate) fail
 `maxConsecutiveFailures` times in a row pauses itself (`auto_paused`, with `status_reason`) and
 sends one `bot_routine_paused` notice; setting its status back to `active` resumes it.
+
+**One-time routines that expire** (`internal/bot/too_late.go`). A routine that runs once may have a
+`tooLateAfter` (`bot_routines.too_late_after`, RFC 3339, after its `at`; `""` clears it, and making the
+routine recur drops it; 400 with `cron` or `every`): `--too-late-after` of `intelligence bot routine
+create|update`, or **Too late after** in the Routines tab's form. Without one, a run that cannot start is
+retried for 24 hours, as below. From that time on the scheduler starts nothing for it: not its slot, a run
+that waits in the queue or to be tried again, nor its gate or a run its gate asks for; nor does it wait for
+a try that would come later than that. A run or a gate queued before goes to no host from that time on
+(`commands.deliver_by`), so a host that comes back later is not given it; one that a host has by then goes
+on: the run runs, a gate that then fails or asks for a run expires the routine, with why in the firing's
+`reason`, and one that says there is nothing to do is `gate_skipped`. The routine is `ended` (`status_reason`: `expired past its too-late time`), its firing
+`expired`, a queued run `canceled` with the same `error`, and a failed run is not retried (409). Its bot is
+then told, not the owner: one message of Intelligence's, where those go, names all that expired together, in
+one turn that waits its turn (it is not steered into one at work); what expires before that turn starts
+joins it. The bot looks at how things are, does what still needs doing or keeps quiet, and its reply
+notifies no one. A paused bot is not woken. The owner hears of it only when that turn cannot start: a
+`bot_alert` that names the routines, once it is given up on or has been unable to start for 10 minutes, even
+with an alert of the same outage out, and once for each routine (`bot_routine_firings.expiry_message_id` and
+`expiry_alerted_at`). **Run now** works all the same, and its run is told that it is late.
 
 **Reflection** (`internal/bot/reflect.go`). A bot learns from use by itself: now and then a silent
 background turn (`bot_turns.kind` `reflect`) goes over what its owner said to it and what failed since the
@@ -6579,6 +6601,7 @@ turn settling asks for the next as soon as it is due:
   own start had failed before: it waits for a turn that has an agent. Behind turns that are themselves
   only starting it goes on being delayed, so several that all fail, tried by turns, alert on time too.
   The same goes for a topic's turn (Channels), also behind work of the bot's own that is due and cannot start.
+  A one-time routine with a `tooLateAfter` is retried until then at most, and expires (above).
   A one-time job that starts over 5 minutes late is told so, and to check first that it is still
   wanted and not already done, else to do nothing but say it skipped it. For example, what waits or
   was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns
@@ -6863,7 +6886,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); with a token, the headers `X-Intelligence-Host-Key` and `X-Intelligence-Bot-Turn` show the turn it is sent from, and `answerNote` in the answer says why nothing will come back; `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
-| `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above) |
+| `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `tooLateAfter` with `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
 | `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
 | `POST /api/bots/{id}/routines/{rid}/test-gate` `{}` | owner, token `launch`/`input` | 200 the gate test (Testing a gate, above) |

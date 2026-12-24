@@ -149,6 +149,12 @@ func auditCommand(ctx context.Context, tx pgx.Tx, c Command) error {
 // EnqueueTx is Enqueue in tx, so a command is queued with whatever else tx changes, or not at
 // all. The host hears of it when tx commits.
 func EnqueueTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time) (Command, error) {
+	return EnqueueByTx(ctx, tx, host, kind, args, ttl, nil, at)
+}
+
+// EnqueueByTx is EnqueueTx for a command that is of no use to a host that does not get it before by (nil:
+// none such). It says nothing of one a host has: that has its whole ttl.
+func EnqueueByTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawMessage, ttl time.Duration, by *time.Time, at time.Time) (Command, error) {
 	if err := refuseOversizedArgs(args); err != nil {
 		return Command{}, err
 	}
@@ -190,8 +196,8 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawM
 	if !known {
 		return Command{}, ErrUnknownHost
 	}
-	c, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO commands (host, kind, args, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5) RETURNING `+commandColumns, host, kind, []byte(args), at, at.Add(ttl)))
+	c, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO commands (host, kind, args, created_at, expires_at, deliver_by)
+		VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+commandColumns, host, kind, []byte(args), at, at.Add(ttl), by))
 	if err != nil {
 		return Command{}, err
 	}
@@ -235,11 +241,20 @@ func (r *Registry) ExpireCommands(ctx context.Context, ids []string, at time.Tim
 	return r.expireCommands(ctx, at, "id = ANY($2::uuid[])", ids)
 }
 
+// ExpireUndelivered expires command id if it is past its deliver_by at at with no host having it.
+func (r *Registry) ExpireUndelivered(ctx context.Context, id string, at time.Time) error {
+	return r.expireCommands(ctx, at, "status = 'queued' AND deliver_by <= $1 AND id = $2::uuid", id)
+}
+
+// commandEnds is when an unfinished command ends by itself: at its expiry, or at its deliver_by while no
+// host has it (least passes over NULL).
+const commandEnds = `least(expires_at, CASE status WHEN 'queued' THEN deliver_by END)`
+
 func (r *Registry) expireCommands(ctx context.Context, at time.Time, scope string, value any) error {
-	_, err := r.p.Exec(ctx, `WITH expired AS (UPDATE commands SET status = 'expired', finished_at = expires_at,
+	_, err := r.p.Exec(ctx, `WITH expired AS (UPDATE commands SET status = 'expired', finished_at = `+commandEnds+`,
 		error = CASE status WHEN 'queued' THEN 'expired before the host was connected to receive it'
 		                    ELSE 'expired with no result from the host: it may or may not have run' END
-		WHERE `+scope+` AND status IN ('queued', 'sent', 'running') AND expires_at <= $1 RETURNING id)
+		WHERE `+scope+` AND status IN ('queued', 'sent', 'running') AND `+commandEnds+` <= $1 RETURNING id)
 		SELECT pg_notify('`+channel+`', 'command:' || id) FROM expired`, at, value)
 	return err
 }
@@ -254,6 +269,8 @@ type ClaimOptions struct {
 // Claim marks eligible commands sent and returns them oldest first. Overdue
 // commands expire. A retry delivery, and a command for a bot lane's own folder (laneId), requires
 // support reported on the current stream: an older host refuses the one's key and the other's field.
+// From its deliver_by on, a command goes only to a host that has said it runs it: one it never
+// answered for may never have reached it. A host that did get it reports its result unasked.
 func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions, at time.Time) ([]Command, error) {
 	if err := r.expireCommands(ctx, at, "host = $2", host); err != nil {
 		return nil, err
@@ -267,6 +284,7 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 		UPDATE commands SET status = CASE WHEN status = 'queued' THEN 'sent' ELSE status END,
 		sent_at = coalesce(sent_at, $2), attempts = attempts + 1
 		WHERE id IN (SELECT id FROM commands WHERE host = $1 AND expires_at > $2
+			AND (status = 'running' OR deliver_by IS NULL OR deliver_by > $2)
 			AND ($4 = '' OR EXISTS (SELECT 1 FROM current))
 			AND (status = 'queued' OR (status IN ('sent', 'running')
 				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' THEN $3::boolean ELSE $6::boolean END))

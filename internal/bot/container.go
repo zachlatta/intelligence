@@ -98,7 +98,7 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 	}
 	// Each turn has a container of its own: no warm agent carries over.
 	s.Args.ReuseAgentID, s.Args.Container = "", spec
-	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, containerStartTTL, s.Now)
+	return enqueueBefore(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, containerStartTTL, s.Before, s.Now)
 }
 
 func (ContainerLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s CollectSpec) (Dispatch, error) {

@@ -15,7 +15,7 @@ import { groups, preview } from "./bots_next/roster.tsx";
 import { INACTIVE_MS, Scroller } from "./bots_next/scroll.ts";
 import { Tab, type Locks } from "./bots_next/tabs.ts";
 import { followViewport, touchOnly } from "./bots_next/viewport.ts";
-import { cadenceText, everyText, firingLabel, groupFiles } from "./bots_next/workspace_data.ts";
+import { cadenceText, everyText, firingLabel, groupFiles, routineRow } from "./bots_next/workspace_data.ts";
 
 // The Bots app's logic (ts/bots_next/). testdata/bots_next_browser.py tests the app itself.
 
@@ -616,6 +616,9 @@ test("the workspace's words for a file's origin, a firing and a cadence", () => 
   expect(cadenceText({ cron: "", everySeconds: null, runAt: "2026-12-21T10:00:00Z" })).toBe("once");
   expect(firingLabel("gate_skipped", "")).toEqual(["gate skipped · no model run", "green"]);
   expect(firingLabel("started", "failed")).toEqual(["started · turn failed", "red"]);
+  expect(firingLabel("expired", "canceled")).toEqual(["too late · did not run", "orange"]);
+  const once = [...Array<unknown>(11).fill(null), "2026-12-21T10:00:00Z", null, true, 3, 0, 0, false];
+  expect([routineRow([...once, "2026-12-21T10:30:00Z"]), routineRow([...once, null])].map((r) => r.tooLateAfter)).toEqual(["2026-12-21T10:30:00Z", ""]);
   const g = groupFiles(["MEMORY.md", "SOUL.md", "notes.txt", "pages/plan.md", "pages/a/b.md", `${SKILLS_DIR}/x/SKILL.md`, "memory/1.md"].map((p) => [p, "bot", 1, 1, ""]));
   expect(g.skills).toHaveLength(1);
   expect([g.pages, g.soul, g.memory].map((x) => x.map((f) => f.path))).toEqual([["pages/plan.md"], ["SOUL.md"], ["MEMORY.md", "memory/1.md", "notes.txt", "pages/a/b.md"]]);

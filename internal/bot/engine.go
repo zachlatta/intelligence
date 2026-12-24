@@ -88,6 +88,9 @@ type StartSpec struct {
 	// Topic: it is a topic's turn, which has a folder of its own or does not start: in the main one it
 	// would hold up the bot's chat.
 	Topic bool
+	// Before is when it is too late for a host to get the start (a scheduled one-time routine's
+	// TooLateAfter; nil: never). One that a host has by then goes on (commands.deliver_by).
+	Before *time.Time
 }
 
 // pickModel runs s.PickModel for host, if any.
@@ -145,6 +148,7 @@ type GateSpec struct {
 	Now        time.Time
 	PreferHost string
 	TTL        time.Duration // how long the command waits for the host: gateTTL when 0
+	Before     *time.Time    // as StartSpec.Before
 	Args       hostclient.BotGateRunArgs
 }
 
@@ -256,11 +260,16 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 }
 
 func enqueue(ctx context.Context, tx pgx.Tx, host, kind string, args any, ttl time.Duration, now time.Time) (Dispatch, error) {
+	return enqueueBefore(ctx, tx, host, kind, args, ttl, nil, now)
+}
+
+// enqueueBefore is enqueue for a command no host is to get from before on (nil: no such time).
+func enqueueBefore(ctx context.Context, tx pgx.Tx, host, kind string, args any, ttl time.Duration, before *time.Time, now time.Time) (Dispatch, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
 		return Dispatch{}, err
 	}
-	c, err := fleet.EnqueueTx(ctx, tx, host, kind, b, ttl, now)
+	c, err := fleet.EnqueueByTx(ctx, tx, host, kind, b, ttl, before, now)
 	if err != nil {
 		return Dispatch{}, err
 	}
@@ -297,7 +306,7 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 			s.Args.KeepFiles = nil
 		}
 	}
-	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, startTTL, s.Now)
+	return enqueueBefore(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, startTTL, s.Before, s.Now)
 }
 
 func (PaseoLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s CollectSpec) (Dispatch, error) {
@@ -328,7 +337,7 @@ func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Disp
 			s.Args.KeepFiles = nil
 		}
 	}
-	return enqueue(ctx, tx, host, hostclient.BotGateRunKind, s.Args, cmp.Or(s.TTL, gateTTL), s.Now)
+	return enqueueBefore(ctx, tx, host, hostclient.BotGateRunKind, s.Args, cmp.Or(s.TTL, gateTTL), s.Before, s.Now)
 }
 
 // unwiredContainer is the container runtime until phase 4 gives one.
@@ -714,6 +723,27 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 			return nil, publish(ctx, tx, account, b.ID)
 		}
+		var before *time.Time // when it is too late to start it
+		if scheduled && t.RoutineID != nil {
+			// Read with no lock: what fires a routine locks it before its bot, which is locked here. Only one that
+			// is to expire is locked, and read again: it may have changed since.
+			read := `SELECT ` + routineColumns + ` FROM bot_routines WHERE id = $1`
+			r, err := scanRoutine(tx.QueryRow(ctx, read, *t.RoutineID))
+			if err == nil && r.tooLateAt(now) {
+				r, err = scanRoutine(tx.QueryRow(ctx, read+` FOR UPDATE`, *t.RoutineID))
+			}
+			if err != nil {
+				return nil, err
+			}
+			if r.tooLateAt(now) { // since FireDue looked
+				x, err := expireRoutineTx(ctx, tx, account, r, t.ID, now)
+				if err != nil {
+					return nil, err
+				}
+				return nil, wakeForExpiredTx(ctx, tx, account, b.ID, []expired{x}, now)
+			}
+			before = r.deadline()
+		}
 		var topic *TopicPrompt
 		if t.Kind == KindComms {
 			var dropped bool
@@ -997,7 +1027,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
-		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms}
+		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before}
 		var groupRef, suggestionRef any
 		var backupFor string
 		if group != "" {
@@ -1258,6 +1288,10 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if e == nil || !uuidRe.MatchString(commandID) {
 		return nil
 	}
+	// One that no host got in time ends here, in a step of its own: a host that is claiming it has it, or not.
+	if err := fleet.New(e.Store.DB).ExpireUndelivered(ctx, commandID, e.Store.now()); err != nil {
+		return err
+	}
 	var c commandRow
 	var result []byte
 	var expires time.Time
@@ -1334,7 +1368,7 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 			return nil, publish(ctx, tx, account, botID)
 		}
 		e.logf("bot %s: follow-up %d not steered into its turn (%s %s): queued", botID, id, c.status, c.errText)
-		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, false, now)
+		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, false, false, now)
 		if err != nil {
 			return nil, err
 		}
@@ -2112,7 +2146,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
 			UNION ALL SELECT note_command_id FROM bot_turns WHERE note_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
-		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1)
+		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1 OR c.status = 'queued' AND c.deliver_by <= $1)
 		UNION ALL SELECT c.id::text FROM bot_turn_replaced_starts r JOIN commands c ON c.id = r.command_id
 			WHERE r.settled_at IS NULL AND c.status = 'succeeded' LIMIT 500`, e.Store.now())
 	if err != nil {

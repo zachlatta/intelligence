@@ -59,22 +59,33 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		return nil, nil
 	}
 	why := clipText(couldNotStart+f.why, maxSummaryBytes/4)
-	var until *time.Time
+	var until, deadline *time.Time
 	var oneTime bool
-	if err := tx.QueryRow(ctx, `SELECT t.start_retry_until, coalesce(t.created_by = 'scheduler' AND r.run_at IS NOT NULL, false)
-		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id WHERE t.id = $1`, t.ID).Scan(&until, &oneTime); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT t.start_retry_until, coalesce(t.created_by = 'scheduler' AND r.run_at IS NOT NULL, false),
+			CASE WHEN t.created_by = 'scheduler' AND r.too_late_after > r.run_at THEN r.too_late_after END
+		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id WHERE t.id = $1`, t.ID).Scan(&until, &oneTime, &deadline); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, started_at, $2) WHERE id = $1 AND kind <> 'reflect'`, t.ID, now); err != nil {
+	var delayedSince time.Time // a reflection keeps none: nobody waits for it
+	if err := tx.QueryRow(ctx, `UPDATE bot_turns SET start_delayed_since = CASE WHEN kind <> 'reflect' THEN coalesce(start_delayed_since, started_at, $2) END
+		WHERE id = $1 RETURNING coalesce(start_delayed_since, $2)`, t.ID, now).Scan(&delayedSince); err != nil {
 		return nil, err
 	}
 	if until == nil {
 		u := now.Add(startRetryFor)
 		until = &u
 	}
+	waited := startRetryFor - until.Sub(now)
+	if deadline != nil && !deadline.After(*until) {
+		until, waited = deadline, now.Sub(delayedSince) // it says nothing of how long it has waited
+	}
 	acted := t.AgentID != "" || t.Replied || t.Held || t.NotifyCount > 0 || t.Outcome != ""
-	if f.certain && !f.permanent && !acted && now.Before(*until) {
-		at := now.Add(retryGap(startRetryFor-until.Sub(now), oneTime))
+	again := f.certain && !f.permanent && !acted && now.Before(*until)
+	at := now.Add(retryGap(waited, oneTime))
+	if deadline != nil && !acted && (!now.Before(*deadline) || again && !at.Before(*deadline)) {
+		return nil, expireStartingTx(ctx, tx, account, t, why, !f.certain, now)
+	}
+	if again {
 		if at.After(*until) {
 			at = *until
 		}
@@ -113,7 +124,8 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 
 // startFailedNoticeTx tells the owner of a turn given up on: a message's, a one-time routine's, or
 // a recurring routine's first in a row. A goal says so itself when it pauses. Of a message's that worked for
-// something they asked another chat, the bot they asked hears first.
+// something they asked another chat, the bot they asked hears first. One that was to tell the bot of
+// expired one-time routines (too_late.go) names those.
 func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (*pending, error) {
 	if t.Kind == "goal" {
 		return nil, nil
@@ -122,20 +134,39 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		return nil, topicTurnFailedTx(ctx, tx, account, t, "it could not start", now)
 	}
 	body := "Your message was not answered: the bot could not start. Open the chat to retry it."
-	if t.Kind == "message" && t.AskedMessageID != 0 {
+	var missed, untold []string // the expired routines it was to tell the bot of
+	if t.Kind == "message" {
+		var err error
+		if missed, untold, err = missedOfTurnTx(ctx, tx, t.ID); err != nil {
+			return nil, err
+		}
+	}
+	if t.Kind == "message" && (t.AskedMessageID != 0 || len(missed) > 0) {
 		own, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 		if err != nil {
 			return nil, err
 		}
-		if !own { // it worked behind the chat they wrote to
+		more := true // there is what else to say of the expired ones
+		switch {
+		case own:
+		case t.AskedMessageID != 0: // it worked behind the chat they wrote to
 			heard, err := askedBotHearsOfStartTx(ctx, tx, account, t.ID, now)
-			if err != nil || heard {
+			if err != nil || heard && len(untold) == 0 {
 				return nil, err
+			}
+			if heard {
+				body, more = missedNotice(untold, missedNotStarted), false
+				break
 			}
 			if body, err = workNotStartedTx(ctx, tx, t.AskedMessageID); err != nil {
 				return nil, err
 			}
 			body += " Open the chat to retry it."
+		default:
+			body, more = missedNotice(missed, missedNotStarted), false
+		}
+		if more && len(untold) > 0 {
+			body += " " + missedWords(untold)
 		}
 	}
 	if t.Kind != "message" {
@@ -165,6 +196,9 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err := tx.QueryRow(ctx, `SELECT start_alerted FROM bot_turns WHERE id = $1`, t.ID).Scan(&startAlerted); err != nil {
 		return nil, err
 	}
+	if startAlerted && len(untold) > 0 { // the alert was of the rest
+		body, startAlerted = missedNotice(untold, missedNotStarted), false
+	}
 	if startAlerted {
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 			return nil, err
@@ -182,7 +216,10 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 		return nil, err
 	}
-	return p, nil
+	if len(untold) == 0 {
+		return p, nil
+	}
+	return p, missedToldTx(ctx, tx, []string{t.ID}, now)
 }
 
 // askedBotHearsOfStartTx reports whether the bot the owner asked hears that turn id, at work on it, could not
@@ -304,18 +341,24 @@ func dropWaitingRunsTx(ctx context.Context, tx pgx.Tx, id, by string, now time.T
 // gateRetryTx follows a gate of routine id that could not run at all: it is tried again, further and
 // further apart, for startRetryFor from its slot, a recurring routine's until its next slot at most.
 // A recurring routine then waits for that slot, still active; a one-time one is paused and the owner
-// told. alertDelayed tells the owner of either once it has gone on for 10 minutes.
-func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (*pending, error) {
+// told. alertDelayed tells the owner of either once it has gone on for 10 minutes. A one-time one whose
+// next try would come at its TooLateAfter or later expires instead: it is returned, for the caller to wake
+// its bot (wakeForExpiredTx).
+func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (*pending, *expired, error) {
 	r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1 FOR UPDATE`, id))
 	if errors.Is(err, ErrNotFound) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	recurring := r.RunAt == nil
 	if err != nil || recurring && r.Status != RoutineActive || !recurring && r.Status != RoutineEnded {
-		return nil, err // changed since by the owner
+		return nil, nil, err // changed since by the owner
+	}
+	if !recurring && r.tooLateAt(now.Add(max(retryGap(now.Sub(*r.RunAt), true), time.Minute))) {
+		x, err := expireRoutineTx(ctx, tx, account, r, "", now)
+		return nil, &x, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_failing_since = coalesce(gate_failing_since, last_fired_at, $2) WHERE id = $1`, r.ID, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if recurring {
 		r.StatusReason = "its gate could not run; it is tried again at its next slot"
@@ -324,25 +367,26 @@ func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now t
 				r.StatusReason, r.NextAt = "its gate could not run; it is being retried", &at
 			}
 		}
-		return nil, saveRoutine(ctx, tx, r, now)
+		return nil, nil, saveRoutine(ctx, tx, r, now)
 	}
 	waited := now.Sub(*r.RunAt)
 	if waited < startRetryFor {
 		at := now.Add(max(retryGap(waited, true), time.Minute))
 		r.Status, r.StatusReason, r.NextAt = RoutineActive, "its gate could not run; it is being retried", &at
-		return nil, saveRoutine(ctx, tx, r, now)
+		return nil, nil, saveRoutine(ctx, tx, r, now)
 	}
 	was := r.Status
 	r.Status, r.StatusReason = RoutinePaused, oneTimeGateFailed
 	if err := saveMovedRoutine(ctx, tx, r, was, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	b, err := loadBotAny(ctx, tx, account, r.BotID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return noticeTx(ctx, tx, b, "", "bot_alert", b.Name+" could not start",
+	p, err := noticeTx(ctx, tx, b, "", "bot_alert", b.Name+" could not start",
 		fmt.Sprintf("The routine %q did not run: its gate could not run. Run it from the bot's page if you still want it.", r.Name), UrgencyNormal, now)
+	return p, nil, err
 }
 
 // lastSlot is the newest slot of recurring routine r in the startRetryFor before now, if any.
@@ -587,6 +631,13 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 			r, err := lockRoutine(ctx, tx, account, b.ID, *t.RoutineID)
 			if err != nil {
 				return err
+			}
+			var scheduled bool
+			if err := tx.QueryRow(ctx, `SELECT created_by = 'scheduler' FROM bot_turns WHERE id = $1`, t.ID).Scan(&scheduled); err != nil {
+				return err
+			}
+			if scheduled && r.tooLateAt(now) {
+				return conflict("the routine is past its too-late time: use Run now if it is still wanted")
 			}
 			if _, reason, err := routineBlocked(ctx, tx, r, true); err != nil || reason != "" {
 				if err == nil {

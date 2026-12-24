@@ -537,6 +537,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		WHERE last.finished_at BETWEEN $1 AND $2
 		  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= last.finished_at)
 		  AND NOT (last.bot_id = m.bot_id AND last.status = 'succeeded' AND last.outcome = 'no_change')
+		  AND NOT EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.turn_id = last.id AND f.status = 'expired') -- its bot was woken for that (too_late.go)
 		  AND `+askedWithOwnerMain+`
 		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
