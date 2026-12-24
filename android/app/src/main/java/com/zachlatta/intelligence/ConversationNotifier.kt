@@ -60,7 +60,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         private const val BUBBLE_ACTIVITY_REQ_OFFSET = 400_000
         private const val BUBBLE_DISMISS_REQ_OFFSET = 600_000
 
-        private val messageHistory = ConcurrentHashMap<String, ArrayDeque<BubblePolicy.BubbleMessageEntry>>()
+        private val messageHistory = BubblePolicy.BubbleMessageHistory(MAX_MESSAGES_PER_CONVERSATION)
+        private val lastNormalEvents = ConcurrentHashMap<Int, NotificationEvent>()
         private val pendingBubbleHosts = ConcurrentHashMap<String, BubblePolicy.PendingBubbleHost>()
         private val botPostLock = Any()
 
@@ -488,6 +489,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
     override fun cancel(notificationId: Int) = synchronized(botPostLock) {
         AlarmRinger.stop(notificationId)
         clearAlarmSnapshot(notificationId)
+        messageHistory.removeByNotificationId(notificationId)
+        lastNormalEvents.remove(notificationId)
         if (preserveIfHostingOpenBubble(notificationId)) return@synchronized
         clearPendingHostForNotificationId(notificationId)
         clearNotificationState(notificationId)
@@ -498,6 +501,9 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
     override fun cancelKeepingOpenBubble(notificationId: Int) = synchronized(botPostLock) {
         AlarmRinger.stop(notificationId)
         clearAlarmSnapshot(notificationId)
+        // Always scrub history when read in an open bubble so old read lines never return later.
+        messageHistory.removeByNotificationId(notificationId)
+        lastNormalEvents.remove(notificationId)
         if (preserveIfHostingOpenBubble(notificationId)) return@synchronized
         clearPendingHostForNotificationId(notificationId)
         clearNotificationState(notificationId)
@@ -505,9 +511,33 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         dropSummaryAfter(notificationId)
     }
 
+    override fun cancelForRepost(notificationId: Int) = synchronized(botPostLock) {
+        // 8 AM promotion cancels the silent placeholder before reposting on the alarm channel.
+        // Not a read/dismiss: keep messageHistory and lastNormalEvents intact.
+        AlarmRinger.stop(notificationId)
+        clearAlarmSnapshot(notificationId)
+        clearPendingHostForNotificationId(notificationId)
+        clearNotificationState(notificationId)
+        NotificationManagerCompat.from(context).cancel(notificationId)
+        dropSummaryAfter(notificationId)
+    }
+
+    override fun forgetReadEvents(eventIds: Set<Long>) = synchronized(botPostLock) {
+        messageHistory.removeByEventIds(eventIds)
+        val iter = lastNormalEvents.entries.iterator()
+        while (iter.hasNext()) {
+            val ev = iter.next().value
+            if (ev.id > 0L && ev.id in eventIds) {
+                iter.remove()
+            }
+        }
+    }
+
     override fun dismissed(notificationId: Int) = synchronized(botPostLock) {
         AlarmRinger.stop(notificationId)
         clearAlarmSnapshot(notificationId)
+        messageHistory.removeByNotificationId(notificationId)
+        lastNormalEvents.remove(notificationId)
         clearPendingHostForNotificationId(notificationId)
         clearNotificationState(notificationId)
         dropSummaryAfter(notificationId)
@@ -515,7 +545,6 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
 
     fun onBubbleDismissed(conversationId: String) = synchronized(botPostLock) {
         val id = conversationId.take(64)
-        messageHistory.remove(id)
         pendingBubbleHosts.remove(id)
         for (alias in ActiveConversationTracker.aliasesFor(id)) {
             pendingBubbleHosts.remove(alias.take(64))
@@ -654,9 +683,11 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
 
         val attachBubble: Boolean
         val cancelBeforePostingId: Int?
+        val demoteToShadeWithoutBubbleId: Int?
         if (preserveOnlyIfHostingBubble) {
             attachBubble = activeBubbleHostId == notificationId
             cancelBeforePostingId = null
+            demoteToShadeWithoutBubbleId = null
         } else {
             // Visibility suppression (and emergency bypass) is already enforced by AlertCoordinator;
             // we pass isVisibleInMain = false so repostSilently/emergency always post, while keeping
@@ -675,6 +706,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             )
             attachBubble = plan.attachBubble
             cancelBeforePostingId = plan.cancelBeforePostingId
+            demoteToShadeWithoutBubbleId = plan.demoteToShadeWithoutBubbleId
         }
 
         val serverUrl = AppPrefs(context).serverUrl
@@ -714,27 +746,26 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .build()
         ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
 
-        // 2. Keep recent per-bot message lines for MessagingStyle (do not duplicate on silenceAlarm)
-        // and ensure urgent/emergency notices keep their own text as the final MessagingStyle entry
-        // so later lower-priority messages never overwrite their visible shade text.
+        // 2. Keep per-notification message lines for MessagingStyle (do not duplicate on silenceAlarm
+        // or 8 AM repost) and ensure urgent/emergency notices keep their own text as the final entry.
         val noticeLevel = QuietWindow.classify(event)
-        val deque = messageHistory.computeIfAbsent(shortcutId) { ArrayDeque() }
-        val snapshot: List<BubblePolicy.BubbleMessageEntry>
-        synchronized(deque) {
-            if (!preserveOnlyIfHostingBubble || deque.isEmpty()) {
-                deque.addLast(
-                    BubblePolicy.BubbleMessageEntry(
-                        text = bodyText,
-                        timestampMs = nowMs,
-                        senderName = displayName,
-                        level = noticeLevel,
-                    ),
-                )
-                while (deque.size > MAX_MESSAGES_PER_CONVERSATION) {
-                    deque.removeFirst()
-                }
-            }
-            snapshot = deque.toList()
+        if (noticeLevel == AlertLevel.NORMAL && !preserveOnlyIfHostingBubble) {
+            lastNormalEvents[notificationId] = event
+        }
+        val snapshot = if (!preserveOnlyIfHostingBubble || messageHistory.snapshot(notificationId).isEmpty()) {
+            messageHistory.append(
+                notificationId,
+                BubblePolicy.BubbleMessageEntry(
+                    text = bodyText,
+                    timestampMs = nowMs,
+                    senderName = displayName,
+                    level = noticeLevel,
+                    notificationId = notificationId,
+                    eventId = event.id,
+                ),
+            )
+        } else {
+            messageHistory.snapshot(notificationId)
         }
         val styleMessages = BubblePolicy.messagesForStyle(
             history = snapshot,
@@ -833,8 +864,13 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             if (pendingBubbleHosts[shortcutId]?.notificationId == oldId) {
                 pendingBubbleHosts.remove(shortcutId)
             }
+            messageHistory.removeByNotificationId(oldId)
+            lastNormalEvents.remove(oldId)
             clearNotificationState(oldId)
             NotificationManagerCompat.from(context).cancel(oldId)
+        }
+        demoteToShadeWithoutBubbleId?.let { oldNormalId ->
+            demoteUnreadNormalBubbleToSilentShade(oldNormalId, shortcutId, serverUrl, sender, me)
         }
         show(notificationId, builder)
 
@@ -849,6 +885,75 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
                 pendingBubbleHosts.remove(shortcutId)
             }
         }
+    }
+
+    /**
+     * When an urgent or emergency notice takes over the bot's single bubble from an unread
+     * ordinary notice, strip the ordinary notice's bubble cleanly and immediately repost it
+     * silently in the shade without bubble metadata so both unread texts stay visible and the
+     * ordinary notice never sounds a second time.
+     */
+    @SuppressLint("MissingPermission")
+    private fun demoteUnreadNormalBubbleToSilentShade(
+        normalId: Int,
+        shortcutId: String,
+        serverUrl: String,
+        sender: Person,
+        me: Person,
+    ) {
+        if (pendingBubbleHosts[shortcutId]?.notificationId == normalId) {
+            pendingBubbleHosts.remove(shortcutId)
+        }
+        clearNotificationState(normalId)
+        // Cancel first to strip any live or in-flight FLAG_BUBBLE in FIFO order without clearing history.
+        NotificationManagerCompat.from(context).cancel(normalId)
+
+        val normalEvent = lastNormalEvents[normalId] ?: findPendingNormalEvent(shortcutId) ?: return
+        val historyEntries = messageHistory.snapshot(normalId)
+        val styleMessages = BubblePolicy.messagesForStyle(
+            history = historyEntries,
+            noticeLevel = AlertLevel.NORMAL,
+            noticeBody = normalEvent.body,
+            noticeTimestampMs = normalEvent.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            senderName = sender.name?.toString().orEmpty(),
+            maxMessages = MAX_MESSAGES_PER_CONVERSATION,
+        )
+        val messagingStyle = NotificationCompat.MessagingStyle(me)
+            .setGroupConversation(false)
+        for (rec in styleMessages) {
+            messagingStyle.addMessage(rec.text, rec.timestampMs, sender)
+        }
+        val eventIds = if (normalEvent.id > 0L) longArrayOf(normalEvent.id) else longArrayOf()
+        val durableExtras = Bundle().apply {
+            putLong(EXTRA_NOTIF_EVENT_ID, normalEvent.id)
+            putString(EXTRA_NOTIF_CONVERSATION_ID, shortcutId)
+        }
+        val builder = NotificationCompat.Builder(context, CHANNEL_CONVERSATIONS)
+            .setSmallIcon(R.drawable.ic_intelligence_notif)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setShortcutId(shortcutId)
+            .setLocusId(LocusIdCompat(shortcutId))
+            .setContentTitle(titleFor(normalEvent))
+            .setContentText(normalEvent.body)
+            .setStyle(messagingStyle)
+            .setContentIntent(openPendingIntent(serverUrl, normalEvent.url, shortcutId, normalId, eventIds))
+            .setDeleteIntent(dismissPendingIntent(shortcutId, normalId, eventIds))
+            .setAutoCancel(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .addPerson(sender)
+            .addExtras(durableExtras)
+        addActions(builder, serverUrl, normalEvent, eventIds, normalId)
+        show(normalId, builder)
+    }
+
+    private fun findPendingNormalEvent(shortcutId: String): NotificationEvent? {
+        val store = PendingNoticeStore(SharedPrefsKeyValueStore(context))
+        return store.allPending()
+            .filter { it.conversationId.take(64) == shortcutId && QuietWindow.classify(it.toEvent()) == AlertLevel.NORMAL }
+            .maxByOrNull { it.eventId }
+            ?.toEvent()
     }
 
     /** Sounds for [notificationId], unless its channel or the app's notifications are turned off. */

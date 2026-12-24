@@ -223,13 +223,15 @@ class BubblePolicyTest {
     }
 
     @Test
-    fun urgentAfterOrdinaryTakesOverSingleBubbleCleanly() {
-        val ev = botEvent(urgency = "urgent", body = "Service down!")
-        val normalId = ConversationNotifier.notificationIdFor(ev.conversationId, AlertLevel.NORMAL)
-        val urgentId = ConversationNotifier.notificationIdFor(ev.conversationId, AlertLevel.URGENT)
+    fun urgentAndEmergencyAfterOrdinaryDemoteOrdinaryToSilentShadeKeepingBothVisible() {
+        val urgentEv = botEvent(id = 15L, urgency = "urgent", body = "Service down!")
+        val emergencyEv = botEvent(id = 16L, urgency = "urgent", alertLevel = "emergency", body = "Database down!")
+        val normalId = ConversationNotifier.notificationIdFor(urgentEv.conversationId, AlertLevel.NORMAL)
+        val urgentId = ConversationNotifier.notificationIdFor(urgentEv.conversationId, AlertLevel.URGENT)
+        val emergencyId = ConversationNotifier.notificationIdFor(emergencyEv.conversationId, AlertLevel.EMERGENCY)
 
-        val plan = BubblePolicy.planBotNotification(
-            event = ev,
+        val urgentPlan = BubblePolicy.planBotNotification(
+            event = urgentEv,
             isVisibleInMain = false,
             isVisibleInBubble = false,
             activeNormal = true,
@@ -237,12 +239,36 @@ class BubblePolicyTest {
             activeEmergency = false,
             activeBubbleHostId = normalId,
         )
+        assertFalse(urgentPlan.suppress)
+        assertEquals(urgentId, urgentPlan.postNotificationId)
+        assertEquals(ConversationNotifier.CHANNEL_URGENT_ALARM, urgentPlan.channelId)
+        assertTrue(urgentPlan.attachBubble)
+        assertNull("must NOT delete unread ordinary notice from shade", urgentPlan.cancelBeforePostingId)
+        assertEquals(
+            "must demote unread ordinary notice to silent non-bubble shade notice",
+            normalId,
+            urgentPlan.demoteToShadeWithoutBubbleId,
+        )
 
-        assertFalse(plan.suppress)
-        assertEquals(urgentId, plan.postNotificationId)
-        assertEquals(ConversationNotifier.CHANNEL_URGENT_ALARM, plan.channelId)
-        assertTrue(plan.attachBubble)
-        assertEquals(normalId, plan.cancelBeforePostingId)
+        val emergencyPlan = BubblePolicy.planBotNotification(
+            event = emergencyEv,
+            isVisibleInMain = false,
+            isVisibleInBubble = false,
+            activeNormal = true,
+            activeUrgent = false,
+            activeEmergency = false,
+            activeBubbleHostId = normalId,
+        )
+        assertFalse(emergencyPlan.suppress)
+        assertEquals(emergencyId, emergencyPlan.postNotificationId)
+        assertEquals(ConversationNotifier.CHANNEL_EMERGENCY_ALARM, emergencyPlan.channelId)
+        assertTrue(emergencyPlan.attachBubble)
+        assertNull("must NOT delete unread ordinary notice from shade", emergencyPlan.cancelBeforePostingId)
+        assertEquals(
+            "must demote unread ordinary notice to silent non-bubble shade notice",
+            normalId,
+            emergencyPlan.demoteToShadeWithoutBubbleId,
+        )
     }
 
     // --- Visibility & suppression rules (per-window + emergency bypass) ---
@@ -704,7 +730,8 @@ class BubblePolicyTest {
         assertFalse(plan.suppress)
         assertEquals(urgentId, plan.postNotificationId)
         assertTrue("urgent must take over the bot's single bubble", plan.attachBubble)
-        assertEquals("urgent must cancel the just-posted ordinary bubble host so only 1 bubble exists", normalId, plan.cancelBeforePostingId)
+        assertNull("must keep unread ordinary notice in shade", plan.cancelBeforePostingId)
+        assertEquals("urgent must demote the just-posted ordinary bubble host so only 1 bubble exists", normalId, plan.demoteToShadeWithoutBubbleId)
     }
 
     @Test
@@ -915,6 +942,144 @@ class BubblePolicyTest {
         coord.onBubbleVisible(emergency.conversationId)
         assertTrue(store.allPending().isEmpty())
         assertTrue(keptOpenBubbleCancels.contains(ConversationNotifier.notificationIdFor(emergency.conversationId, AlertLevel.EMERGENCY)))
+    }
+
+    @Test
+    fun readNoticeLinesNeverReturnInLaterNoticesWhileUnreadSiblingAndMorningRepostStay() {
+        val kv = object : KeyValueStore {
+            private val map = mutableMapOf<String, String>()
+            override fun getString(key: String): String? = map[key]
+            override fun putString(key: String, value: String) { map[key] = value }
+        }
+        val store = PendingNoticeStore(kv)
+        val history = BubblePolicy.BubbleMessageHistory()
+        var clock = Instant.parse("2026-12-24T15:00:00Z")
+        val repostCancels = mutableListOf<Int>()
+        val silentNormals = mutableListOf<Pair<NotificationEvent, Boolean>>()
+
+        val sink = object : NotificationSink {
+            override fun postNormal(notificationId: Int, channelId: String, event: NotificationEvent, silent: Boolean) {
+                silentNormals.add(event to silent)
+                history.append(
+                    notificationId,
+                    BubblePolicy.BubbleMessageEntry(
+                        text = event.body,
+                        timestampMs = clock.toEpochMilli(),
+                        senderName = event.conversationTitle,
+                        level = AlertLevel.NORMAL,
+                        notificationId = notificationId,
+                        eventId = event.id,
+                    ),
+                )
+            }
+            override fun postSilentUrgent(notificationId: Int, channelId: String, event: NotificationEvent, sentTimeLabel: String) {
+                val text = if (sentTimeLabel.isBlank()) event.body else "Sent $sentTimeLabel — ${event.body}"
+                history.append(
+                    notificationId,
+                    BubblePolicy.BubbleMessageEntry(
+                        text = text,
+                        timestampMs = clock.toEpochMilli(),
+                        senderName = event.conversationTitle,
+                        level = QuietWindow.classify(event),
+                        notificationId = notificationId,
+                        eventId = event.id,
+                    ),
+                )
+            }
+            override fun postAlarm(notificationId: Int, channelId: String, event: NotificationEvent, sentTimeLabel: String) {
+                val text = if (sentTimeLabel.isBlank()) event.body else "Sent $sentTimeLabel — ${event.body}"
+                history.append(
+                    notificationId,
+                    BubblePolicy.BubbleMessageEntry(
+                        text = text,
+                        timestampMs = clock.toEpochMilli(),
+                        senderName = event.conversationTitle,
+                        level = QuietWindow.classify(event),
+                        notificationId = notificationId,
+                        eventId = event.id,
+                    ),
+                )
+            }
+            override fun postSummaryAlarm(notificationId: Int, channelId: String, title: String, lines: List<String>, targetUrl: String) {}
+            override fun silenceAlarm(notificationId: Int) {}
+            override fun cancel(notificationId: Int) {
+                history.removeByNotificationId(notificationId)
+            }
+            override fun cancelKeepingOpenBubble(notificationId: Int) {
+                history.removeByNotificationId(notificationId)
+            }
+            override fun cancelForRepost(notificationId: Int) {
+                // Not a read: keep history intact for 8 AM promotion.
+                repostCancels.add(notificationId)
+            }
+            override fun forgetReadEvents(eventIds: Set<Long>) {
+                history.removeByEventIds(eventIds)
+            }
+            override fun dismissed(notificationId: Int) {
+                history.removeByNotificationId(notificationId)
+            }
+        }
+        val scheduler = object : AlarmScheduler {
+            override fun scheduleMorningWake(triggerAt: Instant) {}
+            override fun cancelMorningWake() {}
+            override fun scheduleSilenceTimeout(notificationId: Int, triggerAt: Instant) {}
+            override fun cancelSilenceTimeout(notificationId: Int) {}
+            override fun scheduleLateBatchFlush(delayMs: Long) {}
+        }
+        val coord = AlertCoordinator(
+            store = store,
+            sink = sink,
+            scheduler = scheduler,
+            nowProvider = { clock },
+            zoneProvider = { ZoneId.of("UTC") },
+            quietHoursProvider = { (23 * 60) to (8 * 60) },
+            isConversationVisible = { _, _ -> false },
+        )
+
+        val conv = "bot-00000000-0000-0000-0000-000000000001"
+        val normalId = ConversationNotifier.notificationIdFor(conv, AlertLevel.NORMAL)
+        val urgentId = ConversationNotifier.notificationIdFor(conv, AlertLevel.URGENT)
+
+        // 1. Read in an open bubble, then a new ordinary notice arrives -> shows ONLY the new line.
+        coord.onNotificationEvent(botEvent(id = 401L, urgency = "urgent", body = "Old urgent read in bubble", createdAtMs = clock.toEpochMilli()))
+        coord.onNotificationEvent(botEvent(id = 402L, urgency = "normal", body = "Old ordinary read in bubble", createdAtMs = clock.toEpochMilli()))
+        coord.onBubbleVisible(conv)
+        assertTrue("urgent lines cleared on open-bubble read", history.snapshot(urgentId).isEmpty())
+        assertTrue("ordinary lines cleared on open-bubble read", history.snapshot(normalId).isEmpty())
+
+        coord.onNotificationEvent(botEvent(id = 403L, urgency = "normal", body = "Brand new ordinary line", createdAtMs = clock.toEpochMilli()))
+        assertEquals(listOf("Brand new ordinary line"), history.snapshot(normalId).map { it.text })
+        assertTrue(history.snapshot(urgentId).isEmpty())
+
+        // 2. Sibling unread notice keeps its line when only one notice (or one eventId) is read/swiped.
+        coord.onNotificationEvent(botEvent(id = 404L, urgency = "urgent", body = "Still unread urgent", createdAtMs = clock.toEpochMilli()))
+        coord.onNotificationEvent(botEvent(id = 405L, urgency = "normal", body = "Read ordinary event", createdAtMs = clock.toEpochMilli()))
+        // Server marks ONLY event 405 read via conversation_read(eventIds=[405]):
+        coord.onConversationReadElsewhere(conv, setOf(405L))
+        assertEquals(listOf("Brand new ordinary line"), history.snapshot(normalId).map { it.text })
+        assertEquals(listOf("Still unread urgent"), history.snapshot(urgentId).map { it.text })
+        // Swiping normalId away removes normalId's lines while keeping unread urgentId intact:
+        coord.onNotificationSwiped(conv, normalId, setOf(403L))
+        assertTrue(history.snapshot(normalId).isEmpty())
+        assertEquals(listOf("Still unread urgent"), history.snapshot(urgentId).map { it.text })
+
+        // Reading urgentId on another device clears urgentId completely:
+        coord.onConversationReadElsewhere(conv, setOf(404L))
+        assertTrue(history.snapshot(urgentId).isEmpty())
+
+        // 3. 8 AM repost keeps the overnight notice's text (cancelForRepost does NOT wipe history).
+        clock = Instant.parse("2026-12-25T02:15:00Z")
+        coord.onNotificationEvent(botEvent(id = 410L, urgency = "urgent", body = "Overnight alert", createdAtMs = clock.toEpochMilli()))
+        assertEquals(listOf("Sent 02:15 — Overnight alert"), history.snapshot(urgentId).map { it.text })
+
+        clock = Instant.parse("2026-12-25T08:00:00Z")
+        coord.onMorningAlarmFired()
+        assertEquals(listOf(urgentId), repostCancels)
+        assertEquals(
+            "8 AM promotion must keep overnight line without wiping or duplicating it",
+            listOf("Sent 02:15 — Overnight alert"),
+            history.snapshot(urgentId).map { it.text },
+        )
     }
 
     @Test

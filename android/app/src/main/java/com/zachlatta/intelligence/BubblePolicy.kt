@@ -39,6 +39,7 @@ object BubblePolicy {
         val channelId: String,
         val attachBubble: Boolean,
         val cancelBeforePostingId: Int? = null,
+        val demoteToShadeWithoutBubbleId: Int? = null,
     )
 
     data class BubbleMessageEntry(
@@ -46,7 +47,62 @@ object BubblePolicy {
         val timestampMs: Long,
         val senderName: String,
         val level: AlertLevel = AlertLevel.NORMAL,
+        val notificationId: Int = 0,
+        val eventId: Long = 0L,
     )
+
+    /**
+     * Per-notification message history for bot MessagingStyle notifications.
+     *
+     * Keyed by notificationId and tagged with eventId so that:
+     * - Opening, swiping away, reading in an open bubble, or reading elsewhere clears ONLY the
+     *   read notice's lines (sibling unread notices of the same bot keep theirs).
+     * - Re-posting a silent overnight notice as an 8 AM alarm keeps its lines without duplicating.
+     * - Demoting an unread ordinary bubble to a silent shade notice keeps its lines.
+     */
+    class BubbleMessageHistory(private val maxPerNotice: Int = 10) {
+        private val byNotificationId = mutableMapOf<Int, ArrayDeque<BubbleMessageEntry>>()
+
+        @Synchronized
+        fun append(notificationId: Int, entry: BubbleMessageEntry): List<BubbleMessageEntry> {
+            val deque = byNotificationId.getOrPut(notificationId) { ArrayDeque() }
+            if (entry.eventId > 0L) {
+                deque.removeAll { it.eventId == entry.eventId }
+            }
+            deque.addLast(entry)
+            while (deque.size > maxPerNotice) {
+                deque.removeFirst()
+            }
+            return deque.toList()
+        }
+
+        @Synchronized
+        fun snapshot(notificationId: Int): List<BubbleMessageEntry> =
+            byNotificationId[notificationId]?.toList().orEmpty()
+
+        @Synchronized
+        fun removeByNotificationId(notificationId: Int) {
+            byNotificationId.remove(notificationId)
+        }
+
+        @Synchronized
+        fun removeByEventIds(eventIds: Set<Long>) {
+            if (eventIds.isEmpty()) return
+            val iter = byNotificationId.entries.iterator()
+            while (iter.hasNext()) {
+                val deque = iter.next().value
+                deque.removeAll { it.eventId > 0L && it.eventId in eventIds }
+                if (deque.isEmpty()) {
+                    iter.remove()
+                }
+            }
+        }
+
+        @Synchronized
+        fun clearAll() {
+            byNotificationId.clear()
+        }
+    }
 
     /**
      * Selects the ordered messages to show in a bot notification's MessagingStyle.
@@ -271,35 +327,40 @@ object BubblePolicy {
         // Emergency: always posts/sounds even if the chat is visible. Keep attaching bubble
         // metadata if this exact emergencyId is already hosting the open bubble (otherwise Android
         // strips FLAG_BUBBLE and closes the open bubble), while never spawning a duplicate bubble
-        // when a different notification ID is hosting the open bubble.
+        // when a different notification ID is hosting the open bubble. When taking over the bubble
+        // from an unread ordinary notice, demote the ordinary notice silently to the shade without
+        // a bubble so both unread texts stay visible.
         if (emergency) {
             val sameHostAsOpenBubble = isVisibleInBubble && activeBubbleHostId == emergencyId
             val canAttachBubble = sameHostAsOpenBubble ||
                 (!isVisibleInBubble &&
                     (activeBubbleHostId == null || activeBubbleHostId == emergencyId || activeBubbleHostId == normalId))
-            val cancelOld = if (!isVisibleInBubble && activeBubbleHostId == normalId && activeNormal) normalId else null
+            val demoteNormal = if (!isVisibleInBubble && activeBubbleHostId == normalId && activeNormal) normalId else null
             return BotNoticePlan(
                 suppress = false,
                 postNotificationId = postId,
                 channelId = channelId,
                 attachBubble = canAttachBubble,
-                cancelBeforePostingId = cancelOld,
+                cancelBeforePostingId = null,
+                demoteToShadeWithoutBubbleId = demoteNormal,
             )
         }
 
         // Urgent (non-emergency): takes over the bot's single bubble ONLY if normalId is actually
-        // hosting a live bubble (never cancels normalId when bubbles are off or dismissed).
+        // hosting a live bubble (never touches normalId when bubbles are off or dismissed), and
+        // demotes normalId silently to the shade without a bubble so both unread texts remain visible.
         if (urgent) {
             val emergencyHoldsBubble = activeEmergency && activeBubbleHostId == emergencyId
             val attachBubble = !emergencyHoldsBubble &&
                 (activeBubbleHostId == null || activeBubbleHostId == urgentId || activeBubbleHostId == normalId)
-            val cancelOld = if (attachBubble && activeBubbleHostId == normalId && activeNormal) normalId else null
+            val demoteNormal = if (attachBubble && activeBubbleHostId == normalId && activeNormal) normalId else null
             return BotNoticePlan(
                 suppress = false,
                 postNotificationId = postId,
                 channelId = channelId,
                 attachBubble = attachBubble,
-                cancelBeforePostingId = cancelOld,
+                cancelBeforePostingId = null,
+                demoteToShadeWithoutBubbleId = demoteNormal,
             )
         }
 

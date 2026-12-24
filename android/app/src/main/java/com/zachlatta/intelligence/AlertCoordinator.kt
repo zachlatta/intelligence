@@ -52,6 +52,15 @@ interface NotificationSink {
      */
     fun cancelKeepingOpenBubble(notificationId: Int) = cancel(notificationId)
 
+    /**
+     * Cancels [notificationId] only so Android replaces it on an alarm channel (e.g. 8 AM promotion
+     * of an overnight silent urgent notice). Not a read/dismiss: keeps message history intact.
+     */
+    fun cancelForRepost(notificationId: Int) = cancel(notificationId)
+
+    /** Drops stored message-history lines for [eventIds] that were read elsewhere. */
+    fun forgetReadEvents(eventIds: Set<Long>) {}
+
     /** The user removed [notificationId] from the shade: ends what the app itself still does for it. */
     fun dismissed(notificationId: Int)
 }
@@ -286,7 +295,8 @@ class AlertCoordinator(
             val single = cleared.first()
             val id = ConversationNotifier.notificationIdFor(single.conversationId, AlertLevel.URGENT)
             // Cancel the silent placeholder first so Android triggers a fresh alarm on the alarm channel.
-            sink.cancel(id)
+            // Not a read: keep message history intact.
+            sink.cancelForRepost(id)
             sink.postAlarm(
                 notificationId = id,
                 channelId = ConversationNotifier.CHANNEL_URGENT_ALARM,
@@ -415,6 +425,7 @@ class AlertCoordinator(
     @Synchronized
     fun onConversationReadElsewhere(conversationId: String, eventIds: Set<Long>) {
         readElsewhere.addAll(eventIds)
+        sink.forgetReadEvents(eventIds)
         lateBatch.removeAll { it.eventId in eventIds }
         val removed = store.removeRead(eventIds)
         if (removed.isNotEmpty()) {
