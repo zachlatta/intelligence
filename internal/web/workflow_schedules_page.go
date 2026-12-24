@@ -22,12 +22,12 @@ var workflowSchedulesHTML string
 
 // wsRow carries workflow_schedule_status's counts beside the schedule, so the list needs one query.
 type wsRow struct {
-	ID, Name, Status, WorkflowID, WorkflowName, Cron, Timezone, Host, Repo, Overlap string
-	LastOutcome, LastRunID, LastRunStatus, CreatedBy, Source, EndReason             string
-	EverySeconds                                                                    *int
-	RunAt, NextFireAt, LastFiredAt, ApprovedAt                                      *time.Time
-	FiredCount                                                                      int
-	Live, Started, Skipped, Missed, Refused                                         int64
+	ID, Name, Status, WorkflowID, WorkflowName, Cron, Timezone, Host, Repo, Overlap, QueuePriority string
+	LastOutcome, LastRunID, LastRunStatus, CreatedBy, Source, EndReason                            string
+	EverySeconds                                                                                   *int
+	RunAt, NextFireAt, LastFiredAt, ApprovedAt                                                     *time.Time
+	FiredCount                                                                                     int
+	Live, Started, Skipped, Missed, Refused                                                        int64
 }
 
 // Cadence is when it runs, in words.
@@ -35,7 +35,7 @@ func (r wsRow) Cadence() string { return schedule.CadenceText(r.Cron, r.EverySec
 
 func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error) {
 	rows, err := p.Query(ctx, `SELECT id::text, name, status, workflow_id::text, workflow_name, cron, timezone, every_seconds, run_at,
-		host, repo, overlap, next_fire_at, last_fired_at, fired_count, coalesce(last_outcome, ''), coalesce(last_run_id::text, ''),
+		host, repo, overlap, queue_priority, next_fire_at, last_fired_at, fired_count, coalesce(last_outcome, ''), coalesce(last_run_id::text, ''),
 		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason, approved_at
 		FROM workflow_schedule_status
 		ORDER BY CASE WHEN status = 'pending_approval' OR approved_at IS NULL AND status = 'paused' THEN 0 ELSE CASE status WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END END, next_fire_at NULLS LAST, name`)
@@ -45,7 +45,7 @@ func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (wsRow, error) {
 		var s wsRow
 		err := r.Scan(&s.ID, &s.Name, &s.Status, &s.WorkflowID, &s.WorkflowName, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt,
-			&s.Host, &s.Repo, &s.Overlap, &s.NextFireAt, &s.LastFiredAt, &s.FiredCount, &s.LastOutcome, &s.LastRunID,
+			&s.Host, &s.Repo, &s.Overlap, &s.QueuePriority, &s.NextFireAt, &s.LastFiredAt, &s.FiredCount, &s.LastOutcome, &s.LastRunID,
 			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason, &s.ApprovedAt)
 		return s, err
 	})

@@ -66,6 +66,10 @@ type Limits struct {
 	// room (WORKFLOW_QUEUE_REPLACE_AFTER; 0 turns it off). Runs for host "auto" move whenever
 	// another such host has room and theirs has none. Server-wide: a host override does not change it.
 	ReplaceAfter time.Duration
+	// ScheduledBurstCap bounds how many scheduled-priority (tier 4) runs may start on a host while
+	// a resumed or normal (tier 5/6) run is waiting in the queue before the oldest waiting
+	// tier-5/6 run gets a fairness turn ahead of the next scheduled run (0 disables fairness promotion).
+	ScheduledBurstCap int
 }
 
 type overrideFlags struct {
@@ -192,6 +196,7 @@ func DefaultLimits() Limits {
 		LightRunMinFreeBytes: 6 << 30,    // 6 GiB
 		LightRunMaxUsedPct:   65,
 		ReplaceAfter:         30 * time.Minute,
+		ScheduledBurstCap:    3,
 	}
 }
 
@@ -405,8 +410,10 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.workflow_id::text, r.created_at,
 			r.status NOT IN ($3, $4, $5, $6, $7, $9, $10) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
 			r.status = $6,
-			r.start_retry_at IS NULL AND r.launched_at IS NOT NULL AND
-				(r.launched_at >= $2 OR (r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2) OR r.status = $8 OR c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2)),
+			r.start_retry_at IS NULL AND (
+				(r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2)
+				OR (r.launched_at IS NOT NULL AND (r.launched_at >= $2 OR r.status = $8 OR (c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2))))
+			),
 			r.start_retry_at IS NOT NULL,
 			r.estimated_memory_bytes, resident.bytes, parked.bytes
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
@@ -924,36 +931,50 @@ func DiskFreeReason(host string, base Limits, ov *HostAdmissionOverride, free *i
 }
 
 // queuedRuns are host's queued paseo runs and ready retries (V2 container runs start elsewhere), in
-// the order the queue starts them: runs started by hand, then immediate ones, then answered waiting
-// runs (front of queue), then by when they were made.
-func queuedRuns(ctx context.Context, tx pgx.Tx, host string) ([]run, []time.Time, error) {
-	rows, err := tx.Query(ctx, `SELECT id::text, coalesce(r.resume_queued_at, r.created_at) FROM workflow_runs r
+// the 6-tier priority order the queue starts them:
+//  1. started_by_hand
+//  2. immediate
+//  3. sign-off approved, landing, or in watch
+//  4. scheduled (unless the schedule opted back into normal age)
+//  5. already began and put back in the queue
+//  6. new runs (and schedules opted back into normal age)
+//
+// Within each tier, runs are ordered oldest first.
+func queuedRuns(ctx context.Context, tx pgx.Tx, host string) ([]run, []time.Time, []queueRank, error) {
+	rows, err := tx.Query(ctx, `SELECT r.id::text, coalesce(r.resume_queued_at, r.created_at), `+queueTierSQL+`, `+queueReasonSQL+`
+		FROM workflow_runs r
+		JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+		LEFT JOIN workflow_schedules ws ON ws.id = r.schedule_id
 		WHERE r.host = $1 AND r.runtime = 'paseo' AND (r.status = $2 OR r.start_retry_queued)
-		ORDER BY (r.status = $2 AND r.started_by_hand) DESC, (r.priority = $3) DESC,
-			(r.resume_queued_at IS NOT NULL) DESC, coalesce(r.resume_queued_at, r.created_at), r.id`, host, Queued, PriorityImmediate)
+		ORDER BY `+queueTierSQL+`, coalesce(r.resume_queued_at, r.created_at), r.id`, host, Queued)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	type entry struct {
-		id string
-		at time.Time
+		id   string
+		at   time.Time
+		rank queueRank
 	}
 	entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (entry, error) {
 		var e entry
-		return e, row.Scan(&e.id, &e.at)
+		return e, row.Scan(&e.id, &e.at, &e.rank.Tier, &e.rank.Reason)
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	runs, created := make([]run, 0, len(entries)), make([]time.Time, 0, len(entries))
+	runs := make([]run, 0, len(entries))
+	created := make([]time.Time, 0, len(entries))
+	ranks := make([]queueRank, 0, len(entries))
 	for _, en := range entries {
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", en.id))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		runs, created = append(runs, r), append(created, en.at)
+		runs = append(runs, r)
+		created = append(created, en.at)
+		ranks = append(ranks, en.rank)
 	}
-	return runs, created, nil
+	return runs, created, ranks, nil
 }
 
 // heldFor is why a run behind queued run q waits for it: q would have room were it not for the
@@ -981,27 +1002,34 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 	return reason, nil
 }
 
-// roomDecision says why a run (candidate's id, "" for a new one; its workflow, repository and memory
-// estimate) has to wait on host (blockReason), or why it can start now (admitReason: normal,
-// balloon ceiling, light run, solo or unmonitored, after measured light when it is past a limit). A
-// run waits for the runs queued before it that can start now, and for one the runs after it are
-// keeping waiting (heldFor). Runs ahead that older runs are holding (they need more room than the
-// host has beside those) do not hold it: a run that fits starts ahead of them, so a heavy run at the
-// head no longer keeps every light run behind it waiting. resumeQueued=true when an answered waiting
-// run is re-entering at the front of the queue (ahead of all normal queued runs). Exactly one of
-// blockReason and admitReason is non-empty. Call it holding the host's queue lock (lockQueue).
-func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, resumeQueued bool) (blockReason, admitReason string, err error) {
+// roomDecision says why a run (candidate's id, "" for a new one; its workflow, repository and
+// memory estimate; its queue tier 1..6) has to wait on host (blockReason), or why it can start now
+// (admitReason: normal, balloon ceiling, light run, solo or unmonitored, after measured light when it is
+// past a limit). A run waits only for runs
+// queued strictly ahead of it in (tier, age) order that can start now, or for one ahead that only
+// runs started after it keep waiting (heldFor). A lower-tier run (for example a large developer
+// run) ahead only by creation time is never ahead of a higher-tier run (for example a scheduled or
+// approved run) and cannot block it. Exactly one of blockReason and admitReason is non-empty.
+// Call it holding the host's queue lock (lockQueue).
+func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int) (blockReason, admitReason string, err error) {
+	if candidateTier <= 0 {
+		candidateTier = tierNormal
+	}
 	c, err := e.loadCapacity(ctx, tx, host, workflowID)
 	if err != nil {
 		return "", "", err
 	}
 	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo}
-	if candidateID != "" && !resumeQueued {
+	if candidateID != "" && candidateTier != tierResumed && candidateTier != tierApprovedWatch {
 		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Created); err != nil {
 			return "", "", err
 		}
 	}
-	queue, created, err := queuedRuns(ctx, tx, host)
+	queue, created, ranks, err := queuedRuns(ctx, tx, host)
+	if err != nil {
+		return "", "", err
+	}
+	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
 	if err != nil {
 		return "", "", err
 	}
@@ -1010,15 +1038,16 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 		if q.ID == candidateID {
 			continue
 		}
+		qTier := ranks[i].Tier
 		var isAhead bool
 		switch {
-		case q.skipsQueue():
+		case ranks[i].Reason == PriorityReasonFairness && candidateTier >= tierScheduled:
+			// A waiting resumed/normal run promoted for fairness sits ahead of scheduled runs too.
 			isAhead = true
-		case resumeQueued:
-			// An answered run sits ahead of normal queued runs; only earlier-answered runs come before it.
-			isAhead = q.ResumeQueuedAt != nil && (created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID)
-		default:
-			isAhead = q.ResumeQueuedAt != nil || created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID
+		case qTier < candidateTier:
+			isAhead = true
+		case qTier == candidateTier:
+			isAhead = created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID
 		}
 		if isAhead {
 			ahead = append(ahead, i)
@@ -1072,12 +1101,15 @@ func (e *Engine) logAdmissionStage(runID, host, stage, reason string) {
 	logf("workflow admission: run=%s host=%s stage=%s reason=%s", runID, host, stage, reason)
 }
 
-// recordAdmission persists the admission reason on the run and emits a structured log line.
-func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, stage, reason string) error {
+// recordAdmission persists the admission reason and priority reason on the run and emits a structured log line.
+func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, stage, reason, priorityReason string) error {
 	if reason == "" {
 		reason = "normal"
 	}
-	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET admission_reason = $2 WHERE id = $1", runID, reason); err != nil {
+	if priorityReason == "" {
+		priorityReason = PriorityReasonNormal
+	}
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET admission_reason = $2, queue_priority_reason = $3 WHERE id = $1", runID, reason, priorityReason); err != nil {
 		return err
 	}
 	e.logAdmissionStage(runID, host, stage, reason)
@@ -1137,7 +1169,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err := lockQueue(ctx, tx, host); err != nil {
 		return false, err
 	}
-	queue, created, err := queuedRuns(ctx, tx, host)
+	queue, created, ranks, err := queuedRuns(ctx, tx, host)
 	if err != nil || len(queue) == 0 {
 		return false, err
 	}
@@ -1182,6 +1214,10 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil {
 		return false, err
 	}
+	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
+	if err != nil {
+		return false, err
+	}
 	if c.away != "" {
 		// Nothing starts on a host that is away, not even a run started by hand or at immediate
 		// priority, nor a start retry: it all waits, in its order, for the host to come back.
@@ -1198,11 +1234,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	}
 	reasons := map[string]string{}
 	var pick *run
-	var why, admitReason string
+	var why, admitReason, priorityReason string
 	var holding *run // a run ahead that only the runs after it keep waiting
 	passed := 0
 	for i := range queue {
 		r := queue[i]
+		rk := ranks[i]
 		if hold := held[r.ID]; hold != "" {
 			reasons[r.ID] = hold
 			continue
@@ -1240,7 +1277,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 				reasons[r.ID] = reason
 				continue
 			}
-			pick, why, admitReason = &r, startedByHand, "started by hand"
+			pick, why, admitReason, priorityReason = &r, startedByHand, "started by hand", PriorityReasonStartedByHand
 			break
 		}
 		if r.StartRetryAt != nil {
@@ -1258,13 +1295,15 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 				reasons[r.ID] = reason
 				continue
 			}
-			pick, why, admitReason = &r, "immediate priority, ahead of the queue", "immediate priority"
+			pick, why, admitReason, priorityReason = &r, "immediate priority, ahead of the queue", "immediate priority", PriorityReasonImmediate
 			break
 		}
 		if holding != nil {
 			reasons[r.ID] = heldFor(i, host, *holding)
 			continue
 		}
+		// Every tier after immediate (approved/landing/watch, scheduled, resumed, fairness, normal)
+		// obeys the full host capacity check.
 		reason, admit := c.fitsDecision(k, false)
 		if reason != "" {
 			reasons[r.ID] = reason
@@ -1275,7 +1314,11 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			continue
 		}
 		admitReason = admit
+		priorityReason = rk.Reason
 		pick, why = &r, host+" has room ("+admitReason+")"
+		if label := queuePriorityEventLabel(priorityReason); label != "" {
+			why += "; prioritized: " + label
+		}
 		if passed > 0 {
 			why += fmt.Sprintf(", ahead of %s queued before it that need more room", runsWord(passed))
 		}
@@ -1311,7 +1354,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		return false, err
 	}
 	if r.Status == Queued && r.StartedByHand {
-		return true, e.dequeue(ctx, tx, r, "dequeue", why, admitReason)
+		return true, e.dequeue(ctx, tx, r, "dequeue", why, admitReason, PriorityReasonStartedByHand)
 	}
 	// A permanent refusal must not leave this run blocking the host.
 	// Roll back any partial launch (including model allocations and commands)
@@ -1326,10 +1369,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		retryWhy := host + " has room for the retry (" + admitReason + ")"
 		if r.Priority == PriorityImmediate {
 			retryWhy = "immediate priority retry, ahead of the queue"
+		} else if label := queuePriorityEventLabel(priorityReason); label != "" {
+			retryWhy += "; prioritized: " + label
 		}
-		started, err = e.dequeueRetry(spCtx, sp, r, "dequeue_retry", retryWhy, admitReason)
+		started, err = e.dequeueRetry(spCtx, sp, r, "dequeue_retry", retryWhy, admitReason, priorityReason)
 	} else {
-		err = e.dequeue(spCtx, sp, r, "dequeue", why, admitReason)
+		err = e.dequeue(spCtx, sp, r, "dequeue", why, admitReason, priorityReason)
 		started = err == nil
 	}
 	if err == nil {
@@ -1362,8 +1407,8 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	return true, nil // progressed: continue with the next queued run
 }
 
-func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason string) error {
-	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason); err != nil {
+func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason, priorityReason string) error {
+	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason, priorityReason); err != nil {
 		return err
 	}
 	if r.ResumeQueuedAt != nil {
@@ -1395,14 +1440,17 @@ func (e *Engine) startAttempt(ctx context.Context, tx pgx.Tx, r run, attempt fun
 	return true, e.archiveRun(ctx, tx, r)
 }
 
-func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason string) error {
+func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason, priorityReason string) error {
 	if admitReason == "" {
 		admitReason = "normal"
+	}
+	if priorityReason == "" {
+		priorityReason = PriorityReasonNormal
 	}
 	if err := e.event(ctx, tx, r, "dequeued", nil, nil, why); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = '', dequeued_at = $2, admission_reason = $3, updated_at = $2 WHERE id = $1", r.ID, e.Now(), admitReason); err != nil {
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = '', dequeued_at = $2, admission_reason = $3, queue_priority_reason = $4, updated_at = $2 WHERE id = $1", r.ID, e.Now(), admitReason, priorityReason); err != nil {
 		return err
 	}
 	e.logAdmissionStage(r.ID, r.Host, stage, admitReason)
@@ -1484,7 +1532,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 			admitReason = fmt.Sprintf("started by API key %q", actor.KeyName)
 		}
 		e.logAdmission(host, r.ID, "dequeue", why, c.overrides.logSummary())
-		return e.dequeue(ctx, tx, r, "start_now", why, admitReason)
+		return e.dequeue(ctx, tx, r, "start_now", why, admitReason, PriorityReasonStartedByHand)
 	})
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
@@ -1535,7 +1583,7 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 	if actor := apiActorFrom(ctx); actor.KeyID != "" {
 		admitReason = fmt.Sprintf("started by API key %q", actor.KeyName)
 	}
-	sent, err := e.dequeueRetry(ctx, tx, r, "start_retry_now", "retry started by hand, ahead of the queue", admitReason)
+	sent, err := e.dequeueRetry(ctx, tx, r, "start_retry_now", "retry started by hand, ahead of the queue", admitReason, PriorityReasonStartedByHand)
 	if err != nil {
 		return err
 	}

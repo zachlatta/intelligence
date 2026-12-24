@@ -677,11 +677,15 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	if hold != "" {
 		why = hold
 	}
+	rk, err := runQueueRankTx(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
 	var admitReason string
 	switch {
 	case why != "": // queued, saying why
 	case r.Priority != PriorityImmediate:
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, false)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, rk.Tier)
 	default:
 		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
 		if why == "" {
@@ -708,8 +712,8 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = '', queue_reason = $3,
 		start_check_wait_since = NULL, start_check_retry_at = NULL, start_check_ready_since = NULL, repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8,
-		estimated_memory_source = $9 WHERE id = $1`,
-		r.ID, status, why, repo, selected, estimate.Bytes, now, admitReason, estimate.Source); err != nil {
+		estimated_memory_source = $9, queue_priority_reason = $10 WHERE id = $1`,
+		r.ID, status, why, repo, selected, estimate.Bytes, now, admitReason, estimate.Source, rk.Reason); err != nil {
 		return err
 	}
 	r.Status = status

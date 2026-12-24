@@ -8,6 +8,7 @@ Playwright or Chromium is missing; 1 when the page throws or the selector matche
 """
 import glob
 import os
+import shutil
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -24,6 +25,9 @@ host = urlparse(base).hostname
 
 
 def cached_chromium():
+    if env := os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"):
+        if os.path.isfile(env):
+            return env
     for pat in [
         Path.home() / ".cache" / "ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell",
         Path.home() / "Library" / "Caches" / "ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell",
@@ -31,6 +35,9 @@ def cached_chromium():
         found = sorted(glob.glob(str(pat)))
         if found:
             return found[-1]
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        if exe := shutil.which(name):
+            return exe
     return None
 
 

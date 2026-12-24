@@ -696,6 +696,10 @@ type runRow struct {
 	WorkspaceID, WorkspaceTitle, Orchestrator, ProjectAgent, Note, Error string
 	QueueReason                                                          string
 	Position                                                             int // in its host's queue (workflow_run_queue), 1 next; 0 not queued
+	QueueTier                                                            int
+	LiveQueuePriorityReason                                              string
+	QueuePriorityReason                                                  string
+	ScheduleQueuePriority                                                string
 	EstimatedMemory                                                      int64
 	ProjectSelected, QueuedAtCreation                                    bool
 	Step, Version                                                        int
@@ -725,6 +729,73 @@ type runRow struct {
 
 func (r runRow) ResumeQueued() bool { return r.ResumeQueuedAt != nil }
 
+// EffectiveQueuePriorityReason is why this run goes (or went) first in its host's queue.
+func (r runRow) EffectiveQueuePriorityReason() string {
+	if r.LiveQueuePriorityReason != "" {
+		return r.LiveQueuePriorityReason
+	}
+	if r.QueuePriorityReason != "" {
+		return r.QueuePriorityReason
+	}
+	return workflow.PriorityReasonNormal
+}
+
+// WentFirst reports whether this run has (or had) priority ahead of normal age order.
+func (r runRow) WentFirst() bool {
+	return r.EffectiveQueuePriorityReason() != workflow.PriorityReasonNormal
+}
+
+// QueuePriorityLabel is the short label shown on the run page for why the run went first.
+func (r runRow) QueuePriorityLabel() string {
+	switch r.EffectiveQueuePriorityReason() {
+	case workflow.PriorityReasonStartedByHand:
+		return "Started by hand"
+	case workflow.PriorityReasonImmediate:
+		return "Immediate priority"
+	case workflow.PriorityReasonApprovedSignoff:
+		return "Sign-off approved"
+	case workflow.PriorityReasonLanding:
+		return "Landing"
+	case workflow.PriorityReasonWatch:
+		return "In watch"
+	case workflow.PriorityReasonScheduled:
+		return "Scheduled run"
+	case workflow.PriorityReasonResumed:
+		return "Already began"
+	case workflow.PriorityReasonFairness:
+		return "Fairness turn"
+	default:
+		return "Normal order"
+	}
+}
+
+// QueuePriorityDetail explains why the run goes (or went) in that queue tier.
+func (r runRow) QueuePriorityDetail() string {
+	switch r.EffectiveQueuePriorityReason() {
+	case workflow.PriorityReasonStartedByHand:
+		return "started by hand ahead of the host queue"
+	case workflow.PriorityReasonImmediate:
+		return "immediate priority ahead of normal host queue capacity checks"
+	case workflow.PriorityReasonApprovedSignoff:
+		return "sign-off is approved; prioritized ahead of scheduled, resumed, and new runs while obeying capacity checks"
+	case workflow.PriorityReasonLanding:
+		return "landing step; prioritized ahead of scheduled, resumed, and new runs while obeying capacity checks"
+	case workflow.PriorityReasonWatch:
+		return "in watch; prioritized ahead of scheduled, resumed, and new runs while obeying capacity checks"
+	case workflow.PriorityReasonScheduled:
+		return "started by a schedule; prioritized ahead of resumed and new runs while obeying capacity checks"
+	case workflow.PriorityReasonResumed:
+		return "already began and returned to the queue; prioritized ahead of new runs while obeying capacity checks"
+	case workflow.PriorityReasonFairness:
+		return "promoted after a burst of scheduled runs so waiting runs do not starve"
+	default:
+		if r.ScheduleQueuePriority == "normal" {
+			return "schedule is set to normal queue order (back in line by age)"
+		}
+		return "normal queue order (oldest first)"
+	}
+}
+
 const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.title), r.input, r.status, r.host, r.repo, r.branch, w.name, r.workflow_id::text, r.workspace_id, r.workspace_title,
 	r.orchestrator_id, r.project_agent_id, r.note, r.error, r.step, r.version, v.definition -> 'steps', r.created_at, r.updated_at, r.finished_at,
 	w.deleted_at IS NOT NULL, r.start_retries, r.start_retry_at,
@@ -744,19 +815,21 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce(r.agent_token_id::text, ''),
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
- ws.needs_owner, ws.waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting')
+ ws.needs_owner, ws.waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting'),
+ coalesce(qp.queue_tier, 0), coalesce(qp.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, '')
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
  JOIN workflow_run_wait_status ws ON ws.run_id=r.id
-	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
-	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id `
+	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_queue_priority qp ON qp.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
+	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id
+	LEFT JOIN workflow_schedules sched ON sched.id = r.schedule_id `
 
 func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var r runRow
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.QueueTier, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)

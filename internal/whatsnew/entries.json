@@ -1,5 +1,13 @@
 [
   {
+    "id": "host-queue-priority-and-schedule-order",
+    "released": "2026-12-24",
+    "title": "Host queue priority for scheduled, approved, landing, and resumed runs",
+    "summary": "A host's workflow queue now orders waiting runs in six tiers: started by hand, immediate, sign-off approved/landing/watch, scheduled runs, runs that already began and returned to the queue, and new runs (oldest first inside each tier). Every tier after immediate still obeys host capacity checks, a large earlier developer run never blocks a higher-priority run, and burst fairness prevents starvation. Each schedule (/schedules) has a Queue order setting to opt back into normal age, and each run page (/workflow-runs) shows why it went first.",
+    "media": "host-queue-priority-and-schedule-order.png",
+    "mediaAlt": "A queued scheduled workflow run page on a local instance with throwaway data: Morning greenhouse check shows the Priority: Scheduled run badge in the header, a queued banner explaining its position and tier order, and the Request sidebar showing Queue priority: Scheduled run beside Started by a schedule."
+  },
+  {
     "id": "one-row-per-question",
     "released": "2026-12-24",
     "title": "One question from a bot is one row in Needs you",

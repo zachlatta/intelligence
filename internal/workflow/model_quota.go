@@ -336,6 +336,10 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if r.ResumePrompt != "" {
 				text += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 			}
+			rk, err := resumeQueueRank(ctx, tx, r, false)
+			if err != nil {
+				return err
+			}
 			var why, admitReason string
 			if r.skipsQueue() {
 				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
@@ -343,7 +347,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 					admitReason = r.skipReason()
 				}
 			} else {
-				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), true)
+				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
 			}
 			if err != nil {
 				return err
@@ -360,10 +364,10 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 					return err
 				}
 				if _, err := tx.Exec(ctx, `UPDATE workflow_runs
-					SET status = $2, note = '', queue_reason = $3,
+					SET status = $2, note = '', queue_reason = $3, queue_priority_reason = $6,
 					    resume_queued_at = $4, resume_prompt = $5, resume_event_id = NULL,
 					    updated_at = $4
-					WHERE id = $1`, r.ID, Queued, why, now, text); err != nil {
+					WHERE id = $1`, r.ID, Queued, why, now, text, rk.Reason); err != nil {
 					return err
 				}
 				r.Status = Queued
@@ -375,7 +379,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				_, err = e.keepAheadAsk(ctx, tx, r.ID, "")
 				return err
 			}
-			if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "model_quota_resume", admitReason); err != nil {
+			if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "model_quota_resume", admitReason, rk.Reason); err != nil {
 				return err
 			}
 			afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)

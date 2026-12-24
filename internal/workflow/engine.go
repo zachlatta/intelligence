@@ -527,6 +527,7 @@ type run struct {
 	AnswerExpected                               bool
 	Name                                         string
 	Priority                                     string // the effective priority snapshotted at creation: normal or immediate
+	ScheduleID                                   string
 	ParkCommand                                  *string
 	ResumeQueuedAt                               *time.Time
 	ResumePrompt                                 string
@@ -559,7 +560,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, coalesce(r.schedule_id::text, '')
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -569,7 +570,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ovProvider, &ovModel, &ovThinking)
+		&ovProvider, &ovModel, &ovThinking, &r.ScheduleID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -876,9 +877,11 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if explicitRepo != "" && d.Project.Mode == ProjectMap {
 			return bad("mapped project workflows do not accept an explicit repo")
 		}
+		schedCtx := scheduledRunFrom(ctx)
+		newRank := newRunQueueRank(d.EffectivePriority(), schedCtx.scheduleID, schedCtx.queuePriority)
 		if auto {
 			// Placed: the first connected, available host with the repository and room.
-			if host, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), len(deps) > 0); err != nil {
+			if host, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), newRank.Tier, len(deps) > 0); err != nil {
 				return err
 			}
 		}
@@ -926,10 +929,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, created_at, updated_at,
 				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING id::text`,
+				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) RETURNING id::text`,
 				account, workflowID, version, host, title, initialSummary, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
-				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking).Scan(&id); err != nil {
+				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -1052,7 +1055,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		switch {
 		case why != "": // queued, saying why
 		case priority != PriorityImmediate: // immediate skips normal queue thresholds
-			why, admitReason, err = e.roomDecision(ctx, tx, host, "", workflowID, repo, estimate, false)
+			why, admitReason, err = e.roomDecision(ctx, tx, host, "", workflowID, repo, estimate, newRank.Tier)
 		default: // but not an away host or hard per-host headroom/concurrency overrides
 			why, err = e.roomImmediate(ctx, tx, host, "", workflowID, repo, estimate)
 			if why == "" {
@@ -1071,9 +1074,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -1812,11 +1815,18 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err != nil {
 			return "", err
 		}
+		rk, err := runQueueRankTx(ctx, tx, r.ID)
+		if err != nil {
+			return "", err
+		}
+		if rk.Tier > tierResumed {
+			rk = queueRank{Tier: tierResumed, Reason: PriorityReasonResumed}
+		}
 		admitReason := ""
 		switch {
 		case why != "": // queued, saying why
 		case !r.skipsQueue():
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, false)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, rk.Tier)
 		default:
 			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
 			if why == "" {
@@ -1827,13 +1837,13 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			return "", err
 		}
 		if why != "" {
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, pending_command=NULL,
-				start_retry_at=NULL, start_retry_queued=false, updated_at=$3 WHERE id=$1`, r.ID, why, e.Now()); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, queue_priority_reason=$4, pending_command=NULL,
+				start_retry_at=NULL, start_retry_queued=false, updated_at=$3 WHERE id=$1`, r.ID, why, e.Now(), rk.Reason); err != nil {
 				return "", err
 			}
 			return "Project selected. The orchestrator is queued for host capacity. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason); err != nil {
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason, rk.Reason); err != nil {
 			return "", err
 		}
 		terminal, err = e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
@@ -2708,15 +2718,18 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	if r.ResumePrompt != "" {
 		prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 	}
+	rk, err := resumeQueueRank(ctx, tx, r, approve)
+	if err != nil {
+		return err
+	}
 	var why, admitReason string
-	var err error
 	if r.skipsQueue() {
 		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 		if why == "" {
 			admitReason = r.skipReason()
 		}
 	} else {
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), true)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
 	}
 	if err != nil {
 		return err
@@ -2738,16 +2751,16 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 		now := e.Now()
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs
 			SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false, escalated_reason = '', queue_reason = $3,
-			    resume_queued_at = $4, resume_prompt = $5, resume_event_id = $6,
+			    queue_priority_reason = $7, resume_queued_at = $4, resume_prompt = $5, resume_event_id = $6,
 			    updated_at = $4
-			WHERE id = $1`, r.ID, Queued, why, now, prompt, replyEventID); err != nil {
+			WHERE id = $1`, r.ID, Queued, why, now, prompt, replyEventID, rk.Reason); err != nil {
 			return err
 		}
 		r.Status = Queued
 		r.ResumeQueuedAt = &now
 		return e.refreshActivity(ctx, tx, r)
 	}
-	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason); err != nil {
+	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason, rk.Reason); err != nil {
 		return err
 	}
 	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)

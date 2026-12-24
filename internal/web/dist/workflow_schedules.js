@@ -90,7 +90,8 @@
       provider: field(form, "provider"),
       model: field(form, "model"),
       thinking: field(form, "thinking"),
-      overlap: field(form, "overlap") || "skip"
+      overlap: field(form, "overlap") || "skip",
+      queuePriority: field(form, "queuePriority") || "scheduled"
     };
     const cadence = form.querySelector("[name=cadence]:checked")?.value ?? "cron";
     if (cadence === "every")

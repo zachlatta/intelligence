@@ -107,11 +107,11 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	}
 	if ready && r.skipsQueue() {
 		// Started by hand or immediate, ahead of the queue and whatever the load: its retry is too.
-		why, admitReason := "started by hand: retrying ahead of the queue", "started by hand"
+		why, admitReason, priorityReason := "started by hand: retrying ahead of the queue", "started by hand", PriorityReasonStartedByHand
 		if !r.StartedByHand {
-			why, admitReason = "immediate priority retry, ahead of the queue", "immediate priority"
+			why, admitReason, priorityReason = "immediate priority retry, ahead of the queue", "immediate priority", PriorityReasonImmediate
 		}
-		_, err := e.dequeueRetry(ctx, tx, r, "retry", why, admitReason)
+		_, err := e.dequeueRetry(ctx, tx, r, "retry", why, admitReason, priorityReason)
 		return true, msg, err
 	}
 	if overdue {
@@ -121,11 +121,15 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		// it must not start beyond the host's capacity.
 		var why, admitReason string
 		if ready {
-			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), false); err != nil {
+			rk, rkErr := runQueueRankTx(ctx, tx, r.ID)
+			if rkErr != nil {
+				return true, msg, rkErr
+			}
+			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier); err != nil {
 				return true, msg, err
 			}
 			if why == "" {
-				_, err := e.dequeueRetry(ctx, tx, r, "retry", r.Host+" has room for the retry ("+admitReason+")", admitReason)
+				_, err := e.dequeueRetry(ctx, tx, r, "retry", r.Host+" has room for the retry ("+admitReason+")", admitReason, rk.Reason)
 				return true, msg, err
 			}
 			if r.nothingRan() {
@@ -288,7 +292,11 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	if r.StartedByHand {
 		priority = PriorityImmediate
 	}
-	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
+	rk, err := runQueueRankTx(ctx, tx, r.ID)
+	if err != nil {
+		return r, false, err
+	}
+	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority, rk.Tier)
 	if err != nil || to == "" {
 		return r, false, err
 	}
@@ -355,11 +363,11 @@ func waitLimitWords() string {
 // dequeueRetry runs only after the priority queue admits r (or an overdue retry finds room), or
 // when r skips the queue (by hand or immediate priority); why says which. Lock the old command so a late success either wins before
 // admission or is superseded by this delivery.
-func (e *Engine) dequeueRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason string) (bool, error) {
+func (e *Engine) dequeueRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason, priorityReason string) (bool, error) {
 	var started bool
 	terminal, err := e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
 		var err error
-		started, err = e.launchRetry(ctx, start, r, stage, why, admitReason)
+		started, err = e.launchRetry(ctx, start, r, stage, why, admitReason, priorityReason)
 		return err
 	})
 	return started || terminal, err
@@ -372,7 +380,7 @@ func isWorktreeCreateFailure(errMsg string) bool {
 		(strings.Contains(lower, "git command failed") && strings.Contains(lower, "already exists"))
 }
 
-func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason string) (bool, error) {
+func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason, priorityReason string) (bool, error) {
 	var previous fleet.Command
 	err := tx.QueryRow(ctx, `SELECT c.id::text, c.kind, c.status, c.error, c.idempotency_key
 		FROM commands c JOIN workflow_runs r ON r.pending_command=c.id
@@ -424,7 +432,7 @@ func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, 
 			return false, err
 		}
 	}
-	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason); err != nil {
+	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason, priorityReason); err != nil {
 		return false, err
 	}
 	if err := e.event(ctx, tx, r, "start_retry_sent", nil, nil, fmt.Sprintf("Retry %d of %d", r.StartRetries+1, StartRetryLimit)); err != nil {

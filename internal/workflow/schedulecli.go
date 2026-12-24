@@ -22,7 +22,7 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
                                     (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
                                     [--host <host>|auto] [--repo <directory>]
                                     [--provider <p> --model <m> [--thinking <t>]]
-                                    [--overlap skip|queue|allow] [--catch-up <duration>]
+                                    [--overlap skip|queue|allow] [--queue-priority scheduled|normal] [--catch-up <duration>]
                                     [--max-runs <n>] [--expires-at <RFC 3339> | --expires-in <duration>]
                                     [--source <text>] [--paused]
        intelligence schedule update <id> [any create flag] (only what it names changes; a new
@@ -37,7 +37,9 @@ default, auto for any connected host with the repository and room) and alerted l
 schedule outlives any one host.
 
 --overlap says what a slot does while the schedule's last run is still going: skip it (default),
-queue a run that waits for it, or allow a second run. --catch-up: how late a slot may still run
+queue a run that waits for it, or allow a second run. --queue-priority sets whether runs go ahead
+of resumed and normal runs (scheduled, default) or wait by normal age (normal, for background or
+audit schedules). --catch-up: how late a slot may still run
 after a restart (default 1h); later ones are recorded missed. --max-runs and --expires-at end it.
 
 Made or changed with this host's key, a schedule waits for approval in a browser (/schedules)
@@ -178,7 +180,7 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 
 const scheduleListSQL = `SELECT id, name, status, workflow_name AS workflow,
   CASE WHEN cron <> '' THEN cron || ' ' || coalesce(nullif(timezone, ''), 'UTC') WHEN every_seconds IS NOT NULL THEN 'every ' || every_seconds || 's' ELSE 'once ' || run_at END AS cadence,
-  coalesce(nullif(host, ''), '(workflow''s)') AS host, repo, next_fire_at, last_outcome, last_run_status, started, skipped, missed, refused
+  coalesce(nullif(host, ''), '(workflow''s)') AS host, repo, queue_priority, next_fire_at, last_outcome, last_run_status, started, skipped, missed, refused
 FROM workflow_schedule_status ORDER BY status, next_fire_at NULLS LAST, name`
 
 const scheduleShowSQL = `SELECT s.*, w.name AS workflow_name FROM workflow_schedules s JOIN workflows w ON w.id = s.workflow_id WHERE s.id = '$ID'`
@@ -191,7 +193,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	fs := flag.NewFlagSet("intelligence schedule "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	for _, name := range []string{"workflow", "name", "input", "cron", "tz", "every", "at", "host", "repo", "provider", "model",
-		"thinking", "overlap", "catch-up", "max-runs", "expires-at", "expires-in", "source"} {
+		"thinking", "overlap", "queue-priority", "catch-up", "max-runs", "expires-at", "expires-in", "source"} {
 		fs.String(name, "", "")
 	}
 	paused := fs.Bool("paused", false, "")
@@ -207,7 +209,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	body := map[string]any{}
 	keys := map[string]string{"workflow": "workflowId", "name": "name", "cron": "cron", "tz": "timezone", "every": "every",
 		"host": "host", "repo": "repo", "provider": "provider", "model": "model", "thinking": "thinking", "overlap": "overlap",
-		"catch-up": "catchUp", "source": "source"}
+		"queue-priority": "queuePriority", "catch-up": "catchUp", "source": "source"}
 	for flagName, key := range keys {
 		if set[flagName] {
 			body[key] = strings.TrimSpace(strs[flagName])

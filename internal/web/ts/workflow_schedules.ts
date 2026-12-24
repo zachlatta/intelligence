@@ -93,6 +93,7 @@ function scheduleBody(form: HTMLFormElement, patch: boolean): Record<string, unk
     model: field(form, "model"),
     thinking: field(form, "thinking"),
     overlap: field(form, "overlap") || "skip",
+    queuePriority: field(form, "queuePriority") || "scheduled",
   };
   const cadence = form.querySelector<HTMLInputElement>("[name=cadence]:checked")?.value ?? "cron";
   if (cadence === "every") body.every = field(form, "every");

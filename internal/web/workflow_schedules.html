@@ -27,7 +27,7 @@
   {{range .WorkflowSchedules}}
   <tr>
     <td><a class="sched-name" href="/schedules/{{.ID}}">{{.Name}}</a> {{template "wsstatus" .Status}}
-      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}</div>
+      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}{{if eq .QueuePriority "normal"}} · normal queue order{{end}}</div>
       {{if eq .Status "ended"}}<div class="meta">{{.EndReason}}</div>{{end}}</td>
     <td class="when-col" data-label="When">{{.Cadence}}{{if .Timezone}}<div class="meta">{{.Timezone}}</div>{{end}}</td>
     <td class="when-col" data-label="Next">{{with .NextFireAt}}{{until $.Now .}}<div class="meta">{{at . "weekday"}}</div>{{else}}<span class="meta">—</span>{{end}}</td>
@@ -97,6 +97,13 @@
       <input id="ws-catchup" name="catchUp" class="mono" placeholder="1h" value="{{with .S}}{{.CatchUpText}}{{end}}"></div>
   </div>
   <div class="fields">
+    <div><label for="ws-queue-priority">Queue order</label>
+      <select id="ws-queue-priority" name="queuePriority">
+        <option value="scheduled"{{if or (not .S) (ne .S.QueuePriority "normal")}} selected{{end}}>scheduled priority (ahead of resumed and new runs)</option>
+        <option value="normal"{{if and .S (eq .S.QueuePriority "normal")}} selected{{end}}>normal order, by age (background / audit)</option>
+      </select></div>
+  </div>
+  <div class="fields">
     <div><label for="ws-maxruns">At most <span class="meta">(runs; empty for no limit)</span></label>
       <input id="ws-maxruns" name="maxRuns" type="number" min="1" step="1" value="{{with .S}}{{with .MaxRuns}}{{.}}{{end}}{{end}}"></div>
     <div><label for="ws-expires">Until <span class="meta">(optional)</span></label>
@@ -120,6 +127,7 @@
     {{if .S.Provider}}<dt>Orchestrator</dt><dd>{{.S.Provider}} · {{.S.Model}}{{if .S.Thinking}} · {{.S.Thinking}} thinking{{end}}</dd>{{end}}
     <dt>Cadence</dt><dd>{{if .S.Cron}}<span class="mono">{{.S.Cron}}</span> in {{or .S.Timezone "UTC"}}{{else}}{{.S.Cadence}}{{end}}</dd>
     <dt>Overlap</dt><dd>{{if eq .S.Overlap "skip"}}a slot is skipped while a run is still going{{else if eq .S.Overlap "queue"}}a slot starts a run that waits for the last one{{else}}a slot starts a run even while one is going{{end}}</dd>
+    <dt>Queue order</dt><dd>{{if eq .S.QueuePriority "normal"}}normal order by age (back in line){{else}}scheduled priority (ahead of resumed and new runs, obeying capacity checks){{end}}</dd>
     <dt>Catch-up</dt><dd>a slot up to {{.S.CatchUpText}} late still runs</dd>
     {{with .S.MaxRuns}}<dt>Limit</dt><dd>{{$.S.FiredCount}} of {{.}} runs</dd>{{end}}
     {{with .S.ExpiresAt}}<dt>Until</dt><dd>{{at . "weekday"}}</dd>{{end}}

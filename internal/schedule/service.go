@@ -44,6 +44,12 @@ const (
 	OverlapAllow = "allow" // start a run anyway
 )
 
+// Queue priority settings: whether a schedule's runs get scheduled queue priority or wait by normal age.
+const (
+	QueuePriorityScheduled = "scheduled" // default: ahead of resumed and new runs, obeying capacity checks
+	QueuePriorityNormal    = "normal"    // back in line by normal age (for background/audit schedules)
+)
+
 // Limits and defaults.
 const (
 	Interval       = 15 * time.Second // how often the server looks for due slots
@@ -91,46 +97,48 @@ func (a Actor) label() string {
 
 // Spec is a new schedule (POST /api/workflow-schedules).
 type Spec struct {
-	WorkflowID string     `json:"workflowId"`
-	Name       string     `json:"name"`
-	Input      string     `json:"input"`
-	Host       string     `json:"host,omitempty"`     // "" (the workflow's), auto, or a host
-	Repo       string     `json:"repo,omitempty"`     // explicit repository for a match-project workflow
-	Provider   string     `json:"provider,omitempty"` // orchestrator override, with Model
-	Model      string     `json:"model,omitempty"`
-	Thinking   string     `json:"thinking,omitempty"`
-	Cron       string     `json:"cron,omitempty"`     // one cadence: cron (with timezone), every or at
-	Timezone   string     `json:"timezone,omitempty"` // IANA zone of cron; default UTC
-	Every      string     `json:"every,omitempty"`    // a Go duration of at least 1m
-	At         *time.Time `json:"at,omitempty"`       // a one-shot instant
-	Overlap    string     `json:"overlap,omitempty"`  // skip (default), queue or allow
-	CatchUp    string     `json:"catchUp,omitempty"`  // how late a slot may fire; default 1h
-	MaxRuns    *int       `json:"maxRuns,omitempty"`
-	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
-	Source     string     `json:"source,omitempty"` // where it came from, such as paseo:<host>:<id>
-	Paused     bool       `json:"paused,omitempty"` // make it paused
+	WorkflowID    string     `json:"workflowId"`
+	Name          string     `json:"name"`
+	Input         string     `json:"input"`
+	Host          string     `json:"host,omitempty"`     // "" (the workflow's), auto, or a host
+	Repo          string     `json:"repo,omitempty"`     // explicit repository for a match-project workflow
+	Provider      string     `json:"provider,omitempty"` // orchestrator override, with Model
+	Model         string     `json:"model,omitempty"`
+	Thinking      string     `json:"thinking,omitempty"`
+	Cron          string     `json:"cron,omitempty"`          // one cadence: cron (with timezone), every or at
+	Timezone      string     `json:"timezone,omitempty"`      // IANA zone of cron; default UTC
+	Every         string     `json:"every,omitempty"`         // a Go duration of at least 1m
+	At            *time.Time `json:"at,omitempty"`            // a one-shot instant
+	Overlap       string     `json:"overlap,omitempty"`       // skip (default), queue or allow
+	QueuePriority string     `json:"queuePriority,omitempty"` // scheduled (default) or normal
+	CatchUp       string     `json:"catchUp,omitempty"`       // how late a slot may fire; default 1h
+	MaxRuns       *int       `json:"maxRuns,omitempty"`
+	ExpiresAt     *time.Time `json:"expiresAt,omitempty"`
+	Source        string     `json:"source,omitempty"` // where it came from, such as paseo:<host>:<id>
+	Paused        bool       `json:"paused,omitempty"` // make it paused
 }
 
 // Patch changes a schedule (PUT /api/workflow-schedules/{id}): each field given replaces the
 // old one. Any of cron, every or at replaces the cadence whole. maxRuns 0 and expiresAt "" clear.
 type Patch struct {
-	WorkflowID *string    `json:"workflowId,omitempty"`
-	Name       *string    `json:"name,omitempty"`
-	Input      *string    `json:"input,omitempty"`
-	Host       *string    `json:"host,omitempty"`
-	Repo       *string    `json:"repo,omitempty"`
-	Provider   *string    `json:"provider,omitempty"`
-	Model      *string    `json:"model,omitempty"`
-	Thinking   *string    `json:"thinking,omitempty"`
-	Cron       *string    `json:"cron,omitempty"`
-	Timezone   *string    `json:"timezone,omitempty"`
-	Every      *string    `json:"every,omitempty"`
-	At         *time.Time `json:"at,omitempty"`
-	Overlap    *string    `json:"overlap,omitempty"`
-	CatchUp    *string    `json:"catchUp,omitempty"`
-	MaxRuns    *int       `json:"maxRuns,omitempty"`
-	ExpiresAt  *string    `json:"expiresAt,omitempty"`
-	Source     *string    `json:"source,omitempty"`
+	WorkflowID    *string    `json:"workflowId,omitempty"`
+	Name          *string    `json:"name,omitempty"`
+	Input         *string    `json:"input,omitempty"`
+	Host          *string    `json:"host,omitempty"`
+	Repo          *string    `json:"repo,omitempty"`
+	Provider      *string    `json:"provider,omitempty"`
+	Model         *string    `json:"model,omitempty"`
+	Thinking      *string    `json:"thinking,omitempty"`
+	Cron          *string    `json:"cron,omitempty"`
+	Timezone      *string    `json:"timezone,omitempty"`
+	Every         *string    `json:"every,omitempty"`
+	At            *time.Time `json:"at,omitempty"`
+	Overlap       *string    `json:"overlap,omitempty"`
+	QueuePriority *string    `json:"queuePriority,omitempty"`
+	CatchUp       *string    `json:"catchUp,omitempty"`
+	MaxRuns       *int       `json:"maxRuns,omitempty"`
+	ExpiresAt     *string    `json:"expiresAt,omitempty"`
+	Source        *string    `json:"source,omitempty"`
 }
 
 // Schedule is a workflow_schedules row; exactly one of Cron, EverySeconds and RunAt is set.
@@ -150,6 +158,7 @@ type Schedule struct {
 	EverySeconds   *int       `json:"everySeconds"`
 	RunAt          *time.Time `json:"at"`
 	Overlap        string     `json:"overlap"`
+	QueuePriority  string     `json:"queuePriority"`
 	CatchUpSeconds int        `json:"catchUpSeconds"`
 	MaxRuns        *int       `json:"maxRuns"`
 	ExpiresAt      *time.Time `json:"expiresAt"`
@@ -170,14 +179,14 @@ type Schedule struct {
 }
 
 const scheduleColumns = `id::text, account_id, workflow_id::text, name, input, host, repo, orchestrator_provider, orchestrator_model,
-	orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, catch_up_seconds, max_runs, expires_at, status,
+	orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, queue_priority, catch_up_seconds, max_runs, expires_at, status,
 	next_fire_at, fired_count, last_fired_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at,
 	approved_by, source, created_at, updated_at`
 
 func scanSchedule(row pgx.Row) (Schedule, error) {
 	var s Schedule
 	err := row.Scan(&s.ID, &s.Account, &s.WorkflowID, &s.Name, &s.Input, &s.Host, &s.Repo, &s.Provider, &s.Model,
-		&s.Thinking, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt, &s.Overlap, &s.CatchUpSeconds, &s.MaxRuns, &s.ExpiresAt,
+		&s.Thinking, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt, &s.Overlap, &s.QueuePriority, &s.CatchUpSeconds, &s.MaxRuns, &s.ExpiresAt,
 		&s.Status, &s.NextFireAt, &s.FiredCount, &s.LastFiredAt, &s.PausedAt, &s.EndedAt, &s.EndReason, &s.CreatedBy,
 		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -427,6 +436,14 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 	default:
 		return bad("overlap %q: want skip, queue or allow", sc.Overlap)
 	}
+	sc.QueuePriority = strings.TrimSpace(sc.QueuePriority)
+	switch sc.QueuePriority {
+	case "":
+		sc.QueuePriority = QueuePriorityScheduled
+	case QueuePriorityScheduled, QueuePriorityNormal:
+	default:
+		return bad("queuePriority %q: want %s or %s", sc.QueuePriority, QueuePriorityScheduled, QueuePriorityNormal)
+	}
 	if sc.CatchUpSeconds < 0 || time.Duration(sc.CatchUpSeconds)*time.Second > MaxCatchUp {
 		return bad("catch-up: want between 0 and %s", MaxCatchUp)
 	}
@@ -495,6 +512,7 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 		WorkflowID: strings.TrimSpace(spec.WorkflowID), Name: spec.Name, Input: spec.Input, Host: spec.Host, Repo: spec.Repo,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, Cron: strings.TrimSpace(spec.Cron),
 		Timezone: strings.TrimSpace(spec.Timezone), RunAt: spec.At, Overlap: strings.TrimSpace(spec.Overlap),
+		QueuePriority:  strings.TrimSpace(spec.QueuePriority),
 		CatchUpSeconds: int(DefaultCatchUp / time.Second), MaxRuns: spec.MaxRuns, ExpiresAt: spec.ExpiresAt,
 		Source: strings.TrimSpace(spec.Source), CreatedBy: actor.label(), UpdatedBy: actor.label(), CreatedAt: now,
 	}
@@ -535,12 +553,12 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
 		}
 		return tx.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, host, repo, orchestrator_provider,
-			orchestrator_model, orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, catch_up_seconds, max_runs, expires_at,
+			orchestrator_model, orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, queue_priority, catch_up_seconds, max_runs, expires_at,
 			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23, $24, $25, $26, $27, $27)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $24, $25, $26, $27, $28, $28)
 			RETURNING id::text`,
 			account, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
-			sc.EverySeconds, sc.RunAt, sc.Overlap, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt, sc.PausedAt,
+			sc.EverySeconds, sc.RunAt, sc.Overlap, sc.QueuePriority, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt, sc.PausedAt,
 			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now).Scan(&id)
 	})
 	return id, err
@@ -557,12 +575,12 @@ func locked(ctx context.Context, tx pgx.Tx, account int64, id string) (Schedule,
 func save(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE workflow_schedules SET workflow_id = $2, name = $3, input = $4, host = $5, repo = $6,
 		orchestrator_provider = $7, orchestrator_model = $8, orchestrator_thinking = $9, cron = $10, timezone = $11, every_seconds = $12,
-		run_at = $13, overlap = $14, catch_up_seconds = $15, max_runs = $16, expires_at = $17, status = $18, next_fire_at = $19,
-		paused_at = $20, ended_at = $21, end_reason = $22, updated_by = $23, approved_at = $24, approved_by = $25, source = $26,
-		fired_count = $27, last_fired_at = $28, updated_at = $29
+		run_at = $13, overlap = $14, queue_priority = $15, catch_up_seconds = $16, max_runs = $17, expires_at = $18, status = $19, next_fire_at = $20,
+		paused_at = $21, ended_at = $22, end_reason = $23, updated_by = $24, approved_at = $25, approved_by = $26, source = $27,
+		fired_count = $28, last_fired_at = $29, updated_at = $30
 		WHERE id = $1`,
 		sc.ID, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
-		sc.EverySeconds, sc.RunAt, sc.Overlap, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt,
+		sc.EverySeconds, sc.RunAt, sc.Overlap, sc.QueuePriority, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt,
 		sc.PausedAt, sc.EndedAt, sc.EndReason, sc.UpdatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, sc.FiredCount,
 		sc.LastFiredAt, now)
 	return err
@@ -601,6 +619,7 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		set(&sc.Model, p.Model)
 		set(&sc.Thinking, p.Thinking)
 		set(&sc.Overlap, p.Overlap)
+		set(&sc.QueuePriority, p.QueuePriority)
 		set(&sc.Source, p.Source)
 		if p.Cron != nil || p.Every != nil || p.At != nil {
 			// A new cron keeps the zone the schedule had (a cron one's); only leaving cron clears it.
@@ -830,7 +849,7 @@ func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now t
 	err = pgx.BeginFunc(spCtx, tx, func(sp pgx.Tx) error {
 		var startErr error
 		run, startErr = s.Engine.StartScheduledRunTx(spCtx, sp, sc.Account, workflow.ScheduledRun{
-			ScheduleID: sc.ID, WorkflowID: sc.WorkflowID, Title: sc.Name, Input: runInput(sc, slot), Host: sc.Host, Repo: sc.Repo,
+			ScheduleID: sc.ID, QueuePriority: sc.QueuePriority, WorkflowID: sc.WorkflowID, Title: sc.Name, Input: runInput(sc, slot), Host: sc.Host, Repo: sc.Repo,
 			Override:  workflow.OrchestratorOverride{Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
 			DependsOn: deps, RequestedAt: slot,
 		})

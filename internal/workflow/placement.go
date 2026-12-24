@@ -186,7 +186,11 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 		if len(capable) > 0 {
 			hosts = capable
 		}
-		if target, err = e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), runModelNeeds(r), r.Account, r.ID, r.WorkflowID, repos[0], true, r.Priority); err != nil {
+		rk, err := runQueueRankTx(ctx, tx, r.ID)
+		if err != nil {
+			return r, err
+		}
+		if target, err = e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), runModelNeeds(r), r.Account, r.ID, r.WorkflowID, repos[0], true, r.Priority, rk.Tier); err != nil {
 			return r, err
 		}
 		if target == "" {
@@ -286,7 +290,7 @@ func preferring(hosts []string, first string) []string {
 // firstWithRoom is the first of hosts that can run needs (catalogReason) and whose own admission
 // check (room, or for an immediate run only its hard guardrails) admits the run (candidateID: "" for one not made yet), or "". Call it
 // holding every host's queue lock.
-func (e *Engine) firstWithRoom(ctx context.Context, tx pgx.Tx, hosts []string, needs []modelNeed, account int64, candidateID, workflowID, repo string, selected bool, priority string) (string, error) {
+func (e *Engine) firstWithRoom(ctx context.Context, tx pgx.Tx, hosts []string, needs []modelNeed, account int64, candidateID, workflowID, repo string, selected bool, priority string, candidateTier int) (string, error) {
 	for _, h := range hosts {
 		if why, err := catalogReason(ctx, tx, h, needs); err != nil || why != "" {
 			if err != nil {
@@ -302,7 +306,7 @@ func (e *Engine) firstWithRoom(ctx context.Context, tx pgx.Tx, hosts []string, n
 		if priority == PriorityImmediate {
 			why, err = e.roomImmediate(ctx, tx, h, candidateID, workflowID, repo, est)
 		} else {
-			why, _, err = e.roomDecision(ctx, tx, h, candidateID, workflowID, repo, est, false)
+			why, _, err = e.roomDecision(ctx, tx, h, candidateID, workflowID, repo, est, candidateTier)
 		}
 		if err != nil {
 			return "", err
@@ -318,7 +322,7 @@ func (e *Engine) firstWithRoom(ctx context.Context, tx pgx.Tx, hosts []string, n
 // first eligible host with room, the workflow's own first; with none, the workflow's own when it is
 // eligible, else the first eligible, where the run queues until one has room. It holds every
 // eligible host's queue lock. With deps, the run waits for them, not for room: it is only placed.
-func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d Definition, workflowID, input, explicitRepo, priority string, deps bool) (string, error) {
+func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d Definition, workflowID, input, explicitRepo, priority string, candidateTier int, deps bool) (string, error) {
 	required, optional, err := placementRepos(d, input, explicitRepo)
 	if err != nil {
 		return "", err
@@ -369,7 +373,7 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	if len(repos) > 0 {
 		repo = repos[0]
 	}
-	h, err := e.firstWithRoom(ctx, tx, hosts, needs, account, "", workflowID, repo, len(repos) > 0, priority)
+	h, err := e.firstWithRoom(ctx, tx, hosts, needs, account, "", workflowID, repo, len(repos) > 0, priority, candidateTier)
 	if err != nil || h != "" {
 		return h, err
 	}
@@ -547,7 +551,11 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			return e.event(ctx, tx, r, "moved", nil, nil, msg)
 		}
 		// Stay where there is room; else go to the first other eligible host with room.
-		h, err := e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), runModelNeeds(r), account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
+		rk, err := runQueueRankTx(ctx, tx, r.ID)
+		if err != nil {
+			return err
+		}
+		h, err := e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), runModelNeeds(r), account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority, rk.Tier)
 		if err != nil {
 			return err
 		}
@@ -582,6 +590,8 @@ func (e *Engine) replaceQueued(ctx context.Context) error {
 	wait := e.Limits.ReplaceAfter
 	now := e.Now()
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
+		JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+		LEFT JOIN workflow_schedules ws ON ws.id = r.schedule_id
 		WHERE r.status = $1 AND r.runtime = 'paseo' AND NOT r.start_retry_queued AND r.start_retry_at IS NULL AND r.launched_at IS NULL
 		  AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND (NOT r.started_by_hand OR r.host_auto)
 		  AND (
@@ -598,7 +608,7 @@ func (e *Engine) replaceQueued(ctx context.Context) error {
 				AND NOT EXISTS (SELECT 1 FROM hosts rh WHERE rh.name = r.host AND rh.ephemeral)
 			)
 		  )
-		ORDER BY r.created_at, r.id LIMIT 200`, Queued, int64(wait), now.Add(-wait), now.Add(-time.Minute))
+		ORDER BY `+queueTierSQL+`, coalesce(r.resume_queued_at, r.created_at), r.id LIMIT 200`, Queued, int64(wait), now.Add(-wait), now.Add(-time.Minute))
 	if err != nil {
 		return err
 	}
@@ -690,12 +700,16 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if err := tx.QueryRow(ctx, "SELECT coalesce((SELECT ephemeral FROM hosts WHERE name = $1), false)", r.Host).Scan(&hostEphemeral); err != nil {
 		return err
 	}
+	rk, err := runQueueRankTx(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
 	// A run its own host has room for stays: the queue starts it there.
-	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority); err != nil || h != "" {
+	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority, rk.Tier); err != nil || h != "" {
 		return err
 	}
 	if r.HostAuto {
-		h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
+		h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority, rk.Tier)
 		if err != nil || h == "" {
 			return err
 		}
@@ -709,7 +723,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 			return err
 		}
 		if len(burstOthers) > 0 {
-			h, err := e.firstWithRoom(ctx, tx, burstOthers, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
+			h, err := e.firstWithRoom(ctx, tx, burstOthers, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority, rk.Tier)
 			if err != nil {
 				return err
 			}
@@ -721,7 +735,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if replaced || e.Limits.ReplaceAfter <= 0 || e.Now().Before(queuedAt.Add(e.Limits.ReplaceAfter)) {
 		return nil
 	}
-	h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
+	h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority, rk.Tier)
 	if err != nil || h == "" {
 		return err
 	}

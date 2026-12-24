@@ -90,9 +90,10 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 		return "", false, err
 	}
 	priority := r.Def.EffectivePriority()
+	newRank := newRunQueueRank(priority, "", "")
 	var why, admitReason string
 	if priority != PriorityImmediate {
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate, false)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate, newRank.Tier)
 	} else {
 		why, err = e.roomImmediate(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate)
 		if why == "" {
@@ -111,8 +112,8 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(account_id,workflow_id,version,host,title,input,status,repo,branch,workspace_id,orchestrator_id,continued_run_id,created_at,updated_at,
- requested_at,answer_expected,project_selected,estimated_memory_bytes,priority,queued_at_creation,queue_reason,admission_reason,estimated_memory_source)
- SELECT account_id,workflow_id,version,host,$2,$3,$5,repo,branch,workspace_id,orchestrator_id,id,$4,$4,$6,true,true,$7,$8,$9,$10,$11,$12 FROM workflow_runs WHERE id=$1 RETURNING id::text`, r.ID, taskName(input), input, e.Now(), status, requestedAt, estimate.Bytes, priority, why != "", why, admitReason, estimate.Source).Scan(&id)
+ requested_at,answer_expected,project_selected,estimated_memory_bytes,priority,queued_at_creation,queue_reason,admission_reason,estimated_memory_source,queue_priority_reason)
+ SELECT account_id,workflow_id,version,host,$2,$3,$5,repo,branch,workspace_id,orchestrator_id,id,$4,$4,$6,true,true,$7,$8,$9,$10,$11,$12,$13 FROM workflow_runs WHERE id=$1 RETURNING id::text`, r.ID, taskName(input), input, e.Now(), status, requestedAt, estimate.Bytes, priority, why != "", why, admitReason, estimate.Source, newRank.Reason).Scan(&id)
 	if err != nil {
 		return "", false, err
 	}
@@ -200,10 +201,13 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 			return err
 		}
 		r.Orchestrator, r.WorkspaceID = "", ""
+		rk, err := runQueueRankTx(ctx, tx, r.ID)
+		if err != nil {
+			return err
+		}
 		var why, admitReason string
-		var err error
 		if !r.skipsQueue() {
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), false)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
 		} else {
 			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 			if why == "" {
@@ -214,12 +218,12 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 			return err
 		}
 		if why != "" {
-			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET status='queued',queue_reason=$2 WHERE id=$1", r.ID, why); err != nil {
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET status='queued',queue_reason=$2,queue_priority_reason=$3 WHERE id=$1", r.ID, why, rk.Reason); err != nil {
 				return err
 			}
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "email_cold_start", admitReason); err != nil {
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "email_cold_start", admitReason, rk.Reason); err != nil {
 			return err
 		}
 		return e.launch(ctx, tx, r)
