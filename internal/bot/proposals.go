@@ -202,7 +202,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled,
-		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AllowEmergencyNotices, &deleted)
+		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}

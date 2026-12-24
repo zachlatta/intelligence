@@ -296,7 +296,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	if bt.AllowEmergencyNotices {
 		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them. Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
 	} else {
-		b.WriteString("\n- `intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them")
+		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them")
 	}
 	b.WriteString(`
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
@@ -699,8 +699,8 @@ func skillRules(bt Bot, tr Turn) string {
 func profileRule(bt Bot, noSteward bool) string {
 	switch {
 	case bt.Primary:
-		return "- You steward the owner's shared profile (`About you`). When the owner shares durable facts about themselves or how they want " +
-			"all bots to work, update it implicitly with `intelligence bot profile append|write` and mention it briefly."
+		return "- You steward the owner's shared profile (`About you`): when they share durable facts about themselves or how " +
+			"all bots must work, update it with `intelligence bot profile append|write` and say so."
 	case noSteward:
 		return "- When the owner shares a durable fact about themselves or a preference for all bots, say they can add it to **About you** in /bots, " +
 			"or mark a bot as Primary to keep it for them."
@@ -711,7 +711,7 @@ func profileRule(bt Bot, noSteward bool) string {
 
 // goalRules and legacyGoalRules (kept for bots with LegacyPrompt, byte for byte) say when to make a goal.
 const (
-	goalRules = "For open-ended, multi-step objectives (owner's or routine's), not quick questions, you may create a goal with verifiable\n" +
+	goalRules = "For multi-step objectives (owner's or routine's), not quick questions, you may create a goal with verifiable\n" +
 		"finish criteria without approval."
 	legacyGoalRules = "When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may\n" +
 		"create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one."
