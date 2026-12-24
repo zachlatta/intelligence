@@ -17,7 +17,8 @@ const slowQueueLock = 500 * time.Millisecond
 // QueueLockWatch logs each transaction that waited long for a host's queue lock (lockQueue) or held
 // one long: which one, how long, and its slowest step. Every move, launch and answer on a host waits
 // for that lock, so one slow read under it slows them all, and http_requests shows only the waiting.
-// It is the tracer of the pool the engine writes with, so it sees every path that takes the lock.
+// It is the tracer of the pool the engine writes with, so it sees every path that waits for the lock.
+// A lock taken by tryLockQueue, which never waits, is not one it knows.
 type QueueLockWatch struct {
 	Slow time.Duration        // 0: slowQueueLock
 	Logf func(string, ...any) // nil: log.Printf

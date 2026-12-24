@@ -12,3 +12,4 @@ SELECT r.id AS run_id,
        ws.needs_owner
 FROM workflow_runs r
 JOIN workflow_run_wait_status ws ON ws.run_id = r.id;
+COMMENT ON VIEW workflow_run_activity IS 'Display-safe activity ETA and effective waiting-on target: reflects bot ownership and safety fallbacks; hides waits and expired server estimates. needs_owner says whether the run waits on its owner.';
