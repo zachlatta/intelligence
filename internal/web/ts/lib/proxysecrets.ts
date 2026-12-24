@@ -94,17 +94,17 @@ export interface Spec {
   max_lease_minutes: number;
 }
 
-const HOUR = 3600e3;
+export const HOUR = 3600e3;
 /** The furthest a grant from this page may run (secretbroker.MaxProxySecretGrant). */
 export const MAX_GRANT_DAYS = 7;
 
 const rank: Record<string, number> = { none: 0, per_run: 1, per_use: 2 };
-const stricter = (a: string, b: string | null | undefined): string => (b && (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a);
+export const stricter = (a: string, b: string | null | undefined): string => (b && (rank[b] ?? 0) > (rank[a] ?? 0) ? b : a);
 
 export const approvalText = (a: string | null | undefined): string =>
   a === "per_use" ? "you approve every request" : a === "none" ? "no approval" : "you approve it once for each run";
 
-const when = (iso: string | null | undefined): string => (iso ? new Date(iso).toLocaleString() : "");
+export const when = (iso: string | null | undefined): string => (iso ? new Date(iso).toLocaleString() : "");
 
 /** A Date as a datetime-local input's value, in the browser's own time zone. */
 export function localInput(d: Date): string {
@@ -348,10 +348,14 @@ async function load(): Promise<State> {
   return { policies: p.map((r) => r[0] as Policy), access: a.map((r) => r[0] as Access) };
 }
 
-const errText = (err: unknown): string => (err instanceof APIError ? err.message : "the request failed; try again");
+export const errText = (err: unknown): string => (err instanceof APIError ? err.message : "the request failed; try again");
 
-/** Mounts the page under root: the register form, then one card per entry. */
-export function mountProxySecrets(root: HTMLElement, now: () => Date = () => new Date()): { reload: () => Promise<void> } {
+/** Mounts the page under root: the register form, then one card per entry. changed runs when an entry is registered. */
+export function mountProxySecrets(
+  root: HTMLElement,
+  now: () => Date = () => new Date(),
+  changed: () => void = () => {},
+): { reload: () => Promise<void> } {
   const broker = root.dataset.broker === "configured";
   const list = root.querySelector<HTMLElement>("#ps-list");
   const status = root.querySelector<HTMLElement>("#ps-status");
@@ -426,6 +430,7 @@ export function mountProxySecrets(root: HTMLElement, now: () => Date = () => new
       regReview.hidden = true;
       if (reg) clearRegister(reg);
       say(`Registered ${p.name}. It is granted to nothing yet.`);
+      changed();
       await reload();
     } catch (err) {
       say(`Not registered: ${errText(err)}`, true);

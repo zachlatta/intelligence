@@ -23,9 +23,9 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 	if !uuidRe.MatchString(runID) {
 		return "", ErrNotFound
 	}
-	var preWF, preInput, preHost string
+	var preWF, preInput, preHost, preRepo string
 	var preHostChosen bool
-	if err := e.p.QueryRow(ctx, `SELECT workflow_id::text, input, host, host_chosen OR host_named IS TRUE FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&preWF, &preInput, &preHost, &preHostChosen); err == nil {
+	if err := e.p.QueryRow(ctx, `SELECT workflow_id::text, input, host, host_chosen OR host_named IS TRUE, requested_repo FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, account).Scan(&preWF, &preInput, &preHost, &preHostChosen, &preRepo); err == nil {
 		chosen := ""
 		if preHostChosen {
 			chosen = preHost
@@ -34,6 +34,7 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 		if err != nil {
 			return "", err
 		}
+		ctx = e.checkSetupRepository(ctx, account, preWF, preInput, preRepo)
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var newID string

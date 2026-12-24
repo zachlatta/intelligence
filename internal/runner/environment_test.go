@@ -75,7 +75,7 @@ secrets:
 	if !reflect.DeepEqual(e, want) {
 		t.Fatalf("parsed\n%+v\nwant\n%+v", e, want)
 	}
-	if got := e.NotApplied(); !reflect.DeepEqual(got, []string{"packages", "inputs", "resources", "secrets"}) {
+	if got := e.NotApplied(); !reflect.DeepEqual(got, []string{"packages", "inputs", "resources"}) {
 		t.Fatalf("not applied %v", got)
 	}
 	if got := e.ServicesMemoryMB(); got != 1024+DefaultServiceMemoryMB {
@@ -173,6 +173,7 @@ func TestParseEnvironmentRefuses(t *testing.T) {
 		"resources out of range":     {"version: 1\nresources: {cpus: 0}\n", "line 2: "},
 		"an unknown resource":        {"version: 1\nresources: {gpus: 1}\n", `unknown key "gpus"`},
 		"a secret with a value":      {"version: 1\nsecrets:\n  - {name: k, why: because, value: hunter2}\n", `line 3: unknown key "value"`},
+		"a secret's name climbs":     {"version: 1\nsecrets:\n  - {name: acme/../k, why: because}\n", "line 3: a secret's name"},
 		"a secret with no reason":    {"version: 1\nsecrets:\n  - {name: k}\n", "line 3: k needs why"},
 		"a list nested too deep":     {"version: 1\npackages: [[[[[[[[a]]]]]]]]\n", "line 2: "},
 		"an unclosed list":           {"version: 1\npackages: [a, b\n", "line 2: "},

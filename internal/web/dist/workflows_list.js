@@ -147,6 +147,25 @@
     });
   }
 
+  // internal/web/ts/lib/linktext.ts
+  var LINK = /https:\/\/github\.com\/[^\s<>"']*[^\s<>"'.,;:)]/g;
+  function setLinkedText(el, msg) {
+    const parts = [];
+    let at = 0;
+    for (const m of msg.matchAll(LINK)) {
+      parts.push(msg.slice(at, m.index));
+      const a = document.createElement("a");
+      a.href = m[0];
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = m[0];
+      parts.push(a);
+      at = m.index + m[0].length;
+    }
+    parts.push(msg.slice(at));
+    el.replaceChildren(...parts);
+  }
+
   // internal/web/ts/workflows_list.ts
   var dataEl = document.getElementById("workflows-list-data");
   var listData = JSON.parse(dataEl?.textContent || "null") || {
@@ -431,7 +450,7 @@
   var taskWarning = (message) => {
     if (!taskError)
       return;
-    taskError.textContent = message;
+    setLinkedText(taskError, message);
     taskError.hidden = !message;
   };
   var taskReady = () => {

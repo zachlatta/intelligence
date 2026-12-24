@@ -13,8 +13,8 @@ import (
 
 // Proxy secrets (README "Secret broker", Proxy secrets from the account page): the owner's path
 // for a static Vaultwarden proxy secret. The page reads everything through /api/sql
-// (proxy_secret_policy, proxy_secret_workflow_access) and changes it through the three JSON routes
-// below, each a signed-in browser session's only (a.write): a host key, an API key, a signed link,
+// (proxy_secret_policy, proxy_secret_workflow_access, proxy_secret_repo_access,
+// repository_secret_requests) and changes it through the JSON routes below, each a signed-in browser session's only (a.write): a host key, an API key, a signed link,
 // an agent or a delegate cannot reach them. They never take or answer a value, a note, a login or a
 // free-form header, never ask Vaultwarden anything, and leave /api/secret-catalog and
 // /api/secret-grants exactly as API clients use them.
@@ -36,6 +36,8 @@ func (a *app) proxySecretRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/proxy-secrets", a.write(a.registerProxySecret))
 	mux.HandleFunc("POST /api/proxy-secrets/{id}/grants", a.write(a.grantProxySecret))
 	mux.HandleFunc("DELETE /api/proxy-secrets/{id}/grants/{grant}", a.write(a.revokeProxySecretGrant))
+	mux.HandleFunc("POST /api/proxy-secrets/{id}/repo-grants", a.write(a.grantRepoProxySecret))
+	mux.HandleFunc("DELETE /api/proxy-secrets/{id}/repo-grants/{grant}", a.write(a.revokeRepoProxySecretGrant))
 }
 
 // proxySecretsPage is the page's shell: what it shows loads through /api/sql. BrokerConfigured
@@ -58,14 +60,15 @@ func (a *app) proxySecretsPage(_ viewer) http.HandlerFunc {
 func proxySecretError(w http.ResponseWriter, err error) {
 	var bad *secretbroker.InputError
 	switch {
-	case errors.Is(err, secretbroker.ErrStaleReview), errors.Is(err, secretbroker.ErrBroaderProxyGrant):
+	case errors.Is(err, secretbroker.ErrStaleReview), errors.Is(err, secretbroker.ErrBroaderProxyGrant),
+		errors.Is(err, secretbroker.ErrBroaderRepoGrant):
 		apiError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, secretbroker.ErrConflict):
 		apiError(w, http.StatusConflict, "a secret with this name is in the catalog already: choose another name")
 	case errors.As(err, &bad), errors.Is(err, secretbroker.ErrBadRequest):
 		apiError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, secretbroker.ErrNotFound):
-		apiError(w, http.StatusNotFound, "no such secret, workflow or live workflow grant on this account")
+		apiError(w, http.StatusNotFound, "no such secret, workflow, repository or live grant on this account")
 	default:
 		log.Printf("proxy secrets: %v", err)
 		apiError(w, http.StatusInternalServerError, "internal error")
@@ -125,6 +128,38 @@ func (a *app) grantProxySecret(v viewer) http.HandlerFunc {
 func (a *app) revokeProxySecretGrant(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		out, err := a.secretAdmin.RevokeProxySecretGrant(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), r.PathValue("grant"))
+		if err != nil {
+			proxySecretError(w, err)
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, out)
+	}
+}
+
+// grantRepoProxySecret is POST /api/proxy-secrets/{id}/repo-grants {"repo", "expires_at",
+// "approval", "review_digest"} → 200 with the repository's proxy_secret_repo_access row; 409 when
+// what was reviewed changed, or a broader grant of the repository is in the way.
+func (a *app) grantRepoProxySecret(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var g secretbroker.RepoProxySecretGrant
+		if !decodeProxySecret(w, r, &g) {
+			return
+		}
+		out, err := a.secretAdmin.GrantProxySecretRepo(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), g)
+		if err != nil {
+			proxySecretError(w, err)
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, out)
+	}
+}
+
+// revokeRepoProxySecretGrant is DELETE /api/proxy-secrets/{id}/repo-grants/{grant}: ends exactly
+// that repository grant → 200 with the repository's proxy_secret_repo_access row; 404 for one
+// already ended or replaced, another kind of grant, or another account's.
+func (a *app) revokeRepoProxySecretGrant(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out, err := a.secretAdmin.RevokeProxySecretRepoGrant(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), r.PathValue("grant"))
 		if err != nil {
 			proxySecretError(w, err)
 			return

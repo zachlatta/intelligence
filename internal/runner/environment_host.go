@@ -47,17 +47,24 @@ func (m *Manager) loadEnvironment(ctx context.Context, r *run) error {
 	if err != nil || !ok {
 		return err
 	}
-	return m.setEnvironment(r, pin)
+	return m.setEnvironment(ctx, r, pin)
 }
 
 // setEnvironment records pin as the run's and hands it to its runner.
-func (m *Manager) setEnvironment(r *run, pin PinnedEnvironment) error {
-	if _, err := pin.Environment(); err != nil {
+func (m *Manager) setEnvironment(ctx context.Context, r *run, pin PinnedEnvironment) error {
+	env, err := pin.Environment()
+	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	r.st.Environment = &pin
-	err := m.save(r)
+	err = m.save(r)
+	if err == nil && env != nil && len(env.Secrets) > 0 {
+		// The token the container started with has no route to them.
+		if err = m.renewGateway(ctx, r); err != nil {
+			err = fmt.Errorf("the gateway token: %w", err)
+		}
+	}
 	r.mu.Unlock()
 	if err != nil {
 		return err
@@ -100,7 +107,10 @@ func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 	if ans.NoRoom != "" {
 		return 0, errors.New(NoServiceRoom + ans.NoRoom)
 	}
-	return m.startAllowance(r), m.setEnvironment(r, ans.PinnedEnvironment)
+	if err := m.setEnvironment(ctx, r, ans.PinnedEnvironment); err != nil {
+		return 0, err
+	}
+	return m.startAllowance(r), nil // of the environment just set
 }
 
 // startAllowance is how much longer a start may take for the run's environment.

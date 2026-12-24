@@ -518,10 +518,10 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	// the transaction has ruled out an expired or stale proposal, which keep their own outcome.
 	var verifyErr error
 	if action == "approve" {
-		var operation, input, host string
+		var operation, input, host, repo string
 		var wid *string
-		err := e.p.QueryRow(ctx, "SELECT operation,workflow_id::text,input,host FROM workflow_proposals WHERE id=$1 AND account_id=$2 AND status='pending'",
-			id, account).Scan(&operation, &wid, &input, &host)
+		err := e.p.QueryRow(ctx, "SELECT operation,workflow_id::text,input,host,repo FROM workflow_proposals WHERE id=$1 AND account_id=$2 AND status='pending'",
+			id, account).Scan(&operation, &wid, &input, &host, &repo)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -533,6 +533,7 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 				vt, verifyErr = e.verifiedTree(ctx, account, *wid, input, host)
 				ctx = withVerifiedTree(ctx, vt)
 			}
+			ctx = e.checkSetupRepository(ctx, account, *wid, input, repo)
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)

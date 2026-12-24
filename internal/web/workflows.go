@@ -139,6 +139,9 @@ func (a *app) createWorkflow(v viewer) http.HandlerFunc {
 			workflowError(w, err)
 			return
 		}
+		if a.cfg.SeedWorkflows {
+			a.wf.SeedRepositorySetupLogged(r.Context()) // an account's first workflow brings it
+		}
 		w.Header().Set("Location", "/workflows/"+id)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)

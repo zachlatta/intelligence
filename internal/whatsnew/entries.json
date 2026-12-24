@@ -1,5 +1,13 @@
 [
   {
+    "id": "set-up-a-repository",
+    "released": "2026-12-24",
+    "title": "Set up a repository by talking it through",
+    "summary": "Workflows (/workflows) has a new one, Set up a repository. Name a GitHub repository, or tell a bot to set it up, and talk on the run's page while it writes the environment its runs start with, proves it in an empty container and lands it after your sign-off. If the GitHub App cannot reach the repository, you get the link to add it before anything starts. A repository can now also ask for secrets by name: grant each one, for up to 7 days, under Repositories on Proxy secrets (/proxy-secrets).",
+    "media": "set-up-a-repository.png",
+    "mediaAlt": "Repositories on the Proxy secrets page of a local instance with throwaway data: github.com/example/demo asks for three secrets, each with its reason. One is granted until tomorrow, one can be granted with an end time and an approval, and one is not registered yet."
+  },
+  {
     "id": "devbox-max-at-once",
     "released": "2026-12-24",
     "title": "Choose how many devboxes may run at once",

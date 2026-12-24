@@ -197,3 +197,12 @@ func secretRequests(socket string) web.SecretRequests {
 	}
 	return secretbroker.NewClient(socket)
 }
+
+// githubAccess is the secret broker's client on socket, for whether the GitHub App reaches a
+// repository, or nil when it is unset.
+func githubAccess(socket string) web.GitHubAccess {
+	if socket == "" {
+		return nil
+	}
+	return secretbroker.NewClient(socket)
+}

@@ -353,6 +353,25 @@ type ProxySecretGrant struct {
 	ReviewDigest string     `json:"review_digest"`
 }
 
+// checkProxyGrantTerms is what every grant from the owner's path keeps to, whoever it is for: an
+// explicit end at most MaxProxySecretGrant away, an approval no weaker than per_run (or "", the
+// entry's) and a reviewed digest.
+func checkProxyGrantTerms(now time.Time, until *time.Time, approval, digest string) error {
+	switch {
+	case until == nil:
+		return &InputError{Msg: "expires_at: choose when the grant ends"}
+	case !until.After(now):
+		return &InputError{Msg: "expires_at: in the future"}
+	case until.Sub(now) > MaxProxySecretGrant:
+		return &InputError{Msg: "expires_at: at most 7 days from now; renew it after"}
+	case approval != "" && approval != "per_run" && approval != "per_use":
+		return &InputError{Msg: "approval: per_run or per_use (or empty: the secret's)"}
+	case len(digest) != 32:
+		return &InputError{Msg: "review_digest: review what the grant changes first"}
+	}
+	return nil
+}
+
 // GrantProxySecret grants the account's static entry catalog to its V2 workflow g.WorkflowID,
 // delivered only by proxy, until g.ExpiresAt, and returns the workflow's access as it then is.
 // In one transaction it locks the workflow, the entry and the entry's live grants, reads the row
@@ -371,16 +390,9 @@ func (a *Admin) GrantProxySecret(ctx context.Context, account int64, by, catalog
 		return WorkflowProxySecretAccess{}, ErrNotFound
 	case !isUUID(g.WorkflowID):
 		return WorkflowProxySecretAccess{}, &InputError{Msg: "workflow_id: the V2 workflow's id"}
-	case g.ExpiresAt == nil:
-		return WorkflowProxySecretAccess{}, &InputError{Msg: "expires_at: choose when the grant ends"}
-	case !g.ExpiresAt.After(now):
-		return WorkflowProxySecretAccess{}, &InputError{Msg: "expires_at: in the future"}
-	case g.ExpiresAt.Sub(now) > MaxProxySecretGrant:
-		return WorkflowProxySecretAccess{}, &InputError{Msg: "expires_at: at most 7 days from now; renew it after"}
-	case g.Approval != "" && g.Approval != "per_run" && g.Approval != "per_use":
-		return WorkflowProxySecretAccess{}, &InputError{Msg: "approval: per_run or per_use (or empty: the secret's)"}
-	case len(g.ReviewDigest) != 32:
-		return WorkflowProxySecretAccess{}, &InputError{Msg: "review_digest: review what the grant changes first"}
+	}
+	if err := checkProxyGrantTerms(now, g.ExpiresAt, g.Approval, g.ReviewDigest); err != nil {
+		return WorkflowProxySecretAccess{}, err
 	}
 	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
 		// The workflow, then the entry, then its live grants: what the review showed holds still

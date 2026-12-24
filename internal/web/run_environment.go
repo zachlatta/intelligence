@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -132,6 +133,7 @@ func (a *app) pinRunEnvironment(acct accounts.Account, host string) http.Handler
 			runCredentialError(w, err)
 			return
 		}
+		a.requestRepoSecrets(r.Context(), acct.ID, runID) // of the pinned file, whatever this container found
 		writeJSON(w, out)
 	}
 }
@@ -144,7 +146,45 @@ type runEnvironmentView struct {
 	Commit     string
 	Parts      []environmentPart
 	NotApplied []string
+	Secrets    []repositorySecret
+	SecretsURL string // where the owner grants them to the repository
 }
+
+// repositorySecret is one secret the run's environment asks for, and where it stands for the run
+// (run_repository_secrets). It never has a value.
+type repositorySecret struct {
+	Name, Why, State string
+	Requested        bool // the secret broker has the run's request
+}
+
+// Missing is whether the run gets nothing for it until the owner acts.
+func (s repositorySecret) Missing() bool { return s.State != "granted" }
+
+// Said is the state as the run's page shows it, on a badge.
+func (s repositorySecret) Said() string {
+	switch {
+	case s.State == "not_registered":
+		return "not registered yet"
+	case s.State != "granted":
+		return "not granted"
+	case !s.Requested:
+		return "granted, but this run did not get to ask for it"
+	}
+	return "granted"
+}
+
+// Missing are the environment's secrets that wait on the owner.
+func (v runEnvironmentView) Missing() []repositorySecret {
+	var out []repositorySecret
+	for _, s := range v.Secrets {
+		if s.Missing() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (v runEnvironmentView) MissingSecrets() int { return len(v.Missing()) }
 
 // readRunEnvironment is run's environment as the page's reader may see it; nil for a run with none.
 func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runEnvironmentView, error) {
@@ -194,6 +234,22 @@ func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runE
 	}
 	if e.Check != nil {
 		v.Parts = append(v.Parts, environmentPart{"Check", e.Check.Run, took[runner.PhaseCheck]})
+	}
+	repo := ""
+	secrets, err := p.Query(ctx, `SELECT name, why, state, requested, coalesce(repo, '') FROM run_repository_secrets WHERE run_id = $1::uuid ORDER BY position`, run)
+	if err != nil {
+		return nil, err
+	}
+	var s repositorySecret
+	if _, err := pgx.ForEachRow(secrets, []any{&s.Name, &s.Why, &s.State, &s.Requested, &repo}, func() error {
+		v.Secrets = append(v.Secrets, s)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	v.SecretsURL = "/proxy-secrets#repos"
+	if repo != "" {
+		v.SecretsURL = "/proxy-secrets?repo=" + url.QueryEscape(repo) + "#repos"
 	}
 	return v, nil
 }

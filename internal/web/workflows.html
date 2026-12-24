@@ -657,6 +657,7 @@
 <p class="meta" id="input-saved" role="status" hidden>Note saved. See <a href="#run-history">What happened</a> for delivery status.</p>
 {{if and .RunV2 (not .Embed)}}<section class="card run-access" id="run-access" aria-labelledby="run-access-heading" data-run-access="{{.Run.ID}}" data-run-title="{{.Run.Title}}" data-run-ended="{{if eq .Run.Status "succeeded" "failed" "canceled"}}true{{else}}false{{end}}">
   <div class="card-head"><h2 id="run-access-heading">Access</h2><span class="meta grow">PDW, proxy secrets and SSH this run needs</span></div>
+  {{with .Environment}}{{if .MissingSecrets}}<p class="banner note" id="run-missing-secrets">The repository asks for {{plural .MissingSecrets "secret"}} this run does not get: {{range $i, $s := .Missing}}{{if $i}}, {{end}}<b class="mono">{{$s.Name}}</b> ({{$s.Said}}){{end}}. <a href="{{.SecretsURL}}">Review and grant</a></p>{{end}}{{end}}
   <div class="card-body" id="run-access-body"><p class="meta">Loading this run's access…</p><noscript><p class="hint">This panel needs JavaScript.</p></noscript></div>
 </section>{{end}}
 </div>
@@ -667,6 +668,9 @@
   <p class="meta side-line" id="run-queue-priority">Queue priority: <b>{{.Run.QueuePriorityLabel}}</b> — {{.Run.QueuePriorityDetail}}.</p></div></section>
 {{with .Environment}}<section class="card side-card" id="run-environment"><div class="card-head"><h2>Environment</h2><span class="meta grow" title=".intelligence/environment.yaml at {{.Commit}}">declared at <span class="mono">{{short .Commit}}</span></span></div><div class="card-body">
   <ul class="env-parts">{{range .Parts}}<li><b>{{.Name}}</b><span class="env-what">{{.What}}</span>{{with .Took}}<span class="meta">{{.}}</span>{{end}}</li>{{end}}</ul>
+  {{if .Secrets}}<h3 class="env-secrets-h">Secrets the repository asks for</h3>
+  <ul class="env-secrets" id="run-repo-secrets">{{range .Secrets}}<li data-secret-state="{{.State}}"><b class="mono">{{.Name}}</b> <span class="badge{{if .Missing}} orange{{end}}">{{.Said}}</span><span class="env-why">{{.Why}}</span></li>{{end}}</ul>
+  {{if .MissingSecrets}}<p class="side-line">The run goes on without {{if eq .MissingSecrets 1}}the one that is not granted{{else}}the {{.MissingSecrets}} that are not granted{{end}}. <a href="{{.SecretsURL}}">Review and grant</a></p>{{else}}<p class="meta side-line"><a href="{{.SecretsURL}}">Repository secrets</a></p>{{end}}{{end}}
   {{with .NotApplied}}<p class="meta side-line">Not applied yet: {{join . ", "}}. Read and recorded; nothing acts on them.</p>{{end}}</div></section>{{end}}
 {{if .ActiveStandingInputs}}<section class="card side-card" id="run-standing-inputs"><div class="card-head"><h2>Standing inputs</h2><span class="badge">{{len .ActiveStandingInputs}}</span><span class="meta grow">active for this scope</span></div><div class="card-body"><ul class="standing-list">{{range .ActiveStandingInputs}}<li class="standing-item">
   <div><span class="badge">{{.ScopeLabel}}</span> <span class="meta">expires {{at .ExpiresAt "short"}}</span></div>

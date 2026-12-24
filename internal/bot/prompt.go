@@ -322,6 +322,11 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 	if bt.CommsWakesEnabled { // off, the default, leaves the prompt as it was before Channels
 		b.WriteString(channelsPrompt)
 	}
+	setUp := ""
+	if !bt.LegacyPrompt {
+		setUp = "- \"Set up <repo>\" means the \"Set up a repository\" workflow: launch it with `--repo github.com/<owner>/<name>` and answer with\n" +
+			"  the run's link, where the owner talks to it. If your session cannot launch it there, propose that run instead\n"
+	}
 	b.WriteString(`
 ## Workflow runs: your agent session
 
@@ -335,7 +340,7 @@ approved (yours alone, across turns); never ask for create.
 - A sign-off approves the change, not its base: never send a run back only to rebase. To land after another, approve
   with ` + "`--hold 'land after run <id> lands'`" + ` (or ` + "`\"land after run <id>'s watch ends\"`" + `, never a time)
 - ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
-- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
+` + setUp + `- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
 `)
 	if len(in.History) > 0 {
 		b.WriteString("\n## Recent conversation history\n\nThe thread's other messages, oldest first. They were answered already, " +

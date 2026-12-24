@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -701,48 +703,98 @@ func TestCreateWithoutAnEnvironment(t *testing.T) {
 	}
 }
 
-// A secret the file asks for leads to no grant, request or value: the start calls no route it does
-// not call without one, and only its name and reason are kept.
-func TestSecretsInTheFileAskForNothing(t *testing.T) {
+// A secret the file asks for adds only the gateway's secrets route to the run's own token, on the
+// first container and later ones, never to the setup's; its name reaches neither the setup nor the
+// checks, and the host asks no secret route of the server.
+func TestSecretsInTheFileOpenTheSecretsRoute(t *testing.T) {
 	t.Parallel()
-	calls := map[bool][]string{}
-	for _, with := range []bool{false, true} {
-		rig, eng := newServiceRig(t)
-		var mu sync.Mutex
-		client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+	for name, tc := range map[string]struct {
+		file string
+		want []string // the routes of each token the first start derived
+		last string   // those of the token a later container was left with
+	}{
+		"no secrets":            {"version: 1\nsetup: [env > setup.env]\n", []string{"ssh", "egress", "ssh"}, "ssh"},
+		"with a setup":          {"version: 1\nsetup: [env > setup.env]\nsecrets: [{name: maps-key, why: live maps}]\n", []string{"ssh", "ssh,secrets", "egress", "ssh,secrets"}, "ssh,secrets"},
+		"nothing but a secrets": {"version: 1\nsecrets: [{name: example/maps-key, why: live maps}]\n", []string{"ssh", "ssh,secrets"}, "ssh,secrets"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rig, eng := newServiceRig(t)
+			var mu sync.Mutex
+			var paths, routes []string
+			rig.cfg.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				paths = append(paths, r.URL.Path)
+				if strings.HasSuffix(r.URL.Path, "/gateway-tokens") {
+					b, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					r.Body = io.NopCloser(bytes.NewReader(b))
+					var in struct{ Routes []string }
+					if err := json.Unmarshal(b, &in); err != nil {
+						return nil, err
+					}
+					routes = append(routes, strings.Join(in.Routes, ","))
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+			rig.restart(t)
+			repo, _ := repoWith(t, map[string]string{EnvironmentFile: tc.file})
+			spec := envSpec(repo, 0)
+			spec.Routes = []string{"ssh"}
+			if _, err := rig.m.Create(t.Context(), spec); err != nil {
+				t.Fatal(err)
+			}
 			mu.Lock()
-			calls[with] = append(calls[with], r.URL.Path)
+			got := slices.Clone(routes)
 			mu.Unlock()
-			return http.DefaultTransport.RoundTrip(r)
-		})}
-		rig.cfg.Client = client
-		rig.restart(t)
-		file := "version: 1\nsetup: [env > setup.env]\n"
-		if with {
-			file += "secrets: [{name: maps-key, why: live maps}]\n"
-		}
-		repo, _ := repoWith(t, map[string]string{EnvironmentFile: file})
-		if _, err := rig.m.Create(t.Context(), envSpec(repo, 0)); err != nil {
-			t.Fatal(err)
-		}
-		b, err := os.ReadFile(rig.work("setup.env"))
-		if err != nil || strings.Contains(string(b), "maps") {
-			t.Fatalf("the setup's environment (%v):\n%s", err, b)
-		}
-		if v, _ := json.Marshal(rig.m.get(startRun).checkEnv()); strings.Contains(string(v), "maps") {
-			t.Fatalf("the checks' environment: %s", v)
-		}
-		if len(eng.events()) != 0 {
-			t.Fatalf("the engine was asked %v", eng.events())
-		}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("tokens for %v, want %v", got, tc.want)
+			}
+			if strings.Contains(tc.file, "setup") {
+				if b, err := os.ReadFile(rig.work("setup.env")); err != nil || strings.Contains(string(b), "maps") {
+					t.Fatalf("the setup's environment (%v):\n%s", err, b)
+				}
+			}
+			r := rig.m.get(startRun)
+			if v, _ := json.Marshal(r.checkEnv()); strings.Contains(string(v), "maps") {
+				t.Fatalf("the checks' environment: %s", v)
+			}
+			spec.Generation = 1
+			if _, err := rig.m.Create(t.Context(), spec); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if got := routes[len(routes)-1]; got != tc.last {
+				t.Fatalf("a later container's token is for %s, want %s", got, tc.last)
+			}
+			if len(eng.events()) != 0 && slices.ContainsFunc(eng.events(), func(e string) bool { return !strings.HasPrefix(e, "remove services") }) {
+				t.Fatalf("the engine was asked %v", eng.events())
+			}
+			for _, p := range paths {
+				if strings.Contains(p, "secret") || strings.Contains(p, "grant") {
+					t.Fatalf("asked %s", p)
+				}
+			}
+		})
 	}
-	if !slices.Equal(calls[true], calls[false]) {
-		t.Fatalf("a secrets entry changed the calls:\n%v\n%v", calls[true], calls[false])
+}
+
+// The environment a first container finds gives its start the time its setup may take.
+func TestTheEnvironmentFoundExtendsTheStart(t *testing.T) {
+	t.Parallel()
+	rig, _ := newServiceRig(t)
+	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup: {run: ['true'], timeout: 7m}\n"})
+	if _, err := rig.m.Create(t.Context(), envSpec(repo, 0)); err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range calls[true] {
-		if strings.Contains(p, "secret") || strings.Contains(p, "grant") {
-			t.Fatalf("asked %s", p)
-		}
+	r := rig.m.get(startRun)
+	r.st.Environment = nil // as it is when the runner has just found the file
+	if more, err := rig.m.pinFound(t.Context(), r); err != nil || more < 7*time.Minute {
+		t.Fatalf("the start gets %s more (%v), want the setup's 7m at least", more, err)
 	}
 }
 

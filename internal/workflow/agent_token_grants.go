@@ -251,6 +251,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 	if err != nil {
 		return refuse(err)
 	}
+	ctx = e.checkSetupRepository(ctx, t.Account, workflowID, input, repo)
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var out AgentTokenResult
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

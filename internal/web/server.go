@@ -153,6 +153,12 @@ type Config struct {
 	// admission: the secrets its workflow declares (its PDW access) are requested when the
 	// container's run credential is minted; nil requests none, so the broker grants none.
 	SecretRequests SecretRequests
+	// GitHubAccess is the secret broker's client (BROKER_SOCKET) for whether the account's GitHub
+	// App reaches a repository. Nil: no App is configured.
+	GitHubAccess GitHubAccess
+	// SeedWorkflows gives each account the workflows Intelligence comes with ("Set up a
+	// repository"), as the server starts and once an account has a workflow of its own.
+	SeedWorkflows bool
 	// EmbedSigningKey optionally overrides the HMAC-SHA256 key used to sign presigned MCP App
 	// embed tokens; when empty, a domain-separated key is derived from the server's database
 	// read-only password. EmbedTokenTTL sets how long presigned embed links stay valid (default 24h).
@@ -274,6 +280,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store.Now = cfg.Now
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
+	a.wf.RepositoryAccess = a.requireRepositoryAccess
 	a.wf.Version = cfg.Version
 	a.wf.Changes = changes
 	if cfg.VAPID != nil {
@@ -413,6 +420,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if workers {
 			go a.mail.Run(cfg.Context, interval)
 		}
+	}
+	if cfg.SeedWorkflows {
+		a.wf.SeedRepositorySetupLogged(cfg.Context)
 	}
 	mux := a.routes
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -586,6 +596,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.settingsRoutes(mux)
 	a.pdwSettingsRoutes(mux)
 	a.proxySecretRoutes(mux)
+	mux.HandleFunc("GET /api/repository-access", a.read(a.repositoryAccessRoute))
 	a.sshAccessRoutes(mux)
 	a.agentTokenRoutes(mux)
 	a.botRoutes(mux)

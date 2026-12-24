@@ -703,10 +703,10 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 	// Verify git tree before acquiring locks for run proposals without dependencies (same as DecideWithSecrets).
 	var verifyErr error
 	{
-		var operation, input, host string
+		var operation, input, host, repo string
 		var wid *string
-		err := e.p.QueryRow(ctx, `SELECT operation, workflow_id::text, input, host FROM workflow_proposals
-			WHERE id = $1 AND account_id = $2 AND status = 'pending'`, proposalID, t.Account).Scan(&operation, &wid, &input, &host)
+		err := e.p.QueryRow(ctx, `SELECT operation, workflow_id::text, input, host, repo FROM workflow_proposals
+			WHERE id = $1 AND account_id = $2 AND status = 'pending'`, proposalID, t.Account).Scan(&operation, &wid, &input, &host, &repo)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return refuse(err)
 		}
@@ -718,6 +718,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 				vt, verifyErr = e.verifiedTree(ctx, t.Account, *wid, input, host)
 				ctx = withVerifiedTree(ctx, vt)
 			}
+			ctx = e.checkSetupRepository(ctx, t.Account, *wid, input, repo)
 		}
 	}
 

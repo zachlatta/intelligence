@@ -1,5 +1,6 @@
 // Workflow visual/JSON editor page (/workflows/{id}).
 
+import { setLinkedText } from "./lib/linktext";
 import { mountPDWAccess, rereadPDWAccess } from "./lib/pdwaccess";
 
 interface ProjectRoute {
@@ -1499,7 +1500,7 @@ startForm?.addEventListener("submit", async (e) => {
     location.href = "/workflow-runs/" + ((await res.json()) as { id: string }).id;
   } catch (ex) {
     if (sErr) {
-      sErr.textContent = ex instanceof Error ? ex.message : String(ex);
+      setLinkedText(sErr, ex instanceof Error ? ex.message : String(ex));
       sErr.hidden = false;
     }
   } finally {

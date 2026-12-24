@@ -1,4 +1,23 @@
 (() => {
+  // internal/web/ts/lib/linktext.ts
+  var LINK = /https:\/\/github\.com\/[^\s<>"']*[^\s<>"'.,;:)]/g;
+  function setLinkedText(el, msg) {
+    const parts = [];
+    let at = 0;
+    for (const m of msg.matchAll(LINK)) {
+      parts.push(msg.slice(at, m.index));
+      const a = document.createElement("a");
+      a.href = m[0];
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = m[0];
+      parts.push(a);
+      at = m.index + m[0].length;
+    }
+    parts.push(msg.slice(at));
+    el.replaceChildren(...parts);
+  }
+
   // internal/web/ts/proposals.ts
   var mainEl = document.querySelector("main[data-proposal-id]");
   var proposalID = mainEl?.dataset.proposalId ?? "";
@@ -356,7 +375,7 @@
           location.reload();
         } catch (e) {
           if (errEl)
-            errEl.textContent = e instanceof Error ? e.message : String(e);
+            setLinkedText(errEl, e instanceof Error ? e.message : String(e));
           document.querySelectorAll("[data-action]").forEach((b) => {
             b.disabled = false;
           });

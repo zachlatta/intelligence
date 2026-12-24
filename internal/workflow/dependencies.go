@@ -313,6 +313,7 @@ func (e *Engine) StartRunWithSecrets(ctx context.Context, account int64, actorUs
 	if len(dependsOn) == 0 {
 		return e.startRunWithRepo(ctx, account, workflowID, input, host, repo, launch)
 	}
+	ctx = e.checkSetupRepository(ctx, account, workflowID, input, repo)
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

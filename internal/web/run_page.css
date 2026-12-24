@@ -59,6 +59,11 @@
 .env-parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
 .env-parts li { display: flex; align-items: baseline; gap: .5rem; min-width: 0; }
 .env-parts .env-what { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.env-secrets-h { margin: .8rem 0 .3rem; font-size: 13px; }
+.env-secrets { list-style: none; margin: 0 0 .5rem; padding: 0; display: flex; flex-direction: column; gap: .4rem; font-size: 13px; }
+.env-secrets li { overflow-wrap: anywhere; }
+.env-secrets .env-why { display: block; color: var(--muted); font-size: 12px; }
+.run-access > .banner { margin: .75rem 1rem 0; }
 .env-parts .meta { flex: none; margin: 0; font-variant-numeric: tabular-nums; }
 .run-side .side-line { margin: .5rem 0 0; font-size: 12px; }
 .run-side .side-line.missing { color: var(--orange); }

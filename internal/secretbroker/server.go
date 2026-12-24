@@ -289,6 +289,7 @@ type errorJSON struct {
 //	POST /v1/proxy    ProxyRequest → a proxy lease, with its rule, for the gateway
 //	POST /v1/github/credential GitHubCredentialRequest → a read token, for a container (agent.sock)
 //	POST /v1/github/proxy      GitHubProxyRequest → a read or land token, for the gateway's /git/ route
+//	POST /v1/github/access     {account_id, repo} → whether the App reaches repo; mints nothing
 //	POST /v1/pdw      PDWRequest → the run's PDW child token, for the gateway's /pdw/ route
 //	POST /v1/ssh      SSHRequest → one SSH session's key and certificate, for the gateway's /ssh/ route
 //
@@ -346,6 +347,18 @@ func Handler(b *Broker, version string) http.Handler {
 		}
 		t, err := b.GitHubProxy(r.Context(), in)
 		writeGitHubToken(w, t, err)
+	})
+	mux.HandleFunc("POST /v1/github/access", func(w http.ResponseWriter, r *http.Request) {
+		var in githubAccessJSON
+		if !decodeBody(w, r, &in) {
+			return
+		}
+		out, err := b.GitHubAccess(r.Context(), in.AccountID, in.Repo)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("POST /v1/pdw", func(w http.ResponseWriter, r *http.Request) {
 		var in PDWRequest

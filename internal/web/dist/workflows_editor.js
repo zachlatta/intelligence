@@ -1,4 +1,23 @@
 (() => {
+  // internal/web/ts/lib/linktext.ts
+  var LINK = /https:\/\/github\.com\/[^\s<>"']*[^\s<>"'.,;:)]/g;
+  function setLinkedText(el, msg) {
+    const parts = [];
+    let at = 0;
+    for (const m of msg.matchAll(LINK)) {
+      parts.push(msg.slice(at, m.index));
+      const a = document.createElement("a");
+      a.href = m[0];
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = m[0];
+      parts.push(a);
+      at = m.index + m[0].length;
+    }
+    parts.push(msg.slice(at));
+    el.replaceChildren(...parts);
+  }
+
   // internal/web/ts/lib/offline_clear.ts
   var SHELL_CACHE = "intelligence-shell-v1";
   var CACHE_PREFIX = "bots-next:cache:";
@@ -1634,7 +1653,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
       location.href = "/workflow-runs/" + (await res.json()).id;
     } catch (ex) {
       if (sErr) {
-        sErr.textContent = ex instanceof Error ? ex.message : String(ex);
+        setLinkedText(sErr, ex instanceof Error ? ex.message : String(ex));
         sErr.hidden = false;
       }
     } finally {

@@ -753,7 +753,7 @@ func serve(ctx context.Context) error {
 			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,
 			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
 			RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket),
-			SecretRequests: secretRequests(c.BrokerSocket)}),
+			SecretRequests: secretRequests(c.BrokerSocket), GitHubAccess: githubAccess(c.BrokerSocket), SeedWorkflows: true}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))

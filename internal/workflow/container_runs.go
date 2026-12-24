@@ -95,6 +95,13 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 			return "", err
 		}
 	}
+	setup, err := isRepositorySetup(ctx, tx, account, workflowID)
+	if err != nil {
+		return "", err
+	}
+	if setup && explicitRepo == "" {
+		explicitRepo = repositoryIn(input)
+	}
 	// The repository's one identity (v2repo.go): the URL the container clones, and repo_url,
 	// what the secret broker authorizes the container's git credential against.
 	repo, selected := "", false
@@ -127,6 +134,11 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 			return "", err
 		}
 		repo, selected = route.Directory, true
+	}
+	if setup {
+		if err := e.allowSetupRun(ctx, account, repo); err != nil {
+			return "", err
+		}
 	}
 	// A provider the deployment disables is refused now, as V1 refuses to start it: the run's
 	// container could not call it.

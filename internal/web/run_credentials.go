@@ -7,12 +7,14 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/runtimeimage"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -205,6 +207,7 @@ func (a *app) mintRunCredential(acct accounts.Account, host string) http.Handler
 			return
 		}
 		a.requestRunSecrets(r.Context(), acct.ID, owner.RunID)
+		a.requestRepoSecrets(r.Context(), acct.ID, owner.RunID)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
 			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
@@ -260,6 +263,43 @@ func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) 
 	for _, n := range d.Secrets {
 		reqs = append(reqs, secretbroker.Requested{Name: n, Source: "workflow", Delivery: "proxy", Why: "The workflow declares it in secrets."})
 	}
+	a.evaluateRunSecrets(ctx, account, run, reqs)
+}
+
+// maxRequestWhy is the longest reason the secret broker takes with a request, in bytes.
+const maxRequestWhy = 500
+
+// requestRepoSecrets asks the secret broker for what the environment.yaml the run pinned lists
+// under secrets (source repo, by proxy only), when it pins one and whenever a later container of it
+// is admitted. A repository's file only asks: it registers and grants nothing, and as in
+// requestRunSecrets, whatever comes of it, the run starts.
+func (a *app) requestRepoSecrets(ctx context.Context, account int64, run string) {
+	if a.cfg.SecretRequests == nil {
+		return
+	}
+	var raw []byte
+	err := a.cfg.DB.QueryRow(ctx, `SELECT definition FROM run_environments WHERE run_id = $1::uuid AND account_id = $2 AND found`, run, account).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	var env runner.Environment
+	if err == nil {
+		err = json.Unmarshal(raw, &env)
+	}
+	if err != nil {
+		log.Printf("run %s: reading the secrets its repository asks for: %v (the run has none of them)", run, err)
+		return
+	}
+	var reqs []secretbroker.Requested
+	for _, s := range env.Secrets {
+		reqs = append(reqs, secretbroker.Requested{Name: s.Name, Source: "repo", Delivery: "proxy",
+			Why: strings.ToValidUTF8(s.Why[:min(len(s.Why), maxRequestWhy)], "")})
+	}
+	a.evaluateRunSecrets(ctx, account, run, reqs)
+}
+
+// evaluateRunSecrets sends reqs to the secret broker and logs each one's name and status.
+func (a *app) evaluateRunSecrets(ctx context.Context, account int64, run string, reqs []secretbroker.Requested) {
 	if len(reqs) == 0 {
 		return
 	}

@@ -912,11 +912,26 @@ func (r *run) hasCheckout() bool {
 	return isCheckout(filepath.Join(r.dir, "work", name))
 }
 
+// secretsRoute is the gateway route to every proxy secret granted to the run
+// (gatewayauth.RouteSecrets).
+const secretsRoute = "secrets"
+
+// routes are the gateway routes of the run's own token: its workflow's, and the secrets route when
+// its repository's environment asks for secrets. The route opens nothing by itself: the secret
+// broker delivers only what the run asked for and the owner granted.
+func (r *run) routes() []string {
+	e := r.environment()
+	if e == nil || len(e.Secrets) == 0 || slices.Contains(r.st.Routes, secretsRoute) {
+		return r.st.Routes
+	}
+	return append(slices.Clone(r.st.Routes), secretsRoute)
+}
+
 // renewGateway derives a new gateway token from the run's credential and writes it to io: the
 // run's own, or the setup's while the container is isolated.
 func (m *Manager) renewGateway(ctx context.Context, r *run) error {
 	derive := func() (GatewayToken, error) {
-		return m.api.deriveGateway(ctx, r.st.Root, r.st.Container, r.st.Providers, r.st.Routes, r.st.CapTokens)
+		return m.api.deriveGateway(ctx, r.st.Root, r.st.Container, r.st.Providers, r.routes(), r.st.CapTokens)
 	}
 	if r.st.Isolated {
 		derive = func() (GatewayToken, error) {

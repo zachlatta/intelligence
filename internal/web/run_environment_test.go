@@ -152,10 +152,11 @@ func TestV2RunStartsWithItsEnvironment(t *testing.T) {
 		FROM run_environments e JOIN run_placements p USING (run_id) WHERE run_id = $1`, run).Scan(&source, &notApplied, &mem, &booked, &own); err != nil {
 		t.Fatal(err)
 	}
-	if source != file || notApplied != "packages,secrets" || mem != 1<<30 || booked != 1<<30 || own != 4<<30 {
+	if source != file || notApplied != "packages" || mem != 1<<30 || booked != 1<<30 || own != 4<<30 {
 		t.Fatalf("recorded %q %s, %d, booked %d beside %d", source, notApplied, mem, booked, own)
 	}
-	// Nothing was asked for or granted for the file's secret, and it has no value anywhere.
+	// With no secret broker the run starts all the same; nothing was asked for or granted for the
+	// file's secret, and it has no value anywhere.
 	for _, table := range []string{"secret_catalog", "secret_grants", "secret_requests", "secret_approvals", "secret_events", "secret_policy_events",
 		"workflow_run_secrets", "workflow_run_secret_fetches", "commands", "workflow_run_events"} {
 		if n := countRows(t, g.d, `SELECT count(*) FROM `+table+` x WHERE x::text LIKE '%maps-key%'`); n != 0 {
@@ -163,7 +164,7 @@ func TestV2RunStartsWithItsEnvironment(t *testing.T) {
 		}
 	}
 	page := call(t, g.h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String()
-	for _, want := range []string{`id="run-environment"`, "service, up to 1024 MB", "test -s ready.txt", "Not applied yet: packages, secrets"} {
+	for _, want := range []string{`id="run-environment"`, "service, up to 1024 MB", "test -s ready.txt", "Not applied yet: packages.", `data-secret-state="not_registered"`, "maps-key", "the live map tests", `href="/proxy-secrets#repos"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the run's page lacks %q", want)
 		}

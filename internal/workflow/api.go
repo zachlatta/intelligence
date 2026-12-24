@@ -420,6 +420,7 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 	if err != nil {
 		return APIRunResult{}, err
 	}
+	ctx = e.checkSetupRepository(ctx, account, workflowID, req.Input, "")
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var out APIRunResult
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

@@ -281,7 +281,7 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_schedule_firings.schedule_revision` the one a slot fired;
   `workflow_schedule_end_requests` has every V2 run's request to end its schedule, granted or
   refused. Workflow schedules, below.
-- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
+- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below; `builtin`: `repository_setup` for the built-in Set up a repository workflow, else empty), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
   for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
   `idempotency_hash` for API-triggered runs) and
@@ -752,7 +752,8 @@ Policy is `requested ∩ granted`:
   mints its container's run credential: the PDW access its workflow declares (`"pdw"`, V2 workflow
   runs, below), under the account's pdw catalog entry, and each proxy secret it declares
   (`"secrets": ["acme/STRIPE_KEY", ...]`, at most 20, V2 only), by name with delivery `proxy`, all
-  with source `workflow`. A broker that is
+  with source `workflow`; and each secret the run's pinned `.intelligence/environment.yaml` lists
+  (Repository secrets, below), with source `repo`. A broker that is
   down or unset (`BROKER_SOCKET`) leaves the run without it, and the server logs why; the mint goes
   on. Each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
   `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
@@ -862,6 +863,39 @@ route is deployed answers 503 (or 404) until they are.
 `TestOwnerProxySecretAllowAndDeny` (gateway) runs it end to end with a synthetic item and a fake
 upstream: refused before the grant and the run's approval, allowed within the rule with the value
 masked, refused for another method, path or workflow and after the exact revocation.
+
+**Repository secrets** (`/proxy-secrets#repos`; `internal/secretbroker/repo_proxy_secret.go`). A
+repository asks for a secret by name, with a reason, under `secrets` in its
+`.intelligence/environment.yaml` (Repository environments, below). The file only asks: it registers
+no catalog entry, grants nothing and has no key for a value.
+
+- **The request.** When a V2 run pins the file, and whenever a later container of the run is
+  admitted, the server sends each entry of the pinned file to the broker (`source` `repo`, `delivery`
+  `proxy`, and its `why`, cut at 500 bytes). It never fails the start: with a broker that is unset
+  or down, or a secret that is ungranted or not in the catalog, the run goes on without it, and the
+  server logs names and statuses only. A name the workflow declares too keeps the workflow's request.
+- **Where it stands.** The run's page names each secret the file asks for and links to the page
+  where it is granted when the run does not get it. In SQL: `run_repository_secrets` (one run's:
+  `not_registered`, `ungranted` or `granted`, and `requested`), `repository_secret_requests` (each
+  repository's: `why`, `declared` by the file its newest run pinned, and `catalog_status`
+  `eligible`, `ineligible` or `not_registered`) and `proxy_secret_repo_access` (each static entry
+  with each repository the account's V2 runs worked in: its own grant and `state`, `other_grants`
+  and `review_digest`).
+- **Granting it.** `/proxy-secrets?repo=github.com/<owner>/<repo>#repos` opens on one repository.
+  `POST /api/proxy-secrets/{id}/repo-grants` `{"repo", "expires_at", "approval", "review_digest"}`
+  → 200 with its `proxy_secret_repo_access` row, and `DELETE
+  /api/proxy-secrets/{id}/repo-grants/{grant}`, from a signed-in browser session only, under the
+  rules of a workflow's grant above: an eligible entry, delivered by `proxy` only, an expiry at most
+  7 days away, `per_run` or `per_use`, 409 on a stale review, and each audited (`audit_events`,
+  `proxy_secret.grant` and `proxy_secret.revoke`). What is written is a `secret_grants` row with
+  `principal_kind` `repo` and `principal` `github.com/<owner>/<repo>`. A grant with no expiry or
+  another delivery, or one under the repository's other names (its last element or clone URL),
+  which the broker might pick instead, is 409 until revoked; the same `DELETE` ends it.
+- **What it reaches.** Every V2 run that works in the repository and asks for the secret, whichever
+  workflow started it; a workflow's own grant still decides for that workflow's runs. A run whose
+  pinned file lists secrets has the gateway's `secrets` route on its token, so its agents call
+  `$INTELLIGENCE_SECRETS_URL/<name>/<path>`; the broker still delivers only what was asked for and
+  granted. The setup and check run before any login or secret is there, so they must pass without.
 
 **Read-only PDW for a workflow** (`internal/secretbroker/workflow_pdw.go`). The owner of a V2
 workflow gives it read-only PDW until a time they choose from its editor (Trigger, PDW access),
@@ -1079,6 +1113,17 @@ one repository and to a profile's least permissions, never `workflows`, `adminis
   `github_app` named after the repository (`github.com/acme/lib`; no vault item or proxy rule;
   approval `none` or `per_run`) that the run requested and was granted, like any catalog entry.
   Anything else is refused with the reason: `<repo> is not granted to this run`.
+- **Access check** (`internal/secretbroker/github_access.go`). `POST /v1/github/access {account_id,
+  repo}` says whether the App reaches a repository, without a run: `{"repo", "status", "reason",
+  "settings_url"}`, `status` `allowed`, `denied` (not installed on the owner, an installation that
+  leaves the repository out, a suspended one, or no permission to read contents) or `unconfigured`
+  (no App id, no key for the account, or one GitHub does not take). It asks GitHub with the App's
+  JWT only, mints no token and records nothing; `settings_url` is GitHub's page for that
+  installation, or for installing the App. The server answers it to a signed-in session at `GET
+  /api/repository-access?repo=github.com/<owner>/<repo>` (Check GitHub access, on
+  `/proxy-secrets#repos`), 502 when GitHub or the broker did not answer, and asks it before a Set up
+  a repository run starts (Repository environments, below). A broker from before this route answers
+  404, which reads as unanswered: deploy the broker with the server.
 - **Two routes on the broker's socket.** `POST /v1/github/credential {run_token, host,
   container_id, repo}` gives a container a `read` token (delivery `credential_helper`); it takes no
   other profile, so a write token never reaches a container. `POST /v1/github/proxy
@@ -2250,12 +2295,13 @@ setup: # from the top of the checkout, in order; or just the list
 
 check: make smoke # one command that proves it works; or {run: ..., timeout: 5m}
 
+secrets: # asked for by name and reason, never a value; the owner grants each to the repository
+  - {name: example/maps-key, why: the map tests call the live service}
+
 # Read, checked and recorded, but not applied yet:
 packages: [libpq-dev] # Debian or Ubuntu packages the work needs
 inputs: [uv.lock, package-lock.json] # files whose change makes the setup's result out of date
 resources: {cpus: 4, memoryMB: 8192, diskGB: 40}
-secrets:
-  - {name: maps-key, why: the map tests call the live service}
 ```
 
 - **How it is written.** The part of YAML above and no more: mappings, lists, `{…}` and `[…]` on one
@@ -2273,8 +2319,9 @@ secrets:
   `PDW_CLIENT_NAME`, `PDW_NO_AUTO_UPDATE`), and names that start with `INTELLIGENCE_`, `GIT_`, `LD_`,
   `DOCKER_`, `ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`, `GEMINI_` or `PASEO_`.
 - **`.agents/setup`.** With no `setup` key, an executable `.agents/setup` in the checkout is the setup.
-- **`secrets`** are a name and a reason. There is no key for a value; a run asks for nothing, is
-  granted nothing and is given nothing because of them.
+- **`secrets`** are a name in the secret catalog and a reason. There is no key for a value. Each run
+  asks the secret broker for them, and gets one only where the owner granted it (Secret broker,
+  Repository secrets).
 
 **Which version counts.** The file on origin's base branch when the run first clones, and for a run
 in progress no other. The runner clones with a git configuration of its own, before anything reads the
@@ -2311,10 +2358,36 @@ its output (and a service's own), credentials redacted; it is not retried as a p
 **A bad file on the base branch** stops every new V2 run of the repository from starting, so no V2 run
 can fix it. Fix or remove the file with a V1 run or a direct commit to the base branch, then retry the
 failed runs: a retry is a new run and reads the file as it is then (the failed one keeps the one it
-pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always
-starts from the repository's default branch, so a file is first tried for real by the first run after
-it lands. Until then, `intelligence environment check` and the services, setup and check run by hand
-are what there is.
+pinned). The run's error says so too. A V2 run always starts from the repository's default branch.
+
+**Set up a repository.** The built-in V2 workflow of that name (`internal/workflow/repository_setup.go`)
+is a conversation with Zach, on its run's page, that ends with a repository's `environment.yaml`
+landed: it reads the repository, writes the file (and `.intelligence/gates.yaml` where it helps),
+checks it with `intelligence environment check`, commits it and proves that commit in an empty
+container with `intelligence environment try` (exit 0 passed, 1 failed, 3 could not be tried now, so
+try again), asks Zach for what only they can give, has a fresh agent review it, stops for their
+sign-off, and lands through the land service.
+
+- **Starting one.** Name the repository: `repo` (`--repo github.com/<owner>/<repo>`), or in the task
+  (`Set up github.com/example/demo` in the composer on Workflows). A start that names none, or
+  several, is refused.
+- **Asking a bot.** Tell a bot "set up `<repo>`": it starts this workflow for that repository with
+  `intelligence bot runs launch --workflow <id> --repo github.com/<owner>/<repo> --input ...` and
+  answers with the run's link, where the conversation is. If its agent session cannot launch the
+  workflow there, it proposes the run instead (`intelligence workflow propose`), and approving the
+  proposal starts it. The bot prompt says so (`internal/bot/prompt.go`).
+- **Access first.** Before a run is made, from the page, a bot, an approved proposal, a retry or a
+  schedule, the server asks whether the GitHub App reaches the repository (GitHub App engine, Access
+  check). If it does not, or there is no App, no run starts and the answer says what is missing,
+  with the link to the App's installation settings, where the repository is added.
+- **Secrets.** One the repository always needs goes in `environment.yaml` with a `why`, and the run
+  asks Zach to grant it with the link to `/proxy-secrets?repo=...#repos`. A value needed only for
+  that conversation is asked for in a private box (`ask --secret`, Temporary secrets).
+- **Where it comes from.** While V2 runs are on, each account with a workflow of its own gets it when
+  the server starts, or with its first workflow (`SeedRepositorySetup`; `workflows.builtin` is
+  `repository_setup`). It is an ordinary workflow after that: edit, rename or delete it. A deleted
+  one is not made again, a later release does not change one already made, and the access check
+  holds for a renamed one and for its model variants.
 
 ```sql
 -- how long each part of a run's start took
@@ -8568,6 +8641,13 @@ origin (another site's request is refused with 403), and those with a body must 
   and metadata, grant it to one V2 workflow for up to 7 days bound to the reviewed
   `proxy_secret_workflow_access` row, and revoke that exact grant (Secret broker (V2), Proxy
   secrets from the account page). Requires a same-origin browser session.
+- `POST /api/proxy-secrets/{id}/repo-grants` with `{"repo", "expires_at", "approval",
+  "review_digest"}` and `DELETE /api/proxy-secrets/{id}/repo-grants/{grant}`: the same for one GitHub
+  repository, bound to its `proxy_secret_repo_access` row (Secret broker (V2), Repository secrets).
+  Requires a same-origin browser session.
+- `GET /api/repository-access?repo=github.com/<owner>/<repo>`: whether the account's GitHub App
+  reaches the repository, as `{"repo", "status", "reason", "settings_url"}` (GitHub App engine,
+  Access check). It asks GitHub and changes nothing. Requires a signed-in session.
 - Scoped workflow API-key routes (all require `Authorization: Bearer iwfk_...`; browser cookies,
   host keys and MCP tokens are not accepted, and workflow API keys are never accepted on `/api/sql`
   or any other route. All errors are JSON; text fields are capped at 1 MiB and bodies at 16 MiB):
