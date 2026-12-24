@@ -2,7 +2,7 @@
 // screen, the whole screen on a phone.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { querySQLRows } from "../api/client";
+import { NetworkError, querySQLRows } from "../api/client";
 import type { BotRosterRow } from "../api/types.gen";
 import { matchesRosterFilter } from "../bots/logic";
 import { Engine } from "./engine";
@@ -13,6 +13,8 @@ import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngi
 import { Views } from "./views";
 
 const SEARCH_DEBOUNCE_MS = 60;
+/** A search whose connection was lost is asked for once more after this: a phone that changes networks drops it. */
+const SEARCH_AGAIN_MS = 500;
 const SEARCH_PAGE_SIZE = 50;
 const SEARCH_QUERY_KEY = "bots-next:search-query";
 const SEARCH_SCROLL_KEY = "bots-next:search-scroll";
@@ -176,7 +178,7 @@ function useMessageSearch(query: string, offline: boolean): { hits: MessageHit[]
     const ctrl = new AbortController();
     setSearching(true);
     setError("");
-    const timer = setTimeout(() => {
+    const ask = (again: boolean): void => {
       const sql = messageSearchQuery(query, SEARCH_PAGE_SIZE + 1, 0);
       if (!sql) return;
       querySQLRows(sql, { redirectOnUnauthorized: true, signal: ctrl.signal }).then(
@@ -188,8 +190,12 @@ function useMessageSearch(query: string, offline: boolean): { hits: MessageHit[]
           setSearchedQuery(query);
           setSearching(false);
         },
-        () => {
+        (err) => {
           if (seq !== seqRef.current || ctrl.signal.aborted) return;
+          if (again && err instanceof NetworkError) {
+            timer = setTimeout(() => ask(false), SEARCH_AGAIN_MS);
+            return;
+          }
           setHits([]);
           setHasMore(false);
           setSearchedQuery(query);
@@ -197,7 +203,8 @@ function useMessageSearch(query: string, offline: boolean): { hits: MessageHit[]
           setError("Search did not work. Try again.");
         },
       );
-    }, SEARCH_DEBOUNCE_MS);
+    };
+    let timer = setTimeout(() => ask(true), SEARCH_DEBOUNCE_MS);
     return () => {
       clearTimeout(timer);
       ctrl.abort();

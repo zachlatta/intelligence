@@ -6055,7 +6055,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   scrolls, what is unread below it stays unread, and **Latest** goes back to the live end. The chat goes
   where the reader last tapped (a result, a link or **Latest**), however late an earlier answer comes. A
   message that takes a while says that it is loading, and one that did not come says so, with **Retry**
-  (`AppState.jump`). A jump cut off by a change of network is asked for once more by itself. Offline, only
+  (`AppState.jump`). A search or a jump cut off by a change of network is asked for once more by itself. Offline, only
   bots are searched. The list stays live while a chat is open. Above it is **Needs you** (below). The page switcher is a round
   button in the roster's corner, and the
   What's New note stays off the Bots pages (`data-quiet-whatsnew`; the switcher keeps its dot).

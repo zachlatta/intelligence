@@ -3333,13 +3333,14 @@ def jumps(browser):
         latest = app.chat.locator("[data-to-end]")
         end = app.row(re.compile(r"Row 600\b"))
         held, holds = [], ""  # what waits for answer(), and which requests do
-        drops = ""  # which requests are dropped
+        gone, drops, once = [], "", False  # what was dropped, which requests are, and whether only the first
 
         def gate(route):
             what = route.request.url + (route.request.post_data or "")
             if holds and re.search(holds, what):
                 held.append(route)
-            elif drops and re.search(drops, what):
+            elif drops and re.search(drops, what) and not (once and gone):
+                gone.append(what)
                 route.abort("connectionreset")
             else:
                 route.continue_()
@@ -3414,6 +3415,13 @@ def jumps(browser):
         answer()
         shows(app.row("cedar"))
 
+        # a search whose connection is lost, as when a phone changes networks, is asked for again
+        once = True
+        gone.clear()
+        drops = "search_bot_messages"
+        tap("birch")
+        check(len(gone) == 1, f"{label}: {len(gone)} searches were lost")
+        expect(app.row("birch")).to_be_in_viewport()
         app.done()
 
 
