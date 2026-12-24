@@ -74,6 +74,18 @@ func recordInterruption(ctx context.Context, tx pgx.Tx, host, agentID string, e 
 	if err != nil {
 		return err
 	}
+	stale := false
+	if e.Provider == "antigravity" {
+		// kept for the history, but closed at once: no one has a login to fix
+		if stale, _, err = BrokerLease(ctx, tx, host, e.Provider, login, at); err != nil {
+			return err
+		}
+		if stale {
+			if err := closeForBroker(ctx, tx, incident, at); err != nil {
+				return err
+			}
+		}
+	}
 	var run *string
 	err = tx.QueryRow(ctx, `WITH RECURSIVE up AS (
 		SELECT id, parent_id, workspace_id FROM agents WHERE host = $1 AND id = $2
@@ -103,9 +115,76 @@ func recordInterruption(ctx context.Context, tx pgx.Tx, host, agentID string, e 
 	}
 	text := fmt.Sprintf("Interrupted: %s could not run its turn: %s (%s on %s). Intelligence resumes it once a working login is active.",
 		who, reason.Summary, on, host)
+	if stale {
+		text = fmt.Sprintf("Interrupted: %s could not run its turn: it held an old token of %s on %s, though the login itself works. Intelligence reloads it and has it carry on.",
+			who, on, host)
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text)
 		SELECT id, account_id, $2, 'interrupted', step, $3 FROM workflow_runs WHERE id = $1`, *run, at, text)
 	return err
+}
+
+// leaseSyncRecent is how long after its last sync a host still counts as taking a lease. It syncs
+// every minute (hostclient.LeaseSync), so this allows a few missed ones, as in a server restart.
+const leaseSyncRecent = 5 * time.Minute
+
+// BrokerLease says whether host takes provider's login (empty for any) from the subscription broker and
+// the broker's own copy of it works at now, by the same test login_alerts has for a broken broker
+// login. Then a failure on host is about the copy there, not the login. A lease the host has not
+// synced within leaseSyncRecent does not count: a host never syncing it uses a login of its own, and
+// one whose sync stopped gets no newer token, so there the login is someone's to look at. heldUntil
+// is when the newest token the host has taken ends.
+func BrokerLease(ctx context.Context, tx pgx.Tx, host, provider, login string, now time.Time) (works bool, heldUntil time.Time, err error) {
+	var until *time.Time
+	err = tx.QueryRow(ctx, `SELECT count(*) > 0, max(d.synced_access_expires_at)
+		FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
+		WHERE d.host = $1 AND d.provider = $2 AND ($3 = '' OR lower(d.login) = lower($3)) AND d.revoked_at IS NULL AND d.expires_at > $4
+		AND d.last_synced_at >= $5
+		AND l.enabled AND l.status <> 'needs_enroll' AND l.access_expires_at > $4`, host, provider, login, now, now.Add(-leaseSyncRecent)).Scan(&works, &until)
+	if until != nil {
+		heldUntil = *until
+	}
+	return works, heldUntil, err
+}
+
+func closeForBroker(ctx context.Context, tx pgx.Tx, incident int64, at time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE login_incidents SET resolved_at = greatest($2, last_seen_at), resolved_by = 'broker',
+		resolved_note = 'the broker''s login works: only the host''s copy of its token was old'
+		WHERE id = $1 AND resolved_at IS NULL`, incident, at)
+	return err
+}
+
+// CloseBrokerIncidents closes the open Antigravity incidents whose login the broker serves again, by
+// BrokerLease: it was broken there, or the host's sync had stopped, when they opened, and no reading
+// or person need say it is fixed.
+func CloseBrokerIncidents(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT id, host, provider, login FROM login_incidents
+		WHERE provider = 'antigravity' AND resolved_at IS NULL ORDER BY id FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		return err
+	}
+	type incident struct {
+		id                    int64
+		host, provider, login string
+	}
+	open, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (i incident, err error) {
+		return i, r.Scan(&i.id, &i.host, &i.provider, &i.login)
+	})
+	if err != nil {
+		return err
+	}
+	for _, i := range open {
+		works, _, err := BrokerLease(ctx, tx, i.host, i.provider, i.login, now)
+		if err != nil {
+			return err
+		}
+		if works {
+			if err := closeForBroker(ctx, tx, i.id, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // openIncident marks the host's login broken as of at, or extends the incident already open. A

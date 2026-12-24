@@ -6922,7 +6922,8 @@ stopped once a working login is active, and asks for the fix.
   (`usage_active`); `login_incidents` keeps one open row per host, provider and login (`''` when
   unknown). It closes by itself when a meter reading of that login taken after it opened works
   again (`resolved_by = 'reading'`), when the host's agents move to the gateway for its provider
-  (`resolved_by = 'gateway'`, Direct clients through the gateway, Meters), or when someone marks it
+  (`resolved_by = 'gateway'`, Direct clients through the gateway, Meters), when the subscription broker
+  serves it (`resolved_by = 'broker'`, Antigravity below), or when someone marks it
   fixed. A model group member on a
   broken login is not suggested (`model_group_candidates.reason = 'Login broken'`), so new launches
   avoid it.
@@ -6944,6 +6945,14 @@ stopped once a working login is active, and asks for the fix.
 - **Antigravity.** agy's “[System Error] Antigravity authentication failed” is recorded like a
   Claude failure, but each resume also waits 2, 5 or 15 minutes from the failure (on a host that
   does not read its agy login, the waits alone), as a running agy cannot renew a broker-leased token.
+  When the host leases the login from the broker, synced it in the last 5 minutes (it does so every
+  minute) and the broker's own copy works (enabled, not waiting to be enrolled, its access token
+  live), only the host's copy or the agent's memory of the token is old, which no sign-in or Mark fixed mends. So the incident is closed as it is recorded
+  (`resolved_by = 'broker'`: in the history, never an alert), and as soon as the host has synced a
+  token with 6 minutes left the agent is reloaded and resumed, the first time without waiting; a
+  sub-agent is reloaded too, beside the message to its parent. If the broker's login is the broken
+  one, or the host never synced the lease (it uses a login of its own) or stopped syncing it, the
+  alerts and waits are as before, and once the host syncs a working one they close by themselves.
 - **Runs.** An interruption of a run's orchestrator, of one of its descendants or of an agent in
   its workspace adds an `interrupted` event to the run, and each recovery a `login_recovery` event,
   both in What happened. While an agent of the run's tree waits for a working login, the stall

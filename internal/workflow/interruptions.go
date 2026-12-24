@@ -30,6 +30,10 @@ const (
 // landing on the same failure, and after recoveryLimit tries the agent is left for someone.
 var antigravityBackoff = [recoveryLimit]time.Duration{2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
 
+// agyTokenMargin is how much of its life a token must have left to be worth reloading an agent for:
+// agy takes one for ended from 5 minutes before it does.
+const agyTokenMargin = 6 * time.Minute
+
 type interruption struct {
 	Host, Agent, Provider, Model, Title, Message, Reason string
 	Seq                                                  int
@@ -44,6 +48,9 @@ type interruption struct {
 // to resume or replace it. Each interruption is acted on once, under its row lock, so several
 // servers can run this; every decision is recorded on the row and on the run.
 func (e *Engine) RecoverInterruptions(ctx context.Context) error {
+	if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return fleet.CloseBrokerIncidents(ctx, tx, e.Now()) }); err != nil {
+		return fmt.Errorf("incidents the broker ended: %w", err)
+	}
 	// An interruption of a V2 container run's agent is not a Paseo agent's to resume.
 	rows, err := e.p.Query(ctx, `SELECT host, agent_id, seq FROM agent_interruptions x WHERE status = 'waiting'
 		AND NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = x.run_id AND r.runtime <> 'paseo')
@@ -133,6 +140,18 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 	if err != nil || !healthy {
 		return err
 	}
+	// A login the broker serves is not broken: the agent's copy of its token is old. Reloading it
+	// mends that as soon as the host holds a token that lasts, with nothing else to wait for.
+	leased := false
+	if x.Provider == antigravity {
+		var heldUntil time.Time
+		if leased, heldUntil, err = fleet.BrokerLease(ctx, tx, x.Host, x.Provider, x.Login, now); err != nil {
+			return err
+		}
+		if leased && heldUntil.Sub(now) < agyTokenMargin {
+			return nil // its next sync brings the broker's newest; if none comes, the lease soon stops counting
+		}
+	}
 	// Count recent recoveries in recoveryWindow. For leased Antigravity hourly token expiries
 	// (login_expired), a prior recovery after which the agent produced normal non-interrupted work
 	// succeeded and does not count toward the failure streak — otherwise any 3+ hour devbox run
@@ -161,7 +180,7 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 	if recent >= recoveryLimit {
 		return e.settle(ctx, tx, x, "gave_up", "", nil, fmt.Sprintf("It failed again after %d recoveries in %s, so Intelligence stopped. Check the host's login, then resume the agent by hand.", recent, recoveryWindow))
 	}
-	if x.Provider == antigravity && now.Sub(x.At) < antigravityBackoff[recent] {
+	if x.Provider == antigravity && !(leased && recent == 0) && now.Sub(x.At) < antigravityBackoff[recent] {
 		return nil
 	}
 	who := describe(x)
@@ -197,15 +216,19 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 		}
 	}
 	var afterCommand *string
-	if x.Provider == antigravity && target == x.Agent {
+	if x.Provider == antigravity && (target == x.Agent || leased) {
 		// A running agy process caches an expired leased OAuth token in memory and repeats the
 		// error on the next turn unless Paseo reloads it first to pick up the fresh lease file.
-		rargs, _ := json.Marshal(hostclient.AgentArgs{AgentID: target})
+		// A leased sub-agent is reloaded here too, whatever its parent then does about it; the parent
+		// is told even if that fails, so its message does not wait for it.
+		rargs, _ := json.Marshal(hostclient.AgentArgs{AgentID: x.Agent})
 		rc, err := fleet.EnqueueTx(ctx, tx, x.Host, hostclient.RefreshAgentKind, rargs, 10*time.Minute, now)
 		if err != nil {
 			return err
 		}
-		afterCommand = &rc.ID
+		if target == x.Agent {
+			afterCommand = &rc.ID
+		}
 	}
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: target, AfterCommand: afterCommand, Text: text, Behavior: hostclient.Queue})
 	c, err := fleet.EnqueueTx(ctx, tx, x.Host, hostclient.SendMessageKind, args, 10*time.Minute, now)
