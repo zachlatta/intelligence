@@ -36,7 +36,7 @@ const (
 	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
 	idlePoll         = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
 	defaultTimeout   = 2 * time.Hour    // a turn running longer fails
-	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long ends
+	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long without a break ends (missingFor)
 	silentIdleGrace  = 10 * time.Minute // an idle agent that never answered this long ends its turn
 	maxSentFileBytes = 12 << 20         // the bot files one bot_turn_start carries
 	engineBatch      = 50
@@ -367,6 +367,9 @@ type Engine struct {
 
 	wakeMu sync.Mutex
 	wakeAt time.Time // the soonest a pass asked for the next one (Store clock); zero: the tick
+
+	missingMu sync.Mutex
+	missing   map[string]missingAgent // by turn id (missingFor)
 }
 
 // Subscriber wakes a channel after each change to a topic (fleet.Changes).
@@ -1431,6 +1434,7 @@ func (e *Engine) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	e.forgetMissing(list)
 	now := e.Store.now()
 	var errs []error
 	for _, x := range list {
@@ -1444,8 +1448,12 @@ func (e *Engine) reconcile(ctx context.Context) error {
 func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) error {
 	fail := func(why string) error {
 		return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-			if _, y, ok, err := lockRunning(ctx, tx, x.account, x.id); err != nil || !ok || !y.sameAgent(x) {
+			_, y, ok, err := lockRunning(ctx, tx, x.account, x.id)
+			if err != nil || !ok || !y.sameAgent(x) {
 				return nil, err // it moved since it was read: the next pass sees how
+			}
+			if !y.agentKnown && now.Sub(y.since) <= e.timeout() && e.missingFor(y, now) < agentGoneGrace {
+				return nil, nil // it was back in between
 			}
 			p, err := failTurnTx(ctx, tx, x.account, x.id, why, now)
 			if err == nil && x.agentID != "" && x.agentKnown {
@@ -1458,6 +1466,7 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 			return addPending(nil, p), err
 		})
 	}
+	missing := e.missingFor(x, now)
 	switch {
 	case now.Sub(x.since) > e.timeout():
 		return fail(fmt.Sprintf("timed out after %s", e.timeout()))
@@ -1468,8 +1477,8 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	case x.agentID == "":
 		return nil
 	case !x.agentKnown:
-		if now.Sub(x.since) < agentGoneGrace {
-			return nil
+		if missing < agentGoneGrace {
+			return nil // its host may only be away for a moment: its reports then have no agents at all
 		}
 		if x.evidence() {
 			return e.finalize(ctx, x.account, x.id)
@@ -1585,8 +1594,12 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		kick = false
 		t, x, ok, err := lockRunning(ctx, tx, account, id)
-		if err != nil || !ok || x.agentKnown && !x.over(e.settle(), now) {
-			return nil, err // it moved since it was read: the next pass sees how
+		if err != nil || !ok {
+			return nil, err
+		}
+		missing := e.missingFor(x, now)
+		if x.agentKnown && !x.over(e.settle(), now) || !x.agentKnown && missing < agentGoneGrace {
+			return nil, nil // it moved since it was read: the next pass sees how
 		}
 		if t.AgentID != "" {
 			text, err := lastTurnAssistantMessage(ctx, tx, t)

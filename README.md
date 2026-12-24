@@ -5815,9 +5815,12 @@ turn settling asks for the next as soon as it is due:
   its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
   bot done` has its final answer read when it settles, a second later); a routine's `HEARTBEAT_OK`
   or `NO_REPLY` (alone, or as the first or last word) posts nothing (`no_change`). It fails when its
-  agent errors, goes missing for 5 minutes or stops for 10 without
+  agent errors or stops for 10 minutes without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
-  pause.
+  pause. A report sent while the host's Paseo daemon is away has no agents, so a missing agent may still
+  be at work: only one missing for 5 minutes without a break ends its turn, with the last it said, or as
+  failed (`its agent is gone`). Each time it is back the count starts again, as it does when the server
+  restarts (it is kept in memory).
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
   last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;
   `DetectProviderError`, which leaves alone a reply that only talks about one), it is never posted as

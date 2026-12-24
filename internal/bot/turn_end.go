@@ -2,6 +2,8 @@ package bot
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +33,7 @@ type running struct {
 	reportedAt, receivedAt *time.Time // the server's: when the host's last report, and that entry, came
 	heard                  bool       // every message delivered to the agent for the turn is in its transcript
 	endsOnText             bool       // the turn's last entry is what the agent says, not work after it
+	hostAwaySince          *time.Time // since when the host's reports come without its Paseo daemon, and so without agents
 }
 
 // runningTurns are the running turns, or only turn id.
@@ -48,7 +51,7 @@ func runningTurns(ctx context.Context, q interface {
 						AND c.status = 'succeeded' AND c.args->>'agentId' = t.agent_id AND c.args->>'behavior' = 'steer') sent
 				WHERE NOT EXISTS (SELECT 1 FROM transcript_entries u WHERE u.host = t.host AND u.agent_id = t.agent_id AND u.kind = 'user_message'
 					AND u.item->>'clientMessageId' = sent.id::text)),
-			coalesce(x.kind IN ('assistant_message', 'error'), false)
+			coalesce(x.kind IN ('assistant_message', 'error'), false), h.disconnected_since
 		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
 		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at, (array_agg(e.kind ORDER BY e.seq_start DESC))[1] AS kind,
 				bool_or(e.kind = 'assistant_message' AND e.text <> '') AS answered
@@ -60,7 +63,7 @@ func runningTurns(ctx context.Context, q interface {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
 		var x running
 		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt,
-			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.endsOnText)
+			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.endsOnText, &x.hostAwaySince)
 	})
 }
 
@@ -74,6 +77,45 @@ func lockRunning(ctx context.Context, tx pgx.Tx, account int64, id string) (t Tu
 		return t, x, false, err
 	}
 	return t, list[0], true, nil
+}
+
+// missingAgent is a running turn's agent that its host's reports do not have: since when this engine has
+// seen it missing, and which absence of the host's daemon it was then (running.hostAwaySince).
+type missingAgent struct {
+	since    time.Time
+	hostAway *time.Time
+}
+
+// missingFor is how long x's agent has been missing without a break, as this engine has seen it: 0 when it is
+// there. The count is kept in memory: an engine that starts, or a second one, counts from its own first look,
+// so it ends a turn later at worst, never sooner. A new absence of the host's daemon starts it again: the
+// daemon was back in between, though no pass came by to see the agent.
+func (e *Engine) missingFor(x running, now time.Time) time.Duration {
+	e.missingMu.Lock()
+	defer e.missingMu.Unlock()
+	if x.agentKnown || x.agentID == "" || x.runtime == RuntimeContainer {
+		delete(e.missing, x.id)
+		return 0
+	}
+	m, ok := e.missing[x.id]
+	if !ok || m.hostAway != nil && x.hostAwaySince != nil && !m.hostAway.Equal(*x.hostAwaySince) {
+		m.since = now
+	}
+	m.hostAway = x.hostAwaySince
+	if e.missing == nil {
+		e.missing = map[string]missingAgent{}
+	}
+	e.missing[x.id] = m
+	return now.Sub(m.since)
+}
+
+// forgetMissing drops the counts of the turns that run no more.
+func (e *Engine) forgetMissing(list []running) {
+	e.missingMu.Lock()
+	defer e.missingMu.Unlock()
+	maps.DeleteFunc(e.missing, func(id string, _ missingAgent) bool {
+		return !slices.ContainsFunc(list, func(x running) bool { return x.id == id })
+	})
 }
 
 // evidence: the turn has answered, replied or kept quiet.
