@@ -321,7 +321,7 @@ func modelGroupByToken(ctx context.Context, tx pgx.Tx, account int64, token stri
 func validateModelTokens(ctx context.Context, tx pgx.Tx, account int64, d Definition) error {
 	for _, n := range d.modelNeeds(account, true) {
 		if n.Group != "" {
-			if err := CheckModelGroup(ctx, tx, account, roleWords(n.Who), n.Group); err != nil {
+			if _, err := CheckModelGroup(ctx, tx, account, roleWords(n.Who), n.Group); err != nil {
 				return err
 			}
 		}

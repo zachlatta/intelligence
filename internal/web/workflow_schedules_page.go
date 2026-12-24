@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -49,22 +50,34 @@ func waitingModels(rows []wsRow) []wsRow {
 	return out
 }
 
-// modelGroupNames are the names of the account's model groups by their tokens.
-func modelGroupNames(groups []namedOption) map[string]string {
+// groupOption is a model group to choose. A schedule or workflow may still name it by one of its Aliases.
+type groupOption struct {
+	Token   string   `json:"token"`
+	Name    string   `json:"name"`
+	Aliases []string `json:"token_aliases"`
+}
+
+func (g groupOption) Is(token string) bool {
+	return g.Token == token || slices.Contains(g.Aliases, token)
+}
+
+// modelGroupNames are the names of the account's model groups by their tokens, old ones too.
+func modelGroupNames(groups []groupOption) map[string]string {
 	names := map[string]string{}
 	for _, g := range groups {
-		names[g.ID] = g.Name
+		for _, token := range append([]string{g.Token}, g.Aliases...) {
+			names[token] = g.Name
+		}
 	}
 	return names
 }
 
-// readModelGroups are the account's model groups: each one's token and name.
-func readModelGroups(ctx context.Context, p *pgxpool.Pool) ([]namedOption, error) {
-	rows, err := p.Query(ctx, "SELECT token, name FROM model_groups WHERE deleted_at IS NULL ORDER BY lower(name), id")
+func readModelGroups(ctx context.Context, p *pgxpool.Pool) ([]groupOption, error) {
+	rows, err := p.Query(ctx, "SELECT token, name, token_aliases FROM model_groups WHERE deleted_at IS NULL ORDER BY lower(name), id")
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[namedOption])
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[groupOption])
 }
 
 // Cadence is when it runs, in words.
@@ -148,7 +161,7 @@ type namedOption struct{ ID, Name string }
 
 // scheduleChoices are what a schedule form offers: the account's workflows, model groups, hosts (no
 // burst devbox: a schedule may not use one) and repositories.
-func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows, groups []namedOption, hosts, repos []string, err error) {
+func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows []namedOption, groups []groupOption, hosts, repos []string, err error) {
 	rows, err := p.Query(ctx, "SELECT id::text, name FROM workflows WHERE deleted_at IS NULL ORDER BY lower(name), id")
 	if err != nil {
 		return nil, nil, nil, nil, err

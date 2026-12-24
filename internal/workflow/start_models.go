@@ -42,16 +42,18 @@ func checkOneModel(who, group, provider, model, thinking, tier string) error {
 	return fmt.Errorf("%s: give a modelGroup or a provider, model, thinking and serviceTier, not both", who)
 }
 
-// CheckModelGroup refuses a token that names none of account's model groups; who says what would use it.
-func CheckModelGroup(ctx context.Context, tx pgx.Tx, account int64, who, token string) error {
-	var exists bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM model_groups WHERE account_id=$1 AND token=$2 AND deleted_at IS NULL)", account, token).Scan(&exists); err != nil {
-		return err
+// CheckModelGroup refuses a token that names none of account's model groups, and gives the group's
+// token now for one it had before; who says what would use it.
+func CheckModelGroup(ctx context.Context, tx pgx.Tx, account int64, who, token string) (now string, err error) {
+	id, _, err := modelGroupByToken(ctx, tx, account, token)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", bad("unknown model group %q for the %s: give a group's token, such as s_tier_model (read model_groups)", token, who)
 	}
-	if !exists {
-		return bad("unknown model group %q for the %s: give a group's token, such as frontier_models_model (read model_groups)", token, who)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	err = tx.QueryRow(ctx, "SELECT token FROM model_groups WHERE id=$1", id).Scan(&now)
+	return now, err
 }
 
 type candidateMemoKey struct{}
@@ -106,7 +108,7 @@ type groupState struct {
 func groupOnHost(ctx context.Context, tx pgx.Tx, host string, n modelNeed) (groupState, error) {
 	var g groupState
 	var name string
-	err := tx.QueryRow(ctx, "SELECT id::text, name FROM model_groups WHERE account_id=$1 AND token=$2 AND deleted_at IS NULL", n.Account, n.Group).Scan(&g.id, &name)
+	err := tx.QueryRow(ctx, "SELECT id::text, name FROM model_groups WHERE account_id=$1 AND (token=$2 OR $2=ANY(token_aliases)) AND deleted_at IS NULL", n.Account, n.Group).Scan(&g.id, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		g.why = fmt.Sprintf("model group %s, which this run's %s uses, no longer exists", n.Group, roleWords(n.Who))
 		return g, nil

@@ -466,9 +466,12 @@
     const live = window.modelGroups?.groups() || [];
     return live.length ? live : data.modelGroups || [];
   }
+  function groupNamed(token, groups) {
+    return groups.find((g) => g.token === token || g.token_aliases?.includes(token));
+  }
   function agentModel(o, groups) {
     if (o.modelGroup)
-      return `model group ${groups.find((g) => g.token === o.modelGroup)?.name || o.modelGroup}`;
+      return `model group ${groupNamed(o.modelGroup, groups)?.name || o.modelGroup}`;
     return [o.provider, o.model, o.thinking, o.serviceTier].filter(Boolean).join(" · ");
   }
   function setAgentModel(o, token) {
@@ -482,9 +485,10 @@
   }
   function agentModelSelect(o, pre, groups) {
     const list = [["", "A fixed model"], ...groups.map((g) => [g.token, `Model group: ${g.name}`])];
-    if (o.modelGroup && !groups.some((g) => g.token === o.modelGroup))
+    const chosen = o.modelGroup && groupNamed(o.modelGroup, groups);
+    if (o.modelGroup && !chosen)
       list.push([o.modelGroup, `${o.modelGroup} (no such group)`]);
-    return `<label>Runs on</label><select data-agent-model="${pre}">${opts(list, o.modelGroup || "")}</select>${o.modelGroup ? `<p class="hint">Each time it starts, it gets the group's best model with quota on the run's host. With none, the run waits and starts by itself when quota returns. <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p>` : ""}`;
+    return `<label>Runs on</label><select data-agent-model="${pre}">${opts(list, chosen ? chosen.token : o.modelGroup || "")}</select>${o.modelGroup ? `<p class="hint">Each time it starts, it gets the group's best model with quota on the run's host. With none, the run waits and starts by itself when quota returns. <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p>` : ""}`;
   }
   var KIND = { step: "Step", gate: "Gate", signoff: "Sign-off" };
   var KIND_DESC = {

@@ -5542,7 +5542,7 @@ Plans and Workflows share a model group editor. Each group generates a token, su
 `{{s_tier_model}}`, that can be copied or inserted into a step's instructions. Renames keep
 the token; active names are unique per account, ignoring case. When a migration changes a group's
 token, the old one stays in `model_groups.token_aliases` and still names the group everywhere the
-new one does (saved workflows, runs in progress, `suggest`, the API, MCP and bots), and no new group
+new one does (saved workflows, schedules, runs in progress, `suggest`, the API, MCP and bots), and no new group
 can take it. Migration `20261224T1733` did so for A Tier (`a_tier_model`, was `a_tier_models_model`)
 and S Tier (`s_tier_model`, was `frontier_models_model`). Empty groups are marked until
 models are added. Each member selects a catalog model, thinking level, login and observed quota

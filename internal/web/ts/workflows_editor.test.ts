@@ -59,7 +59,7 @@ describe("workflows_editor.ts", () => {
 
   test("agent model choice", () => {
     const helpers = editorSlice("const escMap", "const vars =") + "\n" + editorSlice("const opts =", "const tierSelect");
-    const { agentModel, setAgentModel, agentModelSelect } = runScript(helpers + "\n" + editorSlice("function agentModel(", "const KIND"), {}, [
+    const { agentModel, setAgentModel, agentModelSelect } = runScript(helpers + "\n" + editorSlice("function groupNamed(", "const KIND"), {}, [
       "agentModel",
       "setAgentModel",
       "agentModelSelect",
@@ -79,6 +79,10 @@ describe("workflows_editor.ts", () => {
     expect(agentModel(agent, groups)).toBe("model group Frontier <best>");
     expect(agentModelSelect(agent, "o", groups)).toContain('<option value="frontier_model" selected>Model group: Frontier &lt;best&gt;</option>');
     expect(agentModelSelect(agent, "o", [])).toContain("no such group");
+    const renamed = [{ name: "S Tier", token: "s_tier_model", token_aliases: ["frontier_model"] }];
+    expect(agentModel(agent, renamed)).toBe("model group S Tier");
+    expect(agentModelSelect(agent, "o", renamed)).toContain('<option value="s_tier_model" selected>');
+    expect(agentModelSelect(agent, "o", renamed)).not.toContain("no such group");
     setAgentModel(agent, "");
     expect(agent as object).toEqual({ provider: "claude", instructions: "Run it." });
   });

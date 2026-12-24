@@ -142,6 +142,7 @@ interface RevealedAPIKey {
 interface ModelGroup {
   token: string;
   name: string;
+  token_aliases?: string[]; // tokens it had before, which still name it
 }
 
 interface WorkflowEditorData {
@@ -204,8 +205,12 @@ function modelGroups(): ModelGroup[] {
 }
 
 // agentModel is what an agent starts on, in words.
+function groupNamed(token: string, groups: ModelGroup[]): ModelGroup | undefined {
+  return groups.find((g) => g.token === token || g.token_aliases?.includes(token));
+}
+
 function agentModel(o: AgentConfig, groups: ModelGroup[]): string {
-  if (o.modelGroup) return `model group ${groups.find((g) => g.token === o.modelGroup)?.name || o.modelGroup}`;
+  if (o.modelGroup) return `model group ${groupNamed(o.modelGroup, groups)?.name || o.modelGroup}`;
   return [o.provider, o.model, o.thinking, o.serviceTier].filter(Boolean).join(" · ");
 }
 
@@ -223,8 +228,9 @@ function setAgentModel(o: AgentConfig, token: string): void {
 // agentModelSelect chooses between a fixed model and each model group.
 function agentModelSelect(o: AgentConfig, pre: string, groups: ModelGroup[]): string {
   const list: [string, string][] = [["", "A fixed model"], ...groups.map((g): [string, string] => [g.token, `Model group: ${g.name}`])];
-  if (o.modelGroup && !groups.some((g) => g.token === o.modelGroup)) list.push([o.modelGroup, `${o.modelGroup} (no such group)`]);
-  return `<label>Runs on</label><select data-agent-model="${pre}">${opts(list, o.modelGroup || "")}</select>${
+  const chosen = o.modelGroup && groupNamed(o.modelGroup, groups);
+  if (o.modelGroup && !chosen) list.push([o.modelGroup, `${o.modelGroup} (no such group)`]);
+  return `<label>Runs on</label><select data-agent-model="${pre}">${opts(list, chosen ? chosen.token : o.modelGroup || "")}</select>${
     o.modelGroup
       ? `<p class="hint">Each time it starts, it gets the group's best model with quota on the run's host. With none, the run waits and starts by itself when quota returns. <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p>`
       : ""

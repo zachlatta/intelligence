@@ -1583,11 +1583,7 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		modelGroups := make([]map[string]string, len(groups))
-		for i, g := range groups {
-			modelGroups[i] = map[string]string{"token": g.ID, "name": g.Name}
-		}
-		renderWorkflows(w, "editor", map[string]any{"ModelGroups": modelGroups, "Version": cfg.Version, "Workflow": wfs[0], "Hosts": hosts, "Repos": repos,
+		renderWorkflows(w, "editor", map[string]any{"ModelGroups": groups, "Version": cfg.Version, "Workflow": wfs[0], "Hosts": hosts, "Repos": repos,
 			"VoiceStatus": voiceStatus, "EmailOn": a.mail != nil, "Mailbox": mb.Address, "Emails": previews(emails), "Others": others,
 			"Dictation": dictationPath(cfg), "Providers": providers, "APIKeys": apiKeys, "SecretsConfigured": cfg.SecretBox != nil,
 			"ResourceDefaults": workflow.DefaultContainerResources()})

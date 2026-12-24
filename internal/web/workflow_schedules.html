@@ -97,8 +97,8 @@
     <div><label for="ws-model-group">Orchestrator model</label>
       <select id="ws-model-group" name="modelGroup">
         <option value="">the workflow's, or the fixed model below</option>
-        {{range .Groups}}<option value="{{.ID}}"{{if $.S}}{{if eq .ID $.S.ModelGroup}} selected{{end}}{{end}}>model group {{.Name}}</option>{{end}}
-        {{with .S}}{{if .ModelGroup}}{{$known := false}}{{range $.Groups}}{{if eq .ID $.S.ModelGroup}}{{$known = true}}{{end}}{{end}}{{if not $known}}<option value="{{.ModelGroup}}" selected>{{.ModelGroup}} (deleted)</option>{{end}}{{end}}{{end}}
+        {{range .Groups}}<option value="{{.Token}}"{{if $.S}}{{if .Is $.S.ModelGroup}} selected{{end}}{{end}}>model group {{.Name}}</option>{{end}}
+        {{with .S}}{{if .ModelGroup}}{{$known := false}}{{range $.Groups}}{{if .Is $.S.ModelGroup}}{{$known = true}}{{end}}{{end}}{{if not $known}}<option value="{{.ModelGroup}}" selected>{{.ModelGroup}} (deleted)</option>{{end}}{{end}}{{end}}
       </select></div>
   </div>
   <div class="fields" data-fixed-model>
