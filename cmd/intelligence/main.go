@@ -813,7 +813,8 @@ func serve(ctx context.Context) error {
 		DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW, DevboxPDWIngest: c.DevboxPDWIngest,
 		GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
 		RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket),
-		SecretRequests: secretRequests(c.BrokerSocket), Releases: releases.config(c.BrokerSocket)})
+		SecretRequests: secretRequests(c.BrokerSocket), GitHubAccess: githubAccess(c.BrokerSocket), SeedWorkflows: true,
+		Releases: releases.config(c.BrokerSocket)})
 	srv := &http.Server{
 		Addr:              addr(os.Getenv),
 		Handler:           handler,

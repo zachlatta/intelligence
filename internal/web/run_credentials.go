@@ -7,12 +7,14 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/runtimeimage"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -207,6 +209,7 @@ func (a *app) mintRunCredential(acct accounts.Account, host string) http.Handler
 			return
 		}
 		a.requestRunSecrets(r.Context(), acct.ID, owner.RunID)
+		a.requestRepoSecrets(r.Context(), acct.ID, owner.RunID)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
 			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second), AccountID: acct.ID})
@@ -262,22 +265,64 @@ func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) 
 	for _, n := range d.Secrets {
 		reqs = append(reqs, secretbroker.Requested{Name: n, Source: "workflow", Delivery: "proxy", Why: "The workflow declares it in secrets."})
 	}
-	if len(reqs) == 0 {
+	for _, dec := range a.evaluateRunSecrets(ctx, account, run, reqs) {
+		// The workflow's own request alone decides the run's PDW access, never a repository's.
+		if d.EffectivePDW() != "" && dec.Name == name {
+			a.recordPDWAdmission(ctx, run, dec, d.PDW)
+		}
+	}
+}
+
+// maxRequestWhy is the longest reason the secret broker takes with a request, in bytes.
+const maxRequestWhy = 500
+
+// requestRepoSecrets asks the secret broker for what the environment.yaml the run pinned lists
+// under secrets (source repo, by proxy only), when it pins one and whenever a later container of it
+// is admitted; a run started without its environment asks for none. A repository's file only asks: it registers and grants nothing, and as in
+// requestRunSecrets, whatever comes of it, the run starts.
+func (a *app) requestRepoSecrets(ctx context.Context, account int64, run string) {
+	if a.cfg.SecretRequests == nil {
 		return
+	}
+	var raw []byte
+	err := a.cfg.DB.QueryRow(ctx, `SELECT e.definition FROM run_environments e JOIN workflow_runs r ON r.id = e.run_id
+		WHERE e.run_id = $1::uuid AND e.account_id = $2 AND e.found AND NOT r.without_environment`, run, account).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	var env runner.Environment
+	if err == nil {
+		err = json.Unmarshal(raw, &env)
+	}
+	if err != nil {
+		log.Printf("run %s: reading the secrets its repository asks for: %v (the run has none of them)", run, err)
+		return
+	}
+	var reqs []secretbroker.Requested
+	for _, s := range env.Secrets {
+		reqs = append(reqs, secretbroker.Requested{Name: s.Name, Source: "repo", Delivery: "proxy",
+			Why: strings.ToValidUTF8(s.Why[:min(len(s.Why), maxRequestWhy)], "")})
+	}
+	a.evaluateRunSecrets(ctx, account, run, reqs)
+}
+
+// evaluateRunSecrets sends reqs to the secret broker, logs each one's name and status, and returns
+// what the broker decided: nothing when it did not answer.
+func (a *app) evaluateRunSecrets(ctx context.Context, account int64, run string, reqs []secretbroker.Requested) []secretbroker.Decision {
+	if len(reqs) == 0 {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	ds, err := a.cfg.SecretRequests.Evaluate(ctx, account, secretbroker.Owner{RunID: run}, reqs)
 	if err != nil {
 		log.Printf("run %s: requesting %d declared secret(s) from the secret broker: %v (the run has none of them)", run, len(reqs), err)
-		return
+		return nil
 	}
 	for _, dec := range ds {
 		log.Printf("run %s: secret %s is %s", run, dec.Name, dec.Status)
-		if d.EffectivePDW() != "" && dec.Name == name {
-			a.recordPDWAdmission(ctx, run, dec, d.PDW)
-		}
 	}
+	return ds
 }
 
 // recordPDWAdmission records, on the run's PDW request, the access the broker, which enforces it,

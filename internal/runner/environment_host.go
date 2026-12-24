@@ -56,7 +56,7 @@ func (m *Manager) loadEnvironment(ctx context.Context, r *run, root string, adop
 		// Only Create drives the setup handshake. Its replay replaces this container.
 		return nil
 	}
-	return m.setEnvironment(r, pin.PinnedEnvironment)
+	return m.setEnvironment(ctx, r, pin.PinnedEnvironment)
 }
 
 // applyLimits runs before the runner gets the pin. On replay the container has yet
@@ -86,13 +86,21 @@ func (m *Manager) applyLimits(ctx context.Context, r *run, pin pinAnswer, runnin
 }
 
 // setEnvironment records pin as the run's and hands it to its runner.
-func (m *Manager) setEnvironment(r *run, pin PinnedEnvironment) error {
-	if _, err := pin.Environment(); err != nil {
+func (m *Manager) setEnvironment(ctx context.Context, r *run, pin PinnedEnvironment) error {
+	env, err := pin.Environment()
+	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	r.st.Environment = &pin
-	err := m.save(r)
+	err = m.save(r)
+	if err == nil && r.try == nil && env != nil && len(env.Secrets) > 0 {
+		// The token the container started with has no route to them. A try keeps its setup token: it has
+		// no run credential to renew one with, and no secret ever reaches it.
+		if err = m.renewGateway(ctx, r); err != nil {
+			err = fmt.Errorf("the gateway token: %w", err)
+		}
+	}
 	r.mu.Unlock()
 	if err != nil {
 		return err
@@ -109,7 +117,7 @@ func (m *Manager) setEnvironment(r *run, pin PinnedEnvironment) error {
 // much longer the start may take for it.
 func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 	if r.try != nil {
-		return m.pinTried(r)
+		return m.pinTried(ctx, r)
 	}
 	b, err := readIO(r, EnvFoundName)
 	if errors.Is(err, os.ErrNotExist) {
@@ -139,13 +147,13 @@ func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 	if err := m.applyLimits(ctx, r, ans, true); err != nil {
 		return 0, err
 	}
-	if err := m.setEnvironment(r, ans.PinnedEnvironment); err != nil {
+	if err := m.setEnvironment(ctx, r, ans.PinnedEnvironment); err != nil {
 		return 0, err
 	}
 	if ans.PinnedEnvironment == found {
 		m.giveSetup(ctx, r, left)
 	}
-	return m.startAllowance(r), nil
+	return m.startAllowance(r), nil // of the environment just set
 }
 
 // startAllowance is how much longer a start may take for the run's environment.

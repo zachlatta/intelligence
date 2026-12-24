@@ -304,7 +304,7 @@ The hierarchy is hosts > workspaces > agents:
   refused. `workflow_schedule_periods` has each stretch a schedule spent paused, waiting for approval,
   active or ended, and the view `workflow_schedule_slots` every slot of the last 30 days with what
   came of it and why it did not run. Workflow schedules, below.
-- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
+- `workflows` (`variant_of`: the workflow a model variant follows, Model variants below; `builtin`: `repository_setup` for the built-in Set up a repository workflow, else empty), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
   for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
   `idempotency_hash` for API-triggered runs) and

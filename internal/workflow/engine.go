@@ -112,6 +112,10 @@ type Engine struct {
 
 	coalesceMu     sync.Mutex
 	coalesceTimers map[queueRepo]*time.Timer
+	// RepositoryAccess says whether account's GitHub App reaches repo (github.com/<owner>/<repo>):
+	// nil when it does, else a Refusal that says what is missing and where to change it. A run of
+	// the built-in repository setup workflow starts only when it does (repository_setup.go).
+	RepositoryAccess func(ctx context.Context, account int64, repo string) error
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.
@@ -903,6 +907,7 @@ func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID
 	if err != nil {
 		return "", err
 	}
+	ctx = e.checkSetupRepository(ctx, account, workflowID, input, repo)
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

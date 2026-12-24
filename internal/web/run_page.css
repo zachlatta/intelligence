@@ -63,6 +63,11 @@
 .env-try { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .env-tries .side-line { margin: .25rem 0 0; }
 .env-error { margin: .35rem 0 0; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.env-secrets-h { margin: .8rem 0 .3rem; font-size: 13px; }
+.env-secrets { list-style: none; margin: 0 0 .5rem; padding: 0; display: flex; flex-direction: column; gap: .4rem; font-size: 13px; }
+.env-secrets li { overflow-wrap: anywhere; }
+.env-secrets .env-why { display: block; color: var(--muted); font-size: 12px; }
+.run-access > .banner { margin: .75rem 1rem 0; }
 .env-parts .meta { flex: none; margin: 0; font-variant-numeric: tabular-nums; }
 .run-side .side-line { margin: .5rem 0 0; font-size: 12px; }
 .run-side .side-line.missing { color: var(--orange); }

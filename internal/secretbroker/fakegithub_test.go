@@ -36,6 +36,10 @@ type fakeGitHub struct {
 	extra     map[string]string // permissions added to every token minted (a GitHub that gives more)
 	failNext  int               // DELETE /installation/token fails this many times with 502
 	lookups   int
+	excluded  map[string]bool // owner/name (lower case) the owner's installation does not include
+	suspended bool
+	perms     map[string]string // the installation's permissions; nil: contents and metadata
+	down      bool              // every request answers 502
 }
 
 type fakeGitHubToken struct {
@@ -133,11 +137,29 @@ func (g *fakeGitHub) checkJWT(r *http.Request) bool {
 	return head.Alg == "RS256" && claims.Iss == g.appID && claims.Iat <= now && claims.Exp > now && claims.Exp-claims.Iat <= 600
 }
 
+// installation is an installation as GitHub describes it.
+func (g *fakeGitHub) installation(id int64, owner string) map[string]any {
+	perms := g.perms
+	if perms == nil {
+		perms = map[string]string{"contents": "write", "metadata": "read"}
+	}
+	out := map[string]any{"id": id, "account": map[string]string{"login": owner}, "permissions": perms, "suspended_at": nil,
+		"html_url": "https://github.com/organizations/" + owner + "/settings/installations/" + strconv.FormatInt(id, 10)}
+	if g.suspended {
+		out["suspended_at"] = g.now().Format(time.RFC3339)
+	}
+	return out
+}
+
 func (g *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if r.Header.Get("Accept") != "application/vnd.github+json" {
 		writeGH(w, http.StatusUnsupportedMediaType, map[string]string{"message": "Accept"})
+		return
+	}
+	if g.down {
+		writeGH(w, http.StatusBadGateway, map[string]string{"message": "Server Error"})
 		return
 	}
 	switch {
@@ -149,11 +171,25 @@ func (g *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		g.lookups++
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/repos/"), "/")
 		id, ok := g.installed[strings.ToLower(parts[0])]
-		if !ok || len(parts) != 3 {
+		if !ok || len(parts) != 3 || g.excluded[strings.ToLower(parts[0]+"/"+parts[1])] {
 			writeGH(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
 			return
 		}
-		writeGH(w, http.StatusOK, map[string]any{"id": id, "account": map[string]string{"login": parts[0]}})
+		writeGH(w, http.StatusOK, g.installation(id, parts[0]))
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/users/") && strings.HasSuffix(r.URL.Path, "/installation"):
+		owner := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/users/"), "/installation")
+		id, ok := g.installed[strings.ToLower(owner)]
+		if !ok || !g.checkJWT(r) {
+			writeGH(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+			return
+		}
+		writeGH(w, http.StatusOK, g.installation(id, owner))
+	case r.Method == http.MethodGet && r.URL.Path == "/app":
+		if !g.checkJWT(r) {
+			writeGH(w, http.StatusUnauthorized, map[string]string{"message": "A JSON web token could not be decoded"})
+			return
+		}
+		writeGH(w, http.StatusOK, map[string]any{"slug": "example-app", "html_url": "https://github.com/apps/example-app"})
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/app/installations/") && strings.HasSuffix(r.URL.Path, "/access_tokens"):
 		if !g.checkJWT(r) {
 			writeGH(w, http.StatusUnauthorized, map[string]string{"message": "A JSON web token could not be decoded"})

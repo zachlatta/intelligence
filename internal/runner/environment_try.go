@@ -515,7 +515,7 @@ func (m *Manager) keepTryOnline(ctx context.Context, r, tr *run) (stop func()) {
 
 // pinTried is pinFound for a try: the file its container read from the commit, if it is the one
 // the server booked.
-func (m *Manager) pinTried(r *run) (time.Duration, error) {
+func (m *Manager) pinTried(ctx context.Context, r *run) (time.Duration, error) {
 	b, err := readIO(r, EnvFoundName)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -527,7 +527,7 @@ func (m *Manager) pinTried(r *run) (time.Duration, error) {
 	if err := json.Unmarshal([]byte(b), &found); err != nil || !found.Found || found.Commit != r.try.commit || found.Source != r.try.source {
 		return 0, fmt.Errorf("the try's container did not read the %s of %s that was booked", EnvironmentFile, short(r.try.commit))
 	}
-	if err := m.setEnvironment(r, found); err != nil {
+	if err := m.setEnvironment(ctx, r, found); err != nil {
 		return 0, err
 	}
 	return m.startAllowance(r), nil

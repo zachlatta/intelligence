@@ -492,6 +492,13 @@ origin (another site's request is refused with 403), and those with a body must 
   and metadata, grant it to one V2 workflow for up to 7 days bound to the reviewed
   `proxy_secret_workflow_access` row, and revoke that exact grant (Secret broker (V2), Proxy
   secrets from the account page). Requires a same-origin browser session.
+- `POST /api/proxy-secrets/{id}/repo-grants` with `{"repo", "expires_at", "approval",
+  "review_digest"}` and `DELETE /api/proxy-secrets/{id}/repo-grants/{grant}`: the same for one GitHub
+  repository, bound to its `proxy_secret_repo_access` row (Secret broker (V2), Repository secrets).
+  Requires a same-origin browser session.
+- `GET /api/repository-access?repo=github.com/<owner>/<repo>`: whether the account's GitHub App
+  reaches the repository, as `{"repo", "status", "reason", "settings_url"}` (GitHub App engine,
+  Access check). It asks GitHub and changes nothing. Requires a signed-in session.
 - Scoped workflow API-key routes (all require `Authorization: Bearer iwfk_...`; browser cookies,
   host keys and MCP tokens are not accepted, and workflow API keys are never accepted on `/api/sql`
   or any other route. All errors are JSON; text fields are capped at 1 MiB and bodies at 16 MiB):

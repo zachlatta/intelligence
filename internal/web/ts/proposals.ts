@@ -1,5 +1,7 @@
 // Workflow proposal review page: discussion thread refresh, dictation, launch secrets, and review actions.
 
+import { setLinkedText } from "./lib/linktext";
+
 const mainEl = document.querySelector<HTMLElement>("main[data-proposal-id]");
 const proposalID = mainEl?.dataset.proposalId ?? "";
 const proposalRevision = Number(mainEl?.dataset.proposalRevision ?? "0");
@@ -347,7 +349,7 @@ document.getElementById("discussion")?.addEventListener("click", async (event) =
         clearLaunchSecrets();
         location.reload();
       } catch (e) {
-        if (errEl) errEl.textContent = e instanceof Error ? e.message : String(e);
+        if (errEl) setLinkedText(errEl, e instanceof Error ? e.message : String(e));
         document.querySelectorAll<HTMLButtonElement>("[data-action]").forEach((b) => {
           b.disabled = false;
         });

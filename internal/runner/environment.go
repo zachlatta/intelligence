@@ -61,8 +61,10 @@ type Environment struct {
 	Resources *EnvResources `json:"resources,omitempty"`
 
 	// Parsed, checked and recorded, but not applied yet (NotApplied).
-	Packages []string     `json:"packages,omitempty"`
-	Secrets  []SecretNeed `json:"secrets,omitempty"`
+	Packages []string `json:"packages,omitempty"`
+
+	// Asked of the secret broker for each run (docs/runtime-and-security.md, Repository secrets); the file grants none.
+	Secrets []SecretNeed `json:"secrets,omitempty"`
 }
 
 // Service is a container the host starts beside the run's, reachable there by its name.
@@ -103,16 +105,10 @@ type SecretNeed struct {
 
 // NotApplied are the keys the file sets that nothing acts on yet.
 func (e Environment) NotApplied() []string {
-	var out []string
-	for _, k := range []struct {
-		name string
-		set  bool
-	}{{"packages", len(e.Packages) > 0}, {"secrets", len(e.Secrets) > 0}} {
-		if k.set {
-			out = append(out, k.name)
-		}
+	if len(e.Packages) > 0 {
+		return []string{"packages"}
 	}
-	return out
+	return nil
 }
 
 // ServicesMemoryMB is the memory all the services may use, which the scheduler books beside the
@@ -159,7 +155,7 @@ var (
 	serviceImageRE    = regexp.MustCompile(`^(docker\.io|ghcr\.io)(/[a-z0-9]+([._-]+[a-z0-9]+)*){1,6}(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$`)
 	serviceRegistryRE = regexp.MustCompile(`^(docker\.io|ghcr\.io)/`)
 	packageRE         = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,99}$`)
-	secretNameRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`)
+	secretNameRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`) // a secret catalog name
 	// credentialRE is the shape of well-known tokens and keys, beside Intelligence's own
 	// (agenttext): a value that has one is a secret, whatever its key says.
 	credentialRE = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|` +
@@ -446,8 +442,8 @@ func (e *Environment) readSecrets(n *ynode) error {
 		if s.Name, err = name.scalar("name"); err != nil {
 			return err
 		}
-		if !secretNameRE.MatchString(s.Name) || seen[s.Name] {
-			return name.errorf("a secret's name is letters, digits, '.', '_' or '-', each once")
+		if !secretNameRE.MatchString(s.Name) || strings.Contains(s.Name, "..") || seen[s.Name] {
+			return name.errorf("a secret's name is its name in the secret catalog (letters, digits, '.', '_', '/' or '-'), each once")
 		}
 		seen[s.Name] = true
 		if why == nil {
@@ -531,14 +527,15 @@ func (e Environment) Plan() string {
 		}
 		p("Minimum resources: %s", strings.Join(parts, ", "))
 	}
-	if len(e.NotApplied()) > 0 {
-		p("Not applied yet (read, checked and recorded, but nothing acts on it):")
-		if len(e.Packages) > 0 {
-			p("  packages: %s", strings.Join(e.Packages, ", "))
-		}
+	if len(e.Secrets) > 0 {
+		p("Secrets it asks for (each reaches a run only once the owner registers and grants it to this repository, on Intelligence's Proxy secrets page):")
 		for _, s := range e.Secrets {
-			p("  secret %s: %s (no request is made and no value is given)", s.Name, s.Why)
+			p("  %s: %s", s.Name, s.Why)
 		}
+	}
+	if len(e.Packages) > 0 {
+		p("Not applied yet (read, checked and recorded, but nothing acts on it):")
+		p("  packages: %s", strings.Join(e.Packages, ", "))
 	}
 	return b.String()
 }

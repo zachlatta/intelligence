@@ -2,6 +2,7 @@
 // run resume controls, dictation, the Needs you bulk reply panel, and live runs table refresh.
 
 import { bulkReplyOpen, wireBulkReply } from "./lib/bulkreply";
+import { setLinkedText } from "./lib/linktext";
 
 interface WorkflowsListData {
   starting: Record<string, unknown>;
@@ -320,7 +321,7 @@ addTaskSecretBtn?.addEventListener("click", () => addSecretRow(taskSecretsList))
 let taskSending = false;
 const taskWarning = (message: string): void => {
   if (!taskError) return;
-  taskError.textContent = message;
+  setLinkedText(taskError, message);
   taskError.hidden = !message;
 };
 const taskReady = (): void => {
