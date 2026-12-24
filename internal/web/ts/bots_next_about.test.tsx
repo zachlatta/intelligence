@@ -61,10 +61,11 @@ describe("About you", () => {
   const type = (value: string): void => {
     const area = host.querySelector("textarea");
     if (!area) throw new Error("no editor");
-    // React was loaded before there was a page, so it follows a box by its focus and its keys
+    // React loaded before there was a page follows a box by its focus and its keys; loaded after, by its input
     area.dispatchEvent(new Event("focusin", { bubbles: true }));
     flushSync(() => {
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(area), "value")?.set?.call(area, value);
+      area.dispatchEvent(new Event("input", { bubbles: true }));
       area.dispatchEvent(new Event("keyup", { bubbles: true }));
     });
   };
