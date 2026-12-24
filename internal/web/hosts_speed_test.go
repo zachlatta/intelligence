@@ -20,6 +20,11 @@ func TestFleetPagesDoNotReadTranscriptEntries(t *testing.T) {
 	h := newServer(t, d, d.Owner, "c0ffee", func(c *Config) { c.Now = func() time.Time { return now } })
 	sendReport(t, h, sampleReport)
 	sendBatch(t, h, batch(true, "ep1", tentry(1, `{"type":"user_message","text":"hello"}`)))
+	// The batch's stream took over from the report's and has closed. The pages say the host is offline
+	// from when the server has seen that, a moment later.
+	eventually(t, "the host to be offline", func() bool {
+		return countRows(t, d, `SELECT count(*) FROM host_status WHERE name = 'host-1' AND NOT online`) == 1
+	})
 	paths := []string{"/hosts", "/resources", "/schedules", "/hosts/host-1/workspaces/new", "/hosts/host-1/workspaces/w-app/agents/new"}
 	before := map[string]string{}
 	for _, path := range paths {
