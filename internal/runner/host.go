@@ -67,6 +67,7 @@ type HostConfig struct {
 	RemoveReceiptTTL time.Duration
 	// RecoveredTTL bounds how long separately preserved abandoned checkouts stay on disk; default 14 days.
 	RecoveredTTL time.Duration
+	PullWaits    []time.Duration // between tries of a service image's pull; nil: defaultPullWaits
 	Logf         func(format string, args ...any)
 	Now          func() time.Time
 }
@@ -277,8 +278,8 @@ type Manager struct {
 	// for when it was: a start of that generation or older that was in flight stands down.
 	asked          map[string]int
 	removedThrough map[string]int
-	// public are the service images this host client has pulled with no login (pullService).
-	public map[string]bool
+	// images guards the record of the services' images (publicImages).
+	images sync.Mutex
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -311,6 +312,9 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 		if *d.v <= 0 {
 			*d.v = d.def
 		}
+	}
+	if cfg.PullWaits == nil {
+		cfg.PullWaits = defaultPullWaits
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -1768,6 +1772,7 @@ func (m *Manager) syncAgentSessions(ctx context.Context, r *run, list []paseo.Ag
 func (m *Manager) Resume(ctx context.Context) error {
 	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), m.removeReceiptTTL(), maxRemoveReceipts, "")
 	pruneRecoveredDirs(m.recoveredRootDir(), m.now().UTC(), m.recoveredTTL(), maxRecoveredDirs, "")
+	m.pruneServiceImages(ctx)
 	entries, err := os.ReadDir(m.cfg.StateDir)
 	if err != nil {
 		return err

@@ -176,6 +176,44 @@ func TestDockerOutputIsBounded(t *testing.T) {
 	}
 }
 
+// An image goes only when nothing else uses or names it: docker would take a tag away with the digest
+// it stands for, so one with a tag stays, and so does one a stopped container was made from. The rest
+// needs an image nothing on the host has, so it pulls one, only with INTELLIGENCE_REGISTRY_TEST=1: it
+// asks a registry that counts, and another run of it on the host would use the same image.
+func TestDockerRemovesOnlyAnUnusedImage(t *testing.T) {
+	t.Parallel()
+	d, ctx := Docker{}, t.Context()
+	tagged := dockerPostgresByDigest(t)
+	if gone, err := d.RemoveUnusedImage(ctx, tagged); gone || err != nil || !d.HasImage(ctx, dockerPostgres) {
+		t.Fatalf("a tagged image: gone %v, %v", gone, err)
+	}
+	if gone, err := d.RemoveUnusedImage(ctx, pgImage); !gone || err != nil {
+		t.Fatalf("an image the host does not have: gone %v, %v", gone, err)
+	}
+	if os.Getenv("INTELLIGENCE_REGISTRY_TEST") != "1" {
+		t.Skip("set INTELLIGENCE_REGISTRY_TEST=1 to pull an image and remove it")
+	}
+	const small = "docker.io/library/busybox@sha256:"
+	out, err := exec.Command("docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", "docker.io/library/busybox:stable").Output()
+	image := small + strings.TrimPrefix(strings.TrimSpace(string(out)), "sha256:")
+	if err != nil || !serviceImageRE.MatchString(image) || d.HasImage(ctx, image) {
+		t.Skip("no image to pull and remove: the registry is out of reach, or the host has it already")
+	}
+	if err := d.PullPublic(ctx, image); err != nil {
+		t.Skipf("no image to pull and remove: %v", err)
+	}
+	name := "environment-test-image-" + randomRunID(t)[:8]
+	dockerT(t, "create", "--name", name, image, "true")
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+	if gone, err := d.RemoveUnusedImage(ctx, image); gone || err != nil || !d.HasImage(ctx, image) {
+		t.Fatalf("an image a container uses: gone %v, %v", gone, err)
+	}
+	dockerT(t, "rm", name)
+	if gone, err := d.RemoveUnusedImage(ctx, image); !gone || err != nil || d.HasImage(ctx, image) {
+		t.Fatalf("an unused image: gone %v, %v", gone, err)
+	}
+}
+
 // Capabilities are the fewest the official Postgres needs: with any one of them missing it does
 // not start.
 func TestDockerPostgresNeedsEachCapability(t *testing.T) {

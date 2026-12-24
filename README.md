@@ -2119,7 +2119,8 @@ secrets:
   `env`. `ready` takes up to 10 minutes, `setup` 45, `check` 15 (default 5), and together at most 50.
 - **`intelligence environment check [file]`** checks a file offline (by default the one in the
   working directory) and prints what would start, so an agent can write one: exit 1 with the line for
-  a bad one.
+  a bad one. It only reads the file: it pulls, starts and runs nothing, so a file it calls valid may
+  still name an image that does not exist or a setup that fails.
 - **`env`** may not set what the run sets itself: `HOME`, `PATH`, `USER`, `SHELL`, `ENV`, `BASH_ENV`,
   `GOTMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`,
   `CLOUD_CODE_URL`, proxies (`*_PROXY`), the run's PDW settings (`PDW_API_URL`, `PDW_SECRET_TOKEN`,
@@ -2145,9 +2146,11 @@ a setup calls are the checkout's own, so a restarted container runs them as the 
 **A start.** After `cloning` (and `restoring`), and before `starting`, up to three new phases:
 
 1. `services`: the host pulls each image as anyone could, with no registry login of its own (a file
-   cannot name a private image the host can read; one its client has pulled so before is not asked for
-   again), starts the containers and waits until each is
-   ready. One with no `ready` is ready when it runs. For Postgres give `-h 127.0.0.1`: while its
+   cannot name a private image the host can read), starts the containers and waits until each is
+   ready. A pull that meets a rate limit, a registry's 5xx or a network fault is tried four times in
+   all, 2, 5 and 15 seconds apart; a private or missing image fails at once. An image pulled so
+   before and still on the host is not asked for again, by a host client that restarted either
+   (Service images on disk, below). One with no `ready` is ready when it runs. For Postgres give `-h 127.0.0.1`: while its
    entrypoint initializes, a server answers on the Unix socket only.
 2. `setup`: the commands, each with `sh -c`. Whatever a command leaves running, in a session of its
    own too, is killed with it before the start goes on (`internal/runner/confine_linux.go`).
@@ -2158,6 +2161,13 @@ and runs it needs `env: {TMPDIR: /work/tmp}` and a setup that makes the director
 start, a restart onto a kept checkout included, so write a setup that can run again. A
 failure fails the start, and the run's error has the command, its exit code and the last 20 lines of
 its output (and a service's own), credentials redacted; it is not retried as a passing fault is.
+
+**A bad file on the base branch** stops every V2 run of the repository from starting, so no V2 run
+can fix it. Fix or remove the file with a V1 run or a direct commit to the base branch, then retry the
+failed runs: a retry is a new run and reads the file as it is then (the failed one keeps the one it
+pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always starts from
+the repository's default branch, so a file is first tried for real by the first run after it lands. Until
+then, `intelligence environment check` and the services, setup and check run by hand are what there is.
 
 ```sql
 -- how long each part of a run's start took
@@ -2190,6 +2200,13 @@ give its data to the `postgres` user and become it, with `no-new-privileges`. Me
 label, so whatever removes the run container removes them: the run's end, a failed start, a newer
 generation, and a lost host's cleanup (that generation's only).
 
+**Service images on disk.** Nothing limits an image's size, and it is not counted in the disk the
+scheduler books: PDW's Postgres is 709 MB. The host keeps which images it pulled for services in
+`<HOST_RUNNER_STATE_DIR>/public-images.json` (`internal/runner/images.go`; the 256 last used). When the
+host client starts, and after each pull, it removes those that no service has started with for 7 days,
+but never one that the host had before, that has a tag or another name, or that a container uses, running or
+stopped. The runtime image is not among them.
+
 **Booking.** Pinning an environment books its services' memory beside the run's own
 (`run_placements.services_mem`; `req_mem` stays the run container's own limit), on its host and
 wherever it is placed next. A host with no room for both starts none of them, and the run goes back to
@@ -2211,6 +2228,7 @@ page shows its environment, how long each part took and what is not applied yet.
 the whole of it on fenced networks: a small repository's setup, check and gate reach its Postgres by
 name, and neither the service nor the run container reaches the internet, the host or another run's
 service. They skip without Docker, and the second without `nft`.
+`INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
 
 ### Run container liveness (V2)
 

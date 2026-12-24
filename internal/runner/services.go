@@ -54,6 +54,9 @@ type ServiceEngine interface {
 	PullPublic(ctx context.Context, image string) error
 	// HasImage reports whether the host has image already.
 	HasImage(ctx context.Context, image string) bool
+	// RemoveUnusedImage removes image unless something else uses or names it, and reports whether the
+	// host is without it.
+	RemoveUnusedImage(ctx context.Context, image string) (gone bool, err error)
 	RunService(ctx context.Context, s ServiceSpec) error
 	// RemoveServices removes the services of one generation of runID and no other container.
 	RemoveServices(ctx context.Context, runID string, generation int) error
@@ -131,7 +134,7 @@ func (m *Manager) startServices(ctx context.Context, r *run, e Environment, cpus
 		return err
 	}
 	for _, s := range e.Services {
-		if err := m.pullService(ctx, eng, s.Image); err != nil {
+		if err := m.pullService(ctx, r, eng, s.Image); err != nil {
 			return fmt.Errorf("service %s: pulling %s: %w", s.Name, s.Image, err)
 		}
 	}
@@ -148,27 +151,6 @@ func (m *Manager) startServices(ctx context.Context, r *run, e Environment, cpus
 			return err
 		}
 	}
-	return nil
-}
-
-// pullService gets a service's image, unless this host client has pulled it as anyone could before
-// and still has it: registries limit how often an address may ask.
-func (m *Manager) pullService(ctx context.Context, eng ServiceEngine, image string) error {
-	m.mu.Lock()
-	public := m.public[image]
-	m.mu.Unlock()
-	if public && eng.HasImage(ctx, image) {
-		return nil
-	}
-	if err := eng.PullPublic(ctx, image); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.public == nil {
-		m.public = map[string]bool{}
-	}
-	m.public[image] = true
 	return nil
 }
 

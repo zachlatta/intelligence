@@ -27,6 +27,10 @@ func (e *serviceE2EEngine) PullPublic(context.Context, string) error { return ni
 
 func (e *serviceE2EEngine) HasImage(context.Context, string) bool { return true }
 
+func (e *serviceE2EEngine) RemoveUnusedImage(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (e *serviceE2EEngine) RunService(_ context.Context, s runner.ServiceSpec) error {
 	e.smu.Lock()
 	defer e.smu.Unlock()

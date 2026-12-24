@@ -22,14 +22,17 @@ type serviceEngine struct {
 	*startEngine
 	t *testing.T
 
-	mu      sync.Mutex
-	log     []string // what it was asked, in order
-	specs   []ServiceSpec
-	stops   map[string]func() // by run container
-	ready   map[string]int    // a service's ready command succeeds at this try; absent: never
-	tries   map[string]int
-	pullErr error
-	onRun   func() // as a service starts
+	mu       sync.Mutex
+	log      []string // what it was asked, in order
+	specs    []ServiceSpec
+	stops    map[string]func() // by run container
+	ready    map[string]int    // a service's ready command succeeds at this try; absent: never
+	tries    map[string]int
+	pullErr  error
+	pullErrs []error // the next pulls', before pullErr
+	images   map[string]bool
+	inUse    map[string]bool // images RemoveUnusedImage leaves
+	onRun    func()          // as a service starts
 }
 
 func (e *serviceEngine) note(s string) {
@@ -107,11 +110,42 @@ func (e *serviceEngine) RemoveRun(ctx context.Context, runID string) error {
 
 func (e *serviceEngine) PullPublic(_ context.Context, image string) error {
 	e.note("pull " + image)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.pullErrs) > 0 {
+		err := e.pullErrs[0]
+		e.pullErrs = e.pullErrs[1:]
+		return err
+	}
+	if e.pullErr == nil {
+		e.images[image] = true
+	}
 	return e.pullErr
 }
 
 func (e *serviceEngine) HasImage(_ context.Context, image string) bool {
-	return e.pullErr == nil && slices.Contains(e.events(), "pull "+image)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.images[image]
+}
+
+func (e *serviceEngine) RemoveUnusedImage(_ context.Context, image string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inUse[image] {
+		return false, nil
+	}
+	delete(e.images, image)
+	return true, nil
+}
+
+func (e *serviceEngine) pulls() (n int) {
+	for _, l := range e.events() {
+		if strings.HasPrefix(l, "pull ") {
+			n++
+		}
+	}
+	return n
 }
 
 func (e *serviceEngine) RunService(_ context.Context, s ServiceSpec) error {
@@ -170,9 +204,10 @@ func (e *serviceEngine) left() []string {
 func newServiceRig(t *testing.T) (*startRig, *serviceEngine) {
 	t.Helper()
 	rig := newStartRig(t)
-	eng := &serviceEngine{startEngine: rig.eng, t: t, stops: map[string]func(){}, ready: map[string]int{}, tries: map[string]int{}}
+	eng := &serviceEngine{startEngine: rig.eng, t: t, stops: map[string]func(){}, ready: map[string]int{}, tries: map[string]int{}, images: map[string]bool{}, inUse: map[string]bool{}}
 	t.Cleanup(func() { _ = eng.RemoveRun(context.Background(), startRun) })
 	rig.cfg.Engine = eng
+	rig.cfg.PullWaits = []time.Duration{time.Millisecond, time.Millisecond}
 	rig.restart(t)
 	return rig, eng
 }
@@ -685,31 +720,6 @@ func TestSecretsInTheFileAskForNothing(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-// An image this host client has pulled as anyone could, and still has, is not asked for again: a
-// registry limits how often it is. One that is only there, from whatever pull, is not taken on trust.
-func TestAPublicImageIsPulledOnce(t *testing.T) {
-	t.Parallel()
-	rig, eng := newServiceRig(t)
-	eng.note("pull " + pgImage) // the host has the image, from a pull with its own login, say
-	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nservices: [{name: postgres, image: " + pgImage + "}]\n"})
-	pulls := func() (n int) {
-		for _, e := range eng.events() {
-			if strings.HasPrefix(e, "pull ") {
-				n++
-			}
-		}
-		return n
-	}
-	for gen, want := range []int{2, 2} {
-		if _, err := rig.m.Create(t.Context(), envSpec(repo, gen)); err != nil {
-			t.Fatal(err)
-		}
-		if pulls() != want {
-			t.Fatalf("generation %d: %d pulls in all, want %d", gen, pulls(), want)
-		}
-	}
-}
 
 // A host with no room for the services starts none of them and says so in words the server places
 // the run again on; an image it cannot pull as anyone could fails the start.
