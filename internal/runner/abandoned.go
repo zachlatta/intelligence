@@ -563,18 +563,40 @@ func isSafeGitRef(ref string) bool {
 	return cleaned == ref && !strings.HasPrefix(cleaned, "/") && !strings.Contains(cleaned, "..")
 }
 
+// openRootRegular opens the regular file rel in root, and nothing else: no link anywhere on the way,
+// not one that stays in root either (os.Root follows those, whatever flags it is given), and no FIFO
+// or device, which it does not wait for.
 func openRootRegular(root *os.Root, rel string) (*os.File, error) {
-	f, err := root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		if fi, err := root.Lstat(dir); err != nil {
+			return nil, err
+		} else if !fi.IsDir() {
+			return nil, errors.New("not in a directory")
+		}
 	}
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
+	// A file its writer replaced (a rename) between the two looks is looked at again.
+	for range 5 {
+		was, err := root.Lstat(rel)
+		if err != nil {
+			return nil, err
+		}
+		if !was.Mode().IsRegular() {
+			return nil, errNotRegular
+		}
+		f, err := root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		is, err := f.Stat()
+		if err == nil && is.Mode().IsRegular() && os.SameFile(was, is) {
+			return f, nil
+		}
 		_ = f.Close()
-		return nil, errors.New("not a regular file")
 	}
-	return f, nil
+	return nil, errNotRegular
 }
+
+var errNotRegular = errors.New("not a regular file")
 
 func readRootRegularBounded(root *os.Root, rel string, limit int64) (string, error) {
 	f, err := openRootRegular(root, rel)

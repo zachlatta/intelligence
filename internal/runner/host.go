@@ -1084,7 +1084,7 @@ func (m *Manager) download(ctx context.Context, url, to string, size int64, sum 
 }
 
 func (m *Manager) upload(ctx context.Context, url, dir, name string, size int64) error {
-	f, err := openGuest(dir, name)
+	f, err := openGuest(filepath.Dir(dir), filepath.Join(filepath.Base(dir), name))
 	if err != nil {
 		return err
 	}

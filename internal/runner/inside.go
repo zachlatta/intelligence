@@ -903,7 +903,7 @@ func fileOf(name string) (*File, error) {
 // ReadMeta reads a checkpoint's meta.json from dir.
 func ReadMeta(dir string) (Meta, error) {
 	var m Meta
-	b, err := readGuest(dir, MetaName)
+	b, err := readGuestResult(dir, MetaName)
 	if err != nil {
 		return m, err
 	}
