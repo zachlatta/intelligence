@@ -1,5 +1,13 @@
 [
   {
+    "id": "repository-environments",
+    "released": "2026-12-24",
+    "title": "A repository can say how it is set up, and its V2 runs start ready",
+    "summary": "Commit .intelligence/environment.yaml to a repository and each V2 run of it starts with its services running (a Postgres, say, reachable by name), its setup done and its check passed, before any agent begins. A run's page (/workflow-runs) has an Environment card: each service, the setup and the check, how long each took, and what the file asks for that is not applied yet. A setup that fails stops the start and says which command failed and why. intelligence environment check tells you, or an agent, whether a file is right and what it would start.",
+    "media": "repository-environments.png",
+    "mediaAlt": "A workflow run's page on a local instance with throwaway data. In the side column an Environment card lists postgres, service, up to 1024 MB, 5s; cache, service, up to 256 MB; Setup, uv sync --frozen; npm ci, 38s; and Check, make smoke, 3s, with the note: Not applied yet: packages, secrets. Read and recorded; nothing acts on them."
+  },
+  {
     "id": "measured-light-runs",
     "released": "2026-12-23",
     "title": "Small jobs start even when a host's CPU is busy",

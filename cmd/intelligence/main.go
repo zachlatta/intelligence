@@ -139,12 +139,15 @@ func main() {
 		os.Exit(runPaseo(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "commit-check":
 		os.Exit(runCommitCheck(ctx, os.Args[2:], os.Getenv, os.Hostname, os.Stderr))
+	case "environment":
+		// checks a repository's .intelligence/environment.yaml, offline
+		os.Exit(runEnvironment(os.Args[2:], os.Stdout, os.Stderr))
 	case "vapid-keys":
 		err = runVAPIDKeys(os.Args[2:], os.Stdout)
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
