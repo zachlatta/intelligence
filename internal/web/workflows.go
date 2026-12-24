@@ -1807,6 +1807,11 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		checkout, err := readRunCheckout(ctx, v.pool, id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		var waitTarget workflow.RunWaitTarget
 		if run.Status == workflow.Waiting || run.Status == workflow.ParkedSignoff {
 			waitTarget, err = workflow.EvaluateRunWaitTarget(ctx, v.pool, run.ID, cfg.Now())
@@ -1820,7 +1825,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			waitTarget = workflow.RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}
 		}
 		slices.Reverse(emails) // oldest first, as a thread reads
-		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "Environment": environment, "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "WaitTarget": waitTarget, "Steps": stepViews(run, events, visits, cfg.Now()),
+		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "Environment": environment, "Checkout": checkout, "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "WaitTarget": waitTarget, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
 			"DevboxTeardownAt": devboxTeardownAt, "DevboxTeardownIn": devboxTeardownIn,

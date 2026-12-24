@@ -146,6 +146,18 @@ type runEnvironmentView struct {
 	NotApplied []string
 }
 
+// readRunCheckout is how run's newest container made its checkout, "from the saved copy in 14.2 s" say, as
+// its ready phase has it (runner's checkoutDetail); "" when it says nothing.
+func readRunCheckout(ctx context.Context, p *pgxpool.Pool, run string) (string, error) {
+	var s string
+	err := p.QueryRow(ctx, `SELECT substr(detail, length('checkout ') + 1) FROM run_container_events
+		WHERE run_id = $1::uuid AND phase = 'ready' AND detail LIKE 'checkout %' ORDER BY id DESC LIMIT 1`, run).Scan(&s)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return s, err
+}
+
 // readRunEnvironment is run's environment as the page's reader may see it; nil for a run with none.
 func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runEnvironmentView, error) {
 	var definition []byte

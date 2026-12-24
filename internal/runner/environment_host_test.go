@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
 )
 
 // serviceEngine is startEngine with services, whose run containers run the real runner
@@ -33,6 +35,8 @@ type serviceEngine struct {
 	images   map[string]bool
 	inUse    map[string]bool // images RemoveUnusedImage leaves
 	onRun    func()          // as a service starts
+	environ  []string        // more of the run containers' environment
+	ran      []ContainerSpec // the run containers started
 }
 
 func (e *serviceEngine) note(s string) {
@@ -62,7 +66,10 @@ func (e *serviceEngine) Run(_ context.Context, s ContainerSpec) error {
 	if err != nil {
 		return err
 	}
-	c.Environ = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "TEST_IO="+c.IO)
+	e.mu.Lock()
+	c.Environ = append(append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "TEST_IO="+c.IO), e.environ...)
+	e.ran = append(e.ran, s)
+	e.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	e.startEngine.mu.Lock()
@@ -98,8 +105,11 @@ func (e *serviceEngine) Stop(ctx context.Context, container string, grace time.D
 func (e *serviceEngine) RemoveRun(ctx context.Context, runID string) error {
 	e.mu.Lock()
 	var all []string
+	n, _ := netfw.NamesFor(runID)
 	for c := range e.stops {
-		all = append(all, c)
+		if strings.HasPrefix(c, "ir-"+n.Short+"-") {
+			all = append(all, c)
+		}
 	}
 	e.mu.Unlock()
 	for _, c := range all {

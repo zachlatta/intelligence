@@ -109,6 +109,8 @@ type rootCredential struct {
 	Token         string    `json:"token"`
 	Generation    int       `json:"generation"`
 	HardExpiresAt time.Time `json:"hard_expires_at"`
+	// AccountID is the run's account; 0 from a server that does not say.
+	AccountID int64 `json:"account_id"`
 }
 
 // ownerPath is the server's V2 path of a run.

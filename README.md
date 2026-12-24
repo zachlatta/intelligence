@@ -2024,7 +2024,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   the repository (`--filter=blob:none`) onto the run branch from `origin/<base>` (the default
   branch unless named), and restores the checkpoint in `io/restore` onto a fresh clone: the bundle
   (checked against its sha256 and `git bundle verify`), then the diff. A checkout the work
-  directory already has (a restarted container) is kept as is. With a gateway proxy, git's HTTPS goes
+  directory already has (a restarted container) is kept as is. A workflow run's clone starts from the
+  host's saved copy of the repository when it has one (Saved copies of repositories (V2), below).
+  With a gateway proxy, git's HTTPS goes
   through its CONNECT port with the gateway token. It then starts the run's own Paseo daemon
   through `intelligence-runtime-env` (so its agents get the gateway logins, at its relay) and serves it on
   `io/paseo.sock`, a Unix socket it bridges to the daemon's loopback port, with the daemon's local
@@ -2428,6 +2430,69 @@ the whole of it on fenced networks: a small repository's setup, check and gate r
 name, and neither the service nor the run container reaches the internet, the host or another run's
 service. They skip without Docker, and the second without `nft`.
 `INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
+
+### Saved copies of repositories (V2)
+
+A host keeps one copy of each repository its V2 workflow runs use, per account, and a new run container
+gets the repository's data from it and only what is new from GitHub. The run starts at the same commit,
+with the same refs, configuration and files, as with a whole download. `HOST_RUNNER_SAVED_COPIES=off`
+turns it off: every start downloads, nothing is asked or said about copies, and those there are go when
+the host client starts. V1 runs, bots' turns and repositories that are not on github.com have no part in
+it. `internal/runner/savedcopy.go` is the store; `repocopy.go` fills it with repositories.
+
+**A start.** Before the container exists, the host asks the server for the run's own login to the
+repository, as the run's `git-credential` does, and has GitHub answer it (`git ls-remote`, the login sent
+with the first request, so GitHub judges it for a public repository too). Only if both accept does the
+host look whether it has a copy. It then copies the copy's files into the run's work directory
+(`/work/.saved-copy`), checking each one's SHA-256 as it goes. The runner makes the checkout's repository
+around those files, fetches every branch and tag from GitHub with the run's login, and checks out. A run
+that may not read the repository gets nothing, and hears what it would hear if there were no copy. A copy
+is under its account's id, which the server gives with the run credential; a server that gives none, no
+copy.
+
+**The copy** is Git's pack files of the default branch (every commit and tree, and the files of the newest
+commit) and a record, `copy.json`, that lists them with their sizes and checksums, in
+`<HOST_RUNNER_STATE_DIR>/saved-copies/<sha256 of kind, account and name>/`. It has no Git configuration,
+hooks, refs or remote, and no login. Only the host writes it: once a run that was let in is ready, the
+host fetches the default branch from GitHub, with that run's login, in a scratch repository with no
+configuration of anyone's. Nothing is taken from a run's checkout.
+
+**A run cannot change it.** No container has the store mounted, and what a run gets are new files of its
+own: not a mount, and not hard links, which would be the same files under a second name. The host puts
+them there when no container of the run exists, in a directory it has just made.
+
+**When something is wrong** the start downloads as it always did, and says why in its phases. A file that
+is missing, cut short or changed does not match the record, and the copy is thrown away. One whose files
+match but that Git cannot use is made anew after the start. The record is replaced last, by a rename, so
+half a refresh is never read: what a host client that stopped left is removed by the next refresh. Starts
+at once each copy for themselves; one refresh runs at a time on a host, and the others then find it done.
+After a force-push to the default branch, or when another branch becomes the default, the copy is made
+anew, without what was taken out; it is made anew too once it has over 240 files (about 30 refreshes).
+
+**Limits**, checked every hour and at each refresh. A copy goes 72 hours after its last refresh; every
+start of its repository refreshes it. The disk is low under 20 GiB free, what the scheduler books for one
+run: then nothing is saved, and the copies refreshed longest ago go until it is not. All copies together
+take at most 20 GiB and one a quarter of that. On a disk under 200 GiB each 20 GiB is a tenth of the disk
+instead. A repository over the limit for one is remembered as such for 72 hours and downloaded each time.
+A copy is moved out of the way before it is removed, and only while no start is reading any.
+
+**State.** The `ready` phase in `run_container_events` says where the checkout is from and how long it
+took, the host's part (login, copying) included: `checkout from the saved copy in 14.2 s`, or `checkout
+downloaded in 120.0 s: no saved copy yet` with the reason. The run's page says it too. A start with the
+setting off, or that kept a checkout it had, says nothing there.
+
+```sql
+-- starts from the copy beside downloaded ones, by host and repository
+SELECT e.host, r.repo, CASE WHEN e.detail LIKE 'checkout from the saved copy%' THEN 'copy' ELSE 'downloaded' END AS source,
+       count(*) AS starts, percentile_cont(0.5) WITHIN GROUP (ORDER BY s.seconds) AS median_s, max(s.seconds) AS worst_s
+FROM run_container_events e JOIN workflow_runs r ON r.id = e.run_id
+CROSS JOIN LATERAL (SELECT substring(e.detail FROM ' in ([0-9.]+) s')::float8 AS seconds) s
+WHERE e.phase = 'ready' AND e.detail LIKE 'checkout %' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
+
+-- why starts were downloaded
+SELECT split_part(detail, ' s: ', 2) AS why, count(*) FROM run_container_events
+WHERE phase = 'ready' AND detail LIKE 'checkout downloaded%' GROUP BY 1 ORDER BY 2 DESC;
+```
 
 ### Run container liveness (V2)
 
@@ -9548,6 +9613,8 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_RUNNER_TOOLS_DIR`: optional; an absolute directory of tools the runtime image does not bake
   (`pdw` in its `bin/`), mounted read-only in every run container at `/opt/intelligence/tools`
   (Run containers (V2), Tools and PDW); unset mounts none.
+- `HOST_RUNNER_SAVED_COPIES`: `off` has every V2 run download its repository; default `on`, and the
+  host keeps a copy of each to start runs from (Saved copies of repositories (V2)).
 - `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
   (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
   host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.
