@@ -60,9 +60,9 @@ One binary, with these commands:
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
   run's container: its agent socket serves only the run's own moves.
-- `intelligence bot ls|show|create|message|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
+- `intelligence bot ls|show|create|reflect|message|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
-  `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
+  `reflect`, `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
   `advise`, `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
   `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
@@ -5390,7 +5390,8 @@ thread nor a routine holds up the main chat. The rules:
   false), where every turn has the main folder.
 
 `bot_thread_status` has each thread with its own live activity (its turn, what waits behind it, the
-routines posting to it and its goal), and `bot_status.active_turns` counts a bot's turns at work.
+routines posting to it and its goal), and `bot_status.active_turns` counts a bot's turns at work, a
+reflection (below) included: it takes one of the bot's places, though `active_turn_id` never names it.
 
 *Deploying and going back.* The server goes first, then the hosts, which update themselves from it.
 In between, an old host is sent nothing it cannot read (`laneId` goes only to a host that reports

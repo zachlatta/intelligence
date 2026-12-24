@@ -236,6 +236,8 @@ LEFT JOIN LATERAL (
 
 COMMENT ON COLUMN bot_status.active_turn_id IS 'One of its turns that run now: the main chat''s when it runs. Never a topic''s (comms_topic_status) nor a reflection (last_reflect_*)';
 COMMENT ON COLUMN bot_status.queued_turns IS 'Turns that wait to start, over all its threads and routines, but for topics'' and a reflection';
+COMMENT ON COLUMN bot_status.active_turns IS 'Turns starting or running now, over all its threads and routines, and a reflection, which takes one of its max_turns places too; not topics'', which take none';
+COMMENT ON COLUMN bot_status.background_turns IS 'How many of its turns run now outside its main chat, a reflection included and topics'' not';
 COMMENT ON COLUMN bot_status.last_reflect_turn_id IS 'Its newest reflection (bot_turns.id), whatever became of it; NULL before the first';
 COMMENT ON COLUMN bot_status.last_reflect_status IS 'That turn''s status: queued, starting, running, succeeded, failed or canceled';
 COMMENT ON COLUMN bot_status.last_reflect_summary IS 'What it says it changed, or why it failed';

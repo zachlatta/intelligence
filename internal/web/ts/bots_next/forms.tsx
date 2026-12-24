@@ -212,7 +212,7 @@ function Reflection({ bot, now, last }: { bot: BotRosterRow; now: Defaults; last
     if (await engine.attempt(() => fetchJSON<BotReflectResponse>("POST", url, {}, { redirectOnUnauthorized: true }), "Reflecting in the background.")) await refresh();
   };
   return (
-    <section aria-label="Reflection" data-reflection className="flex flex-col gap-3 rounded-xl border border-solid border-line p-3.5">
+    <section aria-label="Reflection" className="flex flex-col gap-3 rounded-xl border border-solid border-line p-3.5">
       <label className="check"><input type="checkbox" name="reflectEnabled" defaultChecked={now.reflectEnabled} onChange={() => engine.haptics.play("tick")} /> Learn in the background (it goes over recent chats and failures, and tidies its own memory and skills; it never posts or notifies you)</label>
       <div className={FIELDS}>
         <Field label="At most every" hint="hours, 1 to 168"><input name="reflectEveryHours" type="number" min={1} max={168} step={1} required defaultValue={now.reflectEveryHours} /></Field>
