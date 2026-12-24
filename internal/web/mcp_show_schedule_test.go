@@ -82,7 +82,7 @@ func TestMCPShowScheduleApprovesAnAgentsScheduleInline(t *testing.T) {
 	sendReport(t, h, wfReport())
 	wf := scheduleWorkflow(t, h)
 	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
-	_, status, id := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Price watch","input":"Check the price of the <b>widget</b>.","every":"2h","maxRuns":12}`)
+	_, status, id := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Price watch","input":"Check the price of the <b>widget</b>.","every":"2h","maxRuns":12,"runsMayEnd":true}`)
 	if status != "pending_approval" {
 		t.Fatalf("host schedule status = %s", status)
 	}
@@ -107,7 +107,7 @@ func TestMCPShowScheduleApprovesAnAgentsScheduleInline(t *testing.T) {
 
 	body, version := schedulePanel(t, h, shown.EmbedURL+"&theme=dark")
 	for _, want := range []string{`data-state="ready"`, `data-theme="dark"`, "Price watch", "Task from Intelligence", "every 2h",
-		"Check the price of the &lt;b&gt;widget&lt;/b&gt;.", "host:host-1", "12 runs", `id="approve-form"`, `data-action="approve"`,
+		"Check the price of the &lt;b&gt;widget&lt;/b&gt;.", "host:host-1", "12 runs", "a V2 run it started may end this schedule", `id="approve-form"`, `data-action="approve"`,
 		`action="/embed/form/workflow-schedules/` + id + `/approve"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("schedule panel missing %q", want)

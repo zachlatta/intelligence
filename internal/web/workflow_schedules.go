@@ -3,10 +3,14 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/schedule"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Workflow schedules' writes (internal/schedule): a signed-in browser's same-origin JSON request,
@@ -48,6 +52,7 @@ func (a *app) routeWorkflowSchedules(mux *http.ServeMux) {
 		mux.HandleFunc("POST /api/workflow-schedules/{id}/"+action, a.scheduleRoute(a.scheduleAction(action)))
 	}
 	mux.HandleFunc("POST /api/workflow-schedules/{id}/run", a.scheduleRoute(a.runScheduleNow))
+	mux.HandleFunc("POST /api/workflow-runs/{id}/schedule/end", a.hostWrite(a.endRunSchedule))
 }
 
 // createSchedule: POST /api/workflow-schedules with a schedule.Spec: 201 {"id", "status"}.
@@ -138,5 +143,42 @@ func (a *app) runScheduleNow(account int64, actor schedule.Actor) http.HandlerFu
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"runId": run})
+	}
+}
+
+// endRunSchedule: POST /api/workflow-runs/{id}/schedule/end with {"scheduleId", "why"}: the V2 run
+// {id} ends the schedule that started it (schedule.EndFromRun): 200 schedule.EndResult, or a
+// refusal {"message", "code"}. It takes the run's host key with the run's credential and container,
+// which only the host's agent socket has: never a host key alone, a browser or another run.
+func (a *app) endRunSchedule(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ScheduleID string `json:"scheduleId"`
+			Why        string `json:"why"`
+		}
+		if !decodeWorkflowJSON(w, r, &req) {
+			return
+		}
+		id := r.PathValue("id")
+		c, ok := a.runRoot(w, r, host, id, r.Header.Get(runner.ContainerHeader))
+		if !ok {
+			return
+		}
+		if c.AccountID != acct.ID {
+			runCredentialError(w, runcreds.ErrWrongRun)
+			return
+		}
+		res, err := a.schedules.EndFromRun(workflow.WithHostActor(r.Context(), workflow.HostActor{Host: host}), acct.ID, schedule.RunCaller{RunID: id, Host: host, ContainerID: c.ContainerID,
+			Generation: c.Generation, CredentialID: c.ID}, req.ScheduleID, req.Why)
+		var refused *schedule.Error
+		switch {
+		case errors.As(err, &refused):
+			writeJSONStatus(w, refused.Status, map[string]string{"message": refused.Msg, "code": refused.Code})
+		case err != nil:
+			log.Printf("run %s: ending its schedule: %v", id, err)
+			workflowMessage(w, http.StatusInternalServerError, "Could not end the schedule; nothing changed. Please try again.")
+		default:
+			writeJSON(w, res)
+		}
 	}
 }

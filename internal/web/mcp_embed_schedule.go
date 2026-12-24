@@ -73,6 +73,7 @@ type embedSchedulePageData struct {
 	Approved       bool
 	NeedsApproval  bool
 	Staged         bool
+	RunsMayEnd     bool
 	Version        string
 	Token          string
 	Decided        string
@@ -176,6 +177,7 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 			data.Input, data.InputTruncated = truncateRunes(strings.TrimSpace(s.Input), embedScheduleInputRunes)
 			data.Status, data.StatusText, data.Approved = s.Status, scheduleStatusText(s), s.ApprovedAt != nil
 			data.NeedsApproval = scheduleNeedsApproval(s.Status, s.ApprovedAt)
+			data.RunsMayEnd = s.RunsMayEnd
 			data.Staged = s.Status == schedule.StatusPaused
 			data.Version = scheduleVersion(s.UpdatedAt)
 			if data.NeedsApproval {

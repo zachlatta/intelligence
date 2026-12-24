@@ -43,6 +43,7 @@
       <dt>Workflow</dt><dd>{{.WorkflowName}}</dd>
       <dt>When</dt><dd>{{.Cadence}}{{if .Timezone}} ({{.Timezone}}){{end}}</dd>
       {{if .Limits}}<dt>Limit</dt><dd>{{.Limits}}</dd>{{end}}
+      <dt>Ending</dt><dd>{{if .RunsMayEnd}}a V2 run it started may end this schedule{{else}}its V2 runs may not end it{{end}}</dd>
       <dt>Overlap</dt><dd>{{.Overlap}}</dd>
       {{if .Orchestrator}}<dt>Model</dt><dd>{{.Orchestrator}}</dd>{{end}}
       <dt>From</dt><dd><span class="mono">{{.CreatedBy}}</span>{{if ne .UpdatedBy .CreatedBy}} · changed by <span class="mono">{{.UpdatedBy}}</span>{{end}}{{if .Source}} · <span class="mono">{{.Source}}</span>{{end}}</dd>

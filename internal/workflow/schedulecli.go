@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // ScheduleCLIUsage is `intelligence schedule`'s help.
@@ -24,10 +26,11 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
                                     [--provider <p> --model <m> [--thinking <t>]]
                                     [--overlap skip|queue|allow] [--queue-priority scheduled|normal] [--catch-up <duration>]
                                     [--max-runs <n>] [--expires-at <RFC 3339> | --expires-in <duration>]
-                                    [--source <text>] [--paused]
+                                    [--source <text>] [--paused] [--runs-may-end]
        intelligence schedule update <id> [any create flag] (only what it names changes; a new
                                     --cron keeps the zone, and --tz alone moves a cron schedule)
        intelligence schedule pause|resume|run|delete <id>
+       intelligence schedule end <id> [--why <text>]     (only inside a V2 run the schedule started)
 
 A workflow schedule starts a run of a workflow, with the same input each time, on a cadence: a
 five-field cron expression in a time zone (default UTC), an interval of at least 1m, or once at an
@@ -44,9 +47,15 @@ audit schedules). --catch-up: how late a slot may still run
 after a restart (default 1h); later ones are recorded missed. --max-runs and --expires-at end it.
 
 Made or changed with this host's key, a schedule waits for approval in a browser (/schedules)
-before it fires. pause and delete always work (a run's stop condition can end its own schedule);
-resume and run only work on a schedule that was approved. create --paused stages one: approval
+before it fires. pause and delete always work with it (so a V1 run's stop condition can end its own
+schedule); resume and run only work on a schedule that was approved. create --paused stages one: approval
 keeps it paused, and resume starts it when you choose (a cutover from another scheduler).
+
+A V2 run has no host key. It can do one thing to a schedule: end, for the schedule whose slot started
+it, when that schedule was approved with --runs-may-end (--runs-may-end=false takes it back) and has
+not changed since. No later slot starts a run; the run, the schedule and its firings stay, and the
+request is kept in workflow_schedule_end_requests. Ending it again changes nothing. Inside a V2 run,
+delete means end (instructions written for V1 say delete), and the other commands are refused.
 
 ls and show read workflow_schedule_status and workflow_schedule_firings through /api/sql. It
 reaches the server with this host's key (HOST_SERVER and the key, as the host client has them), so
@@ -63,7 +72,7 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, pause, resume, run or delete"))
+		return usage(errors.New("want ls, show, create, update, pause, resume, run, delete or end"))
 	}
 	cmd, rest := args[0], args[1:]
 	needID := func() (string, []string, error) {
@@ -100,6 +109,21 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 		}
 		fmt.Fprintln(stdout)
 		return SQLCLI(ctx, "sql", []string{format, strings.ReplaceAll(scheduleFiringsSQL, "$ID", id)}, getenv, stdin, stdout, stderr, client)
+	case "end":
+		id, more, err := needID()
+		if err != nil {
+			return usage(err)
+		}
+		fs := flag.NewFlagSet("intelligence schedule end", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		why := fs.String("why", "", "")
+		if err := fs.Parse(more); err != nil {
+			return usage(err)
+		}
+		if fs.NArg() > 0 {
+			return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+		}
+		return endOwnSchedule(ctx, id, *why, getenv, stdout, stderr, client)
 	case "pause", "resume", "run", "delete":
 		id, more, err := needID()
 		if err != nil {
@@ -107,6 +131,14 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 		}
 		if len(more) > 0 {
 			return usage(fmt.Errorf("%s takes only the schedule id", cmd))
+		}
+		if agentSock(getenv) != "" {
+			if cmd == "delete" {
+				fmt.Fprintln(stderr, "A V2 run cannot delete a schedule; ending it instead, which keeps its history.")
+				return endOwnSchedule(ctx, id, "", getenv, stdout, stderr, client)
+			}
+			fmt.Fprintf(stderr, "Nothing changed: a V2 run cannot %s a schedule. To end the schedule that started this run, run: intelligence schedule end %s\n", cmd, id)
+			return 1
 		}
 		method, path := http.MethodPost, "/api/workflow-schedules/"+url.PathEscape(id)+"/"+cmd
 		if cmd == "delete" {
@@ -179,6 +211,35 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 	return usage(fmt.Errorf("unknown command %q", cmd))
 }
 
+// endOwnSchedule asks the server, through a V2 run container's agent socket, to end schedule id,
+// which must be the one that started this run. Exit 0 only when the schedule has ended.
+func endOwnSchedule(ctx context.Context, id, why string, getenv func(string) string, stdout, stderr io.Writer, client *http.Client) int {
+	if agentSock(getenv) == "" {
+		fmt.Fprintln(stderr, "end works only inside a V2 run that the schedule started. Here, use: intelligence schedule pause or delete")
+		return 1
+	}
+	run := getenv(runner.EnvRunID)
+	if !uuidRe.MatchString(run) {
+		fmt.Fprintln(stderr, runner.EnvRunID+" does not name this container's run. The schedule was not ended.")
+		return 1
+	}
+	raw, code := scheduleRequest(ctx, http.MethodPost, "/api/workflow-runs/"+run+"/schedule/end", map[string]any{"scheduleId": id, "why": why}, getenv, stderr, client)
+	if code != 0 {
+		fmt.Fprintf(stderr, "Schedule %s is not known to have ended. After a connection or server error, running this again is safe.\n", id)
+		return code
+	}
+	var out struct {
+		Outcome string `json:"outcome"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || (out.Outcome != "ended" && out.Outcome != "already_ended") {
+		fmt.Fprintf(stderr, "The server's answer was not understood, so schedule %s is not known to have ended. Running this again is safe.\n", id)
+		return 1
+	}
+	fmt.Fprintln(stdout, out.Message)
+	return 0
+}
+
 const scheduleListSQL = `SELECT id, name, status, workflow_name AS workflow,
   CASE WHEN cron <> '' THEN cron || ' ' || coalesce(nullif(timezone, ''), 'UTC') WHEN every_seconds IS NOT NULL THEN 'every ' || every_seconds || 's' ELSE 'once ' || run_at END AS cadence,
   coalesce(nullif(host, ''), '(workflow''s)') AS host, repo, queue_priority, next_fire_at, last_outcome, last_run_status, started, skipped, missed, refused
@@ -198,6 +259,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 		fs.String(name, "", "")
 	}
 	paused := fs.Bool("paused", false, "")
+	mayEnd := fs.Bool("runs-may-end", false, "")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -253,6 +315,9 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 			return nil, fmt.Errorf("--expires-in %q: want a duration such as 72h", strs["expires-in"])
 		}
 		body["expiresAt"] = time.Now().Add(d).UTC().Format(time.RFC3339)
+	}
+	if set["runs-may-end"] {
+		body["runsMayEnd"] = *mayEnd
 	}
 	if *paused {
 		if cmd != "create" {
