@@ -17,7 +17,7 @@ import (
 
 type auditRouteSpec struct {
 	Trail        string // audit_events, or another table audit_log reads (auditTrails)
-	ExemptReason string // required when Trail == "": why this route needs no audit record
+	ExemptReason string // why this route, or what else it does, needs no audit record; required when Trail == ""
 }
 
 // auditTrails are the tables the audit_log view reads.
@@ -180,7 +180,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bots/{id}/messages":                           {ExemptReason: "bot chat messages; message bodies must not be copied to audit_events"},
 	"POST /api/bots/{id}/routines/{rid}/run":                 {ExemptReason: "manual routine turn trigger already recorded in bot_routine_firings and bot_turns"},
 	"POST /api/bots/{id}/turns/{tid}/cancel":                 {ExemptReason: "bot turn execution control recorded on bot_turns"},
-	"POST /api/bots/{id}/turns/{tid}/retry":                  {ExemptReason: "bot turn execution retry recorded on bot_turns"},
+	"POST /api/bots/{id}/turns/{tid}/retry":                  {Trail: "audit_events", ExemptReason: "a retry that resumes a paused bot or routine is audited; the retry of the turn itself is on bot_turns"},
 	"POST /api/bots/{id}/turns/{tid}/dismiss":                {ExemptReason: "ephemeral UI dismissal of a failed turn notice"},
 	"POST /api/bots/{id}/routines/{rid}/test-gate":           {ExemptReason: "stateless dry-run gate command test; mutates no persisted state"},
 	"POST /api/bots/{id}/test-gate":                          {ExemptReason: "stateless dry-run gate command test; mutates no persisted state"},

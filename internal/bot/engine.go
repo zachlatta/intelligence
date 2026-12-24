@@ -589,7 +589,7 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time
 	if err != nil || before == after || after != RoutineAutoPaused {
 		return false, nil, err
 	}
-	if err := auditRoutineMove(ctx, tx, id, before, now); err != nil {
+	if err := auditRoutineMove(ctx, tx, id, before, false, now); err != nil {
 		return true, nil, err
 	}
 	if turnID != "" {

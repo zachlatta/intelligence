@@ -278,14 +278,14 @@ func saveMovedRoutine(ctx context.Context, tx pgx.Tx, r Routine, was string, now
 	if err := saveRoutine(ctx, tx, r, now); err != nil {
 		return err
 	}
-	return auditRoutineMove(ctx, tx, r.ID, was, now)
+	return auditRoutineMove(ctx, tx, r.ID, was, false, now)
 }
 
-// auditRoutineMove records that the server, with nobody asking, moved routine id from status was to
-// the one it has now. A one-time routine's own way through its one run is left out: it ends as its
+// auditRoutineMove records that routine id went from status was to the one it has now: as the change
+// of the request ctx carries when someone asked for it, else as the server's own. A one-time routine's own way through its one run is left out: it ends as its
 // slot fires, and is active again while that run is retried, which bot_routine_firings and bot_turns
 // say; its being paused, or let go on after that, is recorded like any other's.
-func auditRoutineMove(ctx context.Context, tx pgx.Tx, id, was string, now time.Time) error {
+func auditRoutineMove(ctx context.Context, tx pgx.Tx, id, was string, asked bool, now time.Time) error {
 	r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1`, id))
 	if err != nil {
 		return err
@@ -294,8 +294,10 @@ func auditRoutineMove(ctx context.Context, tx pgx.Tx, id, was string, now time.T
 	if r.Status == was || r.RunAt != nil && !paused(was) && !paused(r.Status) {
 		return nil
 	}
-	action := "bot_routine.auto_resume"
+	actor, action := audit.Actor{Kind: audit.ActorServer}, "bot_routine.auto_resume"
 	switch {
+	case asked:
+		actor, action = audit.ActorFrom(ctx), "bot_routine.update"
 	case paused(r.Status):
 		action = "bot_routine.auto_pause"
 	case r.Status == RoutineEnded:
@@ -306,9 +308,9 @@ func auditRoutineMove(ctx context.Context, tx pgx.Tx, id, was string, now time.T
 		return err
 	}
 	return audit.RecordTx(ctx, tx, audit.Entry{
-		CreatedAt: now, AccountID: audit.AccountID(account), Actor: audit.Actor{Kind: audit.ActorServer},
-		Action: action, ObjectType: "bot_routine", ObjectID: id,
-		Summary: map[string]any{"bot_id": r.BotID, "name": r.Name, "before": was, "after": r.Status, "failures": r.ConsecutiveFailures},
+		CreatedAt: now, AccountID: audit.AccountID(account), Actor: actor, Action: action, ObjectType: "bot_routine", ObjectID: id,
+		Summary: map[string]any{"bot_id": r.BotID, "name": r.Name, "status": r.Status, "before": was, "after": r.Status,
+			"changed_fields": []string{"status"}, "failures": r.ConsecutiveFailures},
 	})
 }
 

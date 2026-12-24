@@ -1134,3 +1134,64 @@ func createNamedWorkflow(t *testing.T, h http.Handler, name string) string {
 	}
 	return out.ID
 }
+
+// TestAuditRetryIsWhoeverAskedForIt: trying a run again puts its paused one-time routine, and with
+// resume its paused bot, back to work. That is the change of whoever asked, not the server's own.
+func TestAuditRetryIsWhoeverAskedForIt(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	sendReport(t, h, wfReport())
+	scan := func(sql string, args ...any) (out string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(t.Context(), sql, args...).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	do := func(h http.Handler, path, body string, header map[string]string) map[string]any {
+		t.Helper()
+		rec := call(t, h, http.MethodPost, path, body, header)
+		if rec.Code >= 300 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		out := map[string]any{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	key := hostJSON(keyOf(t, h, "host-1"))
+	ask := do(anon(h), "/api/agent-tokens", `{"scope":"all","actions":["input","bot_edit"],"ttl":"1h","reason":"retry test"}`, key)
+	token := ask["id"].(string)
+	do(h, "/api/agent-tokens/"+token+"/approve", `{}`, sameOriginFetch)
+	secret := do(anon(h), "/api/agent-tokens/"+token+"/claim", `{"claimSecret":"`+ask["claimSecret"].(string)+`"}`, key)["token"].(string)
+
+	for slug, c := range map[string]struct {
+		h      http.Handler
+		header map[string]string
+		who    string
+	}{
+		"browser": {h, sameOriginFetch, "browser " + ts.acct.Username},
+		"agent":   {anon(h), hostJSON(secret), "agent_token " + token},
+	} {
+		bot := do(h, "/api/bots", `{"slug":"`+slug+`","name":"Helper","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)["id"].(string)
+		routine := do(h, "/api/bots/"+bot+"/routines", `{"name":"Once","instructions":"Look once.","at":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`, sameOriginFetch)["id"].(string)
+		// its run was given up on, which paused it, and then its bot was paused
+		scan(`UPDATE bot_routines SET status = 'paused', run_at = now() - interval '1 day', next_at = NULL WHERE id = $1 RETURNING id::text`, routine)
+		scan(`UPDATE bots SET status = 'paused' WHERE id = $1 RETURNING id::text`, bot)
+		turn := scan(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at, status, outcome, error, finished_at, start_failed)
+			SELECT account_id, bot_id, id, 'routine', 'background', $2, 'scheduler', now(), 'failed', 'failed', 'could not start', now(), true
+			FROM bot_threads WHERE bot_id = $1 AND is_default RETURNING id::text`, bot, routine)
+
+		_, last := auditOf(t, d, 0)
+		do(c.h, "/api/bots/"+bot+"/turns/"+turn+"/retry", `{"resume":true}`, c.header)
+		got := scan(`SELECT coalesce(string_agg(concat_ws(' ', action, object_id, 'by', actor_kind, actor_id, summary->'changed_fields',
+				coalesce(summary->'before'->>'status', summary->>'before'), coalesce(summary->'after'->>'status', summary->>'after')), E'\n' ORDER BY id), '')
+			FROM audit_events WHERE id > $1`, last)
+		want := "bot.update " + bot + " by " + c.who + ` ["status"] paused active` + "\n" + "bot_routine.update " + routine + " by " + c.who + ` ["status"] paused active`
+		if got != want {
+			t.Errorf("%s: the retry recorded\n%s\nwant\n%s", slug, got, want)
+		}
+	}
+}

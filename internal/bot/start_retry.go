@@ -84,7 +84,7 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_failures = start_failures + 1 WHERE id = $1`, t.ID); err != nil {
 			return nil, err
 		}
-		if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, why+"; it is being retried", now); err != nil {
+		if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, why+"; it is being retried", false, now); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, t.BotID)
@@ -95,7 +95,7 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		return nil, err
 	}
 	if t.RoutineID != nil {
-		if err := moveRoutineTx(ctx, tx, now, `UPDATE bot_routines r SET status = 'paused', status_reason = $2, updated_at = $3
+		if err := moveRoutineTx(ctx, tx, false, now, `UPDATE bot_routines r SET status = 'paused', status_reason = $2, updated_at = $3
 			FROM old WHERE r.id = old.id AND r.run_at IS NOT NULL AND r.next_at IS NULL AND r.run_at <= $3`, *t.RoutineID, oneTimeNotDone, now); err != nil {
 			return nil, err
 		}
@@ -252,18 +252,19 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 }
 
 // oneTimeWaitsTx keeps a one-time routine whose slot has come active while its run waits to
-// start (FireDue leaves it alone meanwhile), saying why.
-func oneTimeWaitsTx(ctx context.Context, tx pgx.Tx, routine *string, why string, now time.Time) error {
+// start (FireDue leaves it alone meanwhile), saying why. asked: someone asked for the retry, so it
+// is their change.
+func oneTimeWaitsTx(ctx context.Context, tx pgx.Tx, routine *string, why string, asked bool, now time.Time) error {
 	if routine == nil {
 		return nil
 	}
-	return moveRoutineTx(ctx, tx, now, `UPDATE bot_routines r SET status = 'active', status_reason = $2, updated_at = $3
+	return moveRoutineTx(ctx, tx, asked, now, `UPDATE bot_routines r SET status = 'active', status_reason = $2, updated_at = $3
 		FROM old WHERE r.id = old.id AND r.run_at IS NOT NULL AND r.run_at <= $3 AND r.next_at IS NULL`, *routine, why, now)
 }
 
-// moveRoutineTx runs update, by which the server moves the routine named by its first argument
-// (locked as old) to another status, and audits the move if it made one.
-func moveRoutineTx(ctx context.Context, tx pgx.Tx, now time.Time, update string, args ...any) error {
+// moveRoutineTx runs update, which moves the routine named by its first argument (locked as old) to
+// another status, and audits the move if it made one, as asked for or as the server's own.
+func moveRoutineTx(ctx context.Context, tx pgx.Tx, asked bool, now time.Time, update string, args ...any) error {
 	var id, was string
 	err := tx.QueryRow(ctx, `WITH old AS (SELECT id, status FROM bot_routines WHERE id = $1 FOR UPDATE) `+update+` RETURNING r.id::text, old.status`, args...).Scan(&id, &was)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -272,7 +273,7 @@ func moveRoutineTx(ctx context.Context, tx pgx.Tx, now time.Time, update string,
 	if err != nil {
 		return err
 	}
-	return auditRoutineMove(ctx, tx, id, was, now)
+	return auditRoutineMove(ctx, tx, id, was, asked, now)
 }
 
 // oneTimeRanTx ends a one-time routine whose run has an agent now.
@@ -287,7 +288,7 @@ func oneTimeRanTx(ctx context.Context, tx pgx.Tx, turn string, now time.Time) er
 	if routine == nil {
 		return nil
 	}
-	return moveRoutineTx(ctx, tx, now, `UPDATE bot_routines r SET status = 'ended', status_reason = 'fired its one time', updated_at = $2
+	return moveRoutineTx(ctx, tx, false, now, `UPDATE bot_routines r SET status = 'ended', status_reason = 'fired its one time', updated_at = $2
 		FROM old WHERE r.id = old.id AND r.run_at IS NOT NULL AND r.run_at <= $2 AND r.next_at IS NULL
 		  AND r.status IN ('active', 'paused')`, *routine, now)
 }
@@ -540,8 +541,12 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 				}
 				b = locked
 				if b.Status == StatusPaused {
+					was := b
 					b.Status = StatusActive
 					if err := saveSettings(ctx, tx, b, now); err != nil {
+						return err
+					}
+					if err := auditBot(ctx, tx, "bot.update", &was, b, now); err != nil {
 						return err
 					}
 				}
@@ -594,7 +599,7 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL, start_alerted = false, retry_alerted_at = NULL WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
-		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", now)
+		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", true, now)
 	})
 	if err != nil || retry == "" {
 		return out, err

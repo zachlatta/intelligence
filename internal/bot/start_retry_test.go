@@ -415,8 +415,8 @@ func TestAOneTimeRoutineThatNeverStartsPausesAndCanBeRetried(t *testing.T) {
 	if r = f.routine(r.ID); r.Status != RoutineEnded {
 		t.Fatalf("ran: %+v", r)
 	}
-	if got, want := f.moves(r.ID), []string{"auto_pause: active to paused", "auto_resume: paused to active"}; !slices.Equal(got, want) {
-		t.Errorf("audited %q, want %q, and not its own one run", got, want)
+	if got, want := f.moves(r.ID), []string{"auto_pause: active to paused"}; !slices.Equal(got, want) {
+		t.Errorf("the server is said to have made %q, want %q: not the retry, nor the routine's own one run", got, want)
 	}
 }
 

@@ -34,7 +34,7 @@ func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Ti
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
-	if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, couldNotStart+ErrNoHost.Msg+"; it is being retried", now); err != nil {
+	if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, couldNotStart+ErrNoHost.Msg+"; it is being retried", false, now); err != nil {
 		return err
 	}
 	return publish(ctx, tx, account, t.BotID)
