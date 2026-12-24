@@ -4375,6 +4375,15 @@ The host-authenticated moves route accepts `{"move":"status","now":"...","eta":"
 it saves `workflow_runs.current_activity`, `activity_updated_at` and `activity_eta`, plus a
 `status` event, in one transaction without advancing the run. Normal account SQL isolation applies.
 Queued and ended runs refuse this move; a run waiting for a reply can still report activity.
+`--paused` (`"paused": true`) says that the run has stopped for now, such as to make room for another:
+`workflow_runs.paused_at` keeps since when, and its page and the runs table show **paused** rather
+than running. Only a running run can be paused, and it keeps its status, step, place and memory
+estimate: the flag is for readers, and neither the queue nor the stall watchdog reads it (add
+`--waiting-on <run id>` to pause for another run, which the watchdog then leaves alone as before). It
+ends by itself when the run reports again without it, makes any other move but `summarize`, gets
+input, a message or the watchdog's word to go on, or changes status or step (a trigger, so whatever
+makes the change). The notice that another run landed goes to every run on the repository and does
+not end it, unless the run was waiting on that one.
 Lines older than 30 minutes are marked stale. Ended runs show “Last activity”.
 The generated contract tells every orchestrator, including saved workflows, to report at
 step changes and during outside-party or long-job waits exceeding 10 minutes, saying what

@@ -56,6 +56,13 @@ func activityValues(m Move) (string, *time.Time, error) {
 	return line, eta, nil
 }
 
+// goesOn ends run runID's pause (status --paused), if it is paused: it moved, or was told to go on. A
+// change of its status or step ends one by itself (the trigger workflow_runs_end_pause).
+func goesOn(ctx context.Context, tx pgx.Tx, runID string) error {
+	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET paused_at = NULL WHERE id = $1 AND paused_at IS NOT NULL`, runID)
+	return err
+}
+
 // Sum the median completed duration of each remaining machine step. Prefer this
 // repository's samples per step, falling back to the same workflow's other repos.
 // Missing history for any step leaves the ETA unknown rather than inventing time.

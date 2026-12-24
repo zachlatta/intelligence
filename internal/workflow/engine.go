@@ -1577,7 +1577,8 @@ type Move struct {
 	Exclude   string `json:"exclude,omitempty"` // suggest: comma-separated provider/model routes to skip
 	Now       string `json:"now,omitempty"`     // status: one plain sentence on what the run is doing
 	WaitingOn string `json:"waitingOn,omitempty"`
-	ETA       string `json:"eta,omitempty"` // status: RFC3339 estimated completion, "" for unknown
+	Paused    bool   `json:"paused,omitempty"` // status: the run has stopped for now (workflow_runs.paused_at)
+	ETA       string `json:"eta,omitempty"`    // status: RFC3339 estimated completion, "" for unknown
 	// claim: what the run will change or publish; steer: optionally, what the two runs share
 	Deliverable string          `json:"deliverable,omitempty"`
 	Into        string          `json:"into,omitempty"`    // steer: the live run on the same deliverable
@@ -1647,9 +1648,17 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			}
 			r.Status = Running
 		}
+		if m.Paused && m.Move != "status" {
+			return bad("paused goes with status: intelligence workflow status --run %s --now '<why>' --paused", r.ID)
+		}
 		msg, err = e.move(ctx, tx, r, m)
 		if err != nil {
 			return err
+		}
+		if m.Move != "status" && m.Move != "summarize" { // status says itself whether it is paused
+			if err := goesOn(ctx, tx, r.ID); err != nil {
+				return err
+			}
 		}
 		if err := e.checkpointContainer(ctx, tx, r, m.Move); err != nil {
 			return err
@@ -1758,6 +1767,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err != nil {
 			return "", err
 		}
+		if m.Paused && r.Status != Running {
+			return "", conflict("Only a run at work can be paused, and this one is %s: report it without --paused.", strings.ReplaceAll(r.Status, "_", " "))
+		}
 		at := e.Now()
 		waiting := strings.TrimSpace(m.WaitingOn)
 		if waitsOnPerson(r) {
@@ -1778,14 +1790,14 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		estimated := false
 		if waiting != "" {
 			eta = nil
-		} else if eta == nil && r.Step >= 0 {
+		} else if eta == nil && r.Step >= 0 && !m.Paused {
 			eta, err = historyETA(ctx, tx, r, at)
 			if err != nil {
 				return "", err
 			}
 			estimated = eta != nil
 		}
-		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET current_activity=$2, activity_updated_at=$3, activity_eta=$4, updated_at=$3, activity_eta_estimated=$5, activity_waiting_on=$6 WHERE id=$1", r.ID, line, at, eta, estimated, waiting); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET current_activity=$2, activity_updated_at=$3, activity_eta=$4, updated_at=$3, activity_eta_estimated=$5, activity_waiting_on=$6, paused_at=CASE WHEN $7 THEN coalesce(paused_at, $3) END WHERE id=$1", r.ID, line, at, eta, estimated, waiting, m.Paused); err != nil {
 			return "", err
 		}
 		text := line + " · ETA unknown"
@@ -1798,7 +1810,12 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if waiting != "" {
 			text = line + " · waiting on " + waiting
 		}
-		return "Current activity saved; run status and step are unchanged.", e.event(ctx, tx, r, "status", nil, nil, text)
+		saved := "Current activity saved; run status and step are unchanged."
+		if m.Paused {
+			text += " · paused"
+			saved += " The run shows as paused until it reports again without --paused, moves or is told to go on."
+		}
+		return saved, e.event(ctx, tx, r, "status", nil, nil, text)
 	}
 	if m.Move == "project" {
 		if r.Status != FindingProject {
@@ -3046,6 +3063,11 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 	}
 	if err := e.unstall(ctx, tx, r, why); err != nil {
 		return err
+	}
+	if !landNoticeFrom(ctx) {
+		if err := goesOn(ctx, tx, r.ID); err != nil {
+			return err
+		}
 	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {

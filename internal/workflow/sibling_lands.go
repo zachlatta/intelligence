@@ -234,6 +234,19 @@ type landNotice struct {
 	revert       bool
 }
 
+type landNoticeKey struct{}
+
+// withLandNotice marks the notice that another run landed. Every run on the repository gets it, so a
+// paused one stays paused: it is news, not a word to go on.
+func withLandNotice(ctx context.Context) context.Context {
+	return context.WithValue(ctx, landNoticeKey{}, true)
+}
+
+func landNoticeFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(landNoticeKey{}).(bool)
+	return v
+}
+
 // liveNoticeStatuses are the runs a notice reaches: they have an orchestrator that can act on it.
 const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + "','" + WaitingGateway + "','" + WaitingQuota + "','" +
 	WaitingBudget + "','" + ParkedSignoff + "')"
@@ -246,7 +259,7 @@ const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + 
 // (tellOpenAsk): on 2026-12-08 such a run asked Zach whether to fix a failing image build that a
 // sibling fixed and landed eight minutes later, and its ask sat for 2 h 29 min after that.
 func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, error) {
-	ctx = withServiceMove(ctx)
+	ctx = withLandNotice(withServiceMove(ctx))
 	var origin string
 	if err := e.p.QueryRow(ctx, `SELECT coalesce(max(origin_url), '') FROM host_repositories WHERE host = $1 AND directory = $2`,
 		n.host, n.repo).Scan(&origin); err != nil {
@@ -283,8 +296,9 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		}
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			// a run waiting on this one (status --waiting-on, as a refused ask about its claim says)
-			// stops waiting with the notice, so the stall watchdog watches it again
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = '' WHERE id::text = $1 AND lower(btrim(activity_waiting_on)) = $2`, s.id, n.runID); err != nil {
+			// stops waiting with the notice, so the stall watchdog watches it again, and one paused for
+			// it goes on
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = '', paused_at = NULL WHERE id::text = $1 AND lower(btrim(activity_waiting_on)) = $2`, s.id, n.runID); err != nil {
 				return err
 			}
 			if s.landing {

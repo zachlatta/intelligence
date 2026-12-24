@@ -196,6 +196,9 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	}
 	text := withRedelivery(lost, "Continue this workflow in the same turn. Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"+step+sameTurnReminder)
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: "queue"})
+	if err := goesOn(ctx, tx, r.ID); err != nil {
+		return err
+	}
 	// A V2 run's orchestrator is in its container's own Paseo daemon: the command goes there.
 	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, time.Minute)
 	if err != nil {

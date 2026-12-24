@@ -685,6 +685,7 @@ type runRow struct {
 	ActivityWaitingOn                                                    string
 	CurrentActivity                                                      string
 	ActivityUpdatedAt, ActivityETA                                       *time.Time
+	PausedAt                                                             *time.Time // workflow_runs.paused_at
 	RequestedAt                                                          time.Time
 	AnsweredAt                                                           *time.Time
 	FirstUncheckedAt                                                     *time.Time
@@ -815,7 +816,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
  ws.needs_owner, ws.waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting'),
- coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, '')
+ coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, ''), r.paused_at
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
  JOIN workflow_run_wait_status ws ON ws.run_id=r.id
@@ -828,7 +829,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
@@ -914,6 +915,9 @@ func (r runRow) StatusLabel() string {
 		}
 		return "retrying"
 	}
+	if r.PausedAt != nil {
+		return "paused"
+	}
 	switch r.Status {
 	case workflow.WaitingDependency:
 		return "waiting on dependency"
@@ -989,6 +993,9 @@ func (r runRow) RetryDeadline() time.Time {
 }
 
 func (r runRow) StatusClass() string {
+	if r.PausedAt != nil {
+		return "st-queued"
+	}
 	switch r.Status {
 	case workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running:
 		return "st-running"
@@ -1112,6 +1119,9 @@ func stepViews(r runRow, events []runEvent, visits []stepVisit, now time.Time) [
 	if (r.Status == workflow.Running || r.Status == workflow.Waiting || r.Status == workflow.ParkedSignoff || r.Status == workflow.Stalled) && r.Step >= 0 && r.Step < len(out) {
 		v := &out[r.Step]
 		v.State, v.Label = "running", "running"
+		if r.PausedAt != nil {
+			v.Label = "paused"
+		}
 		if r.Status == workflow.Stalled {
 			v.State, v.Label = "stalled", "stalled"
 		}
