@@ -2148,10 +2148,10 @@ a setup calls are the checkout's own, so a restarted container runs them as the 
 1. `services`: the host pulls each image as anyone could, with no registry login of its own (a file
    cannot name a private image the host can read), starts the containers and waits until each is
    ready. A pull that meets a rate limit, a registry's 5xx or a network fault is tried four times in
-   all, 2, 5 and 15 seconds apart; a private or missing image fails at once. An image pulled so
-   before and still on the host is not asked for again, by a host client that restarted either
-   (Service images on disk, below). One with no `ready` is ready when it runs. For Postgres give `-h 127.0.0.1`: while its
-   entrypoint initializes, a server answers on the Unix socket only.
+   all, 2, 5 and 15 seconds apart; a private or missing image fails at once. An image pulled this way
+   before and still on the host is not asked for again, even after the host client restarts (Service
+   images on disk, below). A service with no `ready` is ready when it runs. For Postgres give
+   `-h 127.0.0.1`: while its entrypoint initializes, a server answers on the Unix socket only.
 2. `setup`: the commands, each with `sh -c`. Whatever a command leaves running, in a session of its
    own too, is killed with it before the start goes on (`internal/runner/confine_linux.go`).
 3. `check`.
@@ -2165,9 +2165,10 @@ its output (and a service's own), credentials redacted; it is not retried as a p
 **A bad file on the base branch** stops every new V2 run of the repository from starting, so no V2 run
 can fix it. Fix or remove the file with a V1 run or a direct commit to the base branch, then retry the
 failed runs: a retry is a new run and reads the file as it is then (the failed one keeps the one it
-pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always starts from
-the repository's default branch, so a file is first tried for real by the first run after it lands. Until
-then, `intelligence environment check` and the services, setup and check run by hand are what there is.
+pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always
+starts from the repository's default branch, so a file is first tried for real by the first run after
+it lands. Until then, `intelligence environment check` and the services, setup and check run by hand
+are what there is.
 
 ```sql
 -- how long each part of a run's start took
@@ -2177,11 +2178,11 @@ FROM run_container_events WHERE run_id = '<run id>' ORDER BY id;
 
 **No login during setup.** From the first of these phases until the check has passed, the container
 holds no provider login, PDW access or secret, and the commands get none of the names `env` may not set
-from the runner's own environment but those that describe the container (`PATH`, certificates and the like).
-The host replaces the gateway token in
-`io/gateway.json` with one for the `egress` route, which opens tunnels through the gateway's
-CONNECT port and nothing else (no provider, `/pdw/`, `/git/`, `/ssh/` or `/secrets/`), and closes the
-agent socket, so a setup downloads public packages but nothing of a private repository. The run's own
+from the runner's own environment but those that describe the container (`PATH`, certificates and the
+like). The host replaces the gateway token in `io/gateway.json` with one for the `egress` route, which
+opens tunnels through the gateway's CONNECT port and nothing else (no provider, `/pdw/`, `/git/`,
+`/ssh/` or `/secrets/`), and closes the agent socket, so a setup downloads public packages but nothing
+of a private repository. The run's own
 token and socket are back before the daemon's first agent, and only once no process of the setup's or
 check's is left and the runner has handed back a random value the host gave it, which it took out of
 their reach before the first command: the run's status alone, a file they can write, gives nothing
@@ -2204,8 +2205,8 @@ generation, and a lost host's cleanup (that generation's only).
 scheduler books: PDW's Postgres is 709 MB. The host keeps which images it pulled for services in
 `<HOST_RUNNER_STATE_DIR>/public-images.json` (`internal/runner/images.go`; the 256 last used). When the
 host client starts, and after each pull, it removes those that no service has started with for 7 days,
-but never one that the host had before, that has a tag or another name, or that a container uses, running or
-stopped. The runtime image is not among them.
+but never one that the host had before, that has a tag or another name, or that a container uses,
+running or stopped. The runtime image is not among them.
 
 **Booking.** Pinning an environment books its services' memory beside the run's own
 (`run_placements.services_mem`; `req_mem` stays the run container's own limit), on its host and
