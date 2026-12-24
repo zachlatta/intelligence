@@ -2162,7 +2162,7 @@ start, a restart onto a kept checkout included, so write a setup that can run ag
 failure fails the start, and the run's error has the command, its exit code and the last 20 lines of
 its output (and a service's own), credentials redacted; it is not retried as a passing fault is.
 
-**A bad file on the base branch** stops every V2 run of the repository from starting, so no V2 run
+**A bad file on the base branch** stops every new V2 run of the repository from starting, so no V2 run
 can fix it. Fix or remove the file with a V1 run or a direct commit to the base branch, then retry the
 failed runs: a retry is a new run and reads the file as it is then (the failed one keeps the one it
 pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always starts from

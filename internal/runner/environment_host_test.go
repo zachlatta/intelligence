@@ -651,6 +651,35 @@ func TestARestartedHostClientKeepsTheSetupIsolated(t *testing.T) {
 	}
 }
 
+// Whatever of the environment fails a start, the run's error ends with what to do about a bad file on
+// the base branch; a failure of anything else says nothing of it.
+func TestAnEnvironmentFailureSaysHowToRecover(t *testing.T) {
+	t.Parallel()
+	for name, file := range map[string]string{
+		"the file":  "version: 1\nsetpu: [make]\n",
+		"a service": "version: 1\nservices: [{name: postgres, image: " + pgImage + ", ready: {run: x, timeout: 1s}}]\n",
+		"the setup": "version: 1\nsetup: [exit 4]\n",
+		"the check": "version: 1\ncheck: exit 5\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rig, _ := newServiceRig(t)
+			repo, _ := repoWith(t, map[string]string{EnvironmentFile: file})
+			_, err := rig.m.Create(t.Context(), envSpec(repo, 0))
+			if err == nil || !IsEnvironmentFailure(err.Error()) || !strings.HasSuffix(err.Error(), environmentRecovery) {
+				t.Fatalf("create: %v", err)
+			}
+			if row := rig.srv.current(); !strings.HasSuffix(row.Detail, environmentRecovery) {
+				t.Errorf("reported %q", row.Detail)
+			}
+		})
+	}
+	rig, _ := newServiceRig(t)
+	if _, err := rig.m.Create(t.Context(), envSpec("file:///nonexistent/app.git", 0)); err == nil || strings.Contains(err.Error(), EnvironmentFile) {
+		t.Fatalf("a clone that fails: %v", err)
+	}
+}
+
 // A run with no file, a bot's turn and a run with no repository start as they did: one container,
 // no service, nothing else to wait for.
 func TestCreateWithoutAnEnvironment(t *testing.T) {

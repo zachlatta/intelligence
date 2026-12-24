@@ -22,6 +22,11 @@ import (
 // scheduler, which books their memory from then on, places the run again.
 const NoServiceRoom = "no room for the run's services: "
 
+// environmentRecovery ends the error of a start that the repository's environment failed: a V2 run
+// cannot land the fix for a file that keeps V2 runs from starting.
+const environmentRecovery = "\nIf " + EnvironmentFile + " on the base branch is what is wrong, no V2 run of the repository can start: " +
+	"fix or remove the file with a V1 run or a direct commit, then retry this run."
+
 // pullAllowance is how much longer a start may take for its services' images.
 const pullAllowance = 10 * time.Minute
 

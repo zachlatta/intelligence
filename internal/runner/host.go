@@ -596,6 +596,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		if cerr := m.teardown(cctx, r, "container_exit", failedStart); cerr != nil {
 			err = fmt.Errorf("%w (and its cleanup failed: %v)", err, cerr)
 		}
+		if IsEnvironmentFailure(err.Error()) {
+			err = fmt.Errorf("%w%s", err, environmentRecovery)
+		}
 		reportWith(cctx, PhaseFailed, err.Error(), "", "")
 		return CreateResult{}, err
 	}
