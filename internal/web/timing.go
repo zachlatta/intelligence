@@ -39,9 +39,9 @@ func signedInAs(r *http.Request, id int64) {
 	}
 }
 
-// timed serves mux, recording each request's route pattern, method, status and duration to rec.
+// timed serves next (the mux, compressed), recording each request's route pattern, method, status and duration to rec.
 // Nothing else about the request (path, query, headers, body) is recorded.
-func timed(rec *timing.Recorder, now func() time.Time, mux *http.ServeMux) http.Handler {
+func timed(rec *timing.Recorder, now func() time.Time, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := now()
 		acct := &requestAccount{}
@@ -60,7 +60,7 @@ func timed(rec *timing.Recorder, now func() time.Time, mux *http.ServeMux) http.
 			rec.Request(timing.Request{At: start, AccountID: acct.id.Load(), Method: r.Method,
 				Route: routeOf(r.Pattern), Status: status, Duration: now().Sub(start)})
 		}()
-		mux.ServeHTTP(sw, r)
+		next.ServeHTTP(sw, r)
 	})
 }
 

@@ -76,7 +76,7 @@ func render(w http.ResponseWriter, name string, data map[string]any) {
 }
 
 func hostNamed(reg *fleet.Registry, r *http.Request, name string) (fleet.Host, bool, error) {
-	list, err := reg.List(r.Context())
+	list, err := reg.ListWithoutEntryCounts(r.Context())
 	for _, b := range list {
 		if b.Report.Name == name {
 			return b, true, err

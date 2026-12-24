@@ -505,3 +505,56 @@ func TestRecordedAgentsWorkspaceLookupUsesIndexScan(t *testing.T) {
 		}
 	}
 }
+
+// workspace_status counts every workspace's agents in one pass over agents, and one workspace's by
+// index, with the rows its correlated counts gave: an account's own, zero for a workspace without
+// agents.
+func TestWorkspaceStatusCountsAgentsInOnePass(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, ann, _ := twoAccounts(t, d)
+	if _, err := d.Owner.Exec(ctx, `
+		INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES
+			('ann-h1', 1, 'k1', now()), ('ann-h2', 1, 'k2', now()), ('bob-h1', 2, 'k3', now());
+		INSERT INTO hosts (name, last_seen) VALUES ('ann-h1', now()), ('ann-h2', now()), ('bob-h1', now());
+		INSERT INTO workspaces (host, id, listed, tags)
+			SELECT h, 'w' || n, n % 5 <> 0, CASE WHEN n % 2 = 0 THEN '{Paseo GUI}'::text[] ELSE '{}' END
+			FROM unnest(ARRAY['ann-h1', 'ann-h2', 'bob-h1']) h, generate_series(1, 100) n;
+		INSERT INTO agents (host, id, workspace_id, status)
+			SELECT h, 'a' || n, 'w' || (n % 80 + 1), CASE WHEN n % 7 = 0 THEN 'running' ELSE 'idle' END
+			FROM unnest(ARRAY['ann-h1', 'ann-h2', 'bob-h1']) h, generate_series(1, 1000) n;
+		ANALYZE hosts, host_keys, workspaces, agents`); err != nil {
+		t.Fatal(err)
+	}
+	const reference = `SELECT w.*,
+		(SELECT count(*) FROM agents a WHERE a.host = w.host AND a.workspace_id = w.id)::int AS agents,
+		(SELECT count(*) FROM agents a WHERE a.host = w.host AND a.workspace_id = w.id AND a.status = 'running')::int AS running_agents
+		FROM workspaces w`
+	loops := regexp.MustCompile(`on agents\b.*loops=(\d+)`)
+	for role, c := range map[string]struct {
+		pool *pgxpool.Pool
+		rows int
+	}{"owner": {d.Owner, 302}, "account": {ann, 201}} {
+		var got, want string
+		var n int
+		const all = `SELECT count(*), coalesce(json_agg(v ORDER BY v.host, v.id), '[]')::text FROM `
+		if err := c.pool.QueryRow(ctx, all+`workspace_status v`).Scan(&n, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.pool.QueryRow(ctx, all+`(`+reference+`) v`).Scan(new(int), &want); err != nil {
+			t.Fatal(err)
+		}
+		if n != c.rows || got != want {
+			t.Errorf("%s: workspace_status has %d rows, want %d the same as the correlated counts:\n got %.600s\nwant %.600s", role, n, c.rows, got, want)
+		}
+		plan := strings.Join(strings1(t, c.pool, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM workspace_status"), "\n")
+		reads := loops.FindAllStringSubmatch(plan, -1)
+		if len(reads) != 1 || reads[0][1] != "1" {
+			t.Errorf("%s: workspace_status read agents more than once:\n%s", role, plan)
+		}
+		plan = strings.Join(strings1(t, c.pool, "EXPLAIN (COSTS OFF) SELECT * FROM workspace_status WHERE host = 'ann-h1' AND id = 'w3'"), "\n")
+		if !strings.Contains(plan, "agents_workspace") {
+			t.Errorf("%s: one workspace's status does not look its agents up by index:\n%s", role, plan)
+		}
+	}
+}

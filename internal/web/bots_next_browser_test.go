@@ -185,6 +185,7 @@ var bootScript = regexp.MustCompile(`(<script type="application/json" id="bots-n
 // the version and the bots, without what a bot's row got later, and a browser may keep the page.
 func (demo *botsNextDemo) oldPage(w http.ResponseWriter, r *http.Request) {
 	rec := httptest.NewRecorder()
+	r.Header.Del("Accept-Encoding") // its page is rewritten below, so not gzipped
 	anon(demo.h).ServeHTTP(rec, r)
 	page := bootScript.ReplaceAllFunc(rec.Body.Bytes(), func(m []byte) []byte {
 		parts := bootScript.FindSubmatch(m)

@@ -53,7 +53,7 @@ type AgentView struct {
 	PermissionStuck bool `json:"permissionStuck"`
 	hostclient.Agent
 	TranscriptSynced  bool `json:"transcriptSynced"`
-	TranscriptEntries int  `json:"transcriptEntries"`
+	TranscriptEntries int  `json:"transcriptEntries"` // 0 from ListWithoutEntryCounts
 	Archived          bool `json:"archived"`
 }
 
@@ -268,7 +268,13 @@ func removeArchivedChats(ctx context.Context, tx pgx.Tx, host string, at time.Ti
 // List returns every host by name. Its workspaces come with running agents first, then with any
 // agents, then the most recently active; agents are running first, then newest.
 func (r *Registry) List(ctx context.Context) ([]Host, error) {
-	return r.list(ctx, false, listScope{})
+	return r.list(ctx, listOptions{entryCounts: true})
+}
+
+// ListWithoutEntryCounts is List with every agent's TranscriptEntries left 0, for pages that do not
+// show it: counting reads the whole fleet's transcript entries.
+func (r *Registry) ListWithoutEntryCounts(ctx context.Context) ([]Host, error) {
+	return r.list(ctx, listOptions{})
 }
 
 // AgentWorkspace finds agent agentID on host, including a run's or a bot's archived agents, for transcript
@@ -284,7 +290,7 @@ func (r *Registry) AgentWorkspace(ctx context.Context, host, agentID string) (*A
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	hosts, err := r.list(ctx, true, listScope{host: host, workspace: workspaceID})
+	hosts, err := r.list(ctx, listOptions{history: true, entryCounts: true, scope: listScope{host: host, workspace: workspaceID}})
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -330,14 +336,26 @@ func (s listScope) where(hostCol, workspaceCol string) (string, []any) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]Host, error) {
+// listOptions is what list reads: history adds recorded agents and workspaces to the live ones,
+// and entryCounts counts each agent's transcript entries.
+type listOptions struct {
+	history, entryCounts bool
+	scope                listScope
+}
+
+func (r *Registry) list(ctx context.Context, opts listOptions) ([]Host, error) {
+	scope := opts.scope
 	disabled, err := DisabledProviders(ctx, r.p)
 	if err != nil {
 		return nil, err
 	}
 	agentTable, workspaceTable := "agents", "workspace_status"
-	if history {
+	if opts.history {
 		agentTable, workspaceTable = "recorded_agents", "recorded_workspace_status"
+	}
+	entryCount := "0"
+	if opts.entryCounts {
+		entryCount = "(SELECT count(*) FROM transcript_entries e WHERE e.host = a.host AND e.agent_id = a.id)::int"
 	}
 	hostWhere, hostArgs := scope.where("hs.name", "")
 	rows, err := r.p.Query(ctx, `SELECT hs.name, hs.client_version, hs.collected_at, hs.last_seen, hs.online, hs.connected, hs.paseo_error,
@@ -410,7 +428,7 @@ func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]H
 		EXISTS (SELECT 1 FROM permission_resolutions pr WHERE pr.host=a.host AND pr.agent_id=a.id AND pr.status='stuck' AND pr.cleared_at IS NULL),
 		t.agent_id IS NOT NULL, (NOT EXISTS (SELECT 1 FROM agents live WHERE live.host = a.host AND live.id = a.id)
             AND EXISTS (SELECT 1 FROM archived_workflow_agents h WHERE h.host=a.host AND h.agent_id=a.id)),
-		(SELECT count(*) FROM transcript_entries e WHERE e.host = a.host AND e.agent_id = a.id)::int
+		`+entryCount+`
 		FROM `+agentTable+` a LEFT JOIN transcripts t ON t.host = a.host AND t.agent_id = a.id`+agentWhere+`
 		ORDER BY a.host, a.status <> 'running', a.created_at DESC NULLS LAST, a.id`, agentArgs...)
 	if err != nil {

@@ -674,8 +674,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/workflows", http.StatusFound)
 	})
-	// every request is timed (http_requests)
-	served := timed(cfg.Timing, time.Now, mux)
+	// text responses are compressed, and every request is timed (http_requests), that included
+	served := timed(cfg.Timing, time.Now, compressed(mux))
 	// every response names the server's version, so a host sees on any call that it should update
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(hostclient.VersionHeader, cfg.Version)
@@ -697,7 +697,7 @@ func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 // homePage is Hosts (/hosts): the tree of the account's hosts > workspaces > agents, and its plans.
 func homePage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		all, err := v.reg.List(r.Context())
+		all, err := v.reg.ListWithoutEntryCounts(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

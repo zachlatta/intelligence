@@ -61,7 +61,7 @@ func schedulesPage(cfg Config, v viewer) http.HandlerFunc {
 				pending++
 			}
 		}
-		hosts, err := reg.List(r.Context())
+		hosts, err := reg.ListWithoutEntryCounts(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

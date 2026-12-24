@@ -3,6 +3,7 @@ package fleet
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -185,5 +186,32 @@ func TestTranscriptStoresTextWithNULCharacters(t *testing.T) {
 	}
 	if text != "a�b \\u0000 c" {
 		t.Errorf("text = %q, want NUL as U+FFFD and the escaped text untouched", text)
+	}
+}
+
+// ListWithoutEntryCounts is List but for the counts, in the same order.
+func TestListWithoutEntryCountsIsListWithoutThem(t *testing.T) {
+	t.Parallel()
+	r := New(dbtest.New(t).Owner)
+	record(t, r, full(), time.Now())
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", Replace: true,
+		Entries: []hostclient.TranscriptEntry{entry(1, 1, userMsg), entry(2, 2, asstMsg)}})
+	want := list(t, r)
+	if n := want[0].Workspaces[0].Agents[0].TranscriptEntries; n != 2 {
+		t.Fatalf("List counts %d entries, want 2", n)
+	}
+	for _, h := range want {
+		for _, w := range h.Workspaces {
+			for i := range w.Agents {
+				w.Agents[i].TranscriptEntries = 0
+			}
+		}
+	}
+	got, err := r.ListWithoutEntryCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
 	}
 }

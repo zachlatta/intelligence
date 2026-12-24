@@ -174,7 +174,7 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		hosts, err := reg.List(r.Context())
+		hosts, err := reg.ListWithoutEntryCounts(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
