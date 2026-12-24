@@ -118,8 +118,6 @@ func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 		"timeout-wrapper":         `timeout 60 intelligence bot reply --text hi`,
 		"timeout-flags":           `timeout -k 5 --signal=TERM 60 intelligence bot reply --text hi`,
 		"nice-nohup":              `nohup nice -n 5 intelligence bot reply --text hi`,
-		"if-then":                 `if true; then intelligence bot reply --text hi; fi`,
-		"if-then-multiline":       "if true; then\n  intelligence bot reply --text hi\nfi",
 		"brace-group":             `{ intelligence bot reply --text hi; }`,
 		"comment-apostrophe":      "# don't wait\nintelligence bot reply --text hi",
 		"cmd-subst":               `out=$(intelligence bot reply --text hi)`,
@@ -141,6 +139,7 @@ func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 		const tid = "11111111-2222-4333-8444-555555555555"
 
 		// Compound command where reply ran then grep exited 1, without stdout captured:
+		// failed without output proof gives zero exit-code credit (so it fails safe).
 		failingCompound := []paseo.TimelineEntry{
 			user(1, "Status?"),
 			asst(2, "Let me write that up for you."),
@@ -156,7 +155,7 @@ func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 			}),
 		}
 		sum := SummarizeContainerTimeline(failingCompound, tid)
-		if !sum.HasReplyMeta || sum.SucceededReplyCalls != 0 || sum.AnyReplyCalls != 1 || sum.AnswerAfterAnyReply != "" {
+		if !sum.HasReplyMeta || len(sum.ProvenReplyIDs) != 0 || sum.ExitCodeReplyCalls != 0 || sum.AnswerAfterBoundary != "" {
 			t.Fatalf("failingCompound summary = %+v", sum)
 		}
 
@@ -177,8 +176,54 @@ func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 			}),
 		}
 		sumOut := SummarizeContainerTimeline(failingWithOutput, tid)
-		if sumOut.SucceededReplyCalls != 1 || sumOut.AnyReplyCalls != 1 || sumOut.Answer != "" {
+		if len(sumOut.ProvenReplyIDs) != 1 || sumOut.ProvenReplyIDs[0] != 42 || sumOut.AnswerAfterProven != "" {
 			t.Fatalf("failingWithOutput summary = %+v", sumOut)
+		}
+
+		// Two-reply && command counts both exit-code-proven invocations.
+		twoInOne := []paseo.TimelineEntry{
+			user(1, "Status?"),
+			replyTool(2, `intelligence bot reply --text "Part one." && intelligence bot reply --text "Part two."`),
+			asst(3, "FINAL ANSWER"),
+		}
+		sumTwo := SummarizeContainerTimeline(twoInOne, tid)
+		if sumTwo.ExitCodeReplyCalls != 2 || sumTwo.AnswerAfterBoundary != "FINAL ANSWER" {
+			t.Fatalf("twoInOne summary = %+v", sumTwo)
+		}
+
+		// Pipe-masked reply (`| tail -5`) without output proof gets zero exit-code credit.
+		pipedReply := []paseo.TimelineEntry{
+			user(1, "Status?"),
+			replyTool(2, `intelligence bot reply --text @r.md | tail -5`),
+			asst(3, "PRE-REPLY TEXT"),
+		}
+		sumPiped := SummarizeContainerTimeline(pipedReply, tid)
+		if sumPiped.ExitCodeReplyCalls != 0 || sumPiped.HasExitCodeLoop {
+			t.Fatalf("pipedReply summary = %+v, want 0 exit-code credit", sumPiped)
+		}
+
+		// Shell forms where exit 0 does NOT prove `intelligence bot reply` ran and succeeded
+		// must all receive zero exit-code credit.
+		unproven := []string{
+			`intelligence bot reply --text @r.md && echo sent || true`,
+			`intelligence bot reply --text @r.md && echo sent || echo failed`,
+			`intelligence bot reply --text @r.md && echo sent; ls`,
+			`n=0; until intelligence bot reply --text @r.md || [ $n -ge 5 ]; do n=$((n+1)); sleep 2; done`,
+			`test ! -s r.md || intelligence bot reply --text @r.md`,
+			`if [ -s r.md ]; then intelligence bot reply --text @r.md; fi`,
+			`! intelligence bot reply --text @r.md`,
+			`intelligence bot reply --help`,
+			`intelligence bot reply -h`,
+		}
+		for _, cmd := range unproven {
+			s := SummarizeContainerTimeline([]paseo.TimelineEntry{
+				user(1, "Status?"),
+				replyTool(2, cmd),
+				asst(3, "PRE-REPLY TEXT"),
+			}, tid)
+			if s.ExitCodeReplyCalls != 0 || s.HasExitCodeLoop {
+				t.Errorf("cmd %q: got ExitCodeReplyCalls=%d HasExitCodeLoop=%v, want 0/false", cmd, s.ExitCodeReplyCalls, s.HasExitCodeLoop)
+			}
 		}
 	})
 }
