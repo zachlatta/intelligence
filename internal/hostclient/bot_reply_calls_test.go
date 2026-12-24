@@ -16,6 +16,9 @@ func TestSummarizeBotTurn(t *testing.T) {
 		return map[string]any{"type": "tool_call", "status": "completed", "detail": map[string]any{"type": "shell", "command": cmd, "output": output}}
 	}
 	const send = "intelligence bot reply --text @r.md"
+	failed := func(cmd string, err any) map[string]any { // as Paseo records it for Claude, without an output
+		return map[string]any{"type": "tool_call", "status": "failed", "error": err, "detail": map[string]any{"type": "shell", "command": cmd}}
+	}
 	for name, tc := range map[string]struct {
 		items []map[string]any
 		want  BotContainerFinish
@@ -43,6 +46,23 @@ func TestSummarizeBotTurn(t *testing.T) {
 		"output in an object": {
 			[]map[string]any{ran(send, map[string]any{"output": "{\"id\":42,"}), said("assistant_message", "Done.")},
 			BotContainerFinish{Answer: "Done.", ReplyIDs: []int64{42}, RepliesBefore: 1},
+		},
+		"a failed call has its output in its error, in any shape": {
+			[]map[string]any{
+				failed(send+"; false", map[string]any{"type": "tool_result", "content": "Exit code 1\n{\n  \"id\": 41,\n", "is_error": true}),
+				failed("./send.sh", map[string]any{"content": `{"id":42,"role":"bot","turnId":"` + turn + `"}`}),
+				failed(send, map[string]any{"content": []any{map[string]any{"type": "text", "text": "Exit code 1\nintelligence: " + ReplySentBack + " 90 words"}}}),
+				failed(send, "{\"id\": 43,"),
+				failed(send, map[string]any{"message": "{\"id\": 44,"}),
+				failed(send, map[string]any{"content": 7, "code": 1}),
+				failed(send, []any{nil, 1}),
+				said("assistant_message", "Done."),
+			},
+			BotContainerFinish{Answer: "Done.", ReplyIDs: []int64{41, 42, SentBackID, 43, 44}, RepliesBefore: 5},
+		},
+		"an error of another shape loses nothing else of the call": {
+			[]map[string]any{{"type": "tool_call", "status": "failed", "error": 1, "detail": map[string]any{"command": send, "output": "{\"id\": 42,"}}},
+			BotContainerFinish{ReplyIDs: []int64{42}},
 		},
 		"no id from another command, another turn, a quoted text or a failed reply": {
 			[]map[string]any{

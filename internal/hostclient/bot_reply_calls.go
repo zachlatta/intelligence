@@ -79,12 +79,14 @@ var shownID = regexp.MustCompile(`"id":\s*(\d+)`)
 // shownReplyIDs are the ids of bot replies that a transcript's tool_call shows: of each reply of turnID
 // it printed whole, and, when its command has `intelligence bot reply`, each `"id": N`, and SentBackID
 // when it says that one was sent back. Whether the command failed says nothing: another command in it may have.
+// Paseo has a failed command's output in the call's error for Claude, and in its detail for Codex.
 func shownReplyIDs(item []byte, turnID string) []int64 {
 	var it struct {
 		Detail struct {
 			Command string          `json:"command"`
 			Output  json.RawMessage `json:"output"`
 		} `json:"detail"`
+		Error json.RawMessage `json:"error"`
 		Input struct {
 			Command string `json:"command"`
 		} `json:"input"`
@@ -92,7 +94,7 @@ func shownReplyIDs(item []byte, turnID string) []int64 {
 	if json.Unmarshal(item, &it) != nil {
 		return nil
 	}
-	output := toolOutputText(it.Detail.Output)
+	output := toolText(it.Detail.Output) + "\n" + toolText(it.Error)
 	ids := wholeReplyIDs(output, turnID)
 	if strings.Contains(cmp.Or(it.Detail.Command, it.Input.Command), "intelligence bot reply") {
 		for _, m := range shownID.FindAllStringSubmatch(output, -1) {
@@ -107,20 +109,28 @@ func shownReplyIDs(item []byte, turnID string) []int64 {
 	return ids
 }
 
-// toolOutputText is the text of a tool_call's detail.output.
-func toolOutputText(raw json.RawMessage) string {
+// toolText is the text in a tool_call's detail.output or error: a string, or what an object or a list holds
+// of it. Any other shape is its JSON.
+func toolText(raw json.RawMessage) string {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
 		return s
 	}
-	var obj struct {
-		Output json.RawMessage `json:"output"`
-	}
-	if json.Unmarshal(raw, &obj) == nil && len(obj.Output) > 0 {
-		if json.Unmarshal(obj.Output, &s) == nil {
-			return s
+	var list []json.RawMessage
+	if json.Unmarshal(raw, &list) == nil {
+		var parts []string
+		for _, e := range list {
+			parts = append(parts, toolText(e))
 		}
-		return string(obj.Output)
+		return strings.Join(parts, "\n")
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		for _, key := range []string{"output", "content", "text", "message"} {
+			if v, ok := obj[key]; ok {
+				return toolText(v)
+			}
+		}
 	}
 	return string(raw)
 }

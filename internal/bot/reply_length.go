@@ -14,8 +14,9 @@ import (
 
 // The length of a reply (README, Bots: Length of a reply). A reply to the owner whose part in view has more
 // than Store.ReplyWords words is sent back to the bot once, and kept (bot_turns.held_reply). Its second try
-// is posted whatever its length, and so is a final text written after it (answerAfterRepliesTx). With no second try the first is posted: as the turn ends, by a trigger
-// (bot_turn_post_held_reply), so that no way to end a turn can lose it, and after replyHeldFor by postHeld.
+// is posted whatever its length, and so is a final text written after it (answerAfterRepliesTx). With no second
+// try the first is posted: as the turn ends, by a trigger (bot_turn_post_held_reply), so that no way to end a
+// turn can lose it, and after replyHeldFor by postHeld.
 
 // ReplyWords is the most words the owner is to see at once, as the shared rules say.
 const ReplyWords = 60
