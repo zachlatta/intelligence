@@ -1,5 +1,13 @@
 [
   {
+    "id": "what-is-in-flight",
+    "released": "2026-12-24",
+    "title": "See what each run is really doing, and what it waits for",
+    "summary": "A run that stops for now, such as to make room for another, shows paused on Workflows (/workflows) and on its page (/workflow-runs) until it goes on. A run that is queued, held for another run or waiting no longer shows an old line as what it does now: it reads Queued now, then Last report. A new run is named by its task, also when the request opens with a repository or folder. Your agents can ask for all of it at once: the new table workflow_runs_in_flight lists every open run with its owner, its state, what it waits on and the run at the head of that wait.",
+    "media": "what-is-in-flight.png",
+    "mediaAlt": "The In progress list on Workflows on a local instance with throwaway data: Water the seedlings is running, Paint the fence is paused to make room for it, and Prune the hedge is queued and reads Queued now. Last report: Reads the brief."
+  },
+  {
     "id": "dismiss-login-warnings",
     "released": "2026-12-24",
     "title": "Dismiss a login warning",
