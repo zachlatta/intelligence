@@ -272,7 +272,6 @@ func (c *copyRig) record(t *testing.T) savedCopyRecord {
 	return r
 }
 
-// files are the copy's own, by path.
 func (c *copyRig) files(t *testing.T) []string {
 	t.Helper()
 	var out []string
