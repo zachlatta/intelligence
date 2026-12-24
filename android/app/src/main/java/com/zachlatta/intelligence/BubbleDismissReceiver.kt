@@ -6,8 +6,8 @@ import android.content.Intent
 
 /**
  * Invoked by Android when the user explicitly dismisses a floating bot bubble (drags it to the
- * dismiss target). Marks the bot's current notices dismissed and drops its message history, leaving
- * the notices in the shade, so the bot's later notices still arrive and bubble.
+ * dismiss target). Marks the bot's current notices as bubble-dismissed while leaving unread shade
+ * notices and their message history intact, so the bot's later notices still arrive and bubble.
  */
 class BubbleDismissReceiver : BroadcastReceiver() {
     companion object {

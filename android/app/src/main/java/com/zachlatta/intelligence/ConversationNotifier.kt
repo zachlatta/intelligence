@@ -737,7 +737,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         }
         val shortcut = ShortcutInfoCompat.Builder(context, shortcutId)
             .setShortLabel(displayName)
-            .setLongLabel(titleFor(event))
+            .setLongLabel(displayName)
             .setIcon(avatarIcon)
             .setPerson(sender)
             .setLongLived(true)
