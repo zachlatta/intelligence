@@ -327,7 +327,7 @@ func TestAContainerBotKeepsQuietWithWhy(t *testing.T) {
 	f := newAskedFixture(t)
 	id := f.post1("scout", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "FYI"}).TurnID
 	f.exec(`UPDATE bot_turns SET status = 'running', runtime = 'container', host = 'host-1', agent_id = 'agent-c', started_at = $2 WHERE id = $1`, id, f.clock.Now())
-	if _, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", id, NoReply+": known already", ""); err != nil {
+	if _, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", id, hostclient.BotContainerFinish{Answer: NoReply + ": known already"}); err != nil {
 		t.Fatal(err)
 	}
 	if tn, _ := f.turn(id); tn.Outcome != "no_change" || tn.Summary != "known already" || tn.Status != hostclient.CommandSucceeded {

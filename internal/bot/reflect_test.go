@@ -620,7 +620,7 @@ func TestReflectionInAContainerIsSilentToo(t *testing.T) {
 			}
 			f.pass()
 			f.finish(f.startOf(id), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "agent-c", WorkspaceID: "wks-c"}, "")
-			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", id, answer, ""); err != nil {
+			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", id, hostclient.BotContainerFinish{Answer: answer}); err != nil {
 				t.Fatal(err)
 			}
 			f.pass()

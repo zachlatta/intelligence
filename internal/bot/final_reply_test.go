@@ -51,6 +51,51 @@ func (f *engineFixture) turnReplies(turnID string) []string {
 	return out
 }
 
+// saidAfterReply is what a container turn's host sends when its agent wrote text after its one reply.
+func saidAfterReply(text string) hostclient.BotContainerFinish {
+	return hostclient.BotContainerFinish{Answer: text, AnswerAfterBoundary: text, ExitCodeReplyCalls: 1, HasReplyMeta: true}
+}
+
+// A host whose client is older than reply placement sends only its agent's last words, which may be from before
+// the turn's reply: after a reply they are not posted, and without one they are the reply, as ever.
+func TestAnOlderHostsLastWordsAreNotPostedAfterAReply(t *testing.T) {
+	t.Parallel()
+	for name, replied := range map[string]bool{"replied": true, "not replied": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.e.Container = ContainerLauncher{}
+			f.containerHost(f.ann, "box-1")
+			f.publishImage()
+			sp := spec("boxed")
+			sp.Runtime = RuntimeContainer
+			if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+				t.Fatal(err)
+			}
+			m, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Check the pump.")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.pass()
+			f.finish(f.startOf(m.TurnID), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-c", WorkspaceID: "wks-c"}, "")
+			want := []string{"Let me write that up."}
+			if replied {
+				want = []string{"The pump is fine."}
+				if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, want[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, hostclient.BotContainerFinish{Answer: "Let me write that up."}); err != nil {
+				t.Fatal(err)
+			}
+			f.pass()
+			if got := f.turnReplies(m.TurnID); !slices.Equal(got, want) {
+				t.Fatalf("replies = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // Part B core: early line via `bot reply`, then the real answer as final text, on Paseo (idle
 // finalize), Paseo with `bot done`, Container (`FinishContainer`), and Container with `bot done`.
 func TestFinalTextAfterBotReplyReachesChatOnBothRuntimesAndBotDone(t *testing.T) {
@@ -122,7 +167,7 @@ func TestFinalTextAfterBotReplyReachesChatOnBothRuntimesAndBotDone(t *testing.T)
 		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "Checking now..."); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "All vents are open and temp is 70F.", ""); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("All vents are open and temp is 70F.")); err != nil {
 			t.Fatal(err)
 		}
 		f.pass()
@@ -158,7 +203,7 @@ func TestFinalTextAfterBotReplyReachesChatOnBothRuntimesAndBotDone(t *testing.T)
 		}
 		// Pass right after bot done does not prematurely settle before container finish arrives.
 		f.pass()
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Pump pressure is steady at 40 PSI.", ""); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump pressure is steady at 40 PSI.")); err != nil {
 			t.Fatal(err)
 		}
 		f.pass()
@@ -288,7 +333,7 @@ func TestFinalTextDedupOrderingQuietAndErrors(t *testing.T) {
 		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "Working on it..."); err != nil {
 			t.Fatal(err)
 		}
-		turn, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "API Error: 503 Service Unavailable", "")
+		turn, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("API Error: 503 Service Unavailable"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,15 +481,15 @@ func TestFinalTextGoalAndRoutineTurnsAndIdempotency(t *testing.T) {
 		if _, err := f.s.Reply(f.ctx, f.ann, "box-1", m.TurnID, "Checking pump..."); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Pump is nominal.", ""); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump is nominal.")); err != nil {
 			t.Fatal(err)
 		}
 		// Retry of FinishContainer before settle AND after settle must not post twice.
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Pump is nominal.", ""); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump is nominal.")); err != nil {
 			t.Fatalf("second FinishContainer before settle: %v", err)
 		}
 		f.pass()
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Pump is nominal.", ""); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump is nominal.")); err != nil {
 			t.Fatalf("third FinishContainer after settle: %v", err)
 		}
 		want := []string{"Checking pump...", "Pump is nominal."}
@@ -755,7 +800,7 @@ func TestPreReplyTextNeverPostedAcrossShellForms(t *testing.T) {
 				entries = append(entries, mkEntry(4, map[string]any{"type": "assistant_message", "text": tc.afterText}))
 			}
 			fin := hostclient.SummarizeContainerTimeline(entries, m.TurnID)
-			if _, err := f.s.FinishContainerTurn(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
+			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
 				t.Fatal(err)
 			}
 			f.pass()
@@ -878,7 +923,7 @@ func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
 
 		// At 30s, watcher reports the final answer via FinishContainer; turn posts it and settles immediately.
 		f.clock.Add(5 * time.Second)
-		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Pump pressure is steady at 40 PSI.", ""); err != nil {
+		if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, saidAfterReply("Pump pressure is steady at 40 PSI.")); err != nil {
 			t.Fatal(err)
 		}
 		f.pass()
@@ -1215,7 +1260,7 @@ func TestReplyPlacementM1aAndM1bOnBothRuntimes(t *testing.T) {
 				seq++
 			}
 			fin := hostclient.SummarizeContainerTimeline(entries, m.TurnID)
-			if _, err := f.s.FinishContainerTurn(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
+			if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, fin); err != nil {
 				t.Fatal(err)
 			}
 			f.pass()

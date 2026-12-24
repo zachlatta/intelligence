@@ -438,7 +438,7 @@ func TestAckReplyPreservesFinalAnswerAndPhoneNotificationContainer(t *testing.T)
 		t.Fatalf("follow-up to a container turn = turn %q, want one of its own", m2.TurnID)
 	}
 
-	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, "Nightly logs are clean: zero errors.", ""); err != nil {
+	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m.TurnID, hostclient.BotContainerFinish{Answer: "Nightly logs are clean: zero errors."}); err != nil {
 		t.Fatal(err)
 	}
 	f.pass()
@@ -463,7 +463,7 @@ func TestAckReplyPreservesFinalAnswerAndPhoneNotificationContainer(t *testing.T)
 	if _, err := f.s.AckReply(f.ctx, f.ann, "box-1", m2.TurnID, "Reading the weekly logs."); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m2.TurnID, "The weekly logs are clean too.", ""); err != nil {
+	if _, err := f.s.FinishContainer(f.ctx, f.ann, "box-1", m2.TurnID, hostclient.BotContainerFinish{Answer: "The weekly logs are clean too."}); err != nil {
 		t.Fatal(err)
 	}
 	f.pass()

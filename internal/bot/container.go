@@ -148,34 +148,20 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 	return err
 }
 
-// FinishContainer ends the container turn host is running once its agent finished.
-func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
-	return s.FinishContainerTurn(ctx, account, host, turnID, hostclient.BotContainerFinish{
-		Answer: answer,
-		Error:  errText,
-	})
-}
-
-// FinishContainerTurn ends the container turn host is running once its agent finished: finish.Error
+// FinishContainer ends the container turn host is running once its agent finished: finish.Error
 // fails it; else its final text after the turn's last `bot reply` is posted as the bot's reply
 // unless already posted or quiet (HEARTBEAT_OK / NO_REPLY) or a reflection's, which is only its
-// summary, and the turn succeeds — unless the answer is a provider/API error, which fails the turn and retries it once. When finish.HasReplyMeta
-// is true, the server matches the host's reply-call counts against the turn's recorded replies and
-// fails safe (posts nothing extra) if a recorded reply cannot be placed in the timeline. If the
-// turn already ended itself with `intelligence bot done`, FinishContainerTurn still posts any
-// trailing final answer while unsettled and is an idempotent no-op once settled.
-func (s *Store) FinishContainerTurn(ctx context.Context, account int64, host, turnID string, finish hostclient.BotContainerFinish) (Turn, error) {
+// summary, and the turn succeeds — unless the answer is a provider/API error, which fails the turn and retries it once. The server matches the
+// host's reply-call counts against the turn's recorded replies and fails safe (posts nothing extra)
+// if a recorded reply cannot be placed in the timeline, or if the host's client is older than those
+// counts (no finish.HasReplyMeta). If the turn already ended itself with `intelligence bot done`,
+// FinishContainer still posts any trailing final answer while unsettled and is an idempotent no-op
+// once settled.
+func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID string, finish hostclient.BotContainerFinish) (Turn, error) {
 	errText := strings.TrimSpace(finish.Error)
-	clipAnswer := func(s string) string {
-		s = strings.TrimSpace(s)
-		if len(s) > maxMessageBytes {
-			return strings.ToValidUTF8(s[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
-		}
-		return s
-	}
-	rawAnswer := clipAnswer(finish.Answer)
-	afterProven := clipAnswer(finish.AnswerAfterProven)
-	afterBoundary := clipAnswer(finish.AnswerAfterBoundary)
+	rawAnswer := clipReply(finish.Answer)
+	afterProven := clipReply(finish.AnswerAfterProven)
+	afterBoundary := clipReply(finish.AnswerAfterBoundary)
 	var providerErr bool
 	var nonProviderFail bool
 	var alreadyDone bool
@@ -231,7 +217,9 @@ func (s *Store) FinishContainerTurn(ctx context.Context, account int64, host, tu
 			return nil
 		}
 		answer := rawAnswer
-		if t.Replied && finish.HasReplyMeta {
+		if t.Replied && !finish.HasReplyMeta {
+			answer = "" // an older client's last message may be from before the reply
+		} else if t.Replied {
 			recordedIDs, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
 			if err != nil {
 				return err
