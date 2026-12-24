@@ -6219,7 +6219,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     or the screen off) or `failed` (three tries in a row did not reach the stream); `shown_ms` is NULL
     when no message ever showed. So no time counts while the page was hidden: an opening is marked
     `hidden` with what was waited until then, one that begins on a hidden page is left out, and so is
-    a page loaded in a background tab (where the browser tells: Chrome does).
+    a page loaded in a background tab (where the browser tells: Chrome does). A page left before the
+    app's script ran, or that the browser brings back whole from its history, makes no row.
     A row has those words and times, its account and when it was reported, and nothing that says which
     chat it was. A report goes out only once no messages are waited for, never while the device is
     offline, and its failing changes nothing; one that could not be sent (20 at most) goes with a later

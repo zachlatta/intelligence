@@ -100,27 +100,32 @@ describe("a chat's opening", () => {
     await painted();
     expect(words()).toEqual(["load stream ready shown ready"]);
 
-    go("scout");
     const before = performance.now();
+    go("scout");
     await wait(80);
     come("scout", [3]);
     await painted();
     expect(words().slice(1)).toEqual(["switch stream ready shown ready"]);
     expect(ms(sent[1], "shownMs")).toBeGreaterThanOrEqual(75);
-    expect(performance.now() - before + 20).toBeGreaterThanOrEqual(ms(sent[1], "shownMs"));
+    expect(performance.now() - before).toBeGreaterThanOrEqual(ms(sent[1], "shownMs"));
 
+    const waited: number[] = []; // until the stream came, by when the chat had been shown
+    let tapped = performance.now();
     go("chief");
     await wait(80);
+    waited.push(performance.now() - tapped);
     expect(sent).toHaveLength(2); // shown, but not live yet
     flushSync(() => stream("chief").emit("ready", state));
     await painted();
+    tapped = performance.now();
     go("helper");
     await wait(80);
+    waited.push(performance.now() - tapped);
     come("helper", [7, 8, 9]);
     await painted();
     expect(words().slice(2)).toEqual(["switch memory ready shown ready", "switch saved ready shown ready"]);
-    for (const one of sent.slice(2)) {
-      expect(70).toBeGreaterThan(ms(one, "shownMs"));
+    for (const [i, one] of sent.slice(2).entries()) {
+      expect(waited[i]).toBeGreaterThan(ms(one, "shownMs"));
       expect(ms(one, "readyMs")).toBeGreaterThanOrEqual(75);
     }
     await wait(50);
@@ -135,13 +140,14 @@ describe("a chat's opening", () => {
     expect(ms(sent[0], "shownMs")).toBeGreaterThan(now - 200);
     expect(now).toBeGreaterThanOrEqual(ms(sent[0], "shownMs"));
     // the tap was 300 ms before the page got to it
-    Object.defineProperty(window, "event", { configurable: true, value: { timeStamp: performance.now() - 300 } });
+    const tapped = performance.now() - 300;
+    Object.defineProperty(window, "event", { configurable: true, value: { timeStamp: tapped } });
     go("scout");
     Object.defineProperty(window, "event", { configurable: true, value: undefined });
     come("scout", [2]);
     await painted();
     expect(ms(sent[1], "shownMs")).toBeGreaterThanOrEqual(300);
-    expect(400).toBeGreaterThan(ms(sent[1], "shownMs"));
+    expect(performance.now() - tapped).toBeGreaterThanOrEqual(ms(sent[1], "shownMs"));
   });
 
   test("an empty chat is shown once it says so", async () => {

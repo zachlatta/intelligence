@@ -24,7 +24,7 @@ COMMENT ON TABLE bot_chat_openings IS 'how long each opening of a bot chat took 
 COMMENT ON COLUMN bot_chat_openings.at IS 'when the browser''s report of it came';
 COMMENT ON COLUMN bot_chat_openings.opened IS 'load: a page loaded at the chat, timed from the navigation''s start; switch: inside the app, timed from the tap, key press or back/forward event';
 COMMENT ON COLUMN bot_chat_openings.source IS 'what the chat shows first: memory (seen this visit), saved (this device''s saved copy) or stream (nothing until the live stream has sent it)';
-COMMENT ON COLUMN bot_chat_openings.outcome IS 'ready: the live chat got ready; before that, left: the reader went elsewhere, hidden: the page was hidden or closed, failed: the stream could not be reached three times in a row';
+COMMENT ON COLUMN bot_chat_openings.outcome IS 'ready: the live chat got ready; before that, left: the reader went to another chat or page, or closed this one, hidden: the page was hidden, failed: the stream could not be reached three times in a row';
 COMMENT ON COLUMN bot_chat_openings.shown_ms IS 'until messages, or an empty chat''s empty state, were painted; NULL: they never were';
 COMMENT ON COLUMN bot_chat_openings.ready_ms IS 'until the live chat was painted; NULL: it never was';
 COMMENT ON COLUMN bot_chat_openings.ended_ms IS 'the time waited when it ended before the live chat was ready; NULL: it did not';
