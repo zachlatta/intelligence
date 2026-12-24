@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -40,6 +41,7 @@ type FakeProvider struct {
 	QuoteErr   error
 	CreateErr  error
 	StatusErr  error
+	CheckErr   error // CheckListing's answer
 	ListErr    error
 	createHook func(ctx context.Context, req CreateReq) error
 	wipeHook   func(providerID string) (WipeResult, error)
@@ -152,7 +154,7 @@ func (f *FakeProvider) Quote(_ context.Context, q QuoteRequest) (Spec, error) {
 		return Spec{}, f.QuoteErr
 	}
 	r := q.Resolve(f.QuoteBounds())
-	if f.NoMatch || (f.MaxRAMGiB > 0 && r.MinRAMGiB > f.MaxRAMGiB) {
+	if f.NoMatch || slices.Contains(q.Skip, f.DefaultSpec.ProductID) || (f.MaxRAMGiB > 0 && r.MinRAMGiB > f.MaxRAMGiB) {
 		return Spec{}, &NoListingError{Request: r, Closest: append([]Spec(nil), f.Closest...)}
 	}
 	spec := f.DefaultSpec
@@ -165,6 +167,13 @@ func (f *FakeProvider) Quote(_ context.Context, q QuoteRequest) (Spec, error) {
 	}
 	spec.Limits = &r
 	return spec, nil
+}
+
+// CheckListing answers CheckErr.
+func (f *FakeProvider) CheckListing(context.Context, CreateReq) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.CheckErr
 }
 
 // QuoteReqs returns every request Quote received, in order.

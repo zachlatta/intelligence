@@ -413,6 +413,9 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_runs.burst_barred` (`scheduled`, or `returned` from a box for a missing login) and
   `burst_accepted_at` (a person chose the box, warned) are what it remembers of a run (Burst
   devboxes and logins, below).
+- `devbox_listing_refusals`: the devbox orders Hetzner refused (Robot's 412), with its message, until
+  when the listing is left alone (`retry_after`) and, from the second in a row, until when a long
+  queue proposes no devbox (`orders_paused_until`). `deploy/devbox/README.md` has the rules.
 - `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).
@@ -7419,7 +7422,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   503 on a server without devboxes.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
-  another account's, 409 once decided or expired). Approving records the box (`state:
+  another account's, 409 once decided or expired). Approving first checks the listing or an equivalent
+  is still for sale: 409 if not, which closes the proposal, and 502 if the auction does not answer,
+  which leaves it pending; neither orders or costs anything. It then records the box (`state:
   "provisioning"`) and answers at once; the order and install (usually 5 to 10 minutes on a Hetzner
   auction box) run on the server, so closing the page does not cancel them. An auction box has 45
   minutes to become ready: Create waits up to 30 for Robot to deliver the server, which usually

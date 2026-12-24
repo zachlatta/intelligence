@@ -14,6 +14,8 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"net"
+	"net/http"
 	"net/url"
 	"path"
 	"regexp"
@@ -345,7 +347,7 @@ func (p *RobotProvider) Quote(ctx context.Context, q QuoteRequest) (Spec, error)
 	var all, ok []listing
 	for _, pr := range products {
 		l, usable := p.usable(pr)
-		if !usable {
+		if !usable || slices.Contains(q.Skip, strconv.Itoa(pr.ID)) {
 			continue
 		}
 		all = append(all, l)
@@ -447,13 +449,79 @@ func productGone(err error) bool {
 	return re.Status == 404 || re.Status == 409 || re.Status == 400 && slices.Contains(re.Invalid, "product_id")
 }
 
+// orderError is what a failed order means: refused (412), perhaps placed (its answer never came, or
+// was a server error), or as it is.
+func orderError(l listing, err error) error {
+	var re *RobotError
+	if errors.As(err, &re) {
+		switch {
+		case re.Status == http.StatusPreconditionFailed:
+			return &OrderRefusedError{ProductID: strconv.Itoa(l.product.ID), Code: re.Code, Message: truncate([]byte(re.Message), 300)}
+		case re.Status >= 500:
+			return fmt.Errorf("%w: %w", ErrMaybeOrdered, err)
+		}
+		return err
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return err // it never left
+	}
+	return fmt.Errorf("%w: %w", ErrMaybeOrdered, err)
+}
+
+// approvedListing is the approved listing if it is still for sale and may be ordered; false if it
+// sold, changed or is one to skip.
+func (p *RobotProvider) approvedListing(ctx context.Context, req CreateReq) (listing, bool, error) {
+	id, err := strconv.Atoi(req.Spec.ProductID)
+	if err != nil {
+		return listing{}, false, fmt.Errorf("product id %q is not a Robot market product", req.Spec.ProductID)
+	}
+	if slices.Contains(req.Skip, req.Spec.ProductID) {
+		return listing{}, false, nil
+	}
+	pr, err := p.Robot.MarketProduct(ctx, id)
+	if robotNotFound(err) {
+		p.logf("devbox: approved auction listing %d sold; looking for an equivalent", id)
+		return listing{}, false, nil
+	}
+	if err != nil {
+		return listing{}, false, err
+	}
+	l, ok := p.usable(pr)
+	return l, ok && p.affordable(l, req), nil
+}
+
+// equivalents are the listings the race guard allows in place of the approved one, cheapest first.
+func (p *RobotProvider) equivalents(ctx context.Context, req CreateReq) ([]listing, error) {
+	products, err := p.Robot.MarketProducts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var subs []listing
+	for _, pr := range products {
+		if l, ok := p.usable(pr); ok && !slices.Contains(req.Skip, strconv.Itoa(pr.ID)) && p.affordable(l, req) {
+			subs = append(subs, l)
+		}
+	}
+	byPrice(subs)
+	return subs, nil
+}
+
+// CheckListing reads the market as order would, and orders nothing.
+func (p *RobotProvider) CheckListing(ctx context.Context, req CreateReq) error {
+	if _, ok, err := p.approvedListing(ctx, req); err != nil || ok {
+		return err
+	}
+	subs, err := p.equivalents(ctx, req)
+	if err == nil && len(subs) == 0 {
+		err = ErrSoldOut
+	}
+	return err
+}
+
 // order places the market order for the approved listing or, if it sold, the cheapest
 // equivalent the race guard allows. It returns the transaction and the listing bought.
 func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (string, error)) (RobotTransaction, listing, error) {
-	approvedID, err := strconv.Atoi(req.Spec.ProductID)
-	if err != nil {
-		return RobotTransaction{}, listing{}, fmt.Errorf("product id %q is not a Robot market product", req.Spec.ProductID)
-	}
 	tried := map[int]bool{}
 	try := func(l listing) (RobotTransaction, bool, error) {
 		tried[l.product.ID] = true
@@ -471,41 +539,25 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 				p.logf("devbox: auction listing %d gone at order time: %v", l.product.ID, err)
 				return RobotTransaction{}, false, nil
 			}
-			return RobotTransaction{}, false, err
+			return RobotTransaction{}, false, orderError(l, err)
 		}
 		return tx, true, nil
 	}
 
-	pr, err := p.Robot.MarketProduct(ctx, approvedID)
-	switch {
-	case err == nil:
-		if l, ok := p.usable(pr); ok && p.affordable(l, req) {
-			if tx, ok, err := try(l); err != nil || ok {
-				return tx, l, err
-			}
-		}
-	case robotNotFound(err):
-		p.logf("devbox: approved auction listing %d sold; looking for an equivalent", approvedID)
-	default:
-		return RobotTransaction{}, listing{}, err
-	}
-
-	products, err := p.Robot.MarketProducts(ctx)
+	l, ok, err := p.approvedListing(ctx, req)
 	if err != nil {
 		return RobotTransaction{}, listing{}, err
 	}
-	var subs []listing
-	for _, pr := range products {
-		if l, ok := p.usable(pr); ok && !tried[pr.ID] && p.affordable(l, req) {
-			subs = append(subs, l)
+	if ok {
+		if tx, ok, err := try(l); err != nil || ok {
+			return tx, l, err
 		}
 	}
-	sort.SliceStable(subs, func(i, j int) bool {
-		if subs[i].hourly != subs[j].hourly {
-			return subs[i].hourly < subs[j].hourly
-		}
-		return subs[i].product.ID < subs[j].product.ID
-	})
+	subs, err := p.equivalents(ctx, req)
+	if err != nil {
+		return RobotTransaction{}, listing{}, err
+	}
+	subs = slices.DeleteFunc(subs, func(l listing) bool { return tried[l.product.ID] })
 	for i, l := range subs {
 		if i == 3 {
 			break // Robot allows 20 market orders a day; never burn them on a race
@@ -922,7 +974,7 @@ func (p *RobotProvider) orderPlaced(ctx context.Context, req CreateReq, orderID 
 		}
 	}
 	// Not a context error, whatever stopped it: an order was placed, so this is no clean handover.
-	return fmt.Errorf("robot took order %s but recording it failed (cancel its server by hand if it is delivered): %v", orderID, err)
+	return fmt.Errorf("%w: robot took order %s but recording it failed (cancel its server by hand if it is delivered): %v", ErrMaybeOrdered, orderID, err)
 }
 
 // OrderServer is the server an order delivered; false while there is none.

@@ -169,6 +169,12 @@ func (r *Reconciler) create(base context.Context, inst Instance, job createJob) 
 		return Instance{}, err
 	}
 	if err != nil {
+		var refused *OrderRefusedError
+		if errors.As(err, &refused) {
+			if rerr := r.recordRefusal(fctx, inst, refused); rerr != nil {
+				log.Printf("devbox: recording the refused order of %s: %v", inst.HostName, rerr)
+			}
+		}
 		if ferr := r.failProvision(fctx, inst, job.token, err); ferr != nil {
 			return Instance{}, fmt.Errorf("%w (recording the failure: %v)", err, ferr)
 		}
@@ -210,12 +216,17 @@ func (r *Reconciler) createWith(ctx context.Context, inst Instance, job createJo
 	if err != nil {
 		return createdRef{}, fmt.Errorf("the fleet's claude models: %w", err)
 	}
+	skip, err := refusedListings(ctx, r.DB, job.prov.Name(), r.now())
+	if err != nil {
+		return createdRef{}, fmt.Errorf("the refused listings: %w", err)
+	}
 	ref, err := r.createAt(ctx, job.prov, inst, job.token, CreateReq{
 		DevboxID:          inst.ID,
 		HostName:          inst.HostName,
 		Spec:              job.spec,
 		HardExpiresAt:     job.hardUntil,
 		SpendCapUSD:       job.spendCap,
+		Skip:              skip,
 		HostKey:           job.hostKey,
 		DeviceIDs:         ids,
 		SSHAuthorizedKeys: authKeys,
@@ -352,8 +363,8 @@ func (r *Reconciler) resumeOne(ctx context.Context, id string) error {
 	job.prov, job.hostKey, job.spendCap, job.hardUntil = r.Providers[inst.Provider], hostKey, inst.SpendCapUSD, inst.HardExpiresAt
 	job.resume.ProviderInstanceID, job.resume.IP = inst.ProviderInstanceID, inst.ProviderIP
 	if job.resume == (Resume{}) && step != "" {
-		return r.failProvision(ctx, inst, job.token, errors.New("the server restarted while the order was being placed, and nothing "+
-			"recorded whether the provider took it: check the provider's orders before trying again"))
+		return r.failProvision(ctx, inst, job.token, fmt.Errorf("the server restarted while the order was being placed, and nothing "+
+			"recorded whether the provider took it: %w: check the provider's orders before trying again", ErrMaybeOrdered))
 	}
 	log.Printf("devbox: resuming the provisioning of %s (%s), interrupted at step %q", inst.HostName, inst.ID, step)
 	r.background(r.jobBase(ctx), inst, job, nil)

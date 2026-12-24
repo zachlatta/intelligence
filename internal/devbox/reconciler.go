@@ -407,6 +407,11 @@ func (r *Reconciler) recordStep(ctx context.Context, id, step, detail string) er
 	return err
 }
 
+// neverOrdered: no order or server is recorded for the box, so it costs nothing. reserve counts its
+// first hour from the start, to hold that much of the budget while the order is placed. A box left at
+// step order by a process that died is the exception: its order may have been taken.
+const neverOrdered = `provider_order_id = '' AND provider_instance_id = ''`
+
 // failProvision marks a box whose Create failed as failed and removes its ephemeral hosts and
 // host_keys rows (reserve made them for the box to sign in with). A box the reconciler already
 // took over (its provisioning timeout started a teardown) is left to that teardown, and one whose
@@ -414,8 +419,10 @@ func (r *Reconciler) recordStep(ctx context.Context, id, step, detail string) er
 func (r *Reconciler) failProvision(ctx context.Context, inst Instance, token string, cause error) error {
 	return pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
-			SET state = 'failed', delete_reason = 'provision_failed', last_error = $2, create_lease_until = NULL
-			WHERE id = $1 AND create_token = $3 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, cause.Error(), token)
+			SET state = 'failed', delete_reason = 'provision_failed', last_error = $2, create_lease_until = NULL,
+			    accrued_usd = CASE WHEN `+neverOrdered+` AND NOT $4 THEN 0 ELSE accrued_usd END
+			WHERE id = $1 AND create_token = $3 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, cause.Error(), token,
+			errors.Is(cause, ErrMaybeOrdered))
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
@@ -639,7 +646,8 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 	for _, inst := range instances {
 		// Accrue hourly cost.
 		accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
-		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1`, inst.id, accrued); err != nil {
+		// (not a box whose Create failed since it was read: that settled its cost)
+		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1 AND state <> 'failed'`, inst.id, accrued); err != nil {
 			return nil, nil, nil, err
 		}
 
@@ -1041,8 +1049,9 @@ func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string
 func timeOutTx(ctx context.Context, tx pgx.Tx, id, hostName, provider string, now time.Time) error {
 	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET last_error = left(
 			format('not ready after %s min: still at %s', $2::int, CASE WHEN step = '' THEN state ELSE 'step ' || step END)
+			|| CASE WHEN step = 'order' AND `+neverOrdered+` THEN ': ' || $3 ELSE '' END
 			|| CASE WHEN last_error <> '' THEN ' (' || last_error || ')' ELSE '' END, 1000)
-		WHERE id = $1`, id, int(ProvisionTimeout(provider)/time.Minute)); err != nil {
+		WHERE id = $1`, id, int(ProvisionTimeout(provider)/time.Minute), ErrMaybeOrdered.Error()); err != nil {
 		return err
 	}
 	return startTeardownTx(ctx, tx, id, hostName, "provision_failed", now)
@@ -1182,7 +1191,8 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
-			SET state = 'deleted', deleted_at = $2, last_error = `+clearedError+`
+			SET state = 'deleted', deleted_at = $2, last_error = `+clearedError+`,
+			    accrued_usd = CASE WHEN `+neverOrdered+` AND step <> 'order' THEN 0 ELSE accrued_usd END
 			WHERE id = $1 AND state <> 'deleted'`, id, now)
 		if err != nil {
 			return err

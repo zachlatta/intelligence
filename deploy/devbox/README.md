@@ -343,7 +343,8 @@ server refuses to start with any other value.
 - **Create** checks the approved listing is still for sale. If it sold, it orders the cheapest
   equivalent (as much RAM and as many threads) at most 10% dearer whose cost up to the box's hard
   expiry stays under its spend cap, trying at most three, else fails with `ErrSoldOut` and buys
-  nothing. The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
+  nothing. Approving a proposal makes the same check first (`CheckListing`), before any box is
+  recorded. The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
   removed from Robot when Create returns. Once the order is ready it names the server after the
   host and logs in to the Rescue the server was delivered in, which the order's key is authorized
   in, pinned to the host keys the ready order reports (`host_key`: OpenSSH SHA256 fingerprints as
@@ -365,6 +366,16 @@ server refuses to start with any other value.
   (`CreateTimeout`, default 42 min).
   Any failure after the order cancels the server; the orphan sweep is the backstop. A box that is
   not ready in 45 minutes keeps in `last_error` the step it was at and its last error.
+- **A failure before an order costs nothing.** A box's first hour counts toward the monthly limit from
+  its approval; if it ends with neither an order nor a server, whatever the reason, `accrued_usd`
+  goes back to 0. It stays when nothing says whether Robot took the order (no answer to it, a 5xx, or
+  a restart while it was being sent: `ErrMaybeOrdered`), and `last_error` then says to look in Robot.
+- **Refused orders.** Robot can answer 412 `PRECONDITION_FAILED` for a listing that is for sale. Create
+  stops there without trying another, and `last_error` says to look in Hetzner Robot for the reason.
+  The listing is not quoted or ordered for 24 hours (`devbox_listing_refusals`). A second refusal in a
+  row (within 48 hours, with no order through between) is about the account, so the queue detector
+  stops proposing for an hour, doubling with each further one up to a day, with one push each time. A
+  person can still propose, and an order that goes through ends the pause.
 - **A server restart resumes Create.** Every deploy replaces the process that runs it, so that
   process holds a lease on the row (`create_lease_until`, renewed every 10 s for a minute, by the
   database's clock). At shutdown it hands the box over: Create stops, the server is kept and the

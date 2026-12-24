@@ -358,6 +358,7 @@ func devboxHTTPError(w http.ResponseWriter, err error) {
 		errors.Is(err, devbox.ErrMaxActiveBoxes),
 		errors.Is(err, devbox.ErrMonthlyBudgetExceeded),
 		errors.Is(err, devbox.ErrBoxSpendCapExceeded),
+		errors.Is(err, devbox.ErrSoldOut),
 		errors.Is(err, devbox.ErrDevboxNotActive):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:

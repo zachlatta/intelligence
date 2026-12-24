@@ -87,6 +87,7 @@ type fakeRobot struct {
 	mu           sync.Mutex
 	products     map[int]product
 	soldOnOrder  map[int]bool // listed, but the order finds it gone
+	orderErr     map[int]int  // listing -> the status its order is refused with
 	reqs         []robotReq
 	keys         map[string]string // fingerprint -> public key line
 	txs          map[string]*fakeTx
@@ -239,6 +240,10 @@ func (f *fakeRobot) serve(w http.ResponseWriter, r *http.Request) {
 		if !ok || f.soldOnOrder[id] {
 			delete(f.products, id)
 			robotErr(w, 404, "NOT_FOUND")
+			return
+		}
+		if status := f.orderErr[id]; status != 0 {
+			robotErr(w, status, strings.ToUpper(strings.ReplaceAll(http.StatusText(status), " ", "_")))
 			return
 		}
 		for _, fp := range r.PostForm["authorized_key[]"] {

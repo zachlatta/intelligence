@@ -42,6 +42,8 @@ type QuoteRequest struct {
 	MaxHourlyUSD float64  `json:"maxHourlyUsd"` // the price ceiling, USD per hour
 	Locations    []string `json:"locations"`
 	PreferFast   bool     `json:"preferFast"` // the fastest CPU under the ceiling, not the cheapest listing
+	// Skip are listings never to quote: the provider refused to sell them lately.
+	Skip []string `json:"-"`
 }
 
 // QuoteBounds are a provider's quote defaults and the bounds a person may change them within.
@@ -78,6 +80,8 @@ type CreateReq struct {
 	// SpendCapUSD is the box's spend cap: a provider that substitutes a sold listing never picks
 	// one whose price up to HardExpiresAt would exceed it. 0: no cap check.
 	SpendCapUSD float64
+	// Skip are listings never to order (QuoteRequest.Skip).
+	Skip []string
 	// Resume is set when a Create for this box was interrupted (its server process restarted): go on
 	// with the order or server it names, and never place another order. The LUKS passphrase died with
 	// the process, so a server that was already installed is installed again.
@@ -147,6 +151,12 @@ type ProviderInstance struct {
 	IP                 string
 	CreatedAt          time.Time
 	Managed            bool // true if tagged/prefixed as an Intelligence-managed devbox
+}
+
+// ListingChecker is a Provider that can say, ordering nothing, whether Create would find the box req
+// describes for sale. ErrSoldOut: it would not. Any other error: it could not tell.
+type ListingChecker interface {
+	CheckListing(ctx context.Context, req CreateReq) error
 }
 
 // Provider abstracts a cloud or bare-metal provider for on-demand devboxes.

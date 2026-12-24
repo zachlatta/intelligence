@@ -439,6 +439,8 @@ func TestTheSchemaSaysHostNotBox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// nor does devbox_listing_refusals: the orders for burst hosts that were refused
+	found = slices.DeleteFunc(found, func(s string) bool { return strings.Contains(s, " devbox_listing_refusals") })
 	if len(found) > 0 {
 		t.Errorf("still box:\n%s", strings.Join(found, "\n"))
 	}

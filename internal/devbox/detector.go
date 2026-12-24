@@ -500,6 +500,9 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	if err != nil {
 		return Proposal{}, false, err
 	}
+	if quoteReq.Skip, err = refusedListings(ctx, d.DB, prov.Name(), now); err != nil {
+		return Proposal{}, false, err
+	}
 	spec, err := prov.Quote(ctx, quoteReq)
 	if errors.Is(err, ErrNoListing) && len(queued) >= d.heavyQueueRuns() {
 		// The bigger box is the detector's own wish for a long queue: with none for sale, the usual
@@ -510,6 +513,7 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			return Proposal{}, false, qerr
 		}
 		if usual.MinRAMGiB < quoteReq.MinRAMGiB {
+			usual.Skip = quoteReq.Skip
 			quoteReq = usual
 			spec, err = prov.Quote(ctx, quoteReq)
 		}
@@ -743,6 +747,11 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 		return false, nil, err
 	}
 
+	// The provider keeps refusing orders: another proposal a minute later would only fail too.
+	if paused, err := ordersPaused(ctx, q, d.providerName(), now); err != nil || paused {
+		return false, nil, err
+	}
+
 	// 4. Recent denial cooldown: runs already covered by a recently denied proposal do not
 	// re-trigger a new proposal until DenyCooldown elapses, unless genuinely new queued runs
 	// meet the threshold on their own.
@@ -790,12 +799,67 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 	return true, queued, nil
 }
 
-// ApproveProposal validates human-edited caps, marks the proposal approved, records the box
-// (state provisioning) and links devbox_id on the proposal, then returns: Provider.Create runs in
-// the background (Reconciler.StartProvision), and devbox_proposal_status shows how it went.
+// checkListing asks the provider whether the proposal's box is still for sale, before anything is
+// recorded for it. If not (ErrSoldOut) the proposal is closed, so another can be made; if the
+// provider cannot say (ErrAuctionUnreachable), it stays pending. ApproveProposal reports a proposal
+// that cannot be approved at all.
+func (d *Detector) checkListing(ctx context.Context, accountID int64, proposalID string, opts ApprovalOpts) error {
+	now := d.now()
+	var specRaw []byte
+	var hardMin int
+	req := CreateReq{}
+	err := d.DB.QueryRow(ctx, `SELECT spec_json, hard_lifetime_min, spend_cap_usd FROM devbox_proposals
+		WHERE id = $1 AND account_id = $2 AND status = 'pending' AND expires_at > $3`, proposalID, accountID, now).
+		Scan(&specRaw, &hardMin, &req.SpendCapUSD)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(specRaw, &req.Spec); err != nil {
+		return fmt.Errorf("decode proposal spec: %w", err)
+	}
+	checker, ok := d.Reconciler.Providers[req.Spec.Provider].(ListingChecker)
+	if !ok {
+		return nil
+	}
+	if opts.HardLifetimeMin != nil {
+		hardMin = *opts.HardLifetimeMin
+	}
+	if opts.SpendCapUSD != nil {
+		req.SpendCapUSD = *opts.SpendCapUSD
+	}
+	req.HardExpiresAt = ComputeHardExpiresAt(now, time.Duration(hardMin)*time.Minute, req.SpendCapUSD, req.Spec.HourlyUSD)
+	if req.Skip, err = refusedListings(ctx, d.DB, req.Spec.Provider, now); err != nil {
+		return err
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err = checker.CheckListing(cctx, req)
+	switch {
+	case err == nil:
+		return nil
+	case !errors.Is(err, ErrSoldOut):
+		return fmt.Errorf("%w: %w", ErrAuctionUnreachable, err)
+	}
+	if _, uerr := d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'superseded', decided_at = $2 WHERE id = $1 AND status = 'pending'`, proposalID, now); uerr != nil {
+		return uerr
+	}
+	d.notifyProposalChanged(ctx, accountID)
+	return err
+}
+
+// ApproveProposal checks the listing is still for sale, validates human-edited caps, marks the
+// proposal approved, records the box (state provisioning) and links devbox_id on the proposal, then
+// returns: Provider.Create runs in the background (Reconciler.StartProvision), and
+// devbox_proposal_status shows how it went.
 func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposalID, decidedBy string, opts ApprovalOpts) (Instance, error) {
 	if d.Reconciler == nil {
 		return Instance{}, errors.New("devbox reconciler is not configured")
+	}
+	if err := d.checkListing(ctx, accountID, proposalID, opts); err != nil {
+		return Instance{}, err
 	}
 	now := d.now()
 
