@@ -207,7 +207,7 @@ func oneTimeRanTx(ctx context.Context, tx pgx.Tx, turn string, now time.Time) er
 }
 
 // dropWaitingRunsTx cancels the runs of routine id that wait to be tried again: the owner (or the
-// bot) paused, rescheduled or deleted the routine, so they are not wanted.
+// bot) paused or rescheduled the routine, so they are not wanted.
 func dropWaitingRunsTx(ctx context.Context, tx pgx.Tx, id, by string, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3, start_retry_at = NULL
 		WHERE routine_id = $1 AND status = 'queued' AND (start_failures > 0 OR start_delayed_since IS NOT NULL)`, id, by, now)

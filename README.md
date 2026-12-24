@@ -5711,7 +5711,9 @@ turn settling asks for the next as soon as it is due:
   a retry had replaced it (`bot_turn_replaced_starts`) is stopped too, so one agent does the work. None of this counts
   toward a routine's `maxConsecutiveFailures`. A one-time routine is not used up by it: it stays
   `active` while its run waits, `ended` once that has an agent, or `paused` (saying its job was not
-  done) when it is given up on; pausing, rescheduling or deleting a routine cancels its waiting run.
+  done) when it is given up on; pausing or rescheduling a routine cancels its waiting run. Removing one, by
+  its bot or its owner, cancels every turn of it that has not started, retried or not (`error`: `its routine was
+  removed before it started`), as its instructions go with it; one already started goes on.
   Once a turn, or a routine's gate, has been unable to start or run for 10 minutes (its start fails, no
   host is connected, no host can run the gate: `bot_turns.start_delayed_since`,
   `bot_routines.gate_failing_since`), the owner gets an urgent `bot_alert`, which quiet hours do not

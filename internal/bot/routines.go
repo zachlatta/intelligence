@@ -495,6 +495,30 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 	return out, err
 }
 
+const (
+	// routineRemoved is why a turn was canceled with its routine (bot_turns.error).
+	routineRemoved = "its routine was removed before it started"
+	// routineGone is who canceled one that had to start again after its routine was removed.
+	routineGone = "routine:removed"
+)
+
+// removeRoutineTx deletes routine id (locked), canceling its turns that have not started: its instructions go
+// with it. One already on its way to a host has them, and goes on.
+func removeRoutineTx(ctx context.Context, tx pgx.Tx, id, by string, now time.Time) error {
+	if err := cancelRemovedTx(ctx, tx, `routine_id = $1 AND status = 'queued'`, id, by, now); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, id)
+	return err
+}
+
+// cancelRemovedTx cancels the turns where (of $1, id) says, as their routine was removed.
+func cancelRemovedTx(ctx context.Context, tx pgx.Tx, where, id, by string, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, error = $3, finished_at = $4,
+			start_retry_at = NULL WHERE `+where, id, by, routineRemoved, now)
+	return err
+}
+
 // HostDeleteRoutine deletes one routine of the bot whose turn host is running.
 func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turnID, id string) error {
 	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
@@ -502,11 +526,7 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
-		if err := dropWaitingRunsTx(ctx, tx, r.ID, turnActor(*t).Name, now); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID)
-		return err
+		return removeRoutineTx(ctx, tx, r.ID, turnActor(*t).Name, now)
 	})
 	return err
 }
@@ -552,10 +572,7 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		if err := dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, s.now()); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID); err != nil {
+		if err := removeRoutineTx(ctx, tx, r.ID, actor.Name, s.now()); err != nil {
 			return err
 		}
 		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID); err != nil {

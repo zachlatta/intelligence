@@ -705,6 +705,13 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if err != nil || t.Status != TurnQueued || b.Status != StatusActive || t.StartRetryAt != nil && t.StartRetryAt.After(now) {
 			return nil, err
 		}
+		if t.Kind == "routine" && t.RoutineID == nil {
+			// removed since it was first started, and it is to be tried again: nothing says what to do
+			if err := cancelRemovedTx(ctx, tx, `id = $1`, t.ID, routineGone, now); err != nil {
+				return nil, err
+			}
+			return nil, publish(ctx, tx, account, b.ID)
+		}
 		var topic *TopicPrompt
 		if t.Kind == KindComms {
 			var dropped bool
