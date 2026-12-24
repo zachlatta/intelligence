@@ -1690,6 +1690,13 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			return err
 		}
 	}
+	if c.Status != hostclient.CommandSucceeded { // its retry may leave a host that is away
+		if ctx, err = e.withUsualRoom(ctx, "WHERE r.pending_command = $1", commandID, func(tx pgx.Tx, r run) (bool, error) {
+			return e.awayRetryMayMove(ctx, tx, r, e.Now())
+		}); err != nil {
+			return err
+		}
+	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	ctx, flushEnded := e.collectEndedRuns(ctx)
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

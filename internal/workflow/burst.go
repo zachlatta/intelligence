@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
 // runWaitsSQL names runs that can give back their place. A declaration alone
@@ -186,6 +188,7 @@ type recentMinute struct {
 	CPU, CPUMax                      *float64 // busy %, on average and at the busiest reading
 	CPUs                             int
 	Load1                            float64
+	Complete                         bool // fleet.CompleteMinute
 }
 
 // shortOfMemory says whether a host whose newest minutes are ms, oldest first, is short of memory.
@@ -224,15 +227,15 @@ func swapGrowth(ms []recentMinute) float64 {
 	return 100 * float64(m.SwapUsed-low) / float64(m.MemTotal)
 }
 
-// loadRecentMinutes reads host's minutes of the pressureHistory up to newest, oldest first.
-func loadRecentMinutes(ctx context.Context, tx pgx.Tx, host string, newest time.Time) ([]recentMinute, error) {
-	rows, err := tx.Query(ctx, `SELECT minute, psi_mem_some, coalesce(swap_used_max, 0), mem_total, mem_available_min, psi_cpu_some, cpu_avg_pct, cpu_max_pct, cpus, load1
-		FROM host_minutes WHERE host = $1 AND minute > $2 AND minute <= $3 ORDER BY minute`, host, newest.Add(-pressureHistory), newest)
+// loadRecentMinutes reads host's minutes after since, up to newest, oldest first.
+func loadRecentMinutes(ctx context.Context, tx pgx.Tx, host string, since, newest time.Time) ([]recentMinute, error) {
+	rows, err := tx.Query(ctx, `SELECT minute, psi_mem_some, coalesce(swap_used_max, 0), mem_total, mem_available_min, psi_cpu_some, cpu_avg_pct, cpu_max_pct, cpus, load1, `+fleet.CompleteMinute+`
+		FROM host_minutes WHERE host = $1 AND minute > $2 AND minute <= $3 ORDER BY minute`, host, since, newest)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (recentMinute, error) {
 		var m recentMinute
-		return m, row.Scan(&m.At, &m.Pressure, &m.SwapUsed, &m.MemTotal, &m.MemAvailable, &m.CPUPressure, &m.CPU, &m.CPUMax, &m.CPUs, &m.Load1)
+		return m, row.Scan(&m.At, &m.Pressure, &m.SwapUsed, &m.MemTotal, &m.MemAvailable, &m.CPUPressure, &m.CPU, &m.CPUMax, &m.CPUs, &m.Load1, &m.Complete)
 	})
 }

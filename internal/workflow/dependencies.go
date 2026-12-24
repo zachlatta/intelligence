@@ -846,6 +846,12 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 				vt, verifyErr = e.verifiedTree(ctx, c.account, c.workflowID, c.input, c.host)
 				prepCtx = withVerifiedTree(ctx, vt)
 			}
+			if !c.blocked {
+				if prepCtx, err = e.withReleaseRoom(prepCtx, c.id); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+			}
 			txCtx, flushPushes := e.CollectPushes(prepCtx)
 			var changed bool
 			err := pgx.BeginFunc(txCtx, e.p, func(tx pgx.Tx) error {
@@ -891,6 +897,13 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// withReleaseRoom is withUsualRoom for waiting run id, which its release may move (placeReleased).
+func (e *Engine) withReleaseRoom(ctx context.Context, id string) (context.Context, error) {
+	return e.withUsualRoom(ctx, "WHERE r.id = $1", id, func(_ pgx.Tx, r run) (bool, error) {
+		return r.placedOnRelease() && r.Runtime != RuntimeContainer, nil
+	})
+}
+
 func (e *Engine) reconcileDependenciesBestEffort(ctx context.Context) {
 	e.reconcileHoldsBestEffort(ctx) // what may end a dependency may end a sign-off's hold
 	if err := e.ReconcileDependencies(ctx); err != nil && ctx.Err() == nil {
@@ -919,6 +932,9 @@ func (e *Engine) StartAnywayFromBrowser(ctx context.Context, account int64, runI
 			var vt *verifiedTreeData
 			vt, verifyErr = e.verifiedTree(ctx, account, workflowID, input, host)
 			ctx = withVerifiedTree(ctx, vt)
+			if ctx, err = e.withReleaseRoom(ctx, runID); err != nil {
+				return err
+			}
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)

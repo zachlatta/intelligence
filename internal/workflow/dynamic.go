@@ -272,6 +272,11 @@ func (c *capacity) strained(k candidate, alone bool) string {
 	if c.project(k, alone).active == 0 {
 		return ""
 	}
+	return c.signalled(k, alone)
+}
+
+// signalled is strained, whether or not a run is going.
+func (c *capacity) signalled(k candidate, alone bool) string {
 	if c.short {
 		return fmt.Sprintf("short of memory (programs have been waiting for it, or swap has grown fast), so no run starts until %d minutes pass without that", pressureClear)
 	}

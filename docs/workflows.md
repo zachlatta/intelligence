@@ -3804,6 +3804,20 @@ hand, start retries, answered runs back in the queue and runs that have started 
 re-placed. Each queue pass re-places before it starts runs, so a moved run starts on its new host in
 the same pass.
 
+**Usual room.** A run stays with its host once it has started, and comes back to that host's queue
+after each answer. So before Intelligence itself moves a run to a permanent host (host auto, a run nobody
+named a host for, a long wait, a release from dependencies, or a start retry whose host is away), that
+host must have had room for it in at least half of the minutes of its last 6 hours (`host_minutes`,
+judged by the host's own limits and the check that decides there, the stops of the dynamic check
+included, with what runs used in them counted as used: `internal/workflow/usual_room.go`), as well as
+now. A small host that looks free for a minute is passed over, and the run waits where it is or goes to
+the next one, also when a dependency releases it while its own host is disconnected. Only a released run
+whose own host lacks its repository goes to a host without usual room, as it would fail where it is. The
+hours are judged by their own minutes, also on a host that has since stopped sending any, and judging
+them changes nothing on the host: a saved setup it is making goes on until a run asks for room there. The
+history is read before any queue lock is taken. With under an hour of it, room now decides alone, as it does for burst devboxes, for immediate
+runs, for a new run's first host, and when a person or an agent chooses the host, `auto` included.
+
 The server starts queued runs on a host, in order, each that the projection leaves room for (above;
 its `dequeued` event says when it went ahead of runs that needed more room): every 15
 seconds, on each minute of resources the host sends, and when a run ends or fails to start. Those

@@ -552,7 +552,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 	if c.cores, err = e.workflowCores(ctx, tx, host, workflowID); err != nil {
 		return nil, err
 	}
-	recent, err := loadRecentMinutes(ctx, tx, host, c.m.At)
+	recent, err := loadRecentMinutes(ctx, tx, host, c.m.At.Add(-pressureHistory), c.m.At)
 	if err != nil {
 		return nil, err
 	}

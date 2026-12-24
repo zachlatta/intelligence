@@ -223,34 +223,45 @@ func hostReconnecting(ctx context.Context, tx pgx.Tx, host string) (bool, error)
 	return reconnecting, err
 }
 
+// awayRetrySince is when r's start retry, due at due, was first due.
+func awayRetrySince(r run, due time.Time) time.Time {
+	if r.ReconnectWaitDueAt != nil {
+		return *r.ReconnectWaitDueAt
+	}
+	return due
+}
+
+// awayRetryMayMove says whether replaceAwayRetry looks for another host for r at at: see there.
+func (e *Engine) awayRetryMayMove(ctx context.Context, tx pgx.Tx, r run, at time.Time) (bool, error) {
+	if r.StartRetryAt == nil || !r.nothingRan() || r.WorkspaceID != "" || r.pinned() || r.Runtime == RuntimeContainer {
+		return false, nil
+	}
+	if at.Before(awayRetrySince(r, *r.StartRetryAt).Add(StartReplaceGrace)) {
+		return false, nil
+	}
+	if away, err := hostReconnecting(ctx, tx, r.Host); err != nil || !away {
+		return false, err
+	}
+	var replaced bool
+	err := tx.QueryRow(ctx, "SELECT replaced_at IS NOT NULL FROM workflow_runs WHERE id = $1", r.ID).Scan(&replaced)
+	return !replaced, err
+}
+
 // replaceAwayRetry re-places r's due start retry, once, on another host, when r's host is away
 // (offline, or its Paseo daemon not connected, as reconnectWait waits for) and StartReplaceGrace has
 // passed since the retry was first due: a daemon that stopped talking to Intelligence otherwise held
 // every run made meanwhile for ReconnectWaitLimit and then failed it, while another host with the
 // same repository was connected and idle. Only a run that has started nothing (no agent and no
 // workspace), was never re-placed (replaced_at), and is not on a host someone named (pinned) moves, and only to a host that is ready for a retry, reports the
-// run's repository and has room. The move goes through moveRunHost (kind replace), with its reason
+// run's repository and has room, now and usually (withUsualRoom, read by CommandUpdated). The move goes through moveRunHost (kind replace), with its reason
 // in workflow_run_host_moves and the run's events. The caller holds r.Host's queue lock and r's
 // row; another host's queue lock is only tried, never waited for (lock order is by name), so a
 // busy one is left for the next pass. ok says it moved; moved is r as it is now, due at at.
 func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at time.Time) (moved run, ok bool, _ error) {
-	if !r.nothingRan() || r.WorkspaceID != "" || r.pinned() || r.Runtime == RuntimeContainer {
-		return r, false, nil
-	}
-	since := due
-	if r.ReconnectWaitDueAt != nil {
-		since = *r.ReconnectWaitDueAt
-	}
-	if at.Before(since.Add(StartReplaceGrace)) {
-		return r, false, nil
-	}
-	if away, err := hostReconnecting(ctx, tx, r.Host); err != nil || !away {
+	if may, err := e.awayRetryMayMove(ctx, tx, r, at); err != nil || !may {
 		return r, false, err
 	}
-	var replaced bool
-	if err := tx.QueryRow(ctx, "SELECT replaced_at IS NOT NULL FROM workflow_runs WHERE id = $1", r.ID).Scan(&replaced); err != nil || replaced {
-		return r, false, err
-	}
+	since := awayRetrySince(r, due)
 	repos, err := runPlacementRepos(ctx, tx, r)
 	if err != nil || len(repos) == 0 {
 		return r, false, err // a finder run with no repository yet: leave it to its host
@@ -266,6 +277,10 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	}
 	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, at); err != nil {
 		return r, false, err
+	}
+	others, read := usualFrom(ctx, others)
+	if !read {
+		return r, false, nil // it may move only since its caller looked: the next pass has the usual room
 	}
 	var candidates []string
 	for _, h := range others {

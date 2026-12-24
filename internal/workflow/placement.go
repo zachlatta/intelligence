@@ -199,10 +199,12 @@ func (r run) placedOnRelease() bool {
 
 // placeReleased places a run nobody named a host for whose dependencies are done, before its release
 // checks its repository on its host: on the connected, available host with its repository that has the
-// most room (mostRoom), else such a host without room (its own first), where it queues, else, with none
-// connected, a host of the account's that reports it. It stays when its host is one of those, or
-// when no host of the account's reports the repository (the release then fails it, saying so).
-// The caller holds lockReleaseQueues and the run's row.
+// most room (mostRoom) and has had room most of the last hours, else such a host without room now (its
+// own first), where it queues. With none that usually has room it stays with its own host, connected or
+// not, unless that will not do (releaseHosts): then any connected one with the repository will. With none
+// connected, it goes to a host of the account's that reports it. It stays when its host is one of those,
+// or when no host of the account's reports the repository (the release then fails it, saying so).
+// The caller holds lockReleaseQueues and the run's row, and read the usual room before (withReleaseRoom).
 func (e *Engine) placeReleased(ctx context.Context, tx pgx.Tx, r run) (run, error) {
 	if !r.placedOnRelease() {
 		return r, nil
@@ -253,23 +255,27 @@ func (e *Engine) placeReleased(ctx context.Context, tx pgx.Tx, r run) (run, erro
 		if len(repos) > 0 {
 			ref = repos[0]
 		}
-		if target, why, err = e.mostRoom(ctx, tx, hosts, r.Def.Host, r.asks(ref, len(repos) > 0, r.Priority, rk.Tier)); err != nil {
+		usual, _ := usualFrom(ctx, hosts)
+		if len(usual) == 0 { // its own host is not among them, and none of them usually has room
+			if len(repos) == 0 {
+				return r, nil
+			}
+			if reporting, err := e.releaseHosts(ctx, tx, repos, w); err != nil || slices.Contains(reporting, r.Host) {
+				return r, err
+			}
+			usual = hosts // its own host will not do: it lacks the repository, or is a devbox the run cannot use
+		}
+		if target, why, err = e.mostRoom(ctx, tx, usual, r.Def.Host, r.asks(ref, len(repos) > 0, r.Priority, rk.Tier)); err != nil {
 			return r, err
 		}
 		if target == "" {
-			target = preferring(hosts, r.Host)[0]
+			target = preferring(usual, r.Host)[0]
 			why = target + " can take it, but has no room yet"
 		}
 	} else if len(repos) == 0 {
 		return r, nil // its finder needs no repository: its own host will do once connected
 	} else {
-		reporting, err := reportingHosts(ctx, tx, r.Account, repos)
-		if err == nil {
-			reporting, err = allowedHosts(ctx, tx, reporting, w)
-		}
-		if err == nil {
-			reporting, err = e.withoutUnreadyBoxes(ctx, tx, reporting)
-		}
+		reporting, err := e.releaseHosts(ctx, tx, repos, w)
 		if err != nil || len(reporting) == 0 || slices.Contains(reporting, r.Host) {
 			return r, err
 		}
@@ -286,6 +292,19 @@ func (e *Engine) placeReleased(ctx context.Context, tx pgx.Tx, r run) (run, erro
 		return r, err
 	}
 	return scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID))
+}
+
+// releaseHosts are the hosts, connected or not, where a released run may wait: of w's account, with every
+// one of repos, that w may go to, and no burst devbox that is not ready.
+func (e *Engine) releaseHosts(ctx context.Context, tx pgx.Tx, repos []repoRef, w devboxWork) ([]string, error) {
+	hosts, err := reportingHosts(ctx, tx, w.account, repos)
+	if err != nil {
+		return nil, err
+	}
+	if hosts, err = allowedHosts(ctx, tx, hosts, w); err != nil {
+		return nil, err
+	}
+	return e.withoutUnreadyBoxes(ctx, tx, hosts)
 }
 
 // eligibleHosts are w's account's hosts, by name, that can take a placed run now: connected (a stream
@@ -858,7 +877,8 @@ func moverWords(ctx context.Context) string {
 // replaceQueued re-places queued runs that have not started on another eligible host with room:
 // runs for host auto, and runs whose maker named no host (mayOverflowSQL), whenever theirs has none;
 // and runs on a non-ephemeral host onto any ready ephemeral burst host that they may use
-// (devbox_logins.go), has the repository and has room. A run on a host someone named stays there. One
+// (devbox_logins.go), has the repository and has room. A permanent host must also have had room most of
+// the last hours (usual_room.go). A run on a host someone named stays there. One
 // whose maker is unknown (host_named NULL) is moved once, after waiting there longer than
 // Limits.ReplaceAfter. Running runs are never moved.
 func (e *Engine) replaceQueued(ctx context.Context) error {
@@ -1038,6 +1058,9 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		return err
 	}
 	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, e.Now()); err != nil || len(others) == 0 && !leaves {
+		return err
+	}
+	if others, err = e.usualHosts(ctx, tx, others, r, repoRef{r.Host, r.Repo}, r.ProjectSelected); err != nil || len(others) == 0 && !leaves {
 		return err
 	}
 	if err := lockQueues(ctx, tx, append([]string{r.Host, home}, others...)...); err != nil {
