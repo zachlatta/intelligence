@@ -246,6 +246,7 @@ export interface BotSpec {
   repo: string;
   repoUrl: string;
   notifyPolicy: string;
+  ownerMain?: boolean | null;
   allowEmergencyNotices: boolean;
   maxTurns?: number;
   quietHours?: BotQuietHours | null;

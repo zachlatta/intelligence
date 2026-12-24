@@ -1671,6 +1671,12 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       if (said) facts.push(["Filer’s words", said]);
     } else {
       if (summary) facts.push(["What", summary]);
+      if (op === "bot_create") {
+        const propDoc = parseJsonVal(d.proposed_doc);
+        if (isObj(propDoc)) {
+          facts.push(["Main chat", propDoc.ownerMain === true ? "Only you and the bot; other work in the background" : "Everyone"]);
+        }
+      }
       if (op === "bot_unarchive") facts.push(...comebackFacts(d));
       const comp = str(d.host) || str(d.workflow_host);
       if (comp) facts.push(["Computer", compactComputer(comp)]);

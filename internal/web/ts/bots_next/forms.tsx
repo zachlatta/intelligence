@@ -56,8 +56,14 @@ function useChoices(): Choices | string {
   return groups && hosts && models ? { groups, hosts, models } : asked.find((q) => !q.rows && q.error)?.error || "Loading…";
 }
 
+interface ModelFieldEvents {
+  onRuntime?: (v: string) => void;
+  onRepo?: (v: string) => void;
+  onRepoUrl?: (v: string) => void;
+}
+
 /** ModelFields are what both forms say about how a bot runs. */
-function ModelFields({ now, choices, isNew }: { now: Defaults; choices: Choices | string; isNew?: boolean }): ReactNode {
+function ModelFields({ now, choices, isNew, events }: { now: Defaults; choices: Choices | string; isNew?: boolean; events?: ModelFieldEvents }): ReactNode {
   if (typeof choices === "string") return <p className="meta">{choices}</p>; // the choices first: a select cannot start on one it does not have
   const { groups, hosts, models } = choices;
   const options = groups.map((g) => <option key={String(g[0])} value={String(g[0])}>{String(g[1])}</option>);
@@ -77,7 +83,7 @@ function ModelFields({ now, choices, isNew }: { now: Defaults; choices: Choices 
       </div>
       <datalist id="bots-next-models">{models.map((m) => <option key={String(m[0])} value={String(m[0])}>{String(m[1])}</option>)}</datalist>
       <div className={FIELDS}>
-        <Field label="Runtime"><select name="runtime" defaultValue={now.runtime ?? "paseo"}><option value="paseo">V1 Paseo (an agent on an enrolled host)</option><option value="container">V2 Container</option></select></Field>
+        <Field label="Runtime"><select name="runtime" defaultValue={now.runtime ?? "paseo"} onChange={events?.onRuntime ? (e) => events.onRuntime?.(e.target.value) : undefined}><option value="paseo">V1 Paseo (an agent on an enrolled host)</option><option value="container">V2 Container</option></select></Field>
         <Field label="Host"><select name="host" defaultValue={now.host ?? ""}><option value="">any connected host</option>{hosts.map((h) => <option key={String(h[0])}>{String(h[0])}</option>)}
           {now.host && !hosts.some((h) => h[0] === now.host) && <option>{now.host}</option>}</select></Field>
         <Field label="Turns at once" hint="1 always kept for chat; new bots default to 2">
@@ -91,8 +97,8 @@ function ModelFields({ now, choices, isNew }: { now: Defaults; choices: Choices 
         <Field label="Quiet time zone"><input name="quietTz" placeholder={browserTz()} defaultValue={now.quietTz} /></Field>
       </div>
       <div className={FIELDS}>
-        <Field label="Attached repository" hint="checkout path; optional"><input name="repo" className="mono" defaultValue={now.repo} /></Field>
-        <Field label="Repository URL" hint="github.com/owner/name"><input name="repoUrl" className="mono" defaultValue={now.repoUrl} /></Field>
+        <Field label="Attached repository" hint="checkout path; optional"><input name="repo" className="mono" defaultValue={now.repo} onChange={events?.onRepo ? (e) => events.onRepo?.(e.target.value) : undefined} /></Field>
+        <Field label="Repository URL" hint="github.com/owner/name"><input name="repoUrl" className="mono" defaultValue={now.repoUrl} onChange={events?.onRepoUrl ? (e) => events.onRepoUrl?.(e.target.value) : undefined} /></Field>
       </div>
     </>
   );
@@ -110,6 +116,12 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
   const [slug, setSlug] = useState<string | null>(null); // null until edited: made from the name
   const [emoji, setEmoji] = useState(presets[0]?.emoji ?? "");
   const [role, setRole] = useState(presets[0]?.role ?? "");
+  const [ownerMainChoice, setOwnerMainChoice] = useState(true);
+  const [runtime, setRuntime] = useState("paseo");
+  const [repo, setRepo] = useState("");
+  const [repoUrl, setRepoUrl] = useState("");
+  const sharesCheckout = runtime === "paseo" && (repo.trim() !== "" || repoUrl.trim() !== "");
+  const ownerMainChecked = !sharesCheckout && ownerMainChoice;
   useEffect(() => {
     if (!preset && presets[0]) {
       setPreset(presets[0]);
@@ -159,6 +171,10 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
           <textarea id="new-bot-role" name="role" rows={3} maxLength={2000} className="min-h-0" placeholder="Describe what it tracks, helps with, or watches in plain language…" value={role} onChange={(e) => setRole(e.target.value)} />
         </div>
         {!hasPrimary && <label className="check"><input type="checkbox" name="primary" onChange={() => engine.haptics.play("tick")} /> Primary bot (your Chief of Staff; pinned first and knows your live bot roster)</label>}
+        <div className="flex flex-col gap-1">
+          <label className="check"><input type="checkbox" name="ownerMain" checked={ownerMainChecked} disabled={sharesCheckout} onChange={(e) => { engine.haptics.play("tick"); setOwnerMainChoice(e.target.checked); }} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
+          {sharesCheckout && <p className="meta pl-6">Off while a repository is attached on V1 Paseo: its turns share one checkout, so two cannot edit it at once.</p>}
+        </div>
         <details>
           <summary className="tap py-1 font-medium text-fg-2" onClick={() => engine.haptics.play("tick")}>Advanced settings</summary>
           <div className="mt-3 flex flex-col gap-4">
@@ -167,7 +183,7 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
               <Field label="Slug" hint="its address"><input name="slug" className="mono" pattern="[a-z0-9][a-z0-9\-]{0,47}" placeholder="auto-generated" value={slug ?? (name ? slugify(name) : "")} onChange={(e) => setSlug(e.target.value || null)} /></Field>
               <Field label="Emoji"><input name="emoji" maxLength={16} value={emoji} onChange={(e) => setEmoji(e.target.value)} /></Field>
             </div>
-            <ModelFields now={{}} choices={choices} isNew />
+            <ModelFields now={{}} choices={choices} isNew events={{ onRuntime: setRuntime, onRepo: setRepo, onRepoUrl: setRepoUrl }} />
           </div>
         </details>
         {problem && <p role="alert" className="text-red">{problem}</p>}

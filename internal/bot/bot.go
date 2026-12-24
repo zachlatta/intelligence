@@ -337,6 +337,7 @@ type Spec struct {
 	Repo                  string      `json:"repo"`
 	RepoURL               string      `json:"repoUrl"`
 	NotifyPolicy          string      `json:"notifyPolicy"`
+	OwnerMain             *bool       `json:"ownerMain,omitempty"` // nil: on unless its turns share one checkout
 	AllowEmergencyNotices bool        `json:"allowEmergencyNotices"`
 	MaxTurns              int         `json:"maxTurns,omitempty"` // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
 	QuietHours            *QuietHours `json:"quietHours"`
@@ -620,7 +621,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	}
 	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
-		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
+		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: strings.TrimSpace(spec.Repo), RepoURL: strings.TrimSpace(spec.RepoURL),
 		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
 		ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
 	b.reflect(spec.ReflectEnabled, spec.ReflectEveryHours)
@@ -632,6 +633,11 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	}
 	if b.NotifyPolicy == "" {
 		b.NotifyPolicy = NotifyImportant
+	}
+	if spec.OwnerMain != nil {
+		b.OwnerMain = *spec.OwnerMain
+	} else {
+		b.OwnerMain = !b.sharesCheckout()
 	}
 	var err error
 	if b.ModelGroupID, b.ModelGroup, err = resolveModelGroup(ctx, s.DB, account, spec.ModelGroup); err != nil {
@@ -683,13 +689,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, owner_main)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0), $30, $31)
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0), $30, $31, $32)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours, b.OwnerMain).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -712,6 +718,9 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
 			VALUES ($1, $2, 'Main', true, $3, $4)`, account, id, actor.Name, now); err != nil {
+			return err
+		}
+		if err := switchSidesTx(ctx, tx, id, false, b.OwnerMain, now); err != nil {
 			return err
 		}
 		for _, f := range seeds {

@@ -146,3 +146,115 @@ func TestBotOwnerMainOverTheAPI(t *testing.T) {
 		t.Fatalf("posts = %+v, want it taken back", st.Posts)
 	}
 }
+
+func TestNewBotOwnerMainOverAPIAndProposalCards(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithPublicURL(t, "https://intel.example.com")
+	ts := h.(*testServer)
+	_, mcpTok := mintMCP(t, h)
+
+	owner := func(method, path, body string, want int, into any) {
+		t.Helper()
+		rec := call(t, h, method, path, body, sameOriginFetch)
+		if rec.Code != want {
+			t.Fatalf("%s %s = %d %s, want %d", method, path, rec.Code, rec.Body, want)
+		}
+		if into != nil {
+			decodeBotBody(t, rec.Body.Bytes(), into)
+		}
+	}
+
+	// 1. POST /api/bots defaults to ownerMain=true with a background thread.
+	var def bot.Bot
+	owner(http.MethodPost, "/api/bots", `{"slug":"def-bot","name":"Def Bot","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, http.StatusCreated, &def)
+	if !def.OwnerMain || def.BackgroundThreadID == "" {
+		t.Fatalf("default POST /api/bots = ownerMain:%v bg:%q, want true and background thread", def.OwnerMain, def.BackgroundThreadID)
+	}
+
+	// 2. Explicit ownerMain=false is kept.
+	var off bot.Bot
+	owner(http.MethodPost, "/api/bots", `{"slug":"off-bot","name":"Off Bot","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","ownerMain":false}`, http.StatusCreated, &off)
+	if off.OwnerMain || off.BackgroundThreadID != "" {
+		t.Fatalf("explicit off POST /api/bots = ownerMain:%v bg:%q, want false and empty", off.OwnerMain, off.BackgroundThreadID)
+	}
+
+	// 3. Paseo + repo defaults off without error; explicit true is refused (400) and creates nothing.
+	var repoPaseo bot.Bot
+	owner(http.MethodPost, "/api/bots", `{"slug":"repo-paseo","name":"Repo Paseo","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","repo":"/srv/app"}`, http.StatusCreated, &repoPaseo)
+	if repoPaseo.OwnerMain || repoPaseo.BackgroundThreadID != "" {
+		t.Fatalf("paseo+repo = ownerMain:%v bg:%q, want false and empty", repoPaseo.OwnerMain, repoPaseo.BackgroundThreadID)
+	}
+	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"repo-paseo-bad","name":"Repo Paseo Bad","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","repo":"/srv/app","ownerMain":true}`, sameOriginFetch)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "share one checkout") {
+		t.Fatalf("paseo+repo+ownerMain=true = %d %s, want 400 share one checkout", rec.Code, rec.Body)
+	}
+	var exists bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM bots WHERE account_id = $1 AND slug = 'repo-paseo-bad')`, ts.acct.ID).Scan(&exists); err != nil || exists {
+		t.Fatalf("refused bot exists=%v err=%v", exists, err)
+	}
+
+	// 4. Container + repo defaults on with a background thread.
+	var repoCont bot.Bot
+	owner(http.MethodPost, "/api/bots", `{"slug":"repo-cont","name":"Repo Cont","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","runtime":"container","repoUrl":"github.com/example/app"}`, http.StatusCreated, &repoCont)
+	if !repoCont.OwnerMain || repoCont.BackgroundThreadID == "" {
+		t.Fatalf("container+repoUrl = ownerMain:%v bg:%q, want true and background thread", repoCont.OwnerMain, repoCont.BackgroundThreadID)
+	}
+
+	// 5. bot_create proposal cards (review page + embed card) explicitly state main chat mode for both on and off.
+	propose := func(slug string, extra map[string]any) (id, embedURL string) {
+		t.Helper()
+		b := map[string]any{"slug": slug, "name": slug, "provider": "claude", "model": "m", "bgProvider": "claude", "bgModel": "m"}
+		for k, v := range extra {
+			b[k] = v
+		}
+		raw := mcpOK(t, h, mcpTok, "propose_mutation", map[string]any{
+			"operation": "bot_create",
+			"summary":   "Create " + slug,
+			"bot":       b,
+		})
+		var out struct {
+			ID       string `json:"id"`
+			EmbedURL string `json:"embedURL"`
+		}
+		decodeBotBody(t, []byte(raw), &out)
+		return out.ID, out.EmbedURL
+	}
+
+	onID, onEmbed := propose("prop-card-on", nil)
+	if rec := call(t, h, http.MethodGet, "/workflow-proposals/"+onID, "", nil); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "Main chat") || !strings.Contains(rec.Body.String(), "only you and the bot; other work in the background") {
+		t.Fatalf("on review page missing main chat wording: %d", rec.Code)
+	}
+	if rec := call(t, anon(h), http.MethodGet, strings.TrimPrefix(onEmbed, "https://intel.example.com"), "", nil); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "Main chat: only you and the bot") {
+		t.Fatalf("on embed card = %d %s", rec.Code, rec.Body)
+	}
+
+	offID, offEmbed := propose("prop-card-off", map[string]any{"ownerMain": false})
+	if rec := call(t, h, http.MethodGet, "/workflow-proposals/"+offID, "", nil); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "Main chat") || !strings.Contains(rec.Body.String(), "everyone") {
+		t.Fatalf("off review page missing main chat wording: %d", rec.Code)
+	}
+	if rec := call(t, anon(h), http.MethodGet, strings.TrimPrefix(offEmbed, "https://intel.example.com"), "", nil); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "Main chat: everyone") {
+		t.Fatalf("off embed card = %d %s", rec.Code, rec.Body)
+	}
+
+	// 6. A waiting pre-change proposal (missing ownerMain in proposed_state) shows "everyone" and applies as off.
+	var legacyID string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_proposals (account_id, operation, summary, proposer, status, before_state, proposed_state, created_at, expires_at)
+		VALUES ($1, 'bot_create', 'Create legacy bot', 'test', 'pending', 'null'::jsonb,
+			'{"slug":"prop-legacy","name":"Prop Legacy","template":"blank","status":"active","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m","runtime":"paseo","notifyPolicy":"important"}'::jsonb,
+			now(), now() + interval '1 day') RETURNING id::text`, ts.acct.ID).Scan(&legacyID); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, h, http.MethodGet, "/workflow-proposals/"+legacyID, "", nil); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "Main chat") || !strings.Contains(rec.Body.String(), "everyone") {
+		t.Fatalf("legacy review page missing Main chat everyone: %d", rec.Code)
+	}
+	owner(http.MethodPost, "/api/workflow-proposals/"+legacyID+"/approve", `{}`, http.StatusOK, nil)
+	var legacyOwnerMain bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT owner_main FROM bots WHERE account_id = $1 AND slug = 'prop-legacy'`, ts.acct.ID).Scan(&legacyOwnerMain); err != nil || legacyOwnerMain {
+		t.Fatalf("legacy approved bot owner_main=%v err=%v, want false", legacyOwnerMain, err)
+	}
+}

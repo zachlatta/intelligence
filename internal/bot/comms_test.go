@@ -755,7 +755,7 @@ func TestATopicNeverDelaysAOneAtATimeBotsOwnWork(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := commsFixture(t)
-			f.exec(`UPDATE bots SET repo = $1, max_turns = CASE WHEN $1 = '' THEN NULL ELSE 3 END WHERE slug = 'alpha-bot'`, repo)
+			f.exec(`UPDATE bots SET owner_main = false, repo = $1, max_turns = CASE WHEN $1 = '' THEN NULL ELSE 3 END WHERE slug = 'alpha-bot'`, repo)
 			r := f.everyMinute("alpha-bot")
 
 			// While the topic's turn runs, a message and the routine start at once.

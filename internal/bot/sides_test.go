@@ -217,7 +217,7 @@ func TestSwitchingLosesNothing(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	b := f.bot(f.ann, "helper")
+	b := f.botOff(f.ann, "helper")
 	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "helper", CreateGoalInput{Objective: "In the chat", ThreadID: b.DefaultThreadID})
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +292,7 @@ func TestTheSessionStaysWithTheBackground(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "helper")
+	f.botOff(f.ann, "helper")
 	agent := Token(f.token(f.ann, "input"), "")
 	f.does(f.post1("helper", owner, NewMessage{Text: "Plan the picnic"}).TurnID, "agent-old", "Planned.")
 	f.does(f.post1("helper", agent, NewMessage{Text: "Secret bot traffic"}).TurnID, "agent-old", "Noted, bot.")
@@ -1267,7 +1267,7 @@ func TestTheBackgroundThreadTakesTheMostUrgentFirst(t *testing.T) {
 		t.Parallel()
 		f := newEngineFixture(t)
 		f.laneHosts()
-		b := f.bot(f.ann, "helper")
+		b := f.botOff(f.ann, "helper")
 		agent := Token(f.token(f.ann, "input"), "")
 		// a goal from before the switch, in the chat, whose round goes along to the background
 		g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "helper", CreateGoalInput{Objective: "Sort the shed", ThreadID: b.DefaultThreadID})

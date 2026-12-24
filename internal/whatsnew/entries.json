@@ -1,5 +1,13 @@
 [
   {
+    "id": "new-bots-owner-main-chat",
+    "released": "2026-12-24",
+    "title": "New bots start with a main chat that is only you and the bot",
+    "summary": "Every new bot — from New bot in Bots (/bots), the API, intelligence bot create, or a create proposal — now starts with Only you and the bot in the main chat turned on and its Background thread ready from the first message. Messages from other bots, routines and goals go to its background, and reach the main chat only as posts when it needs you. You can still untick it in New bot (or pass --owner-main=false / ownerMain: false); a V1 Paseo bot with an attached repository starts with it off automatically, and bots you already had stay as they were.",
+    "media": "new-bots-owner-main-chat.png",
+    "mediaAlt": "The New bot dialog on Bots (/bots) on a local instance with throwaway data, showing the Only you and the bot in the main chat option checked by default."
+  },
+  {
     "id": "bot-routine-too-late-after",
     "released": "2026-12-24",
     "title": "Say when a one-time bot routine is too late to run",

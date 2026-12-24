@@ -8,11 +8,12 @@ import (
 	"time"
 )
 
-// The switch is off for every bot, one from before it and a new one, until the owner turns it on.
+// Existing bots (and the column default) stay off until the owner turns the switch on,
+// and a new bot explicitly created with OwnerMain=false stays off too.
 func TestTheOwnerMainSwitchIsOffForEveryBot(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	f.bot(f.ann, "helper")
+	f.botOff(f.ann, "helper")
 	f.exec(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES ($1, 'older', 'Older', 'claude', 'm', 'claude', 'm')`, f.ann) // as the migration finds one
 	for _, slug := range []string{"helper", "older"} {
 		b, err := f.s.Get(f.ctx, f.ann, slug)
@@ -39,7 +40,7 @@ func TestWithOwnerMainOffABotIsExactlyAsBefore(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	b := f.bot(f.ann, "helper")
+	b := f.botOff(f.ann, "helper")
 	f.maxTurns("helper", 1)
 	agent := Token(f.token(f.ann, "input"), "")
 	fresh := []string{"ackground thread", "--reason", "--pass-on", "only the owner and you", "side by side", "What your background work did"}

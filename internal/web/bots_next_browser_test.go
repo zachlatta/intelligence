@@ -84,7 +84,7 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	ts := h.(*testServer)
 	ctx := t.Context()
 	chief := seedBotPages(t, h)
-	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"scout","name":"Scout","emoji":"🔭","role":"Watches the example feeds.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"scout","name":"Scout","emoji":"🔭","role":"Watches the example feeds.","ownerMain":false,"provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("scout = %d %s", rec.Code, rec.Body)
 	}

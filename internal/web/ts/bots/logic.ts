@@ -89,6 +89,7 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     repo: (v.repo ?? "").trim(),
     repoUrl: (v.repoUrl ?? "").trim(),
     notifyPolicy: v.notifyPolicy || "important",
+    ...(v.ownerMain !== undefined ? { ownerMain: v.ownerMain } : {}),
     allowEmergencyNotices: !!v.allowEmergencyNotices,
     quietHours: quietHours(v, browserTz),
     files: {},

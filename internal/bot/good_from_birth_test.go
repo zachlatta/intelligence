@@ -288,6 +288,8 @@ func TestFreshUnpinnedBotFirstTurnPlacementOnboardingAndSecondTurn(t *testing.T)
 
 	// Finish turn 1; turn 2 continues warm on ready-host and does not repeat First-turn setup.
 	f.warm(m1.TurnID)
+	f.pass()
+	f.landCollects() // the main chat has a folder of its own, which must be back first
 	m2 := f.post("ops-helper", "How does it look right now?")
 	f.pass()
 	host2, a2 := f.startedOn(m2.TurnID)
@@ -483,7 +485,7 @@ func TestFirstOwnerTurnScopingAndConcurrency(t *testing.T) {
 		t.Parallel()
 		f := newEngineFixture(t)
 		f.laneHosts()
-		f.bot(f.ann, "helper")
+		f.botOff(f.ann, "helper") // its main chat takes other agents' messages too
 
 		// 1. A routine turn succeeds first.
 		r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "helper", RoutineSpec{Name: str("Warmup"), Instructions: str("Check."), Every: str("1h")})
@@ -534,7 +536,7 @@ func TestFirstOwnerTurnScopingAndConcurrency(t *testing.T) {
 	t.Run("joined another bot's turn first", func(t *testing.T) {
 		t.Parallel()
 		f := newEngineFixture(t)
-		f.bot(f.ann, "helper")
+		f.botOff(f.ann, "helper") // its main chat takes other agents' messages too
 		bm, err := f.s.PostMessage(f.ctx, f.ann, Token(f.token(f.ann, "input"), ""), "helper", "", "Ping from another agent.")
 		if err != nil {
 			t.Fatal(err)

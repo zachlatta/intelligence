@@ -574,6 +574,11 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 						if proposedBot.Primary {
 							parts = append(parts, "Primary bot")
 						}
+						if proposedBot.OwnerMain {
+							parts = append(parts, "Main chat: only you and the bot")
+						} else {
+							parts = append(parts, "Main chat: everyone")
+						}
 						data.CreateDetails = strings.Join(parts, " · ")
 					}
 				case "bot_delete":

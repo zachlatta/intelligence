@@ -6240,11 +6240,17 @@ why, and how to use details. The second try is posted, whatever its length.
   ON true WHERE t.reply_held_at IS NOT NULL GROUP BY 1 ORDER BY 1`.
 
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
-`main_words.go`). A bot's main chat can be only its owner and the bot. The switch is per bot and off
-until the owner turns it on: **Only you and the bot in the main chat** in the bot's settings, `PUT
-/api/bots/{id} {"ownerMain": true}`, `intelligence bot update <bot> --owner-main`, or a proposal
-(`intelligence bot propose update`). A bot that works in a repository checkout on the `paseo` runtime
-cannot have it (400), as its two sides would share the checkout. With it on:
+`main_words.go`). A bot's main chat can be only its owner and the bot. New bots start with it on
+and their background thread created in the same transaction (every create path: the New bot form,
+`POST /api/bots`, `intelligence bot create` and `bot_create` proposals), except bots whose turns
+share one repository checkout on the `paseo` runtime, which start with it off without error when
+not asked for by name (asking for it by name on such a bot is refused, 400). Pass `ownerMain:
+false`, `--owner-main=false`, or untick **Only you and the bot in the main chat** in New bot to
+start a bot with it off; existing bots keep their setting, and the column default stays `false`
+(waiting `bot_create` proposals from before this change apply as off). On an existing bot, change
+it with **Only you and the bot in the main chat** in the bot's settings, `PUT /api/bots/{id}
+{"ownerMain": true}`, `intelligence bot update <bot> --owner-main`, or a proposal
+(`intelligence bot propose update`). With it on:
 
 - *Two sides.* The bot has one background thread (`bot_threads.is_background`, "Background"). Who
   sent a message decides where it goes when it names no thread: the owner's to the main chat;

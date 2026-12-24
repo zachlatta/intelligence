@@ -21,7 +21,7 @@ func (f *engineFixture) laneHosts() {
 // one at a time until its owner says so.
 func (f *engineFixture) busyBot(account int64, slug string) Bot {
 	f.t.Helper()
-	f.bot(account, slug)
+	f.botOff(account, slug)
 	n := 3
 	b, err := f.s.Update(f.ctx, account, owner, slug, Patch{MaxTurns: &n})
 	if err != nil {
@@ -282,7 +282,7 @@ func TestABotWithNoLimitSetRunsNoChatBesideAGoalRound(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.botOff(f.ann, "chief")
 	f.maxTurns("chief", 0)
 	if n := f.count(`SELECT count(*) FROM bots WHERE max_turns IS NULL`); n != 1 {
 		t.Fatal("the bot has a limit of its own")
@@ -315,7 +315,7 @@ func TestMaxTurnsOneIsOneTurnInTheBotsFolder(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.botOff(f.ann, "chief")
 	f.maxTurns("chief", 1)
 	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	if _, a, _ := f.started(round); a.LaneID != "" {

@@ -38,9 +38,12 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model] [--bg-prefer-model]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>]
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
       [--reflect=true|false] [--reflect-every <hours>]                               (needs create; primary also needs bot_edit)
       New bots default to 2 parallel turns (1 always reserved for chat); pass --max-turns 1 for one turn at a time.
+      New bots start with --owner-main on (their main chat is only the owner and the bot, and other work goes to
+      their background thread), except Paseo bots with a repository, which start with it off unless asked for.
+      Pass --owner-main=false to start with it off.
       A model group (its token, name or id: read model_groups) gives each new session the group's best
       eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model

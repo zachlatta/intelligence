@@ -70,8 +70,8 @@ func TestADecisionReachesTheThreadThatAsked(t *testing.T) {
 	f.tell(b.ID, "", "two")
 	f.exec(`UPDATE bot_threads SET archived_at = now() WHERE id = $1`, side.ID)
 	f.tell(b.ID, m.TurnID, "three")
-	if heard(b.DefaultThreadID, "two") != 1 || heard(b.DefaultThreadID, "three") != 1 {
-		t.Fatal("not told in its main chat")
+	if heard(b.workThread(), "two") != 1 || heard(b.workThread(), "three") != 1 {
+		t.Fatal("not told in its work thread")
 	}
 	if err := f.s.Delete(f.ctx, f.ann, owner, b.ID); err != nil {
 		t.Fatal(err)

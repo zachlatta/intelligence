@@ -90,6 +90,19 @@ func (f *fixture) bot(account int64, slug string) Bot {
 	return b
 }
 
+// botOff creates a bot with OwnerMain explicitly off, for tests of the single-side / shared-main-chat mode.
+func (f *fixture) botOff(account int64, slug string) Bot {
+	f.t.Helper()
+	off := false
+	sp := spec(slug)
+	sp.OwnerMain = &off
+	b, err := f.s.Create(f.ctx, account, owner, sp)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return b
+}
+
 // token inserts a live agent approval token of account with actions, and returns its id.
 func (f *fixture) token(account int64, actions ...string) string {
 	f.t.Helper()

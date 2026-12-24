@@ -47,3 +47,71 @@ test("Save settings and Create bot wait for the models: a form without its model
   globalThis.fetch = realFetch;
   await dom.cleanup();
 });
+
+test("New bot starts with Only you and the bot in the main chat on, turns off with a repository on Paseo, and keeps an explicit choice", async () => {
+  const dom = installDom({ html: "<main></main>", url: "https://intelligence.test/bots" });
+  const realFetch = globalThis.fetch;
+  const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+  const posted: unknown[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    if (url === "/api/bots") {
+      posted.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify({ id: "b2", slug: "scout", name: "Scout", defaultThreadId: "th-2", ownerMain: false }), {
+        status: 201, headers: { "Content-Type": "application/json" },
+      });
+    }
+    const { query } = JSON.parse(String(init.body)) as { query: string };
+    const rows = query.includes("bot_model_groups") ? [["g1", "Main group"]] : [];
+    return new Response(JSON.stringify({ columns: [], rows }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const none = { read: () => null, write: () => {}, keys: () => [] };
+  const engine = new Engine({ boot: { version: "v", account: "1", roster: { bots: [] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local: none, session: none });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  HTMLDialogElement.prototype.showModal ??= () => {};
+  flushSync(() => root.render(createElement(EngineContext.Provider, { value: engine }, createElement(NewBot, { onClose: () => {} }))));
+  await settle();
+  await settle();
+
+  const box = host.querySelector<HTMLInputElement>("[name=ownerMain]");
+  expect(box).not.toBeNull();
+  expect(box?.checked).toBe(true);
+  expect(box?.disabled).toBe(false);
+  expect(box?.closest("label")?.textContent).toContain("Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)");
+
+  // Attaching a repository on Paseo turns it off, disables it, and says why.
+  const repo = host.querySelector<HTMLInputElement>("[name=repo]")!;
+  const setVal = (el: HTMLInputElement | HTMLSelectElement, val: string): void => {
+    const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, val);
+    flushSync(() => el.dispatchEvent(new Event("input", { bubbles: true })));
+    flushSync(() => el.dispatchEvent(new Event("change", { bubbles: true })));
+  };
+  setVal(repo, "/srv/example");
+  expect(box?.checked).toBe(false);
+  expect(box?.disabled).toBe(true);
+  expect(host.textContent).toContain("share one checkout");
+
+  // Switching to V2 Container re-enables it and keeps it on.
+  const runtime = host.querySelector<HTMLSelectElement>("[name=runtime]")!;
+  setVal(runtime, "container");
+  expect(box?.disabled).toBe(false);
+  expect(box?.checked).toBe(true);
+
+  // Back to Paseo with repo cleared: user unchecks it explicitly, and submitting sends ownerMain: false.
+  setVal(runtime, "paseo");
+  setVal(repo, "");
+  expect(box?.disabled).toBe(false);
+  expect(box?.checked).toBe(true);
+  flushSync(() => box!.click());
+  expect(box?.checked).toBe(false);
+  setVal(host.querySelector<HTMLInputElement>("[name=name]")!, "Scout");
+  flushSync(() => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  await settle();
+  expect((posted[0] as Record<string, unknown>)?.ownerMain).toBe(false);
+
+  flushSync(() => root.unmount());
+  globalThis.fetch = realFetch;
+  await dom.cleanup();
+});

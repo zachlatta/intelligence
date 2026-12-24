@@ -486,7 +486,7 @@ func TestNeedsYouNamesTheAsker(t *testing.T) {
 			t.Errorf("proposed by %q: bot = %q", by, r.BotID)
 		}
 	}
-	for by, thread := range map[string]string{"bot/fern turn " + turn: b.DefaultThreadID, "bot/fern": b.DefaultThreadID} {
+	for by, thread := range map[string]string{"bot/fern turn " + turn: b.DefaultThreadID, "bot/fern": b.BackgroundThreadID} {
 		id := proposed[by]
 		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/reject", `{"reason":"Not now"}`, sameOriginFetch); rec.Code != http.StatusOK {
 			t.Fatalf("reject = %d %s", rec.Code, rec.Body)

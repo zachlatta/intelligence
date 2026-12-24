@@ -21,13 +21,14 @@ type profileFixture struct {
 
 func newProfileFixture(t *testing.T) *profileFixture {
 	f := &profileFixture{engineFixture: newEngineFixture(t)}
-	sp := spec("chief")
+	sp, off := spec("chief"), false
+	sp.OwnerMain = &off // so that one turn can answer the owner and another agent
 	sp.Primary = true
 	var err error
 	if f.chief, err = f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
 		t.Fatal(err)
 	}
-	f.ops = f.bot(f.ann, "ops")
+	f.ops = f.botOff(f.ann, "ops")
 	return f
 }
 

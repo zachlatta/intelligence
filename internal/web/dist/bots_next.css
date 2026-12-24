@@ -1489,6 +1489,9 @@ body.bots-next-body {
 #bots-next .pl-3\.5 {
   padding-left: calc(var(--spacing, 0.25rem) * 3.5);
 }
+#bots-next .pl-6 {
+  padding-left: calc(var(--spacing, 0.25rem) * 6);
+}
 #bots-next .text-center {
   text-align: center;
 }
