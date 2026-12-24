@@ -1789,7 +1789,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 
 - **Host commands.** `run_container_create {runId, generation, image (pinned by digest), repo,
   branch, base, cpus, memoryMb, pidsLimit, providers, routes, capTokens, noPaseo, noRestore,
-  ttlSeconds}`, `run_container_exec {runId, argv}`, `run_container_checkpoint {runId, reason, step}`
+  ttlSeconds, claudeModels}`, `run_container_exec {runId, argv}`, `run_container_checkpoint {runId, reason, step}`
   and `run_container_remove {runId, collect, containerId, generation, abandoned}`. The engine
   queues a checkpoint at every `next`, `back` and `skip` of a container run (for the step it
   leaves), and when the run ends (succeeded, failed or canceled) a `run_container_remove` with
@@ -1850,6 +1850,20 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `ws://localhost/ws` (`runner.PaseoSockURL`): the socket carries the connection, but the daemon
   sees the URL's host as `Host` and its DNS-rebinding guard answers a non-loopback one with 403.
   `paseotest` refuses one the same way.
+- **Claude models.** Paseo's built-in Claude list is fixed per release, and a permanent host may have
+  newer models added by hand to its Paseo config (`agents.providers.claude.additionalModels`), which
+  a run can then be given. So the create command carries `claudeModels`: every Claude model the
+  account's permanent hosts (not burst boxes or archived hosts) offered in the last day, with its
+  thinking levels (`fleet.PermanentClaudeModels`, which burst boxes use too). The host leaves them in
+  `io/claude-models.json`, and before the run's Paseo daemon starts the runner adds them to
+  `/work/.paseo/config.json` (0600), keeping everything else a restarted container's config has; a
+  new config also turns the daemon's relay off, as the daemon's own default does. Claude Code passes
+  a model id it does not know straight through, so a new model needs no new image. A container bot's
+  turn gets them the same way. The field goes only to a host whose client is the server's version
+  (`hosts.client_version`): an older one refuses a field it does not know, so its containers have the
+  image's models alone until it updates (always, with `HOST_AUTOUPDATE=off` on another version). With
+  no such models, no field and no config is written. `runtime_image_models` stays what the image
+  itself listed when it was built; nothing refuses a run for a model missing from it.
 - **Tools and PDW.** With `HOST_RUNNER_TOOLS_DIR`, the host's tools directory is mounted read-only
   at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,
   such as `pdw`. When the run's gateway token carries the `pdw` route (every V2 workflow's unless

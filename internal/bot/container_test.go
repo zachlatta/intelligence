@@ -73,6 +73,9 @@ func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {
 		!slices.Equal(a.Container.Routes, []string{"pdw"}) || !slices.Equal(a.Container.Providers, []string{"claude"}) || a.ReuseAgentID != "" {
 		t.Fatalf("container start = %+v %+v", a, a.Container)
 	}
+	if a.Container.ClaudeModels != nil { // the launcher knows no server version, so no host is known to take them
+		t.Fatalf("container models = %+v", a.Container.ClaudeModels)
+	}
 
 	// Running: the reconciler leaves it alone (its agent is in the container, not the fleet).
 	f.finish(starts[len(starts)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "agent-c", WorkspaceID: "wks-c"}, "")
@@ -212,5 +215,34 @@ func TestCanceledContainerTurnsRemoveTheirContainers(t *testing.T) {
 	f.pass()
 	if cs := collects(); len(cs) != 3 || f.collectOf(m.TurnID) == "" {
 		t.Fatalf("collects after archiving = %+v", cs)
+	}
+}
+
+// A container bot's turn offers the permanent hosts' Claude models, as a V2 run does, on a host
+// that runs the server's version.
+func TestContainerLauncherPassesTheClaudeModels(t *testing.T) {
+	t.Parallel()
+	for version, want := range map[string]int{"v2": 5, "v1": 0} {
+		f := newEngineFixture(t)
+		f.e.Container = ContainerLauncher{Version: "v2"}
+		sp := spec("boxed")
+		sp.Runtime = RuntimeContainer
+		if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+			t.Fatal(err)
+		}
+		f.containerHost(f.ann, "box-1")
+		f.exec(`UPDATE hosts SET client_version = $1 WHERE name = 'box-1'`, version)
+		f.publishImage()
+		if _, err := f.s.PostMessage(f.ctx, f.ann, owner, "boxed", "", "Hi"); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		starts := f.commands(hostclient.BotTurnStartKind)
+		if len(starts) != 1 {
+			t.Fatalf("host at %s: %d starts", version, len(starts))
+		}
+		if a := startArgs(t, starts[0]); a.Container == nil || len(a.Container.ClaudeModels) != want {
+			t.Errorf("host at %s: container = %+v, want %d models", version, a.Container, want)
+		}
 	}
 }

@@ -92,6 +92,8 @@ type CreateSpec struct {
 	// turn's id, the server's owner of the credential is the turn (/api/v2/bot-turns/<id>), the
 	// bot's files live in /work/bot (BotDir), and the agent socket serves only the turn's routes.
 	BotID string
+	// ClaudeModels are Claude models the container's Paseo offers beside its own (ClaudeModelsName).
+	ClaudeModels []paseo.ModelConfig
 }
 
 // BotWorkDir is a container bot's own directory in its turn's container: its files, apart from
@@ -593,6 +595,15 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && spec.Repo != "" && !spec.NoRestore {
 		if err := m.fetchRestore(ctx, r, filepath.Join(ioDir, RestoreName)); err != nil {
 			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
+		}
+	}
+	if len(spec.ClaudeModels) > 0 {
+		b, err := json.Marshal(spec.ClaudeModels)
+		if err == nil {
+			err = writeFileAtomic(filepath.Join(ioDir, ClaudeModelsName), b, 0o600)
+		}
+		if err != nil {
+			return fail(fmt.Errorf("the Claude models: %w", err))
 		}
 	}
 	if err := m.serveAgentSock(r); err != nil {

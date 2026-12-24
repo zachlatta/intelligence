@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -33,6 +34,9 @@ const containerStartTTL = 30 * time.Minute
 type ContainerLauncher struct {
 	// TTL is the container's intelligence.expires_at label: at most this long; default 3 hours.
 	TTL time.Duration
+	// Version is the server's: a host that runs it takes the turn's Claude models
+	// (fleet.ContainerClaudeModels). "" sends none.
+	Version string
 }
 
 // pickContainerHost is the account's available, ready container host for the bot: bot.host when set
@@ -89,6 +93,9 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 		return Dispatch{}, err
 	}
 	spec.Generation = s.Failures
+	if spec.ClaudeModels, err = fleet.ContainerClaudeModels(ctx, tx, s.Account, host, l.Version, s.Now); err != nil {
+		return Dispatch{}, err
+	}
 	// Each turn has a container of its own: no warm agent carries over.
 	s.Args.ReuseAgentID, s.Args.Container = "", spec
 	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, containerStartTTL, s.Now)

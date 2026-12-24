@@ -1,7 +1,6 @@
 package devbox
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -139,7 +138,7 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 			}
 		}
 	}
-	if models := paseoModels(req.ClaudeModels); len(models) > 0 {
+	if models := hostclient.PaseoModels(req.ClaudeModels); len(models) > 0 {
 		claude, ok := paseoProviders["claude"].(map[string]any)
 		if !ok {
 			claude = map[string]any{}
@@ -182,31 +181,6 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 				Data: []byte(ids.AntigravityInstallationID)})
 	}
 	return files, nil
-}
-
-// paseoModels are models as Paseo's config takes them (agents.providers.<name>.additionalModels):
-// each is added to the provider's own list, or replaces its entry there.
-func paseoModels(models []hostclient.Model) []map[string]any {
-	var out []map[string]any
-	for _, m := range models {
-		p := map[string]any{"id": m.ID, "label": cmp.Or(m.Label, m.ID)}
-		if m.Description != "" {
-			p["description"] = m.Description
-		}
-		var levels []map[string]any
-		for _, th := range m.Thinking {
-			l := map[string]any{"id": th, "label": th}
-			if th == m.DefaultThinking {
-				l["isDefault"] = true
-			}
-			levels = append(levels, l)
-		}
-		if len(levels) > 0 {
-			p["thinkingOptions"] = levels
-		}
-		out = append(out, p)
-	}
-	return out
 }
 
 // DefaultHeaderWipeWait is how long HostHeaderWipe waits for the box's host client.

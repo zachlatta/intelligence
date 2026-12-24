@@ -69,6 +69,9 @@ const (
 	BundleName    = "bundle"                 // a checkpoint's commits: git bundle of HEAD since the base
 	DiffName      = "diff"                   // a checkpoint's uncommitted changes, untracked files too
 	MetaName      = "meta.json"              // a checkpoint's Meta
+	// ClaudeModelsName holds the Claude models the run's Paseo offers beside its own, in IODir
+	// ([]paseo.ModelConfig; no file for none): writeClaudeModels puts them in its config.
+	ClaudeModelsName = "claude-models.json"
 	// GoTmpDir is GOTMPDIR, in WorkDir: Docker mounts the container's /tmp noexec, and go build, go
 	// tool and go test run the binaries they build from GOTMPDIR (Prepare makes it).
 	GoTmpDir = ".go-tmp"
@@ -1155,6 +1158,9 @@ func Supervise(ctx context.Context, c *Config) error {
 		env = c.paseoEnv()
 		if err := os.MkdirAll(home, 0o700); err != nil {
 			return fail(err)
+		}
+		if err := writeClaudeModels(c.IO, home); err != nil {
+			return fail(fmt.Errorf("the Paseo daemon's Claude models: %w", err))
 		}
 		if err := c.startPaseo(ctx, home, env); err != nil {
 			return fail(fmt.Errorf("starting the Paseo daemon: %w", err))

@@ -36,6 +36,8 @@ type BotContainerSpec struct {
 	// Generation counts the turn's earlier starts that failed: each start has a container and a run
 	// credential of its own, since a removed container's credential is never minted again.
 	Generation int `json:"generation,omitempty"`
+	// ClaudeModels are RunContainerCreateArgs.ClaudeModels, for the turn's container.
+	ClaudeModels []Model `json:"claudeModels,omitempty"`
 }
 
 // BotContainers is what a host with its runner on (runner.Manager) adds for container bots.
@@ -71,7 +73,7 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 	s := a.Container
 	spec := runner.CreateSpec{RunID: a.TurnID, Generation: s.Generation, BotID: a.BotID, Image: s.Image, Repo: s.Repo, Branch: "bot-" + a.TurnID[:8],
 		CPUs: s.CPUs, MemoryMB: s.MemoryMB, Providers: s.Providers, Routes: s.Routes, NoRestore: true,
-		TTL: time.Duration(s.TTLSeconds) * time.Second}
+		TTL: time.Duration(s.TTLSeconds) * time.Second, ClaudeModels: PaseoModels(s.ClaudeModels)}
 	if _, err := rc.Create(ctx, spec); err != nil {
 		return CommandResult{}, fmt.Errorf("the bot turn's container: %w", err)
 	}

@@ -262,6 +262,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store.Now = cfg.Now
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
+	a.wf.Version = cfg.Version
 	a.wf.Changes = changes
 	if cfg.VAPID != nil {
 		a.push = &webpush.Store{
@@ -283,7 +284,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.WorkflowContainerRuntime {
 		// Container bots run on the V2 runtime only while the server has it on; off, their turns
 		// fail with ErrContainerV2 as before.
-		a.botEngine.Container = bot.ContainerLauncher{}
+		a.botEngine.Container = bot.ContainerLauncher{Version: cfg.Version}
 	}
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount

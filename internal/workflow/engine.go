@@ -57,6 +57,9 @@ type Engine struct {
 	// ContainerRuntime lets a workflow with runtime v2 start runs, each in its own container placed
 	// by the pool scheduler (WORKFLOW_CONTAINER_RUNTIME; container_runs.go). Off, they are refused.
 	ContainerRuntime bool
+	// Version is the server's: a V2 run's container gets the permanent hosts' Claude models on a
+	// host that runs it (fleet.ContainerClaudeModels). "" sends none.
+	Version string
 	// SignoffClassifier is the independent half of a V2 run's risk sign-off policy (signoff.go); nil
 	// is signoff.ContentClassifier.
 	SignoffClassifier signoff.Classifier

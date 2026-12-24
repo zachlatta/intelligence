@@ -364,8 +364,12 @@ func (e *Engine) createContainerAfter(ctx context.Context, tx pgx.Tx, r run, cpu
 			providers = append(providers, p)
 		}
 	}
+	models, err := fleet.ContainerClaudeModels(ctx, tx, r.Account, r.Host, e.Version, e.Now())
+	if err != nil {
+		return fmt.Errorf("the permanent hosts' claude models: %w", err)
+	}
 	args, err := json.Marshal(hostclient.RunContainerCreateArgs{RunID: r.ID, Generation: gen, Image: image, Repo: r.Repo, Branch: branch,
-		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers, Routes: r.Def.containerRoutes(), AfterCommand: afterCommand})
+		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers, Routes: r.Def.containerRoutes(), AfterCommand: afterCommand, ClaudeModels: models})
 	if err != nil {
 		return err
 	}

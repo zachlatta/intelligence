@@ -72,12 +72,16 @@ type RunContainerCreateArgs struct {
 	NoRestore    bool     `json:"noRestore,omitempty"`
 	TTLSeconds   int64    `json:"ttlSeconds,omitempty"`
 	AfterCommand *string  `json:"afterCommand,omitempty"`
+	// ClaudeModels are the Claude models the account's permanent hosts offer, for the container's
+	// Paseo to offer too. Sent only to a host that knows the field (fleet.ContainerClaudeModels).
+	ClaudeModels []Model `json:"claudeModels,omitempty"`
 }
 
 func (a RunContainerCreateArgs) spec() runner.CreateSpec {
 	return runner.CreateSpec{RunID: a.RunID, Generation: a.Generation, Image: a.Image, Repo: a.Repo, Branch: a.Branch, Base: a.Base,
 		CPUs: a.CPUs, MemoryMB: a.MemoryMB, PidsLimit: a.PidsLimit, Providers: a.Providers, Routes: a.Routes, CapTokens: a.CapTokens,
-		NoPaseo: a.NoPaseo, NoRestore: a.NoRestore, TTL: time.Duration(a.TTLSeconds) * time.Second}
+		NoPaseo: a.NoPaseo, NoRestore: a.NoRestore, TTL: time.Duration(a.TTLSeconds) * time.Second,
+		ClaudeModels: PaseoModels(a.ClaudeModels)}
 }
 
 // RunContainerExecArgs runs Argv in the run's container, as the run user, from /work.
