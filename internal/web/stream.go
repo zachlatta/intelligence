@@ -171,20 +171,6 @@ func stream(a *app) http.HandlerFunc {
 // and the reading should not have to wait for room.
 const streamBacklog = 64
 
-// streamQueueWait bounds the queue pass a host's frame starts: the frame's ack waits for it, and
-// a host drops a stream whose ack takes longer than its own timeout (30s). What a pass cut short
-// misses, the queue's own ticker picks up.
-const streamQueueWait = 10 * time.Second
-
-// startQueuedFor asks for a queue pass for a host's frame: in the background when the server's
-// workers run (kickQueue), so the frame's ack does not wait for it; else inline, bounded by
-// streamQueueWait.
-func startQueuedFor(ctx context.Context, a *app) {
-	qctx, cancel := context.WithTimeout(ctx, streamQueueWait)
-	defer cancel()
-	a.kickQueue(qctx)
-}
-
 // newStreamID is a random (version 4) uuid naming one stream.
 func newStreamID() string {
 	b := make([]byte, 16)
@@ -229,18 +215,18 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 				log.Printf("bot command %s: %v", f.Update.ID, berr)
 			}
 			if err == nil {
-				startQueuedFor(ctx, a) // a run that failed to start may make room
+				a.kickQueue(ctx) // a run that failed to start may make room
 			}
 		}
 	case f.Type == hostclient.HostFrame && f.Host != nil:
 		err = reg.RecordHost(ctx, host, *f.Host, cfg.Now())
 		if err == nil {
-			startQueuedFor(ctx, a) // a fresh minute may show room for a queued run
+			a.kickQueue(ctx) // a fresh minute may show room for a queued run
 		}
 	case f.Type == hostclient.CapacityFrame && f.Capacity != nil:
 		err = reg.RecordCapacity(ctx, host, *f.Capacity, cfg.Now())
 		if err == nil {
-			startQueuedFor(ctx, a) // fresh free disk may show room for a queued run
+			a.kickQueue(ctx) // fresh free disk may show room for a queued run
 		}
 	case f.Type == hostclient.UsageFrame && f.Usage != nil:
 		err = reg.RecordUsage(ctx, host, *f.Usage, cfg.Now())

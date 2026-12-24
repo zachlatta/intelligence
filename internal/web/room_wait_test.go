@@ -39,11 +39,17 @@ func roomWaitRun(t *testing.T) (http.Handler, *rawHost, string, string, hostclie
 }
 
 // tickFull runs the start retry worker every step of clock until it reaches until, with host-1
-// near capacity (CPU 97%) all along: it reports a minute before each run of the worker.
+// near capacity (CPU 97%) all along: it reports itself and a minute before each run of the worker.
+// Its report keeps it seen at clock's time: whether a host is online for a retry is read on the
+// database's own clock (host_status), so without one a slow minute of real time took it offline.
 func tickFull(t *testing.T, e *workflow.Engine, b *rawHost, clock *fakeClock, until time.Time, step time.Duration) {
 	t.Helper()
 	for clock.Now().Before(until) {
 		clock.Add(min(step, until.Sub(clock.Now())))
+		rep := wfReport()
+		if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
 		hostMinute(t, b, clock.Now().Truncate(time.Minute), 97, 0.5)
 		if err := e.RetryStarts(t.Context()); err != nil {
 			t.Fatal(err)
