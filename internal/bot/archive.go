@@ -94,8 +94,9 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		return nil, err
 	}
 	// its device alert keys stay revoked when it comes back, as its agent tokens do
-	if _, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET revoked_at = $3
-		WHERE account_id = $1 AND bot_id = $2 AND revoked_at IS NULL`, account, botID, now); err != nil {
+	alertKeys, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET revoked_at = $3
+		WHERE account_id = $1 AND bot_id = $2 AND revoked_at IS NULL`, account, botID, now)
+	if err != nil {
 		return nil, err
 	}
 	routines, err := json.Marshal(was.Routines)
@@ -108,7 +109,7 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 	}
 	if err := audit.RecordTx(ctx, tx, audit.Entry{
 		CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot.delete", ObjectType: "bot", ObjectID: botID,
-		Summary: map[string]any{"slug": slug, "name": name, "ended_routines": len(ended), "revoked_agent_sessions": revoked.RowsAffected()},
+		Summary: map[string]any{"slug": slug, "name": name, "ended_routines": len(ended), "revoked_agent_sessions": revoked.RowsAffected(), "revoked_alert_keys": alertKeys.RowsAffected()},
 	}); err != nil {
 		return nil, err
 	}
@@ -361,7 +362,7 @@ func restoreBot(ctx context.Context, tx pgx.Tx, b Bot, slug, actorName string, k
 		}
 	}
 	if err := audit.RecordTx(ctx, tx, audit.Entry{
-		CreatedAt: now, AccountID: audit.AccountID(b.Account), Action: "bot.unarchive", ObjectType: "bot", ObjectID: b.ID,
+		CreatedAt: now, AccountID: audit.AccountID(b.Account), Action: "bot.restore", ObjectType: "bot", ObjectID: b.ID,
 		Summary: map[string]any{"slug": slug, "name": b.Name, "status": c.status, "primary": c.primary, "routines": len(c.routines)},
 	}); err != nil {
 		return Bot{}, c, err

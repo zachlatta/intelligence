@@ -122,6 +122,8 @@ var auditWords = map[string][2]string{
 	"bot.update":                            {"changed bot %s", "change bot %s"},
 	"bot.delete":                            {"deleted bot %s", "delete bot %s"},
 	"bot.restore":                           {"brought back bot %s", "bring back bot %s"},
+	"bot_alert_key.create":                  {"made device alert key %s", "make a device alert key"},
+	"bot_alert_key.revoke":                  {"revoked device alert key %s", "revoke device alert key %s"},
 	"bot_goal.update":                       {"changed goal %s", "change goal %s"},
 	"bot_routine.create":                    {"created routine %s", "create a routine"},
 	"bot_routine.update":                    {"changed routine %s", "change routine %s"},

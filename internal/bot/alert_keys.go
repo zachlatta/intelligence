@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -281,9 +282,15 @@ func (s *Store) CreateAlertKey(ctx context.Context, account int64, botRef, devic
 			return err
 		}
 		out.BotID = b.ID
-		return tx.QueryRow(ctx, `INSERT INTO bot_alert_keys (account_id, bot_id, device_name, key_prefix, key_hash, created_at, expires_at)
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_alert_keys (account_id, bot_id, device_name, key_prefix, key_hash, created_at, expires_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id::text`,
-			account, b.ID, cleanDevice, prefix, SHA256(raw), now, expiresAt).Scan(&out.ID)
+			account, b.ID, cleanDevice, prefix, SHA256(raw), now, expiresAt).Scan(&out.ID); err != nil {
+			return err
+		}
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot_alert_key.create", ObjectType: "bot_alert_key", ObjectID: out.ID,
+			Summary: map[string]any{"bot_id": b.ID, "slug": b.Slug, "device_name": cleanDevice, "expires_at": expiresAt.UTC().Format(time.RFC3339)},
+		})
 	})
 	if err != nil {
 		return AlertKey{}, err
@@ -303,14 +310,22 @@ func (s *Store) RevokeAlertKey(ctx context.Context, account int64, botRef, keyID
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET revoked_at = $4
-			WHERE account_id = $1 AND bot_id = $2 AND id = $3 AND revoked_at IS NULL`,
-			account, b.ID, keyID, s.now())
+		now := s.now()
+		var deviceName string
+		err = tx.QueryRow(ctx, `UPDATE bot_alert_keys SET revoked_at = $4
+			WHERE account_id = $1 AND bot_id = $2 AND id = $3 AND revoked_at IS NULL RETURNING device_name`,
+			account, b.ID, keyID, now).Scan(&deviceName)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		revoked = tag.RowsAffected() == 1
-		return nil
+		revoked = true
+		return audit.RecordTx(ctx, tx, audit.Entry{
+			CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot_alert_key.revoke", ObjectType: "bot_alert_key", ObjectID: keyID,
+			Summary: map[string]any{"bot_id": b.ID, "slug": b.Slug, "device_name": deviceName},
+		})
 	})
 	return revoked, err
 }
