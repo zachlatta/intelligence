@@ -4384,7 +4384,11 @@ ends by itself when the run reports again without it, makes any other move but `
 input, a message or the watchdog's word to go on, or changes status or step (a trigger, so whatever
 makes the change). The notice that another run landed goes to every run on the repository and does
 not end it, unless the run was waiting on that one.
-Lines older than 30 minutes are marked stale. Ended runs show “Last activity”.
+Lines older than 30 minutes are marked stale. Ended runs show “Last activity”. A run that was queued,
+held for another run, parked on an ask or stalled is no longer doing what it last reported, so its
+line reads “Queued now. Last report: …” (Held for another run, Waiting, Stalled), and its page heads the line **Last**
+rather than **Now**, as it does a stale one. `workflow_run_activity.activity_superseded_by` is that
+rule in SQL.
 The generated contract tells every orchestrator, including saved workflows, to report at
 step changes and during outside-party or long-job waits exceeding 10 minutes, saying what
 it is doing or waiting on, with no typed clock times or “since” annotations. New runs receive this contract; existing agents keep their prompts.

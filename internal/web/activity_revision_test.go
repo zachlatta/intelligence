@@ -84,7 +84,7 @@ func TestActivityEstimateExpiry(t *testing.T) {
 	h, clock, key, run := activityRevisionRun(t)
 	clock.Add(2 * time.Hour)
 	page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
-	section := strings.Split(strings.Split(page, `aria-label="Current activity">`)[1], "</section>")[0]
+	section := strings.Split(strings.Split(page, `class="run-activity now"`)[1], "</section>")[0]
 	if strings.Contains(section, "(estimate)") {
 		t.Fatal("past estimate displayed", section)
 	}
@@ -124,7 +124,7 @@ func TestActivityReplyClearsResolvedWait(t *testing.T) {
 	}
 	assertActivityRemaining(t, h, clock, run, 3000)
 	page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
-	section := strings.Split(strings.Split(page, `aria-label="Current activity">`)[1], "</section>")[0]
+	section := strings.Split(strings.Split(page, `class="run-activity now"`)[1], "</section>")[0]
 	if strings.Contains(section, "waiting on Zach") || !strings.Contains(section, "(estimate)") {
 		t.Fatal("reply activity display", section)
 	}

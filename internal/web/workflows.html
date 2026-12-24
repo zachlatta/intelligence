@@ -504,7 +504,7 @@
 <script src="/workflows_editor.js" defer></script>
 {{template "wffoot" .}}{{end}}
 
-{{define "activity"}}<div>{{if not .Run.Live}}Last activity: {{end}}{{.Run.CurrentActivity}}</div>
+{{define "activity"}}<div>{{.Run.ActivityLead}}{{.Run.CurrentActivity}}</div>
 <span class="meta">{{if .Run.ActivityStale .Now}}Stale · {{end}}Updated {{with .Run.ActivityUpdatedAt}}{{agoAt $.Now .}}{{end}}</span>
 <span class="meta">{{if .Run.ActivityWaitingOn}}waiting on {{.Run.ActivityWaitingOn}}{{else}}{{if and .Run.ActivityETAEstimated (.Run.ActivityETAAt .Now)}}about {{with .Run.ActivityETAAt .Now}}{{at . "clock"}}{{end}} (estimate){{else}}ETA {{with .Run.ActivityETAAt .Now}}{{at . "minute"}}{{else}}unknown{{end}}{{end}}{{end}}</span>{{end}}
 
@@ -536,7 +536,7 @@
     {{end}}
   </ol>
 </nav>
-{{if .Run.CurrentActivity}}<section class="run-activity now" aria-label="Current activity"><span class="now-label">{{if .Run.Live}}Now{{else}}Last{{end}}</span>{{template "activity" .}}</section>{{end}}
+{{if .Run.CurrentActivity}}<section class="run-activity now" aria-label="{{if .Run.ActivityCurrent .Now}}Current activity{{else}}Last reported activity{{end}}"><span class="now-label">{{if .Run.ActivityCurrent .Now}}Now{{else}}Last{{end}}</span>{{template "activity" .}}</section>{{end}}
 {{if .Run.RetriedTo}}<p class="banner note">Retried as <a href="/workflow-runs/{{.Run.RetriedTo}}">run {{runPrefix .Run.RetriedTo}}</a>.</p>{{end}}
 {{with .ModelOverride}}<div class="banner note" id="model-override-note">{{localMarkdown .}}</div>{{end}}
 {{if eq .Run.Status "waiting_dependency"}}<p class="banner note" id="waiting-dependency-note">Approved and waiting on upstream dependencies. This run does not consume host capacity while waiting and starts automatically once its dependencies are satisfied.{{with .Run.Error}} <span id="start-check-wait">{{localText .}}</span>{{end}}</p>{{end}}

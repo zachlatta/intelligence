@@ -932,7 +932,7 @@
       if (n.state === "queued" && n.queueReason)
         lines.push(`<p class="dag-d-line"><b>Why queued</b> ${esc(n.queueReason)}</p>`);
       if (n.activity)
-        lines.push(`<p class="dag-d-line"><b>Now</b> ${esc(truncate(n.activity, 220))}</p>`);
+        lines.push(`<p class="dag-d-line"><b>${n.state === "running" || n.state === "starting" ? "Now" : "Last report"}</b> ${esc(truncate(n.activity, 220))}</p>`);
       if (["ask", "signoff", "secret"].includes(n.state) && n.note)
         lines.push(`<blockquote class="dag-d-note">${esc(truncate(n.note, 360))}</blockquote>`);
       if (n.kind === "proposal" && n.note && n.note.trim() !== titleText && n.note.trim() !== fullSummary)
