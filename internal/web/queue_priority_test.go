@@ -539,3 +539,46 @@ func TestAFairnessTurnNeverHoldsScheduledRuns(t *testing.T) {
 		t.Fatalf("the developer run behind the large one = %v %q, want held for it", runField(t, h, small, "status"), why)
 	}
 }
+
+// An overdue start retry of a run that had begun is judged at its own place in the queue, not as if
+// it had just come: a later run of its tier is not ahead of it, so with room it goes. Passed over, it
+// would fail, since an agent of its had started.
+func TestAnOverdueRetryIsNotPassedByALaterRunOfItsTier(t *testing.T) {
+	t.Parallel()
+	for name, tier := range map[string]struct {
+		n   int
+		sql string
+	}{
+		"already began": {5, `SELECT $1::uuid`},
+		"landed, in watch": {3, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, text)
+			SELECT id, account_id, now(), 'landed', 'Landed' FROM workflow_runs WHERE id = $1`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, b, run, behind, cmd, due, e, clock, d := roomWaitRun(t)
+			for _, id := range []string{run, behind} {
+				ownerExec(t, d, `UPDATE workflow_runs SET project_agent_id = 'finder-' || id WHERE id = $1`, id)
+				ownerExec(t, d, tier.sql, id)
+			}
+			tickFull(t, e, b, clock, due.Add(workflow.RetryWaitLimit-time.Minute), 30*time.Second)
+			code, r := sqlPost(t, h, q(`SELECT run_id::text, queue_tier FROM workflow_run_queue_priority ORDER BY position`))
+			if code != http.StatusOK || len(r.Rows) != 2 || r.Rows[0][0] != run || r.Rows[0][1] != float64(tier.n) || r.Rows[1][1] != float64(tier.n) {
+				t.Fatalf("queue = %d %+v, want the retry first, both in tier %d", code, r, tier.n)
+			}
+			// Room comes back just as the retry worker, not a pass of the queue, looks at it.
+			clock.Add(2 * time.Minute)
+			ownerExec(t, d, `UPDATE host_minutes SET cpu_avg_pct = 5`)
+			ownerExec(t, d, `UPDATE host_minutes SET minute = $1 WHERE minute = (SELECT max(minute) FROM host_minutes)`, clock.Now().Truncate(time.Minute))
+			ownerExec(t, d, `UPDATE hosts SET last_seen = $1`, clock.Now())
+			if err := e.RetryStarts(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if s, n := runField(t, h, run, "status"), runField(t, h, run, "start_retries"); s != "starting" || n != float64(1) {
+				t.Fatalf("overdue retry: %v after %v retries (%v), want it sent", s, n, runField(t, h, run, "error"))
+			}
+			if next := b.command(); next.ID == cmd.ID || next.ID != runField(t, h, run, "pending_command") {
+				t.Fatalf("host-1's next command is %s, want the retry's, before the later run's", next.ID)
+			}
+		})
+	}
+}

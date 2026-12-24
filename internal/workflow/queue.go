@@ -1011,8 +1011,25 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 // run) ahead only by creation time is never ahead of a higher-tier run (for example a scheduled or
 // approved run) and cannot block it, and one given a fairness turn is ahead of a scheduled run only
 // while it can start now. Exactly one of blockReason and admitReason is non-empty.
-// Call it holding the host's queue lock (lockQueue).
+// It is judged at its own place, by when it was queued (a new run: now). Call it holding the host's
+// queue lock (lockQueue).
 func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int) (blockReason, admitReason string, err error) {
+	queuedAt := e.Now()
+	if candidateID != "" {
+		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&queuedAt); err != nil {
+			return "", "", err
+		}
+	}
+	return e.roomQueuedAt(ctx, tx, host, candidateID, workflowID, repo, memory, candidateTier, queuedAt)
+}
+
+// roomToResume is roomDecision for waiting run r as its ask is answered: its place in the queue is
+// from now (resume_queued_at, should it have to wait), not from when it was made.
+func (e *Engine) roomToResume(ctx context.Context, tx pgx.Tx, r run, tier int) (blockReason, admitReason string, err error) {
+	return e.roomQueuedAt(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), tier, e.Now())
+}
+
+func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int, queuedAt time.Time) (blockReason, admitReason string, err error) {
 	if candidateTier <= 0 {
 		candidateTier = tierNormal
 	}
@@ -1020,12 +1037,7 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 	if err != nil {
 		return "", "", err
 	}
-	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo}
-	if candidateID != "" && candidateTier != tierResumed && candidateTier != tierApprovedWatch {
-		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Created); err != nil {
-			return "", "", err
-		}
-	}
+	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo}
 	queue, created, ranks, err := queuedRuns(ctx, tx, host)
 	if err != nil {
 		return "", "", err

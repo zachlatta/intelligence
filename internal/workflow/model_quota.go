@@ -347,7 +347,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 					admitReason = r.skipReason()
 				}
 			} else {
-				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
+				why, admitReason, err = e.roomToResume(ctx, tx, r, rk.Tier)
 			}
 			if err != nil {
 				return err

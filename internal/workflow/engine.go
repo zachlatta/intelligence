@@ -2770,7 +2770,7 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 			admitReason = r.skipReason()
 		}
 	} else {
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), rk.Tier)
+		why, admitReason, err = e.roomToResume(ctx, tx, r, rk.Tier)
 	}
 	if err != nil {
 		return err
