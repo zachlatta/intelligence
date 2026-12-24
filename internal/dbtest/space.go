@@ -22,7 +22,7 @@ const (
 	// databaseBytes is more than a test database takes: 26 MB when made, 34 at most after a suite.
 	databaseBytes = 40 << 20
 	// maxReserve is what stays free on a disk of 4 GB or more, and an eighth on a smaller one: for
-	// what the tests going write, the write-ahead log, and databases made at the same moment.
+	// what the tests going write and the write-ahead log.
 	maxReserve = 512 << 20
 
 	minPause = 50 * time.Millisecond
@@ -72,12 +72,52 @@ func diskOf(ctx context.Context, admin *pgx.Conn) (diskSpace, bool) {
 	return diskSpace{free << 10, total << 10}, err1 == nil && err2 == nil
 }
 
-// makeRoom checks that the disk has room for another database and the reserve, and otherwise drops
-// every database nobody holds, of any version. If all are held it returns noRoom. With urgent half
-// the reserve is enough: a process with no database yet must get one, or it never ends.
+// promiseClass is the class of the advisory locks that say a session was promised room for one
+// database and is still making it. No slot's class is negative.
+const promiseClass int32 = -1
+
+// withRoom runs create, which makes one database, if the disk has room for it. Looking and taking
+// are one step for every process on the server: under the cleanup's lock it takes a promise, which
+// the others count as a whole database until create returns and its files are on the disk. So they
+// make theirs side by side, a template as it migrates too, and a killed process's promise ends with
+// its session.
+//
+// Locks go slot, template, cleanup, promise. Who has the cleanup's lock only ever tries the slots'
+// and templates' and never waits for room with it, so nobody waits in a circle.
+func (sp *slotPool) withRoom(ctx context.Context, admin *pgx.Conn, urgent bool, create func() error) error {
+	if err := sp.promise(ctx, admin, urgent); err != nil {
+		return err
+	}
+	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1::int, pg_backend_pid())", promiseClass) //nolint:errcheck
+	return create()
+}
+
+func (sp *slotPool) promise(ctx context.Context, admin *pgx.Conn, urgent bool) error {
+	if _, err := admin.Exec(ctx, "SELECT pg_advisory_lock($1)", gcLockKey); err != nil {
+		return err
+	}
+	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", gcLockKey) //nolint:errcheck
+	if err := sp.makeRoom(ctx, admin, urgent); err != nil {
+		return err
+	}
+	_, err := admin.Exec(ctx, "SELECT pg_advisory_lock($1::int, pg_backend_pid())", promiseClass)
+	return err
+}
+
+// makeRoom checks that the disk has room for another database, those promised and the reserve, and
+// otherwise drops every database nobody holds, of any version. If all are held it returns noRoom.
+// With urgent half the reserve is enough: a process with no database yet must get one, or it never
+// ends.
 func (sp *slotPool) makeRoom(ctx context.Context, admin *pgx.Conn, urgent bool) error {
 	for tidied := false; ; tidied = true {
+		// Before the disk: a promise that ends in between is then counted twice, not missed.
+		var promised int64
+		if err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+			WHERE locktype = 'advisory' AND objsubid = 2 AND classid = $1::int::oid`, promiseClass).Scan(&promised); err != nil {
+			return err
+		}
 		d, ok := sp.disk(ctx, admin)
+		d.free -= promised * databaseBytes
 		reserve := min(d.total/8, maxReserve)
 		if urgent {
 			reserve /= 2

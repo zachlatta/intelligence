@@ -127,6 +127,61 @@ func TestRunsOfSeveralVersionsShareADiskTooSmallForAll(t *testing.T) {
 	t.Logf("disk at the end:\n%s", sh("df -m "+smallData))
 }
 
+// Processes that look for room at the same moment do not all take the same room: with one version
+// they race for the slots, with several for the templates too, whose size only shows once migrated.
+func TestProcessesThatLookAtOnceDoNotTakeTheSameRoom(t *testing.T) {
+	t.Parallel()
+	base, _ := smallServer(t)
+	const processes, fits = 5, 4 // how many databases fit, templates included
+	for name, versions := range map[string]int{"one version": 1, "a version each": processes} {
+		t.Run(name, func(t *testing.T) {
+			count := func(ctx context.Context, c *pgx.Conn) (n int64, err error) {
+				err = c.QueryRow(ctx, `SELECT count(*) FROM pg_database
+					WHERE datname ~ '^(s|tmpl)_' AND datname !~ '_build$'`).Scan(&n)
+				return n, err
+			}
+			pools := make([]*slotPool, processes)
+			for i := range pools {
+				pools[i] = newSlotPool(base, fmt.Sprintf("deadbeef%d%03d", versions, i%versions))
+				pools[i].patience = 2 * time.Second
+				pools[i].disk = func(ctx context.Context, c *pgx.Conn) (diskSpace, bool) {
+					n, err := count(ctx, c)
+					time.Sleep(200 * time.Millisecond) // so the others look before this one takes it
+					const total = 320 << 20
+					return diskSpace{(fits-n)*databaseBytes + total/16, total}, err == nil
+				}
+			}
+			if versions == 1 {
+				mustAcquire(t, pools[0])
+			}
+			var made atomic.Int64
+			var wg sync.WaitGroup
+			for _, sp := range pools {
+				wg.Go(func() {
+					if _, err := sp.acquire(t.Context()); err == nil {
+						made.Add(1)
+					} else if !outOfSpace(err) {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			admin, err := pgx.Connect(t.Context(), base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.Close(context.Background())
+			if n, err := count(t.Context(), admin); err != nil || n > fits || made.Load() == 0 {
+				t.Errorf("%d databases on a disk for %d, %d processes got one (%v)", n, fits, made.Load(), err)
+			}
+			for _, sp := range pools {
+				sp.closeAll()
+			}
+			dropUnheld(t.Context(), admin)
+		})
+	}
+}
+
 // Databases nobody holds go when the disk is full, those of the version that needs the room too,
 // and the ones in use stay.
 func TestADatabaseThatDoesNotFitTakesTheRoomOfIdleOnes(t *testing.T) {

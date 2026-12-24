@@ -8120,7 +8120,9 @@ once none of its slots is held. So the warm container never fills up with what o
 The slots in use can still want more than its 4 GB: a full suite holds up to 72 (about 28 MB each),
 and each test run beside it one per test at once, on whatever migrations its branch has. So `dbtest`
 asks the server how much of its disk is free, and makes a database only while 512 MB stay free (an
-eighth of a smaller disk), for what the running tests and the write-ahead log still write. Without
+eighth of a smaller disk), for what the running tests and the write-ahead log still write. It looks
+and takes the room in one step, one process at a time on the server: it leaves a promise there (an
+advisory lock) that counts as a whole database for the others until its own is on the disk. Without
 that room, or when Postgres says its disk is full (SQLSTATE 53100), it drops every slot nobody
 holds, of its own version too, and otherwise the test waits: for a slot another test of its process
 gives back, or for another run to end. A run without any slot needs only half the reserve, so each

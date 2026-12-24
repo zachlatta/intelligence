@@ -217,7 +217,8 @@ func slotClassFor(hash string) int32 {
 	return int32(h32.Sum32() & 0x7fffffff)
 }
 
-// gcLockKey serializes dropStaleVersions across concurrent test binaries.
+// gcLockKey serializes dropStaleVersions, and looking for room (withRoom), across concurrent test
+// binaries.
 const gcLockKey int64 = 0x6462746573746763 // "dbtestgc"
 
 func closeDefaultPool() {
@@ -427,9 +428,11 @@ func (sp *slotPool) buildTemplateLocked(ctx context.Context, admin *pgx.Conn) er
 		return err
 	}
 
-	if err := sp.makeRoom(ctx, admin, true); err != nil {
-		return err
-	}
+	return sp.withRoom(ctx, admin, true, func() error { return sp.migrateTemplate(ctx, admin) })
+}
+
+// migrateTemplate makes the template. The caller has its lock.
+func (sp *slotPool) migrateTemplate(ctx context.Context, admin *pgx.Conn) error {
 	// One name per version, under its lock: what a killed build left is this build's to replace.
 	tmpName := sp.tmplName + buildSuffix
 	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{tmpName}.Sanitize()+" WITH (FORCE)"); err != nil {
@@ -741,7 +744,7 @@ func (sp *slotPool) claimSlotIDLocked(ctx context.Context, admin *pgx.Conn) (int
 }
 
 // open claims a cluster-wide slot ID and attaches to its database, or makes it. An error leaves
-// neither. urgent is makeRoom's.
+// neither. urgent is withRoom's.
 func (sp *slotPool) open(ctx context.Context, urgent bool) (_ *slot, err error) {
 	sp.adminMu.Lock()
 	admin, err := sp.adminConnLocked(ctx)
@@ -901,11 +904,11 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 	if err == nil {
 		dropStaleVersions(ctx, admin, sp.hash)
 		err = sp.withTemplateLocked(ctx, admin, func() error {
-			if err := sp.makeRoom(ctx, admin, urgent); err != nil {
+			err := sp.withRoom(ctx, admin, urgent, func() error {
+				_, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
+					" TEMPLATE "+pgx.Identifier{sp.tmplName}.Sanitize()+" STRATEGY FILE_COPY")
 				return err
-			}
-			_, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
-				" TEMPLATE "+pgx.Identifier{sp.tmplName}.Sanitize()+" STRATEGY FILE_COPY")
+			})
 			if outOfSpace(err) {
 				dropUnheld(ctx, admin) // for the next try
 			}

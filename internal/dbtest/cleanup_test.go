@@ -161,18 +161,25 @@ func TestASlotBeingDroppedCannotBeClaimed(t *testing.T) {
 	if _, err := tx.Exec(ctx, "COMMENT ON DATABASE "+pgx.Identifier{dropped.name}.Sanitize()+" IS 'held'"); err != nil {
 		t.Fatal(err)
 	}
-	first.closeAll()
-	waitHeld(t, admin, hash, 0)
 	cleaner, err := pgx.Connect(ctx, base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleaner.Close(ctx)
+	// At work as the slot goes idle, as another process's cleanup may be: whichever comes first has
+	// the slot's lock from then on.
 	cleaned := make(chan struct{})
 	go func() {
-		dropStaleVersions(ctx, cleaner, db.MigrationHash())
-		close(cleaned)
+		defer close(cleaned)
+		defer cleaner.Close(ctx)
+		for {
+			dropStaleVersions(ctx, cleaner, db.MigrationHash())
+			if left, err := databaseExists(ctx, cleaner, dropped.name); err != nil || !left {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}()
+	first.closeAll()
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		var waiting bool
 		if err := admin.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
