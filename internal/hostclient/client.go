@@ -144,7 +144,9 @@ func (b *Client) Run(ctx context.Context) error {
 			}
 		}
 		if b.Leases.OnAntigravityRotated == nil && b.Watcher != nil {
-			b.Leases.OnAntigravityRotated = b.Watcher.RefreshIdleAntigravityAgents
+			b.Leases.OnAntigravityRotated = func(context.Context) {
+				b.Watcher.NoteAntigravityRotated()
+			}
 		}
 		runs = append(runs, b.Leases.Run)
 	}

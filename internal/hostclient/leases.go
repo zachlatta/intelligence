@@ -43,8 +43,8 @@ type LeaseSync struct {
 	// usage read and refresh Paseo's provider catalog.
 	Changed func(context.Context)
 	// OnAntigravityRotated runs when an existing Antigravity lease token file on disk is replaced
-	// with new bytes (a broker refresh), so idle Antigravity agents can be reloaded to pick up the
-	// fresh 1-hour access token before their cached in-memory token expires.
+	// with new bytes (a broker refresh), so hostclient can record the rotation and lazily reload
+	// an Antigravity agent right before its next turn delivery instead of waking every idle agent.
 	OnAntigravityRotated func(context.Context)
 	Every                time.Duration // default 1m
 	Logf                 func(format string, args ...any)
@@ -63,16 +63,19 @@ func (s *LeaseSync) SyncOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	agyPath := filepath.Join(s.Dir.Path, devboxsecrets.AntigravityFile)
-	prevAgy, prevAgyErr := os.ReadFile(agyPath)
+	prevAgy := readAntigravityLeaseFiles(s.Dir.Path)
 	changed, err := s.Dir.ApplyBundle(bundle.Leases, bundle.Git, bundle.PDW, time.Now())
 	if err != nil {
 		return err
 	}
 	agyRotated := false
-	if prevAgyErr == nil {
-		if nextAgy, nextErr := os.ReadFile(agyPath); nextErr == nil && !bytes.Equal(prevAgy, nextAgy) {
-			agyRotated = true
+	if len(prevAgy) > 0 {
+		nextAgy := readAntigravityLeaseFiles(s.Dir.Path)
+		for name, prev := range prevAgy {
+			if next, ok := nextAgy[name]; ok && !bytes.Equal(prev, next) {
+				agyRotated = true
+				break
+			}
 		}
 	}
 	if bundle.PDW != nil && strings.TrimSpace(bundle.PDW.Token) != "" && s.PDWHome != "" {
@@ -100,6 +103,31 @@ func (s *LeaseSync) SyncOnce(ctx context.Context) error {
 		s.OnAntigravityRotated(ctx)
 	}
 	return nil
+}
+
+// readAntigravityLeaseFiles snapshots the bytes of every Antigravity OAuth lease file currently in
+// dir (both the legacy top-level file and each per-login directory's file).
+func readAntigravityLeaseFiles(dir string) map[string][]byte {
+	files := map[string][]byte{}
+	if b, err := os.ReadFile(filepath.Join(dir, devboxsecrets.AntigravityFile)); err == nil {
+		files[devboxsecrets.AntigravityFile] = b
+	}
+	agyDir := devboxsecrets.ProviderDir("antigravity")
+	entries, err := os.ReadDir(filepath.Join(dir, agyDir))
+	if err != nil {
+		return files
+	}
+	credFile := devboxsecrets.CredentialFile("antigravity")
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		rel := filepath.Join(agyDir, e.Name(), "home", ".gemini", "antigravity-cli", credFile)
+		if b, err := os.ReadFile(filepath.Join(dir, rel)); err == nil {
+			files[rel] = b
+		}
+	}
+	return files
 }
 
 // Run syncs until ctx ends.

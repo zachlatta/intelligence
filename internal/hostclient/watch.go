@@ -87,11 +87,16 @@ type Watcher struct {
 	fastChanged chan struct{}
 	once        sync.Once
 
-	// queued messages (queue.go): each agent's, in order; when a queued one was last sent, until
+	// queues (queue.go): each agent's, in order; when a queued one was last sent, until
 	// word of its turn arrives; and a channel closed (and replaced) on every change to look again
 	queues   map[string][]queuedMessage
 	settling map[string]time.Time
 	wake     chan struct{}
+
+	// lazy Antigravity lease rotation tracking and per-agent delivery/reload serialization
+	agyLeaseGen uint64
+	agyAgentGen map[string]uint64
+	agentLocks  map[string]*agentLockEntry
 
 	// pushed timelines: the daemon streams the timelines of live agents (LiveLabel) on this
 	// connection's subscription (subID, for the agents subSet names), and each push goes to
@@ -352,6 +357,7 @@ func (w *Watcher) apply(e paseo.Event) {
 			fast = true
 		}
 		delete(w.agents, e.AgentRemoved)
+		delete(w.agyAgentGen, e.AgentRemoved)
 	case e.Workspace != nil:
 		w.workspaces[e.Workspace.ID] = *e.Workspace
 	case e.WorkspaceRemoved != "":
@@ -625,30 +631,78 @@ func (w *Watcher) Timeline(ctx context.Context, agentID string, after *paseo.Cur
 	return c.Timeline(ctx, agentID, after)
 }
 
-// RefreshIdleAntigravityAgents reloads every currently-idle Antigravity agent so its process picks
-// up a newly rotated leased OAuth token before the cached 1-hour access token expires. Running and
-// initializing agents are left alone so active turns are never interrupted.
-func (w *Watcher) RefreshIdleAntigravityAgents(ctx context.Context) {
-	w.mu.Lock()
-	c := w.client
-	var ids []string
-	for id, a := range w.agents {
-		if a.Provider == "antigravity" && a.Status == "idle" {
-			ids = append(ids, id)
-		}
+type agentLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+// lockAgent serializes reload and message/turn delivery for agentID while respecting ctx
+// cancellation so an expired command does not hang behind a slow RPC.
+func (w *Watcher) lockAgent(ctx context.Context, agentID string) (func(), error) {
+	if agentID == "" {
+		return func() {}, nil
 	}
+	w.mu.Lock()
+	if w.agentLocks == nil {
+		w.agentLocks = map[string]*agentLockEntry{}
+	}
+	e := w.agentLocks[agentID]
+	if e == nil {
+		e = &agentLockEntry{sem: make(chan struct{}, 1)}
+		w.agentLocks[agentID] = e
+	}
+	e.refs++
 	w.mu.Unlock()
-	if c == nil || len(ids) == 0 {
+
+	releaseRef := func() {
+		w.mu.Lock()
+		e.refs--
+		if e.refs == 0 && w.agentLocks[agentID] == e {
+			delete(w.agentLocks, agentID)
+		}
+		w.mu.Unlock()
+	}
+
+	select {
+	case e.sem <- struct{}{}:
+		return func() {
+			<-e.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+// NoteAntigravityRotated records that an existing leased Antigravity OAuth token file on disk was
+// replaced with fresh bytes. Idle Antigravity agents are not reloaded eagerly; each agent is
+// reloaded lazily right before its next turn delivery if it is still idle/errored and has not yet
+// been started or reloaded since this rotation.
+func (w *Watcher) NoteAntigravityRotated() {
+	w.mu.Lock()
+	w.agyLeaseGen++
+	w.mu.Unlock()
+}
+
+func (w *Watcher) antigravityLeaseGen() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.agyLeaseGen
+}
+
+func (w *Watcher) noteAntigravityAgentFresh(agentID string, gen uint64) {
+	if agentID == "" || gen == 0 {
 		return
 	}
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return
-		}
-		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_ = c.RefreshAgent(rctx, id)
-		cancel()
+	w.mu.Lock()
+	if w.agyAgentGen == nil {
+		w.agyAgentGen = map[string]uint64{}
 	}
+	if w.agyAgentGen[agentID] < gen {
+		w.agyAgentGen[agentID] = gen
+	}
+	w.mu.Unlock()
 }
 
 func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Project {

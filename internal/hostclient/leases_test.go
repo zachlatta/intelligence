@@ -376,4 +376,30 @@ func TestLeaseSyncTriggersAntigravityRotationCallbackOnlyOnRotation(t *testing.T
 	if rotations != 1 {
 		t.Fatalf("after claude-only change: rotations=%d, want 1", rotations)
 	}
+
+	// Adding a second Antigravity login is not a rotation of an existing login.
+	leases = []devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"access_token":"tok-2"}`)},
+		{Provider: "antigravity", Login: "b@example.com", File: []byte(`{"access_token":"tok-b1"}`)},
+		{Provider: "claude", Login: "c@example.com", Slot: 1, File: []byte(`{"access_token":"c-1"}`)},
+	}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations != 1 {
+		t.Fatalf("after adding second agy login: rotations=%d, want 1", rotations)
+	}
+
+	// Rotating the second Antigravity login (which is not the legacy top-level file) triggers rotation.
+	leases = []devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"access_token":"tok-2"}`)},
+		{Provider: "antigravity", Login: "b@example.com", File: []byte(`{"access_token":"tok-b2"}`)},
+		{Provider: "claude", Login: "c@example.com", Slot: 1, File: []byte(`{"access_token":"c-1"}`)},
+	}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations != 2 {
+		t.Fatalf("after second agy login refresh: rotations=%d, want 2", rotations)
+	}
 }

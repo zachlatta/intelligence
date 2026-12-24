@@ -554,11 +554,15 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	maps.Copy(labels, a.Labels)
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
+	gen := w.antigravityLeaseGen()
 	res, err := createBotAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
 	res.ReuseSkipReason = skipReason
 	if err != nil {
 		return res, fmt.Errorf("bot agent: %w", err)
+	}
+	if a.Provider == "antigravity" {
+		w.noteAntigravityAgentFresh(res.AgentID, gen)
 	}
 	if err := noteAgentTurn(dir, res.AgentID, a.TurnID); err != nil {
 		log.Printf("bot %s: note agent %s's turn: %v", a.BotID, res.AgentID, err) // .turn still names it
@@ -604,6 +608,11 @@ func botEnvFingerprint(env map[string]string) string {
 // if idle-closed or archived. It returns why it fell back when ok is false and err is nil, and
 // errors only when the agent may have got the turn: a new agent would then run it a second time.
 func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, envHash string) (CommandResult, string, bool, error) {
+	unlock, err := w.lockAgent(ctx, a.ReuseAgentID)
+	if err != nil {
+		return CommandResult{}, "", false, err
+	}
+	defer unlock()
 	ag, err := c.InspectAgent(ctx, a.ReuseAgentID)
 	if err != nil || ag == nil {
 		return CommandResult{}, "agent_missing", false, nil
@@ -624,9 +633,19 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	case ag.Labels[botEnvHashLabel] != envHash:
 		return CommandResult{}, "env_changed", false, nil
 	}
-	if ag.Status == "closed" || !ag.ArchivedAt.IsZero() {
+	needRefresh := ag.Status == "closed" || !ag.ArchivedAt.IsZero()
+	if !needRefresh && ag.Provider == "antigravity" && ag.Status == "idle" {
+		w.mu.Lock()
+		needRefresh = w.agyLeaseGen > 0 && w.agyAgentGen[ag.ID] < w.agyLeaseGen
+		w.mu.Unlock()
+	}
+	if needRefresh {
+		gen := w.antigravityLeaseGen()
 		if err := c.RefreshAgent(ctx, ag.ID); err != nil {
 			return CommandResult{}, "refresh_failed", false, nil
+		}
+		if ag.Provider == "antigravity" {
+			w.noteAntigravityAgentFresh(ag.ID, gen)
 		}
 		if refreshed, ierr := c.InspectAgent(ctx, ag.ID); ierr == nil && refreshed != nil {
 			ag = refreshed

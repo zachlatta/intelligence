@@ -74,15 +74,47 @@ func (w *Watcher) sendQueued(ctx context.Context, cmd Command, a AgentArgs) erro
 			return fmt.Errorf("agent %s is not on this host (archived?)", a.AgentID)
 		}
 		if c != nil && first && settle <= 0 && !busy(ag.Status) {
+			unlock, err := w.lockAgent(ctx, a.AgentID)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return errors.New("expired while waiting for the agent's turn to end")
+				}
+				return err
+			}
+			w.mu.Lock()
+			curClient := w.client
+			ag, ok = w.agents[a.AgentID]
+			q = w.queues[a.AgentID]
+			first = len(q) > 0 && q[0].id == cmd.ID
+			settle = time.Until(w.settling[a.AgentID])
+			w.mu.Unlock()
+			if curClient == nil || curClient != c || !ok || !first || settle > 0 || busy(ag.Status) {
+				unlock()
+				continue
+			}
+			if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
+				unlock()
+				return err
+			}
+			w.mu.Lock()
+			ag, ok = w.agents[a.AgentID]
+			w.mu.Unlock()
+			if !ok || busy(ag.Status) {
+				unlock()
+				continue
+			}
 			if err := w.prepareMessageImages(a); err != nil {
+				unlock()
 				return err
 			}
 			if err := c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer); err != nil {
+				unlock()
 				return err
 			}
 			w.mu.Lock()
 			w.settling[a.AgentID] = time.Now().Add(settleAfterSend)
 			w.mu.Unlock()
+			unlock()
 			return nil
 		}
 		var timer <-chan time.Time

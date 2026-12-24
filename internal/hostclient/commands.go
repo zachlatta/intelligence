@@ -549,6 +549,11 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			result.FailureStage = stage
 			return result, err
 		}
+		unlock, err := w.lockAgent(ctx, a.AgentID)
+		if err != nil {
+			return beforeSend("lock_agent", err)
+		}
+		defer unlock()
 		ag, err := c.InspectAgent(ctx, a.AgentID)
 		if err != nil {
 			result.AgentGone = strings.Contains(err.Error(), "Agent not found:")
@@ -578,8 +583,19 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		default:
 			return beforeSend("inspect_workspace", fmt.Errorf("workspace cannot be recovered (%s): %s", recovery.Reason, recovery.Message))
 		}
+		refreshed := false
 		if !ag.ArchivedAt.IsZero() {
+			gen := w.antigravityLeaseGen()
 			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
+				return beforeSend("refresh_agent", err)
+			}
+			if ag.Provider == "antigravity" {
+				w.noteAntigravityAgentFresh(a.AgentID, gen)
+			}
+			refreshed = true
+		}
+		if !refreshed {
+			if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
 				return beforeSend("refresh_agent", err)
 			}
 		}
@@ -642,11 +658,14 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		ag.Model, ag.Thinking = w.startModel(ag.Provider, ag.Model, ag.Thinking)
 		// its own idempotency key: a repeat returns the same agent, never the workspace
+		gen := w.antigravityLeaseGen()
 		res, err := createAgent(ctx, c, w.Credentials, w.AgentEnv, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 		res.WorkspaceID = ws.ID
 		res.WorktreeBaseFallback = fallback
 		if err != nil {
 			err = fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
+		} else if ag.Provider == "antigravity" {
+			w.noteAntigravityAgentFresh(res.AgentID, gen)
 		}
 		return res, err
 	case CreateAgentArgs:
@@ -666,7 +685,12 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return CommandResult{}, err
 		}
 		a.Model, a.Thinking = w.startModel(a.Provider, a.Model, a.Thinking)
-		return createAgent(ctx, c, w.Credentials, w.AgentEnv, a, key, key, key+":retry:"+cmd.ID)
+		gen := w.antigravityLeaseGen()
+		res, err := createAgent(ctx, c, w.Credentials, w.AgentEnv, a, key, key, key+":retry:"+cmd.ID)
+		if err == nil && a.Provider == "antigravity" {
+			w.noteAntigravityAgentFresh(res.AgentID, gen)
+		}
+		return res, err
 	case ParkAgentsArgs:
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
@@ -689,6 +713,11 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		case CancelAgentKind:
 			return r, c.CancelAgent(ctx, a.AgentID)
 		case RefreshAgentKind:
+			unlock, err := w.lockAgent(ctx, a.AgentID)
+			if err != nil {
+				return r, err
+			}
+			defer unlock()
 			ag, err := c.InspectAgent(ctx, a.AgentID)
 			if err != nil {
 				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
@@ -699,9 +728,13 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 				return r, fmt.Errorf("Agent not found: %s", a.AgentID)
 			}
 			r.WorkspaceID = ag.WorkspaceID
+			gen := w.antigravityLeaseGen()
 			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
 				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
 				return r, err
+			}
+			if ag.Provider == "antigravity" {
+				w.noteAntigravityAgentFresh(a.AgentID, gen)
 			}
 			w.mu.Lock()
 			if w.agents != nil {
@@ -715,34 +748,56 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		case WatchAgentKind:
 			return r, c.SetAgentLabels(ctx, a.AgentID, map[string]string{LiveLabel: a.Live})
 		case SendMessageKind:
-			if err := w.unparkIfArchived(ctx, c, a.AgentID); err != nil {
-				return r, err
-			}
-			if err := w.refreshIfErroredLeasedAntigravity(ctx, c, a.AgentID); err != nil {
-				return r, err
-			}
 			var failedUnparks []string
 			for _, subID := range a.UnparkAgents {
 				if subID == "" || subID == a.AgentID {
 					continue
 				}
-				if err := w.unparkIfArchived(ctx, c, subID); err != nil {
+				subUnlock, err := w.lockAgent(ctx, subID)
+				if err != nil {
 					failedUnparks = append(failedUnparks, fmt.Sprintf("%s (%v)", subID, err))
+					continue
+				}
+				_, uerr := w.unparkIfArchived(ctx, c, subID)
+				subUnlock()
+				if uerr != nil {
+					failedUnparks = append(failedUnparks, fmt.Sprintf("%s (%v)", subID, uerr))
 				}
 			}
 			if len(failedUnparks) > 0 {
 				a.Text += "\n\nNote: Intelligence could not unpark the following previously parked sub-agent(s): " +
 					strings.Join(failedUnparks, ", ") + ". Start a replacement if you still need them."
 			}
-			if a.Behavior != Queue {
-				if err := w.prepareMessageImages(a); err != nil {
+			if a.Behavior == Queue {
+				unlock, err := w.lockAgent(ctx, a.AgentID)
+				if err != nil {
+					return r, err
+				}
+				_, uerr := w.unparkIfArchived(ctx, c, a.AgentID)
+				unlock()
+				if uerr != nil {
+					return r, uerr
+				}
+				return r, w.sendQueued(ctx, cmd, a)
+			}
+			unlock, err := w.lockAgent(ctx, a.AgentID)
+			if err != nil {
+				return r, err
+			}
+			defer unlock()
+			unparked, err := w.unparkIfArchived(ctx, c, a.AgentID)
+			if err != nil {
+				return r, err
+			}
+			if !unparked {
+				if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
 					return r, err
 				}
 			}
-			switch a.Behavior {
-			case Queue:
-				return r, w.sendQueued(ctx, cmd, a)
-			case Interrupt:
+			if err := w.prepareMessageImages(a); err != nil {
+				return r, err
+			}
+			if a.Behavior == Interrupt {
 				return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Interrupt)
 			}
 			return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer)
@@ -946,19 +1001,24 @@ func (w *Watcher) parkAgents(ctx context.Context, c *paseo.Client, a ParkAgentsA
 
 // unparkIfArchived refreshes a parked (archived) agent before sending a message so a resumed
 // waiting run picks up its existing orchestrator cleanly. Live agents skip the inspect RPC.
-func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID string) error {
+// It reports whether it refreshed the agent.
+func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID string) (bool, error) {
 	w.mu.Lock()
 	_, live := w.agents[agentID]
 	w.mu.Unlock()
 	if live {
-		return nil
+		return false, nil
 	}
 	ag, err := c.InspectAgent(ctx, agentID)
 	if err != nil || ag == nil || ag.ArchivedAt.IsZero() {
-		return nil
+		return false, nil
 	}
+	gen := w.antigravityLeaseGen()
 	if err := c.RefreshAgent(ctx, agentID); err != nil {
-		return fmt.Errorf("refresh parked agent %s: %w", agentID, err)
+		return false, fmt.Errorf("refresh parked agent %s: %w", agentID, err)
+	}
+	if ag.Provider == "antigravity" {
+		w.noteAntigravityAgentFresh(agentID, gen)
 	}
 	w.mu.Lock()
 	if w.agents != nil {
@@ -966,25 +1026,67 @@ func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID
 		w.agents[agentID] = *ag
 	}
 	w.mu.Unlock()
-	return nil
+	return true, nil
 }
 
-// refreshIfErroredLeasedAntigravity reloads an errored Antigravity agent on a leased host before
-// delivering a message so a cached expired 1-hour OAuth token is replaced from the fresh lease
-// file on disk rather than immediately failing the new turn again.
-func (w *Watcher) refreshIfErroredLeasedAntigravity(ctx context.Context, c *paseo.Client, agentID string) error {
-	if w.Credentials == nil {
-		return nil
-	}
+// refreshLeasedAntigravityBeforeSend lazily reloads a leased Antigravity agent right before
+// delivering a message when it is idle after a lease rotation or in error state, so only agents
+// that actually receive work pay the reload cost. It re-verifies the daemon's live state right
+// before reloading and never reloads an agent while a turn is running or initializing.
+// Caller must hold lockAgent(agentID).
+func (w *Watcher) refreshLeasedAntigravityBeforeSend(ctx context.Context, c *paseo.Client, agentID string) error {
 	w.mu.Lock()
 	ag, live := w.agents[agentID]
+	gen := w.agyLeaseGen
+	agentGen := w.agyAgentGen[agentID]
+	hasCreds := w.Credentials != nil
 	w.mu.Unlock()
-	if !live || ag.Provider != "antigravity" || ag.Status != "error" {
+	if !live || ag.Provider != "antigravity" {
 		return nil
 	}
-	if err := c.RefreshAgent(ctx, agentID); err != nil {
-		return fmt.Errorf("refresh errored antigravity agent %s: %w", agentID, err)
+	stale := gen > 0 && agentGen < gen
+	switch ag.Status {
+	case "idle":
+		if !stale {
+			return nil
+		}
+	case "error":
+		if !hasCreds && !stale {
+			return nil
+		}
+	default:
+		return nil
 	}
+	// Decide from the daemon's live state at this moment, never only an earlier snapshot, so a
+	// turn that started after our cached update is never killed.
+	liveAg, err := c.InspectAgent(ctx, agentID)
+	if err != nil || liveAg == nil || !liveAg.ArchivedAt.IsZero() || liveAg.Provider != "antigravity" {
+		return nil
+	}
+	switch liveAg.Status {
+	case "idle":
+		if !stale {
+			return nil
+		}
+	case "error":
+		if !hasCreds && !stale {
+			return nil
+		}
+	default:
+		w.mu.Lock()
+		if w.agents != nil {
+			if _, ok := w.agents[agentID]; ok {
+				w.agents[agentID] = *liveAg
+			}
+		}
+		w.mu.Unlock()
+		return nil
+	}
+	refreshGen := w.antigravityLeaseGen()
+	if err := c.RefreshAgent(ctx, agentID); err != nil {
+		return fmt.Errorf("refresh leased antigravity agent %s: %w", agentID, err)
+	}
+	w.noteAntigravityAgentFresh(agentID, refreshGen)
 	return nil
 }
 
