@@ -122,7 +122,10 @@ func compressibleType(contentType string) bool {
 func (w *compressWriter) send(zip bool) error {
 	w.decided = true
 	h := w.Header()
-	if types := h["Content-Type"]; len(types) > 0 && compressibleType(types[0]) && !variesOnEncoding(h) {
+	types := h["Content-Type"]
+	varies := len(types) > 0 && compressibleType(types[0])
+	// a 304 names what its 200 varies on, and has no type left to tell whether that is gzipped
+	if (varies || w.status == http.StatusNotModified) && !variesOnEncoding(h) {
 		h.Add("Vary", "Accept-Encoding")
 	}
 	if zip {

@@ -83,7 +83,7 @@ func TestAGzippedAssetStillRevalidates(t *testing.T) {
 	}
 	for _, tag := range []string{plain, zipped} {
 		rec := get(t, h, "/ui.css", map[string]string{"Accept-Encoding": "gzip", "If-None-Match": tag})
-		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || rec.Header().Get("Content-Encoding") != "" {
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || rec.Header().Get("Content-Encoding") != "" || rec.Header().Get("Vary") != "Accept-Encoding" {
 			t.Errorf("If-None-Match %s = %d, %d bytes, %v", tag, rec.Code, rec.Body.Len(), rec.Header())
 		}
 	}

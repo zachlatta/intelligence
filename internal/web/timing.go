@@ -39,8 +39,8 @@ func signedInAs(r *http.Request, id int64) {
 	}
 }
 
-// timed serves next (the mux, compressed), recording each request's route pattern, method, status and duration to rec.
-// Nothing else about the request (path, query, headers, body) is recorded.
+// timed serves next (the mux, compressed), recording each request's route pattern, method, status
+// and duration to rec. Nothing else about the request (path, query, headers, body) is recorded.
 func timed(rec *timing.Recorder, now func() time.Time, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := now()
