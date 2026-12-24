@@ -34,7 +34,7 @@ func TestEnvironmentCheck(t *testing.T) {
 	if code != 0 || errText != "" {
 		t.Fatalf("%d %q", code, errText)
 	}
-	for _, want := range []string{".intelligence/environment.yaml is valid", image, "Not applied yet", "maps-key"} {
+	for _, want := range []string{".intelligence/environment.yaml is valid", image, "Secrets it asks for (each reaches a run only once the owner registers and grants it", "maps-key: live maps"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("lacks %q:\n%s", want, out)
 		}

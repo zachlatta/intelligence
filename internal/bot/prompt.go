@@ -263,6 +263,14 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 			legacySkillRules(bt, in.Turn)
 	}
 
+	// says is what a shared line says now; a bot with LegacyPrompt keeps the words it had.
+	says := func(now, legacy string) string {
+		if bt.LegacyPrompt {
+			return legacy
+		}
+		return now
+	}
+
 	b.WriteString(`
 ## Rules
 
@@ -312,35 +320,29 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 
 ` + goalsLead + `
 
-- ` + "`intelligence bot goal ls [--status open|all]`" + `: list your goals
-- ` + "`intelligence bot goal show <id-or-prefix>`" + `: inspect one goal and its checkpoint history
-- ` + "`intelligence bot goal create --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds N] [--stall-limit N]`" + `: start (or queue) a tracked goal
-- ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record your per-round checkpoint before finishing a goal round
-- ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `: manage your goals
+- ` + "`intelligence bot goal ls [--status open|all]`" + says("", ": list your goals") + `
+- ` + "`intelligence bot goal show <id-or-prefix>`" + `: ` + says("one goal and its checkpoints", "inspect one goal and its checkpoint history") + `
+- ` + "`intelligence bot goal create --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds N] [--stall-limit N]`" + `: ` + says("start or queue one", "start (or queue) a tracked goal") + `
+- ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: ` + says("record each round before it ends", "record your per-round checkpoint before finishing a goal round") + `
+- ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + says("", ": manage your goals") + `
 `)
 	writeOpenGoals(&b, in.OpenGoals, false)
 	if bt.CommsWakesEnabled { // off, the default, leaves the prompt as it was before Channels
 		b.WriteString(channelsPrompt)
 	}
-	setUp := ""
-	if !bt.LegacyPrompt {
-		setUp = "- \"Set up <repo>\" means the \"Set up a repository\" workflow: launch it with `--repo github.com/<owner>/<name>` and answer with\n" +
-			"  the run's link, where the owner talks to it. If your session cannot launch it there, propose that run instead\n"
-	}
 	b.WriteString(`
 ## Workflow runs: your agent session
 
-` + readingRuns(bt.Runtime) + ` To act on runs, you need an agent session the owner
-approved (yours alone, across turns); never ask for create.
+` + readingRuns(bt.Runtime) + ` To act on runs, ` + says("get an agent session approved (yours alone, across turns)", "you need an agent session the owner\napproved (yours alone, across turns)") + `; never ask for create.
 
 - ` + "`intelligence bot session status|revoke`" + `: see or give up yours
-- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner the approval link it prints
+- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner ` + says("its approval link", "the approval link it prints") + `
 - ` + "`intelligence bot runs approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why <text>|@<file>|-]`" + `: decide,
   send input, or cancel your own run (needs launch). Runs you start or propose wait on you; escalate what only the owner can decide
 - A sign-off approves the change, not its base: never send a run back only to rebase. To land after another, approve
   with ` + "`--hold 'land after run <id> lands'`" + ` (or ` + "`\"land after run <id>'s watch ends\"`" + `, never a time)
-- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
-` + setUp + `- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
+- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)` + says(". \"Set up <repo>\": launch \"Set up a repository\" with --repo, reply with its link; else propose it", "") + `
+- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
 `)
 	if len(in.History) > 0 {
 		b.WriteString("\n## Recent conversation history\n\nThe thread's other messages, oldest first. They were answered already, " +

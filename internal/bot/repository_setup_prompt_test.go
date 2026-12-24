@@ -9,9 +9,9 @@ import (
 // with the run's link. A bot on the legacy prompt is told nothing new.
 func TestPromptSaysHowToSetUpARepository(t *testing.T) {
 	t.Parallel()
-	const want = `- "Set up <repo>" means the "Set up a repository" workflow: launch it with ` + "`--repo github.com/<owner>/<name>`"
+	const want = `"Set up <repo>": launch "Set up a repository" with --repo, reply with its link; else propose it`
 	bt := Bot{Slug: "helper", Name: "Helper"}
-	if p, _ := BuildPrompt(PromptInput{Bot: bt}); !strings.Contains(p, want) || !strings.Contains(p, "propose that run instead") {
+	if p, _ := BuildPrompt(PromptInput{Bot: bt}); !strings.Contains(p, want) {
 		t.Error("the prompt does not say how to set up a repository")
 	}
 	bt.LegacyPrompt = true
