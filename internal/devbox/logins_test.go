@@ -13,6 +13,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -835,6 +836,154 @@ func TestARunWithNoOtherHostLandsOnItsBox(t *testing.T) {
 	}
 	if got := f.text(`SELECT step || ' ' || burst_barred FROM workflow_runs WHERE id = $1`, run); got != "2 " {
 		t.Errorf("run is %q", got)
+	}
+}
+
+// startsAtHome ends run's launch command at home, its agent up, and returns the prompt it started with.
+func (f *loginsFixture) startsAtHome(run string) (prompt string) {
+	f.t.Helper()
+	f.now = f.now.Add(time.Minute)
+	f.load("seed-host", 5)
+	f.pass()
+	if s := f.status(run); s != workflow.StartingOrchestrator {
+		f.t.Fatalf("run is %s, want starting at home", s)
+	}
+	launch := f.text(`SELECT launch_command::text FROM workflow_runs WHERE id = $1`, run)
+	f.exec(`UPDATE commands SET status = 'succeeded', result = '{"workspaceId":"ws-home","agentId":"agent-home"}', finished_at = $2 WHERE id = $1`, launch, f.now)
+	if err := f.eng.CommandUpdated(f.t.Context(), launch); err != nil {
+		f.t.Fatal(err)
+	}
+	if got := f.text(`SELECT status || ' ' || step || ' ' || orchestrator_id FROM workflow_runs WHERE id = $1`, run); got != "running 2 agent-home" {
+		f.t.Fatalf("run is %q, want running at the landing step", got)
+	}
+	return f.text(`SELECT args->'agent'->>'prompt' FROM commands WHERE id = $1`, launch)
+}
+
+// An ask ahead for the landing step holds that step when the run goes home to land: the run waits
+// there with no agent, the ask on show, and the answer starts the step, whether it comes once the
+// run is home, while its branch is still being pushed, or as a secret.
+func TestALandingAtHomeWaitsForItsAskAhead(t *testing.T) {
+	t.Parallel()
+	const ask, answer = "I need the paid registry account opened before landing.", "The account is open, plan B."
+	for _, when := range []string{"at home", "while pushing", "secret at home", "secret while pushing"} {
+		t.Run(when, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			box, err := secretbox.New("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.eng.SecretBox = box
+			f.allow("example/app")
+			f.landAfter("land")
+			run := f.running("/w/app")
+			secret := strings.HasPrefix(when, "secret")
+			if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "ask", Note: ask, ForStep: "land", BlockedBy: "other", Why: "a paid account"}); err != nil {
+				t.Fatal(err)
+			}
+			if secret {
+				// a box takes no ask for a secret, so this one is from before it got there
+				f.exec(`INSERT INTO workflow_run_secrets (run_id, account_id, ask_event_id, name, status, created_at)
+					SELECT run_id, account_id, id, 'Registry key', 'pending', at FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run)
+			}
+			msg, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(msg, "comes as your next message") || strings.Contains(msg, "What comes next") || !strings.Contains(msg, "not to you") || !strings.Contains(msg, "nd your turn") {
+				t.Errorf("the agent on the box was told %q", msg)
+			}
+			reply := func() {
+				t.Helper()
+				if secret {
+					id := f.text(`SELECT id::text FROM workflow_run_secrets WHERE run_id = $1`, run)
+					err = f.eng.SubmitSecretsFromBrowser(t.Context(), f.accountID, "owner", run, []workflow.SecretSubmission{{ID: id, Value: "made-up-registry-value"}}, answer, false)
+				} else {
+					err = f.eng.Reply(t.Context(), f.accountID, run, answer)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			waits := func(host string) {
+				t.Helper()
+				if got := f.text(`SELECT status || ' ' || step || ' ' || host || ' ' || note FROM workflow_runs WHERE id = $1`, run); !strings.HasPrefix(got, "waiting 2 "+host+" ") || !strings.HasSuffix(got, ask) {
+					t.Fatalf("run is %q, want waiting on its ask on %s", got, host)
+				}
+			}
+			waits(loginsBox)
+			if strings.HasSuffix(when, "pushing") {
+				reply()
+				if n := f.text(`SELECT count(*)::text FROM commands WHERE host = $1 AND kind = $2`, loginsBox, hostclient.SendMessageKind); n != "0" {
+					t.Error("the answer went to the agent on the box")
+				}
+				f.on(run, loginsBox, "while its branch is being pushed")
+				f.pushed(run, "succeeded", "")
+			} else {
+				f.pushed(run, "succeeded", "")
+				waits("seed-host")
+				f.now = f.now.Add(time.Minute)
+				f.load("seed-host", 5)
+				f.pass()
+				waits("seed-host") // room at home does not start the step without the answer
+				reply()
+			}
+			f.on(run, "seed-host", "after the answer")
+			prompt := f.startsAtHome(run)
+			if !strings.Contains(prompt, answer) || !strings.Contains(prompt, "step 3 of 4") {
+				t.Error("the agent at home did not get the answer with its landing step")
+			}
+			if secret && !strings.Contains(prompt, "intelligence secret env --run "+run) {
+				t.Error("the agent at home is not told how to fetch the secret")
+			}
+			if strings.Contains(prompt, "made-up-registry-value") {
+				t.Error("the prompt carries the secret itself")
+			}
+			if n := f.text(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run); n != "1" {
+				t.Errorf("asked %s times", n)
+			}
+		})
+	}
+}
+
+// A run waiting at home for its answer, with no agent, can still be canceled.
+func TestALandingWaitingAtHomeCanBeCanceled(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.landAfter("land")
+	run := f.running("/w/app")
+	for _, m := range []workflow.Move{{Move: "ask", Note: "Open the account.", ForStep: "land", BlockedBy: "other", Why: "an account"}, {Move: "next", Summary: "Sent."}} {
+		if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.pushed(run, "succeeded", "")
+	if err := f.eng.Cancel(t.Context(), f.accountID, run); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.status(run); s != workflow.Canceled {
+		t.Errorf("run is %s", s)
+	}
+}
+
+// A schedule's run keeps its bar through a landing, so its retry stays off boxes once the schedule
+// is deleted.
+func TestAScheduledRunKeepsItsBarWhenItLands(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.landAfter("land")
+	run := f.running("/w/app")
+	f.exec(`UPDATE workflow_runs SET burst_barred = 'scheduled' WHERE id = $1`, run)
+	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."}); err != nil {
+		t.Fatal(err)
+	}
+	f.pushed(run, "succeeded", "")
+	f.on(run, "seed-host", "to land")
+	f.exec(`UPDATE workflow_runs SET status = 'failed' WHERE id = $1`, run)
+	if got := f.text(`SELECT devbox_allows($1, $2, $3, ARRAY['/w/app'])::text`, f.accountID, f.workflow, run); got != "false" {
+		t.Error("a retry of a schedule's run may use a box")
 	}
 }
 

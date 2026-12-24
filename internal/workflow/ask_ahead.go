@@ -176,6 +176,13 @@ func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string)
 	if r.Step >= 0 && r.Step < len(r.Def.Steps) {
 		title = r.Def.Steps[r.Step].Title
 	}
+	leaving, err := goingHome(ctx, tx, r)
+	if err != nil {
+		return msg, err
+	}
+	if leaving {
+		return msg + " The step waits for Zach's answer to your ask ahead, which goes to the agent there, not to you.", nil
+	}
 	wait := fmt.Sprintf("Step %d (%s) needs Zach's answer to your ask ahead, and he has not given it yet, so the run now waits on it here. End your turn now: his reply comes as your next message.", r.Step+1, title)
 	if strings.TrimSpace(msg) == "" {
 		return wait, nil

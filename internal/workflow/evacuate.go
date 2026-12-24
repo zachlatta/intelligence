@@ -97,10 +97,21 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			return err
 		}
 
+		// A run whose step needs the answer to an ask ahead waits for it at home without an agent,
+		// its ask still on show, and starts with the answer (answerForHome).
+		status, note := Queued, ""
+		ahead, err := openAheadAsk(ctx, tx, r.ID)
+		if err != nil {
+			return err
+		}
+		if ahead.Open && r.Step >= ahead.Step {
+			status, note = Waiting, ahead.Note
+		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs
 			SET host = $2,
 			    host_chosen = $3,
 			    status = $4,
+			    note = CASE WHEN $10 <> '' THEN $10 ELSE note END,
 			    workspace_id = '',
 			    orchestrator_id = '',
 			    project_agent_id = '',
@@ -125,7 +136,7 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			    updated_at = $7,
 			    finished_at = NULL
 			WHERE id = $1`,
-			r.ID, homeHost, homeHost != r.Def.Host, Queued, est.Bytes, est.Source, now, repo, requested); err != nil {
+			r.ID, homeHost, homeHost != r.Def.Host, status, est.Bytes, est.Source, now, repo, requested, note); err != nil {
 			return err
 		}
 
@@ -136,7 +147,11 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			return err
 		}
 
-		detail := fmt.Sprintf("moved from %s to %s: %s (re-queued on home host, keeping step %d", r.Host, homeHost, reason, r.Step+1)
+		how := "re-queued on home host"
+		if status == Waiting {
+			how = "waiting there for the answer to its ask"
+		}
+		detail := fmt.Sprintf("moved from %s to %s: %s (%s, keeping step %d", r.Host, homeHost, reason, how, r.Step+1)
 		if r.Branch != "" {
 			detail += " and branch " + r.Branch
 		}
@@ -241,7 +256,7 @@ func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Defin
 	var missing string
 	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT text FROM workflow_run_events
 		WHERE run_id = $1 AND kind = 'devbox_return'
-			AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND burst_barred = 'landing') ORDER BY id DESC LIMIT 1), '')`, r.ID).Scan(&missing); err != nil {
+			AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND burst_barred IN ('landing', 'scheduled_landing')) ORDER BY id DESC LIMIT 1), '')`, r.ID).Scan(&missing); err != nil {
 		return "", err
 	}
 	if missing != "" {

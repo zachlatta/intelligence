@@ -74,7 +74,7 @@ func (e *Engine) returnFromDevbox(ctx context.Context, tx pgx.Tx, r run, m Move)
 	if err := tx.QueryRow(ctx, "SELECT burst_barred FROM workflow_runs WHERE id = $1", r.ID).Scan(&barred); err != nil {
 		return "", false, err
 	}
-	if barred == "returned" || barred == "landing" {
+	if leavingDevbox(barred) {
 		return "", true, conflict("This run is going back to its own computer, where another agent takes it from here. Do nothing more for it: end your turn.")
 	}
 	if (m.Move == "land" || m.Move == "base-check") && landsAt(r.Def, r.Step) {
@@ -108,7 +108,9 @@ func (e *Engine) leaveDevbox(ctx context.Context, tx pgx.Tx, r run, barred, why 
 		return err
 	}
 	now := e.Now()
-	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET burst_barred = $2, updated_at = $3 WHERE id = $1", r.ID, barred, now); err != nil {
+	// A schedule's run that lands stays marked as one, for its retries once the schedule is deleted.
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET burst_barred = CASE WHEN burst_barred = 'scheduled' AND $2 = 'landing'
+		THEN 'scheduled_landing' ELSE $2 END, updated_at = $3 WHERE id = $1`, r.ID, barred, now); err != nil {
 		return err
 	}
 	if r.Branch == "" || r.Repo == "" {
@@ -120,6 +122,58 @@ func (e *Engine) leaveDevbox(ctx context.Context, tx pgx.Tx, r run, barred, why 
 	}
 	_, err = fleet.EnqueueTx(ctx, tx, r.Host, hostclient.DevboxPushBranchKind, args, devboxPushTTL, now)
 	return err
+}
+
+// leavingDevbox says whether barred (workflow_runs.burst_barred) is that of a run which left its box
+// or, while its host is still the box, is about to.
+func leavingDevbox(barred string) bool {
+	return barred == "returned" || landingBar(barred)
+}
+
+func landingBar(barred string) bool { return barred == "landing" || barred == "scheduled_landing" }
+
+// goingHome says whether r is still on a burst devbox that it is leaving: its agent there does
+// nothing more, so whatever it would be told waits for the one at home.
+func goingHome(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
+	if r.Runtime == RuntimeContainer {
+		return false, nil
+	}
+	var barred string
+	var box bool
+	if err := tx.QueryRow(ctx, `SELECT r.burst_barred, coalesce((SELECT h.ephemeral FROM hosts h WHERE h.name = r.host), false)
+		FROM workflow_runs r WHERE r.id = $1`, r.ID).Scan(&barred, &box); err != nil {
+		return false, err
+	}
+	return box && leavingDevbox(barred), nil
+}
+
+// answerForHome keeps prompt, the answer to r's ask, for the agent that starts r at home, when no
+// agent may be sent it: r is still going home from its box, or got there with the ask open and waits
+// without one. kept is false for any other run.
+func (e *Engine) answerForHome(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool) (kept bool, _ error) {
+	status := Queued // it starts with the answer (loadRescheduledResumeContext)
+	if r.Orchestrator != "" {
+		leaving, err := goingHome(ctx, tx, r)
+		if err != nil || !leaving {
+			return false, err
+		}
+		status = Running // until ReconcileDevboxReturns takes it home
+	}
+	if _, err := e.eventID(ctx, tx, r, kind, ptr(r.Step), nil, recorded); err != nil {
+		return false, err
+	}
+	if err := e.recordDecision(ctx, tx, r, approve, recorded); err != nil {
+		return false, err
+	}
+	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false,
+		escalated_reason = '', resume_prompt = $3, updated_at = $4 WHERE id = $1`, r.ID, status, prompt, e.Now()); err != nil {
+		return false, err
+	}
+	r.Status = status
+	return true, e.refreshActivity(ctx, tx, r)
 }
 
 // landsAt says whether step i of d lands or deploys, by its id: land (LandStepID), deploy, or an id
@@ -163,15 +217,15 @@ func (e *Engine) reconcileDevboxReturnsBestEffort(ctx context.Context) {
 }
 
 // ReconcileDevboxReturns sends home every run that said a login is missing on its burst devbox, or
-// reached the step that lands, once
-// the box has pushed its branch, failed to, or run out of time to. A return that fails is tried
-// again on the next queue pass; when no host can take the run, the run says why, once.
+// reached the step that lands, once the box has pushed its branch, failed to, or run out of time to.
+// A return that fails is tried again on the next queue pass; when no host can take the run, the run
+// says why, once.
 func (e *Engine) ReconcileDevboxReturns(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.account_id, r.burst_barred = 'landing', coalesce(c.status, ''), coalesce(c.error, '')
+	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.account_id, r.burst_barred IN ('landing', 'scheduled_landing'), coalesce(c.status, ''), coalesce(c.error, '')
 		FROM workflow_runs r JOIN hosts h ON h.name = r.host
 		LEFT JOIN LATERAL (SELECT c.status, c.error, c.expires_at FROM commands c
 			WHERE c.host = r.host AND c.kind = $1 AND c.args->>'runId' = r.id::text ORDER BY c.created_at DESC LIMIT 1) c ON true
-		WHERE r.burst_barred IN ('returned', 'landing') AND h.ephemeral AND r.status NOT IN ('succeeded', 'failed', 'canceled')
+		WHERE r.burst_barred IN ('returned', 'landing', 'scheduled_landing') AND h.ephemeral AND r.status NOT IN ('succeeded', 'failed', 'canceled')
 		  AND (c.status IS NULL OR c.status NOT IN ('queued', 'sent', 'running') OR c.expires_at <= $2)
 		ORDER BY r.created_at, r.id`, hostclient.DevboxPushBranchKind, e.Now())
 	if err != nil {

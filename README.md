@@ -519,7 +519,8 @@ The hierarchy is hosts > workspaces > agents:
 - `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
   need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
-  `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, or `landing`: it left one to land) and
+  `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, `landing`: it left one to land, or `scheduled_landing`: the first and
+  the last) and
   `burst_accepted_at` (a person chose the box, warned) are what it remembers of a run (Burst
   devboxes and logins, below).
 - `devbox_listing_refusals`: the devbox orders Hetzner refused (Robot's 412), with its message, until
@@ -4401,7 +4402,9 @@ guessed from a task's text.
   sends it home too. The step starts there with another agent, which is told if the branch could not be
   pushed. Every agent on a box is told this as it starts, whether or not the box reads PDW. The run
   stays off boxes from then on; a retry or follow-up of it may use one. Only a run no permanent host
-  can take lands from its box.
+  can take lands from its box. With an ask made ahead for that step (`--for-step`) still unanswered, the
+  run waits at home, its ask still on show, with no agent; the answer starts the step there, and goes to
+  its agent. An answer given while the branch is still being pushed is kept for that agent too.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`, or another host's folder for a

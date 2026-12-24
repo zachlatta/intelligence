@@ -2921,6 +2921,9 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	if r.ResumePrompt != "" {
 		prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 	}
+	if kept, err := e.answerForHome(ctx, tx, r, prompt, kind, recorded, approve); err != nil || kept {
+		return err
+	}
 	rk, err := resumeQueueRank(ctx, tx, r, approve)
 	if err != nil {
 		return err

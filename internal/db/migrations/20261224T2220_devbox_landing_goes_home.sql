@@ -1,11 +1,12 @@
 -- Landing and deploying run on a run's own computer (internal/workflow/devbox_return.go): a run on a
 -- burst devbox goes home as it enters that step, marked 'landing'. Unlike 'returned', nothing was
--- missing, so it keeps only the run itself off boxes, while it lives, and not its retries.
+-- missing, so it keeps only the run itself off boxes, while it lives, and not its retries. A
+-- schedule's run becomes 'scheduled_landing' instead, which keeps its retries off them as before.
 ALTER TABLE workflow_runs DROP CONSTRAINT workflow_runs_burst_barred_check;
 ALTER TABLE workflow_runs ADD CONSTRAINT workflow_runs_burst_barred_check
-    CHECK (burst_barred IN ('', 'scheduled', 'returned', 'landing'));
+    CHECK (burst_barred IN ('', 'scheduled', 'returned', 'landing', 'scheduled_landing'));
 
-COMMENT ON COLUMN workflow_runs.burst_barred IS 'Why the system never puts this run on an ephemeral burst host, even when its work is listed as needing no login: scheduled (a schedule started it; kept when the schedule is deleted), returned (it missed a login on one and went back to its own host, which happens once) or landing (it left one to land and deploy from its own host). Empty for other runs';
+COMMENT ON COLUMN workflow_runs.burst_barred IS 'Why the system never puts this run on an ephemeral burst host, even when its work is listed as needing no login: scheduled (a schedule started it; kept when the schedule is deleted), returned (it missed a login on one and went back to its own host, which happens once) landing (it left one to land and deploy from its own host) or scheduled_landing (both the first and the last). Empty for other runs';
 
 CREATE OR REPLACE FUNCTION devbox_allows(p_account bigint, p_workflow uuid, p_run uuid, p_directories text[]) RETURNS boolean
 LANGUAGE sql STABLE AS $$
