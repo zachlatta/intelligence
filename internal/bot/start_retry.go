@@ -65,7 +65,7 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id WHERE t.id = $1`, t.ID).Scan(&until, &oneTime); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, started_at, $2) WHERE id = $1`, t.ID, now); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, started_at, $2) WHERE id = $1 AND kind <> 'reflect'`, t.ID, now); err != nil {
 		return nil, err
 	}
 	if until == nil {
@@ -459,6 +459,9 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 					}
 				}
 			}
+		}
+		if t.Kind == KindReflect {
+			return conflict("turn %s is a reflection, which is not retried: have the bot reflect now instead", t.ID)
 		}
 		if t.Status == TurnFailed && !t.StartFailed {
 			var err error

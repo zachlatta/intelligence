@@ -145,7 +145,7 @@ func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID s
 	}
 
 	var out Advice
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		b, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil {
 			return err
@@ -243,7 +243,7 @@ func (s *Store) WithdrawAdvice(ctx context.Context, account int64, host, turnID,
 	if revision < 0 {
 		return bad("revision must be 0 or greater")
 	}
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		b, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil {
 			return err

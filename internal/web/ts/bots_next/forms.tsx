@@ -3,9 +3,9 @@
 
 import { cloneElement, useEffect, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
-import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
+import type { Bot, BotPatch, BotReflectResponse, BotRosterRow, BotSpec } from "../api/types.gen";
 import { botPatch, botSpec, slugify, type BotFormValues } from "../bots/logic";
-import { cx, Dialog, IconButton, useApp, useEngine } from "./ui";
+import { cx, Dialog, IconButton, Time, useApp, useEngine } from "./ui";
 import { GROUPS_QUERY, HOSTS_QUERY, MODELS_QUERY, refresh, settingsQuery, useQuery } from "./workspace_data";
 
 export const browserTz = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -14,7 +14,8 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
   const d = new FormData(form);
   const v = (name: string): string => String(d.get(name) ?? "");
   return {
-    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"), legacyPrompt: d.has("legacyPrompt"), modelGroup: v("modelGroup"),
+    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"), legacyPrompt: d.has("legacyPrompt"),
+    reflectEnabled: d.has("reflectEnabled"), reflectEveryHours: v("reflectEveryHours"), modelGroup: v("modelGroup"),
     bgModelGroup: v("bgModelGroup"), preferModel: v("useFirst") === "model", bgPreferModel: v("bgUseFirst") === "model", model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
     runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
     quietTz: v("quietTz"), repo: v("repo"), repoUrl: v("repoUrl"), ...(d.has("commsShown") ? { commsWakes: d.has("commsWakes") } : {}),
@@ -182,11 +183,50 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
     name: at(0), emoji: at(1), role: at(2), primary: r[3] === true, modelGroup: at(4), bgModelGroup: at(5), model: both(at(6), at(7)), thinking: at(8),
     bgModel: both(at(9), at(10)), bgThinking: at(11), runtime: at(12), host: at(13), notifyPolicy: at(14), quietStart: at(15), quietEnd: at(16),
     quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true,
+    reflectEnabled: r[25] === true, reflectEveryHours: at(26),
   };
-  return <SettingsForm bot={bot} now={now} />;
+  return <SettingsForm bot={bot} now={now} last={{ at: at(27), status: at(28), summary: at(29) }} />;
 }
 
-function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): ReactNode {
+/** LastReflection is the bot's newest reflection: when the last good one was, and what became of the newest. */
+interface LastReflection {
+  at: string;
+  status: string;
+  summary: string;
+}
+
+const REFLECTING: Record<string, string> = { queued: "Reflection queued.", starting: "Reflecting now…", running: "Reflecting now…", canceled: "The last try was canceled." };
+
+/** Reflection is when the bot goes over what happened and tidies its own memory and skills, how that last went, and a way to have it now. */
+function Reflection({ bot, now, last }: { bot: BotRosterRow; now: Defaults; last: LastReflection }): ReactNode {
+  const engine = useEngine();
+  const busy = last.status === "queued" || last.status === "starting" || last.status === "running";
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => void refresh(), 5000); // no stream tells of it
+    return () => clearInterval(timer);
+  }, [busy]);
+  const reflect = async (): Promise<void> => {
+    engine.haptics.play("tick");
+    const url = `/api/bots/${encodeURIComponent(bot.id)}/reflect`;
+    if (await engine.attempt(() => fetchJSON<BotReflectResponse>("POST", url, {}, { redirectOnUnauthorized: true }), "Reflecting in the background.")) await refresh();
+  };
+  return (
+    <section aria-label="Reflection" data-reflection className="flex flex-col gap-3 rounded-xl border border-solid border-line p-3.5">
+      <label className="check"><input type="checkbox" name="reflectEnabled" defaultChecked={now.reflectEnabled} onChange={() => engine.haptics.play("tick")} /> Learn in the background (it goes over recent chats and failures, and tidies its own memory and skills; it never posts or notifies you)</label>
+      <div className={FIELDS}>
+        <Field label="At most every" hint="hours, 1 to 168"><input name="reflectEveryHours" type="number" min={1} max={168} step={1} required defaultValue={now.reflectEveryHours} /></Field>
+        <div><button type="button" className="btn" disabled={busy || bot.archived || bot.status === "paused"} onClick={() => void reflect()}>Reflect now</button></div>
+      </div>
+      <p className="meta wrap-anywhere" role="status">
+        {last.at ? <>Last reflected <Time at={last.at} />. </> : "Not reflected yet. "}
+        {last.status === "failed" ? <span className="text-red">The last try failed: {last.summary}</span> : last.status === "succeeded" ? last.summary : REFLECTING[last.status]}
+      </p>
+    </section>
+  );
+}
+
+function SettingsForm({ bot, now, last }: { bot: BotRosterRow; now: Defaults; last: LastReflection }): ReactNode {
   const engine = useEngine();
   const choices = useChoices();
   const base = `/api/bots/${encodeURIComponent(bot.id)}`;
@@ -212,6 +252,7 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
       <label className="check"><input type="checkbox" name="legacyPrompt" defaultChecked={now.legacyPrompt} onChange={() => engine.haptics.play("tick")} /> Use legacy prompt (keep the previous prompt format and omit account standing rules)</label>
       <input type="hidden" name="commsShown" />
       <label className="check"><input type="checkbox" name="commsWakes" defaultChecked={now.commsWakes} onChange={() => engine.haptics.play("tick")} /> Topics in Channels may wake it. Off: no topic wakes it, not even you, and its instructions do not mention Channels</label>
+      <Reflection bot={bot} now={now} last={last} />
       <ModelFields now={now} choices={choices} />
       <div className="flex flex-wrap gap-2">
         <button className="btn primary" type="submit" disabled={bot.archived || typeof choices === "string"}>Save settings</button>

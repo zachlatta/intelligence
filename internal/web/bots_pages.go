@@ -164,6 +164,8 @@ func originLabel(origin string) string {
 		return "bot"
 	case bot.OriginRoutine:
 		return "routine"
+	case bot.OriginReflect:
+		return "reflection"
 	case bot.OriginExternalUntrusted:
 		return "external agent (untrusted)"
 	case bot.OriginSystem:

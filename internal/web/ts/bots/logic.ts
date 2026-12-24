@@ -38,6 +38,8 @@ export interface BotFormValues {
   preferModel: boolean; // with a group, the fixed model goes first and the group is its backup
   bgPreferModel: boolean;
   legacyPrompt?: boolean;
+  reflectEnabled?: boolean; // it tidies its own memory and skills in the background
+  reflectEveryHours?: string;
   model: string; // provider/model; may be empty with a group, whose fallback it is unless preferred
   thinking: string;
   bgModel: string;
@@ -119,6 +121,8 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   if (v.ownerMain !== undefined) patch.ownerMain = v.ownerMain;
   if (v.legacyPrompt !== undefined) patch.legacyPrompt = v.legacyPrompt;
   if (v.commsWakes !== undefined) patch.commsWakesEnabled = v.commsWakes;
+  if (v.reflectEnabled !== undefined) patch.reflectEnabled = v.reflectEnabled;
+  if (v.reflectEveryHours) patch.reflectEveryHours = Number(v.reflectEveryHours);
   return patch;
 }
 

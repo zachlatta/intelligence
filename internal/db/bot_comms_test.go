@@ -56,7 +56,8 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 	exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, agent_id, started_at) SELECT 1, bot_id, id, 'message', 'running', 'host-1', 'a-1', now() FROM bot_threads`)
 	exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, start_retry_at) SELECT 1, bot_id, id, 'message', '2026-12-24 09:00+00' FROM bot_threads`)
 	exec(`INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, blocked_reason, created_by) SELECT 1, bot_id, id, 'Plan', 'Plan it', 'needs_input', 'Which?', 'owner' FROM bot_threads`)
-	status := `SELECT to_jsonb(s)::text FROM bot_status s`
+	// without what later migrations put at its end
+	status := `SELECT (to_jsonb(s) - '{reflect_enabled,reflect_every_hours,last_reflected_at,last_reflect_turn_id,last_reflect_status,last_reflect_summary,last_reflect_at}'::text[])::text FROM bot_status s`
 	turns := `SELECT string_agg((to_jsonb(t) - '{topic_id,topic_due_at}'::text[])::text, E'\n' ORDER BY created_at, id) FROM bot_turns t`
 	needs := `SELECT string_agg((to_jsonb(n) - 'link')::text, E'\n' ORDER BY id) FROM needs_you n`
 	was := map[string]string{status: one(status), turns: one(turns), needs: one(needs)}

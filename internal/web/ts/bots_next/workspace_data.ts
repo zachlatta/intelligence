@@ -107,7 +107,7 @@ export function groupFiles(rows: unknown[][]): FileGroups {
 
 /** originLabel says where a file's content came from (as bots_pages.go originLabel). */
 export function originLabel(origin: string): string {
-  return { external_untrusted: "external agent (untrusted)", system: "template" }[origin] ?? origin;
+  return { external_untrusted: "external agent (untrusted)", system: "template", reflect: "reflection" }[origin] ?? origin;
 }
 
 export function routinesQuery(botId: string): string {
@@ -209,7 +209,8 @@ export function settingsQuery(botId: string): string {
   return `SELECT name, emoji, role, is_primary, coalesce(model_group_id::text, ''), coalesce(bg_model_group_id::text, ''), provider, model, thinking,
 bg_provider, bg_model, bg_thinking, runtime, host, notify_policy, coalesce(quiet_hours->>'start', ''), coalesce(quiet_hours->>'end', ''),
 coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model, owner_main, legacy_prompt,
-(SELECT b.comms_wakes_enabled FROM bots b WHERE b.id = bot_status.id) FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
+(SELECT b.comms_wakes_enabled FROM bots b WHERE b.id = bot_status.id),
+reflect_enabled, reflect_every_hours, last_reflected_at, last_reflect_status, last_reflect_summary FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
 }
 
 // What the bot forms offer.

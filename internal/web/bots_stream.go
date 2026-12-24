@@ -330,15 +330,16 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	st := botStreamState{BotID: ref.ID, Slug: ref.Slug, ThreadID: ref.Thread}
 	var queued, openGoals int64
 	var mainChat bool
-	// its chat or goal turn first (lane_id is the thread's), else the oldest routine that posts here
-	err := v.pool.QueryRow(ctx, `SELECT b.status, (SELECT count(*) FROM bot_turns q WHERE q.bot_id = b.id AND q.thread_id = $2::uuid AND q.status = 'queued'),
+	// its chat or goal turn first (lane_id is the thread's), else the oldest routine that posts here; a
+	// reflection shows in no chat
+	err := v.pool.QueryRow(ctx, `SELECT b.status, (SELECT count(*) FROM bot_turns q WHERE q.bot_id = b.id AND q.thread_id = $2::uuid AND q.kind <> 'reflect' AND q.status = 'queued'),
 			coalesce(t.id::text, ''), coalesce(t.status, ''), coalesce(t.host, ''), coalesce(t.agent_id, ''),
 			coalesce((SELECT a.status FROM agents a WHERE a.host = t.host AND a.id = t.agent_id), ''),
 			(SELECT count(*) FROM bot_goals g WHERE g.bot_id = b.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')),
-			ARRAY(SELECT DISTINCT w.thread_id::text FROM bot_turns w WHERE w.bot_id = b.id AND w.status IN ('starting', 'running') ORDER BY 1),
+			ARRAY(SELECT DISTINCT w.thread_id::text FROM bot_turns w WHERE w.bot_id = b.id AND w.kind <> 'reflect' AND w.status IN ('starting', 'running') ORDER BY 1),
 			EXISTS (SELECT 1 FROM bot_threads th WHERE th.id = $2::uuid AND th.is_default), b.owner_main
 		FROM bots b LEFT JOIN LATERAL (
-			SELECT x.id, x.status, x.host, x.agent_id FROM bot_turns x WHERE x.bot_id = b.id AND x.thread_id = $2::uuid AND x.status IN ('starting', 'running')
+			SELECT x.id, x.status, x.host, x.agent_id FROM bot_turns x WHERE x.bot_id = b.id AND x.thread_id = $2::uuid AND x.kind <> 'reflect' AND x.status IN ('starting', 'running')
 			ORDER BY x.lane_id = x.thread_id DESC, x.created_at, x.id LIMIT 1) t ON true
 		WHERE b.id = $1`, ref.ID, ref.Thread).Scan(&st.Status, &queued, &st.ActiveTurnID, &st.ActiveTurnStatus, &st.Host, &st.AgentID, &st.AgentStatus, &openGoals,
 		&st.WorkingThreads, &mainChat, &st.OwnerMain)
@@ -398,7 +399,7 @@ func readBotBackground(ctx context.Context, v viewer, id string) (*botStreamBack
 	err := v.pool.QueryRow(ctx, `SELECT h.id::text, count(t.id) FILTER (WHERE t.status <> 'queued'), count(t.id) FILTER (WHERE t.status = 'queued'),
 			coalesce((array_agg(coalesce(g.title, r.name, '') ORDER BY t.created_at, t.id) FILTER (WHERE t.status <> 'queued'))[1], '')
 		FROM bot_threads h JOIN bot_threads m ON m.bot_id = h.bot_id AND m.is_default
-		LEFT JOIN bot_turns t ON t.bot_id = h.bot_id AND t.status IN ('queued', 'starting', 'running') AND t.lane_id <> m.id AND t.kind <> 'comms'
+		LEFT JOIN bot_turns t ON t.bot_id = h.bot_id AND t.status IN ('queued', 'starting', 'running') AND t.lane_id <> m.id AND t.kind NOT IN ('comms', 'reflect')
 		LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
 		WHERE h.bot_id = $1::uuid AND h.is_background GROUP BY h.id`, id).Scan(&bg.ThreadID, &bg.Working, &bg.Queued, &bg.Doing)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -607,7 +608,7 @@ func botMessageHTML(body string, files map[string]botAttachment) string {
 	})
 }
 
-// readBotTurns is the thread's newest turns, newest first.
+// readBotTurns is the thread's newest turns, newest first, but for reflections.
 func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]botStreamTurn, error) {
 	rows, err := v.pool.Query(ctx, `SELECT t.id::text, t.kind, t.status, t.outcome, t.error, t.summary, coalesce(r.name, ''), t.host, t.agent_id,
 			t.created_at, t.started_at, t.finished_at, t.status = 'failed' AND NOT t.start_failed,
@@ -616,7 +617,7 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 			ARRAY(SELECT m.id FROM (SELECT id, role, turn_id FROM bot_messages WHERE thread_id = $1 ORDER BY id DESC LIMIT 200) m
 				WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id)
 		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE t.thread_id = $1 ORDER BY t.created_at DESC, t.id LIMIT $2`, thread, limit)
+		WHERE t.thread_id = $1 AND t.kind <> 'reflect' ORDER BY t.created_at DESC, t.id LIMIT $2`, thread, limit)
 	if err != nil {
 		return nil, err
 	}

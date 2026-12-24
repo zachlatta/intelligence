@@ -144,6 +144,8 @@ type PromptInput struct {
 	OwnerRules        string         // account-level owner standing rules (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
+
+	Reflect *ReflectDigest // a reflection's: what happened since the last one
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -358,6 +360,8 @@ approved (yours alone, across turns); never ask for create.
 		}
 	}
 	switch {
+	case tr.Kind == KindReflect:
+		in.writeReflection(&t)
 	case in.Goal != nil:
 		g := in.Goal
 		round := tr.GoalRound

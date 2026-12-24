@@ -183,14 +183,15 @@ func canRetryGoalTurnTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
 // providerErrorFailedTx records turn t as failed with why (never posting a reply). On a first try
 // of an active bot (and active, uncheckpointed goal if it is a goal turn) it queues one retry turn,
 // avoiding t's provider/model when the bot uses a model group; on a retry (or when no retry can be
-// queued) it counts the failure against any routine and tells the owner once in plain words.
+// queued) it counts the failure against any routine and tells the owner once in plain words. A reflection
+// is not retried: its bot tries again hours later (reflectBackoff).
 func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, now time.Time) (retried bool, push *pending, err error) {
 	why = clipText(why, maxSummaryBytes/4)
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = $2, finished_at = $3
 		WHERE id = $1`, t.ID, why, now); err != nil {
 		return false, nil, err
 	}
-	if t.RetryOfTurnID == nil {
+	if t.RetryOfTurnID == nil && t.Kind != KindReflect {
 		b, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return false, nil, err
@@ -244,8 +245,12 @@ func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.T
 }
 
 // finishFailedRetryNoticeTx handles routine failure counting and owner notification when a turn
-// ends without spawning a retry. Goals leave alerting to settleGoalTurnTx so they alert once.
+// ends without spawning a retry. Goals leave alerting to settleGoalTurnTx so they alert once, and a
+// reflection's failure is told to nobody.
 func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, providerErr bool, now time.Time) (*pending, error) {
+	if t.Kind == KindReflect {
+		return nil, nil
+	}
 	var p *pending
 	var err error
 	if t.Kind == KindComms {

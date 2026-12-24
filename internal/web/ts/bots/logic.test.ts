@@ -173,4 +173,10 @@ describe("logic", () => {
     has(botPatch(form({ legacyPrompt: false })), { legacyPrompt: false });
     expect("legacyPrompt" in botPatch(form())).toBe(false);
   });
+
+  test("botPatch changes reflection only when the form has it, and a new bot keeps the defaults", () => {
+    has(botPatch(form({ reflectEnabled: false, reflectEveryHours: "48" })), { reflectEnabled: false, reflectEveryHours: 48 });
+    has(botPatch(form({ reflectEnabled: true, reflectEveryHours: "" })), { reflectEnabled: true });
+    for (const body of [botPatch(form()), botPatch(form({ reflectEveryHours: "" })), botSpec(form({ reflectEnabled: false }))]) expect(Object.keys(body).filter((k) => k.startsWith("reflect"))).toEqual([]);
+  });
 });

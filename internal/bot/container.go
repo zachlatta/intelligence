@@ -143,7 +143,8 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 
 // FinishContainer ends the container turn host is running once its agent finished: errText fails
 // it; else answer, the agent's last message, is posted as the bot's reply unless the turn already
-// replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing), and it succeeds —
+// replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing) or is a reflection's, which
+// is only its summary, and it succeeds —
 // unless answer is a provider/API error, which fails the turn and retries it once.
 func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
 	errText = strings.TrimSpace(errText)
@@ -173,6 +174,14 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		}
 		if !needsAnswer(*t) || answer == "" {
 			return nil
+		}
+		if t.Kind == KindReflect {
+			outcome, err := keepReflectionTx(ctx, tx, *t, answer)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, outcome)
+			return err
 		}
 		quiet, err := keepsQuietTx(ctx, tx, *t, answer)
 		if err != nil {

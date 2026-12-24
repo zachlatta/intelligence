@@ -13,7 +13,8 @@ import (
 )
 
 // Lanes (README, Bots: Lanes). A bot's turns run one at a time in each lane, and lanes run side by
-// side: a thread's chat and goal turns are one lane, each routine's turns another (bot_turns.lane_id).
+// side: a thread's chat and goal turns are one lane, each routine's turns another, and the bot's
+// reflections one more (bot_turns.lane_id).
 // The main chat works in the bot's main folder on its host; every other lane has a folder of its
 // own, on a host that keeps them (hosts.bot_lanes). On an older host every turn works in the main
 // folder, so there they still run one at a time.
@@ -123,7 +124,7 @@ func hasPlaceBeside(t, b, n, statuses string) string {
 // topicWaits is the condition on a queued topic's turn t (of bot b, which runs places turns at once),
 // as of now, that keeps it queued: it runs in what the bot's own work leaves free. That work is every
 // turn that is no topic's, on either side of a bot with owner_main: none of it may be due (it goes first,
-// however long the topic waited), nor have the last place that is not chat's; for a bot that runs one turn
+// however long the topic waited; but a reflection, which goes last of all), nor have the last place that is not chat's; for a bot that runs one turn
 // at a time, none may be at work. And a bot answers one topic at a time. The other way round nothing waits: a
 // topic's turn has a folder of its own, and no check of the bot's own work counts it (blocksNextTurn's users).
 func topicWaits(places, now string) string {
@@ -142,7 +143,7 @@ func topicWaitsFor(places, now, held, statuses, due string) string {
 	return `(EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id AND (a.lane_id = t.lane_id
 				OR a.kind <> 'comms' AND ` + oneAtATimeSQL(places) + `) AND ` + held + `)
 		OR EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id AND a.kind = 'comms' AND a.status IN (` + statuses + `))
-		OR EXISTS (SELECT 1 FROM bot_turns q WHERE q.bot_id = t.bot_id AND q.kind <> 'comms' AND q.status = 'queued'
+		OR EXISTS (SELECT 1 FROM bot_turns q WHERE q.bot_id = t.bot_id AND q.kind NOT IN ('comms', 'reflect') AND q.status = 'queued'
 			AND (q.start_retry_at IS NULL OR q.start_retry_at <= ` + now + `) AND ` + due + `)
 		OR (SELECT count(*) FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.kind <> 'comms' AND a.status IN (` + statuses + `)) >= greatest(` + places + ` - 1, 1))`
 }
@@ -161,10 +162,10 @@ func oneAtATimeSQL(places string) string {
 }
 
 // turnRank is what a queued turn t of bot b goes before, lowest first: chat before goal rounds and
-// routines, and those before topics. With owner_main also the main chat before the rest, there the owner's words,
+// routines, those before topics, and a reflection last. With owner_main also the main chat before the rest, there the owner's words,
 // then what was sent as urgent (an answer to a post is), then other messages.
 func turnRank(t, b string) string {
-	return `CASE WHEN ` + t + `.kind = 'comms' THEN 5 WHEN ` + t + `.kind <> 'message' THEN 4 WHEN NOT ` + b + `.owner_main THEN 0 WHEN ` + ofMainChat(t) + ` THEN 0 WHEN ` + t + `.from_owner THEN 1
+	return `CASE WHEN ` + t + `.kind = 'reflect' THEN 6 WHEN ` + t + `.kind = 'comms' THEN 5 WHEN ` + t + `.kind <> 'message' THEN 4 WHEN NOT ` + b + `.owner_main THEN 0 WHEN ` + ofMainChat(t) + ` THEN 0 WHEN ` + t + `.from_owner THEN 1
 		WHEN ` + t + `.urgent THEN 2 ELSE 3 END`
 }
 
@@ -239,11 +240,11 @@ func hostKeepsLanes(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
 	return ok, err
 }
 
-// otherTurns is botID's turns at work beside turn.
+// otherTurns is botID's turns at work beside turn, but for a reflection: it is no one else's concern.
 func otherTurns(ctx context.Context, tx pgx.Tx, botID, turn string) ([]OtherTurn, error) {
 	rows, err := tx.Query(ctx, `SELECT t.kind, coalesce(g.title, r.name, th.title), th.is_default FROM bot_turns t JOIN bot_threads th ON th.id = t.thread_id
 			LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE t.bot_id = $1 AND t.id <> $2 AND t.status IN ('starting', 'running') ORDER BY t.created_at, t.id LIMIT 20`, botID, turn)
+		WHERE t.bot_id = $1 AND t.id <> $2 AND t.kind <> 'reflect' AND t.status IN ('starting', 'running') ORDER BY t.created_at, t.id LIMIT 20`, botID, turn)
 	if err != nil {
 		return nil, err
 	}

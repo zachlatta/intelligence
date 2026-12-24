@@ -1149,7 +1149,7 @@ function newRow(b: Bot): BotRosterRow {
 export function threadsQuery(botId: string, shown: string): string {
   return `SELECT th.id::text, th.title, th.is_default,
 (SELECT CASE WHEN bool_or(t.status IN ('starting', 'running')) THEN 'running' WHEN bool_or(t.status = 'queued') THEN 'queued' ELSE '' END
-  FROM bot_turns t WHERE t.thread_id = th.id AND t.status IN ('queued', 'starting', 'running')),
+  FROM bot_turns t WHERE t.thread_id = th.id AND t.kind <> 'reflect' AND t.status IN ('queued', 'starting', 'running')),
 coalesce((SELECT g.title FROM bot_goals g WHERE g.thread_id = th.id AND g.status IN ('active', 'auditing', 'needs_input') ORDER BY g.status = 'needs_input' DESC, g.updated_at DESC LIMIT 1), ''),
 EXISTS (SELECT 1 FROM bot_goals g WHERE g.thread_id = th.id AND g.status = 'needs_input'), th.is_background
 FROM bot_threads th WHERE th.bot_id = ${sqlLiteral(botId)}::uuid AND th.archived_at IS NULL AND (th.id::text = ${sqlLiteral(shown)} OR th.id IN (

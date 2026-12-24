@@ -235,7 +235,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: The owner's standing rules, below), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: The owner's standing rules, below), whether and how often it reflects by itself (`reflect_enabled`, `reflect_every_hours`, `last_reflected_at`: Bots, Reflection, below), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
@@ -2440,7 +2440,7 @@ To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`), use
 `bot_update` and `bot_delete` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
 role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
-repoUrl, notifyPolicy, quietHours, maxTurns, plus optional `files` upserts and `deleteFiles`).
+repoUrl, notifyPolicy, quietHours, maxTurns, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
 previously demoted primary bot (if it is still live and no other bot has since become primary),
@@ -5327,7 +5327,7 @@ character; content is UTF-8 of at most 256 KiB (413 past it). Every write is ato
 `bot_file_revisions` row; `expectSha256` (or `new`) refuses a write over someone else's change
 (409). Full-text search (`to_tsvector('english', path || ' ' || content)`, GIN-indexed) is always
 filtered to one bot. `origin_class` says where content came from: `owner` (a browser), `bot` (a
-chat turn), `routine` (a routine turn), `external_untrusted` (another agent, through an agent
+chat turn), `routine` (a routine turn), `reflect` (a reflection), `external_untrusted` (another agent, through an agent
 approval token) or `system` (a template). Creating a bot seeds `SOUL.md`, `AGENTS.md` and
 `MEMORY.md` from its template (`blank`, `chief-of-staff` or `monitor`); `files` in the request
 replace any of them.
@@ -5363,8 +5363,8 @@ threads of a bot that may run several at once run beside each other (Lanes, belo
 
 **Lanes** (`internal/bot/lanes.go`). A bot runs one turn at a time until its owner lets it run more
 (`bots.max_turns`, below). Then it chats while it works: its turns run one at a time in
-each lane, and lanes run at once. A thread's chat and goal turns are one lane, and each routine's
-turns are a lane of their own (`bot_turns.lane_id`), so neither a goal's long round in its own
+each lane, and lanes run at once. A thread's chat and goal turns are one lane, each routine's
+turns are a lane of their own (`bot_turns.lane_id`), and so are the bot's reflections, so neither a goal's long round in its own
 thread nor a routine holds up the main chat. The rules:
 
 - *One active turn per lane*: the unique index `bot_turns_one_active` on `(bot_id, lane_id)`. The
@@ -5525,6 +5525,47 @@ created by the owner, through an agent approval token or by a bot itself during 
 also update, pause, resume and delete its own routines). A routine whose turns (or gate) fail
 `maxConsecutiveFailures` times in a row pauses itself (`auto_paused`, with `status_reason`) and
 sends one `bot_routine_paused` notice; setting its status back to `active` resumes it.
+
+**Reflection** (`internal/bot/reflect.go`). A bot learns from use by itself: now and then a silent
+background turn (`bot_turns.kind` `reflect`) goes over what its owner said to it and what failed since the
+last one, and folds that into its files and skills. Nothing has to be set up.
+
+- *When.* At most once every `reflect_every_hours` (1 to 168; 24), counted from when the last one that
+  succeeded began (`bots.last_reflected_at`; a bot that never did, once it is an hour old), and only when
+  there is something new: a message of the owner's, a turn that failed, or three turns that succeeded
+  (`dueReflectionsSQL`). That check is one query: an idle bot costs no turn, no model call and no write.
+  One that failed is tried again 6 hours later, not at once and not on another model; a canceled one
+  waits for the next time.
+- *How.* It runs in a lane of its own, in a new session that nothing continues, on the bot's background
+  model, after everything else the bot has queued, topics in Channels included. A bot with `max_turns` over 1 chats on meanwhile; one that runs
+  one turn at a time runs the reflection as that one, so a message sent then waits for it to end.
+- *What it is told* (`ReflectDigest`), in a prompt of a fixed size at most: the owner's messages and
+  the bot's replies to them (the newest 16,000 characters), what failed and why, gates included, and the
+  sizes of its files, those too large marked (a `SKILL.md` over 16 KiB, `MEMORY.md` over 8 KiB).
+  What every agent should know goes to the matching PDW shared skill, with provenance, and leaves a
+  one-line pointer; its own procedures to its own skills; the owner's corrections to `AGENTS.md` or
+  `USER.md`, with what contradicts them deleted; dated notes out of `MEMORY.md`. Its edits come back and are
+  merged as any turn's are (Settling, below), with `origin_class` `reflect`.
+- *Silence.* The server keeps it, whatever the agent does. Its last words are the turn's `summary`, never a
+  message; it raises no unread count, notice or alert, also when it fails or cannot start; and `reply`,
+  `notify`, `delegate`, `advise`, every change to a routine or goal, use of the bot's agent session, and a post, reaction or decision in
+  Channels (it may read there) from it are refused (403, `outwardTurn`). No chat or topic shows it.
+- *Settings.* **Learn in the background** and **At most every** in the bot's Settings, with how the last one
+  went and **Reflect now**; `PUT /api/bots/{id} {"reflectEnabled": false, "reflectEveryHours": 48}`,
+  `intelligence bot update <bot> --reflect=true|false --reflect-every <hours>`, or a proposal. It is on for a
+  new bot, and off for each bot made before it came, until its owner turns it on. Turning it off cancels one
+  that waits. `POST /api/bots/{id}/reflect` and `intelligence bot reflect <bot>` have it reflect now, whether or
+  not it is due or on. `bot_status` has the settings, `last_reflected_at`, and the newest one's
+  `last_reflect_status`, `last_reflect_summary` (what it changed, or why it failed) and `last_reflect_at`.
+- *Going back to an older server.* It works on this schema, making and editing bots included, and starts
+  no reflection, but it would take one that is queued or at work for a heartbeat and post its answer. So first
+  run, as the database's owner:
+
+  ```sql
+  UPDATE bots SET reflect_enabled = false WHERE reflect_enabled;
+  UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', finished_at = now()
+  WHERE kind = 'reflect' AND status IN ('queued', 'starting', 'running');
+  ```
 
 **Goals** (`bot_goals`, `bot_goal_events`; `internal/bot/goals.go`, `goals_engine.go`) give any bot
 autonomous multi-round follow-through orchestrated by the server across V1 Paseo hosts, V2
@@ -5804,7 +5845,7 @@ turn settling asks for the next as soon as it is due:
   workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,
   symlinked or binary file) that differ from the checksums it started with (`base_files`); they
-  are written to `bot_files` as the turn (`origin_class` `bot` or `routine`, with revisions), and a
+  are written to `bot_files` as the turn (`origin_class` `bot`, `routine` or `reflect`, with revisions), and a
   file deleted there is deleted. A file another turn or the owner saved meanwhile is merged
   against the turn's starting copy (`internal/bot/merge.go`): a daily note keeps the lines of both,
   JSON is merged by key and stays valid, any other text is merged by line. What cannot be merged (the
@@ -5898,14 +5939,15 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   role, status, notify policy), `PUT`/`DELETE /api/bots/{id}/files` (including on
   primary bots) and `PUT`/`DELETE /api/bots/{id}/routines/{rid}`; with `bot_delete`,
   `DELETE /api/bots/{id}`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
-  `.../routines/{rid}/run`, `.../routines/{rid}/test-gate`, `.../turns/{tid}/cancel` and `.../turns/{tid}/retry`. Every bot action needs a token with scope
+  `.../routines/{rid}/run`, `.../routines/{rid}/test-gate`, `.../turns/{tid}/cancel` and `.../turns/{tid}/retry`; with `input` or `bot_edit`, `POST
+  /api/bots/{id}/reflect`. Every bot action needs a token with scope
   `all`: a token scoped to a repository, a workflow, selected workflows or a run is refused (403),
   so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary
   bot, and cannot change the files or add routines of the primary bot (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
   `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
-  `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`,
+  `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`, `bot_reflect`,
   `bot_gate_test` or `bot_gate_test_command`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - Any agent (through MCP `propose_mutation` or host-key `POST /api/workflow-proposals` /
@@ -5925,8 +5967,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `reflectEnabled` and `reflectEveryHours`: Reflection, above) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
 | `PUT /api/bots/owner-rules` `{"content", "expectSha256"?}` | owner only | 200 the rules saved, with a revision; 409 when they are not the ones `expectSha256` names (`new`: never set), 413 past 16 KiB, 403 for any agent token or host key |
@@ -5940,6 +5982,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/test-gate` `{"gateCommand"}` | owner, token `create` or `bot_edit` | 200 the gate test of a command not yet saved |
 | `POST /api/bots/{id}/read` `{"lastReadMessageId"?}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to `lastReadMessageId` (clamped to its newest message, or its newest message when omitted/0; `bot_reads`, never moving back). With `owner_main`, one outside the main chat marks nothing read |
 | `POST /api/bots/{id}/posts/{post}/dismiss` `{}` | owner | 204: the owner will not answer this post in the main chat, so the bot's next decision is posted; 409 once it was answered or withdrawn |
+| `POST /api/bots/{id}/reflect` `{}` | owner, token `input` or `bot_edit` | 201 `{"turnId", "queued": true}`: the bot reflects now (Reflection, above); 200 with `queued` false and the turn that waits or runs already; 409 while the bot is paused |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
@@ -6268,7 +6311,7 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   gains it with its switch and loses it again with it.
 - *Never in the way of the bot's own work.* A topic's turn is a lane of its own (`lane_id` is the
   topic's id), in a folder or container of its own, and hangs on a hidden thread
-  (`bot_threads.topic_id`). It starts after everything else that is due, and only when it leaves the
+  (`bot_threads.topic_id`). It starts after everything else that is due (but a reflection), and only when it leaves the
   bot's chat and routines the place they would have without it; it counts for none of `max_turns`,
   and the bot's own turns never wait for it, one at a time or not. A bot runs one topic turn at a time. A
   host whose client is older than lanes cannot give it a folder, so its bots' topic turns wait there.

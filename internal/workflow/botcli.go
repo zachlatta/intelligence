@@ -42,7 +42,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model] [--bg-prefer-model]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--reflect=true|false] [--reflect-every <hours>]   (needs create; primary also needs bot_edit)
       A model group (its token, name or id: read model_groups) gives each new session the group's best
       eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
@@ -52,13 +52,18 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]   (needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
+      [--reflect=true|false] [--reflect-every <hours>]                                 (needs bot_edit)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. The default is 1, one turn at a time; 0 goes back to it.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
+      --reflect has it go over its recent chats and failures by itself, in the background, and tidy its own
+      memory and skills: at most once every --reflect-every hours (1 to 168; 24), and only after it was used.
+      It posts and notifies nothing. New bots do; --reflect=false stops it.
   intelligence bot delete <bot>                                                        (needs bot_delete)
+  intelligence bot reflect <bot>      have it reflect now, also with --reflect=false       (needs input or bot_edit)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
       asks for none. --urgent goes before the bot's other background work.
@@ -195,7 +200,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, delete, propose, message, owner-rules, file, routine, reply, quiet, notify, done, fail, session or runs"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, reflect, message, owner-rules, file, routine, reply, quiet, notify, done, fail, session or runs"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -237,15 +242,19 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	about, asked, passOn := str("about"), fs.Int64("asked", 0, ""), str("pass-on")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
-	setBools := func(to map[string]any, visited map[string]bool) {
+	reflects, reflectEvery := fs.Bool("reflect", false, ""), fs.Int("reflect-every", 0, "")
+	setGiven := func(to map[string]any, visited map[string]bool) {
 		for flagName, f := range map[string]struct {
 			key string
 			val *bool
 		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel},
-			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt}} {
+			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt}, "reflect": {"reflectEnabled", reflects}} {
 			if visited[flagName] {
 				to[f.key] = *f.val
 			}
+		}
+		if visited["reflect-every"] {
+			to["reflectEveryHours"] = *reflectEvery
 		}
 	}
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
@@ -336,7 +345,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		spec := map[string]any{"slug": *slug, "name": *name, "emoji": *emoji, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
 			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
-		setBools(spec, visited)
+		setGiven(spec, visited)
 		return spec
 	}
 	buildUpdatePatch := func() map[string]any {
@@ -355,7 +364,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				patch[pair.key] = pair.val
 			}
 		}
-		setBools(patch, visited)
+		setGiven(patch, visited)
 		if visited["max-turns"] {
 			patch["maxTurns"] = *maxTurns
 		}
@@ -416,6 +425,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(err)
 		}
 		return withToken(http.MethodDelete, "/api/bots/"+ref, nil)
+	case "reflect":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		return withToken(http.MethodPost, "/api/bots/"+ref+"/reflect", map[string]any{})
 	case "owner-rules":
 		switch sub {
 		case "get":

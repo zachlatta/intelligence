@@ -441,7 +441,7 @@ func (s *Store) HostRoutines(ctx context.Context, account int64, host, turnID st
 // HostCreateRoutine adds a routine to the bot whose turn host is running; it starts active at once.
 func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turnID string, spec RoutineSpec) (Routine, error) {
 	var out Routine
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		if _, err := loadBot(ctx, tx, account, t.BotID, true); err != nil {
 			return err
 		}
@@ -475,7 +475,7 @@ func mayPostToMain(spec RoutineSpec) error {
 // HostUpdateRoutine changes or pauses/resumes one routine of the bot whose turn host is running.
 func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turnID, id string, spec RoutineSpec) (Routine, error) {
 	var out Routine
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		if err := mayPostToMain(spec); err != nil {
 			return err
 		}
@@ -497,7 +497,7 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 
 // HostDeleteRoutine deletes one routine of the bot whose turn host is running.
 func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turnID, id string) error {
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		r, err := lockRoutine(ctx, tx, account, t.BotID, id)
 		if err != nil {
 			return err

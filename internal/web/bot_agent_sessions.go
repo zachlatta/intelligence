@@ -35,9 +35,10 @@ type botSessionRequest struct {
 	workflow.AgentTokenRequest
 }
 
-// sessionTurn is the turn host runs ({id}) and its bot, or false once it has answered.
+// sessionTurn is the turn host runs ({id}) and its bot, or false once it has answered. A reflection has
+// no use of its bot's session.
 func (a *app) sessionTurn(w http.ResponseWriter, r *http.Request, account int64, host string) (bot.Turn, bot.Bot, bool) {
-	turn, err := a.bots.HostTurn(r.Context(), account, host, r.PathValue("id"))
+	turn, err := a.bots.OutwardTurn(r.Context(), account, host, r.PathValue("id"))
 	if err != nil {
 		botAnswer(w, err)
 		return bot.Turn{}, bot.Bot{}, false

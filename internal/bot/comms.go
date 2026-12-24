@@ -554,7 +554,7 @@ func (s *Store) PostTopic(ctx context.Context, account int64, actor Actor, p Com
 // HostPostTopic posts p as the bot whose turn host is running.
 func (s *Store) HostPostTopic(ctx context.Context, account int64, host, turnID string, p CommsPost) (CommsPosted, error) {
 	var out CommsPosted
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		b, err := commsBot(ctx, tx, account, t.BotID)
 		if err != nil {
 			return err
@@ -1027,7 +1027,7 @@ func (s *Store) ResolveTopic(ctx context.Context, account int64, id, decision st
 // HostResolveTopic is ResolveTopic for the bot whose turn host is running.
 func (s *Store) HostResolveTopic(ctx context.Context, account int64, host, turnID, id, decision string) (Topic, error) {
 	var out Topic
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		b, err := commsBot(ctx, tx, account, t.BotID)
 		if err != nil {
 			return err
@@ -1119,7 +1119,7 @@ func (s *Store) React(ctx context.Context, account, message int64, emoji string,
 
 // HostReact is React for the bot whose turn host is running.
 func (s *Store) HostReact(ctx context.Context, account int64, host, turnID string, message int64, emoji string, remove bool) error {
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		b, err := commsBot(ctx, tx, account, t.BotID)
 		if err != nil {
 			return err

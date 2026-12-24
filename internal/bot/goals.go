@@ -886,7 +886,7 @@ func (s *Store) HostGetGoal(ctx context.Context, account int64, host, turnID, id
 // HostCreateGoal lets a bot self-create a tracked goal during its turn.
 func (s *Store) HostCreateGoal(ctx context.Context, account int64, host, turnID string, in CreateGoalInput) (Goal, error) {
 	var out Goal
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		b, err := loadBot(ctx, tx, account, t.BotID, true)
 		if err != nil {
 			return err
@@ -913,7 +913,7 @@ func (s *Store) HostCreateGoal(ctx context.Context, account int64, host, turnID 
 // HostUpdateGoal updates a goal of the bot whose turn host is running.
 func (s *Store) HostUpdateGoal(ctx context.Context, account int64, host, turnID, idOrPrefix string, in UpdateGoalInput) (Goal, error) {
 	var out Goal
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		out, err = updateGoalTx(ctx, tx, account, t.BotID, idOrPrefix, in, now)
 		return err
@@ -925,7 +925,7 @@ func (s *Store) HostUpdateGoal(ctx context.Context, account int64, host, turnID,
 func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
 	var out Goal
 	var p *pending
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		if out, err = pauseGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now); err != nil {
 			return err
@@ -942,7 +942,7 @@ func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, 
 // HostResumeGoal resumes a goal of the bot whose turn host is running.
 func (s *Store) HostResumeGoal(ctx context.Context, account int64, host, turnID, idOrPrefix string, preempt bool) (Goal, error) {
 	var out Goal
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		out, err = resumeGoalTx(ctx, tx, account, t.BotID, idOrPrefix, preempt, "turn:"+t.ID, now)
 		return err
@@ -954,7 +954,7 @@ func (s *Store) HostResumeGoal(ctx context.Context, account int64, host, turnID,
 func (s *Store) HostCancelGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
 	var out Goal
 	var p *pending
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		if out, err = cancelGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now); err != nil {
 			return err
@@ -991,7 +991,7 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		madeProgress = *in.MadeProgress
 	}
 	var out Goal
-	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var g Goal
 		var gerr error
 		switch {

@@ -73,9 +73,11 @@ func newFixture(t *testing.T) *fixture {
 
 var owner = Owner("ann")
 
+// spec is a bot that does not reflect by itself: the tests of what else it does move the clock by hours
+// (reflect_test.go has those of reflection).
 func spec(slug string) Spec {
 	return Spec{Slug: slug, Name: "Chief", Role: "Keeps the week on track.", Provider: "claude", Model: "claude-opus-5-5",
-		Thinking: "high", BGProvider: "claude", BGModel: "claude-haiku-5-5"}
+		Thinking: "high", BGProvider: "claude", BGModel: "claude-haiku-5-5", ReflectEnabled: boolPtr(false)}
 }
 
 func (f *fixture) bot(account int64, slug string) Bot {

@@ -18,7 +18,8 @@ import (
 //
 // The owner's browser session makes every change. An agent with an agent approval token makes
 // and seeds bots, writes their files and adds routines with the token's create action, and talks
-// to them, runs their routines and cancels their turns with launch or input; every use is in
+// to them, runs their routines and cancels their turns with launch or input, and has them reflect
+// with input or bot_edit; every use is in
 // agent_approval_token_uses. A turn's host acts for the turn it runs, and only for its own bot:
 // the server finds the bot from the turn and never takes one from the caller. Its file reads
 // (/api/bot-turns/{id}/files) are the one bot read that is not SQL, by design: the turn's runtime
@@ -41,6 +42,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/bots/{id}/routines/{rid}", a.botCaller(bot.ActionBotRoutineUpdate, a.updateBotRoutine))
 	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.botCaller(bot.ActionBotRoutineDelete, a.deleteBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
+	mux.HandleFunc("POST /api/bots/{id}/reflect", a.botCaller(bot.ActionBotReflect, a.reflectBot))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/retry", a.botCaller(bot.ActionBotTurnRetry, a.retryBotTurn))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/dismiss", a.write(a.botOwner(a.dismissBotTurn)))
@@ -110,6 +112,12 @@ type botOwnerRulesRequest struct {
 // botRunResponse is POST /api/bots/{id}/routines/{rid}/run's answer.
 type botRunResponse struct {
 	TurnID string `json:"turnId"`
+}
+
+// botReflectResponse is POST /api/bots/{id}/reflect's answer: queued is false when the turn was under way.
+type botReflectResponse struct {
+	TurnID string `json:"turnId"`
+	Queued bool   `json:"queued"`
 }
 
 // botGateTestRequest is POST /api/bots/{id}/test-gate: the gate command to test (a gate being
@@ -520,6 +528,28 @@ func (a *app) runBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
 		}
 		a.botEngine.Kick()
 		botJSON(w, http.StatusCreated, botRunResponse{TurnID: turn})
+	}
+}
+
+// reflectBot: POST /api/bots/{id}/reflect {}: 201 {"turnId", "queued": true}, or 200 with the reflection that
+// waits or runs already. 409 while the bot is paused.
+func (a *app) reflectBot(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		turn, queued, err := a.bots.Reflect(r.Context(), account, actor, r.PathValue("id"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		a.botEngine.Kick()
+		code := http.StatusOK
+		if queued {
+			code = http.StatusCreated
+		}
+		botJSON(w, code, botReflectResponse{TurnID: turn, Queued: queued})
 	}
 }
 

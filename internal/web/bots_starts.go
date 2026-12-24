@@ -34,14 +34,15 @@ type botStreamStarts struct {
 	Starts []botStreamStart `json:"starts"`
 }
 
-// readBotStarts is the thread's turns whose start failed and that have not run since. Of a
+// readBotStarts is the thread's turns whose start failed and that have not run since, but for a
+// reflection, which no chat shows. Of a
 // recurring routine's, only its newest turn counts: its next slot has passed any other by. A goal's
 // round given up on counts while it holds a message (its next round takes them).
 func readBotStarts(ctx context.Context, v viewer, thread string) ([]botStreamStart, error) {
 	rows, err := v.pool.Query(ctx, `SELECT t.id::text, t.kind, coalesce(r.name, ''), t.status <> 'failed', t.start_retry_at, t.error, t.start_uncertain,
 			t.status = 'failed' AND (t.kind = 'message' OR t.kind <> 'goal' AND r.id IS NOT NULL), t.created_at
 		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE t.thread_id = $1 AND (t.start_failures > 0 OR t.start_delayed_since IS NOT NULL) AND (t.status IN ('queued', 'starting') OR t.status = 'failed' AND t.start_failed)
+		WHERE t.thread_id = $1 AND t.kind <> 'reflect' AND (t.start_failures > 0 OR t.start_delayed_since IS NOT NULL) AND (t.status IN ('queued', 'starting') OR t.status = 'failed' AND t.start_failed)
 		  AND (t.routine_id IS NULL OR r.run_at IS NOT NULL OR NOT EXISTS (
 			SELECT 1 FROM bot_turns n WHERE n.routine_id = t.routine_id AND n.created_at > t.created_at))
 		  AND (t.kind <> 'goal' OR t.status <> 'failed' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
