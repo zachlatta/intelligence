@@ -3,6 +3,7 @@
 
 import { clearOfflineData } from "../lib/offline_clear";
 import type {
+  BotChatOpeningReport,
   MarkWhatsNewSeenRequest,
   PageErrorReport,
   PageLoadReport,
@@ -162,6 +163,13 @@ export async function markWhatsNewSeen(ids: string[]): Promise<void> {
 
 export async function reportPageLoad(report: PageLoadReport): Promise<void> {
   await fetchJSON<void, PageLoadReport>("POST", "/api/page-loads", report, {
+    keepalive: true,
+    credentials: "same-origin",
+  });
+}
+
+export async function reportBotChatOpening(report: BotChatOpeningReport): Promise<void> {
+  await fetchJSON<void, BotChatOpeningReport>("POST", "/api/bot-chat-openings", report, {
     keepalive: true,
     credentials: "same-origin",
   });

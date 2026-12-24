@@ -6,6 +6,7 @@ import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
 import { Unarchive } from "./archive";
 import { botPatch, botSpec, slugify, type BotFormValues } from "../bots/logic";
+import { tapTime } from "./openings";
 import { cx, Dialog, IconButton, useApp, useEngine } from "./ui";
 import { GROUPS_QUERY, HOSTS_QUERY, MODELS_QUERY, refresh, settingsQuery, useQuery } from "./workspace_data";
 
@@ -130,11 +131,12 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
   const create = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (!form.current || busy) return;
+    const tapped = tapTime();
     setBusy(true);
     setProblem("");
     try {
       const b = await fetchJSON<Bot, BotSpec>("POST", "/api/bots", botSpec(formValues(form.current, preset?.template), browserTz()), { redirectOnUnauthorized: true });
-      await engine.created(b);
+      await engine.created(b, tapped);
     } catch (err) {
       setProblem(err instanceof Error ? err.message : String(err));
       setBusy(false);

@@ -631,6 +631,48 @@ describe("in a page", () => {
     expect(engine.store.get().jump).toBe(null); // it goes with the chat
   });
 
+  // An old part of the chat, opened by a link to message 4, with a live card in it that someone types in.
+  // leave is how they go to the newest messages; the chat then has the card still.
+  for (const copy of [true, false]) {
+    for (const [how, leave] of [
+      ["Latest", (el) => el.querySelector<HTMLButtonElement>("[data-to-end]")?.click()],
+      ["a message sent", () => void engine.send("chief", TH, "Sent from there", [])],
+      ["a message the card sends", (_, say) => say({ jsonrpc: "2.0", id: 1, method: "ui/message", params: { text: "Sent from the card" } })],
+    ] as [string, (el: HTMLElement, say: (data: unknown) => void) => void][]) {
+      test(`a card someone types in keeps its frame on leaving an old part of the chat by ${how}, ${copy ? "with" : "without"} a saved copy`, async () => {
+        const asks = (over: Record<string, unknown> = {}): BotStreamMessage => msg(5, { turnId: "t-old", cards: [card("c", { status: "asks", ...over })] });
+        // the copy is from before the card came
+        if (copy) save(thread([], { messages: [msg(4), msg(5, { turnId: "t-old" }), msg(6), msg(7)] }));
+        begin("/bots/chief?message=4");
+        come(last(), [7, 8].map((id) => msg(id)));
+        last().emit("history", { firstId: 1, lastId: 8, unreadId: 0 });
+        for (const m of [msg(3), msg(4), asks(), msg(6)]) last().emit("message", m);
+        last().emit("ready", state());
+        await settle();
+        expect([ids(), shown().windowed]).toEqual([[3, 4, 5, 6], true]);
+        const el = draw();
+        const live = frame(el, "c");
+        expect(usable(live)).toBe(true);
+        const told: { method?: string }[] = [];
+        const w = { postMessage: (m: { method?: string }) => void told.push(m) };
+        Object.defineProperty(live, "contentWindow", { value: w });
+        const say = (data: unknown): void => void window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: location.origin, data }));
+        say({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+        const results = (): number => told.filter((m) => m.method === "ui/notifications/tool-result").length;
+
+        flushSync(() => leave(el, say));
+        expect(shown().updating).toBe(copy ? true : undefined);
+        expect([frame(el, "c") === live, live.isConnected, usable(live), results()]).toEqual([true, true, !copy, 1]); // held while the copy shows, as every card in one
+        flushSync(() => come(last(), [msg(4), asks(), msg(6), msg(7), msg(8)]));
+        expect([ids(), shown().windowed, shown().updating]).toEqual([[4, 5, 6, 7, 8], false, undefined]);
+        expect([frame(el, "c") === live, usable(live), results()]).toEqual([true, true, 1]);
+        // and it still hears what changes
+        flushSync(() => last().emit("cards", { messageId: 5, cards: [card("c", { status: "answered" })] }));
+        expect([frame(el, "c") === live, results()]).toEqual([true, 2]);
+      });
+    }
+  }
+
   const post = (id: string, over: Partial<BotStreamPost> = {}): BotStreamPost => ({ id, messageId: 0, reason: "decision", status: "posted", title: id, about: [{ id: 1, threadId: "th-back", text: "Where" }], ...over });
 
   test("what waits for a decision in a saved copy cannot be answered or dismissed there; the live chat says what still can", async () => {

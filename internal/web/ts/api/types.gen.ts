@@ -33,6 +33,15 @@ export interface MarkWhatsNewSeenRequest {
   ids: string[];
 }
 
+export interface BotChatOpeningReport {
+  opened: string;
+  source: string;
+  outcome: string;
+  shownMs?: number | null;
+  readyMs?: number | null;
+  endedMs?: number | null;
+}
+
 export interface PageErrorReport {
   message: string;
   component: string;

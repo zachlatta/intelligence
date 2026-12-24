@@ -1,6 +1,6 @@
-// Package timing records how long the server takes to answer each HTTP request (http_requests)
-// and how long each page takes to load in the browser (page_loads), and prunes both after
-// Retention.
+// Package timing records how long the server takes to answer each HTTP request (http_requests),
+// and how long each page takes to load (page_loads) and each bot's chat to open
+// (bot_chat_openings) in the browser, and prunes them after Retention.
 //
 // Requests are recorded without slowing them: Request queues a row without blocking, dropping it
 // (and counting it, Dropped) when the queue is full, and Run writes the queue in batches.
@@ -161,8 +161,9 @@ func Prune(ctx context.Context, db *pgxpool.Pool, now time.Time) (int64, error) 
 	var n int64
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) (err error) {
 		n, err = audit.PruneTx(ctx, tx, "server_cleanup.prune_request_timings", map[string]any{"older_than": before.UTC()}, map[string]string{
-			"http_requests": `DELETE FROM http_requests WHERE at < $1 RETURNING account_id`,
-			"page_loads":    `DELETE FROM page_loads WHERE at < $1 RETURNING account_id`,
+			"http_requests":     `DELETE FROM http_requests WHERE at < $1 RETURNING account_id`,
+			"page_loads":        `DELETE FROM page_loads WHERE at < $1 RETURNING account_id`,
+			"bot_chat_openings": `DELETE FROM bot_chat_openings WHERE at < $1 RETURNING account_id`,
 		}, before)
 		return err
 	})
