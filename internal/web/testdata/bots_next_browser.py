@@ -2522,7 +2522,7 @@ def needs(browser):
         check(sql(f"SELECT status FROM workflow_runs WHERE id = '{run}'") != [["waiting"]], "the run was not answered")
 
         # what a row cannot show in full opens in place, and is decided from there: two taps
-        expect(need(big).locator("[data-asker]")).to_have_text("Scout")
+        expect(need(big).locator("[data-asker]")).to_have_text("Scout (claimed)")
         for i, yes, words, facts in [(narrow, "Approve", reason, {"Asks": f"May I answer asks for Paint the shed {n}, for 2 hours?"}),
                                      (big, "Start this run", prompt, {"What": f"Print the big garden signs {n}", "Workflow": "Task from Intelligence", "Computer": "host-1"})]:
             row = need(i)
