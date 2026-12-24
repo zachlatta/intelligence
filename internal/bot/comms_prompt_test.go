@@ -75,11 +75,19 @@ var promptsBeforeChannels = map[string]string{
 }
 
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the
-// prompt it got before Channels, and its sessions carry on (the same rules hash).
+// prompt it got before Channels, but for ackPrompt, and its sessions carry on (the same rules hash).
 func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 	t.Parallel()
 	for name, in := range promptCases() {
 		system, turn := BuildPrompt(in)
+		asked := 0 // later than those: only an owner's message, and no bot with LegacyPrompt, is told of acks
+		if len(in.Messages) > 0 && !in.Bot.LegacyPrompt {
+			asked = 1
+		}
+		if n := strings.Count(turn, ackPrompt); n != asked {
+			t.Errorf("%s: told of acks %d times, want %d", name, n, asked)
+		}
+		turn = strings.Replace(turn, ackPrompt, "", 1)
 		sum := sha256.Sum256([]byte(system + "\x00" + turn + "\x00" + SharedRulesHash(in.Bot)))
 		if got := hex.EncodeToString(sum[:]); got != promptsBeforeChannels[name] {
 			t.Errorf("%s: %q: %q,", name, name, got)

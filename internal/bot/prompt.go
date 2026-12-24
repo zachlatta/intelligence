@@ -464,7 +464,7 @@ approved (yours alone, across turns); never ask for create.
 				"- If their request implies a recurring check, set up (or propose, if scope/cadence needs confirmation) the right routine using a lightweight `--gate` command when possible.\n")
 		}
 		if !bt.LegacyPrompt && hasOwnerMessage(in.Messages) {
-			t.WriteString("\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s).\n")
+			t.WriteString(ackPrompt)
 		}
 		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.\n")
 	default:
@@ -552,6 +552,9 @@ func (in PromptInput) retryNote() string {
 	b.WriteString("The earlier try may have already taken actions before it failed. Check your thread history, files, and external state before taking any external or real-world action so you do not duplicate work.\n")
 	return b.String()
 }
+
+// ackPrompt is told on a turn with a message of the owner's, but to a bot with LegacyPrompt.
+const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s).\n"
 
 // hasOwnerMessage: one of msgs is the owner's, or a copy of theirs.
 func hasOwnerMessage(msgs []Message) bool {
