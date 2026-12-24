@@ -126,6 +126,23 @@ type pdwChain struct {
 	broker *secretbroker.Broker
 	admin  *secretbroker.Admin
 	sock   string
+	older  *atomic.Bool // the broker answers admissions as one that predates standing full access
+}
+
+// brokerRequests is the server's client of the chain's broker.
+type brokerRequests struct {
+	*secretbroker.Client
+	older *atomic.Bool
+}
+
+func (c brokerRequests) Evaluate(ctx context.Context, account int64, o secretbroker.Owner, reqs []secretbroker.Requested) ([]secretbroker.Decision, error) {
+	ds, err := c.Client.Evaluate(ctx, account, o, reqs)
+	for i := range ds {
+		if c.older.Load() {
+			ds[i].DefaultAccess = ""
+		}
+	}
+	return ds, err
 }
 
 // newPDWRig is a V2 rig whose containers' gateway is a real gateway in front of a real secret
@@ -154,13 +171,14 @@ func newPDWRigWith(t *testing.T, host func(*runner.HostConfig), github *secretbr
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "b.sock")
+	older := &atomic.Bool{}
 	g := newV2RigWith(t, func(c *runner.HostConfig, _ string) {
 		c.GatewayURL = gw.URL
 		if host != nil {
 			host(c)
 		}
 	}, func(c *Config) {
-		c.SecretRequests = secretbroker.NewClient(sock)
+		c.SecretRequests = brokerRequests{secretbroker.NewClient(sock), older}
 		if github != nil {
 			c.GitCredentials = secretbroker.NewClient(sock)
 		}
@@ -177,7 +195,7 @@ func newPDWRigWith(t *testing.T, host func(*runner.HostConfig), github *secretbr
 	g.eng.mu.Lock()
 	g.eng.gateway = true
 	g.eng.mu.Unlock()
-	ch := &pdwChain{pdw: newFakePDWUpstream(t), admin: &secretbroker.Admin{DB: g.d.Owner}, sock: sock}
+	ch := &pdwChain{pdw: newFakePDWUpstream(t), admin: &secretbroker.Admin{DB: g.d.Owner}, sock: sock, older: older}
 	ch.broker = &secretbroker.Broker{DB: dbtest.SecretBroker(t, g.d), Box: box, GitHub: github,
 		PDW: secretbroker.NewPDWEngine(secretbroker.PDWConfig{URL: ch.pdw.srv.URL})}
 	ln, err := secretbroker.Listen(sock)

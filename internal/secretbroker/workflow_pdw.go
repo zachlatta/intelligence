@@ -87,8 +87,10 @@ type WorkflowPDWAccess struct {
 	// GrantSupersededAt: the workflow's own grant was moved to standing read then, and decides only
 	// for its runs created before.
 	GrantSupersededAt *time.Time `json:"grant_superseded_at"`
-	// StandingRead: the account has standing read-only PDW for its V2 workflows on.
+	// StandingRead: the account has standing PDW for its V2 workflows on; StandingFull: saved as full
+	// access (EffectiveAccess is write through it only while a broker that enforces it reports).
 	StandingRead bool `json:"standing_read"`
+	StandingFull bool `json:"standing_full"`
 }
 
 // WorkflowPDW reads the account's workflow wf's PDW access (workflow_pdw_access).

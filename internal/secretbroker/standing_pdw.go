@@ -26,6 +26,11 @@ import (
 // grants to it in the same decision (they are superseded: they decide only for runs created
 // before). The decision names the review it was made on (review_token): any change since is
 // refused as stale. Revoking it restores the grants it superseded.
+//
+// The owner may then raise it to full access, the same as a V1 run's agents have on PDW's tools
+// API, with a second decision (full_access_at on the same grant, whose access stays read, so a
+// broker that predates it gives read). It covers the runs created from then on whose workflow names
+// no pdw or write, and never lifts an approval, a stricter grant or a workflow that names read.
 
 var (
 	// ErrStale: the account's PDW grants or policy changed since the owner reviewed them.
@@ -101,11 +106,21 @@ type StandingPDWRead struct {
 	BrokerSeenAt           *time.Time `json:"broker_seen_at"`
 	BrokerEnforcesStanding bool       `json:"broker_enforces_standing"`
 	RepoWriteGrants        int        `json:"repo_write_grants"`
+	// Standing full access (pdw_standing_full): FullState is on or off, FullReviewToken what turning
+	// it on must name, ReadWorkflows the V2 workflows that name read themselves and keep it.
+	FullState          string     `json:"full_state"`
+	FullAccessAt       *time.Time `json:"full_access_at"`
+	FullAccessBy       string     `json:"full_access_by"`
+	BrokerEnforcesFull bool       `json:"broker_enforces_full"`
+	FullReviewToken    string     `json:"full_review_token"`
+	ReadWorkflows      []string   `json:"read_workflows"`
 }
 
 // StandingPDWReadChoice is the owner's decision: confirmed, on the review named, moving the
-// selected workflow grants (Transition, by id) to standing read.
+// selected workflow grants (Transition, by id) to standing read. Access is "read" (or empty), or
+// "full" to raise standing read, on already, to full access (EnableStandingFullPDW).
 type StandingPDWReadChoice struct {
+	Access      string   `json:"access"`
 	Confirm     bool     `json:"confirm"`
 	ReviewToken string   `json:"review_token"`
 	Transition  []string `json:"transition_grant_ids"`
@@ -114,7 +129,7 @@ type StandingPDWReadChoice struct {
 func standingRead(ctx context.Context, q querier, account int64) (StandingPDWRead, error) {
 	var out StandingPDWRead
 	var raw []byte
-	err := q.QueryRow(ctx, `SELECT to_jsonb(x) FROM pdw_standing_read x WHERE account_id = $1`, account).Scan(&raw)
+	err := q.QueryRow(ctx, `SELECT to_jsonb(x) || to_jsonb(f) FROM pdw_standing_read x JOIN pdw_standing_full f USING (account_id) WHERE account_id = $1`, account).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, ErrSetupNeeded
 	}
@@ -176,6 +191,8 @@ func (a *Admin) EnableStandingPDWRead(ctx context.Context, account int64, by str
 	switch {
 	case by == "":
 		return StandingPDWRead{}, ErrBadRequest
+	case c.Access != "" && c.Access != "read":
+		return StandingPDWRead{}, &InputError{Msg: "access: read or full"}
 	case !c.Confirm:
 		return StandingPDWRead{}, &InputError{Msg: "confirm: tick that you understand who gets read-only PDW, then confirm"}
 	case c.ReviewToken == "" || len(c.ReviewToken) > 64:
@@ -270,9 +287,95 @@ func name(e StandingException) string {
 	return e.PrincipalKind + " " + e.Principal
 }
 
-// StandingPDWReadRevoke names the standing grant the owner reviewed and is revoking.
+const standingFullScope = "full PDW access, the same as V1 runs, for every V2 workflow's runs created from now on that do not name read or none; PDW's own review still decides each mutation, and stricter grants keep deciding"
+
+// EnableStandingFullPDW raises the account's standing read-only PDW to full access: the V2 runs
+// created from now on whose workflow does not name read or none reach every tool a V1 run's agents
+// reach on PDW's tools API. Standing read must be on and in effect, and the owner must confirm on
+// the review the decision names (FullReviewToken); a change since is ErrStale.
+func (a *Admin) EnableStandingFullPDW(ctx context.Context, account int64, by string, c StandingPDWReadChoice) (StandingPDWRead, error) {
+	switch {
+	case by == "":
+		return StandingPDWRead{}, ErrBadRequest
+	case !c.Confirm:
+		return StandingPDWRead{}, &InputError{Msg: "confirm: tick that you understand who gets full PDW access, then confirm"}
+	case c.ReviewToken == "" || len(c.ReviewToken) > 64:
+		return StandingPDWRead{}, &InputError{Msg: "review_token: the review this decision was made on"}
+	case len(c.Transition) > 0:
+		return StandingPDWRead{}, &InputError{Msg: "transition_grant_ids: grants move only as standing read is turned on"}
+	}
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		if err := lockGrants(ctx, tx); err != nil {
+			return err
+		}
+		s, err := standingRead(ctx, tx, account)
+		switch {
+		case err != nil:
+			return err
+		case s.FullReviewToken != c.ReviewToken:
+			return ErrStale
+		case s.FullState == "on":
+			return ErrConflict
+		case s.State != "on" || s.BlockedReason != "":
+			return &RefusedError{Msg: "standing read-only PDW must be on and in effect first: full access raises it"}
+		}
+		// Taken under the lock, as for standing read: a run created before the decision keeps read.
+		now := a.now()
+		if _, err := tx.Exec(ctx, `UPDATE secret_grants SET full_access_at = $3, full_access_by = $4 WHERE id = $1::uuid AND account_id = $2`,
+			s.GrantID, account, now, by); err != nil {
+			return err
+		}
+		return a.policyEvent(ctx, tx, account, by, "standing_full_enabled", s.GrantID, standingFullScope, nil, now)
+	})
+	if err != nil {
+		return StandingPDWRead{}, err
+	}
+	return a.StandingPDWRead(ctx, account)
+}
+
+// RevokeStandingFullPDW returns the account's standing PDW to read-only: the next PDW request of
+// every run it covered has read access. It names the standing grant reviewed, as
+// RevokeStandingPDWRead does; ErrNotFound when full access is not on.
+func (a *Admin) RevokeStandingFullPDW(ctx context.Context, account int64, by, grantID string) (StandingPDWRead, error) {
+	switch {
+	case by == "":
+		return StandingPDWRead{}, ErrBadRequest
+	case !isUUID(grantID):
+		return StandingPDWRead{}, &InputError{Msg: "grant_id: the standing grant you reviewed"}
+	}
+	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		if err := lockGrants(ctx, tx); err != nil {
+			return err
+		}
+		s, err := standingRead(ctx, tx, account)
+		switch {
+		case errors.Is(err, ErrSetupNeeded):
+			return ErrNotFound
+		case err != nil:
+			return err
+		case s.FullState != "on":
+			return ErrNotFound
+		case s.GrantID != grantID:
+			return ErrStale
+		}
+		if _, err := tx.Exec(ctx, `UPDATE secret_grants SET full_access_at = NULL, full_access_by = '' WHERE id = $1::uuid AND account_id = $2`,
+			grantID, account); err != nil {
+			return err
+		}
+		return a.policyEvent(ctx, tx, account, by, "standing_full_revoked", grantID,
+			"standing full PDW access off: the next PDW request of every run it covered is read-only", nil, a.now())
+	})
+	if err != nil {
+		return StandingPDWRead{}, err
+	}
+	return a.StandingPDWRead(ctx, account)
+}
+
+// StandingPDWReadRevoke names the standing grant the owner reviewed and is revoking, or, with
+// Access "full", returning to read-only.
 type StandingPDWReadRevoke struct {
 	GrantID string `json:"grant_id"`
+	Access  string `json:"access"`
 }
 
 // RevokeStandingPDWRead turns the account's standing read-only PDW off and restores the workflow
@@ -364,8 +467,9 @@ func (b *Broker) standingApproval(ctx context.Context, q querier, r resolved, p 
 }
 
 // Capabilities are what this broker enforces beyond what every broker does, as it reports them in
-// secret_broker_status: standing_v2_read, standing read-only PDW for V2 workflows.
-var Capabilities = []string{"standing_v2_read"}
+// secret_broker_status: standing_v2_read, standing read-only PDW for V2 workflows;
+// standing_v2_full, standing full access over it.
+var Capabilities = []string{"standing_v2_read", "standing_v2_full"}
 
 // ReportStatus records, for every account with PDW in its catalog, this broker's version and
 // capabilities and that it was seen now (rewritten at most once a minute while nothing changes),

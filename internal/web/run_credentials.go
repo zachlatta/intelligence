@@ -270,8 +270,29 @@ func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) 
 		log.Printf("run %s: requesting %d declared secret(s) from the secret broker: %v (the run has none of them)", run, len(reqs), err)
 		return
 	}
-	for _, d := range ds {
-		log.Printf("run %s: secret %s is %s", run, d.Name, d.Status)
+	for _, dec := range ds {
+		log.Printf("run %s: secret %s is %s", run, dec.Name, dec.Status)
+		if d.EffectivePDW() != "" && dec.Name == name {
+			a.recordPDWAdmission(ctx, run, dec, d.PDW == "")
+		}
+	}
+}
+
+// recordPDWAdmission records, on the run's PDW request, whether its workflow left the access to the
+// default (by_default: standing full access raises only that) and the access the broker, which
+// enforces it, says the run has (admitted_access), which the run's orchestrator is told. A broker
+// that predates standing full access answers read. Unrecorded, the run keeps read.
+func (a *app) recordPDWAdmission(ctx context.Context, run string, dec secretbroker.Decision, byDefault bool) {
+	access := dec.Access
+	if byDefault && dec.DefaultAccess != "" {
+		access = dec.DefaultAccess
+	}
+	if access == "" || (dec.Status != "granted" && dec.Status != "awaiting_approval") {
+		access = workflow.PDWNone
+	}
+	if _, err := a.cfg.DB.Exec(ctx, `UPDATE secret_requests SET by_default = $3, admitted_access = $4 WHERE run_id = $1::uuid AND name = $2`,
+		run, dec.Name, byDefault, access); err != nil {
+		log.Printf("run %s: recording its PDW access: %v (it has read access at most)", run, err)
 	}
 }
 

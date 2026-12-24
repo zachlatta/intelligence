@@ -69,24 +69,36 @@ const v2LandService = "the runs of the repository land one at a time, each rebas
 const V2ReviewerContract = "In this V2 run a gate's reviewer also records its own verdict with intelligence workflow review, which does not move the run."
 
 // V2PDWRule is what a V2 run's orchestrator is told, and passes to every worker, when its workflow
-// gets PDW (Definition.EffectivePDW, read by default): its agents' pdw is the run's own, how to
-// read start-here with it at startup, as a V1 host's agents are told, and what its refusals mean.
-// {{access}} is read-only or read and write. Its container's agents also find the startup
+// gets PDW (Definition.EffectivePDW, read by default): the access the run has ({{access}}, one of
+// v2PDWAccess), that its agents' pdw is the run's own, how to read start-here with it at startup, as
+// a V1 host's agents are told, and what its refusals mean. Its container's agents also find the startup
 // reminder in their own user-level instructions (runner.PDWStartup).
-const V2PDWRule = "PDW in this V2 run: its agents get {{access}} PDW by default, wherever the workflow's owner grants it. " +
+const V2PDWRule = "PDW in this V2 run: {{access}} " +
 	"Read the start-here skill once, before you start your first worker, if you have not: " + runner.PDWStartupCall + ". " +
 	runner.PDWHowToRead + " " + runner.PDWRefusals + " Pass this rule to every worker."
 
-// pdwRule is the PDW rule a run of d gets in its orchestrator prompt: "" for a V1 workflow or one
+// v2PDWAccess says the PDW access the secret broker gave the run as its container was admitted.
+var v2PDWAccess = map[string]string{
+	PDWWrite: "its agents have full access, read and write, the same tools as a V1 run's: every PDW tool and connected tool, proposals included. " +
+		"PDW's own review and approval rules still decide each mutation, and the owner may return the run to read-only at any time, from the next call on.",
+	PDWRead: "its agents have read-only access: PDW's read tools. Writes, proposals, notifications and other connections' tools are refused.",
+	PDWNone: "its agents have no access now: no grant of the owner's covers this run, so every call is refused unless the owner grants it later.",
+}
+
+// pdwRule is the PDW rule a run of d gets in its orchestrator prompt, with the access it was
+// admitted with ("": not recorded, so only what it asked for is said): "" for a V1 workflow or one
 // that opts out of PDW.
-func pdwRule(d Definition) string {
-	switch d.EffectivePDW() {
-	case PDWRead:
-		return strings.ReplaceAll(V2PDWRule, "{{access}}", "read-only")
-	case PDWWrite:
-		return strings.ReplaceAll(V2PDWRule, "{{access}}", "read and write")
+func pdwRule(d Definition, admitted string) string {
+	asked := d.EffectivePDW()
+	if asked == "" {
+		return ""
 	}
-	return ""
+	access, ok := v2PDWAccess[admitted]
+	if !ok {
+		access = "it asked for " + map[string]string{PDWRead: "read-only", PDWWrite: "read and write"}[asked] +
+			" access, and has it only where the workflow's owner grants it."
+	}
+	return strings.ReplaceAll(V2PDWRule, "{{access}}", access)
 }
 
 // landingRule is the rule every step of d gets about pull requests and pushing.

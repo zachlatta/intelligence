@@ -223,12 +223,13 @@ func TestRunProposalToolSchema(t *testing.T) {
 	}
 }
 
-// An agent proposing a V2 workflow learns PDW's default from the help: no pdw is read-only, write
-// is as named, and none opts out, all still gated by the owner's grant. It never reads that
-// omitting pdw means no PDW.
+// An agent proposing a V2 workflow learns PDW's default from the help: no pdw is read-only or what
+// PDW settings give, read stays read-only, write is as named, and none opts out, all still gated by
+// the owner's grant. It never reads that omitting pdw means no PDW.
 func TestProposalHelpDocumentsV2PDWDefault(t *testing.T) {
 	t.Parallel()
-	for _, term := range []string{"omitted (or read), its runs ask for read-only PDW by default", `"write"`, `"none" opts out`,
+	for _, term := range []string{"omitted, its runs get read-only PDW by default, or full access while the owner's PDW settings give it",
+		`"read" keeps them read-only whatever those settings say`, `"write"`, `"none" opts out`,
 		"only where the account owner's grant allows it"} {
 		if !strings.Contains(proposalHelp, term) {
 			t.Errorf("proposalHelp does not say %q", term)

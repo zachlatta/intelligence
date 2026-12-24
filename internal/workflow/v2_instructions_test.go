@@ -185,6 +185,17 @@ func TestV2RunsGetPDWStartup(t *testing.T) {
 			t.Errorf("pdw %q: the startup read appears %d times, want once", tc.pdw, n)
 		}
 	}
+	// The access the broker admitted the run with is what it is told, whatever its workflow asked for.
+	for admitted, want := range map[string]string{PDWWrite: "full access, read and write, the same tools as a V1 run's", PDWRead: "read-only access: PDW's read tools", PDWNone: "no access now"} {
+		for _, asked := range []string{"", PDWRead, PDWWrite} {
+			d := clone(Starting)
+			d.PDW, v.PDWAccess = asked, admitted
+			if orch, _ := v2Prompts(t, d, v); strings.Count(orch, "PDW in this V2 run: its agents have "+want) != 1 || !strings.Contains(orch, startup) {
+				t.Errorf("a run that asked for %q and was admitted with %s is not told %q", asked, admitted, want)
+			}
+		}
+	}
+	v.PDWAccess = ""
 	d := clone(Starting)
 	d.PDW = PDWNone
 	if orch, _ := v2Prompts(t, d, v); strings.Contains(orch, startup) || strings.Contains(orch, "intelligence_approval_pending") {

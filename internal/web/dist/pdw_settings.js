@@ -157,7 +157,9 @@
     standing_read_enabled: "Turned standing read-only PDW on",
     standing_read_revoked: "Revoked standing read-only PDW",
     grant_superseded: "Moved a workflow grant to standing read",
-    grant_restored: "Restored a workflow grant"
+    grant_restored: "Restored a workflow grant",
+    standing_full_enabled: "Allowed full PDW access",
+    standing_full_revoked: "Returned standing PDW to read-only"
   };
   function auditHTML(events) {
     if (!events.length)
@@ -200,6 +202,22 @@
     }
     return `${head} The account's PDW policy asks for approval of every use, which standing read never lowers, and one PDW token cannot be approved per use: runs get no PDW through it.</p><p class="hint" id="pdw-standing-override">Standing read takes effect again once the account's PDW policy asks for approval per run or none.</p>`;
   }
+  function fullHTML(s) {
+    const r = s.row;
+    if (!r || r.state !== "on" || r.blocked_reason)
+      return "";
+    const broker = r.broker_enforces_full ? "The secret broker enforces it." : "<b>Not confirmed:</b> no secret broker that enforces full access has reported in the last 5 minutes. Until one does, runs get read-only.";
+    const keep = r.read_workflows.length ? ` These workflows say read-only themselves and keep it: ${r.read_workflows.map((w) => esc(w)).join(", ")}.` : "";
+    if (r.full_state === "on") {
+      return `<div id="pdw-full"><p id="pdw-full-status"><span class="status st-done">full access saved</span> V2 runs that started since ${esc(when(r.full_access_at))} have the same PDW tools as V1 runs, unless a grant above or their workflow says less. Turned on by ${esc(r.full_access_by || "")}. <span id="pdw-full-broker">${broker}</span>${keep}</p>
+    <button type="button" class="btn sm" id="pdw-full-revoke">Return to read-only</button></div>`;
+    }
+    return `<div id="pdw-full"><p id="pdw-full-status" style="margin:.8rem 0 .3rem"><b>Full access, the same as V1 runs</b> <span class="badge">off</span></p>
+    <div id="pdw-full-review" class="banner note"><b>You are about to allow</b> full PDW access for V2 runs that start from now on: every PDW tool and every connected tool, writes and proposals included. PDW's own review and approval rules decide each mutation, as they do for V1 runs; a connected tool that writes without PDW's review acts at once.
+    <p style="margin:.4rem 0 0">It covers workflows whose Runs ask for PDW is Default or Read and write.${keep} Grants above keep deciding for their runs, and runs already started stay read-only. No run can approve a mutation, manage tokens or use another run's access. <span id="pdw-full-broker">${broker}</span></p></div>
+    <label class="check" style="margin-top:.5rem"><input type="checkbox" id="pdw-full-confirm"${s.fullConfirmed ? " checked" : ""}> I understand that new V2 runs can use every PDW tool, writes included, without asking me first.</label>
+    <div style="margin-top:.5rem"><button type="button" class="btn sm primary" id="pdw-full-enable"${s.fullConfirmed ? "" : " disabled"}>Allow full PDW access</button></div></div>`;
+  }
   function standingHTML(s) {
     const r = s.row;
     if (!r) {
@@ -229,6 +247,7 @@
       parts.push(`<div id="pdw-superseded"><p style="margin:.5rem 0 .2rem"><b>Workflow grants moved to standing read</b> (they still decide for runs that started before; revoking standing read restores them):</p><ul class="pdw-list">${r.superseded.map((g) => `<li>${esc(who(g))}: ${g.access === "read" ? "read-only" : "read and write"}, ${esc(approvalText(g.approval))}, moved ${esc(when(g.superseded_at))} by ${esc(g.superseded_by)}</li>`).join("")}</ul></div>`);
     }
     if (r.state === "on") {
+      parts.push(fullHTML(s));
       parts.push(`<div style="display:flex;gap:.4rem;margin-top:.6rem"><button type="button" class="btn sm" id="pdw-standing-revoke">Revoke standing read</button></div>`);
       return parts.join("");
     }
@@ -252,7 +271,7 @@
   }
   async function loadStanding() {
     const [rows, events] = await Promise.all([
-      querySQLRows(`SELECT to_jsonb(s) FROM pdw_standing_read s`),
+      querySQLRows(`SELECT to_jsonb(s) || to_jsonb(f) FROM pdw_standing_read s JOIN pdw_standing_full f USING (account_id)`),
       querySQLRows(`SELECT at, actor, action, scope FROM secret_policy_events ORDER BY at DESC, id DESC LIMIT 50`)
     ]);
     const raw = rows[0]?.[0];
@@ -260,7 +279,7 @@
     return { row, events: events.map((e) => ({ at: String(e[0] ?? ""), actor: String(e[1] ?? ""), action: String(e[2] ?? ""), scope: String(e[3] ?? "") })) };
   }
   function mountStanding(root, audit, progress) {
-    const s = { row: null, selected: new Set, confirmed: false, events: [] };
+    const s = { row: null, selected: new Set, confirmed: false, fullConfirmed: false, events: [] };
     const say = (text, warn = false) => {
       if (!progress)
         return;
@@ -284,7 +303,19 @@
         say(e instanceof Error ? e.message : String(e), true);
       }
       s.confirmed = false;
+      s.fullConfirmed = false;
       draw();
+    };
+    const saveFull = async (button, method, body, done) => {
+      button.disabled = true;
+      say("Saving…");
+      try {
+        await fetchJSON(method, "/api/pdw/standing-read", { access: "full", ...body });
+        say(done);
+      } catch (e) {
+        say(`${e instanceof Error ? e.message : String(e)} Nothing was changed.`, true);
+      }
+      await reload();
     };
     const wire = () => {
       root.querySelectorAll("[data-move]").forEach((box) => {
@@ -326,6 +357,24 @@
           }
           await reload();
         };
+      }
+      const fullBox = root.querySelector("#pdw-full-confirm");
+      if (fullBox) {
+        fullBox.onchange = () => {
+          s.fullConfirmed = fullBox.checked;
+          draw();
+        };
+      }
+      const allowFull = root.querySelector("#pdw-full-enable");
+      if (allowFull) {
+        allowFull.onclick = async () => {
+          if (s.fullConfirmed)
+            await saveFull(allowFull, "POST", { confirm: true, review_token: s.row?.full_review_token || "" }, "Full PDW access is saved for V2 runs that start from now on.");
+        };
+      }
+      const endFull = root.querySelector("#pdw-full-revoke");
+      if (endFull) {
+        endFull.onclick = () => saveFull(endFull, "DELETE", { grant_id: s.row?.grant_id || "" }, "Standing PDW is read-only again, from each run's next request.");
       }
       const revoke = root.querySelector("#pdw-standing-revoke");
       if (revoke) {

@@ -378,7 +378,7 @@
   }
   function helpHTML() {
     return `<details class="ra-help" id="run-access-help"><summary>How an agent asks for access</summary><div class="md">
-  <p><b>PDW.</b> A V2 run asks for PDW as it starts, as its workflow says (read-only by default). Where your grant wants an approval for each run, it waits above; its agents use the <code>pdw</code> CLI as usual and retry after you approve. The token stays in the secret broker.</p>
+  <p><b>PDW.</b> A V2 run asks for PDW as it starts, as its workflow says (by default read-only, or full access while PDW settings give it). Where your grant wants an approval for each run, it waits above; its agents use the <code>pdw</code> CLI as usual and retry after you approve. The token stays in the secret broker.</p>
   <p><b>Proxy secrets.</b> Its workflow declares them (<code>secrets</code>). An agent calls the API through <code>$INTELLIGENCE_SECRETS_URL/&lt;name&gt;/&lt;path&gt;</code> (a <code>/</code> in the name as <code>%2F</code>); the gateway adds the value, which never enters the container. An approval for each use waits above with the agent's reason.</p>
   <p><b>SSH.</b> An agent asks you with <code>intelligence workflow ask</code>, naming the target, the exact command and why. You grant it here; then it runs <code>intelligence ssh &lt;target&gt; -- &lt;command&gt; [args...]</code>. It never handles a key: the gateway signs a short-lived certificate for each session. A value the command needs goes on stdin, never in its arguments.</p>
 </div></details>`;

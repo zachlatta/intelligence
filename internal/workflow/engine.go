@@ -1330,6 +1330,20 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "project"}, Login: login})
 }
 
+// admittedPDW is the PDW access the secret broker gave a V2 run as its container was admitted, which
+// is before its orchestrator starts: none when it asked for none of the account's (no PDW set up, or
+// no broker answered), "" when it was not recorded.
+func admittedPDW(ctx context.Context, tx pgx.Tx, run string) (string, error) {
+	var access string
+	err := tx.QueryRow(ctx, `SELECT coalesce(sr.admitted_access, '') FROM secret_requests sr
+		JOIN secret_catalog c ON c.account_id = sr.account_id AND c.name = sr.name AND c.engine = 'pdw'
+		WHERE sr.run_id = $1::uuid`, run).Scan(&access)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PDWNone, nil
+	}
+	return access, err
+}
+
 func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
 	// A V2 run's orchestrator also starts again in each new container generation (a restore after
 	// Resume, a lost host, a restarted container): it goes on from the step the run is on, with
@@ -1360,6 +1374,8 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
 			return nil, err
 		}
+	} else if v.PDWAccess, err = admittedPDW(ctx, tx, r.ID); err != nil {
+		return nil, err
 	}
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
 		live, err := liveRuns(ctx, tx, r.Account, r.ID)

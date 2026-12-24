@@ -142,8 +142,9 @@
   }
 
   // internal/web/ts/lib/pdwaccess.ts
+  var standingName = (a) => a.standing_full ? "standing PDW" : "standing read-only PDW";
   function standingLinkHTML(a) {
-    const text = a.standing_read ? a.covered_by === "standing" ? "Standing read-only PDW for every V2 workflow is saved as on and covers this workflow's new runs; PDW settings shows whether the secret broker enforces it yet." : "Standing read-only PDW for every V2 workflow is saved as on; this workflow's runs follow the grant above instead." : "To let every V2 workflow, current and future, read PDW without approving each run, choose standing read-only access.";
+    const text = a.standing_read ? a.covered_by === "standing" ? `Standing ${a.standing_full ? "full PDW access" : "read-only PDW"} for every V2 workflow is saved as on and covers this workflow's new runs; PDW settings shows whether the secret broker enforces it yet.` : "Standing read-only PDW for every V2 workflow is saved as on; this workflow's runs follow the grant above instead." : "To let every V2 workflow, current and future, read PDW without approving each run, choose standing read-only access.";
     return `<p class="hint" id="pdw-standing-link">${esc(text)} <a href="/settings/pdw">PDW settings</a></p>`;
   }
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -206,10 +207,10 @@
       return `${own}, its runs fall back to ${grantsName(fb, a)} (${terms(one, a)}), which this page never changes: they keep PDW through it.`;
     }
     if (!a.fixed_repo && (a.broader_grants || []).some((g) => g.principal_kind === "repo")) {
-      return `${own}, only runs that work in a repository granted above keep PDW; the rest ${a.standing_read ? "follow standing read-only PDW (PDW settings)" : "get none"}.`;
+      return `${own}, only runs that work in a repository granted above keep PDW; the rest ${a.standing_read ? `follow ${standingName(a)} (PDW settings)` : "get none"}.`;
     }
     if (a.standing_read) {
-      return `${own}, its new runs follow standing read-only PDW for every V2 workflow (PDW settings): read-only, no further approval.`;
+      return `${own}, its new runs follow ${standingName(a)} for every V2 workflow (PDW settings): ${a.standing_full && (a.declared_by_default || a.declared_access !== "read") ? "full access where the secret broker enforces it" : "read-only"}, no further approval.`;
     }
     return a.state === "granted" ? "It covers runs that asked for PDW as they started. When it ends or you revoke it, no other grant covers them: their next PDW request is refused." : "No other grant covers its runs.";
   }
@@ -241,13 +242,17 @@
     }
     const scope = a.effective_access === "read" ? "read-only PDW: PDW's read tools (sql, search, context and the like) through the gateway's /pdw/ proxy; writes, proposals and notifications are refused" : a.effective_access === "write" ? "read and write PDW through the gateway's /pdw/ proxy (PDW's own review still decides every change)" : "";
     const fallback = fallbackGrants(a);
-    const through = a.covered_by === "workflow" ? "this workflow's own grant" : a.covered_by === "standing" ? "standing read-only PDW for every V2 workflow (PDW settings)" : fallback.length ? grantsName(fallback, a) : "a broader grant";
+    const through = a.covered_by === "workflow" ? "this workflow's own grant" : a.covered_by === "standing" ? `${standingName(a)} for every V2 workflow (PDW settings)` : fallback.length ? grantsName(fallback, a) : "a broader grant";
     const delivery = a.effective_delivery === "proxy" ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).` : a.effective_delivery ? `Delivery: ${a.effective_delivery}.` : "";
     const before = a.effective_approval === "per_run" ? "the run starts, but its PDW requests are refused until you approve PDW for it here; its agent may need to retry them after" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : a.effective_approval ? esc(approvalText(a.effective_approval)) : "depends on which of the grants above applies";
     const runs = a.coverage_ambiguous ? `<p class="banner note" id="pdw-runs"><b>Coverage is ambiguous.</b> Runs get PDW through ${esc(through)}. ${scope ? `Either way: ${esc(scope)}. ` : ""}${esc(delivery)} <b>Before each run:</b> ${before}. ${esc(settle)}</p>` : a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${before}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
     parts.push(runs);
     if (a.declared_access !== "read" && a.declared_access !== "write") {
-      parts.push(`<p class="banner note" id="pdw-undeclared">This workflow opts out of PDW (No PDW under Runs ask for PDW above), so its runs ask for none and no grant gives them any. To give them PDW wherever a grant allows it, choose <b>Read-only (default)</b> there and save.</p>`);
+      parts.push(`<p class="banner note" id="pdw-undeclared">This workflow opts out of PDW (No PDW under Runs ask for PDW above), so its runs ask for none and no grant gives them any. To give them PDW wherever a grant allows it, choose <b>Default (as PDW settings say)</b> there and save.</p>`);
+    } else if (a.standing_full && a.declared_access === "read" && !a.declared_by_default) {
+      parts.push(`<p class="hint" id="pdw-own-read">This workflow says read-only itself, so standing full access does not change it. To let its new runs follow PDW settings, choose <b>Default (as PDW settings say)</b> under Runs ask for PDW above and save.</p>`);
+    } else if (a.declared_by_default && a.effective_access === "write") {
+      parts.push(`<p class="hint" id="pdw-default">It names no PDW access, so its new runs get the full access PDW settings gives. To keep them read-only, choose <b>Read-only</b> under Runs ask for PDW above and save.</p>`);
     } else if (a.declared_by_default) {
       parts.push(`<p class="hint" id="pdw-default">Its runs ask for read-only PDW by default, as every V2 workflow's do, and their agents read the start-here skill through it at startup; they get it only where a grant here allows it. To opt out, choose <b>No PDW</b> under Runs ask for PDW above and save.</p>`);
     } else if (a.declared_access === "write" && a.effective_access === "read") {
@@ -476,6 +481,12 @@
   ];
   var isCodex = (o) => (o.provider || "").trim() === "codex";
   var opts = (list, cur) => list.map(([v, l]) => `<option value="${esc2(v)}"${v === cur ? " selected" : ""}>${esc2(l)}</option>`).join("");
+  var pdwOpts = (pdw) => opts([
+    ["", "Default (as PDW settings say)"],
+    ["read", "Read-only"],
+    ["write", "Read and write"],
+    ["none", "No PDW"]
+  ], pdw || "");
   var tierSelect = (o) => isCodex(o) ? opts(TIERS, o.serviceTier || "") : `<option value="">codex only</option>`;
   var RESOURCES = [
     { key: "cpus", label: "CPUs", min: 0.25, step: "any" },
@@ -813,12 +824,8 @@
         ["always", "Always — Zach signs off every run"]
       ], d.signoff || "")}</select>
     <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>
-    <label>Runs ask for PDW</label><select data-d="pdw">${opts([
-        ["", "Read-only (default)"],
-        ["write", "Read and write"],
-        ["none", "No PDW"]
-      ], d.pdw === "read" ? "" : d.pdw || "")}</select>
-    <p class="hint">Saved with the workflow. Every V2 workflow's runs ask for read-only PDW unless it opts out, and their agents read the start-here skill through it at startup. A run gets PDW only where PDW access below (or a broader grant) allows it.</p>
+    <label>Runs ask for PDW</label><select data-d="pdw">${pdwOpts(d.pdw)}</select>
+    <p class="hint">Saved with the workflow. By default a V2 workflow's runs get read-only PDW, or full access while <a href="/settings/pdw">PDW settings</a> gives it; Read-only keeps them read-only whatever is set there. Their agents read the start-here skill through it at startup. A run gets PDW only where PDW access below (or a broader grant) allows it.</p>
     ${isV2(saved.definition) ? `<div id="pdw-access"></div>` : `<p class="hint">Save this workflow as V2 to grant it PDW access.</p>`}` : ""}
     <label>Runs on</label><select data-d="host">${d.host || isV2(d) ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
     <p class="hint">${isV2(d) ? "A V2 run's container goes on this host, or on any container host of the pool when none is picked." : "Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there."}</p>

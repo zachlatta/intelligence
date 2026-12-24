@@ -136,7 +136,7 @@ type querier interface {
 }
 
 // principals are what a run's grants can name: its workflow and its repository; and, for standing
-// read-only PDW, whether it is a V2 run and when it was created.
+// PDW, whether it is a V2 run and when it was created.
 type principals struct {
 	runID      string
 	workflowID string
@@ -178,6 +178,18 @@ type resolved struct {
 	grant    grant
 	delivery string
 	approval string
+	// full: the account's standing full PDW covers this run and no approval stands before it, so a
+	// run whose workflow names no pdw has write access (access).
+	full bool
+}
+
+// access is what a pdw entry gives a run that asked for asked, by default or because its workflow
+// names it: standing full access raises only the default.
+func (r resolved) access(asked *string, byDefault bool) string {
+	if r.full && byDefault {
+		asked = nil
+	}
+	return effectiveAccess(r.grant.Access, asked)
 }
 
 // resolve finds name in the account's catalog and the most specific live grant of it to p.
@@ -204,9 +216,11 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	// (moved: it no longer decides for this run), but a read-only one still caps the workflow's
 	// later runs at read, whichever grant decides for them; standing read (v2_workflows) only for
 	// V2 runs created at or after it was granted, and only for PDW (README "Secret broker",
-	// Standing read-only PDW).
+	// Standing PDW). full: standing access was raised to full before the run was created; read off
+	// the row as JSON, so on a schema that has no full_access_at yet the grant is what it was, read.
 	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access, expires_at,
-			superseded_at IS NOT NULL AND $5 >= superseded_at AS moved
+			superseded_at IS NOT NULL AND $5 >= superseded_at AS moved,
+			coalesce($5 >= (to_jsonb(secret_grants) ->> 'full_access_at')::timestamptz, false) AS full_access
 		FROM secret_grants
 		WHERE catalog_id = $1 AND revoked_at IS NULL
 		  -- A moved grant caps at read past its own expiry, as long as it stays moved (not revoked;
@@ -222,14 +236,15 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	if err != nil {
 		return r, err
 	}
-	readCap := false
+	readCap, full := false, false
 	var gs []grant
 	_, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (struct{}, error) {
 		var g grant
-		var moved bool
-		if err := row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt, &moved); err != nil {
+		var moved, fullAccess bool
+		if err := row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt, &moved, &fullAccess); err != nil {
 			return struct{}{}, err
 		}
+		full = full || (g.Kind == standingKind && fullAccess)
 		if moved {
 			readCap = readCap || (g.Access != nil && *g.Access == "read")
 		} else {
@@ -252,9 +267,17 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	r.delivery = effectiveDelivery(g.Delivery, requested, r.DeliveryDefault)
 	r.approval = effectiveApproval(r.Approval, r.Sensitivity, g.Approval)
 	if g.Kind == standingKind {
-		r.approval, err = b.standingApproval(ctx, q, r, p)
+		if r.approval, err = b.standingApproval(ctx, q, r, p); err != nil {
+			return r, err
+		}
 	}
-	return r, err
+	// Full access never rides on an approval: the owner was asked to approve read-only PDW there.
+	r.full = full && r.approval == "none"
+	if r.full && g.Kind == standingKind {
+		write := "write"
+		r.grant.Access = &write
+	}
+	return r, nil
 }
 
 // Requested is one secret a run asks for, from its workflow's or repository's declarations or
@@ -280,6 +303,9 @@ type Decision struct {
 	Approval   string `json:"approval,omitempty"`
 	ApprovalID string `json:"approval_id,omitempty"`
 	Access     string `json:"access,omitempty"` // a pdw entry's: read or write
+	// DefaultAccess is a pdw entry's access when the run's workflow named none, where standing full
+	// access makes it more than Access: write. The caller, which knows that, records it (by_default).
+	DefaultAccess string `json:"default_access,omitempty"`
 }
 
 const maxRequests = 64
@@ -333,7 +359,10 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 				if err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id = $1::uuid AND name = $2`, run, req.Name).Scan(&asked); err != nil {
 					return err
 				}
-				d.Access = effectiveAccess(r.grant.Access, asked)
+				d.Access = r.access(asked, false)
+				if w := r.access(asked, true); w != d.Access {
+					d.DefaultAccess = w
+				}
 			}
 			switch r.approval {
 			case "none":

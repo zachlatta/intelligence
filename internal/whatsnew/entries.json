@@ -1,5 +1,13 @@
 [
   {
+    "id": "pdw-standing-full",
+    "released": "2026-12-24",
+    "title": "Give V2 workflows the same PDW access as V1",
+    "summary": "PDW settings (/settings/pdw) can now raise standing read-only PDW for V2 workflows to full access: every PDW tool and connected tool a V1 run has, writes and proposals included, with PDW's own review rules still deciding each mutation. It is off until you review and confirm it, covers runs that start from then on, and Return to read-only ends it from each run's next request. A workflow's Runs ask for PDW now has Default, which follows this setting; Read-only and No PDW keep a workflow to that, and stricter grants still decide.",
+    "media": "pdw-standing-full.png",
+    "mediaAlt": "The Standing access for V2 workflows card in PDW settings on a local instance with throwaway data: standing read is on, and below it Full access, the same as V1 runs, is off, with what it would allow, a box to confirm and the Allow full PDW access button."
+  },
+  {
     "id": "android-quiet-for",
     "released": "2026-12-24",
     "title": "Quiet for 1, 2 or 4 hours in the Bots app",

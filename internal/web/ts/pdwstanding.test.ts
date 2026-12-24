@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { auditHTML, standingHTML, type StandingException, type StandingPDWRead, type StandingState } from "./lib/pdwstanding";
+import { installDom, tick } from "./testutil/dom.ts";
+import { auditHTML, mountStanding, standingHTML, type StandingException, type StandingPDWRead, type StandingState } from "./lib/pdwstanding";
 
 const G1 = "00000000-0000-4000-8000-0000000000a1";
 const G2 = "00000000-0000-4000-8000-0000000000a2";
@@ -40,11 +41,17 @@ function row(over: Partial<StandingPDWRead>): StandingPDWRead {
     review_token: "tok",
     issuer_sealed: true,
     last_child_minted_at: null,
+    full_state: "off",
+    full_access_at: null,
+    full_access_by: null,
+    broker_enforces_full: false,
+    full_review_token: "full-tok",
+    read_workflows: [],
     ...over,
   };
 }
 
-const state = (r: StandingPDWRead | null, over: Partial<StandingState> = {}): StandingState => ({ row: r, selected: new Set(), confirmed: false, events: [], ...over });
+const state = (r: StandingPDWRead | null, over: Partial<StandingState> = {}): StandingState => ({ row: r, selected: new Set(), confirmed: false, fullConfirmed: false, events: [], ...over });
 
 describe("PDW settings: standing read-only access", () => {
   test("the pilot: the per_run grant is offered to move, unselected by default, and nothing is allowed until confirmed", () => {
@@ -163,5 +170,65 @@ describe("PDW settings: standing read saved but overridden", () => {
     expect(html).toContain("asks for approval of every use");
     expect(html).not.toContain("read PDW with no further approval");
     expect(html).toContain('id="pdw-standing-revoke"');
+  });
+});
+
+describe("PDW settings: full access over standing read", () => {
+  const on = { state: "on" as const, grant_id: "s1", granted_by: "owner", granted_at: "2026-12-20T12:00:00Z" };
+
+  test("offered only once standing read is on and in effect, and nothing is allowed until confirmed", () => {
+    expect(standingHTML(state(row({})))).not.toContain('id="pdw-full"');
+    expect(standingHTML(state(row({ ...on, blocked_reason: "account_grant" })))).not.toContain('id="pdw-full"');
+    const html = standingHTML(state(row({ ...on, read_workflows: ["Nightly <digest>"] })));
+    expect(html).toMatch(/id="pdw-full-enable" disabled/);
+    expect(html).toContain("every PDW tool and every connected tool, writes and proposals included");
+    expect(html).toContain("say read-only themselves and keep it: Nightly &lt;digest&gt;");
+    expect(html).toContain("No run can approve a mutation");
+    expect(standingHTML(state(row(on), { fullConfirmed: true }))).not.toMatch(/id="pdw-full-enable" disabled/);
+  });
+
+  test("saved is not called enforced until a broker that knows it reports", () => {
+    const saved = { ...on, full_state: "on" as const, full_access_at: "2026-12-21T12:00:00Z", full_access_by: "owner" };
+    const html = standingHTML(state(row({ ...saved, broker_enforces_standing: true })));
+    expect(html).toContain("full access saved");
+    expect(html).toContain("Until one does, runs get read-only.");
+    expect(html).not.toContain("The secret broker enforces it.");
+    expect(html).toContain('id="pdw-full-revoke"');
+    expect(standingHTML(state(row({ ...saved, broker_enforces_full: true })))).toContain("The secret broker enforces it.");
+  });
+
+  test("the owner's decision names the review it was made on, and the way back names the grant", async () => {
+    const dom = installDom({ html: `<body><div id="root"></div></body>` });
+    try {
+      let r = row(on);
+      const sent: [string, string, unknown][] = [];
+      (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { method: string; body?: string }) => {
+        const body = JSON.parse(opts.body || "{}") as { query?: string };
+        if (url !== "/api/sql") {
+          sent.push([opts.method, url, body]);
+          r = row({ ...on, full_state: opts.method === "POST" ? "on" : "off" });
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ rows: body.query?.includes("pdw_standing_full") ? [[r]] : [] }) };
+      };
+      const root = dom.document.getElementById("root") as unknown as HTMLElement;
+      mountStanding(root, null, null);
+      await tick(5);
+      root.querySelector<HTMLButtonElement>("#pdw-full-enable")?.click();
+      expect(sent).toEqual([]);
+      const box = root.querySelector<HTMLInputElement>("#pdw-full-confirm");
+      if (!box) throw new Error("no confirmation");
+      box.checked = true;
+      box.dispatchEvent(new dom.window.Event("change") as unknown as Event);
+      root.querySelector<HTMLButtonElement>("#pdw-full-enable")?.click();
+      await tick(5);
+      root.querySelector<HTMLButtonElement>("#pdw-full-revoke")?.click();
+      await tick(5);
+      expect(sent).toEqual([
+        ["POST", "/api/pdw/standing-read", { access: "full", confirm: true, review_token: "full-tok" }],
+        ["DELETE", "/api/pdw/standing-read", { access: "full", grant_id: "s1" }],
+      ]);
+    } finally {
+      await dom.cleanup();
+    }
   });
 });

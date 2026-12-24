@@ -434,9 +434,10 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	}
 	run := rt.Owner.args()
 	var asked *string
-	err = b.DB.QueryRow(ctx, `SELECT access FROM secret_requests
+	var byDefault bool // read as JSON: false on a schema that has no by_default yet
+	err = b.DB.QueryRow(ctx, `SELECT access, coalesce((to_jsonb(secret_requests) ->> 'by_default')::boolean, false) FROM secret_requests
 		WHERE run_id = $1::uuid AND name = $2`,
-		run, pol.name).Scan(&asked)
+		run, pol.name).Scan(&asked, &byDefault)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pol, &DeniedError{Reason: pol.name + " was not requested by this run's workflow or repository"}
 	}
@@ -470,7 +471,7 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	case "per_use":
 		return pol, &DeniedError{Reason: pol.name + " is granted per_use, but one PDW token serves many requests: grant it none or per_run"}
 	}
-	pol.access = effectiveAccess(r.grant.Access, asked)
+	pol.access = r.access(asked, byDefault)
 	return pol, nil
 }
 

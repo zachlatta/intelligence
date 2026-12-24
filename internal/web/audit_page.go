@@ -180,6 +180,8 @@ var auditWords = map[string][2]string{
 	"secret.deny":                           {"was denied secret %s", "use secret %s"},
 	"secret_policy.standing_read_enabled":   {"let every V2 workflow read PDW", "let every V2 workflow read PDW"},
 	"secret_policy.standing_read_revoked":   {"stopped letting every V2 workflow read PDW", "stop letting every V2 workflow read PDW"},
+	"secret_policy.standing_full_enabled":   {"gave V2 workflows full PDW access", "give V2 workflows full PDW access"},
+	"secret_policy.standing_full_revoked":   {"returned V2 workflows to read-only PDW", "return V2 workflows to read-only PDW"},
 	"workflow_proposal.approved":            {"approved proposal %s", "approve proposal %s"},
 	"workflow_proposal.rejected":            {"rejected proposal %s", "reject proposal %s"},
 	"workflow_proposal.withdrawn":           {"withdrew proposal %s", "withdraw proposal %s"},

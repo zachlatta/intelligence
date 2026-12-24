@@ -56,4 +56,13 @@ describe("workflows_editor.ts", () => {
     setResource(d, "memoryMB", "");
     expect(d).toEqual({});
   });
+
+  test("a workflow that says read-only itself is not shown as the default", () => {
+    const { pdwOpts } = runScript(editorSlice("const escMap", "const vars =") + "\n" + editorSlice("const opts =", "const tierSelect"), {}, ["pdwOpts"]) as {
+      pdwOpts: (pdw?: string) => string;
+    };
+    expect(pdwOpts("read")).toContain('<option value="read" selected>Read-only</option>');
+    expect(pdwOpts()).toContain('<option value="" selected>Default (as PDW settings say)</option>');
+    expect(pdwOpts("read").match(/ selected/g)).toHaveLength(1);
+  });
 });

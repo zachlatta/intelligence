@@ -76,8 +76,8 @@ func effectiveAccess(grant, requested *string) string {
 	return "write"
 }
 
-// standingKind is standing read-only PDW for every V2 run of the account (principal "all"): below
-// every other grant, so a workflow's, a repository's or the account's still decides.
+// standingKind is standing PDW for every V2 run of the account (principal "all"): below every other
+// grant, so a workflow's, a repository's or the account's still decides.
 const standingKind = "v2_workflows"
 
 var principalRank = map[string]int{standingKind: -1, "account_default": 0, "repo": 1, "workflow": 2}

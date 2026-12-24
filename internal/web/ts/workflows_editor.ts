@@ -209,6 +209,17 @@ const TIERS: [string, string][] = [
 const isCodex = (o: AgentConfig): boolean => (o.provider || "").trim() === "codex";
 const opts = (list: [string, string][], cur: string): string =>
   list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
+/** The PDW access a V2 workflow's runs ask for: naming none follows PDW settings, read never does. */
+const pdwOpts = (pdw: string | undefined): string =>
+  opts(
+    [
+      ["", "Default (as PDW settings say)"],
+      ["read", "Read-only"],
+      ["write", "Read and write"],
+      ["none", "No PDW"],
+    ],
+    pdw || "",
+  );
 const tierSelect = (o: AgentConfig): string =>
   isCodex(o) ? opts(TIERS, o.serviceTier || "") : `<option value="">codex only</option>`;
 
@@ -674,15 +685,8 @@ function inspector(): string {
             d.signoff || "",
           )}</select>
     <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>
-    <label>Runs ask for PDW</label><select data-d="pdw">${opts(
-      [
-        ["", "Read-only (default)"],
-        ["write", "Read and write"],
-        ["none", "No PDW"],
-      ],
-      d.pdw === "read" ? "" : d.pdw || "",
-    )}</select>
-    <p class="hint">Saved with the workflow. Every V2 workflow's runs ask for read-only PDW unless it opts out, and their agents read the start-here skill through it at startup. A run gets PDW only where PDW access below (or a broader grant) allows it.</p>
+    <label>Runs ask for PDW</label><select data-d="pdw">${pdwOpts(d.pdw)}</select>
+    <p class="hint">Saved with the workflow. By default a V2 workflow's runs get read-only PDW, or full access while <a href="/settings/pdw">PDW settings</a> gives it; Read-only keeps them read-only whatever is set there. Their agents read the start-here skill through it at startup. A run gets PDW only where PDW access below (or a broader grant) allows it.</p>
     ${isV2(saved.definition) ? `<div id="pdw-access"></div>` : `<p class="hint">Save this workflow as V2 to grant it PDW access.</p>`}`
         : ""
     }

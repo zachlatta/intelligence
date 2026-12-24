@@ -52,13 +52,13 @@ func standingPDWError(w http.ResponseWriter, err error) {
 	case errors.Is(err, secretbroker.ErrStale):
 		writeJSONStatus(w, http.StatusConflict, map[string]any{"error": err.Error(), "stale": true})
 	case errors.Is(err, secretbroker.ErrConflict):
-		apiError(w, http.StatusConflict, "standing read-only PDW is on already")
+		apiError(w, http.StatusConflict, "that standing PDW access is on already")
 	case errors.As(err, &refused):
 		apiError(w, http.StatusConflict, err.Error())
 	case errors.As(err, &bad), errors.Is(err, secretbroker.ErrBadRequest):
 		apiError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, secretbroker.ErrNotFound):
-		apiError(w, http.StatusNotFound, "standing read-only PDW is not on")
+		apiError(w, http.StatusNotFound, "that standing PDW access is not on")
 	default:
 		log.Printf("standing PDW read: %v", err)
 		apiError(w, http.StatusInternalServerError, "internal error")
@@ -66,14 +66,19 @@ func standingPDWError(w http.ResponseWriter, err error) {
 }
 
 // enableStandingPDWRead is POST /api/pdw/standing-read {"confirm", "review_token",
-// "transition_grant_ids"} → 200 with the account's pdw_standing_read row.
+// "transition_grant_ids"} → 200 with the account's pdw_standing_read and pdw_standing_full rows as
+// one. With "access": "full" it raises standing read, on already, to full access.
 func (a *app) enableStandingPDWRead(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var c secretbroker.StandingPDWReadChoice
 		if !decodeSecretBroker(w, r, &c) {
 			return
 		}
-		out, err := a.secretAdmin.EnableStandingPDWRead(r.Context(), v.acct.ID, v.acct.Username, c)
+		enable := a.secretAdmin.EnableStandingPDWRead
+		if c.Access == "full" {
+			enable = a.secretAdmin.EnableStandingFullPDW
+		}
+		out, err := enable(r.Context(), v.acct.ID, v.acct.Username, c)
 		if err != nil {
 			standingPDWError(w, err)
 			return
@@ -84,14 +89,24 @@ func (a *app) enableStandingPDWRead(v viewer) http.HandlerFunc {
 
 // revokeStandingPDWRead is DELETE /api/pdw/standing-read {"grant_id"} → 200 with the account's
 // pdw_standing_read row; the workflow grants it superseded are restored. grant_id is the standing
-// grant the owner reviewed: another one is 409 stale.
+// grant the owner reviewed: another one is 409 stale. With "access": "full" it only returns
+// standing access to read-only.
 func (a *app) revokeStandingPDWRead(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in secretbroker.StandingPDWReadRevoke
 		if !decodeSecretBroker(w, r, &in) {
 			return
 		}
-		out, err := a.secretAdmin.RevokeStandingPDWRead(r.Context(), v.acct.ID, v.acct.Username, in.GrantID)
+		revoke := a.secretAdmin.RevokeStandingPDWRead
+		switch in.Access {
+		case "", "read":
+		case "full":
+			revoke = a.secretAdmin.RevokeStandingFullPDW
+		default:
+			apiError(w, http.StatusBadRequest, "access: read or full")
+			return
+		}
+		out, err := revoke(r.Context(), v.acct.ID, v.acct.Username, in.GrantID)
 		if err != nil {
 			standingPDWError(w, err)
 			return

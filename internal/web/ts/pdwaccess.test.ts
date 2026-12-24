@@ -108,7 +108,7 @@ describe("PDW access panel", () => {
   test("a workflow that opts out of PDW is told so, and how to opt back in", () => {
     const html = panel(access({ declared_access: "" }));
     expect(html).toContain("opts out of PDW");
-    expect(html).toContain("Read-only (default)");
+    expect(html).toContain("Default (as PDW settings say)");
     expect(html).not.toContain('id="pdw-default"');
     expect(panel(access({ v2: false, state: "not_v2" }))).toContain("Save this workflow as a V2 workflow");
   });
@@ -313,6 +313,19 @@ describe("PDW access panel and standing read", () => {
     expect(on).toContain("no further approval; it gets PDW as it starts");
     expect(on).toContain("covers this workflow&#39;s new runs");
     expect(on).toContain("its new runs follow standing read-only PDW");
+  });
+
+  test("standing full access: what a workflow gets by default, by saying read-only, and before a broker enforces it", () => {
+    const full = { standing_read: true, standing_full: true, covered_by: "standing" as const, runs_get_pdw: true, effective_approval: "none", broader_grants: [] };
+    const on = panel(access({ ...full, declared_access: "read", declared_by_default: true, effective_access: "write" }));
+    expect(on).toContain("read and write PDW through the gateway");
+    expect(on).toContain("get the full access PDW settings gives");
+    const own = panel(access({ ...full, declared_access: "read", declared_by_default: false, effective_access: "read" }));
+    expect(own).toContain('id="pdw-own-read"');
+    expect(own).toContain("standing full access does not change it");
+    const saved = panel(access({ ...full, declared_access: "read", declared_by_default: true, effective_access: "read" }));
+    expect(saved).toContain("<b>Runs get</b> read-only PDW");
+    expect(saved).toContain("whether the secret broker enforces it yet");
   });
 
   test("a grant moved to standing read says it decides only for earlier runs", () => {

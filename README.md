@@ -908,7 +908,8 @@ Neither issues a credential: a run gets its PDW child token from the broker on i
 the broker checks the grants on every request, so after the expiry or the revocation a run's next
 request follows the broader grant that still covers it (the panel names it), or is refused when
 none does. A run gets PDW only when it asked for it as it started, which every V2 workflow's runs
-do (read-only) unless it opts out with `"pdw": "none"` (the editor's Runs ask for PDW: No PDW).
+do (read-only, or full where Standing full PDW, below, gives it) unless it opts out with
+`"pdw": "none"` (the editor's Runs ask for PDW: No PDW).
 
 **Standing read-only PDW** (`internal/secretbroker/standing_pdw.go`). The owner can let every V2
 workflow of the account, the current ones and any made later, read PDW with no further approval,
@@ -951,13 +952,40 @@ are not counted) and what the broker reported. `secret_policy_events` records ea
 (`actor`), when (`at`), the action (`standing_read_enabled`, `standing_read_revoked`,
 `grant_superseded`, `grant_restored`) and its scope.
 
+**Standing full PDW.** While standing read is on, the owner may raise it on the same page to full
+access, the same tools a V1 run's agents have: every PDW tool and every connected tool, proposals and
+writes included. The grant's `access` stays `read`; `full_access_at` and `full_access_by` on it add
+full access:
+
+- for V2 runs created from then on; one from before stays as it was;
+- where the workflow names no `"pdw"` (the editor's Default) or `"pdw": "write"`. One that names
+  `read` or `none` keeps that. A workflow grant moved to standing access follows it;
+- only where standing access decides: a workflow, repository or account grant, or a run's own PDW
+  approval, still decides as above.
+
+PDW's own review and approval rules still decide each mutation, but a connected tool that writes
+without PDW's review acts at once. The run's child token is still a PDW `agent` one that never
+enters the container: it cannot approve a mutation, manage tokens or act for another run. The same
+routes change it, and `/api/sql` reads it in `pdw_standing_full`:
+
+- `POST /api/pdw/standing-read {"access": "full", "confirm": true, "review_token"}`, with
+  `pdw_standing_full.full_review_token`; 409 when standing read is off or not in effect, it is on
+  already, or the review is stale.
+- `DELETE /api/pdw/standing-read {"access": "full", "grant_id"}` returns every run to read on its
+  next request. Revoking standing read ends both.
+
+`secret_requests` keeps what a run was admitted with: `by_default` (its workflow named no `"pdw"`)
+and `admitted_access` (`none`, `read` or `write`, as the broker answered), which its orchestrator is
+told. `secret_policy_events` records `standing_full_enabled` and `standing_full_revoked`.
+
 **Mixed releases.** A broker that predates standing read matches no `v2_workflows` grant and reads a
-moved grant as live, so runs keep their per-run approval (it fails closed). Each broker that knows
-it writes its version and capabilities (`standing_v2_read`) to `secret_broker_status` every minute
-for each account with PDW; PDW settings says standing read is enforced only when one reported in
-the last 5 minutes, and otherwise that it is saved but not confirmed. Deploy order: the server
-(which applies the migration) first, then the broker; the gateway is unchanged. Turning it on
-changes nothing on upgrade: it is off until the owner confirms it.
+moved grant as live, so runs keep their per-run approval (it fails closed); one that predates full
+access gives read, and so does a new one before the migration. Each broker that knows them
+writes its version and capabilities (`standing_v2_read`, `standing_v2_full`) to
+`secret_broker_status` every minute for each account with PDW; PDW settings says each is enforced
+only when a broker that knows it reported in the last 5 minutes, and otherwise that it is saved but
+not confirmed. Deploy order: the server (which applies the migration) first, then the broker; the
+gateway is unchanged. Nothing turns on with an upgrade: each is off until the owner confirms it.
 
 Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw`, `/v1/github/proxy`
 and `/v1/ssh` (SSH access (V2), below); the server will call the rest):
@@ -1014,7 +1042,8 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
   other. A V2 workflow requests it with `"access": "read"` at admission, by default or when it
   names `"pdw": "read"` (`"pdw": "write"` with `"access": "write"`; `"pdw": "none"`, nothing), and a grant may
-  pin `read`; either one makes the run's access read (`Decision.access`). Without either it is
+  pin `read`; either one makes the run's access read (`Decision.access`), but for a default request
+  under standing full access (above). Without either it is
   `write`: PDW's own review gate still decides every mutation.
 - **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
   `/pdw/` route, once per request: the `igt_` must be live, from its host, derived from a live run
@@ -3695,10 +3724,13 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   its runs' gateway tokens get the `pdw` route, their admission requests the account's pdw catalog
   entry with that access (Secret broker), their containers get the `pdw` CLI set up for the gateway
   and their agents the start-here startup reminder (Run containers, Tools and PDW), and the
-  orchestrator is told the same, to read start-here before it starts its first worker, and to pass
+  orchestrator is told the access the run was admitted with (`secret_requests.admitted_access`), to
+  read start-here before it starts its first worker, and to pass
   it to every worker (`V2PDWRule`). PDW is delivered only where an owner's grant meets the request; the default grants
-  nothing, and with no grant the run works without it. The editor's Trigger panel sets it (Runs
-  ask for PDW: Read-only (default), Read and write, No PDW) and, once saved as V2, its owner's
+  nothing, and with no grant the run works without it. The owner's standing full access gives a
+  workflow that names no `"pdw"` full access instead, as V1 has (Secret broker, Standing full PDW;
+  `TestV2StandingFullPDWEndToEnd`). The editor's Trigger panel sets it (Runs
+  ask for PDW: Default (as PDW settings say), Read-only, Read and write, No PDW) and, once saved as V2, its owner's
   read-only grant (Secret broker, Read-only PDW for a workflow). `TestV2DefaultPDWEndToEnd` runs it
   end to end through a run's own route (the runner's relay, the gateway's `/pdw/` route and the
   secret broker, with PDW's `{"ok", "data"}` answers): a granted run lists the tools and reads

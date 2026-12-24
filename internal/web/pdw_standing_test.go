@@ -3,9 +3,12 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
 // The owner turns standing read-only PDW for V2 workflows on from PDW settings in a signed-in,
@@ -121,6 +124,82 @@ func TestPDWStandingReadRoutes(t *testing.T) {
 	}
 	if got := sqlQuery(t, h, `SELECT covered_by, effective_approval FROM workflow_pdw_access WHERE workflow_id = '`+wf+`'`); !strings.Contains(got, "workflow") || !strings.Contains(got, "per_run") {
 		t.Fatalf("restored: %s", got)
+	}
+}
+
+// The owner raises standing read to full access, and returns it to read-only, with the same two
+// routes: a signed-in same-origin browser session only, on the review they saw. A host key, no
+// session, a cross-site request, another account, an unconfirmed or stale decision, and an access
+// the routes do not know are refused and change nothing.
+func TestPDWStandingFullRoutes(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	acct := ts.fixture.acct
+	key := keyOf(t, h, "host-a")
+	const path = "/api/pdw/standing-read"
+	if _, err := (&secretbroker.Admin{DB: d.Owner}).CreateCatalog(t.Context(), acct.ID, acct.Username, secretbroker.CatalogEntry{Name: "pdw", Engine: "pdw"}); err != nil {
+		t.Fatal(err)
+	}
+	token := func(col string) string {
+		t.Helper()
+		var tok string
+		if err := d.Owner.QueryRow(t.Context(), `SELECT `+col+` FROM pdw_standing_read JOIN pdw_standing_full USING (account_id) WHERE account_id = $1`, acct.ID).Scan(&tok); err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	rec := call(t, h, http.MethodPost, path, `{"access":"read","confirm":true,"review_token":"`+token("review_token")+`"}`, sameOriginFetch)
+	var on secretbroker.StandingPDWRead
+	if err := json.Unmarshal(rec.Body.Bytes(), &on); err != nil || rec.Code != http.StatusOK || on.FullState != "off" {
+		t.Fatalf("standing read: %d %s", rec.Code, rec.Body)
+	}
+	allow := `{"access":"full","confirm":true,"review_token":"` + token("full_review_token") + `"}`
+	end := `{"access":"full","grant_id":"` + on.GrantID + `"}`
+	otherCookie := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
+	refusals := func(method, body string, other int) {
+		t.Helper()
+		for _, tc := range []struct {
+			name string
+			rec  *httptest.ResponseRecorder
+			want int
+		}{
+			{"host key", call(t, anon(h), method, path, body, map[string]string{"Authorization": "Bearer " + key}), http.StatusUnauthorized},
+			{"signed out", call(t, anon(h), method, path, body, sameOriginFetch), http.StatusUnauthorized},
+			{"cross-site", call(t, h, method, path, body, map[string]string{"Sec-Fetch-Site": "cross-site"}), http.StatusForbidden},
+			{"another account", call(t, anon(h), method, path, body, sameOriginFetch, otherCookie), other},
+			{"unknown access", call(t, h, method, path, strings.Replace(body, `"full"`, `"write"`, 1), sameOriginFetch), http.StatusBadRequest},
+		} {
+			if tc.rec.Code != tc.want {
+				t.Errorf("%s, %s: %d %s, want %d", method, tc.name, tc.rec.Code, tc.rec.Body, tc.want)
+			}
+		}
+	}
+	refusals(http.MethodPost, allow, http.StatusConflict)
+	for body, want := range map[string]int{strings.Replace(allow, `"confirm":true,`, "", 1): http.StatusBadRequest,
+		`{"access":"full","confirm":true,"review_token":"` + token("review_token") + `"}`: http.StatusConflict} {
+		if rec := call(t, h, http.MethodPost, path, body, sameOriginFetch); rec.Code != want {
+			t.Errorf("%s: %d %s, want %d", body, rec.Code, rec.Body, want)
+		}
+	}
+	if got := sqlQuery(t, h, `SELECT full_state FROM pdw_standing_full`); !strings.Contains(got, `"off"`) {
+		t.Fatalf("a refused decision turned it on: %s", got)
+	}
+	if rec := call(t, h, http.MethodPost, path, allow, sameOriginFetch); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"full_state":"on"`) {
+		t.Fatalf("allow: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPost, path, allow, sameOriginFetch); rec.Code != http.StatusConflict {
+		t.Fatalf("twice: %d %s", rec.Code, rec.Body)
+	}
+	refusals(http.MethodDelete, end, http.StatusNotFound)
+	if got := sqlQuery(t, h, `SELECT full_state, full_access_by, broker_enforces_full FROM pdw_standing_full`); !strings.Contains(got, `"on"`) || !strings.Contains(got, acct.Username) || !strings.Contains(got, "false") {
+		t.Fatalf("SQL: %s", got)
+	}
+	if rec := call(t, h, http.MethodDelete, path, end, sameOriginFetch); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"full_state":"off"`) || !strings.Contains(rec.Body.String(), `"state":"on"`) {
+		t.Fatalf("end: %d %s", rec.Code, rec.Body)
+	}
+	if got := sqlQuery(t, h, `SELECT action FROM audit_log ORDER BY created_at`); !strings.Contains(got, "secret_policy.standing_full_enabled") || !strings.Contains(got, "secret_policy.standing_full_revoked") {
+		t.Fatalf("the audit log: %s", got)
 	}
 }
 

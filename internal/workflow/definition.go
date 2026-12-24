@@ -102,7 +102,8 @@ const (
 // EffectivePDW is the PDW access runs of d request through the gateway: "" for a V1 workflow
 // (its agents use the host's own PDW login) or a V2 one that opts out (none), write when it asks
 // for write, and read otherwise, so a V2 workflow, an older one that names no pdw included, gets
-// read-only PDW without opting in, wherever an owner's grant allows it.
+// read-only PDW without opting in, wherever an owner's grant allows it. For one that names no pdw,
+// read is only the default: the owner's standing full access raises it (README "Secret broker").
 func (d Definition) EffectivePDW() string {
 	switch {
 	case !d.IsV2() || d.PDW == PDWNone:
@@ -472,6 +473,7 @@ type Vars struct {
 	StartStep                int          // step index to resume at (0 for new runs, preserved step for rescheduled runs)
 	OnDevbox                 bool         // the run is on a burst devbox, which has none of the account's logins
 	ResumeContext            string       // optional handoff context when resuming a run moved off a devbox
+	PDWAccess                string       // a V2 run's PDW access as its container was admitted (none, read or write); "" when not recorded
 }
 
 func (v Vars) fill(s string) string {
@@ -625,7 +627,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"Preserve scratch needed by later steps. A worker reports back and ends its turn; the orchestrator owns reuse and archiving. " +
 		"After a successful ask, end your turn and wait for the reply message; do not poll or create a wakeup.\n\n" +
 		PublicRepoRule + "\n\n")
-	if r := pdwRule(d); r != "" {
+	if r := pdwRule(d, v.PDWAccess); r != "" {
 		b.WriteString(r + "\n\n")
 	}
 	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done, failed or canceled.\n\n")
