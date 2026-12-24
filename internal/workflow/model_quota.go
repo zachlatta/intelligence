@@ -25,6 +25,7 @@ const (
 	ModelQuotaAlertAfter = 30 * time.Minute
 
 	modelQuotaCheckEvery    = time.Minute
+	modelQuotaRetryEvery    = 5 * time.Second
 	modelQuotaAlertMaxTries = 10
 	modelQuotaAlertLockKey  = 0x6d6f64656c71756f // "modelquo"
 )
@@ -207,10 +208,9 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var failures []error
-	for _, id := range ids {
-		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status = 'running' AND r.orchestrator_id <> '' FOR UPDATE OF r SKIP LOCKED`, id))
+	return e.sweepRuns("resume model wait", ids, func(id string, wait time.Duration) error {
+		return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND r.status = 'running' AND r.orchestrator_id <> ''`, id)
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -261,11 +261,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 			}
 			return e.refreshActivity(ctx, tx, r)
 		})
-		if err != nil {
-			failures = append(failures, fmt.Errorf("resume model wait %s: %w", id, err))
-		}
-	}
-	return errors.Join(failures...)
+	})
 }
 
 func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
@@ -284,24 +280,22 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	type target struct {
-		id, host string
-	}
-	targets, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (target, error) {
-		var t target
-		return t, row.Scan(&t.id, &t.host)
-	})
-	if err != nil {
+	var ids []string
+	hosts := map[string]string{}
+	var id, host string
+	if _, err := pgx.ForEachRow(rows, []any{&id, &host}, func() error {
+		ids, hosts[id] = append(ids, id), host
+		return nil
+	}); err != nil {
 		return err
 	}
-	var failures []error
-	for _, tgt := range targets {
-		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	return e.sweepRuns("resume parked ask", ids, func(id string, wait time.Duration) error {
+		return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			// Same lock order as startNext, StartNow, and replyTxRecording: queue lock before run row.
-			if err := lockQueue(ctx, tx, tgt.host); err != nil {
+			if err := lockQueue(ctx, tx, hosts[id]); err != nil {
 				return err
 			}
-			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status = 'waiting' AND r.orchestrator_id <> '' FOR UPDATE OF r SKIP LOCKED`, tgt.id))
+			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND r.status = 'waiting' AND r.orchestrator_id <> ''`, id)
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -415,11 +409,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			_, err = e.keepAheadAsk(ctx, tx, r.ID, "")
 			return err
 		})
-		if err != nil {
-			failures = append(failures, fmt.Errorf("resume parked ask %s: %w", tgt.id, err))
-		}
-	}
-	return errors.Join(failures...)
+	})
 }
 
 func (e *Engine) reconcileModelQuotaAlerts(ctx context.Context) error {
@@ -572,10 +562,18 @@ func (e *Engine) quotaAlertNotice(ctx context.Context, tx pgx.Tx, a quotaAlert, 
 	}, nil
 }
 
-// RunModelQuotaWatcher checks every minute until ctx ends. More than one instance may safely run it.
+// modelQuotaNextCheck is how long after a pass that ended with err the watcher checks again: a
+// minute, or seconds when the pass had to leave a locked run waiting.
+func modelQuotaNextCheck(err error) time.Duration {
+	if errors.Is(err, errRunLocked) {
+		return modelQuotaRetryEvery
+	}
+	return modelQuotaCheckEvery
+}
+
+// RunModelQuotaWatcher checks every minute until ctx ends, and again within seconds after a pass
+// that left a run locked, which it logs. More than one instance may safely run it.
 func (e *Engine) RunModelQuotaWatcher(ctx context.Context) {
-	tick := time.NewTicker(modelQuotaCheckEvery)
-	defer tick.Stop()
 	for {
 		bounded, cancel := context.WithTimeout(ctx, 45*time.Second)
 		err := e.ReconcileModelWaits(bounded)
@@ -586,7 +584,7 @@ func (e *Engine) RunModelQuotaWatcher(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-time.After(modelQuotaNextCheck(err)):
 		}
 	}
 }

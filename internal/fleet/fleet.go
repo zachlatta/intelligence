@@ -69,7 +69,8 @@ func (r *Registry) Record(ctx context.Context, rep hostclient.Report, at time.Ti
 }
 
 // RecordStream accepts reports only from the current stream. The host row lock
-// keeps a replacement from inheriting a report's retry capability.
+// keeps a replacement from inheriting a report's retry capability. It is FOR NO KEY UPDATE, which
+// lets others insert rows that reference the host (a command, a model wait) during a long report.
 func (r *Registry) RecordStream(ctx context.Context, rep hostclient.Report, at time.Time, stream string) error {
 	return r.record(ctx, rep, at, stream)
 }
@@ -83,7 +84,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		if stream != "" {
 			var prevScopedRemove bool
-			err := tx.QueryRow(ctx, "SELECT scoped_remove FROM hosts WHERE name = $1 AND stream_id = $2 FOR UPDATE",
+			err := tx.QueryRow(ctx, "SELECT scoped_remove FROM hosts WHERE name = $1 AND stream_id = $2 FOR NO KEY UPDATE",
 				rep.Name, stream).Scan(&prevScopedRemove)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errors.New("host stream was replaced")
@@ -231,25 +232,28 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 	})
 }
 
+// goneChats are the saved chats of host $1 to remove: a transcript stays with its agent while Paseo
+// has it, and for good with a run's or a bot turn's. This reads the tables, not recorded_agents,
+// which rebuilds every kept agent to say so: seconds on a host with thousands of captured agents,
+// while the report held its runs.
+const goneChats = `FROM transcripts t WHERE t.host = $1
+	AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.host = t.host AND a.id = t.agent_id)
+	AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = t.host AND h.agent_id = t.agent_id)
+	AND NOT EXISTS (SELECT 1 FROM bot_turns b WHERE b.host = t.host AND b.agent_id = t.agent_id AND b.agent_id <> '')`
+
 // removeArchivedChats deletes the saved chats of agents host no longer has, and audits how many. A
 // host that has left its account (its stream outlives its key a moment) keeps them: nobody's log
 // could say they went.
 func removeArchivedChats(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
-	// A transcript stays with its agent while Paseo has it, and for good with a run's or a bot turn's.
-	// This reads the tables, not recorded_agents, which rebuilds every kept agent to say so.
-	const gone = `FROM transcripts t WHERE t.host = $1
-		AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.host = t.host AND a.id = t.agent_id)
-		AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = t.host AND h.agent_id = t.agent_id)
-		AND NOT EXISTS (SELECT 1 FROM bot_turns b WHERE b.host = t.host AND b.agent_id = t.agent_id AND b.agent_id <> '')`
 	var some bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+gone+`)`, host).Scan(&some); err != nil || !some {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+goneChats+`)`, host).Scan(&some); err != nil || !some {
 		return err
 	}
 	account, err := hostAccountIDTx(ctx, tx, host)
 	if err != nil || account == nil {
 		return err
 	}
-	chats, err := tx.Exec(ctx, `DELETE `+gone, host)
+	chats, err := tx.Exec(ctx, `DELETE `+goneChats, host)
 	if err != nil {
 		return err
 	}

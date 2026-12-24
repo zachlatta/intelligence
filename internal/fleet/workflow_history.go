@@ -11,8 +11,17 @@ import (
 // a V2 container run's agents are not the host's Paseo agents.
 // Reports call it before and after replacing live rows; terminal moves take one final snapshot before
 // setting finished_at. runID limits a terminal move to its own run; reports pass "".
-// Shared run locks serialize capture with terminal moves, so membership freezes at completion.
+//
+// Membership freezes at completion: a report locks the runs it captures FOR KEY SHARE until it
+// commits, which only FOR UPDATE conflicts with, so every transaction that sets finished_at must
+// hold its run FOR UPDATE first (a final snapshot takes it here). A weaker lock is enough for a
+// change that leaves the run unfinished: the watchdogs take FOR NO KEY UPDATE, so a host whose
+// reports are long or frequent does not keep them from its runs (workflow.sweepLock).
 func CaptureWorkflowAgents(ctx context.Context, tx pgx.Tx, host, runID string, at time.Time) error {
+	lock := "FOR KEY SHARE OF r"
+	if runID != "" {
+		lock = "FOR UPDATE OF r"
+	}
 	rows, err := tx.Query(ctx, `WITH RECURSIVE candidates AS MATERIALIZED (
   SELECT r.id, r.host, r.workspace_id, r.orchestrator_id, r.project_agent_id
   FROM workflow_runs r
@@ -20,7 +29,7 @@ func CaptureWorkflowAgents(ctx context.Context, tx pgx.Tx, host, runID string, a
     AND (EXISTS (SELECT 1 FROM workspaces w WHERE w.host=r.host AND w.id=r.workspace_id AND w.listed)
       OR EXISTS (SELECT 1 FROM agents a JOIN workspaces w ON w.host=a.host AND w.id=a.workspace_id
         WHERE a.host=r.host AND a.id=r.project_agent_id AND w.listed))
-  ORDER BY r.id FOR SHARE OF r
+  ORDER BY r.id `+lock+`
  ), nodes AS MATERIALIZED (
   SELECT c.id AS run_id, a.host, a.id, a.parent_id, a.workspace_id
   FROM candidates c JOIN agents a ON a.host=c.host

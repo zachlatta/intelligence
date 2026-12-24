@@ -5606,7 +5606,12 @@ run event, opens no model-quota wait and never queues a login switch.
 When no member of a requested model group is eligible, the run enters a model-quota wait state
 (`workflow_model_waits`, `activity_waiting_on = 'model quota'`) instead of asking the account owner
 or stalling. Intelligence checks every minute and resumes the orchestrator automatically with a
-fresh suggestion once an eligible model returns. A wait (like each suggestion, in
+fresh suggestion once an eligible model returns. A report from the run's host does not hold this up,
+however long it takes to store: reports lock the runs they capture `FOR KEY SHARE`, and the
+watchdogs lock a run `FOR NO KEY UPDATE`, which only a transaction changing that run conflicts with
+(whatever ends a run takes `FOR UPDATE`, which waits for the report). A run that such a transaction
+holds is tried again in the same pass, for up to 10 seconds; if it is still held, the server logs it and
+checks again 5 seconds later. A wait (like each suggestion, in
 `workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model
 never ends it. Runs already parked on a model-only ask resume the
 same way with their ask resolved. If a host stays blocked on model quota for 30 minutes,

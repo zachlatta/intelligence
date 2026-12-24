@@ -46,7 +46,7 @@ func (e *Engine) ReconcileStalls(ctx context.Context) error {
 	var failures []error
 	for _, id := range ids {
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id=$1 AND `+stallEligible+` FOR UPDATE OF r SKIP LOCKED`, id))
+			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id=$1 AND `+stallEligible+` `+sweepLock, id))
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}

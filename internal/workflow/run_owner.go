@@ -198,7 +198,7 @@ func (e *Engine) SendAgentAskAlerts(ctx context.Context) error {
 		pctx, flush := e.CollectPushes(ctx)
 		err := pgx.BeginFunc(pctx, e.p, func(tx pgx.Tx) error {
 			// answered meanwhile, or locked by a move: the next pass looks again
-			r, err := scanRun(tx.QueryRow(pctx, runSelect+`WHERE r.id = $2 AND r.id::text IN (`+agentAsksDue+`) FOR UPDATE OF r SKIP LOCKED`, e.Now(), id))
+			r, err := scanRun(tx.QueryRow(pctx, runSelect+`WHERE r.id = $2 AND r.id::text IN (`+agentAsksDue+`) `+sweepLock, e.Now(), id))
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -436,7 +436,7 @@ func (e *Engine) refreshBotWaitingRunsTx(ctx context.Context, tx pgx.Tx, account
 // skipped (the move records its own wait, and the next sweep catches the rest), so refreshing
 // several runs in one transaction cannot deadlock.
 func (e *Engine) refreshWaitingOnTx(ctx context.Context, tx pgx.Tx, id string) error {
-	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status IN ('waiting', 'parked_signoff', 'running', 'stalled') FOR UPDATE OF r SKIP LOCKED`, id))
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status IN ('waiting', 'parked_signoff', 'running', 'stalled') `+sweepLock, id))
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
