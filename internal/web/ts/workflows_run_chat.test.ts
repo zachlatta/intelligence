@@ -182,6 +182,13 @@ describe("workflows_run/chat.ts", () => {
     expect(document.getElementById("chat")?.classList.contains("show-activity")).toBe(true);
   });
 
+  test("a pause that ends with nothing else changed tells the page to refresh", () => {
+    es().emit("run", state({ statusLabel: "paused", currentActivity: "Stopped for room" }));
+    expect(changes.length).toBe(0);
+    es().emit("run", state({ currentActivity: "Stopped for room" }));
+    expect(changes.length).toBe(1);
+  });
+
   test("a truncated transcript links to the whole; done closes the stream", () => {
     es().emit("agents", { agents: AGENTS });
     es().emit("blocks", blocks("orch", 151, [[151, 9, "<p>late</p>"]], { reset: true, truncated: true }));

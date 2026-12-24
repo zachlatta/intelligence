@@ -207,6 +207,7 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 		{[]string{"project", "--run", "r1", "none"}, Move{Move: "project", Directory: "none"}},
 		{[]string{"next", "--run", "r1", "--summary", "built it"}, Move{Move: "next", Summary: "built it"}},
 		{[]string{"summarize", "--run", "r1", "--summary", "Summarize workflow run titles"}, Move{Move: "summarize", Summary: "Summarize workflow run titles"}},
+		{[]string{"status", "--run", "r1", "--now", "Stopped for room.", "--paused", "--waiting-on", "r2"}, Move{Move: "status", Now: "Stopped for room.", Paused: true, WaitingOn: "r2"}},
 		{[]string{"status", "--run", "r1", "--now", "Running checks.", "--eta", "2026-12-01T22:00:00Z"}, Move{Move: "status", Now: "Running checks.", ETA: "2026-12-01T22:00:00Z"}},
 		{[]string{"back", "--run", "r1", "build", "--why", "no test"}, Move{Move: "back", Step: "build", Why: "no test"}},
 		{[]string{"back", "--why", "no test", "--run", "r1", "build"}, Move{Move: "back", Step: "build", Why: "no test"}},
@@ -250,6 +251,7 @@ func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
 		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "other"},       // other without --why
 		{"cancel", "--run", "r1", "extra", "--why", "stop"},                  // cancel takes no positional arg
 		{"cancel", "--why", "stop"},                                          // no run
+		{"next", "--run", "r1", "--paused"},                                  // --paused is status's
 	} {
 		if code, _, errOut := runCLI(t, home, "", args...); code == 0 || errOut == "" {
 			t.Errorf("%v: %d, want a usage error", args, code)

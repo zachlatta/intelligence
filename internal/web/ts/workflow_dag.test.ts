@@ -489,6 +489,20 @@ describe("workflow_dag view", () => {
     expect(longToken[1]?.endsWith("…")).toBe(true);
   });
 
+  test("the drawer heads an activity Now only while the run is at work", async () => {
+    const h = await harness([
+      node("a", "running", { current_activity: "Reads the change" }),
+      node("b", "queued", { current_activity: "Reads the change" }),
+    ], []);
+    try {
+      const heads = ["a", "b"].map((id) => {
+        click(h.el.querySelector(`.dag-node[data-key="run:${id}"] .dag-card`));
+        return [...h.el.querySelectorAll(".dag-detail .dag-d-line b")].map((b) => b.textContent);
+      });
+      expect(heads).toEqual([["Now"], ["Last report"]]);
+    } finally { await h.cleanup(); }
+  });
+
   test("DAG node cards wrap multi-line summaries and detail drawer shows the full summary", async () => {
     const longSummary = "Propagate proposal summaries onto workflow runs, preserve them on retry, and render readable multi-line cards on the DAG map";
     const h = await harness([

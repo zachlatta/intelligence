@@ -30,7 +30,8 @@ The agents of a workflow run move it with these, on the run's host:
   answer    --run <id> --not-needed <reason>|@<file>|-   no answer is due (not a request)
   project   --run <id> <directory>|none   the project finder's answer
   summarize --run <id> --summary <text>|@<file>|-   save a short task summary without moving the run
-  status    --run <id> --now <sentence>|@<file>|- [--eta <RFC3339>] [--waiting-on <who>]   report current activity without advancing
+  status    --run <id> --now <sentence>|@<file>|- [--eta <RFC3339>] [--waiting-on <who>] [--paused]   report current activity without advancing;
+                                       --paused says the run has stopped for now, until it reports again without it, moves or is told to go on
   next      --run <id> [--summary <text>|@<file>|-] [--recheck]
                                        this step is done; prints the next step (after the last, finishes the run).
                                        Leaving a V2 run's gate needs its mechanical checks and a review passing at the
@@ -522,6 +523,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	fs.StringVar(&m.Now, "now", "", "")
 	fs.StringVar(&m.WaitingOn, "waiting-on", "", "person or party holding up the run")
 	fs.StringVar(&m.ETA, "eta", "", "")
+	fs.BoolVar(&m.Paused, "paused", false, "status: the run has stopped for now")
 	fs.StringVar(&m.Why, "why", "", "")
 	fs.StringVar(&m.Exclude, "exclude", "", "comma-separated provider/model routes to skip")
 	fs.StringVar(&m.Into, "into", "", "steer: the live run on the same deliverable")
@@ -634,6 +636,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 		if err == nil {
 			m.Secrets, err = validateSecretRequests(m.Move, m.Secrets)
 		}
+	}
+	if err == nil && m.Paused && m.Move != "status" {
+		err = errors.New("--paused goes with status")
 	}
 	if err == nil && m.Test != "" && m.Move != "land" {
 		err = errors.New("--test goes with land")

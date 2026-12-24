@@ -371,7 +371,10 @@ export function mountRunChat(section: HTMLElement, opts: RunChatOptions): RunCha
   const onRun = (s: RunStreamRun): void => {
     const changed =
       lastState !== null &&
-      (lastState.status !== s.status || lastState.step !== s.step || lastState.currentActivity !== s.currentActivity);
+      (lastState.status !== s.status ||
+        lastState.statusLabel !== s.statusLabel ||
+        lastState.step !== s.step ||
+        lastState.currentActivity !== s.currentActivity);
     lastState = s;
     if (changed) opts.onRunChange?.(s);
   };

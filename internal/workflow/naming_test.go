@@ -495,3 +495,40 @@ func TestWorktreeSlugUniquePerRunAndWithinPaseoLimit(t *testing.T) {
 		t.Fatalf("retryBranch %q is not a valid git branch: %v", br0, err)
 	}
 }
+
+// A brief that first says where the work is (its repository, host or branch) is named by the work.
+func TestTaskNameSkipsWhereTheWorkIs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, input, want string }{
+		{"a path, then the task", "Repo: /home/someone/app\n\nFix the login page", "Fix the login page"},
+		{"a macOS path", "Repo: /Users/someone/dev/app\nFix the login page", "Fix the login page"},
+		{"a home path", "repo: ~/dev/app\nFix the login page", "Fix the login page"},
+		{"owner and name", "Repository: acme/app\n\nFix the login page", "Fix the login page"},
+		{"a URL", "Repository: https://github.com/acme/app\n\nFix the login page", "Fix the login page"},
+		{"notes in brackets", "Repo: /home/someone/app (on host-1).\n\nFix the login page", "Fix the login page"},
+		{"code", "Repo: `/home/someone/app` (`github.com/acme/app`, live at `https://app.example.com/`).\n\nFix the login page", "Fix the login page"},
+		{"bold in a list", "- **Repo:** /home/someone/app\n- **Branch:** main\n\nFix the login page", "Fix the login page"},
+		{"a label, then the task", "Repository: /home/someone/app (PUBLIC: no private data)\n\nGOAL\nThe login page stops failing", "The login page stops failing"},
+		{"a heading", "Repo: /home/someone/app\n\n# A sign-off approves the change, not the base", "A sign-off approves the change, not the base"},
+		{"host and branch too", "Repo: /home/someone/app\nHost: host-1\nBranch: main\n\nFix the login page", "Fix the login page"},
+		{"working notes on the line", "Repo: /home/someone/app (acme/app). Fetch origin/main first; line numbers are for 0123abc.\n\nFix the login page", "Fix the login page"},
+		{"after frontmatter", "---\nschema: example_v1\n---\n\nRepo: /home/someone/app\n\nFix the login page", "Fix the login page"},
+		{"the task on the same line", "Repo: /home/someone/app. Fix the login page.\n\nIt fails one time in ten.", "Fix the login page"},
+		{"the task on the only line", "Repo: /home/someone/app - the login page fails", "The login page fails"},
+		{"nothing else", "Repo: /home/someone/app", "Work in app"},
+		{"nothing else, with notes", "Repo: `acme/app.git` (private)\n", "Work in app"},
+
+		{"a task about a repo", "Repo: add a LICENSE file", "Repo: add a LICENSE file"},
+		{"a task about a host", "Host: headers are dropped by the proxy", "Host: headers are dropped by the proxy"},
+		{"a repo named later", "Fix the login page\nRepo: /home/someone/app", "Fix the login page"},
+	} {
+		if got := taskName(tc.input); got != tc.want {
+			t.Errorf("%s:\n got  %q\n want %q", tc.name, got, tc.want)
+		}
+	}
+	const id = "b7ea7838-1c2d-4e5f-8a9b-0c1d2e3f4a5b"
+	title, branch := runNames(id, "Factory Task", taskName("Repo: /home/someone/app\n\nFix the login page"))
+	if title != "Factory Task: Fix the login page · b7ea78381c2d" || branch != "wf-factory-task-fix-the-login-page-b7ea78381c2d" {
+		t.Errorf("names are %q and %q", title, branch)
+	}
+}

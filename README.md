@@ -171,7 +171,9 @@ The hierarchy is hosts > workspaces > agents:
   thinking level, status, attention, parent (for sub-agents) and times.
 - `transcripts` and `transcript_entries`: each agent's transcript, its projected Paseo timeline.
   An entry keeps the daemon's item whole (`item`, jsonb); `kind` (user_message, assistant_message,
-  reasoning, tool_call, ...), `tool`, `status` and `text` are generated from it. NUL characters,
+  reasoning, tool_call, ...), `tool`, `status` and `text` are generated from it. `text` is empty for a
+  tool call: its command is `item->'detail'->>'command'` and its output `item->'detail'->>'output'`
+  (`intelligence describe transcript_entries` says where the rest is). NUL characters,
   which Postgres cannot store, become U+FFFD.
 - `workspace_diffs`: each git workspace's diff (below): its files, each with its hunks of lines, as
   `files` (jsonb), its totals, and why the daemon could not read it (`error`); the view
@@ -4148,6 +4150,11 @@ with. A run:
    - lines that are only a heading or a label (`Task:`, `## Goal`, `TASK (from Zach):`), email
      header lines (`From:`, `To:`, `Date:`, as under an email-started run's subject), and the
      Markdown marker opening a line (`#`, `-`, `1.`);
+   - the lines it opens with that say where the work is, not what it is: `Repo:` or `Repository:`
+     with a path, a URL or `owner/name`, and beside it `Host:`, `Branch:`, `Worktree:` or `Directory:`
+     with one word, each with any notes in brackets (without a repository's line, all stay). The rest of a repository's line stays when it opens a
+     request (“Repo: /w/app. Fix the login page”) or nothing follows it. A brief that says only
+     where is “Work in app”; “Repo: add a LICENSE file” is a task and stays whole;
    - image attachment references (`[attachment:<uuid>]`, see Attachments); a task of images alone
      is named “Attached image” or “2 attached images”;
    - sentences that are only a greeting, alone or with a name and a mark (“Hi!”, “Hey Claude,”,
@@ -4478,7 +4485,48 @@ The host-authenticated moves route accepts `{"move":"status","now":"...","eta":"
 it saves `workflow_runs.current_activity`, `activity_updated_at` and `activity_eta`, plus a
 `status` event, in one transaction without advancing the run. Normal account SQL isolation applies.
 Queued and ended runs refuse this move; a run waiting for a reply can still report activity.
-Lines older than 30 minutes are marked stale. Ended runs show “Last activity”.
+`--paused` (`"paused": true`) says that the run has stopped for now, such as to make room for another:
+`workflow_runs.paused_at` keeps since when, and its page and the runs table show **paused** rather
+than running. Only a running run can be paused, and it keeps its status, step, place and memory
+estimate: the flag is for readers, and neither the queue nor the stall watchdog reads it (add
+`--waiting-on <run id>` to pause for another run, which the watchdog then leaves alone as before). It
+ends by itself when the run reports again without it, makes any other move but `summarize`, gets
+input, a message or the watchdog's word to go on, or changes status or step (a trigger, so whatever
+makes the change). The notice that another run landed goes to every run on the repository and does
+not end it, unless the run was waiting on that one.
+Lines older than 30 minutes are marked stale. Ended runs show “Last activity”. A run that was queued,
+held for another run, parked on an ask or stalled is no longer doing what it last reported, so its
+line reads “Queued now. Last report: …” (Held for another run, Waiting, Stalled), and its page heads the line **Last**
+rather than **Now**, as it does a stale one. `workflow_run_activity.activity_superseded_by` is that
+rule in SQL.
+
+What is in flight, and what does it wait for, is one query:
+
+```sql
+SELECT name, owner, state, waits_on, head, needs_owner
+FROM workflow_runs_in_flight ORDER BY state, runs_behind DESC;
+```
+
+`workflow_runs_in_flight` has one row for each run that is not over, and only reads: nothing in the
+server acts on it. `state` is one of five:
+
+- `moving`: at work, starting or finding its project;
+- `paused`: it said so (`--paused`);
+- `queued`: for room on its host (`queue_position`);
+- `waiting`: for an answer, another run, a dependency, a model, its budget or its host;
+- `stalled`: it stopped and does not go on by itself (the watchdog gave up, or a dependency failed).
+
+`waits_on` names what it waits on directly: Zach or a bot, the run its approval is held for
+(`signoff_changes.hold_run_id`), its dependencies, or the run or party it named with `--waiting-on`.
+A run waits on another only if it gave the full id, and only while that run is live. `head` follows
+that through every run between, however many, and names the run or runs at the end with their
+state; `runs_behind` counts those that wait on a run, directly or not. So the runs to move first are
+`WHERE runs_behind > 0 AND head_run_ids = '{}'`. Runs that wait on each other have no head, and
+`head` says so. The state comes from what the server records, never from the words of
+`status_text`, which comes with its age and `status_current` (whether it still holds). The view builds
+on `workflow_run_wait_status`, `workflow_run_queue_priority`, `workflow_run_dependency_status` and
+`workflow_run_activity` and has no rules of its own for what those say. It holds no brief, question,
+error or command.
 The generated contract tells every orchestrator, including saved workflows, to report at
 step changes and during outside-party or long-job waits exceeding 10 minutes, saying what
 it is doing or waiting on, with no typed clock times or “since” annotations. New runs receive this contract; existing agents keep their prompts.
@@ -6667,6 +6715,7 @@ grants, across turns, with no token to keep:
   The `workflow_run_wait_status` view says for every run who it waits on now (`waiting_on`), whether
   that is Zach (`needs_owner`), and why a bot's run came back to them (`fallback_reason`,
   `fallback_notice`); the stall watchdog's sweep keeps the stored `activity_waiting_on` in step.
+  `workflow_runs_in_flight` puts that beside the run's state and the run at the head of its wait.
 - **An agent's runs.** A run that an agent started with its agent approval token
   (`workflow_runs.agent_token_id`) asks that agent first: while the token is live and lets it answer
   (`input`, or `approve` at a sign-off, in its scope), the run neither alerts Zach nor is in their

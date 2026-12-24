@@ -1010,7 +1010,7 @@
       }
     };
     const onRun = (s) => {
-      const changed = lastState !== null && (lastState.status !== s.status || lastState.step !== s.step || lastState.currentActivity !== s.currentActivity);
+      const changed = lastState !== null && (lastState.status !== s.status || lastState.statusLabel !== s.statusLabel || lastState.step !== s.step || lastState.currentActivity !== s.currentActivity);
       lastState = s;
       if (changed)
         opts.onRunChange?.(s);
