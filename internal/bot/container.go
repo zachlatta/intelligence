@@ -166,16 +166,16 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 // trailing final answer while unsettled and is an idempotent no-op once settled.
 func (s *Store) FinishContainerTurn(ctx context.Context, account int64, host, turnID string, finish hostclient.BotContainerFinish) (Turn, error) {
 	errText := strings.TrimSpace(finish.Error)
-	rawAnswer := strings.TrimSpace(finish.Answer)
-	afterAny := strings.TrimSpace(finish.AnswerAfterAnyReply)
 	clipAnswer := func(s string) string {
+		s = strings.TrimSpace(s)
 		if len(s) > maxMessageBytes {
 			return strings.ToValidUTF8(s[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
 		}
 		return s
 	}
-	rawAnswer = clipAnswer(rawAnswer)
-	afterAny = clipAnswer(afterAny)
+	rawAnswer := clipAnswer(finish.Answer)
+	afterProven := clipAnswer(finish.AnswerAfterProven)
+	afterBoundary := clipAnswer(finish.AnswerAfterBoundary)
 	var providerErr bool
 	var nonProviderFail bool
 	var alreadyDone bool
@@ -232,18 +232,29 @@ func (s *Store) FinishContainerTurn(ctx context.Context, account int64, host, tu
 		}
 		answer := rawAnswer
 		if t.Replied && finish.HasReplyMeta {
-			postedCount, err := turnPostedReplyCountTx(ctx, tx, t.ID)
+			recordedIDs, err := turnPostedReplyIDsTx(ctx, tx, t.ID)
 			if err != nil {
 				return err
 			}
+			matched := 0
+			seen := map[int64]bool{}
+			for _, id := range finish.ProvenReplyIDs {
+				if recordedIDs[id] && !seen[id] {
+					seen[id] = true
+					matched++
+				}
+			}
+			remaining := len(recordedIDs) - matched
 			switch {
-			case finish.SucceededReplyCalls >= postedCount:
+			case len(recordedIDs) == 0:
 				answer = rawAnswer
-			case finish.AnyReplyCalls >= postedCount:
-				answer = afterAny
+			case remaining == 0:
+				answer = afterProven
+			case finish.ExitCodeReplyCalls >= remaining || finish.HasExitCodeLoop:
+				answer = afterBoundary
 			default:
-				// Fail safe: a recorded reply cannot be placed in the container timeline, so never
-				// risk posting text that may have been written before that reply.
+				// Fail safe: at least one recorded reply cannot be placed unambiguously in the
+				// container timeline, so never risk posting text written before that reply.
 				answer = ""
 			}
 		}

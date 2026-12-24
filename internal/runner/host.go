@@ -1895,12 +1895,14 @@ func (m *Manager) BotDir(turnID string) (string, error) {
 // BotTurnFinish is the payload a container host's watcher posts to POST /api/bot-turns/{id}/finish
 // when the container agent settles or stops.
 type BotTurnFinish struct {
-	Answer              string `json:"answer,omitempty"`
-	AnswerAfterAnyReply string `json:"answerAfterAnyReply,omitempty"`
-	SucceededReplyCalls int    `json:"succeededReplyCalls,omitempty"`
-	AnyReplyCalls       int    `json:"anyReplyCalls,omitempty"`
-	HasReplyMeta        bool   `json:"hasReplyMeta,omitempty"`
-	Error               string `json:"error,omitempty"`
+	Answer              string  `json:"answer,omitempty"`
+	ProvenReplyIDs      []int64 `json:"provenReplyIds,omitempty"`
+	AnswerAfterProven   string  `json:"answerAfterProven,omitempty"`
+	ExitCodeReplyCalls  int     `json:"exitCodeReplyCalls,omitempty"`
+	HasExitCodeLoop     bool    `json:"hasExitCodeLoop,omitempty"`
+	AnswerAfterBoundary string  `json:"answerAfterBoundary,omitempty"`
+	HasReplyMeta        bool    `json:"hasReplyMeta,omitempty"`
+	Error               string  `json:"error,omitempty"`
 }
 
 // FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
