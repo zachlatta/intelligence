@@ -475,24 +475,14 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 	if len(checks) == 0 {
 		return res, nil
 	}
-	if err := os.RemoveAll(scratch); err != nil {
+	if scratch == "" {
+		return res, errors.New("gate needs a scratch directory")
+	}
+	wt, cleanup, err := addScratchWorktree(ctx, env, repo, scratch, sha)
+	if err != nil {
 		return res, err
 	}
-	if err := os.MkdirAll(filepath.Dir(scratch), 0o700); err != nil {
-		return res, err
-	}
-	_, _ = git(ctx, env, repo, "worktree", "prune")
-	if _, err := git(ctx, env, repo, "worktree", "add", "--detach", "--force", scratch, sha); err != nil {
-		return res, err
-	}
-	defer func() {
-		// The context may be over: cleaning up still has to happen.
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		_, _ = git(cctx, env, repo, "worktree", "remove", "--force", scratch)
-		_ = os.RemoveAll(scratch)
-		_, _ = git(cctx, env, repo, "worktree", "prune")
-	}()
+	defer cleanup()
 	ordered := make([]GateCheck, 0, len(checks))
 	for _, heavy := range []bool{false, true} {
 		for _, c := range checks {
@@ -505,7 +495,7 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 	for _, c := range ordered {
 		o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
 		if !failed {
-			o = runCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), scratch, c)
+			o = runCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), wt, c)
 			failed = c.Required && o.Result != GatePass
 		}
 		res.Checks = append(res.Checks, o)

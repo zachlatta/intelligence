@@ -388,7 +388,7 @@ true
 	}
 	first, second := containers[runs[0]], containers[runs[1]]
 	head := dockerT(t, "exec", "--user", fmt.Sprint(os.Getuid()), "--workdir", "/work/app", first, "git", "rev-parse", "HEAD")
-	if g, err := m.Gate(t.Context(), runs[0], head, nil); err != nil || !g.Passed() || len(g.Checks) != 1 {
+	if g, err := m.Gate(t.Context(), runs[0], "env-gate-1", head, nil); err != nil || !g.Passed() || len(g.Checks) != 1 {
 		t.Fatalf("a gate's check on its scratch checkout: %+v (%v)", g, err)
 	}
 

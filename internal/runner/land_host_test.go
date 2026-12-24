@@ -37,6 +37,30 @@ type landEngine struct {
 }
 
 func (e *landEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (ExecResult, error) {
+	if len(argv) >= 4 && argv[0] == "sh" && argv[1] == "-c" {
+		switch argv[3] {
+		case attemptArg0Alive:
+			return ExecResult{ExitCode: 1}, nil
+		case attemptArg0Signal:
+			return ExecResult{}, nil
+		case attemptArg0Launch:
+			if len(argv) < 7 {
+				return ExecResult{ExitCode: 2, Output: "bad launch argv"}, nil
+			}
+			out := filepath.Join(e.io, strings.TrimPrefix(argv[4], IODir+"/"))
+			inner := argv[6:]
+			e.execs.Add(1)
+			res, err := e.exec(ctx, inner, out)
+			if err != nil {
+				return ExecResult{}, err
+			}
+			_ = os.MkdirAll(out, 0o700)
+			_ = os.WriteFile(filepath.Join(out, attemptPIDFile), []byte("42\n"), 0o600)
+			_ = os.WriteFile(filepath.Join(out, attemptLogFile), []byte(res.Output), 0o600)
+			_ = os.WriteFile(filepath.Join(out, attemptExitFile), []byte(fmt.Sprintf("%d\n", res.ExitCode)), 0o600)
+			return ExecResult{}, nil
+		}
+	}
 	e.execs.Add(1)
 	out := ""
 	for i, a := range argv {

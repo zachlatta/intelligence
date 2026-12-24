@@ -469,24 +469,11 @@ func laterDeploy(ctx context.Context, env []string, repo, remote string, o Verif
 
 // runSmoke runs the smoke checks on a scratch checkout of o.Sha, told the deploy's URL and commit.
 func runSmoke(ctx context.Context, env []string, repo string, o VerifyOptions, d DeployConfig, smoke []GateCheck) ([]GateOutcome, bool, error) {
-	scratch := o.Scratch
-	if err := os.RemoveAll(scratch); err != nil {
+	scratch, cleanup, err := addScratchWorktree(ctx, env, repo, o.Scratch, o.Sha)
+	if err != nil {
 		return nil, false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(scratch), 0o700); err != nil {
-		return nil, false, err
-	}
-	_, _ = git(ctx, env, repo, "worktree", "prune")
-	if _, err := git(ctx, env, repo, "worktree", "add", "--detach", "--force", scratch, o.Sha); err != nil {
-		return nil, false, err
-	}
-	defer func() {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		_, _ = git(cctx, env, repo, "worktree", "remove", "--force", scratch)
-		_ = os.RemoveAll(scratch)
-		_, _ = git(cctx, env, repo, "worktree", "prune")
-	}()
+	defer cleanup()
 	out, ok := runCheckList(ctx, withEnv(env, "INTELLIGENCE_GATE_SHA="+o.Sha, "INTELLIGENCE_DEPLOY_SHA="+o.Sha,
 		"INTELLIGENCE_DEPLOY_URL="+d.VersionURL), scratch, smoke)
 	return out, ok, nil

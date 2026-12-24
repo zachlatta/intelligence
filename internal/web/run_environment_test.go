@@ -168,7 +168,7 @@ func TestV2RunStartsWithItsEnvironment(t *testing.T) {
 			t.Errorf("the run's page lacks %q", want)
 		}
 	}
-	res, err := g.m.Gate(ctx, run, e2eGit(t, filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "work", "app"), "rev-parse", "HEAD"), nil)
+	res, err := g.m.Gate(ctx, run, "env-gate-1", e2eGit(t, filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "work", "app"), "rev-parse", "HEAD"), nil)
 	if err != nil || !res.Passed() || len(res.Checks) != 1 {
 		t.Fatalf("gate %+v (%v)", res, err)
 	}

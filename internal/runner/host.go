@@ -72,8 +72,14 @@ type HostConfig struct {
 	// it (repocopy.go). Off, every start downloads its repository, and what copies there are go.
 	SavedCopies bool
 	gitConfig   [][2]string // tests: more configuration for the git the host itself runs
-	Logf        func(format string, args ...any)
-	Now         func() time.Time
+	// AttemptPoll is how often tracked gate/land/verify attempts poll for completion; default 100ms.
+	AttemptPoll time.Duration
+	// AttemptStopGrace is the SIGTERM-to-SIGKILL grace when stopping a prior attempt; default 5s.
+	AttemptStopGrace time.Duration
+	// AttemptOrphanTTL bounds how long completed attempt dirs stay on startup before pruning; default 24h.
+	AttemptOrphanTTL time.Duration
+	Logf             func(format string, args ...any)
+	Now              func() time.Time
 }
 
 // CreateSpec is one run container to create (the run_container_create command).
@@ -589,6 +595,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	if dirErr == nil {
 		dirErr = os.RemoveAll(ioDir)
+	}
+	if dirErr == nil {
+		dirErr = os.RemoveAll(filepath.Join(dir, attemptsDirName))
 	}
 	if dirErr == nil {
 		dirErr = os.MkdirAll(ioDir, 0o700)
@@ -1159,11 +1168,15 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 var ErrNoCheckout = errors.New("this run has no repository to check")
 
 // Gate runs the checks the run's repository declares at sha (`intelligence runner gate`, in the
-// container, on a scratch checkout of sha) and returns their outcomes. It does not hold the run's
-// lock: checks may take most of an hour, and moves and checkpoints go on meanwhile.
+// container, on a scratch checkout of sha) and returns their outcomes. It tracks the execution in
+// r.dir/io/gate-<cmdID> so a host restart rejoins or reads the completed result without starting
+// duplicate checks, and terminates any stale prior gate attempt when a new cmdID arrives.
 // reviewed is the run's commits its gates reviewed or its sign-offs decided on, which the result
 // says Head is an ordinary rebase of (GateResult.RebaseOf).
-func (m *Manager) Gate(ctx context.Context, runID, sha string, reviewed []string) (GateResult, error) {
+func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed []string) (GateResult, error) {
+	if !ValidCommandID(cmdID) {
+		return GateResult{}, fmt.Errorf("%q is not a valid command id", cmdID)
+	}
 	r := m.get(runID)
 	if r == nil {
 		return GateResult{}, ErrNoRun
@@ -1174,10 +1187,7 @@ func (m *Manager) Gate(ctx context.Context, runID, sha string, reviewed []string
 	if !shaRE.MatchString(sha) {
 		return GateResult{}, fmt.Errorf("%q is not a commit's id", sha)
 	}
-	name := "gate-" + sha[:12]
-	out := filepath.Join(r.dir, "io", name)
-	defer func() { _ = os.RemoveAll(out) }()
-	argv := []string{"intelligence", "runner", "gate", "--sha", sha, "--out", filepath.Join(IODir, name)}
+	argv := []string{"intelligence", "runner", "gate", "--sha", sha, "--out", attemptContainerDir(attemptKindGate, cmdID)}
 	var ok []string
 	for _, c := range reviewed {
 		if shaRE.MatchString(c) && len(ok) < maxGateReviewed {
@@ -1188,10 +1198,11 @@ func (m *Manager) Gate(ctx context.Context, runID, sha string, reviewed []string
 	if len(ok) > 0 {
 		vars = append(vars, GateReviewedEnv+"="+strings.Join(ok, ","))
 	}
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, r.checkEnv()...)))
+	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindGate, cmdID, sha, withVars(argv, append(vars, r.checkEnv()...)))
 	if err != nil {
 		return GateResult{}, err
 	}
+	defer cleanup()
 	if res.ExitCode != 0 {
 		return GateResult{}, fmt.Errorf("the runner could not run the checks (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 20))
 	}
@@ -1210,9 +1221,12 @@ const LandTokenTTL = 30 * time.Minute
 
 // Verify verifies the deploy of the landed commit sha (`intelligence runner verify`, in the
 // container): it polls the deploy's version URL until it reports sha, runs the smoke checks, and
-// under auto_revert leaves a commit reverting base..sha for the land service. Like Gate, it does not
-// hold the run's lock.
-func (m *Manager) Verify(ctx context.Context, runID, sha, base string) (VerifyResult, error) {
+// under auto_revert leaves a commit reverting base..sha for the land service. Like Gate, it tracks
+// the execution in r.dir/io/verify-<cmdID> so host restarts rejoin or collect the saved result.
+func (m *Manager) Verify(ctx context.Context, runID, cmdID, sha, base string) (VerifyResult, error) {
+	if !ValidCommandID(cmdID) {
+		return VerifyResult{}, fmt.Errorf("%q is not a valid command id", cmdID)
+	}
 	r := m.get(runID)
 	if r == nil {
 		return VerifyResult{}, ErrNoRun
@@ -1223,18 +1237,16 @@ func (m *Manager) Verify(ctx context.Context, runID, sha, base string) (VerifyRe
 	if !shaRE.MatchString(sha) || (base != "" && !shaRE.MatchString(base)) {
 		return VerifyResult{}, fmt.Errorf("%q is not a commit's id", sha)
 	}
-	name := "verify-" + sha[:12]
-	out := filepath.Join(r.dir, "io", name)
-	defer func() { _ = os.RemoveAll(out) }()
 	argv := []string{"intelligence", "runner", "verify", "--sha", sha}
 	if base != "" {
 		argv = append(argv, "--base", base)
 	}
-	argv = append(argv, "--out", filepath.Join(IODir, name))
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, r.checkEnv()))
+	argv = append(argv, "--out", attemptContainerDir(attemptKindVerify, cmdID))
+	res, out, cleanup, err := m.runTrackedAttempt(ctx, r, attemptKindVerify, cmdID, sha, withVars(argv, r.checkEnv()))
 	if err != nil {
 		return VerifyResult{}, err
 	}
+	defer cleanup()
 	if res.ExitCode != 0 {
 		return VerifyResult{}, fmt.Errorf("the runner could not verify the deploy (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 20))
 	}
@@ -1532,6 +1544,9 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 	}
 	if replaced {
 		return stopped, errors.Join(errs...)
+	}
+	if stopped {
+		scrubLandTokens(r.dir)
 	}
 	if how != failedStart {
 		if stopped {
@@ -1858,8 +1873,12 @@ func (m *Manager) Resume(ctx context.Context) error {
 			continue
 		}
 		if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err != nil || !ok {
+			if err == nil {
+				m.pruneRunAttempts(ctx, r, false)
+			}
 			continue
 		}
+		m.pruneRunAttempts(ctx, r, true)
 		if err := m.serveAgentSock(r); err != nil {
 			errs = append(errs, err)
 			continue

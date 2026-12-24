@@ -541,6 +541,9 @@ func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 
 // gateCommandUpdated records a finished run_container_gate's outcomes as the commit's attestations.
 func (e *Engine) gateCommandUpdated(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
+	if !c.Finished() {
+		return nil
+	}
 	var a hostclient.RunContainerGateArgs
 	if err := json.Unmarshal(c.Args, &a); err != nil || !uuidRe.MatchString(a.RunID) || !commitRe.MatchString(a.Sha) {
 		return nil

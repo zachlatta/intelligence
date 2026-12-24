@@ -21,9 +21,11 @@ type fakeRunContainers struct {
 	removed    []bool
 	removeReqs []runner.RemoveRequest
 	gates      []string
+	gateCmds   []string
 	lands      []string
 	landReqs   []runner.LandRequest
 	verifies   []string
+	verifyCmds []string
 	failNext   error
 }
 
@@ -33,13 +35,15 @@ func (f *fakeRunContainers) Land(_ context.Context, q runner.LandRequest) (runne
 	return runner.LandResult{Outcome: runner.LandLanded, Sha: q.Sha, Landed: q.Sha, Attempts: 1}, f.failNext
 }
 
-func (f *fakeRunContainers) Verify(_ context.Context, _ string, sha, base string) (runner.VerifyResult, error) {
+func (f *fakeRunContainers) Verify(_ context.Context, _ string, cmdID, sha, base string) (runner.VerifyResult, error) {
 	f.verifies = append(f.verifies, sha+"/"+base)
+	f.verifyCmds = append(f.verifyCmds, cmdID)
 	return runner.VerifyResult{Outcome: runner.VerifyVerified, Sha: sha, Polls: 1}, f.failNext
 }
 
-func (f *fakeRunContainers) Gate(_ context.Context, _ string, sha string, _ []string) (runner.GateResult, error) {
+func (f *fakeRunContainers) Gate(_ context.Context, _ string, cmdID, sha string, _ []string) (runner.GateResult, error) {
 	f.gates = append(f.gates, sha)
+	f.gateCmds = append(f.gateCmds, cmdID)
 	return runner.GateResult{Head: sha, Source: runner.GatesFile, Checks: []runner.GateOutcome{{Name: "test", Result: runner.GatePass, Required: true}}}, f.failNext
 }
 
@@ -153,8 +157,8 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 	}
 	sha := strings.Repeat("b", 40)
 	res, err = w.Execute(t.Context(), Command{ID: "c5", Kind: RunContainerGateKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","step":2}`)})
-	if err != nil || res.RunContainer.Gate == nil || res.RunContainer.Gate.Head != sha || !res.RunContainer.Gate.Passed() || f.gates[0] != sha {
-		t.Fatalf("gate: %+v %v", res, err)
+	if err != nil || res.RunContainer.Gate == nil || res.RunContainer.Gate.Head != sha || !res.RunContainer.Gate.Passed() || f.gates[0] != sha || f.gateCmds[0] != "c5" {
+		t.Fatalf("gate: %+v %v (cmds %v)", res, err, f.gateCmds)
 	}
 	res, err = w.Execute(t.Context(), Command{ID: "c6", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","requestId":3}`)})
 	if err != nil || res.RunContainer.Land == nil || res.RunContainer.Land.Outcome != runner.LandLanded || f.lands[0] != sha+"/" {
@@ -181,8 +185,24 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 		t.Fatal("a negative generation was taken")
 	}
 	res, err = w.Execute(t.Context(), Command{ID: "c7", Kind: RunContainerVerifyKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","base":"` + strings.Repeat("b", 40) + `","verificationId":4}`)})
-	if err != nil || res.RunContainer.Verify == nil || res.RunContainer.Verify.Outcome != runner.VerifyVerified || f.verifies[0] != sha+"/"+strings.Repeat("b", 40) {
-		t.Fatalf("verify: %+v %v", res, err)
+	if err != nil || res.RunContainer.Verify == nil || res.RunContainer.Verify.Outcome != runner.VerifyVerified || f.verifies[0] != sha+"/"+strings.Repeat("b", 40) || f.verifyCmds[0] != "c7" {
+		t.Fatalf("verify: %+v %v (cmds %v)", res, err, f.verifyCmds)
+	}
+	// Unsafe command IDs are rejected before calling into the container runner.
+	badIDs := []string{"", ".", "..", "../escape", "a/b", `a\b`, "a..b", ".hidden", "-flag", "id with space", "id\x00nul", "id;rm", "id$(x)", strings.Repeat("a", 129)}
+	for _, badID := range badIDs {
+		for _, tc := range []struct {
+			kind string
+			args string
+		}{
+			{RunContainerGateKind, `{"runId":"` + rcRun + `","sha":"` + sha + `","step":1}`},
+			{RunContainerLandKind, `{"runId":"` + rcRun + `","sha":"` + sha + `","requestId":9}`},
+			{RunContainerVerifyKind, `{"runId":"` + rcRun + `","sha":"` + sha + `","verificationId":9}`},
+		} {
+			if _, err := w.Execute(t.Context(), Command{ID: badID, Kind: tc.kind, Args: json.RawMessage(tc.args)}); err == nil {
+				t.Errorf("%s accepted unsafe command ID %q", tc.kind, badID)
+			}
+		}
 	}
 	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
 	res, err = w.Execute(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","generation":2,"image":"` + img + `","repo":"https://github.com/acme/app","branch":"wf-1","ttlSeconds":3600}`)})

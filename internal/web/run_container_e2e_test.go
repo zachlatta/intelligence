@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,15 @@ type fakeEngine struct {
 	cpu   int64
 	// lands counts the `runner land` execs: a land delivered again must not run again.
 	lands atomic.Int32
+	// gates counts the `runner gate` execs: a gate rejoined after restart must not run twice.
+	gates atomic.Int32
+	// verifies counts the `runner verify` execs.
+	verifies atomic.Int32
+	// attempts tracks in-flight detached container attempts launched via intelligence-attempt-launch.
+	nextPID  atomic.Int32
+	attempts map[string]*fakeAttempt // container+"|"+pid+"|"+marker -> attempt
+	// onAttemptStart is an optional test hook called before running a tracked attempt.
+	onAttemptStart func(kind string)
 	// agentEnv is the environment each container's runner started its Paseo daemon, and so every
 	// agent, with: how an agent's pdw reaches PDW (through the runner's relay).
 	agentEnv map[string][]string // container → environment
@@ -163,16 +173,16 @@ func (f *fakeEngine) Run(_ context.Context, s runner.ContainerSpec) error {
 	return nil
 }
 
-func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []string) (runner.ExecResult, error) {
-	f.mu.Lock()
-	s, ok := f.specs[container]
-	f.mu.Unlock()
-	if !ok {
-		return runner.ExecResult{ExitCode: 1, Output: "No such container"}, nil
-	}
+type fakeAttempt struct {
+	container string
+	cancel    context.CancelFunc
+	done      chan struct{}
+}
+
+func (f *fakeEngine) execRunnerDirect(ctx context.Context, s runner.ContainerSpec, argv []string) (runner.ExecResult, error) {
 	env := f.hostEnv(s)
 	env["HOME"] = env[runner.EnvWork] + "/home"
-	// `env K=V intelligence runner ...`, as the host passes a gate its reviewed commits.
+	// `env K=V ... intelligence runner ...`, as the host passes a gate its reviewed commits, a land its deadline, or check env vars.
 	if argv[0] == "env" && slices.Contains(argv, "intelligence") {
 		for argv = argv[1:]; argv[0] != "intelligence"; argv = argv[1:] {
 			k, v, _ := strings.Cut(argv[0], "=")
@@ -191,8 +201,15 @@ func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []st
 		}
 		return runner.ExecResult{ExitCode: code, Output: string(out)}, nil
 	}
-	if len(argv) > 2 && argv[2] == "land" {
-		f.lands.Add(1)
+	if len(argv) > 2 {
+		switch argv[2] {
+		case "land":
+			f.lands.Add(1)
+		case "gate":
+			f.gates.Add(1)
+		case "verify":
+			f.verifies.Add(1)
+		}
 	}
 	args := append([]string(nil), argv[2:]...)
 	for i, a := range args {
@@ -207,11 +224,120 @@ func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []st
 	return runner.ExecResult{ExitCode: code, Output: out.String() + errb.String()}, nil
 }
 
+func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []string) (runner.ExecResult, error) {
+	f.mu.Lock()
+	s, ok := f.specs[container]
+	f.mu.Unlock()
+	if !ok {
+		return runner.ExecResult{ExitCode: 1, Output: "No such container"}, nil
+	}
+	if len(argv) >= 4 && argv[0] == "sh" && argv[1] == "-c" {
+		switch argv[3] {
+		case "intelligence-attempt-alive":
+			if len(argv) < 6 {
+				return runner.ExecResult{ExitCode: 1}, nil
+			}
+			key := container + "|" + argv[4] + "|" + argv[5]
+			f.mu.Lock()
+			_, alive := f.attempts[key]
+			f.mu.Unlock()
+			if alive {
+				return runner.ExecResult{ExitCode: 0}, nil
+			}
+			return runner.ExecResult{ExitCode: 1}, nil
+		case "intelligence-attempt-signal":
+			if len(argv) < 7 {
+				return runner.ExecResult{}, nil
+			}
+			key := container + "|" + argv[4] + "|" + argv[5]
+			f.mu.Lock()
+			att := f.attempts[key]
+			f.mu.Unlock()
+			if att != nil {
+				att.cancel()
+			}
+			return runner.ExecResult{}, nil
+		case "intelligence-attempt-launch":
+			if len(argv) < 7 {
+				return runner.ExecResult{ExitCode: 2, Output: "bad launch argv"}, nil
+			}
+			outDir := argv[4]
+			for _, m := range s.Mounts {
+				if outDir == m.Target || strings.HasPrefix(outDir, m.Target+"/") {
+					outDir = m.Source + strings.TrimPrefix(outDir, m.Target)
+					break
+				}
+			}
+			marker := argv[5]
+			inner := append([]string(nil), argv[6:]...)
+			if err := os.MkdirAll(outDir, 0o700); err != nil {
+				return runner.ExecResult{ExitCode: 1, Output: err.Error()}, nil
+			}
+			pid := int(f.nextPID.Add(1)) + 1000
+			pidStr := strconv.Itoa(pid)
+			if err := os.WriteFile(filepath.Join(outDir, "pid"), []byte(pidStr+"\n"), 0o600); err != nil {
+				return runner.ExecResult{ExitCode: 1, Output: err.Error()}, nil
+			}
+			actx, acancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			key := container + "|" + pidStr + "|" + marker
+			f.mu.Lock()
+			if f.attempts == nil {
+				f.attempts = map[string]*fakeAttempt{}
+			}
+			f.attempts[key] = &fakeAttempt{container: container, cancel: acancel, done: done}
+			hook := f.onAttemptStart
+			f.mu.Unlock()
+			go func() {
+				defer close(done)
+				defer func() {
+					acancel()
+					f.mu.Lock()
+					delete(f.attempts, key)
+					f.mu.Unlock()
+				}()
+				if hook != nil {
+					kind := ""
+					if parts := strings.SplitN(marker, ":", 3); len(parts) == 3 {
+						kind = parts[1]
+					}
+					hook(kind)
+				}
+				res, err := f.execRunnerDirect(actx, s, inner)
+				code := res.ExitCode
+				output := res.Output
+				if err != nil {
+					code = 1
+					output += "\n" + err.Error()
+				}
+				_ = os.WriteFile(filepath.Join(outDir, "output.log"), []byte(output), 0o600)
+				tmp := filepath.Join(outDir, "exit.tmp")
+				_ = os.WriteFile(tmp, []byte(strconv.Itoa(code)+"\n"), 0o600)
+				_ = os.Rename(tmp, filepath.Join(outDir, "exit"))
+			}()
+			return runner.ExecResult{}, nil
+		}
+	}
+	return f.execRunnerDirect(ctx, s, argv)
+}
+
 func (f *fakeEngine) stop(container string, wait bool) {
 	f.mu.Lock()
 	cancel, done := f.stops[container], f.dones[container]
 	delete(f.stops, container)
+	var atts []*fakeAttempt
+	for _, a := range f.attempts {
+		if a.container == container {
+			atts = append(atts, a)
+		}
+	}
 	f.mu.Unlock()
+	for _, a := range atts {
+		a.cancel()
+		if wait {
+			<-a.done
+		}
+	}
 	if cancel != nil {
 		cancel()
 		if wait {

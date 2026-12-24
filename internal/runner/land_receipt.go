@@ -325,8 +325,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	}
 	defer unlock()
 	path := landRecordPath(dir, q.RequestID)
-	name := fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha)
-	out := filepath.Join(r.dir, "io", name)
+	out := attemptIODir(r, attemptKindLand, q.CommandID)
+	legacyOut := filepath.Join(r.dir, "io", fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha))
+	token := filepath.Join(out, LandTokenName)
 	finish := func(started time.Time, res LandResult) LandResult {
 		rb := b
 		if res.Branch != "" {
@@ -336,6 +337,40 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		at := time.Now().UTC()
 		if err := writeLandRecord(path, landRecord{Binding: b, State: landFinished, StartedAt: started, FinishedAt: &at, Result: &res}); err != nil {
 			m.cfg.Logf("runner: run %s: keeping land request %d's receipt: %v", q.RunID, q.RequestID, err)
+		}
+		return res
+	}
+	finishOutcome := func(started time.Time, outcome attemptOutcome, replayed bool) LandResult {
+		_ = os.Remove(token)
+		l, lerr := ReadLandResult(out)
+		cleanupAttempt(r, attemptKindLand, q.CommandID)
+		uncertain := func(why string) LandResult {
+			res := finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
+				Detail: why + ": the land may have pushed before it stopped, and nothing ran again"})
+			if replayed && res.Receipt != nil {
+				res.Receipt.Replayed = true
+			}
+			return res
+		}
+		if outcome.ExitCode != 0 {
+			if lerr == nil && l.Outcome == LandNotRun && l.Protocol >= LandProtocol && l.Sha == q.Sha {
+				res := finish(started, notRun("the runner stopped before any push: "+Redact(l.Detail)))
+				if replayed && res.Receipt != nil {
+					res.Receipt.Replayed = true
+				}
+				return res
+			}
+			return uncertain(fmt.Sprintf("the runner could not land (exit %d): %s", outcome.ExitCode, lastLines(Redact(outcome.Output), 20)))
+		}
+		if lerr != nil {
+			return uncertain("the runner left no land result (" + lerr.Error() + ")")
+		}
+		if l.Sha != q.Sha {
+			return uncertain(fmt.Sprintf("the runner reported landing %s, not %s", short(l.Sha), short(q.Sha)))
+		}
+		res := finish(started, checkLandResult(l))
+		if replayed && res.Receipt != nil {
+			res.Receipt.Replayed = true
 		}
 		return res
 	}
@@ -358,10 +393,51 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		res.Receipt = &rb
 		return res, nil
 	case rerr == nil:
-		// Started and never finished: the host client stopped mid-land. Its runner may still be
-		// running in the container, and may have pushed. Nothing proves either: say so, run nothing,
-		// and leave no credential behind.
-		_ = os.Remove(filepath.Join(out, LandTokenName))
+		// Started and never finished: check whether the tracked attempt in the container already
+		// completed or is still running so a host restart rejoins it without minting a new token
+		// or running a duplicate land.
+		st, meta, outcome, ierr := m.inspectAttempt(ctx, r, attemptKindLand, q.CommandID, q.Sha)
+		if ierr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return LandResult{}, ctx.Err()
+			}
+		} else {
+			switch st {
+			case attemptStateFinished:
+				return finishOutcome(rec.StartedAt, outcome, q.Redelivery), nil
+			case attemptStateRunning:
+				outcome, werr := m.waitAttempt(ctx, r, meta, out)
+				if werr == nil {
+					return finishOutcome(rec.StartedAt, outcome, q.Redelivery), nil
+				}
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return LandResult{}, ctx.Err()
+				}
+				_ = os.Remove(token)
+				alive := false
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
+						cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+						a, aerr := m.attemptAlive(cctx, r.st.Container, pid, attemptMarker(attemptKindLand, q.CommandID))
+						cancel()
+						alive = aerr == nil && a
+					}
+				}
+				if !alive {
+					cleanupAttempt(r, attemptKindLand, q.CommandID)
+				}
+				res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: alive,
+					Detail: "rejoining the land in the container failed (" + Redact(werr.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}
+				return finish(rec.StartedAt, res), nil
+			case attemptStateNone, attemptStateDead:
+				// Fall through to uncertain below without re-running.
+			}
+		}
+		// No tracked attempt (older host or container process died without recording exit): its
+		// runner may have pushed. Say so, run nothing, and leave no credential behind.
+		_ = os.Remove(token)
+		_ = os.Remove(filepath.Join(legacyOut, LandTokenName))
+		cleanupAttempt(r, attemptKindLand, q.CommandID)
 		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: true,
 			Detail: fmt.Sprintf("an earlier delivery of this land started on this host at %s and its outcome was never recorded: "+
 				"it may have pushed, and may still be running. Nothing ran again", rec.StartedAt.UTC().Format(time.RFC3339))}
@@ -370,7 +446,8 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	if q.Redelivery {
 		// No receipt, yet the server sent it before: the first delivery's receipt is gone (or it
 		// never reached this host, which nothing here can tell apart). Record that, run nothing.
-		_ = os.Remove(filepath.Join(out, LandTokenName))
+		_ = os.Remove(token)
+		_ = os.Remove(filepath.Join(legacyOut, LandTokenName))
 		now := time.Now().UTC()
 		return finish(now, lost("this host has no receipt of it", true)), nil
 	}
@@ -378,32 +455,60 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	if err := writeLandRecord(path, landRecord{Binding: b, State: landStarted, StartedAt: started}); err != nil {
 		return notRun("the host could not record the land's start: " + err.Error()), nil
 	}
+	unlockKind, err := lockFile(ctx, attemptLockPath(r, attemptKindLand))
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
+		}
+		return finish(started, notRun("the container's land lock: "+err.Error())), nil
+	}
+	kindLocked := true
+	releaseKind := func() {
+		if kindLocked {
+			kindLocked = false
+			unlockKind()
+		}
+	}
+	defer releaseKind()
+	if err := m.stopPriorAttempts(ctx, r, attemptKindLand, q.CommandID); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
+		}
+		return finish(started, notRun("stopping a prior land attempt: "+Redact(err.Error()))), nil
+	}
 	_ = os.RemoveAll(out)
-	defer func() { _ = os.RemoveAll(out) }()
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		return finish(started, notRun("the land's out directory: "+err.Error())), nil
 	}
-	token := filepath.Join(out, LandTokenName)
-	defer func() { _ = os.Remove(token) }()
+	meta := attemptMeta{Kind: attemptKindLand, CommandID: q.CommandID, Container: r.st.Container, Sha: q.Sha, StartedAt: m.now().UTC()}
+	if err := writeAttemptMeta(attemptMetaPath(r, attemptKindLand, q.CommandID), meta); err != nil {
+		_ = os.RemoveAll(out)
+		return finish(started, notRun("the land's attempt metadata: "+err.Error())), nil
+	}
 	if strings.HasPrefix(r.st.Repo, "https://") {
 		g, err := m.api.deriveLandToken(ctx, r.st.Root, r.st.Container, LandTokenTTL)
 		if err != nil {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land token: "+Redact(err.Error()))), nil
 		}
 		tb, err := json.Marshal(g)
 		if err != nil {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land token: "+err.Error())), nil
 		}
 		if err := writeFileAtomic(token, tb, 0o600); err != nil {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land token: "+err.Error())), nil
 		}
 	}
 	if q.Approval != nil {
 		ab, err := json.Marshal(q.Approval)
 		if err != nil {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land's approval: "+err.Error())), nil
 		}
 		if err := writeFileAtomic(filepath.Join(out, LandApprovalName), ab, 0o600); err != nil {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
 			return finish(started, notRun("the land's approval: "+err.Error())), nil
 		}
 	}
@@ -415,30 +520,46 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	if q.Attested != "" {
 		argv = append(argv, "--attested", q.Attested)
 	}
-	argv = append(argv, "--out", filepath.Join(IODir, name))
-	ex, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, r.checkEnv()...)))
-	_ = os.Remove(token)
-	uncertain := func(why string) LandResult {
-		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
-			Detail: why + ": the land may have pushed before it stopped, and nothing ran again"})
-	}
-	if err != nil {
-		return uncertain("running the land in the container failed (" + Redact(err.Error()) + ")"), nil
-	}
-	l, lerr := ReadLandResult(out)
-	if ex.ExitCode != 0 {
-		if lerr == nil && l.Outcome == LandNotRun && l.Protocol >= LandProtocol && l.Sha == q.Sha {
-			return finish(started, notRun("the runner stopped before any push: "+Redact(l.Detail))), nil
+	argv = append(argv, "--out", attemptContainerDir(attemptKindLand, q.CommandID))
+	if err := m.launchAttempt(ctx, r, attemptKindLand, q.CommandID, withVars(argv, append(vars, r.checkEnv()...))); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
 		}
-		return uncertain(fmt.Sprintf("the runner could not land (exit %d): %s", ex.ExitCode, lastLines(Redact(ex.Output), 20))), nil
+		cleanupAttempt(r, attemptKindLand, q.CommandID)
+		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
+			Detail: "running the land in the container failed (" + Redact(err.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}), nil
 	}
-	if lerr != nil {
-		return uncertain("the runner left no land result (" + lerr.Error() + ")"), nil
+	if err := m.waitAttemptStarted(ctx, out); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
+		}
+		cleanupAttempt(r, attemptKindLand, q.CommandID)
+		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
+			Detail: "running the land in the container failed (" + Redact(err.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}), nil
 	}
-	if l.Sha != q.Sha {
-		return uncertain(fmt.Sprintf("the runner reported landing %s, not %s", short(l.Sha), short(q.Sha))), nil
+	releaseKind()
+	outcome, err := m.waitAttempt(ctx, r, meta, out)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return LandResult{}, ctx.Err()
+		}
+		_ = os.Remove(token)
+		alive := false
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if pid, ok := readAttemptInt(filepath.Join(out, attemptPIDFile)); ok && pid > 1 {
+				cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				a, aerr := m.attemptAlive(cctx, r.st.Container, pid, attemptMarker(attemptKindLand, q.CommandID))
+				cancel()
+				alive = aerr == nil && a
+			}
+		}
+		if !alive {
+			cleanupAttempt(r, attemptKindLand, q.CommandID)
+		}
+		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: alive,
+			Detail: "running the land in the container failed (" + Redact(err.Error()) + "): the land may have pushed before it stopped, and nothing ran again"}), nil
 	}
-	return finish(started, checkLandResult(l)), nil
+	return finishOutcome(started, outcome, false), nil
 }
 
 // checkLandResult takes a runner's result as the host reports it. An older runner's (no Protocol)

@@ -42,13 +42,13 @@ type RunContainers interface {
 	Checkpoint(ctx context.Context, runID, reason string, step *int) (runner.CheckpointResult, error)
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
 	RemoveCommand(ctx context.Context, req runner.RemoveRequest) (runner.RemoveResult, error)
-	// Gate runs the run's declared checks at sha.
-	Gate(ctx context.Context, runID, sha string, reviewed []string) (runner.GateResult, error)
+	// Gate runs the run's declared checks at sha, tracked under cmdID.
+	Gate(ctx context.Context, runID, cmdID, sha string, reviewed []string) (runner.GateResult, error)
 	// Land lands q.Sha, rechecking unless its rebased tree is q.Attested's, at most once per
 	// request (runner.LandReceipt).
 	Land(ctx context.Context, q runner.LandRequest) (runner.LandResult, error)
-	// Verify verifies the deploy of the landed commit sha, which landed on base.
-	Verify(ctx context.Context, runID, sha, base string) (runner.VerifyResult, error)
+	// Verify verifies the deploy of the landed commit sha, which landed on base, tracked under cmdID.
+	Verify(ctx context.Context, runID, cmdID, sha, base string) (runner.VerifyResult, error)
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
 	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
 }
@@ -305,13 +305,19 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 		})
 		out.Remove = &r
 	case RunContainerGateArgs:
+		if !runner.ValidCommandID(cmd.ID) {
+			return CommandResult{}, errors.New("run_container_gate needs a valid command id")
+		}
 		var r runner.GateResult
-		r, err = rc.Gate(ctx, a.RunID, a.Sha, a.Reviewed)
+		r, err = rc.Gate(ctx, a.RunID, cmd.ID, a.Sha, a.Reviewed)
 		if err != nil {
 			return CommandResult{}, err
 		}
 		out.Gate = &r
 	case RunContainerLandArgs:
+		if !runner.ValidCommandID(cmd.ID) {
+			return CommandResult{}, errors.New("run_container_land needs a valid command id")
+		}
 		var r runner.LandResult
 		r, err = rc.Land(ctx, runner.LandRequest{RunID: a.RunID, Sha: a.Sha, Attested: a.Attested, RequestID: a.RequestID,
 			CommandID: cmd.ID, Generation: a.Generation, Repo: a.Repo, Approval: a.Approval, Redelivery: cmd.Attempt > 1})
@@ -320,8 +326,11 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 		}
 		out.Land = &r
 	case RunContainerVerifyArgs:
+		if !runner.ValidCommandID(cmd.ID) {
+			return CommandResult{}, errors.New("run_container_verify needs a valid command id")
+		}
 		var r runner.VerifyResult
-		r, err = rc.Verify(ctx, a.RunID, a.Sha, a.Base)
+		r, err = rc.Verify(ctx, a.RunID, cmd.ID, a.Sha, a.Base)
 		if err != nil {
 			return CommandResult{}, err
 		}

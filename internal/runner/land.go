@@ -210,26 +210,11 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		res.Detail = fmt.Sprintf("%s already has %s (at %s): this land pushed nothing", o.Branch, short(o.Sha), short(base))
 		return true, nil
 	}
-	scratch := o.Scratch
-	if err := os.RemoveAll(scratch); err != nil {
+	scratch, cleanup, err := addScratchWorktree(ctx, env, repo, o.Scratch, o.Sha)
+	if err != nil {
 		return false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(scratch), 0o700); err != nil {
-		return false, err
-	}
-	_, _ = git(ctx, env, repo, "worktree", "prune")
-	if _, err := git(ctx, env, repo, "worktree", "add", "--detach", "--force", scratch, o.Sha); err != nil {
-		_ = os.RemoveAll(scratch)
-		_, _ = git(context.WithoutCancel(ctx), env, repo, "worktree", "prune")
-		return false, err
-	}
-	defer func() {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		_, _ = git(cctx, env, repo, "worktree", "remove", "--force", scratch)
-		_ = os.RemoveAll(scratch)
-		_, _ = git(cctx, env, repo, "worktree", "prune")
-	}()
+	defer cleanup()
 	wenv := withEnv(env, "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true")
 	landed := o.Sha
 	if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", base, o.Sha); err != nil {
@@ -615,7 +600,7 @@ func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (
 		env = withEnv(env, "GIT_COMMITTER_NAME="+c.GitName, "GIT_COMMITTER_EMAIL="+c.GitEmail)
 	}
 	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Approval: approval, Branch: landBranch(ctx, c, dir),
-		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, filepath.Base(out))})
+		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, sha[:12])})
 	if err != nil {
 		return res, false, err // before any push: RunLand never fails after one
 	}
