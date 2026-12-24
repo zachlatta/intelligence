@@ -23,6 +23,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var quietStartInput: EditText
     private lateinit var quietEndInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var bubbleSettingsLine: TextView
     private lateinit var feedbackText: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,12 +36,22 @@ class SettingsActivity : AppCompatActivity() {
         quietStartInput = findViewById(R.id.input_quiet_start)
         quietEndInput = findViewById(R.id.input_quiet_end)
         statusText = findViewById(R.id.text_status)
+        bubbleSettingsLine = findViewById(R.id.text_bubble_settings)
         feedbackText = findViewById(R.id.text_feedback)
 
         urlInput.setText(prefs.serverUrl)
         suppressCheck.isChecked = prefs.suppressPhoneWebPush
         quietStartInput.setText(QuietWindow.formatHHMM(prefs.quietStartMinutes))
         quietEndInput.setText(QuietWindow.formatHHMM(prefs.quietEndMinutes))
+
+        bubbleSettingsLine.setOnClickListener {
+            try {
+                startActivity(ConversationNotifier.bubbleSettingsIntent(this))
+            } catch (_: Exception) {
+                feedbackText.text = "Unable to open Android bubble settings on this device."
+            }
+        }
+        refreshBubbleSettingsLine()
 
         lifecycleScope.launch {
             ActiveConversationTracker.streamStatus.collect { status ->
@@ -88,6 +99,15 @@ class SettingsActivity : AppCompatActivity() {
             feedbackText.text = "Reconnecting notification stream…"
         }
 
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBubbleSettingsLine()
+    }
+
+    private fun refreshBubbleSettingsLine() {
+        bubbleSettingsLine.text = ConversationNotifier(this).describeBubbleSettings()
     }
 
     override fun onRequestPermissionsResult(

@@ -469,3 +469,159 @@ func TestNotificationStreamEmergencyReadSyncAndUnreadReplay(t *testing.T) {
 		t.Fatalf("unread_replay convs = %v, want [bot-%s] (beta was already read)", replayedConvs, alphaID)
 	}
 }
+
+func TestNotificationStreamHydratesBotAvatarFields(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "test")
+	ensureChanges(h)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequest("POST", srv.URL+"/api/accounts", strings.NewReader(`{"username":"alice","password":"password-twelve-chars"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("signup: %d", resp.StatusCode)
+	}
+	var aliceCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookie {
+			aliceCookie = c
+		}
+	}
+	if aliceCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	createReq, err := http.NewRequest("POST", srv.URL+"/api/bots", strings.NewReader(`{"slug":"alpha-bot","name":"Alpha Bot","emoji":"🧭","role":"Helps with tasks.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	createReq.AddCookie(aliceCookie)
+	createResp, err := srv.Client().Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		var body strings.Builder
+		_, _ = bufio.NewReader(createResp.Body).WriteTo(&body)
+		t.Fatalf("create bot: %d %s", createResp.StatusCode, body.String())
+	}
+	var created struct {
+		ID   string `json:"id"`
+		Slug string `json:"slug"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+
+	var aliceID int64
+	if err := d.Owner.QueryRow(context.Background(), `SELECT id FROM accounts WHERE username = 'alice'`).Scan(&aliceID); err != nil {
+		t.Fatal(err)
+	}
+
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	defer cancelStream()
+	sreq, err := http.NewRequestWithContext(streamCtx, "GET", srv.URL+"/api/notifications/stream?clientId=emu-avatar", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sreq.AddCookie(aliceCookie)
+	sresp, err := srv.Client().Do(sreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sresp.Body.Close()
+	br := bufio.NewReader(sresp.Body)
+	if first := readSSEEvent(t, br, 5*time.Second); first.Event != "connected" {
+		t.Fatalf("first event: got %q, want connected", first.Event)
+	}
+
+	// 1. Live bot notification hydrates botEmoji + avatarTone matching /bots.
+	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
+		Kind:              "bot_reply",
+		ConversationID:    "bot-" + created.ID,
+		ConversationTitle: "Alpha Bot",
+		Title:             "Alpha Bot",
+		Body:              "All clear!",
+		URL:               "/bots/alpha-bot?message=1",
+		Urgency:           "normal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evFrame := readSSEEvent(t, br, 5*time.Second)
+	if evFrame.Event != "notification" {
+		t.Fatalf("got event %q, want notification", evFrame.Event)
+	}
+	var botEv webpush.NotificationEvent
+	if err := json.Unmarshal([]byte(evFrame.Data), &botEv); err != nil {
+		t.Fatalf("unmarshal bot event: %v (%s)", err, evFrame.Data)
+	}
+	const wantTone = 3 // /bots' tone for alpha-bot; pinned identically in Android BubblePolicyTest.
+	if got := (botRow{Slug: "alpha-bot"}).Tone(); got != wantTone {
+		t.Fatalf("/bots tone for alpha-bot = %d, want %d", got, wantTone)
+	}
+	if botEv.BotEmoji != "🧭" || botEv.AvatarTone == nil || *botEv.AvatarTone != wantTone {
+		t.Fatalf("live bot avatar = (%q, %v), want (🧭, %d) (raw: %s)", botEv.BotEmoji, botEv.AvatarTone, wantTone, evFrame.Data)
+	}
+
+	// 2. Non-bot workflow notification omits botEmoji and avatarTone.
+	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
+		Kind:              "workflow_ask",
+		ConversationID:    "workflow-xyz",
+		ConversationTitle: "Deploy",
+		Title:             "Deploy needs you",
+		Body:              "Approve?",
+		URL:               "/workflow-runs/xyz",
+		Urgency:           "normal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wfFrame := readSSEEvent(t, br, 5*time.Second)
+	if strings.Contains(wfFrame.Data, "botEmoji") || strings.Contains(wfFrame.Data, "avatarTone") {
+		t.Fatalf("non-bot event unexpectedly carried bot avatar fields: %s", wfFrame.Data)
+	}
+
+	// 3. unread_replay also hydrates botEmoji + avatarTone so updated apps keep bot avatars.
+	replayReq, err := http.NewRequestWithContext(streamCtx, "GET", srv.URL+"/api/notifications/stream?clientId=emu-avatar-2&replayUnread=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayReq.AddCookie(aliceCookie)
+	replayResp, err := srv.Client().Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replayResp.Body.Close()
+	rbr := bufio.NewReader(replayResp.Body)
+	var replayedBot *webpush.NotificationEvent
+	for {
+		f := readSSEEvent(t, rbr, 5*time.Second)
+		if f.Event == "unread_replay" {
+			var ev webpush.NotificationEvent
+			if err := json.Unmarshal([]byte(f.Data), &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.ConversationID == "bot-"+created.ID {
+				replayedBot = &ev
+			}
+		}
+		if f.Event == "unread_replay_done" {
+			break
+		}
+	}
+	if replayedBot == nil || replayedBot.BotEmoji != "🧭" || replayedBot.AvatarTone == nil || *replayedBot.AvatarTone != wantTone {
+		t.Fatalf("unread_replay bot avatar = %+v, want emoji=🧭 tone=%d", replayedBot, wantTone)
+	}
+}

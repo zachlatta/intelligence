@@ -41,8 +41,9 @@ object AlertRuntime {
                 isConversationVisible = { convId, url ->
                     val trimmed = convId.take(64)
                     val urlConv = UrlNormalizer.conversationIdFromUrl(url)
-                    ActiveConversationTracker.isConversationVisible(trimmed) ||
-                        (urlConv != null && ActiveConversationTracker.isConversationVisible(urlConv))
+                    ActiveConversationTracker.registerBotAlias(trimmed, urlConv)
+                    val ids = ActiveConversationTracker.aliasesFor(trimmed) + listOfNotNull(urlConv)
+                    ActiveConversationTracker.isAnyConversationVisible(ids)
                 },
             )
             scheduler.onLateBatchReady = { coord.flushLateBatch() }

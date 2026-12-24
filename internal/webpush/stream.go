@@ -36,8 +36,12 @@ type NotificationEvent struct {
 	// AlertLevel is "" or "emergency" (top level above urgent).
 	AlertLevel string `json:"alertLevel,omitempty"`
 	// Actions are the notice's buttons (notification_events.actions), as on a Web Push Message.
-	Actions   []Action  `json:"actions,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	Actions []Action `json:"actions,omitempty"`
+	// BotEmoji and AvatarTone carry a bot's picture for native conversation bubbles (matching /bots).
+	// Both are hydrated when streaming from the bots table and omitted for non-bot events; older clients ignore them.
+	BotEmoji   string    `json:"botEmoji,omitempty"`
+	AvatarTone *int      `json:"avatarTone,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
 	// TurnID is the bot turn that sends the notice while it runs, MessageID the bot message it is about:
 	// the notice counts as read once that message is (the notification_event_reads view).
 	TurnID    string `json:"-"`

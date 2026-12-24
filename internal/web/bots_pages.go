@@ -95,8 +95,12 @@ const botTones = 8
 
 // Tone is its avatar's colour, one of botTones, the same every time from its slug.
 func (b botRow) Tone() int {
+	return botToneForSlug(b.Slug)
+}
+
+func botToneForSlug(slug string) int {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(b.Slug))
+	_, _ = h.Write([]byte(slug))
 	return int(h.Sum32() % botTones)
 }
 

@@ -139,7 +139,8 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 
 		flushUnreadReplay := func(upToID int64) error {
 			since := a.cfg.Now().Add(-notificationReadWindow)
-			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions
+			rows, err := v.pool.Query(ctx, `SELECT latest.id, latest.kind, latest.conversation_id, latest.conversation_title, latest.title, latest.body, latest.url, latest.tag, latest.urgency, latest.alert_level, latest.created_at, latest.actions,
+					coalesce(b.emoji, ''), coalesce(b.slug, '')
 				FROM (
 					SELECT DISTINCT ON (ev.conversation_id, ev.urgency, ev.alert_level)
 					       ev.id, ev.kind, ev.conversation_id, ev.conversation_title, ev.title, ev.body, ev.url, ev.tag, ev.urgency, ev.alert_level, ev.created_at, ev.actions
@@ -175,7 +176,8 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 					  )
 					ORDER BY ev.conversation_id, ev.urgency, ev.alert_level, ev.id DESC
 				) latest
-				ORDER BY id DESC
+				LEFT JOIN bots b ON latest.conversation_id = 'bot-' || b.id::text
+				ORDER BY latest.id DESC
 				LIMIT $3`, upToID, since, unreadReplayLimit)
 			if err != nil {
 				return err
@@ -184,8 +186,14 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			var events []webpush.NotificationEvent
 			for rows.Next() {
 				var ev webpush.NotificationEvent
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions); err != nil {
+				var botEmoji, botSlug string
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &botEmoji, &botSlug); err != nil {
 					return err
+				}
+				if botSlug != "" {
+					ev.BotEmoji = botEmoji
+					tone := botToneForSlug(botSlug)
+					ev.AvatarTone = &tone
 				}
 				events = append(events, ev)
 			}
@@ -202,10 +210,12 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 		}
 
 		flushNew := func() error {
-			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions
-				FROM notification_events
-				WHERE id > $1
-				ORDER BY id ASC
+			rows, err := v.pool.Query(ctx, `SELECT e.id, e.kind, e.conversation_id, e.conversation_title, e.title, e.body, e.url, e.tag, e.urgency, e.alert_level, e.created_at, e.actions,
+					coalesce(b.emoji, ''), coalesce(b.slug, '')
+				FROM notification_events e
+				LEFT JOIN bots b ON e.conversation_id = 'bot-' || b.id::text
+				WHERE e.id > $1
+				ORDER BY e.id ASC
 				LIMIT $2`, lastID, notificationReplayLimit)
 			if err != nil {
 				return err
@@ -214,8 +224,14 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			var events []webpush.NotificationEvent
 			for rows.Next() {
 				var ev webpush.NotificationEvent
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions); err != nil {
+				var botEmoji, botSlug string
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &botEmoji, &botSlug); err != nil {
 					return err
+				}
+				if botSlug != "" {
+					ev.BotEmoji = botEmoji
+					tone := botToneForSlug(botSlug)
+					ev.AvatarTone = &tone
 				}
 				events = append(events, ev)
 			}

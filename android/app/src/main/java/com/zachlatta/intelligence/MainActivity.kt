@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.webkit.CookieManager
 import android.webkit.WebView
+import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -20,6 +21,9 @@ class MainActivity : AppCompatActivity() {
 
     private var loadedServerUrl: String = ""
     private var currentConversationId: String? = null
+    private var lastLoadedUrl: String = ""
+    private var pendingReloadUrl: String? = null
+    private var isWindowResumed: Boolean = false
 
     companion object {
         const val EXTRA_TARGET_URL = "target_url"
@@ -46,7 +50,7 @@ class MainActivity : AppCompatActivity() {
         }
         ConversationNotifier(this).apply {
             ensureChannels()
-            removeBubbleShortcuts()
+            pruneLegacyShortcuts()
         }
         handleOpenedNotification(intent)
 
@@ -65,15 +69,9 @@ class MainActivity : AppCompatActivity() {
         configurator = WebViewConfigurator(
             activity = this,
             serverUrlProvider = { prefs.serverUrl },
-            onAddress = { url ->
-                currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
-                ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
-                currentConversationId?.let { AlertRuntime.coordinator(this).onConversationVisible(it) }
-            },
+            onAddress = { url -> handlePageAddress(url) },
             onUrlChanged = { url ->
-                currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
-                ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
-                currentConversationId?.let { AlertRuntime.coordinator(this).onConversationVisible(it) }
+                handlePageAddress(url)
                 val server = prefs.serverUrl
                 if (UrlNormalizer.shouldRedirectHomeToBots(server, url, BuildConfig.BOTS_ONLY)) {
                     val cookies = CookieManager.getInstance().getCookie(server).orEmpty()
@@ -82,6 +80,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             },
+            onRenderProcessDied = { recoverFromRendererDeath() },
         )
         configurator.configure(webView)
 
@@ -129,13 +128,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
+        isWindowResumed = true
+        publishMainVisibility()
         val server = prefs.serverUrl
         if (server.isBlank()) {
             startActivity(Intent(this, SettingsActivity::class.java))
             return
         }
-        if (loadedServerUrl != server) {
+        val reload = pendingReloadUrl
+        if (!reload.isNullOrBlank()) {
+            pendingReloadUrl = null
+            loadedServerUrl = server
+            configurator.loadUrl(reload)
+        } else if (loadedServerUrl != server) {
             loadedServerUrl = server
             configurator.loadUrl(defaultStartUrl(server))
         }
@@ -143,11 +148,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        isWindowResumed = false
         ActiveConversationTracker.clearVisible(ACTIVITY_KEY)
         super.onPause()
     }
 
     override fun onDestroy() {
+        isWindowResumed = false
         ActiveConversationTracker.clearVisible(ACTIVITY_KEY)
         configurator.destroy()
         webView.destroy()
@@ -215,6 +222,58 @@ class MainActivity : AppCompatActivity() {
             intent.removeExtra(EXTRA_NOTIFICATION_ID)
             intent.removeExtra(EXTRA_CONVERSATION_ID)
             intent.removeExtra(EXTRA_EVENT_IDS)
+        }
+    }
+
+    private fun handlePageAddress(url: String) {
+        if (url.isNotBlank()) lastLoadedUrl = url
+        currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
+        if (isWindowResumed) {
+            publishMainVisibility()
+        }
+    }
+
+    private fun publishMainVisibility() {
+        val conv = currentConversationId
+        if (conv.isNullOrBlank()) {
+            ActiveConversationTracker.clearVisible(ACTIVITY_KEY)
+            return
+        }
+        val aliases = ActiveConversationTracker.aliasesFor(conv)
+        ActiveConversationTracker.setWindowVisible(ACTIVITY_KEY, aliases, isBubble = false)
+        val coord = AlertRuntime.coordinator(this)
+        for (id in aliases) {
+            coord.onConversationVisible(id)
+        }
+    }
+
+    private fun recoverFromRendererDeath() {
+        if (isFinishing || isDestroyed) return
+        val root = findViewById<FrameLayout>(R.id.main_root) ?: return
+        val server = prefs.serverUrl
+        val urlToReload = lastLoadedUrl.ifBlank {
+            if (server.isBlank()) "" else defaultStartUrl(server)
+        }
+        configurator.destroy()
+        root.removeView(webView)
+        webView.destroy()
+
+        val fresh = WebView(this).apply {
+            id = R.id.main_webview
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        root.addView(fresh)
+        webView = fresh
+        configurator.configure(webView)
+
+        if (isWindowResumed && urlToReload.isNotBlank()) {
+            pendingReloadUrl = null
+            configurator.loadUrl(urlToReload)
+        } else {
+            pendingReloadUrl = urlToReload
         }
     }
 

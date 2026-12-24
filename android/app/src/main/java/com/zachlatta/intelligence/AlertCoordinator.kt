@@ -45,6 +45,13 @@ interface NotificationSink {
     /** Cancels [notificationId] completely (also stops any active alarm sound/vibration). */
     fun cancel(notificationId: Int)
 
+    /**
+     * Stops any alarm and cancels [notificationId], EXCEPT if [notificationId] is currently
+     * hosting the live expanded bubble for a bot chat on screen (so Android does not close the
+     * bubble while the user is reading in it).
+     */
+    fun cancelKeepingOpenBubble(notificationId: Int) = cancel(notificationId)
+
     /** The user removed [notificationId] from the shade: ends what the app itself still does for it. */
     fun dismissed(notificationId: Int)
 }
@@ -375,6 +382,31 @@ class AlertCoordinator(
     }
 
     /**
+     * Called when an expanded bot bubble shows a chat. Clears pending notices and stops any active
+     * alarm for that bot while keeping the open bubble's own host notification alive so Android
+     * does not close the bubble while the user is reading in it.
+     */
+    @Synchronized
+    fun onBubbleVisible(conversationId: String) {
+        if (conversationId.isBlank()) return
+        val removed = store.removeByConversation(conversationId)
+        store.recordDismissed(removed.map { it.eventId })
+        lateBatch.removeAll { it.isOf(conversationId) }
+        val convIds = (removed.map { it.conversationId } + conversationId).distinct()
+        for (cid in convIds) {
+            for (level in AlertLevel.entries) {
+                val id = ConversationNotifier.notificationIdFor(cid, level)
+                scheduler.cancelSilenceTimeout(id)
+                sink.cancelKeepingOpenBubble(id)
+            }
+        }
+        if (removed.isNotEmpty()) silenceSummaries()
+        if (store.awaitingMorningNotices().isEmpty()) {
+            scheduler.cancelMorningWake()
+        }
+    }
+
+    /**
      * Called when the server tells the phone that the notices [eventIds] of [conversationId] were read
      * on another device. Clears those and cancels the 8 AM alarm if none remain; the bot's notices in
      * chats that were not read stay. Emergency notices stay until they are opened or swiped away on the
@@ -533,6 +565,8 @@ class AlertCoordinator(
             receivedAtMs = now.toEpochMilli(),
             awaitingMorningAlarm = awaitingMorning,
             actions = event.actions,
+            botEmoji = event.botEmoji,
+            avatarTone = event.avatarTone,
         )
 
     private companion object {

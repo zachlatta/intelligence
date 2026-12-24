@@ -26,6 +26,9 @@ data class NotificationEvent(
     val createdAtMs: Long = 0L,
     /** The notice's buttons (Retry on a run where nothing ran); empty for most events. */
     val actions: List<NotificationAction> = emptyList(),
+    /** Optional bot picture metadata hydrated from /bots for conversation bubbles. */
+    val botEmoji: String = "",
+    val avatarTone: Int? = null,
 )
 
 /**
@@ -119,6 +122,11 @@ class SseParser {
                 val body = obj.optString("body", "").trim()
                 val url = obj.optString("url", "").trim()
                 if (convId.isEmpty() || url.isEmpty()) return null
+                val avatarTone = if (obj.has("avatarTone") && !obj.isNull("avatarTone")) {
+                    obj.optInt("avatarTone", -1).takeIf { it >= 0 }
+                } else {
+                    null
+                }
                 NotificationEvent(
                     id = obj.optLong("id", 0L),
                     kind = obj.optString("kind", "workflow_ask").trim(),
@@ -132,6 +140,8 @@ class SseParser {
                     alertLevel = obj.optString("alertLevel", "").trim().lowercase(),
                     createdAtMs = parseIsoTimestampMs(obj.optString("createdAt", "")),
                     actions = parseActions(obj.optJSONArray("actions")),
+                    botEmoji = obj.optString("botEmoji", "").trim(),
+                    avatarTone = avatarTone,
                 )
             } catch (_: Exception) {
                 null

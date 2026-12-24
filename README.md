@@ -286,11 +286,14 @@ The hierarchy is hosts > workspaces > agents:
   push with (`VAPID_PUBLIC_KEY`, below).
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
-  Kotlin Android app in `android/`, which shows them as standard Android notifications for workflow
-  asks and opens the run in its WebView. `notification_event_reads` (a view) is the bot notices the
-  account has read on any device: the notice's own message (`message_id`, or what the turn `turn_id`
-  posts after it) is read, not just another chat of the bot. The stream tells phones of them
-  (`conversation_read`), so a notice read elsewhere does not sound there. An event's `actions` are its
+  Kotlin Android app in `android/` (v5 / 1.4), which shows bot notices as Android conversation
+  bubbles (one per bot, with the bot's name and emoji/tone picture hydrated from `bots` as optional
+  `botEmoji` and `avatarTone` JSON fields that older clients ignore) and standard Android
+  notifications for workflow asks and other non-bot notices. `notification_event_reads` (a view) is
+  the bot notices the account has read on any device: the notice's own message (`message_id`, or
+  what the turn `turn_id` posts after it) is read, not just another chat of the bot. The stream
+  tells phones of them (`conversation_read` with `eventIds`), so a notice read elsewhere does not
+  sound there and clears its bubble/notice. An event's `actions` are its
   buttons (`{action, title, url}`, `url` a same-origin `/api/` route): a run that failed before any
   agent started carries Retry, which the app POSTs, then opens the new run. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android

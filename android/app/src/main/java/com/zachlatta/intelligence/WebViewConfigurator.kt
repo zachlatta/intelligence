@@ -13,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -44,9 +45,11 @@ import java.util.concurrent.Executors
 class WebViewConfigurator(
     private val activity: AppCompatActivity,
     private val serverUrlProvider: () -> String,
+    private val openExternalInNewTask: Boolean = false,
     private val onUrlChanged: (String) -> Unit = {},
     /** Each address the page goes to, those it goes to without loading (one bot to another) included. */
     private val onAddress: (String) -> Unit = {},
+    private val onRenderProcessDied: () -> Unit = {},
 ) {
     private var pendingAudioRequest: PermissionRequest? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -169,11 +172,24 @@ class WebViewConfigurator(
                     return false
                 }
                 return try {
-                    activity.startActivity(Intent(Intent.ACTION_VIEW, target))
+                    val viewIntent = Intent(Intent.ACTION_VIEW, target).apply {
+                        if (openExternalInNewTask) {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    }
+                    activity.startActivity(viewIntent)
                     true
                 } catch (_: Exception) {
                     false
                 }
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                // Returning true prevents Android from killing the entire app process (and the
+                // background NotificationStreamService) if a WebView renderer is reclaimed under
+                // memory pressure when several bubbles are open.
+                activity.runOnUiThread { onRenderProcessDied() }
+                return true
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {

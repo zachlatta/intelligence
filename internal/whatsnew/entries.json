@@ -1,5 +1,13 @@
 [
   {
+    "id": "android-bot-bubbles",
+    "released": "2026-12-24",
+    "title": "Bot chats float as Android bubbles, one per bot",
+    "summary": "Bot notices in the Android app (v5 / 1.4) now float as Android conversation bubbles, one per bot with its name and emoji picture from /bots. Tap a bubble to read, type, send, attach files, dictate, or approve cards in light or dark mode. Ordinary, urgent, and emergency notices share one bubble without hiding unread higher-level alerts, alarm and quiet-hours sound rules work unchanged, reading in either place clears both, non-bot notices stay unchanged, and Settings links straight to Android's bubble settings.",
+    "media": "android-bot-bubbles.png",
+    "mediaAlt": "An Android 16 screen with two floating bot bubbles side by side (Beta Bot with a test tube on blue and Alpha Bot with a compass on pink), with Alpha Bot's bubble expanded showing its chat messages, an inline approval card, and the message composer."
+  },
+  {
     "id": "dismiss-login-warnings",
     "released": "2026-12-24",
     "title": "Dismiss a login warning",
