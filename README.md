@@ -6910,7 +6910,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `ownerMain` (on unless its turns share one checkout), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `reflectEnabled` and `reflectEveryHours`: Reflection, above) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |

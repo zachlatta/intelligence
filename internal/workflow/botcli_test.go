@@ -267,6 +267,21 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		}
 	}
 
+	// A create proposal carries --owner-main in its bot, and leaves the default to the server without it.
+	for flag, want := range map[string]any{"--owner-main=false": false, "--owner-main": true, "": nil} {
+		args := []string{"propose", "create", "--slug", "scout", "--name", "Scout", "--model-group", "main", "--summary", "Create scout"}
+		if flag != "" {
+			args = append(args, flag)
+		}
+		if code, _, errOut := run("", args...); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, errOut)
+		}
+		cs := calls()
+		if b, ok := cs[len(cs)-1].body["bot"].(map[string]any); !ok || b["ownerMain"] != want {
+			t.Errorf("propose create %s: bot = %v, want ownerMain %v", flag, cs[len(cs)-1].body["bot"], want)
+		}
+	}
+
 	// A gate test that is not OK prints its answer and exits 1; it needs the routine or --gate.
 	if code, out, _ := run("", "routine", "test-gate", "chief", "--gate", "false"); code != 1 || !strings.Contains(out, `"error": "gate exited 1"`) {
 		t.Errorf("failing gate test = %d %q", code, out)
