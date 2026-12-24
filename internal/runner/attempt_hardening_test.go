@@ -9,13 +9,17 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
 )
@@ -720,4 +724,184 @@ func TestLandTokenWriteAndCleanupResistSymlinkSwap(t *testing.T) {
 			t.Fatalf("expected symlink %s itself to be unlinked, err=%v", symOut, err)
 		}
 	})
+}
+
+// Surgical fix 1 regression test: attemptAliveScript must NEVER turn a tool/fork failure
+// (failing tr/sed/cut/grep shims on PATH) into "dead" (exit 0); it must return non-zero
+// (attemptAliveUnknown) when the process is still present in /proc and tools fail.
+func TestAttemptAliveScriptFailsClosedOnToolFailure(t *testing.T) {
+	t.Parallel()
+	marker := attemptMarker(attemptKindGate, attemptTestCmd1)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+
+	// Start a real session/process-group leader with the exact attempt marker in /proc/<pid>/cmdline.
+	launch := fmt.Sprintf(`setsid sh -c 'printf "%%s\n" "$$" > "$1"; sleep 60' %q %q </dev/null >/dev/null 2>&1 &`, marker, pidFile)
+	if out, err := exec.Command("sh", "-c", launch).CombinedOutput(); err != nil {
+		t.Fatalf("launch tracked proc: %v: %s", err, out)
+	}
+	waitForFile(t, pidFile, 5*time.Second)
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidStr := strings.TrimSpace(string(b))
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 1 {
+		t.Fatalf("bad pid %q: %v", pidStr, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+
+	// Helper to run attemptAliveScript with a custom PATH.
+	runAlive := func(pathEnv string) (int, string) {
+		cmd := exec.Command("sh", "-c", attemptAliveScript, attemptArg0Alive, pidStr, marker)
+		cmd.Env = []string{"PATH=" + pathEnv}
+		out, err := cmd.CombinedOutput()
+		rc := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			rc = ee.ExitCode()
+		} else if err != nil {
+			t.Fatalf("exec sh: %v", err)
+		}
+		return rc, string(out)
+	}
+
+	// Control: real PATH reports alive (exit 0).
+	if rc, out := runAlive(os.Getenv("PATH")); rc != 0 || strings.TrimSpace(out) != "alive" {
+		t.Fatalf("real PATH: rc=%d out=%q, want 0/alive", rc, out)
+	}
+
+	// Failing sed, cut, grep shims (real tr still reachable): must still report alive without
+	// invoking sed/cut/grep or misreporting dead.
+	failTextTools := t.TempDir()
+	for _, tool := range []string{"sed", "cut", "grep"} {
+		if err := os.WriteFile(filepath.Join(failTextTools, tool), []byte("#!/bin/sh\nexit 128\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rc, out := runAlive(failTextTools + ":" + os.Getenv("PATH")); rc != 0 || strings.TrimSpace(out) != "alive" {
+		t.Fatalf("failing sed/cut/grep shims: rc=%d out=%q, want 0/alive", rc, out)
+	}
+
+	// Failing tr shim (simulates fork/tool failure reading cmdline): MUST exit non-zero and
+	// NEVER print "dead" exit 0!
+	for _, exitCode := range []int{1, 128} {
+		failTr := t.TempDir()
+		script := fmt.Sprintf("#!/bin/sh\nexit %d\n", exitCode)
+		if err := os.WriteFile(filepath.Join(failTr, "tr"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rc, out := runAlive(failTr + ":" + os.Getenv("PATH"))
+		if rc == 0 || strings.TrimSpace(out) == "dead" {
+			t.Fatalf("failing tr (exit %d) reported rc=%d out=%q; must fail non-zero (unknown), never dead", exitCode, rc, out)
+		}
+
+		// Also verify Manager.attemptAlive maps this to attemptAliveUnknown.
+		h := newProcHost(t, "https://github.com/acme/app", "exit 0")
+		h.eng.binDir = failTr
+		st, aerr := h.m.attemptAlive(t.Context(), attemptTestCont, pid, marker)
+		if st != attemptAliveUnknown || aerr == nil {
+			t.Fatalf("Manager.attemptAlive with failing tr (exit %d): st=%v err=%v, want attemptAliveUnknown", exitCode, st, aerr)
+		}
+	}
+
+	// Once the process is actually killed, it reports dead (exit 0) even with all failing shims.
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	failAll := t.TempDir()
+	for _, tool := range []string{"tr", "sed", "cut", "grep"} {
+		if err := os.WriteFile(filepath.Join(failAll, tool), []byte("#!/bin/sh\nexit 128\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rc, out := runAlive(failAll + ":" + os.Getenv("PATH")); rc != 0 || strings.TrimSpace(out) != "dead" {
+		t.Fatalf("killed process with failing shims: rc=%d out=%q, want 0/dead", rc, out)
+	}
+}
+
+// Surgical fix 2 regression test: openAttemptSubRootFrom must never hang when the attempt
+// directory is a FIFO or is concurrently swapped with a FIFO via RENAME_EXCHANGE.
+func TestOpenAttemptSubRootNeverHangsOnFIFODirSwap(t *testing.T) {
+	t.Parallel()
+	ioDir := t.TempDir()
+	dirName := "land-" + attemptTestCmd1
+	fifoName := "fifo-swap"
+
+	// Subtest A: Direct FIFO in place of the attempt directory itself.
+	directName := "gate-direct-fifo"
+	if err := syscall.Mkfifo(filepath.Join(ioDir, directName), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doneDirect := make(chan struct{})
+	go func() {
+		defer close(doneDirect)
+		if sub, closeFn, err := openAttemptSubRoot(ioDir, directName); err == nil {
+			closeFn()
+			t.Errorf("openAttemptSubRoot succeeded on direct FIFO %v", sub)
+		}
+		_, _ = readAttemptIntIn(ioDir, directName, attemptPIDFile)
+		_, _ = readAttemptOutcomeIn(ioDir, directName)
+	}()
+	select {
+	case <-doneDirect:
+	case <-time.After(2 * time.Second):
+		t.Fatal("openAttemptSubRoot hung on direct FIFO directory")
+	}
+
+	// Subtest B: Tight RENAME_EXCHANGE loop swapping a real directory and a FIFO while
+	// openAttemptSubRoot and readAttemptIntIn run concurrently.
+	if err := os.MkdirAll(filepath.Join(ioDir, dirName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ioDir, dirName, attemptPIDFile), []byte("42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(ioDir, fifoName), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirFD, err := unix.Open(ioDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+
+	stopSwap := make(chan struct{})
+	var swapWG sync.WaitGroup
+	swapWG.Add(1)
+	go func() {
+		defer swapWG.Done()
+		for {
+			select {
+			case <-stopSwap:
+				return
+			default:
+				_ = unix.Renameat2(dirFD, dirName, dirFD, fifoName, unix.RENAME_EXCHANGE)
+			}
+		}
+	}()
+
+	doneRace := make(chan struct{})
+	go func() {
+		defer close(doneRace)
+		for range 400 {
+			if sub, closeFn, err := openAttemptSubRoot(ioDir, dirName); err == nil {
+				closeFn()
+				_ = sub
+			}
+			_, _ = readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+		}
+	}()
+	select {
+	case <-doneRace:
+	case <-time.After(5 * time.Second):
+		close(stopSwap)
+		t.Fatal("openAttemptSubRoot hung during concurrent FIFO RENAME_EXCHANGE swap")
+	}
+	close(stopSwap)
+	swapWG.Wait()
 }

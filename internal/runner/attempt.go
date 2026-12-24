@@ -160,28 +160,57 @@ else
   sh -c "$inner" "$marker" "$dir" "$@" </dev/null >/dev/null 2>&1 &
 fi`
 
-// attemptAliveScript prints an explicit "alive" or "dead" sentinel on stdout and exits 0.
-// Any Docker CLI/OCI failure (missing sentinel, non-zero exit, error) is treated by the host as
-// unknown rather than dead, preventing transient exec failures from triggering duplicate starts
-// or deleting live attempts.
+// attemptAliveScript prints an explicit "alive" or "dead" sentinel on stdout and exits 0 only on
+// positive evidence. It parses /proc/<pid>/stat with POSIX shell builtins (no sed/cut/grep forks)
+// and treats any read, parse, fork, or tool failure while /proc/<pid> still exists as non-zero
+// (attemptAliveUnknown) rather than dead.
 const attemptAliveScript = `pid="$1"
 marker="$2"
 dead() { printf 'dead\n'; exit 0; }
 case "$pid" in ''|*[!0-9]*) dead;; esac
 [ "$pid" -gt 1 ] || dead
 [ "$pid" != "$$" ] || dead
-[ -r "/proc/$pid/stat" ] && [ -r "/proc/$pid/cmdline" ] || dead
-rest=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null) || dead
-state=$(printf '%s\n' "$rest" | cut -d' ' -f1)
-pgrp=$(printf '%s\n' "$rest" | cut -d' ' -f3)
+[ -d "/proc/$pid" ] || dead
+IFS= read -r statline < "/proc/$pid/stat" 2>/dev/null || {
+  [ ! -d "/proc/$pid" ] && dead
+  exit 1
+}
+case "$statline" in
+  *") "*) rest=${statline##*") "} ;;
+  *) exit 1 ;;
+esac
+IFS=' '
+set -f
+set -- $rest
+state="${1:-}"
+pgrp="${3:-}"
+[ -n "$state" ] && [ -n "$pgrp" ] || exit 1
+case "$pgrp" in *[!0-9]*) exit 1;; esac
 [ "$state" != "Z" ] || dead
 [ "$pgrp" = "$pid" ] || dead
-tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fx -- "$marker" >/dev/null 2>&1 || dead
-if kill -0 "$pid" 2>/dev/null; then
-  printf 'alive\n'
-  exit 0
-fi
-dead`
+lines=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null) || {
+  [ ! -d "/proc/$pid" ] && dead
+  exit 1
+}
+[ -n "$lines" ] || {
+  [ ! -d "/proc/$pid" ] && dead
+  exit 1
+}
+nl='
+'
+case "${nl}${lines}${nl}" in
+  *"${nl}${marker}${nl}"*)
+    if kill -0 "$pid" 2>/dev/null; then
+      printf 'alive\n'
+      exit 0
+    fi
+    [ ! -d "/proc/$pid" ] && dead
+    exit 1
+    ;;
+  *)
+    dead
+    ;;
+esac`
 
 // attemptSignalScript sends TERM or KILL to process group -<pgrp> only after verifying pid (>1,
 // not self, not zombie, pgrp == pid, pgrp != caller's pgrp) matches the exact attempt marker in
@@ -295,7 +324,9 @@ func openAttemptSubRootFrom(ioRoot *os.Root, dirName string) (*os.Root, os.FileI
 	if err != nil {
 		return nil, nil, err
 	}
-	subRoot, err := ioRoot.OpenRoot(dirName)
+	// Append "/." so Go resolves dirName with O_DIRECTORY, preventing a concurrent RENAME_EXCHANGE
+	// swap with a FIFO from blocking in openat.
+	subRoot, err := ioRoot.OpenRoot(dirName + "/.")
 	if err != nil {
 		return nil, nil, err
 	}
