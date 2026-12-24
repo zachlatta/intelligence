@@ -388,16 +388,18 @@ func TestUpdatesSayWhatChanged(t *testing.T) {
 		fields, before, after string
 	}{
 		{Patch{Input: ptr("SECRET WORDS")}, "input", "", ""},
-		{Patch{Overlap: ptr(OverlapQueue), MaxRuns: ptr(7)}, "maxRuns,overlap", "skip/none", "queue/7"},
+		{Patch{Overlap: ptr(OverlapQueue), MaxRuns: ptr(7)}, "maxRuns,overlap", "skip/none/scheduled", "queue/7/scheduled"},
+		{Patch{QueuePriority: ptr(QueuePriorityNormal)}, "queuePriority", "queue/7/scheduled", "queue/7/normal"},
+		{Patch{QueuePriority: ptr(QueuePriorityNormal)}, "", "queue/7/normal", "queue/7/normal"},
 		{Patch{Every: ptr("2h")}, "everySeconds", "", ""},
 	} {
 		if err := f.svc.Update(f.ctx, f.account, browser, id, tt.patch); err != nil {
 			t.Fatal(err)
 		}
 		var fields, before, after, all string
-		if err := f.pool.QueryRow(f.ctx, `SELECT (SELECT string_agg(c, ',') FROM jsonb_array_elements_text(summary->'changed_fields') c),
-				concat_ws('/', summary->'before'->>'overlap', coalesce(summary->'before'->>'max_runs', 'none')),
-				concat_ws('/', summary->'after'->>'overlap', coalesce(summary->'after'->>'max_runs', 'none')), summary::text
+		if err := f.pool.QueryRow(f.ctx, `SELECT coalesce((SELECT string_agg(c, ',') FROM jsonb_array_elements_text(summary->'changed_fields') c), ''),
+				concat_ws('/', summary->'before'->>'overlap', coalesce(summary->'before'->>'max_runs', 'none'), summary->'before'->>'queue_priority'),
+				concat_ws('/', summary->'after'->>'overlap', coalesce(summary->'after'->>'max_runs', 'none'), summary->'after'->>'queue_priority'), summary::text
 			FROM audit_events WHERE action = 'workflow_schedule.update' AND object_id = $1 ORDER BY id DESC LIMIT 1`, id).Scan(&fields, &before, &after, &all); err != nil {
 			t.Fatal(err)
 		}

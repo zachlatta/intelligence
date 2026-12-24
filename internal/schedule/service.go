@@ -719,8 +719,8 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 func auditState(sc Schedule) map[string]any {
 	return map[string]any{
 		"name": sc.Name, "workflow_id": sc.WorkflowID, "status": sc.Status, "cadence": sc.Cadence(), "host": sc.Host, "repo": sc.Repo,
-		"provider": sc.Provider, "model": sc.Model, "thinking": sc.Thinking, "overlap": sc.Overlap, "catch_up_seconds": sc.CatchUpSeconds,
-		"max_runs": sc.MaxRuns, "expires_at": sc.ExpiresAt,
+		"provider": sc.Provider, "model": sc.Model, "thinking": sc.Thinking, "overlap": sc.Overlap, "queue_priority": sc.QueuePriority,
+		"catch_up_seconds": sc.CatchUpSeconds, "max_runs": sc.MaxRuns, "expires_at": sc.ExpiresAt,
 	}
 }
 
