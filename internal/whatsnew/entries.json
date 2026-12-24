@@ -8,28 +8,12 @@
     "mediaAlt": "A workflow run's page on a local instance with throwaway data. In the side column an Environment card lists postgres, service, up to 1024 MB, 5s; cache, service, up to 256 MB; Setup, uv sync --frozen; npm ci, 38s; and Check, make smoke, 3s, with the note: Not applied yet: packages, secrets. Read and recorded; nothing acts on them."
   },
   {
-    "id": "schedule-end-by-run",
-    "released": "2026-12-23",
-    "title": "Schedules: a V2 run can end its own schedule",
-    "summary": "A run in a V2 container can now stop the schedule that started it once its work is done, if you allow it. Tick \"let a V2 run this schedule started end it\" on a schedule's page (/schedules); it is off until you do. The schedule then shows as ended with the run's reason, and keeps its history. The page also lists each run that asked to end it, refused ones included. Older instructions that say to delete the schedule end it instead. V1 runs work as before.",
-    "media": "schedule-end-by-run.png",
-    "mediaAlt": "A schedule's page on a local instance with throwaway data: the schedule Release watch is marked ended with the reason its run gave, its two firings are kept, and the table Asked to end it lists a run that ended it and an earlier run that was refused."
-  },
-  {
     "id": "cancel-stops-agents",
     "released": "2026-12-24",
     "title": "Canceling a run stops its builders and checkers too",
     "summary": "Cancel a run on a Paseo host, from any page or from the run itself, and Intelligence now stops every agent the run started that is still working, along with the commands those agents left running, such as tests. The run page's Activity then says in one line what was stopped and what was left alone. Agents, worktree, branch and files are all kept, and other runs, bots and your own sessions are not touched. A host that is offline stops them when it reconnects within an hour.",
     "media": "cancel-stops-agents.png",
     "mediaAlt": "A local run page with throwaway data for a canceled run named Rebuild the watering plan. Its Activity shows Run canceled, then: Stopped 2 agents and 3 processes they left running. Left alone: 1 detached process (notes-server)."
-  },
-  {
-    "id": "workflow-container-resources",
-    "released": "2026-12-23",
-    "title": "Choose how big a workflow's containers are",
-    "summary": "A workflow that runs in a V2 container can now ask for its own CPUs, memory and disk, for builds that need more than the usual 1 CPU, 4 GB of memory and 20 GB of disk. Open the workflow from Workflows (/workflows), pick its Trigger card and fill in CPUs, Memory (MB) or Disk (GB) under Container size (shown once Run in a V2 container is ticked); leave one blank to keep its default. A run too big for every host is refused when it starts, and a proposal that changes the size shows it in its review.",
-    "media": "workflow-container-resources.png",
-    "mediaAlt": "The workflow editor's Trigger panel on a local instance with throwaway data: Run in a V2 container is ticked, and under Container size are three fields, CPUs set to 4, Memory (MB) set to 16384, and Disk (GB) left blank showing 20 (default)."
   },
   {
     "id": "what-is-in-flight",
@@ -110,6 +94,22 @@
     "summary": "When a bot asks you to decide on a proposal, a permission or a run's sign-off, Needs you (/bots) now has one row for it, not two: the request's own, with its buttons and the bot's words as the reason. The bot's post in the chat has the same buttons, with Read before Approve where there is more to read, and Reply to answer in words instead. Settle it anywhere, on the row, in the chat or on its page, and the post closes by itself and says Approved, Not now or what else came of it. The bot's next question then comes up.",
     "media": "one-row-per-question.png",
     "mediaAlt": "A bot's chat at /bots on a phone, on a local instance with throwaway data: a post marked Needs your decision asks to print new garden signs, and below its words a box names the proposal, with Approve, Not now and Reply. An earlier post says Approved."
+  },
+  {
+    "id": "schedule-end-by-run",
+    "released": "2026-12-23",
+    "title": "Schedules: a V2 run can end its own schedule",
+    "summary": "A run in a V2 container can now stop the schedule that started it once its work is done, if you allow it. Tick \"let a V2 run this schedule started end it\" on a schedule's page (/schedules); it is off until you do. The schedule then shows as ended with the run's reason, and keeps its history. The page also lists each run that asked to end it, refused ones included. Older instructions that say to delete the schedule end it instead. V1 runs work as before.",
+    "media": "schedule-end-by-run.png",
+    "mediaAlt": "A schedule's page on a local instance with throwaway data: the schedule Release watch is marked ended with the reason its run gave, its two firings are kept, and the table Asked to end it lists a run that ended it and an earlier run that was refused."
+  },
+  {
+    "id": "workflow-container-resources",
+    "released": "2026-12-23",
+    "title": "Choose how big a workflow's containers are",
+    "summary": "A workflow that runs in a V2 container can now ask for its own CPUs, memory and disk, for builds that need more than the usual 1 CPU, 4 GB of memory and 20 GB of disk. Open the workflow from Workflows (/workflows), pick its Trigger card and fill in CPUs, Memory (MB) or Disk (GB) under Container size (shown once Run in a V2 container is ticked); leave one blank to keep its default. A run too big for every host is refused when it starts, and a proposal that changes the size shows it in its review.",
+    "media": "workflow-container-resources.png",
+    "mediaAlt": "The workflow editor's Trigger panel on a local instance with throwaway data: Run in a V2 container is ticked, and under Container size are three fields, CPUs set to 4, Memory (MB) set to 16384, and Disk (GB) left blank showing 20 (default)."
   },
   {
     "id": "urgent-alarm-and-emergency-notices",

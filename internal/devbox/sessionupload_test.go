@@ -149,7 +149,8 @@ func TestCapTeardownUploadsAfterEvacuation(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			t.Parallel()
 			b := newUploadBox(t, opts)
-			b.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1 WHERE name = 'seed-host'`, t0)
+			b.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1,
+				projects = '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb WHERE name = 'seed-host'`, t0)
 			run := b.insertRun(uploadHost, "running", t0)
 			b.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true, branch = 'wf-branch', workspace_id = 'ws-1', orchestrator_id = 'orch-1' WHERE id = $1`, run)
 			end := t0.Add(100 * time.Minute) // one wipe budget before the hard end

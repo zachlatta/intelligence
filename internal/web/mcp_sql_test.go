@@ -112,8 +112,8 @@ func TestMCPGuideExamples(t *testing.T) {
 	_, token := mintMCP(t, h)
 	call(t, h, "DELETE", "/api/hosts/not-mine", "", sameOriginFetch) // refused, for the audit log's examples
 	parts := strings.Split(mcpReadme, "```sql\n")
-	if len(parts) != 13 {
-		t.Fatalf("expected twelve SQL examples, got %d", len(parts)-1)
+	if len(parts) != 14 {
+		t.Fatalf("expected thirteen SQL examples, got %d", len(parts)-1)
 	}
 	for _, part := range parts[1:] {
 		query := strings.SplitN(part, "```", 2)[0]
