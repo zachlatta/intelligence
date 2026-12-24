@@ -107,5 +107,5 @@ ALTER TABLE page_loads
     ADD COLUMN server_wait_ms double precision CHECK (server_wait_ms >= 0);
 
 COMMENT ON COLUMN page_loads.worker_start_ms IS 'service worker boot and dispatch wait before fetchStart, in ms (NULL from older browsers)';
-COMMENT ON COLUMN page_loads.connect_ms IS 'DNS, TCP, TLS, and network connect wait from fetchStart to requestStart, in ms (NULL from older browsers)';
-COMMENT ON COLUMN page_loads.server_wait_ms IS 'request-to-first-byte wait from requestStart to responseStart, in ms (NULL from older browsers)';
+COMMENT ON COLUMN page_loads.connect_ms IS 'DNS, TCP, TLS, and network connect wait from fetchStart to requestStart, in ms (NULL from older browsers, or when requestStart is 0)';
+COMMENT ON COLUMN page_loads.server_wait_ms IS 'request-to-first-byte wait from requestStart to responseStart, in ms (NULL from older browsers, or when requestStart is 0)';

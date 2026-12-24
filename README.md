@@ -268,7 +268,8 @@ The hierarchy is hosts > workspaces > agents:
   (`pageload.js`, `POST /api/page-loads`, below) has the page's route pattern, navigation type,
   `ttfb_ms`, `dom_content_loaded_ms`, `load_ms` and `duration_ms`, plus optional nullable TTFB
   breakdown columns `worker_start_ms` (service worker boot/dispatch before `fetchStart`),
-  `connect_ms` (`requestStart - fetchStart`) and `server_wait_ms` (`responseStart - requestStart`).
+  `connect_ms` (`requestStart - fetchStart`) and `server_wait_ms` (`responseStart - requestStart`);
+  the last two are also NULL when the browser reports no `requestStart` (0).
   An account reads its own rows,
   and the requests no one was signed in for. Rows older than 30 days are pruned when the server
   starts and hourly. For example, p50 and p95 per route over the last day:
