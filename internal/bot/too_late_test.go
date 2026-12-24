@@ -452,7 +452,7 @@ func TestAPausedBotIsNotWokenForWhatExpired(t *testing.T) {
 func TestAWakeLeavesOtherTurnsAsTheyAre(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	f.bot(f.ann, "test-bot")
+	f.botOff(f.ann, "test-bot") // the owner's message joins the wake's turn
 	f.exec(`UPDATE bots SET max_turns = 3`)
 	first := f.post("test-bot", "Hello?").TurnID
 	f.pass()
@@ -543,7 +543,7 @@ func (f *engineFixture) names(want ...string) {
 func TestAWakeWithTheOwnersMessageSaysBoth(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	f.bot(f.ann, "test-bot")
+	f.botOff(f.ann, "test-bot") // the owner's message joins the wake's turn
 	f.once("test-bot", "Alpha job", time.Minute, "")
 	f.clock.Add(2 * time.Hour)
 	if _, err := f.s.FireDue(f.ctx); err != nil {

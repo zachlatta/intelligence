@@ -76,7 +76,7 @@ func TestGoalProposalReview(t *testing.T) {
 				f := newEngineFixture(t)
 				var b Bot
 				if mode == "ordinary" {
-					b = f.bot(f.ann, "helper")
+					b = f.botOff(f.ann, "helper")
 				} else {
 					b = f.onBot("helper", "Helper")
 				}

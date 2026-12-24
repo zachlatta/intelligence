@@ -111,8 +111,8 @@ func TestGoalCommandOncePerClientID(t *testing.T) {
 	if n := f.scalar(`SELECT count(*) FROM bot_goals WHERE bot_id = $1`, b.ID); n != 1 {
 		t.Fatalf("goals = %d, want 1", n)
 	}
-	if n := f.scalar(`SELECT count(*) FROM bot_threads WHERE bot_id = $1`, b.ID); n != 2 {
-		t.Fatalf("threads = %d, want the main chat and the goal's", n)
+	if n := f.scalar(`SELECT count(*) FROM bot_threads WHERE bot_id = $1 AND NOT is_background`, b.ID); n != 2 {
+		t.Fatalf("non-background threads = %d, want the main chat and the goal's", n)
 	}
 	if n := f.scalar(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND thread_id = $2`, b.ID, b.DefaultThreadID); n != 2 {
 		t.Fatalf("main chat messages = %d, want the command and its answer", n)

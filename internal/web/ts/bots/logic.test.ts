@@ -67,6 +67,9 @@ describe("logic", () => {
       bgThinking: "low", runtime: "paseo", quietHours: {} });
     has(botSpec(form({ slug: "own", quietStart: "22:00", quietEnd: "07:00" }), "America/New_York"), {
       slug: "own", quietHours: { start: "22:00", end: "07:00", tz: "America/New_York" } });
+    expect("ownerMain" in s).toBe(false);
+    has(botSpec(form({ ownerMain: true })), { ownerMain: true });
+    has(botSpec(form({ ownerMain: false })), { ownerMain: false });
   });
 
   test("botPatch sends every settings field", () => {

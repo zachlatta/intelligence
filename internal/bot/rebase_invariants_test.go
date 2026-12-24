@@ -193,7 +193,7 @@ func TestR3AlertPendingFailuresDedupVsQuietHours(t *testing.T) {
 
 	t.Run("skipped goal pause alert is stamped and not re-sent", func(t *testing.T) {
 		f := newEngineFixture(t)
-		b := f.bot(f.ann, "goalbot")
+		b := f.botOff(f.ann, "goalbot")
 		g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "goalbot", CreateGoalInput{Objective: "Migrate"})
 		if err != nil {
 			t.Fatal(err)
@@ -364,9 +364,9 @@ func TestR4ProviderErrorAndGateAlertsArePlainTextBotNameFirstWithUrgency(t *test
 func TestR5RetryTurnTakeoverPreservesOwnerCheckAndUnreadForBothTurns(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	chief := f.bot(f.ann, "chief")
+	chief := f.botOff(f.ann, "chief")
 	f.exec(`UPDATE bots SET is_primary = true WHERE id = $1`, chief.ID)
-	helper := f.bot(f.ann, "helper")
+	helper := f.botOff(f.ann, "helper")
 
 	// Chief delegates to helper (origin_class = 'bot').
 	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Delegate to helper.")
@@ -502,7 +502,7 @@ func TestRB2GoalOwnerMessageUnansweredAlerts(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				f := newEngineFixture(t)
-				f.bot(f.ann, "chief")
+				f.botOff(f.ann, "chief")
 				g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "chief", CreateGoalInput{Title: "Ship", Objective: "Ship it."})
 				if err != nil {
 					t.Fatal(err)

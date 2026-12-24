@@ -29,7 +29,7 @@ func SeedBotPages(t *testing.T, h http.Handler) bot.Bot {
 		Decode(t, rec.Body.Bytes(), &b)
 		return b
 	}
-	chief := create(`{"slug":"chief","name":"Chief","emoji":"🧭","role":"Keeps the week on track.","template":"chief-of-staff","primary":true,
+	chief := create(`{"slug":"chief","name":"Chief","emoji":"🧭","role":"Keeps the week on track.","template":"chief-of-staff","primary":true,"ownerMain":false,
 		"provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`)
 	create(`{"slug":"helper","name":"Helper","emoji":"🛠️","provider":"codex","model":"gpt-6","bgProvider":"codex","bgModel":"gpt-6-mini","runtime":"container"}`)
 	create(`{"slug":"gone","name":"Gone bot","provider":"codex","model":"gpt-6","bgProvider":"codex","bgModel":"gpt-6-mini"}`)

@@ -295,9 +295,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if exists {
 			return "", nil, nil, toWorkflowErr(conflict("this account already has a bot named %s", slug))
 		}
-		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, OwnerMain: spec.OwnerMain, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
+		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 			Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
-			BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
+			BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: strings.TrimSpace(spec.Repo), RepoURL: strings.TrimSpace(spec.RepoURL),
 			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
 			AllowEmergencyNotices: spec.AllowEmergencyNotices, ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
 		b.reflect(spec.ReflectEnabled, spec.ReflectEveryHours)
@@ -309,6 +309,11 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		if b.NotifyPolicy == "" {
 			b.NotifyPolicy = NotifyImportant
+		}
+		if spec.OwnerMain != nil {
+			b.OwnerMain = *spec.OwnerMain
+		} else {
+			b.OwnerMain = !b.sharesCheckout()
 		}
 		var err error
 		if b.ModelGroupID, b.ModelGroup, err = resolveModelGroup(ctx, tx, account, spec.ModelGroup); err != nil {

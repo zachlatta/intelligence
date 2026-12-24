@@ -121,6 +121,7 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 			out = append(out, proposalChange{label, x, y, proposalLineDiff(x, y)})
 		}
 	}
+	isCreate := a == nil
 	if a == nil {
 		a = &bot.BotSnapshot{}
 	}
@@ -193,7 +194,9 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 		}
 		return "everyone"
 	}
-	if a.OwnerMain != b.OwnerMain {
+	if isCreate {
+		add("Main chat", "", mainStr(b.OwnerMain))
+	} else if a.OwnerMain != b.OwnerMain {
 		add("Main chat", mainStr(a.OwnerMain), mainStr(b.OwnerMain))
 	}
 	emergStr := func(on bool) string {

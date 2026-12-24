@@ -47,7 +47,7 @@ func watched(t *testing.T, way string) *engineFixture {
 	f := newEngineFixture(t)
 	f.host(f.ann, attic)
 	f.laneHosts()
-	f.bot(f.ann, "watcher")
+	f.botOff(f.ann, "watcher")
 	if strings.Contains(way, "owner_main") {
 		on := true
 		if _, err := f.s.Update(f.ctx, f.ann, owner, "watcher", Patch{OwnerMain: &on}); err != nil {

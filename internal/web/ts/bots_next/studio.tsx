@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
-import { botPatch, botSpec, slugify } from "../bots/logic";
+import { botPatch, botSpec, sharesCheckout, slugify } from "../bots/logic";
 import { browserTz, Field, FIELDS, formValues, ModelFields, useChoices, type Defaults } from "./forms";
 import { BotMascot } from "./mascot";
 import { COLORS, lookOf, SHAPE_NAMES, type Look } from "./mascot_shapes";
@@ -127,6 +127,9 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
   const [primary, setPrimary] = useState(false);
   const [start] = useState(() => firstLook(engine.store.get().roster.length));
   const [picked, setPicked] = useState<Partial<Look>>({});
+  const [ownerMain, setOwnerMain] = useState(true);
+  const [checkout, setCheckout] = useState({ runtime: "paseo", repo: "", repoUrl: "" });
+  const shares = sharesCheckout(checkout);
   const look: Look = { ...(primary ? lookOf({ slug: "", primary }) : start), ...picked };
   useEffect(() => {
     if (!preset && presets[0]) {
@@ -175,13 +178,20 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
           </div>
           <textarea id="new-bot-role" name="role" rows={3} maxLength={2000} className="min-h-0" placeholder="Describe what it tracks, helps with, or watches in plain language…" value={role} onChange={(e) => setRole(e.target.value)} />
         </div>
-        <label className="check"><input type="checkbox" name="ownerMain" defaultChecked onChange={() => engine.haptics.play("tick")} /> Only you and the bot in the main chat (its other work stays in the background; not for a bot with a repository on V1 Paseo)</label>
+        <div className="flex flex-col gap-1">
+          <label className="check"><input type="checkbox" name="ownerMain" checked={!shares && ownerMain} disabled={shares} onChange={(e) => { engine.haptics.play("tick"); setOwnerMain(e.target.checked); }} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
+          {shares && <p className="meta pl-6">Off while a repository is attached on V1 Paseo: its turns share one checkout, so two cannot edit it at once.</p>}
+        </div>
         <Field label="Starter preset"><select value={preset?.key} onChange={(e) => choose(e.target.value)}>{presets.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}</select></Field>
         <div className={FIELDS}>
           <Field label="Slug" hint="its address"><input name="slug" className="mono" pattern="[a-z0-9][a-z0-9\-]{0,47}" placeholder="auto-generated" value={slug ?? (name ? slugify(name) : "")} onChange={(e) => setSlug(e.target.value || null)} /></Field>
           <Field label="Emoji" hint="where its character is not shown"><input name="emoji" maxLength={16} value={emoji} onChange={(e) => setEmoji(e.target.value)} /></Field>
         </div>
-        <ModelFields now={{}} choices={choices} isNew />
+        <ModelFields now={{}} choices={choices} isNew events={{
+          onRuntime: (runtime) => setCheckout((c) => ({ ...c, runtime })),
+          onRepo: (repo) => setCheckout((c) => ({ ...c, repo })),
+          onRepoUrl: (repoUrl) => setCheckout((c) => ({ ...c, repoUrl })),
+        }} />
       </>}>
       {!hasPrimary && (
         <label className="check mt-5"><input type="checkbox" name="primary" checked={primary} onChange={(e) => { engine.haptics.play("tick"); setPrimary(e.target.checked); }} /> Primary bot (your Chief of Staff; pinned first and knows your live bot roster)</label>

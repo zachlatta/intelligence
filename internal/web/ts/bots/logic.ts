@@ -102,7 +102,7 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
   };
   if (v.avatarShape) spec.avatarShape = v.avatarShape;
   if (v.avatarColor) spec.avatarColor = v.avatarColor;
-  if (v.ownerMain && !sharesCheckout(v)) spec.ownerMain = true;
+  if (v.ownerMain !== undefined) spec.ownerMain = v.ownerMain && !sharesCheckout(v); // left out, the server decides
   const turns = (v.maxTurns ?? "").trim();
   if (turns !== "") spec.maxTurns = Number(turns);
   return spec;

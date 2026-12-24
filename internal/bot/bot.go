@@ -343,9 +343,9 @@ type Spec struct {
 	Repo                  string      `json:"repo"`
 	RepoURL               string      `json:"repoUrl"`
 	NotifyPolicy          string      `json:"notifyPolicy"`
+	OwnerMain             *bool       `json:"ownerMain,omitempty"` // its main chat is only the owner and the bot, from the start; nil: on unless its turns share one checkout
 	AllowEmergencyNotices bool        `json:"allowEmergencyNotices"`
-	OwnerMain             bool        `json:"ownerMain,omitempty"` // its main chat is only the owner and the bot, from the start
-	MaxTurns              int         `json:"maxTurns,omitempty"`  // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
+	MaxTurns              int         `json:"maxTurns,omitempty"` // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
 	QuietHours            *QuietHours `json:"quietHours"`
 	// ReflectEnabled is true and ReflectEveryHours 24 unless given (reflect.go).
 	ReflectEnabled    *bool             `json:"reflectEnabled,omitempty"`
@@ -630,9 +630,9 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	if !slices.Contains(Templates, tmpl) {
 		return Bot{}, bad("template is %s, not %q", strings.Join(Templates, ", "), tmpl)
 	}
-	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, OwnerMain: spec.OwnerMain, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
+	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
-		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
+		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: strings.TrimSpace(spec.Repo), RepoURL: strings.TrimSpace(spec.RepoURL),
 		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
 		ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
 	b.reflect(spec.ReflectEnabled, spec.ReflectEveryHours)
@@ -644,6 +644,11 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	}
 	if b.NotifyPolicy == "" {
 		b.NotifyPolicy = NotifyImportant
+	}
+	if spec.OwnerMain != nil {
+		b.OwnerMain = *spec.OwnerMain
+	} else {
+		b.OwnerMain = !b.sharesCheckout()
 	}
 	var err error
 	if b.ModelGroupID, b.ModelGroup, err = resolveModelGroup(ctx, s.DB, account, spec.ModelGroup); err != nil {

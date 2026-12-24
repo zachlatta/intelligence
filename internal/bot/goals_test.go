@@ -253,7 +253,7 @@ func TestGoalNeedsInputAutoResumesOnOwnerReply(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	b, err := f.s.Create(f.ctx, f.ann, Owner("ann"), Spec{
-		Slug: "helper", Name: "Helper", Provider: "claude", Model: "opus",
+		Slug: "helper", Name: "Helper", Provider: "claude", Model: "opus", OwnerMain: new(bool),
 	})
 	if err != nil {
 		t.Fatal(err)

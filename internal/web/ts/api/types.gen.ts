@@ -248,8 +248,8 @@ export interface BotSpec {
   repo: string;
   repoUrl: string;
   notifyPolicy: string;
+  ownerMain?: boolean | null;
   allowEmergencyNotices: boolean;
-  ownerMain?: boolean;
   maxTurns?: number;
   quietHours?: BotQuietHours | null;
   reflectEnabled?: boolean | null;

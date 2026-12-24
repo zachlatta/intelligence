@@ -110,7 +110,7 @@ func TestALateStartIsStoppedInAFolderInUse(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
 			f.laneHosts()
-			f.bot(f.ann, "chief")
+			f.botOff(f.ann, "chief")
 			if repo {
 				f.maxTurns("chief", 3)
 				f.exec(`UPDATE bots SET repo = '/srv/checkout'`)

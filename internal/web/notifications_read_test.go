@@ -89,9 +89,10 @@ func (p *phoneStream) exec(sql string, args ...any) {
 	}
 }
 
+// bot makes one whose chats all count as the owner's, not only its main chat (ownerMain).
 func (p *phoneStream) bot(slug string) string {
 	p.t.Helper()
-	p.post("/api/bots", `{"slug":"`+slug+`","name":"`+slug+`","provider":"claude","model":"sonnet"}`)
+	p.post("/api/bots", `{"slug":"`+slug+`","name":"`+slug+`","provider":"claude","model":"sonnet","ownerMain":false}`)
 	return p.id(`SELECT id::text FROM bots WHERE slug = $1`, slug)
 }
 

@@ -344,9 +344,9 @@ func TestHeldBackNotifyStillCountsAsUnread(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEngineFixture(t)
-			chief := f.bot(f.ann, "chief")
+			chief := f.botOff(f.ann, "chief")
 			f.exec(`UPDATE bots SET is_primary = true WHERE id = $1`, chief.ID)
-			helper := f.bot(f.ann, "helper")
+			helper := f.botOff(f.ann, "helper")
 			tc.setup(f, "helper")
 
 			m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Ask helper.")
