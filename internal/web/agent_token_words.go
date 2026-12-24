@@ -32,6 +32,7 @@ var botActionWords = map[string]string{
 	bot.ActionBotRoutineRun:      "run its routines now",
 	bot.ActionBotTurnCancel:      "cancel its turns",
 	bot.ActionBotTurnRetry:       "retry its turns",
+	bot.ActionBotReflect:         "have it look back on its work now",
 	bot.ActionBotGateTest:        "test a routine’s saved gate command",
 	bot.ActionBotCreate:          "make a new bot",
 	bot.ActionBotUpdate:          "change its settings, model, role and status, and which bot is primary",
@@ -48,7 +49,7 @@ var botActionWords = map[string]string{
 var botActionOrder = []string{
 	bot.ActionBotCreate, bot.ActionBotMessage, bot.ActionBotThread, bot.ActionBotUpdate, bot.ActionBotFilePut, bot.ActionBotFileDelete,
 	bot.ActionBotRoutineCreate, bot.ActionBotRoutineUpdate, bot.ActionBotRoutineDelete, bot.ActionBotRoutineRun,
-	bot.ActionBotTurnCancel, bot.ActionBotTurnRetry, bot.ActionBotGateTest, bot.ActionBotGateTestCommand, bot.ActionBotDelete, bot.ActionBotUnarchive,
+	bot.ActionBotTurnCancel, bot.ActionBotTurnRetry, bot.ActionBotReflect, bot.ActionBotGateTest, bot.ActionBotGateTestCommand, bot.ActionBotDelete, bot.ActionBotUnarchive,
 }
 
 // botPowers lists what a token with action may do to a bot, as bot.TokenGrants has it.
@@ -297,6 +298,7 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	bot.ActionBotRoutineRun:      {"Ran a routine of", "run a routine of", "bot"},
 	bot.ActionBotTurnCancel:      {"Canceled a turn of", "cancel a turn of", "bot"},
 	bot.ActionBotTurnRetry:       {"Retried a turn of", "retry a turn of", "bot"},
+	bot.ActionBotReflect:         {"Started a look back by", "start a look back by", "bot"},
 	bot.ActionBotGateTest:        {"Tested a gate of", "test a gate of", "bot"},
 	bot.ActionBotGateTestCommand: {"Ran a gate command on", "run a gate command on", "bot"},
 	bot.ActionBotOwnerRulesEdit:  {"Changed your standing rules for bots", "change your standing rules for bots", ""},

@@ -3662,7 +3662,7 @@ def search(browser):
         box.fill("handoff note")
         page.locator(f"[data-search-message='{between_msg_id}'] a").click()
         between_el = app.chat.locator(f"article[data-message-id='{between_msg_id}']")
-        expect(page).to_have_url(re.compile(f"message={between_msg_id}$"))
+        expect(page).to_have_url(re.compile(f"message={between_msg_id}&find=handoff%20note$"))
         expect(between_el).to_be_in_viewport()
         expect(between_el).to_contain_text("handoff note")
 
