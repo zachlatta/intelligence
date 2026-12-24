@@ -253,15 +253,15 @@ func TestAdviceOnOneOfAGroupIsItsOwn(t *testing.T) {
 	say("maple", "look_first", "Two are away.")
 	want("the group's changed", map[string]string{"maple": "look_first Two are away.", "clover": "look_first Read its own skill.", "cedar": "look_first Two are away."})
 
-	// Of two opinions neither is one more bot's: it is asked of that one.
+	// One more bot has the group's, and it is asked of none.
 	ids["sage"] = r.filed("sage")["sage"]
 	r.wake()
-	want("one more", map[string]string{"sage": ""})
-	if asked := r.heard(chief, "intelligence bot advise"); len(asked) != 1 || !strings.Contains(asked[0], ids["sage"]) || strings.Contains(asked[0], "Cedar") {
-		t.Errorf("asked %q, want of Sage alone", asked)
+	want("one more", map[string]string{"sage": "look_first Two are away."})
+	if asked := r.heard(chief, "intelligence bot advise"); len(asked) != 0 {
+		t.Errorf("asked %q", asked)
 	}
 	r.advise(turn, map[string]any{"id": ids["maple"], "revision": 1, "withdraw": true})
-	want("taken back", map[string]string{"maple": "", "clover": "look_first Read its own skill.", "cedar": ""})
+	want("taken back", map[string]string{"maple": "", "clover": "look_first Read its own skill.", "cedar": "", "sage": ""})
 }
 
 // One filed after the group was advised on has that advice without a new question.
@@ -451,5 +451,237 @@ func TestABatchIsToldOfAsAWhole(t *testing.T) {
 	r.batch("approve", ids["maple"], ids["clover"]) // no pass of the watchdog after it
 	if told := r.heard(r.bot, "Zach approved"); len(told) != 1 {
 		t.Errorf("told %q, want at once and once", told)
+	}
+}
+
+// What the primary bot says of one bot apart is not a later bot's, when the group's own advice is gone with the
+// proposal it was given on, or taken back: it is asked of that bot, alone.
+func TestAdviceOnOneApartIsNotALaterOnes(t *testing.T) {
+	t.Parallel()
+	for name, over := range map[string]func(r *groupRig, turn, maple string){
+		"decided": func(r *groupRig, _, maple string) { r.batch("approve", maple) },
+		"taken back": func(r *groupRig, turn, maple string) {
+			r.advise(turn, map[string]any{"id": maple, "revision": 1, "withdraw": true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newGroupRig(t, "maple", "clover", "cedar", "sage")
+			chief, turn := r.chief()
+			ids := r.filed("maple", "clover")
+			r.wake()
+			say := func(slug, reason string) bot.Advice {
+				return r.advise(turn, map[string]any{"id": ids[slug], "revision": 1, "verdict": "look_first", "reason": reason})
+			}
+			say("maple", "Two are away.")
+			say("clover", "Clover has its own skill.")
+			over(r, turn, ids["maple"])
+			ids["cedar"] = r.filed("cedar")["cedar"]
+			say("clover", "Clover has two skills of its own.") // still of it alone
+			needsExec(t, r.d, `UPDATE bot_turns SET status = 'succeeded', finished_at = now(), host = 'host-1' WHERE bot_id = $1 AND id <> $2`, chief.ID, turn)
+			r.wake()
+			if got := r.advice()[ids["cedar"]]; got != "" {
+				t.Errorf("cedar was given %q", got)
+			}
+			asked := r.heard(chief, "intelligence bot advise")
+			if len(asked) != 2 || !strings.Contains(asked[1], ids["cedar"]) || strings.Contains(asked[1], "goes for all of them") {
+				t.Fatalf("asked %q, want of cedar alone", asked)
+			}
+			// What it says of cedar is the group's again: it goes for a later one, not for those it has spoken of.
+			if a := say("cedar", "Read the plan."); len(a.Also) != 0 {
+				t.Errorf("advice on cedar goes for %v too", a.Also)
+			}
+			ids["sage"] = r.filed("sage")["sage"]
+			r.wake()
+			got := r.advice()
+			if got[ids["sage"]] != "look_first Read the plan." || got[ids["clover"]] != "look_first Clover has two skills of its own." || got[ids["maple"]] != "" {
+				t.Errorf("advice = %v (%v)", got, ids)
+			}
+			if n := len(r.heard(chief, "intelligence bot advise")); n != 2 {
+				t.Errorf("asked %d times, want 2", n)
+			}
+		})
+	}
+}
+
+// The group's advice is a later bot's also once the proposal it was given on is decided, whatever was said apart.
+func TestAGroupsAdviceOutlivesTheOneItWasGivenOn(t *testing.T) {
+	t.Parallel()
+	r := newGroupRig(t, "maple", "clover", "sage", "cedar")
+	chief, turn := r.chief()
+	ids := r.filed("maple", "clover", "sage")
+	r.advise(turn, map[string]any{"id": ids["maple"], "revision": 1, "verdict": "approve", "reason": "All ready."})
+	r.advise(turn, map[string]any{"id": ids["sage"], "revision": 1, "verdict": "look_first", "reason": "Sage has its own skill."})
+	r.batch("approve", ids["maple"])
+	later := r.filed("cedar")["cedar"]
+	r.wake()
+	if got, asked := r.advice()[later], r.heard(chief, "intelligence bot advise"); got != "approve All ready." || len(asked) != 0 {
+		t.Errorf("cedar has %q and the primary bot was asked %q", got, asked)
+	}
+}
+
+// goalTurn is a turn of Fern's at work for a new goal, in a thread of the goal's own, and the goal.
+func (r *groupRig) goalTurn(title string) (turn, goal string) {
+	r.t.Helper()
+	turn = r.turn(r.bot)
+	thread := needsValue[string](r.t, r.d, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by)
+		SELECT account_id, id, $2, false, 'owner' FROM bots WHERE id = $1 RETURNING id::text`, r.bot.ID, title)
+	goal = needsValue[string](r.t, r.d, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
+		SELECT account_id, id, $2::uuid, $3, 'Move the garden bots', 'active' FROM bots WHERE id = $1 RETURNING id::text`, r.bot.ID, thread, title)
+	needsExec(r.t, r.d, `UPDATE bot_turns SET goal_id = $2, thread_id = $3, kind = 'goal' WHERE id = $1`, turn, goal, thread)
+	r.turnID = turn
+	return turn, goal
+}
+
+// waits ends turn with its goal waiting for the owner, and lets the engine see to it.
+func (r *groupRig) waits(turn, goal string) {
+	r.t.Helper()
+	ts := r.h.(*testServer)
+	if _, err := ts.srv.bots.CheckpointGoal(r.t.Context(), ts.acct.ID, "host-1", turn, bot.CheckpointInput{GoalID: goal, Decision: "needs_input", Progress: "Filed", Reason: "Please approve the new prompts."}); err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := ts.srv.bots.Done(r.t.Context(), ts.acct.ID, "host-1", turn, "round finished"); err != nil {
+		r.t.Fatal(err)
+	}
+	needsExec(r.t, r.d, `UPDATE bot_turns SET finished_at = finished_at - interval '1 minute' WHERE id = $1`, turn)
+	r.pass()
+	if got := r.goalIs(goal); got != "needs_input" {
+		r.t.Fatalf("the goal is %q, want it to wait", got)
+	}
+}
+
+func (r *groupRig) goalIs(goal string) string {
+	r.t.Helper()
+	return needsValue[string](r.t, r.d, `SELECT status FROM bot_goals WHERE id = $1`, goal)
+}
+
+// later has the engine look again once a goal has waited long enough for word from TellAskers.
+func (r *groupRig) later() {
+	r.t.Helper()
+	r.pass()
+	r.tell()
+	needsExec(r.t, r.d, `UPDATE bot_owner_posts SET closed_at = closed_at - interval '3 minutes' WHERE closed_at IS NOT NULL`)
+	needsExec(r.t, r.d, `UPDATE bot_turns SET created_at = created_at - interval '3 minutes'`)
+	r.pass()
+}
+
+// count is how many posts and notices of Fern's there are, and rows in Needs you.
+func (r *groupRig) count() [3]int {
+	r.t.Helper()
+	return [3]int{needsValue[int](r.t, r.d, `SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1`, r.bot.ID),
+		needsValue[int](r.t, r.d, `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "bot-"+r.bot.ID), len(needsRows(r.t, r.h))}
+}
+
+func (r *groupRig) asksOf(turn, slug, id string) bot.Notified {
+	r.t.Helper()
+	return r.notify(turn, map[string]any{"title": "May I move " + slug + "?", "body": "Its prompt is old.", "reason": "decision", "request": id}, http.StatusOK)
+}
+
+// A goal that asks about a group the owner has a post of already waits for that post: there is no second one, and
+// the goal goes on with the decision, whichever turn filed what.
+func TestAGoalJoinsTheOpenPostOfItsGroup(t *testing.T) {
+	t.Parallel()
+	for name, files := range map[string]bool{"another turn filed it all": false, "the goal filed its own": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newGroupRig(t, "maple", "clover")
+			ids := r.filed("maple")
+			if !files {
+				ids["clover"] = r.filed("clover")["clover"]
+			}
+			first := r.asksOf(r.turnID, "maple", ids["maple"])
+			turn, goal := r.goalTurn("New prompts")
+			if files {
+				ids["clover"] = r.filed("clover")["clover"]
+			}
+			if again := r.asksOf(turn, "clover", ids["clover"]); again.PostID != first.PostID || again.Notified {
+				t.Fatalf("asked again = %+v, want the first post", again)
+			}
+			r.pass() // while the goal is still at work the post stays
+			r.waits(turn, goal)
+			if got := r.count(); got != [3]int{1, 1, 1} || r.state(first.PostID) != "posted " {
+				t.Fatalf("posts, notices, rows = %v and the post %q, want one of each, open", got, r.state(first.PostID))
+			}
+			r.batch("approve", ids["maple"], ids["clover"])
+			r.later()
+			if got := r.count(); got != [3]int{1, 1, 0} {
+				t.Errorf("decided: posts, notices, rows = %v, want no more", got)
+			}
+			if got := r.goalIs(goal); got != "active" {
+				t.Errorf("the goal is %q, want it to go on", got)
+			}
+			if n := needsValue[int](t, r.d, `SELECT count(*) FROM bot_turns WHERE goal_id = $1 AND created_by = 'intelligence'`, goal); n != 1 {
+				t.Errorf("the goal was told of the decision %d times, want once", n)
+			}
+		})
+	}
+}
+
+// What the owner writes to a post that a goal joined goes to the goal and to the thread that asked in it.
+func TestTheAnswerToAJoinedPostGoesToBoth(t *testing.T) {
+	t.Parallel()
+	r := newGroupRig(t, "maple", "clover")
+	ids := r.filed("maple", "clover")
+	first := r.asksOf(r.turnID, "maple", ids["maple"])
+	turn, goal := r.goalTurn("New prompts")
+	r.asksOf(turn, "clover", ids["clover"])
+	r.waits(turn, goal)
+	r.owner(http.MethodPost, "/api/bots/fern/messages", jsonBody(t, map[string]any{"text": "After the frost.", "postId": first.PostID}), http.StatusCreated, nil)
+	threads := needsValue[[]string](t, r.d, `SELECT array_agg(thread_id::text ORDER BY thread_id::text) FROM bot_messages WHERE body = 'After the frost.' AND copy_of_message_id IS NOT NULL`)
+	want := []string{needsValue[string](t, r.d, `SELECT thread_id::text FROM bot_goals WHERE id = $1`, goal), r.bot.BackgroundThreadID}
+	slices.Sort(want)
+	if !slices.Equal(threads, want) || r.goalIs(goal) != "active" || r.state(first.PostID) != "answered " {
+		t.Errorf("the answer is in %v (want %v), the goal %q, the post %q", threads, want, r.goalIs(goal), r.state(first.PostID))
+	}
+}
+
+// A post that a goal joined is still the question of what asked in it when the goal no longer waits.
+func TestAPostOutlivesTheGoalThatJoinedIt(t *testing.T) {
+	t.Parallel()
+	for name, status := range map[string]string{"canceled": "canceled", "gone on": "active"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newGroupRig(t, "maple", "clover")
+			ids := r.filed("maple", "clover")
+			first := r.asksOf(r.turnID, "maple", ids["maple"])
+			turn, goal := r.goalTurn("New prompts")
+			r.asksOf(turn, "clover", ids["clover"])
+			r.waits(turn, goal)
+			needsExec(t, r.d, `UPDATE bot_goals SET status = $2 WHERE id = $1`, goal, status)
+			r.pass()
+			if got := r.state(first.PostID); got != "posted " {
+				t.Errorf("the post is %q, want it open", got)
+			}
+		})
+	}
+}
+
+// A post is one goal's: another goal that asks about the group waits by a post of its own, of which the owner is not
+// told while the first is open, and both goals go on with the decision.
+func TestTwoGoalsThatAskAboutOneGroupBothGoOn(t *testing.T) {
+	t.Parallel()
+	r := newGroupRig(t, "maple", "clover")
+	ids := r.filed("maple", "clover")
+	turn, goal := r.goalTurn("New prompts")
+	first := r.asksOf(turn, "maple", ids["maple"])
+	r.waits(turn, goal)
+	turn2, goal2 := r.goalTurn("Old prompts")
+	second := r.asksOf(turn2, "clover", ids["clover"])
+	if second.PostID == first.PostID || second.Post != bot.PostWaiting || second.Notified {
+		t.Fatalf("the second goal's post = %+v, want its own, that waits", second)
+	}
+	r.waits(turn2, goal2)
+	if got := r.count(); got != [3]int{2, 1, 1} {
+		t.Fatalf("posts, notices, rows = %v, want one notice and one row", got)
+	}
+	r.batch("approve", ids["maple"], ids["clover"])
+	r.later()
+	if got := r.count(); got != [3]int{2, 1, 0} {
+		t.Errorf("decided: posts, notices, rows = %v, want no more", got)
+	}
+	for _, g := range []string{goal, goal2} {
+		if got := r.goalIs(g); got == "needs_input" {
+			t.Errorf("goal %s still waits", g)
+		}
 	}
 }

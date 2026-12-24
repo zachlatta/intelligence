@@ -54,16 +54,21 @@ type ownerPost struct {
 	Named                                    string      // the request the bot named, not yet looked up (newPostTx)
 	Outcome                                  string      // what became of Request, when that closed the post
 	Again                                    bool        // it was there already, about the same group of bot changes
+	Joined                                   bool        // GoalID asked about its group while it was open for another (joinedPost)
 }
+
+// joinedPost picks the posts with a goal that did not ask in them, but whose notice about the same group of bot
+// changes they took in (bot_owner_posts.goal_turn_id): they are the question of what did ask as well.
+const joinedPost = `(goal_turn_id IS NOT NULL AND goal_id IS NOT NULL AND goal_id IS DISTINCT FROM (SELECT asked.goal_id FROM bot_turns asked WHERE asked.id = turn_id))`
 
 const postColumns = `id::text, reason, status, title, body, urgency, coalesce(turn_id::text, ''), coalesce(thread_id::text, ''),
 	coalesce(goal_id::text, ''), about_message_ids, coalesce(asked_message_id, 0), coalesce(message_id, 0), created_at,
-	request_kind, coalesce(request_id::text, ''), request_ask_id, request_outcome`
+	request_kind, coalesce(request_id::text, ''), request_ask_id, request_outcome, ` + joinedPost
 
 func scanPost(row pgx.Row) (ownerPost, error) {
 	var p ownerPost
 	err := row.Scan(&p.ID, &p.Reason, &p.Status, &p.Title, &p.Body, &p.Urgency, &p.TurnID, &p.ThreadID, &p.GoalID, &p.About, &p.Asked, &p.Message, &p.CreatedAt,
-		&p.Request.Kind, &p.Request.ID, &p.Request.Ask, &p.Outcome)
+		&p.Request.Kind, &p.Request.ID, &p.Request.Ask, &p.Outcome, &p.Joined)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -219,7 +224,7 @@ func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now tim
 		if err := lockBot(ctx, tx, b.ID); err != nil {
 			return p, err
 		}
-		if open, err := openGroupPostTx(ctx, tx, b, q); err != nil {
+		if open, err := openGroupPostTx(ctx, tx, b, t, q); err != nil {
 			return p, err
 		} else if open != nil {
 			open.Again = true
@@ -280,7 +285,8 @@ func answerPostTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p ownerP
 }
 
 // passAnswerOnTx gives the thread or goal that asked post p the owner's messages list, their words as they
-// are, and closes the post. The copies are of one turn, which goes before the bot's other background work.
+// are, and closes the post. The copies are of one turn, which goes before the bot's other background work. A goal
+// that joined the post has them, and the thread that asked in it too.
 func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p ownerPost, list []Message, ids []string, now time.Time) error {
 	last := list[len(list)-1]
 	if err := closeAnsweredTx(ctx, tx, p, last.ID, now); err != nil {
@@ -331,11 +337,19 @@ func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p owne
 	} else {
 		c, err = postUserMessage(ctx, tx, account, b, c, "", true, ids, now)
 	}
-	if err != nil || len(before) == 0 {
+	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE bot_messages m SET turn_id = c.turn_id, goal_id = c.goal_id FROM bot_messages c WHERE m.id = ANY($1) AND c.id = $2`, before, c.ID)
-	return err
+	if len(before) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE bot_messages m SET turn_id = c.turn_id, goal_id = c.goal_id FROM bot_messages c WHERE m.id = ANY($1) AND c.id = $2`, before, c.ID); err != nil {
+			return err
+		}
+	}
+	if goal != nil && p.Joined && p.ThreadID != goal.ThreadID {
+		p.GoalID, p.Joined = "", false
+		return passAnswerOnTx(ctx, tx, account, b, p, list, ids, now)
+	}
+	return nil
 }
 
 // PassAnswerOn gives what asked decision id the owner's own messages of the main chat turn host is running,
@@ -415,8 +429,13 @@ func liveThreadTx(ctx context.Context, tx pgx.Tx, b Bot, thread string) (string,
 	return thread, nil
 }
 
-// goalAnsweredTx closes the post of goal, which goes on with the owner's message m given in its thread.
+// goalAnsweredTx closes the post of goal, which goes on with the owner's message m given in its thread. One that
+// it only joined stays open for what asked in it.
 func goalAnsweredTx(ctx context.Context, tx pgx.Tx, goal string, m Message, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET goal_id = NULL, goal_turn_id = NULL
+		WHERE goal_id = $1::uuid AND reason = 'decision' AND status IN ('waiting', 'posted') AND `+joinedPost, goal); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = 'answered', answer_message_id = $2, closed_at = $3
 		WHERE goal_id = $1::uuid AND reason = 'decision' AND status IN ('waiting', 'posted')`, goal, cmp.Or(m.copyOf, m.ID), now)
 	return err
@@ -523,6 +542,11 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if err := s.settlePostsTx(ctx, tx, account, b, now); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts p SET goal_id = NULL, goal_turn_id = NULL FROM bot_goals g
+		WHERE p.bot_id = $1 AND g.id = p.goal_id AND p.reason = 'decision' AND p.status IN ('waiting', 'posted') AND g.status <> 'needs_input'
+		  AND `+joinedPost, b.ID); err != nil { // it stays the question of what asked in it
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts p SET status = 'withdrawn', closed_at = $2 FROM bot_goals g
 		WHERE p.bot_id = $1 AND g.id = p.goal_id AND p.reason = 'decision' AND p.status IN ('waiting', 'posted') AND g.status <> 'needs_input'`, b.ID, now); err != nil {
 		return nil, err
@@ -547,12 +571,12 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 }
 
 // goalAsksTx brings the owner goal g's question, asked in turn t: its answer in the main chat goes to
-// the goal. A decision the turn posted itself is the goal's.
+// the goal. A decision the turn posted itself is the goal's, and so is the open one that took in its notice.
 func goalAsksTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, g Goal, question string, now time.Time) (*pending, error) {
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
 		return nil, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET goal_id = $2::uuid WHERE turn_id = $1 AND reason = 'decision' AND status IN ('waiting', 'posted')`, t.ID, g.ID)
+	tag, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET goal_id = $2::uuid WHERE (turn_id = $1 OR goal_turn_id = $1) AND reason = 'decision' AND status IN ('waiting', 'posted')`, t.ID, g.ID)
 	if err != nil || tag.RowsAffected() > 0 {
 		return nil, err
 	}

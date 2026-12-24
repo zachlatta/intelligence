@@ -163,12 +163,17 @@ func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID s
 		out = Advice{Kind: kind, RequestID: reqID, Revision: revision, BotID: b.ID, BotName: b.Name, TurnID: t.ID,
 			Verdict: normVerdict, Reason: cleanReason, AboutSelf: aboutSelf}
 		var others []adviceTarget
+		givenOn := "" // apart
 		if kind == "proposal" {
-			if others, err = adviceGoesForTx(ctx, tx, account, b.ID, reqID); err != nil {
+			var group bool
+			if group, others, err = adviceGoesForTx(ctx, tx, account, b.ID, reqID); err != nil {
 				return err
 			}
+			if group {
+				givenOn = reqID
+			}
 		}
-		if err := adviseTx(ctx, tx, account, b, &out, "", now); err != nil {
+		if err := adviseTx(ctx, tx, account, b, &out, givenOn, now); err != nil {
 			return err
 		}
 		for _, o := range others {
@@ -190,32 +195,42 @@ type adviceTarget struct {
 	Revision int
 }
 
-// adviceGoesForTx locks the other proposals of id's group (bot_update_proposal_groups) that advice on id goes
-// for: those that followed the last advice on it, and those with none, unless id follows another's itself and
-// is now advised on apart. One that was advised on by itself keeps that, and so does one being decided now.
-func adviceGoesForTx(ctx context.Context, tx pgx.Tx, account int64, primary, id string) ([]adviceTarget, error) {
-	const entry = `SELECT 1 FROM workflow_prefill_entries f WHERE f.bot_id = $3::uuid AND f.status = 'pending'`
+// adviceGoesForTx says whether advice on id is for its group (bot_update_proposal_groups), and locks the others
+// of the group that it goes for: those that followed the last advice on id, and those with none. It is for id
+// apart when what the primary bot said of it last, at this revision, was, or was given on another. One of the
+// others that was advised on apart keeps that, and so do one whose advice was taken back and one being decided now.
+func adviceGoesForTx(ctx context.Context, tx pgx.Tx, account int64, primary, id string) (bool, []adviceTarget, error) {
+	var group bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_update_proposal_groups WHERE account_id = $1 AND proposal_id = $2::uuid)
+		AND coalesce((SELECT f.given_on IS NOT DISTINCT FROM f.proposal_id FROM workflow_prefill_entries f JOIN workflow_proposals p ON p.id = f.proposal_id
+			WHERE f.proposal_id = $2::uuid AND f.bot_id = $3::uuid AND f.revision = p.revision
+			ORDER BY f.status = 'pending' DESC, f.created_at DESC, f.id DESC LIMIT 1), true)`, account, id, primary).Scan(&group); err != nil || !group {
+		return false, nil, err
+	}
+	const entry = `SELECT 1 FROM workflow_prefill_entries f WHERE f.bot_id = $3::uuid AND f.proposal_id = m.proposal_id`
 	rows, err := tx.Query(ctx, `SELECT m.proposal_id::text FROM bot_update_proposal_groups l
 		JOIN bot_update_proposal_groups m ON m.account_id = l.account_id AND m.group_key = l.group_key AND m.proposal_id <> l.proposal_id
 		WHERE l.account_id = $1 AND l.proposal_id = $2::uuid
-		  AND (EXISTS (`+entry+` AND f.proposal_id = m.proposal_id AND f.given_on = $2::uuid)
-		       OR m.advice_verdict = '' AND NOT EXISTS (`+entry+` AND f.proposal_id = $2::uuid AND f.given_on IS NOT NULL))`, account, id, primary)
+		  AND (EXISTS (`+entry+` AND f.status = 'pending' AND f.given_on = $2::uuid)
+		       OR m.advice_verdict = '' AND NOT EXISTS (`+entry+` AND f.status = 'withdrawn' AND f.revision = m.revision AND f.given_on IS DISTINCT FROM $2::uuid))`,
+		account, id, primary)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
 	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil || len(ids) == 0 {
-		return nil, err
+		return true, nil, err
 	}
 	rows, err = tx.Query(ctx, `SELECT id::text, revision FROM workflow_proposals WHERE id = ANY($1::uuid[]) AND status = 'pending'
 		ORDER BY id FOR UPDATE SKIP LOCKED`, ids)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[adviceTarget])
+	others, err := pgx.CollectRows(rows, pgx.RowToStructByPos[adviceTarget])
+	return true, others, err
 }
 
-// adviseTx records a, b's advice on one open request, given on proposal givenOn of its group when that is another.
+// adviseTx records a, b's advice on one open request, given on proposal givenOn for its group, or on it apart ("").
 func adviseTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, a *Advice, givenOn string, now time.Time) error {
 	// If the active pending entry is already identical advice from this primary bot, keep it
 	// in place (preserving asker_told_at so TellAskers does not notify the asker twice).
@@ -236,7 +251,7 @@ func adviseTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, a *Advice, g
 	}
 	if err == nil && existingBotID == b.ID && existingRev == a.Revision && existingVerdict == a.Verdict && existingNote == a.Reason {
 		a.ID, a.AdvisedAt = existingID, existingAt.UTC()
-		if existingGivenOn != givenOn { // the same words, now said of this one itself
+		if existingGivenOn != givenOn { // the same words, now said of this one apart, or of the group
 			_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET given_on = nullif($2, '')::uuid WHERE id = $1::uuid`, existingID, givenOn)
 		}
 		return err

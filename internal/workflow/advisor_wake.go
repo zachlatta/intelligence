@@ -209,30 +209,29 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 }
 
 // shareAdviceTx gives what primary bot botID says of a group of bot changes (bot_update_proposal_groups) to those
-// of it that were filed since. Where it says different things of the group there is no such advice.
+// of it that were filed since. What it says of one bot apart (given_on NULL) is that one's alone.
 func shareAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) error {
 	_, err := tx.Exec(ctx, `WITH g AS MATERIALIZED (
-			SELECT group_key, proposal_id, revision, advice_verdict, advice_reason FROM bot_update_proposal_groups WHERE account_id = $1 AND group_count > 1
+			SELECT group_key, proposal_id, revision, advice_verdict FROM bot_update_proposal_groups WHERE account_id = $1 AND group_count > 1
 		), said AS (
-			SELECT group_key FROM g WHERE advice_verdict <> '' GROUP BY group_key HAVING count(DISTINCT (advice_verdict, advice_reason)) = 1
+			SELECT g.group_key, f.* FROM g JOIN workflow_prefill_entries f ON f.proposal_id = g.proposal_id AND f.revision = g.revision
+			WHERE f.target_kind = 'proposal' AND f.status = 'pending' AND f.bot_id = $2::uuid AND f.given_on IS NOT NULL
+		), one AS (
+			SELECT group_key FROM said GROUP BY group_key HAVING count(DISTINCT (recommendation, note)) = 1
 		)
 		INSERT INTO workflow_prefill_entries (account_id, proposal_id, target_kind, ask_event_id, recommendation, note, created_by,
 			revision, bot_id, turn_id, status, created_at, updated_at, asker_told_at, given_on)
-		SELECT $1, g.proposal_id, 'proposal', 0, a.recommendation, a.note, a.created_by, g.revision, a.bot_id, a.turn_id, 'pending', $3, $3, a.asker_told_at,
-			coalesce(a.given_on, a.proposal_id)
-		FROM g JOIN said USING (group_key)
-		CROSS JOIN LATERAL (
-			SELECT f.* FROM g o JOIN workflow_prefill_entries f ON f.proposal_id = o.proposal_id AND f.revision = o.revision
-			WHERE o.group_key = g.group_key AND f.target_kind = 'proposal' AND f.status = 'pending' AND f.bot_id = $2::uuid
-			ORDER BY f.given_on NULLS FIRST, f.updated_at DESC, f.id LIMIT 1) a
+		SELECT $1, g.proposal_id, 'proposal', 0, a.recommendation, a.note, a.created_by, g.revision, a.bot_id, a.turn_id, 'pending', $3, $3, a.asker_told_at, a.given_on
+		FROM g JOIN one USING (group_key)
+		CROSS JOIN LATERAL (SELECT s.* FROM said s WHERE s.group_key = g.group_key ORDER BY s.given_on = s.proposal_id DESC, s.updated_at DESC, s.id LIMIT 1) a
 		WHERE g.advice_verdict = '' AND NOT EXISTS (SELECT 1 FROM workflow_prefill_entries w WHERE w.target_kind = 'proposal' AND w.proposal_id = g.proposal_id
 			AND w.revision = g.revision AND w.bot_id = $2::uuid AND w.status IN ('pending', 'withdrawn'))`, account, botID, now)
 	return err
 }
 
 // askOnceOfGroupsTx makes one item of the proposals in items that are one group of bot changes, and is the items
-// and every proposal that they ask of. A group of which botID was asked lately, or took its advice back, is not
-// asked of again for one more bot: what it says of it goes for that one too.
+// and every proposal that they ask of. A group of which botID was asked lately is not asked of again for one more
+// bot: what it says of it goes for that one too. Those it advised on, or took its advice back on, are not asked of.
 func askOnceOfGroupsTx(ctx context.Context, tx pgx.Tx, account int64, botID string, items []pendingAdviceItem, busy bool, retryBefore time.Time) ([]pendingAdviceItem, []string, error) {
 	type group struct {
 		ids, bots []string
@@ -241,24 +240,24 @@ func askOnceOfGroupsTx(ctx context.Context, tx pgx.Tx, account int64, botID stri
 	}
 	of := map[string]*group{} // by the id of a proposal
 	byKey := map[string]*group{}
-	rows, err := tx.Query(ctx, `SELECT g.group_key, g.proposal_id::text, coalesce(nullif(g.bot_name, ''), g.bot_slug), g.advice_verdict <> '',
-			p.advisor_woken_revision >= p.revision AND ($3 OR coalesce(p.advisor_woken_at > $4, false))
+	rows, err := tx.Query(ctx, `SELECT g.group_key, g.proposal_id::text, coalesce(nullif(g.bot_name, ''), g.bot_slug), g.advice_verdict <> ''
 				OR EXISTS (SELECT 1 FROM workflow_prefill_entries w WHERE w.target_kind = 'proposal' AND w.proposal_id = p.id AND w.revision = p.revision
-					AND w.bot_id = $2::uuid AND w.status = 'withdrawn')
+					AND w.bot_id = $2::uuid AND w.status = 'withdrawn'),
+			p.advisor_woken_revision >= p.revision AND ($3 OR coalesce(p.advisor_woken_at > $4, false))
 		FROM bot_update_proposal_groups g JOIN workflow_proposals p ON p.id = g.proposal_id
 		WHERE g.account_id = $1 AND g.group_count > 1 ORDER BY 3, 2`, account, botID, busy, retryBefore)
 	if err != nil {
 		return nil, nil, err
 	}
 	var key, id, name string
-	var advised, quiet bool
-	if _, err := pgx.ForEachRow(rows, []any{&key, &id, &name, &advised, &quiet}, func() error {
+	var done, quiet bool
+	if _, err := pgx.ForEachRow(rows, []any{&key, &id, &name, &done, &quiet}, func() error {
 		g := byKey[key]
 		if g == nil {
 			g = &group{}
 			byKey[key] = g
 		}
-		if of[id] = g; !advised { // one that was advised on by itself keeps that
+		if of[id] = g; !done {
 			g.ids, g.bots, g.quiet = append(g.ids, id), append(g.bots, name), g.quiet || quiet
 		}
 		return nil

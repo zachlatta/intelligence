@@ -107,20 +107,28 @@ func postRequestTx(ctx context.Context, tx pgx.Tx, account int64, named, text st
 	}
 }
 
-// openGroupPostTx is b's open decision about the group of bot changes that q is one of, nil when it has none: the
-// owner has it before them already.
-func openGroupPostTx(ctx context.Context, tx pgx.Tx, b Bot, q postRequest) (*ownerPost, error) {
+// openGroupPostTx is b's open decision about the group of bot changes that q is one of, which turn t asks about,
+// nil when it has none: the owner has it before them already. A goal's turn joins it (bot_owner_posts.goal_turn_id),
+// unless it is the question of another goal that is not over: a post answers one goal, so this one asks in its own,
+// which waits behind that one and closes with the decision as well.
+func openGroupPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, q postRequest) (*ownerPost, error) {
 	if q.Kind != "proposal" {
 		return nil, nil
 	}
-	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts
+	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts p
 		WHERE bot_id = $1 AND reason = 'decision' AND status IN ('waiting', 'posted') AND request_kind = 'proposal'
 		  AND request_id IN (SELECT m.proposal_id FROM bot_update_proposal_groups l JOIN bot_update_proposal_groups m ON m.account_id = l.account_id AND m.group_key = l.group_key
 			WHERE l.account_id = $2 AND l.proposal_id = $3::uuid AND l.group_count > 1)
-		ORDER BY status = 'posted' DESC, created_at, id LIMIT 1`, b.ID, b.Account, q.ID))
+		  AND ($4::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.id <> $4 AND g.status NOT IN ('completed', 'canceled')
+			AND (g.id = p.goal_id OR g.id IN (SELECT o.goal_id FROM bot_turns o WHERE o.id IN (p.turn_id, p.goal_turn_id)))))
+		ORDER BY status = 'posted' DESC, created_at, id LIMIT 1`, b.ID, b.Account, q.ID, t.GoalID))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
+	if err != nil || t.GoalID == nil {
+		return &p, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_owner_posts SET goal_turn_id = $2 WHERE id = $1`, p.ID, t.ID)
 	return &p, err
 }
 
@@ -193,6 +201,11 @@ func (s *Store) settlePostsTx(ctx context.Context, tx pgx.Tx, account int64, b B
 		}
 		text := fmt.Sprintf("Your question to the owner, %q, is closed: %s. They need not answer it as well.\n\n"+
 			"Go on with what that lets you do, and do nothing that was not approved. This message is from Intelligence.", oneLiner(p.Title, 200), p.settledWords())
+		if p.Joined {
+			text = fmt.Sprintf("Your question to the owner was about a group of bot changes that was before them already, in the post %q. That is closed: %s. They need not answer you as well.\n\n"+
+				"Another of the group can still wait, or be decided otherwise: read what became of each you asked about (`workflow_proposal_status`). "+
+				"Go on with what that lets you do, and do nothing that was not approved. This message is from Intelligence.", oneLiner(p.Title, 200), p.settledWords())
+		}
 		if err := s.answerWithDecisionTx(ctx, tx, account, b, g, text, now); err != nil {
 			return err
 		}

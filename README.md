@@ -7146,10 +7146,13 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   for its one bot, and it says so.
 - **A group is asked, posted and answered once.** The primary bot is asked of a group by one id, with its
   bots named, and what it says of that id goes for all of them (`workflow_prefill_entries.given_on`), also for
-  one filed later; advice it gives on one bot's change after that is that one's alone, and taking the group's
-  back takes it from all that had it from there. A bot's decision that links to several of a group (whose asker the
+  one filed later; advice it gives on one bot's change after that is that one's alone (`given_on` is NULL), and
+  taking the group's back takes it from all that had it from there. With no advice left but such a one's, it is
+  asked of a bot filed later. A bot's decision that links to several of a group (whose asker the
   server verified) is about the group, and while it has one open a second one is that same post, with no new
-  notice (the answer says so). If the one it stands for expires or goes out of date, it is about the next that it links
+  notice (the answer says so). A goal whose turn did so waits for that post (`bot_owner_posts.goal_turn_id`) and
+  goes on with the decision; the owner's words in answer go to it and to the thread that asked first. A post is
+  one goal's: another goal that waits has its own, which stays behind that one and closes with the decision too. If the one it stands for expires or goes out of date, it is about the next that it links
   to and that still waits; it closes when the owner decides the one it stands for. Whoever asked hears of what was decided
   the same way in one message that names each bot and proposal, after the last of a batch, and of `not_now`
   advice in one too. `bot_update_group_key(<proposal id>)` is the group of a decided one.
