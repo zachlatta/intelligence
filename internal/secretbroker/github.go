@@ -612,10 +612,10 @@ func (b *Broker) githubAllowedIn(ctx context.Context, q querier, rt root, repo s
 	run := rt.Owner.args()
 	var requested *string
 	err = q.QueryRow(ctx, `SELECT delivery FROM secret_requests
-		WHERE run_id = $1::uuid AND name = $2`,
+		WHERE run_id = $1::uuid AND name = $2 AND source <> 'repo'`, // a repository's file never asks for another
 		run, repo).Scan(&requested)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return &DeniedError{Reason: repo + " is not granted to this run: it was not requested by this run's workflow or repository"}
+		return &DeniedError{Reason: repo + " is not granted to this run: it was not requested by this run's workflow"}
 	}
 	if err != nil {
 		return err

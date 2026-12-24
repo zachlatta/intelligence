@@ -116,6 +116,7 @@ describe("repository secrets", () => {
     const wide = access({ other_grants: [other("account_default", "", "per_use")] });
     expect(repoGrantBlocked(policy, wide)).toBe("");
     expect(repoGrantApproval(wide, form)).toBe("per_use");
+    expect(repoHTML(repo, { requests: [request()], access: [wide], policies: [policy] }, false, now)).toContain("granted to the whole account");
     expect(repoGrantApproval(access({ state: "granted", grant_id: "g", grant_approval: "per_use" }), form)).toBe("per_use");
   });
 

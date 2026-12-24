@@ -449,10 +449,10 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	var asked *string
 	var admitted string // read as JSON: "" on a schema that has no admitted_access yet
 	err = b.DB.QueryRow(ctx, `SELECT access, coalesce(to_jsonb(secret_requests) ->> 'admitted_access', '') FROM secret_requests
-		WHERE run_id = $1::uuid AND name = $2`,
+		WHERE run_id = $1::uuid AND name = $2 AND source <> 'repo'`,
 		run, pol.name).Scan(&asked, &admitted)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pol, &DeniedError{Reason: pol.name + " was not requested by this run's workflow or repository"}
+		return pol, &DeniedError{Reason: pol.name + " was not requested by this run's workflow"}
 	}
 	if err != nil {
 		return pol, err
