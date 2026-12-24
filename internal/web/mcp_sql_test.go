@@ -107,11 +107,12 @@ func TestMCPGuideExamples(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatal(rec.Body)
 	}
-	sendBatch(t, h, batch(true, "guide-epoch", tentry(0, `{"type":"user_message","text":"guide message"}`)))
+	sendBatch(t, h, batch(true, "guide-epoch", tentry(0, `{"type":"user_message","text":"guide message"}`),
+		tentry(1, `{"type":"tool_call","name":"Bash","status":"completed","detail":{"type":"shell","command":"ls","output":"README.md"}}`)))
 	_, token := mintMCP(t, h)
 	parts := strings.Split(mcpReadme, "```sql\n")
-	if len(parts) != 9 {
-		t.Fatalf("expected eight SQL examples, got %d", len(parts)-1)
+	if len(parts) != 11 {
+		t.Fatalf("expected ten SQL examples, got %d", len(parts)-1)
 	}
 	for _, part := range parts[1:] {
 		query := strings.SplitN(part, "```", 2)[0]
