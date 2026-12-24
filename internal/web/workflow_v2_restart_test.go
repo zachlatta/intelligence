@@ -19,7 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// (g) Host-restart redelivery of run_container_gate reuses the same command ID, rejoins the
+// Host-restart redelivery of run_container_gate reuses the same command ID, rejoins the
 // running in-container check with only one execution, does not burn maxGateAttempts, and cannot
 // double-record gate_attestations or gate_checks events.
 func TestV2GateHostRestartRedeliveryRejoinsAndDoesNotDuplicate(t *testing.T) {

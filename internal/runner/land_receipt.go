@@ -27,9 +27,10 @@ import (
 //     the result, which it reports;
 //   - a finished receipt: it reports the recorded result again, running nothing and deriving no
 //     token (a replay);
-//   - a started receipt with no result (a host client that stopped mid-land): the push may or may
-//     not have happened, and nothing can prove which, so it reports the land uncertain, runs
-//     nothing, and records that;
+//   - a started receipt with no result (a host client that stopped mid-land): it rejoins the
+//     land's tracked attempt (attempt.go) if that still runs, or takes the result it left, and
+//     records that. When the attempt died, or nothing can say, the push may or may not have
+//     happened: it reports the land uncertain. It runs nothing and derives no token either way;
 //   - a receipt bound to another command, commit or container, or one it cannot read: uncertain
 //     too, and nothing runs.
 //

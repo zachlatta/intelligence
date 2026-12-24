@@ -269,7 +269,6 @@ const (
 var (
 	errAttemptDied       = errors.New("the container attempt exited without recording its status")
 	errAttemptSuperseded = errors.New("the container attempt was superseded by a newer command")
-	errNotRegularFile    = errors.New("not a regular file")
 )
 
 func attemptDirName(kind, cmdID string) string { return kind + "-" + cmdID }
@@ -406,21 +405,20 @@ func prepareAttemptDir(ioDir, dirName string) (ioRoot, subRoot *os.Root, info os
 	return ioRoot, subRoot, info, nil
 }
 
+// openRootRegularFile opens the regular file name directly inside root (openRootRegular), with its
+// FileInfo.
 func openRootRegularFile(root *os.Root, name string) (*os.File, os.FileInfo, error) {
 	if !validDirEntryName(name) {
 		return nil, nil, errors.New("invalid attempt file name")
 	}
-	f, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	f, err := openRootRegular(root, name)
 	if err != nil {
 		return nil, nil, err
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil {
 		_ = f.Close()
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, nil, errNotRegularFile
+		return nil, nil, err
 	}
 	return f, fi, nil
 }
@@ -739,9 +737,9 @@ func (m *Manager) inspectAttempt(ctx context.Context, r *run, kind, cmdID, sha s
 	return attemptStateDead, meta, attemptOutcome{}, nil
 }
 
-// waitAttempt waits until out/exit appears, ctx ends (leaving out intact on disk for rejoin),
+// waitAttempt waits until dirName/exit appears, ctx ends (leaving dirName intact on disk for rejoin),
 // a newer command supersedes this attempt, or the container process is confirmed dead without
-// writing out/exit. Transient liveness probe failures never mark a live attempt dead.
+// writing its exit file. Transient liveness probe failures never mark a live attempt dead.
 func (m *Manager) waitAttempt(ctx context.Context, r *run, meta attemptMeta, dirName string) (attemptOutcome, error) {
 	poll := m.attemptPoll()
 	const livenessTicks = 10

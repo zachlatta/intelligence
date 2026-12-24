@@ -1170,7 +1170,9 @@ var ErrNoCheckout = errors.New("this run has no repository to check")
 // Gate runs the checks the run's repository declares at sha (`intelligence runner gate`, in the
 // container, on a scratch checkout of sha) and returns their outcomes. It tracks the execution in
 // r.dir/io/gate-<cmdID> so a host restart rejoins or reads the completed result without starting
-// duplicate checks, and terminates any stale prior gate attempt when a new cmdID arrives.
+// duplicate checks, and terminates any stale prior gate attempt when a new cmdID arrives. It does
+// not hold the run's lock: checks may take most of an hour, and moves and checkpoints go on
+// meanwhile.
 // reviewed is the run's commits its gates reviewed or its sign-offs decided on, which the result
 // says Head is an ordinary rebase of (GateResult.RebaseOf).
 func (m *Manager) Gate(ctx context.Context, runID, cmdID, sha string, reviewed []string) (GateResult, error) {
@@ -1222,7 +1224,8 @@ const LandTokenTTL = 30 * time.Minute
 // Verify verifies the deploy of the landed commit sha (`intelligence runner verify`, in the
 // container): it polls the deploy's version URL until it reports sha, runs the smoke checks, and
 // under auto_revert leaves a commit reverting base..sha for the land service. Like Gate, it tracks
-// the execution in r.dir/io/verify-<cmdID> so host restarts rejoin or collect the saved result.
+// the execution (in r.dir/io/verify-<cmdID>) so host restarts rejoin or collect the saved result,
+// and does not hold the run's lock.
 func (m *Manager) Verify(ctx context.Context, runID, cmdID, sha, base string) (VerifyResult, error) {
 	if !ValidCommandID(cmdID) {
 		return VerifyResult{}, fmt.Errorf("%q is not a valid command id", cmdID)

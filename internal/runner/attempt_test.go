@@ -245,7 +245,7 @@ func TestValidCommandID(t *testing.T) {
 	}
 }
 
-// (a) Context cancellation / host restart mid-Gate leaves the container process running and
+// Context cancellation / host restart mid-Gate leaves the container process running and
 // preserves io/gate-<cmdID>; a restarted Manager with the same cmd.ID rejoins it and returns
 // the GateResult with only one execution.
 func TestGateSurvivesHostRestartRejoinsAndRunsOnce(t *testing.T) {
@@ -327,7 +327,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	}
 }
 
-// (b) If a Gate finishes while the host is down, the restarted Manager returns the saved result
+// If a Gate finishes while the host is down, the restarted Manager returns the saved result
 // (or saved failure error) immediately without re-running.
 func TestGateFinishedWhileHostDownReturnsSavedResultWithoutRerunning(t *testing.T) {
 	t.Parallel()
@@ -406,7 +406,7 @@ while [ ! -f %q ]; do sleep 0.05 2>/dev/null || sleep 1; done
 	}
 }
 
-// (c) Land restart rejoin (both still running and finished while host down) plus LandTokenName
+// Land restart rejoin (both still running and finished while host down) plus LandTokenName
 // security: 0600 perms, no token leak in logs/errors, no leftover token file after exit/rejoin,
 // and no unnecessary token minting/overwriting when rejoining.
 func TestLandSurvivesHostRestartRejoinsAndCleansToken(t *testing.T) {
@@ -583,7 +583,7 @@ exit 1
 	}
 }
 
-// (c) Verify survives host restart (rejoin while running AND finished while host down).
+// Verify survives host restart (rejoin while running AND finished while host down).
 func TestVerifySurvivesHostRestartRejoinsAndFinishedWhileDown(t *testing.T) {
 	t.Parallel()
 	for _, finishWhileDown := range []bool{false, true} {
@@ -670,7 +670,7 @@ printf '%%s\n' %q > "$out/%s"
 	}
 }
 
-// (d) Starting a new cmd.ID cleanly terminates a stale prior attempt's process group (both
+// Starting a new cmd.ID cleanly terminates a stale prior attempt's process group (both
 // SIGTERM-cooperative and SIGTERM-ignoring -> SIGKILL after grace) and verifies PID safety so
 // a tampered pid file (PID 1 or an unrelated process) is never signaled.
 func TestNewCommandIDTerminatesPriorAttemptAndRespectsPIDSafety(t *testing.T) {

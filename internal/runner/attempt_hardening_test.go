@@ -93,7 +93,7 @@ func newFaultHost(t *testing.T, repo, shimScript string) (*procHost, *faultEngin
 	return h, fe
 }
 
-// Blocker 1a: A transient docker exec failure (non-zero exit with err==nil) during waitAttempt
+// A transient docker exec failure (non-zero exit with err==nil) during waitAttempt
 // must NOT mark the live Gate attempt dead or delete its I/O directory.
 func TestProbeFailureDuringGateDoesNotKillOrDeleteAttempt(t *testing.T) {
 	t.Parallel()
@@ -156,7 +156,7 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	}
 }
 
-// Blocker 1b: If the liveness probe fails (exit 128) or signals fail during terminateAttempt,
+// If the liveness probe fails (exit 128) or signals fail during terminateAttempt,
 // starting a new cmdID must return an error, keep the prior attempt intact, and NOT launch a
 // duplicate check alongside the live one.
 func TestProbeFailureInTerminateAttemptRefusesDuplicateStart(t *testing.T) {
@@ -227,7 +227,7 @@ sleep 60
 	}
 }
 
-// Blocker 1c: A probe failure during Resume (pruneRunAttempts) must NOT delete a live attempt
+// A probe failure during Resume (pruneRunAttempts) must NOT delete a live attempt
 // or its LandTokenName.
 func TestProbeFailureInResumeDoesNotPruneLiveAttempt(t *testing.T) {
 	t.Parallel()
@@ -277,7 +277,7 @@ sleep 60
 	}
 }
 
-// Blocker 1d: Context cancellation mid-inspectAttempt probe must NOT treat a live attempt as dead
+// Context cancellation mid-inspectAttempt probe must NOT treat a live attempt as dead
 // and delete it; and an unknown probe failure during Land rejoin must report InFlight=true and
 // preserve the attempt dir and token.
 func TestProbeUnknownInLandRejoinReportsInFlightAndPreservesState(t *testing.T) {
@@ -356,7 +356,7 @@ sleep 60
 	}
 }
 
-// Blocker 2: A concurrent waitAttempt in the same Manager whose attempt is superseded by a newer
+// A concurrent waitAttempt in the same Manager whose attempt is superseded by a newer
 // cmdID must return promptly rather than hanging until context deadline.
 func TestSupersededWaiterReturnsPromptlyInSameManager(t *testing.T) {
 	t.Parallel()
@@ -412,7 +412,7 @@ esac
 	}
 }
 
-// Blocker 3: Container-controlled symlinks, FIFOs, directories, and oversized files in
+// Container-controlled symlinks, FIFOs, directories, and oversized files in
 // r.dir/io/<kind>-<cmdID> must be rejected without leaking host files, blocking Resume, or OOMing.
 func TestAttemptFileReadRejectsSymlinksFIFODirAndOversized(t *testing.T) {
 	t.Parallel()
@@ -615,7 +615,7 @@ func TestAttemptFileReadRejectsSymlinksFIFODirAndOversized(t *testing.T) {
 	})
 }
 
-// Blocker 4: Swapping io/land-<cmdID> to a symlink during land setup or cleanup must never write
+// Swapping io/land-<cmdID> to a symlink during land setup or cleanup must never write
 // LandTokenName outside io/ and must never delete files outside io/.
 func TestLandTokenWriteAndCleanupResistSymlinkSwap(t *testing.T) {
 	t.Parallel()

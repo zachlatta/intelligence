@@ -214,7 +214,7 @@ type VerifyOptions struct {
 	Base     string
 	Branch   string
 	Remote   string // where to fetch a later deployed commit from; "" is origin
-	Scratch  string // a directory for the smoke checks' scratch worktree, outside the checkout
+	Scratch  string // the smoke checks' scratch worktree goes in a new directory beside this path (<Scratch>-*), outside the checkout
 	Client   *http.Client
 	Interval time.Duration // between polls; zero: DefaultDeployPoll
 	Timeout  time.Duration // zero: the repository's deploy_timeout

@@ -4107,8 +4107,8 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   `step`) for the run's host at the run's HEAD, so the checks run while the review does; leaving
   the step at a commit with no checks yet queues them there. The host runs `intelligence runner gate
   --sha <sha> --out <io dir>` in the run's container, which reads the checks declared **at that
-  commit**, checks it out to a scratch worktree beside the agents' checkout (`/work/.gates/<sha12>`;
-  so only what is committed counts, and uncommitted edits neither pass nor fail a check), runs each
+  commit**, checks it out to a scratch worktree of its own beside the agents' checkout (under
+  `/work/.gates/`; so only what is committed counts, and uncommitted edits neither pass nor fail a check), runs each
   in its own process group with its timeout, stops after the first required failure (the rest are
   `skipped`), removes the worktree and writes the outcomes (the tail of each check's output, 8 KiB,
   run tokens redacted). The server also sends the run's other commits its gates reviewed or its
@@ -4118,6 +4118,16 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   outcome becomes a `gate_attestations` row (`kind` check: `result` pass, fail, timeout, skipped or
   error, the command, exit code, duration, output tail and `rebase_of`); a host that could not run
   them gives one `runner` row of result error. A `gate_checks` run event sums them up.
+- **Surviving a host client restart.** `run_container_gate`, `run_container_land` and
+  `run_container_verify` run detached in the container, in a process group of their own
+  (`internal/runner/attempt.go`), with their pid, output, exit status and result in
+  `io/<kind>-<command id>` and the host's own record in `attempts/` beside `run.json`, which the
+  container cannot reach. The server sends an unfinished command again under the same id: the host
+  then waits for the one still running, or reports the result it left. Checks or a verification
+  that died without a result run again; a land never does (Land service, Receipts). A new command
+  of the same kind first stops an earlier one's process group, and starts nothing while it cannot
+  tell that the earlier one is dead. A host client that starts removes results nobody collected
+  within 24 hours.
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
   `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD),
   `X-Intelligence-Runner-Agents` (legacy visible-only active agents as base64url JSON `[]RunAgent`,
@@ -4241,7 +4251,7 @@ themselves (Approved changes and holds).
   directly), leaves it in the land's io directory and runs `intelligence runner land --sha <sha>
   [--attested <sha>] --out <io dir>` in the container. The runner fetches the base branch (its
   configured base, else origin's default, else `main`), rebases the commit on it in a scratch
-  worktree (`/work/.land/land-<request>-<sha>`, one land at a time per container under
+  worktree (its own under `/work/.land/`, one land at a time per container under
   `/work/.land/.lock`; hooks off), runs the required checks again on the rebased
   commit unless its tree is the attested one's (or `rebase_recheck: disjoint` applies), compares it
   with the change the run's sign-off approved (Approved changes and holds), runs the
@@ -4261,8 +4271,10 @@ themselves (Approved changes and holds).
   directories), under the request's flock: a first delivery records its start, then its result; a
   later or overlapping one waits on the lock and reports the recorded result again (`replayed`),
   running nothing and minting no token; a start with no result (the host client stopped mid-land)
-  is reported `uncertain` and in flight, and nothing runs again. A receipt bound to another command,
-  commit or container, or unreadable, is uncertain too; a land granted for another container
+  waits for that land if it still runs in the container, or takes the result it left (Gate
+  attestations, Surviving a host client restart), and is `uncertain` when neither can be had, in
+  flight unless the land is known to have exited. Nothing runs again. A receipt bound to another
+  command, commit or container, or unreadable, is uncertain too; a land granted for another container
   generation or repository runs nothing. The server says which delivery a command is (`attempt`,
   from `commands.attempts`): a redelivery to a host with no record of the run, another container
   generation or repository, or no receipt of it is `uncertain`, never not run, and runs nothing and

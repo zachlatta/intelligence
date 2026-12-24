@@ -116,7 +116,7 @@ type LandOptions struct {
 	Branch   string        // the base branch, like main
 	PushURL  string        // where to fetch from and push to; "" is origin
 	PushEnv  []string
-	Scratch  string // a directory for the scratch worktree, outside the checkout
+	Scratch  string // the scratch worktree goes in a new directory beside this path (<Scratch>-*), outside the checkout
 	Tries    int    // zero: DefaultLandTries
 	Sleep    func(time.Duration)
 

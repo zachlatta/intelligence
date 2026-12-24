@@ -456,8 +456,8 @@ func gatesConfigAt(ctx context.Context, env []string, repo, sha string) (GatesCo
 	return cfg, GatesNone, nil
 }
 
-// RunGates runs the checks declared at sha in a scratch checkout of it, outside repo's working
-// tree, so only what is committed counts. After a required check fails the rest are skipped.
+// RunGates runs the checks declared at sha in a scratch checkout of it (a new directory beside
+// scratch, <scratch>-*), outside repo's working tree, so only what is committed counts. After a required check fails the rest are skipped.
 func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (GateResult, error) {
 	res := GateResult{Head: sha}
 	if !shaRE.MatchString(sha) {
