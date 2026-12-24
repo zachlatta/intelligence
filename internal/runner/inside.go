@@ -195,6 +195,9 @@ type Config struct {
 	// environment the one the run uses, once Prepare settled it (pinEnvironment); nil for none.
 	Environment bool
 	environment *Environment
+	// Try makes this a try of the commit the host left in TryCommitDir (EnvTry): the start of a run
+	// up to its passed check, and no further.
+	Try bool
 	// proof is the host's (EnvProofName), kept in memory only until finishEnvironment.
 	proof []byte
 
@@ -249,7 +252,7 @@ func CloneURL(raw string) (string, string, error) {
 // git as arguments.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
-		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", GitName: getenv(EnvGitName),
+		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", Try: getenv(EnvTry) == "on", GitName: getenv(EnvGitName),
 		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir), SavedCopy: getenv(EnvSavedCopy)}
 	if c.SecretDir == "" {
 		c.SecretDir = SecretDir
@@ -576,7 +579,9 @@ func (c *Config) cloneOnto(ctx context.Context, env []string, cloneURL, tmp stri
 	if err := os.RemoveAll(tmp); err != nil {
 		return "", "", err
 	}
-	if copied {
+	if c.Try {
+		err = c.cloneTryCommit(ctx, env, cloneURL, tmp)
+	} else if copied {
 		err = c.copiedCheckout(ctx, env, cloneURL, tmp)
 	} else {
 		_, err = git(ctx, env, c.Work, "clone", "--filter=blob:none", "--no-checkout", "--", cloneURL, tmp)
@@ -1244,6 +1249,11 @@ func Supervise(ctx context.Context, c *Config) error {
 	if err := c.readyEnvironment(ctx, &st); err != nil {
 		return fail(err)
 	}
+	if c.Try {
+		st.Phase = PhaseReady
+		c.report(st)
+		return nil
+	}
 	home := filepath.Join(c.Work, ".paseo")
 	var env []string
 	if c.Paseo {
@@ -1311,8 +1321,10 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		return 2
 	}
 	c.Stdout = stdout
-	if v := getenv(EnvCheckEnvironment); v != "" {
-		c.Environ = withEnv(c.environ(), EnvCheckEnvironment+"="+v)
+	for _, k := range []string{EnvCheckEnvironment, LandEnvironmentEnv} {
+		if v := getenv(k); v != "" {
+			c.Environ = withEnv(c.environ(), k+"="+v)
+		}
 	}
 	switch {
 	case len(args) == 0:
@@ -1350,6 +1362,16 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 			return 1
 		}
 		_, _ = fmt.Fprintln(stdout, head)
+		return 0
+	case args[0] == "try-commit":
+		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner try-commit --sha COMMIT_ID --out ABSOLUTE_DIR")
+			return 2
+		}
+		if err := mainTryCommit(ctx, &c, args[2], filepath.Clean(args[4])); err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner try-commit: "+Redact(err.Error()))
+			return 1
+		}
 		return 0
 	case args[0] == "gate":
 		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
@@ -1403,7 +1425,7 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
 	}
-	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | gate --sha COMMIT_ID --out ABSOLUTE_DIR | "+
+	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | try-commit --sha COMMIT_ID --out ABSOLUTE_DIR | gate --sha COMMIT_ID --out ABSOLUTE_DIR | "+
 		"land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR | verify --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR] "+
 		"(a V2 run container's entrypoint command)")
 	return 2

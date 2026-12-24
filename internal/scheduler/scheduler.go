@@ -400,6 +400,9 @@ func (s *Scheduler) Pass(ctx context.Context) error {
 	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error { return s.reapLost(ctx, tx) }); err != nil {
 		errs = append(errs, fmt.Errorf("lost hosts: %w", err))
 	}
+	if err := s.endTries(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("environment tries: %w", err))
+	}
 	rows, err := s.DB.Query(ctx, `SELECT p.account_id, p.pool FROM run_placements p
 		JOIN workflow_runs r ON r.id = p.run_id
 		WHERE p.host IS NULL AND r.status = 'queued' AND r.runtime = 'container'

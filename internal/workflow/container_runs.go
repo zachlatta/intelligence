@@ -113,6 +113,27 @@ func ownsDefinitionHost(ctx context.Context, tx pgx.Tx, account int64, d Definit
 	return ownsHost(ctx, tx, account, d.Host)
 }
 
+type withoutEnvironmentKey struct{}
+
+// WithoutEnvironment has the V2 run started under ctx start without its repository's environment
+// (README, Repository environments, A bad file on the base branch): the choice of whoever starts it,
+// which nothing in Intelligence makes for them.
+func WithoutEnvironment(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutEnvironmentKey{}, true)
+}
+
+func withoutEnvironmentFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(withoutEnvironmentKey{}).(bool)
+	return v
+}
+
+const withoutEnvironmentText = "This run was started without its repository's environment (" + runner.EnvironmentFile +
+	"), so that it can repair the file: none of its services runs, its setup and check did not run, and none of its values is set."
+
+// withoutEnvironmentRule is what such a run's orchestrator is told.
+const withoutEnvironmentRule = withoutEnvironmentText + " Checks that need them fail here. " +
+	"To repair the file: commit it, run `intelligence environment try` in the checkout until it passes, then land that commit. Tell every worker."
+
 // startContainerRunTx makes a V2 run of workflowID (definition d at version, with any per-run
 // orchestrator override already applied) and puts it in its pool for the scheduler to place.
 // chosen is the host the caller picked ("" for the workflow's, auto for any). A run with deps
@@ -196,11 +217,11 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason,
 		created_at, updated_at, repo, requested_repo, project_selected, queued_at_creation, requested_at, answer_expected, priority, host_chosen,
-		host_auto, runtime, repo_url, orchestrator_provider, orchestrator_model, orchestrator_thinking, orchestrator_model_group)
-		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING id::text`,
+		host_auto, runtime, repo_url, orchestrator_provider, orchestrator_model, orchestrator_thinking, orchestrator_model_group, without_environment)
+		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) RETURNING id::text`,
 		account, workflowID, version, title, summary, input, status, now, repo, explicitRepo, selected, !waits, requestedAt, answerExpected,
 		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer, repoURLColumn(repo),
-		ov.Provider, ov.Model, ov.Thinking, ov.Group).Scan(&id); err != nil {
+		ov.Provider, ov.Model, ov.Thinking, ov.Group, withoutEnvironmentFrom(ctx)).Scan(&id); err != nil {
 		return "", err
 	}
 	if waits {
@@ -214,6 +235,11 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	}
 	if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
 		return "", err
+	}
+	if r.WithoutEnvironment {
+		if err := e.event(ctx, tx, r, "without_environment", nil, nil, withoutEnvironmentText); err != nil {
+			return "", err
+		}
 	}
 	if err := e.applyStandingInputsTx(ctx, tx, r); err != nil {
 		return "", err
@@ -621,6 +647,16 @@ func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, rea
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retries = start_retries + 1 WHERE id = $1`, r.ID)
 	return err
+}
+
+// containerStartFailed starts the error of a V2 run whose container did not start.
+const containerStartFailed = "could not start the run's container: "
+
+// EnvironmentFailedStart reports whether a V2 run's error is that its repository's environment failed
+// its start.
+func EnvironmentFailedStart(runError string) bool {
+	why, ok := strings.CutPrefix(runError, containerStartFailed)
+	return ok && runner.IsEnvironmentFailure(why)
 }
 
 // noServiceRoom is why a start's host had no room for the run's services, if that is what msg is:

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,11 +34,13 @@ type serviceEngine struct {
 	pullErr  error
 	pullErrs []error // the next pulls', before pullErr
 	images   map[string]bool
-	inUse    map[string]bool           // images RemoveUnusedImage leaves
-	onRun    func()                    // as a service starts
-	environ  []string                  // more of the run containers' environment
-	ran      []ContainerSpec           // the run containers started
-	refuse   func(ContainerSpec) error // a run container does not start: why
+	inUse    map[string]bool              // images RemoveUnusedImage leaves
+	onRun    func()                       // as a service starts
+	environ  []string                     // more of the run containers' environment
+	ran      []ContainerSpec              // the run containers started
+	refuse   func(ContainerSpec) error    // a run container does not start: why
+	envs     map[string]map[string]string // each run container's environment, as the host sees its paths
+	started  []ContainerSpec
 }
 
 func (e *serviceEngine) note(s string) {
@@ -71,6 +74,13 @@ func (e *serviceEngine) Run(_ context.Context, s ContainerSpec) error {
 		env[k] = v
 	}
 	env[EnvSecretDir] = filepath.Join(e.t.TempDir(), "secrets")
+	e.mu.Lock()
+	if e.envs == nil {
+		e.envs = map[string]map[string]string{}
+	}
+	e.envs[s.Name] = env
+	e.started = append(e.started, s)
+	e.mu.Unlock()
 	c, err := ConfigFromEnv(func(k string) string { return env[k] })
 	if err != nil {
 		return err
@@ -181,7 +191,17 @@ func (e *serviceEngine) RunService(_ context.Context, s ServiceSpec) error {
 	return nil
 }
 
-func (e *serviceEngine) Exec(_ context.Context, container, user, _ string, argv []string) (ExecResult, error) {
+func (e *serviceEngine) Exec(ctx context.Context, container, user, _ string, argv []string) (ExecResult, error) {
+	if len(argv) > 2 && argv[0] == "intelligence" && argv[2] == "try-commit" {
+		e.mu.Lock()
+		env := e.envs[container]
+		e.mu.Unlock()
+		argv = slices.Clone(argv[1:])
+		argv[len(argv)-1] = filepath.Join(env[EnvIO], strings.TrimPrefix(argv[len(argv)-1], IODir+"/"))
+		var out bytes.Buffer
+		code := Main(ctx, argv[1:], func(k string) string { return env[k] }, &out, &out)
+		return ExecResult{ExitCode: code, Output: out.String()}, nil
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.tries[container]++

@@ -274,6 +274,10 @@ type run struct {
 	// sessionsSent is the last agent-sessions report the server took (sessionsKey), so an
 	// unchanged one is not sent again every heartbeat.
 	sessionsSent string
+	// tries is the run's `intelligence environment try` (environment_try.go), and try the one this
+	// is the container of, nil for a run's own.
+	tries tryState
+	try   *envTry
 }
 
 // Manager keeps one container per run on this host; each run's state is also on disk (run.json),
@@ -580,7 +584,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	// One container per run: the run's earlier one (if this host has one) goes.
 	finder := m.finderBefore(ctx, spec)
 	m.detach(spec.RunID)
-	if err := m.cfg.Engine.RemoveRun(ctx, spec.RunID); err != nil {
+	if err := errors.Join(m.dropTry(ctx, dir), m.cfg.Engine.RemoveRun(ctx, spec.RunID)); err != nil {
 		_ = m.api.revoke(ctx, root.Token, name, "container_exit")
 		return CreateResult{}, err
 	}
@@ -693,22 +697,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if ttl <= 0 {
 		ttl = 48 * time.Hour
 	}
-	env := map[string]string{
-		EnvRunID: spec.RunID, EnvRepo: spec.Repo, EnvBranch: spec.Branch, EnvIO: IODir, EnvWork: WorkDir,
-		EnvAgentSock: filepath.Join(IODir, AgentSockName), "HOME": filepath.Join(WorkDir, "home"),
-		"GOTMPDIR": filepath.Join(WorkDir, GoTmpDir),
-		// in the /tmp tmpfs below: secret files stay in memory and go with the container
-		EnvSecretDir: SecretDir,
-	}
-	for k, v := range map[string]string{EnvBase: spec.Base, EnvGitName: m.cfg.GitName, EnvGitEmail: m.cfg.GitEmail,
-		"INTELLIGENCE_GATEWAY_URL": m.cfg.GatewayURL, "INTELLIGENCE_GATEWAY_PROXY": m.cfg.GatewayProxy} {
-		if v != "" {
-			env[k] = v
-		}
-	}
-	if v := gatewayNoProxy(m.cfg.GatewayURL); v != "" && m.cfg.GatewayProxy != "" {
-		env["NO_PROXY"], env["no_proxy"] = v, v
-	}
+	env := m.runnerEnv(r.st)
+	env[EnvAgentSock] = filepath.Join(IODir, AgentSockName)
 	if spec.NoPaseo {
 		env[EnvPaseo] = "off"
 	}
@@ -724,26 +714,10 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if slices.Contains(spec.Routes, "pdw") {
 		env[EnvPDW] = "on" // the runner points its agents' pdw at the gateway's /pdw/ route
 	}
-	netArgs, err := netfw.ContainerArgs(spec.RunID)
+	cs, err := m.containerSpec(r, env, ttl, spec.CPUs, spec.MemoryMB, spec.PidsLimit)
 	if err != nil {
 		return fail(err)
 	}
-	mounts := []Mount{{Source: work, Target: WorkDir}, {Source: ioDir, Target: IODir}}
-	if m.cfg.Binary != "" {
-		mounts = append(mounts, Mount{Source: m.cfg.Binary, Target: RunnerBinary, ReadOnly: true})
-	}
-	if m.cfg.ToolsDir != "" {
-		mounts = append(mounts, Mount{Source: m.cfg.ToolsDir, Target: ToolsDir, ReadOnly: true})
-	}
-	pids := spec.PidsLimit
-	if pids == 0 {
-		pids = 4096
-	}
-	cs := ContainerSpec{Name: name, Image: spec.Image, User: m.cfg.User, Env: env, Mounts: mounts,
-		Labels: map[string]string{LabelRun: spec.RunID, LabelGeneration: fmt.Sprint(spec.Generation),
-			LabelExpires: m.now().Add(ttl).UTC().Format(time.RFC3339)},
-		Tmpfs: []string{"/tmp:rw,nosuid,size=2g"}, Network: netArgs, Hosts: m.cfg.Hosts, CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, PidsLimit: pids,
-		Entrypoint: RunnerBinary, Cmd: []string{"runner"}}
 	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
 		return fail(err)
 	}
@@ -772,6 +746,52 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.refreshCopyLater(r, r.copy, status.Checkout)
 	return CreateResult{Container: name, Generation: spec.Generation, Head: status.Head, Restored: status.Restored,
 		Branch: spec.Branch, Base: status.Base}, nil
+}
+
+// runnerEnv is the environment of the container of st, a run's or a try's: what its runner needs and
+// nothing secret.
+func (m *Manager) runnerEnv(st state) map[string]string {
+	env := map[string]string{
+		EnvRunID: st.RunID, EnvRepo: st.Repo, EnvBranch: st.Branch, EnvIO: IODir, EnvWork: WorkDir,
+		"HOME":     filepath.Join(WorkDir, "home"),
+		"GOTMPDIR": filepath.Join(WorkDir, GoTmpDir),
+		// in the /tmp tmpfs (containerSpec): secret files stay in memory and go with the container
+		EnvSecretDir: SecretDir,
+	}
+	for k, v := range map[string]string{EnvBase: st.Base, EnvGitName: m.cfg.GitName, EnvGitEmail: m.cfg.GitEmail,
+		"INTELLIGENCE_GATEWAY_URL": m.cfg.GatewayURL, "INTELLIGENCE_GATEWAY_PROXY": m.cfg.GatewayProxy} {
+		if v != "" {
+			env[k] = v
+		}
+	}
+	if v := gatewayNoProxy(m.cfg.GatewayURL); v != "" && m.cfg.GatewayProxy != "" {
+		env["NO_PROXY"], env["no_proxy"] = v, v
+	}
+	return env
+}
+
+// containerSpec is r's container, a run's or a try's, on its own network and its own io and work
+// directories.
+func (m *Manager) containerSpec(r *run, env map[string]string, ttl time.Duration, cpus float64, memoryMB, pids int) (ContainerSpec, error) {
+	netArgs, err := netfw.ContainerArgs(r.st.RunID)
+	if err != nil {
+		return ContainerSpec{}, err
+	}
+	mounts := []Mount{{Source: filepath.Join(r.dir, "work"), Target: WorkDir}, {Source: filepath.Join(r.dir, "io"), Target: IODir}}
+	if m.cfg.Binary != "" {
+		mounts = append(mounts, Mount{Source: m.cfg.Binary, Target: RunnerBinary, ReadOnly: true})
+	}
+	if m.cfg.ToolsDir != "" {
+		mounts = append(mounts, Mount{Source: m.cfg.ToolsDir, Target: ToolsDir, ReadOnly: true})
+	}
+	if pids == 0 {
+		pids = 4096
+	}
+	return ContainerSpec{Name: r.st.Container, Image: r.st.Image, User: m.cfg.User, Env: env, Mounts: mounts,
+		Labels: map[string]string{LabelRun: r.st.RunID, LabelGeneration: fmt.Sprint(r.st.Generation),
+			LabelExpires: m.now().Add(ttl).UTC().Format(time.RFC3339)},
+		Tmpfs: []string{"/tmp:rw,nosuid,size=2g"}, Network: netArgs, Hosts: m.cfg.Hosts, CPUs: cpus, MemoryMB: memoryMB, PidsLimit: pids,
+		Entrypoint: RunnerBinary, Cmd: []string{"runner"}}, nil
 }
 
 // waitReady waits for the runner's ready (or failed) status, reporting its phases as they come.
@@ -803,7 +823,9 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 				if s.Phase == PhaseCloning {
 					detail = r.copy.cloningDetail()
 				}
-				if rerr := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
+				if r.try != nil {
+					r.try.began(s.Phase, m.now())
+				} else if rerr := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
 					Phase: s.Phase, Detail: detail, Head: s.Head}); rerr != nil {
 					m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, s.Phase, rerr)
 				}
@@ -899,6 +921,9 @@ func (r *run) currentRoot() string {
 }
 
 func (m *Manager) save(r *run) error {
+	if r.try != nil {
+		return nil // a try is never picked up again: its record is tryRecordName
+	}
 	b, err := json.Marshal(r.st)
 	if err != nil {
 		return err
@@ -1313,6 +1338,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 		var kept bool
 		var cpOutcome string
 		if dir, derr := m.runDir(runID); derr == nil {
+			err = errors.Join(err, m.dropTry(ctx, dir))
 			res.Transcripts = m.copyTranscripts(runID, dir, true)
 			name := keptCheckoutName(dir)
 			switch {
@@ -1527,6 +1553,9 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 		errs = append(errs, fmt.Errorf("stopping %s: %w", r.st.Container, err))
 	}
 	if !replaced {
+		if err := m.dropTry(ctx, r.dir); err != nil {
+			errs = append(errs, err)
+		}
 		if err := m.cfg.Engine.RemoveRun(ctx, r.st.RunID); err != nil {
 			errs = append(errs, fmt.Errorf("removing its containers: %w", err))
 		} else {
@@ -1620,6 +1649,7 @@ func (m *Manager) detach(runID string) {
 
 // stopRun stops what r holds on this host: its renewal loop, agent socket and Paseo connection.
 func stopRun(r *run) {
+	r.tries.stop()
 	if r.cancel != nil {
 		r.cancel()
 		<-r.done
@@ -1693,6 +1723,9 @@ func (m *Manager) startRenewal(r *run) {
 			}
 			if err := m.renew(ctx, r); err != nil {
 				m.cfg.Logf("runner: run %s: renewing its credentials: %v", r.st.RunID, err)
+			}
+			if err := m.dropIdleTry(ctx, r); err != nil {
+				m.cfg.Logf("runner: run %s: %v", r.st.RunID, err)
 			}
 			if err := m.sampleUsage(ctx, r); err != nil {
 				m.cfg.Logf("runner: run %s: sampling its CPU: %v", r.st.RunID, err)
@@ -1865,6 +1898,12 @@ func (m *Manager) Resume(ctx context.Context) error {
 		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName {
 			continue
 		}
+		// A try the last host client was running is over: nothing waits for it any more.
+		leftTry := readTryRecord(filepath.Join(m.cfg.StateDir, e.Name())).ID
+		if err := m.dropTry(ctx, filepath.Join(m.cfg.StateDir, e.Name())); err != nil {
+			errs = append(errs, err)
+			leftTry = ""
+		}
 		b, err := os.ReadFile(filepath.Join(m.cfg.StateDir, e.Name(), "run.json"))
 		if err != nil {
 			continue
@@ -1876,6 +1915,11 @@ func (m *Manager) Resume(ctx context.Context) error {
 		r, err := m.load(st.RunID)
 		if err != nil {
 			continue
+		}
+		if leftTry != "" {
+			if err := m.api.finishTry(ctx, r, leftTry, TryResult{Result: TryInterrupted, Error: "the host client restarted"}); err != nil {
+				m.cfg.Logf("runner: run %s: recording the end of its environment try: %v", r.st.RunID, err)
+			}
 		}
 		if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err != nil || !ok {
 			if err == nil {

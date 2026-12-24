@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -47,6 +49,18 @@ type stubServer struct {
 	account int64  // the runs' account, as a credential's answer names it
 	login   string // the runs' login to their repository; "" for none
 	logins  int    // times one was asked for
+	tries   []stubTry
+	noTry   string // why there is no room for a try
+	tryTime int    // a try's limit in seconds; 0: a minute
+}
+
+// stubTry is a try as the server has it.
+type stubTry struct{ ID, Commit, Source, Result, Error string }
+
+func (s *stubServer) tried() []stubTry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]stubTry(nil), s.tries...)
 }
 
 func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +130,29 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		answer(s.env)
+	case strings.HasSuffix(p, "/environment/tries"):
+		if s.noTry != "" {
+			answer(map[string]any{"no_room": s.noTry})
+			return
+		}
+		id := fmt.Sprintf("%08x-0000-4000-8000-00000000c0de", 0xfeed0000+len(s.tries))
+		s.tries = append(s.tries, stubTry{ID: id, Commit: in["commit"].(string), Source: in["source"].(string)})
+		answer(map[string]any{"id": id, "memory_mb": 4096, "cpus": 2, "limit_seconds": cmp.Or(s.tryTime, 60)})
+	case strings.HasSuffix(p, "/finish"):
+		for i := range s.tries {
+			if strings.HasSuffix(p, "/tries/"+s.tries[i].ID+"/finish") {
+				s.tries[i].Result, s.tries[i].Error = in["result"].(string), in["error"].(string)
+			}
+		}
+		answer(map[string]any{})
+	case strings.HasSuffix(p, "/tries/passed"):
+		fingerprint := ""
+		for _, t := range s.tries {
+			if t.Result == TryPassed && t.Commit == in["commit"] {
+				fingerprint = EnvironmentFingerprint(t.Source)
+			}
+		}
+		answer(map[string]any{"fingerprint": fingerprint})
 	case strings.HasSuffix(p, "/checkpoints/latest"):
 		refuse(http.StatusNotFound, "no checkpoint")
 	case strings.HasSuffix(p, "/revoke"):
@@ -259,22 +296,43 @@ type startNetwork struct {
 	created   int
 	removed   int
 	removeErr error
+	live      map[string]bool
+}
+
+// left is the networks not removed.
+func (n *startNetwork) left() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return sortedKeys(mapOf(n.live))
+}
+
+func mapOf(m map[string]bool) map[string]string {
+	out := map[string]string{}
+	for k := range m {
+		out[k] = ""
+	}
+	return out
 }
 
 func (n *startNetwork) Create(_ context.Context, runID string, _ netfw.Policy) (netfw.Network, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.created++
+	if n.live == nil {
+		n.live = map[string]bool{}
+	}
+	n.live[runID] = true
 	return netfw.Network{RunID: runID}, nil
 }
 
-func (n *startNetwork) Remove(context.Context, string) error {
+func (n *startNetwork) Remove(_ context.Context, runID string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.removeErr != nil {
 		return n.removeErr
 	}
 	n.removed++
+	delete(n.live, runID)
 	return nil
 }
 

@@ -110,6 +110,8 @@ One binary, with these commands:
   offline and prints what a V2 run would start with (Repository environments (V2), below).
 - `intelligence clean-transcripts`: run where the server runs, finds the secrets in transcript entries stored
   before new ones were hidden, and hides them with `--apply` (Secrets in transcripts, below).
+- `intelligence environment try [commit]`: from inside a V2 run, starts a commit of its checkout for
+  real in an empty container beside the run, as a run of it would start (Trying a file, below).
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
   `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` for Web Push notifications (`-subject mailto:you@example.com`).
 - `intelligence version`: prints the commit the binary was built from.
@@ -2095,7 +2097,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 - **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
-  with the host key added host-side. A container bot turn's socket forwards only its own turn's
+  with the host key added host-side. The host itself answers `/v2/environment/try` (Repository
+  environments (V2), Trying a file). A container bot turn's socket forwards only its own turn's
   `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|owner-profile|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
@@ -2341,7 +2344,8 @@ secrets:
 - **`intelligence environment check [file]`** checks a file offline (by default the one in the
   working directory) and prints what would start, so an agent can write one: exit 1 with the line for
   a bad one. It only reads the file: it pulls, starts and runs nothing, so a file it calls valid may
-  still name an image that does not exist or a setup that fails.
+  still name an image that does not exist or a setup that fails. `intelligence environment try` starts
+  it for real (Trying a file, below).
 - **`env`** may not set what the run sets itself: `HOME`, `PATH`, `USER`, `SHELL`, `ENV`, `BASH_ENV`,
   `GOTMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`,
   `CLOUD_CODE_URL`, proxies (`*_PROXY`), the run's PDW settings (`PDW_API_URL`, `PDW_SECRET_TOKEN`,
@@ -2360,7 +2364,8 @@ transcripts out and removes it. The host parses the file, and the server pins it
 (`run_environments`, the first one for good: `POST /api/v2/runs/{id}/environment`). Every later
 container of the run, restarted or on another host, gets the pinned one
 (`.../environment/pinned`). So an edit to the file on the run's branch, in its refs, or landed on
-main meanwhile changes nothing about that run; it counts for runs started after it lands. A run
+main meanwhile changes nothing about that run; it counts for runs started after it lands. A try of an
+edited file (below) is apart from the run and changes nothing about it either. A run
 that began before its server pinned environments goes on without one. `.agents/setup` and the scripts
 a setup calls are the checkout's own, so a restarted container runs them as the run's branch has them.
 
@@ -2383,13 +2388,70 @@ start, a restart onto a kept checkout included, so write a setup that can run ag
 failure fails the start, and the run's error has the command, its exit code and the last 20 lines of
 its output (and a service's own), credentials redacted; it is not retried as a passing fault is.
 
-**A bad file on the base branch** stops every new V2 run of the repository from starting, so no V2 run
-can fix it. Fix or remove the file with a V1 run or a direct commit to the base branch, then retry the
-failed runs: a retry is a new run and reads the file as it is then (the failed one keeps the one it
-pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always
-starts from the repository's default branch, so a file is first tried for real by the first run after
-it lands. Until then, `intelligence environment check` and the services, setup and check run by hand
-are what there is.
+**Trying a file.** `intelligence environment try [commit]`, run by an agent in a V2 run's checkout,
+takes a commit of it (`HEAD` unless named; uncommitted changes are not tried) and starts it as a run of
+it would start once landed, up to its passed check, in a second, empty container of the run's image:
+the same checkout, services, setup and check, by the same code. It prints each phase with its time and,
+for a failure, the command, its exit code and its last output, redacted, so the agent can fix the file
+and try again. It exits 0 for a pass, 1 for a failure and 3 when the commit could not be tried now.
+`internal/runner/environment_try.go` is the host's part, `environment_try_inside.go` the containers'.
+
+- **How.** The CLI asks the run's host through the agent socket (`POST /v2/environment/try`,
+  `{"commit"}`), which the host answers itself with a line of JSON for each thing that happens. The host
+  has the run's container pack the commit (`intelligence runner try-commit`: its history, tags and files,
+  as Git packs), copies the packs out, asks the server for room and starts the container. The runner
+  there makes its clone from the packs, with origin's base branch at the commit, so a private
+  repository needs no login; Git names every object by its content, so nothing else passes for the
+  commit. A call that is cut off does not end the try: the same command again follows it, or
+  prints how it ended.
+- **Nothing to steal.** For its whole life the try's container holds no provider login, PDW access,
+  GitHub login, secret, agent socket or run credential, and nothing of the run's home, work or io
+  directories: only the commit, and the `egress` token a setup has (No login during setup, below). It has
+  an id of its own (`run_environment_tries.id`), and by it its own fenced network and services, which
+  reach neither the run's nor any other's.
+- **Removed on every path.** The host records the try in the run's directory before it makes
+  anything, and removes its container, services, network and files when it passes, fails or reaches
+  its limit (20 minutes more than the file's own timeouts), when the run's container is removed or
+  replaced, when a lost host comes back and is told to remove the run's container, and when a host
+  client starts and finds one left. A removal that fails is tried again each minute and fails the
+  run container's own removal, which is run again.
+- **Room.** A run has one try at a time. The server books it on the run's host for as long as it runs:
+  the run container's own memory again, and the services'. A host with no room for both starts
+  nothing, and the command says `no room now, try again later`. The run itself is not moved, and while
+  it waits for its try it counts as working (Run container liveness (V2), below).
+- **The record.** The host, not the agent, tells the server how a try ended, with its host key and the
+  run credential, which no container holds (`POST /api/v2/runs/{id}/environment/tries`, then
+  `.../tries/{try}/finish`). A pass needs the host's own proof (below), so a setup cannot declare one.
+  `run_environment_tries` has the run, commit, `fingerprint` (the file's SHA-256), `result`
+  (`running`, `passed`, `failed`, `error`, `interrupted`), `error`, times and `phases`, and the run's
+  page shows the newest five. A file that does not parse is refused before anything starts and
+  records nothing.
+- **Landing a changed file.** A V2 run lands a commit that changes `.intelligence/environment.yaml` only
+  with a passed try, of that run, of exactly the commit it asks to land: any later commit needs its
+  own. The runner compares the rebased commit with the base branch just before the checks and the
+  push; the host gives it the passed file's fingerprint from the server's record. A land rebases, so
+  what it pushes can be another commit than the one tried: its file must still be the one that
+  passed, and if the base branch changed the file too, the run rebases and tries again. A refused
+  land pushes nothing and says what to do. Removing the file, a land that leaves it alone, and the
+  land service's own revert of a failed deploy need no try.
+
+```sql
+-- the tries of a run
+SELECT started_at, left(commit_sha, 12) AS commit, result, finished_at - started_at AS took, error
+FROM run_environment_tries WHERE run_id = '<run id>' ORDER BY started_at;
+```
+
+**A bad file on the base branch** stops every new V2 run of the repository from starting, and the run's
+error says so. Start one **without its environment** to repair it: **Retry without its environment** on the
+failed run's page, the checkbox in a V2 workflow's Run dialog, or `"withoutEnvironment": true` on
+`POST /api/workflow-runs`, `POST /api/workflow-runs/{id}/retry` and the workflow API's start and retry.
+Whoever starts the run chooses it, each time: Intelligence never does, an automatic or plain retry
+of such a run is an ordinary one, and a V1 workflow refuses it (400). The run
+(`workflow_runs.without_environment`) reads no file and pins none: it has no service, setup, check or
+value of the file's, and in all else is a run like any other, with no access one does not have. Its page
+and its orchestrator's instructions say so. There an agent fixes the file, commits it, tries it and lands
+it; runs started after that have their environment again. Gate checks that need the file's services
+fail in such a run, as they would anywhere without them.
 
 ```sql
 -- how long each part of a run's start took
@@ -2444,12 +2506,16 @@ container changes it. Setup does not run on a scratch checkout. The services' na
 **State.** `run_environments`: each run's pinned file (`source`, `commit_sha`, the parsed
 `definition`, `not_applied`, `services_mem`; `found` false for a repository without one). A run's
 page shows its environment, how long each part took and what is not applied yet.
+`run_environment_tries`: each try of a run's (Trying a file, above). `workflow_runs.without_environment`:
+the run was started without its environment.
 
 **Docker tests.** `go test -run TestDocker ./internal/runner` runs a real Postgres as a service does.
 `INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestEnvironmentOnDocker -v ./internal/runner` is
 the whole of it on fenced networks: a small repository's setup, check and gate reach its Postgres by
 name, and neither the service nor the run container reaches the internet, the host or another run's
-service. They skip without Docker, and the second without `nft`.
+service. `TestTryOnDocker`, with the same variable, asks for tries from inside a real run container: a
+file that is wrong, then right, beside the run's own Postgres. They skip without Docker, and the last two
+without `nft`.
 `INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
 
 ### Saved copies of repositories (V2)
@@ -2542,7 +2608,8 @@ without a word is working; one that makes no call and burns no CPU is idle.
   is the first that holds of: `no_container` (none, or removed), `container_down` (phase `failed`
   or `stopped`, or a fresh sample says it is not running), `starting` (creating, cloning,
   restoring, services, setup, check, starting), `stopping` (collecting), `streaming` (a request in flight), `calling` (a
-  request in the last 10 minutes), `working_silently` (2% of a core in the last 10 minutes),
+  request in the last 10 minutes), `working_silently` (2% of a core in the last 10 minutes, or an
+  environment try of the run's is running),
   `gateway_down` (the newest gateway heartbeat is over 3 minutes old), `no_signal` (no CPU sample
   in 3 minutes: the host is silent, the scheduler's case) and `idle`.
 - **Watchdog.** The server's minute stall worker checks up to 100 running container runs after
@@ -2713,7 +2780,8 @@ fresh online host without active or permission-blocked workers or pending comman
 204 on success, 409 when unsafe or not stalled, and 404 outside the account. Other missing, closed or
 permission-blocked agents need inspection; Resume never replaces them or approves tools.
 
-**Retry** on a failed run's page calls `POST /api/workflow-runs/{id}/retry` with `{}`. It starts a
+**Retry** on a failed run's page calls `POST /api/workflow-runs/{id}/retry` with `{}` (or
+`{"withoutEnvironment": true}` for a V2 run: Repository environments (V2), A bad file on the base branch). It starts a
 new run of the same workflow, on its latest version, with the same input, and opens it. The new
 run's `workflow_runs.retried_from_run_id` names the failed run, both timelines record the link
 (`retried`, `retry_of`), and a failed run that expected an answer is settled as steered to the new
@@ -4246,7 +4314,8 @@ themselves (Approved changes and holds).
   `generation` and `repo` it was granted for) on its host and records a
   `land_started` event. It runs after each `land` move, after each land finishes, and each minute
   in the stall watchdog's pass, which also follows land commands that finished or expired unheard.
-- **Landing.** The host derives a gateway token with only the `git` and `land` routes, living at
+- **Landing.** A commit that changes the repository's environment file needs a passed try of it
+  (Repository environments (V2), Trying a file). The host derives a gateway token with only the `git` and `land` routes, living at
   most 30 minutes, for this land alone (an https repository; a file one pushes to origin
   directly), leaves it in the land's io directory and runs `intelligence runner land --sha <sha>
   [--attested <sha>] --out <io dir>` in the container. The runner fetches the base branch (its
@@ -9352,7 +9421,8 @@ origin (another site's request is refused with 403), and those with a body must 
     and closes immediately with `event: error` if the key is revoked or the workflow is deleted.
     Reconnect once with the last `id` as `Last-Event-ID` after `done` to collect any late transcript
     lines synced after the grace window.
-  - `POST /api/workflow-api/runs/{id}/cancel`, `/retry` (requires `apiTrigger: true`, else 403),
+  - `POST /api/workflow-api/runs/{id}/cancel`, `/retry` (requires `apiTrigger: true`, else 403; takes
+    `{"withoutEnvironment": true}` too),
     `/resume`, `/start` (body `{}`), and `/reply`, `/input` (body `{"text", "attachments"?}`, text
     capped at 1 MiB): control a run of this workflow using the same engine methods as the web UI.
     Every API-key action records `api_key_id` on its event and names the key in messages to the
@@ -9391,7 +9461,8 @@ origin (another site's request is refused with 403), and those with a body must 
   (201, with its `Location`), or queues it while the host is near capacity; 400 for a workflow
   saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
   `"dependencyCondition"` make it a dependent run (Dependencies, above); optional `"repo"` skips the
-  project finder (Explicit repository, above).
+  project finder (Explicit repository, above); optional `"withoutEnvironment"` starts a V2 run without
+  its repository's environment (Repository environments (V2), above).
 - `POST /api/workflow-runs/{id}/start-anyway` with `{}`: a human browser session's override for a
   `dependency_blocked` run: marks its dependencies overridden and releases it (204; refused for any
   key; 409 for a run that is not blocked).
@@ -9407,7 +9478,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"message"}`; 400 for a host not the account's or without the run's repository, 409 for a run
   that has started or is already there). Requires a same-origin browser session (Moving a queued
   run, above).
-- `POST /api/workflow-runs/{id}/retry` with `{}`: starts a new run of a failed run's workflow (latest
+- `POST /api/workflow-runs/{id}/retry` with `{}` or `{"withoutEnvironment": true}`: starts a new run of a failed run's workflow (latest
   version) with the same input (201 `{"id"}`, with its `Location`; 409 for a run that is not failed,
   already retried, or whose workflow was deleted). Requires a same-origin browser session.
 - `POST /api/workflow-runs/{id}/input` with `{"text"}`: records a follow-up and queues delivery

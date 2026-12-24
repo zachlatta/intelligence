@@ -1,0 +1,55 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// TryRoom is what an environment try of container run runID takes on the run's host: a container
+// as large as the run's own, with services memory beside it. noRoom is why the host cannot take both
+// now, "" when it can. The caller books the try in the same transaction, which holds the pool's lock
+// from here on, with its run_environment_tries row (loadHosts counts the running ones).
+func TryRoom(ctx context.Context, tx pgx.Tx, runID string, services int64, at time.Time) (cpus float64, own int64, noRoom string, err error) {
+	if services < 0 {
+		return 0, 0, "", ErrBadRequest
+	}
+	var account int64
+	var pool, name string
+	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, ''), req_cpus, req_mem FROM run_placements WHERE run_id = $1`, runID).
+		Scan(&account, &pool, &name, &cpus, &own)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DefaultCPUs, DefaultMem, "", nil // a run no scheduler placed: nothing is booked for it
+	}
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if err := lockPool(ctx, tx, account, pool); err != nil {
+		return 0, 0, "", err
+	}
+	hosts, err := loadHosts(ctx, tx, account, pool, at)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	for _, h := range hosts {
+		if need := own + services; h.name == name && need > h.freeMem() {
+			return cpus, own, fmt.Sprintf("a try needs %s memory, and this run's host only has %s free", gibs(need), gibs(h.freeMem())), nil
+		}
+	}
+	return cpus, own, "", nil
+}
+
+// endTries ends the environment tries nobody will report on: past their time, or of a run that
+// ended or whose container is no longer the one that asked. It frees what they booked.
+func (s *Scheduler) endTries(ctx context.Context) error {
+	_, err := s.DB.Exec(ctx, `UPDATE run_environment_tries t SET result = 'interrupted', finished_at = $1,
+			error = CASE WHEN t.expires_at <= $1 THEN 'its host did not say how it ended in time' ELSE 'the run ended, or its container was replaced, first' END
+		FROM workflow_runs r LEFT JOIN run_containers c ON c.run_id = r.id
+		WHERE r.id = t.run_id AND t.finished_at IS NULL
+		  AND (t.expires_at <= $1 OR r.status IN ('failed', 'canceled', 'succeeded') OR r.host <> t.host
+		       OR c.container_id <> t.container_id OR c.removed_at IS NOT NULL)`, s.now())
+	return err
+}

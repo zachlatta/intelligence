@@ -1411,6 +1411,10 @@ if (runBtn) {
     const dlg = $<HTMLDialogElement>("#start");
     if (dlg) {
       dlg.returnValue = "";
+      const box = $("#s-environment"); // only a V2 run has a repository's environment
+      if (box) box.hidden = !isV2(saved.definition);
+      const without = $<HTMLInputElement>("#s-without-environment");
+      if (without) without.checked = false; // chosen for each run
       dlg.showModal();
     }
   };
@@ -1546,6 +1550,7 @@ startForm?.addEventListener("submit", async (e) => {
     };
     if (sSummary) payload.summary = sSummary;
     if (secrets.length > 0) payload.secrets = secrets;
+    if ($<HTMLInputElement>("#s-without-environment")?.checked) payload.withoutEnvironment = true;
     const res = await fetch("/api/workflow-runs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

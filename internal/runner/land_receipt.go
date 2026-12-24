@@ -516,6 +516,12 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 		return finish(started, notRun("stopping a prior land attempt: "+Redact(err.Error()))), nil
 	}
+	// Whether the environment file it lands passed a try: the server's record, not the container's word.
+	// Asked before there is a token, so a refusal leaves none in the container.
+	tried, err := m.api.triedEnvironment(ctx, r, q.Sha, q.RequestID)
+	if err != nil {
+		return finish(started, notRun("asking the server for the commit's environment try: "+Redact(err.Error()))), nil
+	}
 	// Derive the land token and marshal approval BEFORE creating io/land-<cmdID> so the container
 	// has no window to swap out the directory during the network round-trip.
 	var tokenBytes []byte
@@ -575,6 +581,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	closeRoots()
 	argv := []string{"intelligence", "runner", "land", "--sha", q.Sha}
 	var vars []string
+	if tried != "" {
+		vars = append(vars, LandEnvironmentEnv+"="+tried)
+	}
 	if dl, ok := ctx.Deadline(); ok {
 		vars = append(vars, LandDeadlineEnv+"="+strconv.FormatInt(dl.Unix(), 10))
 	}

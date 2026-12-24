@@ -114,6 +114,24 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	if err := booked.Err(); err != nil {
 		return nil, err
 	}
+	// The environment tries running there, booked as runs still starting are: whatever their run waits
+	// for, and not yet in what the host measured.
+	tries, err := tx.Query(ctx, `SELECT host, sum(mem)::bigint FROM run_environment_tries
+		WHERE host = ANY($1) AND finished_at IS NULL AND expires_at > $2 GROUP BY host`, names, now)
+	if err != nil {
+		return nil, err
+	}
+	var name string
+	var mem int64
+	if _, err := pgx.ForEachRow(tries, []any{&name, &mem}, func() error {
+		if h, ok := byName[name]; ok && h != nil {
+			h.bookedMem += mem
+			h.startingMem += mem
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 	gpus, err := tx.Query(ctx, `SELECT g.host, g.uuid, g.idx, g.model, g.vram_bytes,
 			EXISTS (SELECT 1 FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
 			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids) AND `+holdsRoom+`)

@@ -287,3 +287,55 @@ func TestParseGatesConfig(t *testing.T) {
 		}
 	}
 }
+
+// A land that changes the environment file needs a passing try of its commit: of this very file, as
+// it is once rebased. Removing the file, or leaving it alone, needs none.
+func TestRunLandNeedsATryOfAChangedEnvironment(t *testing.T) {
+	t.Parallel()
+	one, two := "version: 1\ncheck: 'true'\n", "version: 1\ncheck: test -f README.md\n"
+	tried := func(source string) func(*LandOptions) {
+		return func(o *LandOptions) { o.Environment = EnvironmentFingerprint(source) }
+	}
+	g := newLandRig(t, landGates)
+	refused := func(sha, want string, tweak func(*LandOptions)) {
+		t.Helper()
+		before := g.remoteMain()
+		if res := g.land(sha, "", tweak); res.Outcome != LandNotRun || !strings.Contains(res.Detail, want) || res.Pushed || len(res.Checks) != 0 ||
+			LandEvidenceProblem(res) != "" || g.remoteMain() != before {
+			t.Fatalf("land %+v, want refused for %q", res, want)
+		}
+	}
+	landed := func(sha string, tweak func(*LandOptions)) {
+		t.Helper()
+		if res := g.land(sha, "", tweak); res.Outcome != LandLanded {
+			t.Fatalf("land %+v", res)
+		}
+	}
+	sha := g.commit(g.clone, "add it", map[string]string{EnvironmentFile: one})
+	refused(sha, "no passing try of "+short(sha), nil)
+	refused(sha, "no longer the file that passed", tried(two))
+	// A replacement ref shows the runner another tree than the push would send.
+	tree := gitT(t, g.clone, "rev-parse", sha+"^{tree}")
+	gitT(t, g.clone, "replace", tree, gitT(t, g.clone, "rev-parse", sha+"~1^{tree}"))
+	refused(sha, "no passing try", nil)
+	gitT(t, g.clone, "replace", "-d", tree)
+	landed(sha, tried(one))
+	// Someone else's change of the file is not this land's.
+	next := g.commit(g.clone, "other work", map[string]string{"a.txt": "a\n"})
+	g.moveMain("their file", map[string]string{EnvironmentFile: two})
+	landed(next, nil)
+	// The base branch changed the file too: what would land was never tried.
+	gitT(t, g.clone, "reset", "-q", "--hard", "origin/main")
+	long := "version: 1\ncheck: 'true'\n#\n#\n#\n#\n#\n#\nenv: {A: a}\n"
+	g.moveMain("long", map[string]string{EnvironmentFile: long})
+	gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
+	ours := strings.Replace(long, "'true'", "test -f README.md", 1)
+	both := g.commit(g.clone, "our end", map[string]string{EnvironmentFile: ours})
+	g.moveMain("their end", map[string]string{EnvironmentFile: strings.Replace(long, "A: a", "A: b", 1)})
+	refused(both, "the branch changed it too", tried(ours))
+	landed(both, func(o *LandOptions) { o.Environment = landAnyEnvironment }) // a revert
+	gitT(t, g.clone, "reset", "-q", "--hard", "origin/main")
+	gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
+	gitT(t, g.clone, "rm", "-q", EnvironmentFile)
+	landed(g.commit(g.clone, "remove it", nil), nil)
+}

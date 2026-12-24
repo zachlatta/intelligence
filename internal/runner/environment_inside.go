@@ -250,8 +250,12 @@ func withCheckEnvironment(env []string) ([]string, error) {
 	if err := json.Unmarshal([]byte(v), &e); err != nil {
 		return nil, errors.New(EnvCheckEnvironment + " is not an environment")
 	}
-	env = slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, EnvCheckEnvironment+"=") })
-	return e.apply(env), nil
+	return e.apply(withoutEnv(env, EnvCheckEnvironment)), nil
+}
+
+// withoutEnv is env without the variable key.
+func withoutEnv(env []string, key string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, key+"=") })
 }
 
 // withServiceNames is env with the run's services kept from its proxy.

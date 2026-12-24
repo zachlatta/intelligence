@@ -1101,8 +1101,13 @@
         }
       };
     }
-    const retryBtn = $("#retry");
-    if (retryBtn) {
+    for (const [id, body] of [
+      ["#retry", {}],
+      ["#retry-without-environment", { withoutEnvironment: true }]
+    ]) {
+      const retryBtn = $(id);
+      if (!retryBtn)
+        continue;
       retryBtn.onclick = async (event) => {
         const button = event.currentTarget;
         if (button.disabled)
@@ -1113,7 +1118,7 @@
           const res = await fetch(`/api/workflow-runs/${run}/retry`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: "{}"
+            body: JSON.stringify(body)
           });
           if (!res.ok)
             throw new Error(await res.text());
