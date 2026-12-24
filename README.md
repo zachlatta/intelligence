@@ -8736,7 +8736,11 @@ Go's test cache. Tests connect to the container's address on Docker's bridge net
 can reach it, because the published port goes through `docker-proxy`, which makes every query's
 round trip 2-3x slower; `INTELLIGENCE_TEST_PG_VIA_PORT=1` uses the published port instead. Set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
 `INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container when idle, including to switch
-from Alpine to Bookworm). Without Docker (a V2 run
+from Alpine to Bookworm). Both kinds ask for a fixed address on a Docker network of their own
+(`intelligence-test-pg`), so a recreated warm container and the next one-shot container have the
+`TEST_DATABASE_URL` of the one before and unchanged database packages stay `(cached)`. When the
+address is taken, as by another one-shot container running at the same time, or the network cannot
+be made, the container gets an address of its own on Docker's default network. Without Docker (a V2 run
 container, which is never given the host's socket), or with `INTELLIGENCE_TEST_PG_LOCAL=1`, it runs a
 private Postgres from the server binaries instead (`initdb` on `PATH`, else
 `/usr/lib/postgresql/<major>/bin`, which the runtime image has): its data in its own directory under

@@ -21,6 +21,12 @@
 # spent CPU on every byte. The published port stays, for older checkouts sharing the container,
 # and is the fallback (Docker Desktop, rootless Docker, or INTELLIGENCE_TEST_PG_VIA_PORT=1).
 #
+# Go's test cache keys a database package's result on TEST_DATABASE_URL, so the containers keep
+# their addresses: each asks for a fixed one on a Docker network of their own. The warm container
+# gets the same one each time it is recreated, and so does a one-shot container while no other runs.
+# When the address is taken (a second one-shot at the same time) or the network cannot be made,
+# Docker picks a free address on its default network instead, so two containers never share one.
+#
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
 # Without Docker, or with INTELLIGENCE_TEST_PG_LOCAL=1, it runs a private local Postgres instead (below).
 # To start the wrapper, go run needs a writable temporary directory (GOTMPDIR,
@@ -47,6 +53,29 @@ container_addr() {
   if [ -n "$addr" ] && (exec 3<>"/dev/tcp/${addr}/5432") 2>/dev/null; then
     echo "$addr"
   fi
+}
+
+# The containers' own network, a /24 outside the ranges Docker picks networks from by itself.
+# Tests set both variables, to stay off the real one.
+pg_net="${INTELLIGENCE_TEST_PG_NETWORK:-intelligence-test-pg}"
+pg_subnet="${INTELLIGENCE_TEST_PG_SUBNET:-10.217.54}"
+
+# start_container runs container $1 from image $2, published as $3, at $pg_subnet.$4 if that is free,
+# else at an address Docker picks on its default network.
+start_container() {
+  local name=$1 image=$2 publish=$3 host=$4
+  local args=(-d --rm --name "$name"
+    --tmpfs /var/lib/postgresql/18/docker:rw,size=4g
+    --shm-size=1g
+    -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1"
+    -p "$publish")
+  docker network inspect "$pg_net" >/dev/null 2>&1 ||
+    docker network create --subnet "$pg_subnet.0/24" --gateway "$pg_subnet.1" "$pg_net" >/dev/null 2>&1 || true
+  if docker run "${args[@]}" --network "$pg_net" --ip "$pg_subnet.$host" "$image" "${pg_args[@]}" >/dev/null 2>&1; then
+    return 0
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true # what the failed start may have left
+  docker run "${args[@]}" "$image" "${pg_args[@]}" >/dev/null
 }
 
 pg_args=(
@@ -157,12 +186,7 @@ pg_image=postgres:18-bookworm
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"
   start_one_shot() {
-    docker run -d --rm --name "$name" \
-      --tmpfs /var/lib/postgresql/18/docker:rw,size=4g \
-      --shm-size=1g \
-      -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1" \
-      -p 127.0.0.1::5432 "$pg_image" \
-      "${pg_args[@]}" >/dev/null
+    start_container "$name" "$pg_image" 127.0.0.1::5432 10
   }
   if [ -n "${INTELLIGENCE_TEST_PG_CLEANUP:-}" ]; then
     # Own the container outside the victim group from before creation
@@ -180,8 +204,8 @@ if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
     set +m
     read -r _ <&"${COPROC[0]}"
   else
-    start_one_shot
     trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
+    start_one_shot
   fi
   for _ in $(seq 1 200); do
     docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break
@@ -239,12 +263,8 @@ fi
   if [ "$need_recreate" = 1 ]; then
     rm -f "$ready_file"
     docker rm -f "$name" >/dev/null 2>&1 || true
-    docker run -d --rm --name "$name" \
-      --tmpfs /var/lib/postgresql/18/docker:rw,size=4g \
-      --shm-size=1g \
-      -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1" \
-      -p "127.0.0.1:${port}:5432" "$pg_image" \
-      "${pg_args[@]}" >/dev/null
+    # the address follows the port, which a second warm container (another name) has its own of
+    start_container "$name" "$pg_image" "127.0.0.1:${port}:5432" "$((port % 200 + 20))"
     for _ in $(seq 1 200); do
       docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break
       sleep 0.05
