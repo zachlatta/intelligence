@@ -231,8 +231,8 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 
 // eligibleHosts are w's account's hosts, by name, that can take a placed run now: connected (a stream
 // seen in the last minute, as host_status.online), not draining or away (hostAway), with every
-// project w works in (repo_places.go), and no burst devbox unless w may go to one (devbox_logins.go). Every path
-// that places or moves a run by itself chooses among these.
+// project w works in (repo_places.go), no laptop but w's own, and no burst devbox unless w may go to
+// one (devbox_logins.go). Every path that places or moves a run by itself chooses among these.
 func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, w devboxWork) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT DISTINCT k.host FROM host_keys k JOIN hosts h ON h.name = k.host
 		WHERE k.account_id = $1 AND h.stream_id IS NOT NULL AND h.last_seen > $2
@@ -278,9 +278,9 @@ func (e *Engine) withoutUnreadyBoxes(ctx context.Context, tx pgx.Tx, hosts []str
 
 func noEligibleHost(repos []repoRef) error {
 	if len(repos) == 0 {
-		return bad("host auto: no host of this account's that can take this run is connected and available now (a burst devbox takes only the work devbox_allowed_work lists)")
+		return bad("host auto: no host of this account's that can take this run is connected and available now (a computer that comes and goes is used only when named, and a burst devbox takes only the work devbox_allowed_work lists)")
 	}
-	return bad("host auto: no connected, available host of this account's that can take this run reports %s (host_repositories lists them; a burst devbox takes only the work devbox_allowed_work lists)", strings.Join(repoDirs(repos), " and "))
+	return bad("host auto: no connected, available host of this account's that can take this run reports %s (host_repositories lists them; a computer that comes and goes is used only when named, and a burst devbox takes only the work devbox_allowed_work lists)", strings.Join(repoDirs(repos), " and "))
 }
 
 // lockQueues takes every host's queue lock in name order, so two transactions taking several
@@ -365,13 +365,13 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	if optional != "" {
 		repos = []repoRef{{d.Host, optional}}
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, repos))
+	hosts, err := e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, d.Host, repos))
 	if err != nil {
 		return "", err
 	}
 	if len(hosts) == 0 && optional != "" { // no host has the named repository: the finder picks one
 		repos = nil
-		if hosts, err = e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, nil)); err != nil {
+		if hosts, err = e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, d.Host, nil)); err != nil {
 			return "", err
 		}
 	}

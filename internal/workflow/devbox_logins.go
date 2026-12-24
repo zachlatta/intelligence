@@ -52,18 +52,19 @@ type devboxWork struct {
 	workflowID string
 	run        string
 	repos      []repoRef
-	scheduled  bool // a schedule is starting it: its run does not say so yet
+	own        []string // the workflow's host, and the one the run is on: work's own even when a laptop
+	scheduled  bool     // a schedule is starting it: its run does not say so yet
 }
 
 // work is r in repos, the projects it needs (runPlacementRepos).
 func (r run) work(repos []repoRef) devboxWork {
-	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, repos: repos}
+	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, repos: repos, own: []string{r.Def.Host, r.Host}}
 }
 
-// newWork is a new run of workflowID in repos, started by ctx's caller.
-func newWork(ctx context.Context, account int64, workflowID string, repos []repoRef) devboxWork {
+// newWork is a new run of workflowID, whose host is home, in repos, started by ctx's caller.
+func newWork(ctx context.Context, account int64, workflowID, home string, repos []repoRef) devboxWork {
 	retryOf, _ := ctx.Value(retryOfKey{}).(string)
-	return devboxWork{account: account, workflowID: workflowID, run: retryOf, repos: repos, scheduled: scheduledStart(ctx)}
+	return devboxWork{account: account, workflowID: workflowID, run: retryOf, repos: repos, own: []string{home}, scheduled: scheduledStart(ctx)}
 }
 
 type rowQuerier interface {
@@ -87,8 +88,29 @@ func devboxAllows(ctx context.Context, tx pgx.Tx, w devboxWork) (bool, error) {
 	return ok, err
 }
 
-// allowedHosts are hosts without the burst devboxes, unless w may go to one.
+// withoutLaptops are hosts, in their order, less those that come and go (hosts.intermittent) and are
+// not work's own. A laptop drops its work when its lid closes, so the system sends none there: only
+// a person or agent who names it, or a workflow set to it, does. Every path that picks a host by
+// itself asks this, through allowedHosts or resolveHomeHost.
+func withoutLaptops(ctx context.Context, tx pgx.Tx, hosts, own []string) ([]string, error) {
+	rows, err := tx.Query(ctx, "SELECT name FROM hosts WHERE name = ANY($1::text[]) AND intermittent", hosts)
+	if err != nil {
+		return nil, err
+	}
+	laptops, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return slices.Contains(laptops, h) && !slices.Contains(own, h) }), nil
+}
+
+// allowedHosts are hosts without the laptops that are not w's own, nor the burst devboxes unless w
+// may go to one.
 func allowedHosts(ctx context.Context, tx pgx.Tx, hosts []string, w devboxWork) ([]string, error) {
+	hosts, err := withoutLaptops(ctx, tx, hosts, w.own)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, "SELECT name FROM hosts WHERE name = ANY($1::text[]) AND ephemeral", hosts)
 	if err != nil {
 		return nil, err
@@ -150,7 +172,7 @@ func (e *Engine) newRunHost(ctx context.Context, tx pgx.Tx, account int64, workf
 			required = []repoRef{{d.Host, optional}}
 		}
 	}
-	home, err := homeInstead(ctx, tx, host, d, newWork(ctx, account, workflowID, required))
+	home, err := homeInstead(ctx, tx, host, d, newWork(ctx, account, workflowID, d.Host, required))
 	if err != nil {
 		return "", false, err
 	}

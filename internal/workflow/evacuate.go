@@ -154,31 +154,39 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 //  1. The most recent non-ephemeral host r moved from in workflow_run_host_moves.
 //  2. The workflow definition's configured host (when named, owned, non-ephemeral, and not r.Host).
 //  3. Any non-ephemeral, unarchived host of r.Account (preferring one with repo, then connected).
+//
+// None is a laptop, except the workflow's own host (withoutLaptops).
 func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repo repoRef) (string, error) {
-	var home string
-	err := tx.QueryRow(ctx, `SELECT c.host FROM (
+	permanent := func(sql string, args ...any) ([]string, error) {
+		rows, err := tx.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, err
+		}
+		hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, err
+		}
+		return withoutLaptops(ctx, tx, hosts, []string{r.Def.Host})
+	}
+	known, err := permanent(`SELECT c.host FROM (
 			SELECT m.from_host AS host, 1 AS rank, m.id FROM workflow_run_host_moves m WHERE m.run_id = NULLIF($1, '')::uuid
 			UNION ALL SELECT $4, 2, 0) c
 		JOIN host_keys k ON k.host = c.host AND k.account_id = $2
 		JOIN hosts h ON h.name = c.host
 		WHERE c.host <> $3 AND NOT h.ephemeral AND h.archived_at IS NULL
-		ORDER BY c.rank, c.id DESC LIMIT 1`, r.ID, r.Account, r.Host, r.Def.Host).Scan(&home)
-	if err == nil {
-		return home, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+		ORDER BY c.rank, c.id DESC`, r.ID, r.Account, r.Host, r.Def.Host)
+	if err != nil {
 		return "", err
 	}
+	if len(known) > 0 {
+		return known[0], nil
+	}
 
-	rows, err := tx.Query(ctx, `SELECT k.host
+	hosts, err := permanent(`SELECT k.host
 		FROM host_keys k
 		JOIN hosts h ON h.name = k.host
 		WHERE k.account_id = $1 AND k.host <> $2 AND NOT h.ephemeral AND h.archived_at IS NULL
 		ORDER BY (h.stream_id IS NOT NULL AND h.connected) DESC, k.host`, r.Account, r.Host)
-	if err != nil {
-		return "", err
-	}
-	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil || len(hosts) == 0 {
 		return "", err
 	}

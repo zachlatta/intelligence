@@ -3789,6 +3789,14 @@ has done no work moves: not one that has started, was answered back into the que
 a devbox. A schedule's run overflows to permanent hosts only, never to a devbox. A run made by a
 server version before this rule has `host_named` NULL and waits first (Re-placing a long wait, below).
 
+**Nothing goes to a laptop by itself.** A host that comes and goes (`hosts.intermittent`) would drop
+its work when its lid closes. So no run is sent to one by the system, however idle it is: not a new
+run on `auto`, an overflow, a re-placement after a long wait, a start retry whose host is away, a
+release from dependencies, or a run leaving a devbox. With only a laptop free, the run waits (a run on
+`auto` that no other host can take is refused). The workflow's own host and the host a run is already
+on are not excluded, and a run still goes to a laptop that is named for it or that it is moved to by
+hand. One rule (`withoutLaptops`) decides every path.
+
 **Host auto.** The host can also be `"auto"` (on `POST /api/workflow-runs`, a run proposal's
 `"host"`, MCP `propose_mutation`, or **Any host with room** in the New task Host menu). The queue then places the run
 (`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
