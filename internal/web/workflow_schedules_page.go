@@ -35,8 +35,8 @@ type wsRow struct {
 	ModelNow, ModelAsked                                                                           string // Uses and PendingModel, in words
 }
 
-// Version is what an approval of it as shown names (scheduleVersion).
-func (r wsRow) Version() string { return scheduleVersion(r.UpdatedAt) }
+// Version is what an approval of it as shown names.
+func (r wsRow) Version() string { return schedule.Schedule{UpdatedAt: r.UpdatedAt}.Version() }
 
 // waitingModels are the schedules of rows with a change of model waiting for approval.
 func waitingModels(rows []wsRow) []wsRow {

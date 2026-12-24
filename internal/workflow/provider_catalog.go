@@ -28,7 +28,7 @@ type modelNeed struct {
 func (d Definition) modelNeeds(account int64, finder bool) []modelNeed {
 	var needs []modelNeed
 	need := func(who, group, provider, model string) {
-		n := modelNeed{Provider: strings.TrimSpace(provider), Model: strings.TrimSpace(model), Who: who, Group: groupRef(group), Account: account}
+		n := modelNeed{Provider: strings.TrimSpace(provider), Model: strings.TrimSpace(model), Who: who, Group: GroupRef(group), Account: account}
 		if n.Provider != "" || n.Group != "" {
 			needs = append(needs, n)
 		}

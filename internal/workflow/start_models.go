@@ -28,15 +28,15 @@ const (
 
 func roleWords(role string) string { return strings.ReplaceAll(role, "_", " ") }
 
-// groupRef is the token in a definition's modelGroup: a step's {{token}} names the same group.
-func groupRef(s string) string {
+// GroupRef is the token in a definition's or a schedule's modelGroup: a step's {{token}} names the same group.
+func GroupRef(s string) string {
 	s = strings.TrimSpace(s)
 	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "{{"), "}}"))
 }
 
 // checkOneModel refuses a model group beside any fixed model setting.
 func checkOneModel(who, group, provider, model, thinking, tier string) error {
-	if groupRef(group) == "" || strings.TrimSpace(provider+model+thinking+tier) == "" {
+	if GroupRef(group) == "" || strings.TrimSpace(provider+model+thinking+tier) == "" {
 		return nil
 	}
 	return fmt.Errorf("%s: give a modelGroup or a provider, model, thinking and serviceTier, not both", who)
@@ -165,10 +165,10 @@ type launchModel struct{ Provider, Model, Thinking, ServiceTier string }
 // what its group suggests, recorded on the run. With nothing eligible it is a noModelError, for the
 // caller to roll back and wait on (startAttempt, startInContainer).
 func (e *Engine) startModel(ctx context.Context, tx pgx.Tx, r run, role string) (launchModel, error) {
-	group, fixed := groupRef(r.Def.Orchestrator.ModelGroup), launchModel{r.Def.Orchestrator.Provider, r.Def.Orchestrator.Model, r.Def.Orchestrator.Thinking, r.Def.Orchestrator.ServiceTier}
+	group, fixed := GroupRef(r.Def.Orchestrator.ModelGroup), launchModel{r.Def.Orchestrator.Provider, r.Def.Orchestrator.Model, r.Def.Orchestrator.Thinking, r.Def.Orchestrator.ServiceTier}
 	if role == roleProjectFinder {
 		p := r.Def.Project
-		group, fixed = groupRef(p.ModelGroup), launchModel{p.Provider, p.Model, p.Thinking, p.ServiceTier}
+		group, fixed = GroupRef(p.ModelGroup), launchModel{p.Provider, p.Model, p.Thinking, p.ServiceTier}
 	}
 	if group == "" {
 		return fixed, nil

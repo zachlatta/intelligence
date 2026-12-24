@@ -24,7 +24,7 @@
 <p class="sub">Each slot starts a run of a workflow, placed and queued like any other run. Intelligence fires them, so they outlive any one host.</p>
 {{if .Pending}}<p class="banner">Waiting for your approval: {{.Pending}} schedule{{if ne .Pending 1}}s{{end}} an agent made or changed. They fire only once you approve them.</p>{{end}}
 {{with .WaitingModels}}
-<section class="card model-changes" id="model-changes" aria-labelledby="model-changes-heading">
+<section class="card" id="model-changes" aria-labelledby="model-changes-heading">
   <div class="card-head"><h2 id="model-changes-heading">New models waiting for your approval</h2><span class="grow"></span>
     {{if gt (len .) 1}}<button class="btn sm primary" data-ws-approve-models>Approve all {{len .}}</button>{{end}}</div>
   <div class="card-body"><p class="meta">Nothing stops meanwhile: each schedule keeps running on its current model until you approve.</p>
