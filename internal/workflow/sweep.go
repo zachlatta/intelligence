@@ -52,7 +52,7 @@ func lockSweptRun(ctx context.Context, tx pgx.Tx, wait time.Duration, where stri
 
 // sweepRuns calls one for each run of ids and returns all their failures, each named what. The runs
 // that are locked (errRunLocked) get a second call once the rest are done, which may wait for the
-// row: up to SweepLockWait in all, so runs that stay locked cannot use up the pass.
+// row: up to SweepLockWait in all for this sweep, so runs that stay locked cannot use up the pass.
 func (e *Engine) sweepRuns(what string, ids []string, one func(id string, wait time.Duration) error) error {
 	var failures []error
 	failed := func(id string, err error) {

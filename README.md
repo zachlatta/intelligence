@@ -5610,8 +5610,9 @@ fresh suggestion once an eligible model returns. A report from the run's host do
 however long it takes to store: reports lock the runs they capture `FOR KEY SHARE`, and the
 watchdogs lock a run `FOR NO KEY UPDATE`, which only a transaction changing that run conflicts with
 (whatever ends a run takes `FOR UPDATE`, which waits for the report). A run that such a transaction
-holds is tried again in the same pass, for up to 10 seconds; if it is still held, the server logs it and
-checks again 5 seconds later. A wait (like each suggestion, in
+holds is tried again in the same pass, which waits up to 10 seconds in all for running runs and as
+long again for parked ones; if it is still held, the server logs it and checks again 5 seconds
+later. A wait (like each suggestion, in
 `workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model
 never ends it. Runs already parked on a model-only ask resume the
 same way with their ask resolved. If a host stays blocked on model quota for 30 minutes,

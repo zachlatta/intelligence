@@ -47,8 +47,8 @@ type Engine struct {
 	Push                 webpush.Sender
 	SecretBox            *secretbox.Box // INTELLIGENCE_SECRETS_KEY; nil: asks cannot take secrets
 	ModelQuotaAlertAfter time.Duration
-	// SweepLockWait bounds how long one pass of the model quota watcher waits, in all, for runs
-	// other transactions hold (default 10 seconds).
+	// SweepLockWait bounds how long each of the model quota watcher's two sweeps (running runs, then
+	// parked asks) waits, in all, for runs other transactions hold (default 10 seconds).
 	SweepLockWait time.Duration
 	// Deferred, when set, runs work that follows a committed change and that its caller need not
 	// wait for (failure alerts through PDW, dependency releases that may read a Git outline from
