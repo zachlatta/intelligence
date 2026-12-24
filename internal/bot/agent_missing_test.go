@@ -113,7 +113,7 @@ func TestAnAgentMissingTwiceIsNotMissingForTheSum(t *testing.T) {
 }
 
 // An agent that is really gone ends its turn five minutes after it went missing, whatever the turn's age: with
-// the last it said, or as failed. A daemon that is there and no longer has it takes its transcript along.
+// the last it said, or as failed. Its transcript stays when a daemon that is there no longer has it.
 func TestATurnWhoseAgentIsGoneEndsAfterFiveMinutes(t *testing.T) {
 	t.Parallel()
 	for name, daemon := range map[string]bool{"its daemon is away": false, "its daemon no longer has it": true} {
@@ -127,7 +127,7 @@ func TestATurnWhoseAgentIsGoneEndsAfterFiveMinutes(t *testing.T) {
 				f.after(9 * time.Second)
 				f.open("a second before five minutes")
 				f.after(time.Second)
-				if text == "" || daemon {
+				if text == "" {
 					f.failed("at five minutes", "its agent is gone")
 				} else {
 					f.ended("at five minutes", whole)

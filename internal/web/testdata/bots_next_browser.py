@@ -3035,7 +3035,7 @@ def openings(browser):
         app.page.locator("[data-hero] a" if slug == "chief" else f"li[data-bot={slug}] a").first.tap()
 
     def one(app, what, want):
-        """The next row, which is want and the only new one, and when it was seen. Its times are the page's own: not before the frame that has the rows, nor past the moment after it."""
+        """The next row, which is want and the only new one, and when it was seen. Its times are the page's own: not before the frame that has the rows, nor past the moment after it (both clocks round, so within 1 ms)."""
         eventually(lambda: app.page.wait_for_timeout(50) or len(rows()) > seen[0], f"a row for {what}")
         came = time.monotonic()
         app.page.wait_for_timeout(300)
@@ -3053,7 +3053,7 @@ def openings(browser):
             first, last = look[name] - start, look[f"{name}By"] - start
             line += f"; frames say {name} {first:.1f}, by {last:.1f}"
             close.append(got - first)
-            check(first - 2 <= got <= last, f"{line}: {name} is not between them")
+            check(first - 2 <= got <= last + 1, f"{line}: {name} is not between them")
             if name == "shown":
                 # the browser says when what was painted got to the screen, in steps of up to 8 ms: not before that frame
                 paint = [("tap to next paint", d) for at, d in look["events"] if want[0] == "switch" and want[1] != "stream" and at == look["tap"]]
