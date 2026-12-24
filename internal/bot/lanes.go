@@ -236,7 +236,7 @@ func (e *Engine) mustWait(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane st
 		n := b.turnsAtOnce()
 		ownerAnswer := false
 		if t.Kind == "message" && !t.FromOwner {
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND copy_of_message_id IS NOT NULL)`, t.ID).Scan(&ownerAnswer); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT `+carriesOwnerAnswer("t")+` FROM bot_turns t WHERE t.id = $1`, t.ID).Scan(&ownerAnswer); err != nil {
 				return false, false, err
 			}
 		}
