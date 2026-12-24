@@ -5771,9 +5771,10 @@ the runs going), `WORKFLOW_QUEUE_LOAD_PER_CPU` (1.5), or `WORKFLOW_QUEUE_MIN_DIS
 `10GiB`; `0` or `off` turns it off: the host's freshest root filesystem or capacity `DiskOf` free
 space must stay at or above this floor, otherwise runs queue with `"<host> is low on disk: 1.8 GiB
 free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back
-to back, as many as fit, and the rest queue until the host has made them and a newer minute shows their load. The reason says it in plain words: “host-1 is near
-capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%)”, or “over
-100%” when the projection is past all of it.
+to back, as many as fit, and the rest queue until the host has made them and a newer minute shows
+their load. The reason says it in plain words: “host-1 is near capacity: CPU 70% now, about 90%
+with 1 run starting and this one (queues at 85%)”, or “over 100%” when the projection is past all
+of it.
 
 Memory estimates use continuous p85 of successful runs' concurrent-agent peaks, floored at
 1 GiB, without a multiplier; within the fourteen-day window each group with at least five
@@ -9043,11 +9044,12 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   whose sign-off stands and is not held for another run, that runs and waits for nothing. A run
   without a standing approval never gets it, also one whose workflow has no sign-off or skipped it. Of
   several, it is the one that most of the others say they wait on, then the one approved first. The
-  place is over when the run reports its push (`landed`), leaves the land step, is held, says it
-  waits on another run (`status --waiting-on <run id>`), fails, is canceled or finishes, or stalls;
-  and it runs out by itself 45 minutes after the run's last move or status report, so a landing run
-  that dies holds nobody up. The command reads `landing_place_directories` with `intelligence sql`
-  and puts first the suite that runs in the landing run's own checkout, which no other run's does.
+  place is over when the run reports its push (`landed`), leaves the land step, is held, has no
+  standing approval any more, says it waits on another run (`status --waiting-on <run id>`), fails,
+  is canceled or finishes, or stalls; and it runs out by itself 45 minutes after the run's last move
+  or status report, so a landing run that dies holds nobody up. The command reads
+  `landing_place_directories` with `intelligence sql` and puts first the suite that runs in the
+  landing run's own checkout, which no other run's does.
   It asks when several suites wait, every 10 seconds, and adds what the server said to its ticket.
   Every waiting command orders the line by the newest answer in any ticket, not by its own, so they
   agree on who is next even when only some of them can ask.

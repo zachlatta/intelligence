@@ -27,7 +27,7 @@ COMMENT ON TABLE landing_places IS
 COMMENT ON COLUMN landing_places.repo IS 'The repository: host/owner/name in lower case, or path:<host>:<directory> for a checkout with no such origin';
 COMMENT ON COLUMN landing_places.expires_at IS 'When the place runs out by itself: 45 minutes after the run''s last move or status report';
 COMMENT ON COLUMN landing_places.released_why IS
-    'landed (it reported its push); gave_up (it left the land step, was held, or waits on another run); ended (finished, failed or canceled); quiet (stalled, or no sign of life until expires_at)';
+    'landed (it reported its push); gave_up (it left the land step, was held, has no standing approval any more, or waits on another run); ended (finished, failed or canceled); quiet (stalled, or no sign of life until expires_at)';
 
 ALTER TABLE landing_places ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON landing_places FOR SELECT USING (account_id = (SELECT current_account_id()));
