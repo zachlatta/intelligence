@@ -30,7 +30,7 @@ const (
 )
 
 // SignoffChange is the change a run's checkout holds: HEAD, the base branch's commit it is on, and
-// its patch ids (runner.PatchIDs). The CLI reads it for an ask, and for a review at a land step.
+// its patch ids (runner.PatchIDs). The CLI reads it for an ask, a skip, and a review at a land step.
 type SignoffChange struct {
 	Head  string   `json:"head"`
 	Base  string   `json:"base"`
@@ -420,7 +420,7 @@ func checkSignoffSkip(ctx context.Context, tx pgx.Tx, r run, c *SignoffChange) e
 	if err != nil {
 		return err
 	}
-	if c == nil || !commitRe.MatchString(c.Head) {
+	if c == nil {
 		return conflict("cannot skip this sign-off step: worktree HEAD is missing after a prior sign-off. Run intelligence workflow ask --run %s from the run's worktree to ask for sign-off on the current commit instead of skipping.", r.ID)
 	}
 	if !approved || approvedEventID <= 0 {

@@ -411,13 +411,8 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if err := e.event(ctx, tx, r, "landed", ptr(r.Step), nil, text+"."); err != nil {
 		return "", err
 	}
-	needsLandCheck := false
-	for _, s := range r.Def.Steps {
-		if s.Kind == KindSignoff {
-			needsLandCheck = true
-			break
-		}
-	}
+	// A run with a sign-off pushes only what its land step checked (land_rule.go): say when it did not.
+	needsLandCheck := slices.ContainsFunc(r.Def.Steps, func(s Step) bool { return s.Kind == KindSignoff })
 	if !needsLandCheck {
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signoff_changes WHERE run_id = $1)`, r.ID).Scan(&needsLandCheck); err != nil {
 			return "", err
