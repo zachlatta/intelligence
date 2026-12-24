@@ -80,7 +80,7 @@ One binary, with these commands:
   changes waits for approval in a browser; pause and delete take effect at once.
 - `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
   retired per-session Docker sandboxes still name; it readies the agent's broker login
-  (`INTELLIGENCE_CREDENTIALS_DIR`), in gateway mode points an agent in a workflow run's workspace at
+  (`INTELLIGENCE_CREDENTIALS_DIR`), renews a leased Antigravity login for its agent (Subscription broker), in gateway mode points an agent in a workflow run's workspace at
   the gateway relay (`HOST_GATEWAY_URL`, Configuration), and runs the provider CLI on the host. `intelligence sandbox
   cleanup` removes the sandbox containers (label `intelligence.sandbox`) and state
   (`~/.intelligence/sandboxes`) old sessions left; the host client runs it at every start.
@@ -475,6 +475,20 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   replaced atomically, into that directory only when it is RAM-backed (tmpfs), never through a
   symlink. Its image symlinks the CLIs' credential paths there. A refresh reaches it within a
   minute; the devbox never refreshes.
+- **Antigravity across a refresh** (`internal/agylease`). agy reads its token once, when it starts, and
+  an agent's `agy acp` lives as long as the agent: from 5 minutes before that token ends, every turn
+  failed, also one a parent agent started with `paseo send`, which the host client never sees. agy
+  does renew a token when it has a refresh token, so on a devbox the provider wrapper (`intelligence
+  sandbox exec`, the `command` in the box's Paseo config) stays its parent, gives it a placeholder
+  one and answers the refresh itself with the access token leased now. agy's token file is then in
+  the leased-credentials directory (`agy-live/<login>/gemini`, passed as `--gemini-dir`; everything else in
+  it is links to `~/.gemini`), as agy saves each token by replacing the file. The wrapper is agy's
+  `HTTPS_PROXY`, on loopback behind a password of that agent's own: it tunnels everything unread,
+  through the agents' proxy, but `oauth2.googleapis.com`, where it answers that one refresh and
+  refuses the rest, with a CA of that agent's own (its key only in memory, and good for that host
+  alone). A lease that ends wipes the directory and refuses the refresh. An agy with no lease, one on
+  the gateway, or one the wrapper cannot set this up for starts as it did, and a message or bot turn
+  from the server still reloads it first.
 - **Plan balancing.** The devbox reports its leased logins with `auth_source = 'broker'`, the
   Claude ones with their slots, so `plan_host_auth` counts a standby one as switchable and model
   groups rank it Needs login switch, unchanged. `switch_login` swaps the active Claude file in RAM

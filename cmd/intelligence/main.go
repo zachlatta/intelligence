@@ -37,6 +37,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/agylease"
 	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/db"
@@ -122,7 +123,7 @@ func main() {
 	case "runtime-image":
 		os.Exit(workflow.RuntimeImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
-		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, clientgw.AgentRoute(clientgw.Probe, time.Now)))
+		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, clientgw.AgentRoute(clientgw.Probe, time.Now), agylease.Run))
 	case "client":
 		// an interactive Claude Code or Codex through the gateway with a client gateway token
 		os.Exit(clientgw.CLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, clientgw.Probe))

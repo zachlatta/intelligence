@@ -578,6 +578,7 @@ func TestProvisionGivesTheBoxTheFleetsClaudeModels(t *testing.T) {
 		Agents struct {
 			Providers map[string]struct {
 				Env              map[string]string `json:"env"`
+				Command          []string          `json:"command"`
 				AdditionalModels []struct {
 					ID              string `json:"id"`
 					Label           string `json:"label"`
@@ -590,14 +591,24 @@ func TestProvisionGivesTheBoxTheFleetsClaudeModels(t *testing.T) {
 			} `json:"providers"`
 		} `json:"agents"`
 	}
+	home := ""
 	for _, file := range files {
 		if strings.HasSuffix(file.Path, ".paseo/config.json") {
+			home = "/" + strings.TrimSuffix(file.Path, "/.paseo/config.json")
 			if err := json.Unmarshal(file.Data, &cfg); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
+	// agy runs under the wrapper that renews its leased token, with its proxy environment
+	if agy := cfg.Agents.Providers["antigravity"]; len(agy.Env) == 0 || !slices.Equal(agy.Command,
+		[]string{home + "/.local/bin/intelligence", "sandbox", "exec", "--", home + "/.local/bin/agy", "acp"}) {
+		t.Errorf("antigravity = %+v", agy)
+	}
 	claude := cfg.Agents.Providers["claude"]
+	if len(claude.Command) != 0 {
+		t.Errorf("claude runs through %q", claude.Command)
+	}
 	if len(claude.Env) == 0 {
 		t.Error("the models replaced the provider's proxy environment")
 	}

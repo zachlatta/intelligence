@@ -15,8 +15,8 @@ import (
 )
 
 // CLI implements `intelligence sandbox <subcommand>`.
-// client is the host's client gateway (ClientRoute), nil for none.
-func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client ClientRoute) int {
+// client is the host's client gateway (ClientRoute) and leased its LeasedRun, each nil for none.
+func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client ClientRoute, leased LeasedRun) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(stderr, `usage: intelligence sandbox <command> [args]
 
@@ -27,7 +27,7 @@ commands:
 	}
 	switch args[0] {
 	case "exec":
-		return cliExec(args[1:], stderr, client)
+		return cliExec(args[1:], stderr, client, leased)
 	case "cleanup":
 		n, err := Cleanup(ctx, OSRun, getenv("HOME"))
 		if err != nil {
@@ -42,9 +42,15 @@ commands:
 	}
 }
 
+// LeasedRun runs a CLI that cannot follow its leased login's token by itself (agylease.Run) and
+// returns its exit code. ran is false for any other, which cliExec starts as usual; note says why one
+// that should have been run was not.
+type LeasedRun func(env, args []string) (code int, note string, ran bool)
+
 // cliExec runs the provider CLI in place of this process, with its broker login's credentials
-// ready (PrepareCredentials), pointed at the gateway when the host routes it (execPlan).
-func cliExec(args []string, stderr io.Writer, client ClientRoute) int {
+// ready (PrepareCredentials), pointed at the gateway when the host routes it (execPlan). A CLI
+// leased takes runs under this process instead.
+func cliExec(args []string, stderr io.Writer, client ClientRoute, leased LeasedRun) int {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
@@ -63,6 +69,15 @@ func cliExec(args []string, stderr io.Writer, client ClientRoute) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: intelligence sandbox exec -- <binary> [args...]")
 		return 2
+	}
+	if leased != nil {
+		code, note, ran := leased(env, args)
+		if ran {
+			return code
+		}
+		if note != "" {
+			fmt.Fprintf(stderr, "sandbox exec: %s\n", note)
+		}
 	}
 	path, err := exec.LookPath(args[0])
 	if err != nil {

@@ -30,6 +30,7 @@ func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
 		// What agy said, 47 times on 2026-12-04 and 05, to agents on a host leased a broker login.
 		{"antigravity", "antigravity", "assistant_message", antigravityFailed, AuthRejected},
 		{"antigravity error", "antigravity", "error", antigravityFailed, AuthRejected},
+		{"antigravity refresh refused", "antigravity", "assistant_message", "[System Error] Authentication expired. Please log back in.", LoginExpired},
 		// What agy says when an in-memory leased OAuth access token expires without a refresh token.
 		{"antigravity lease expired", "antigravity", "assistant_message", antigravityLeaseExpired, LoginExpired},
 		{"antigravity lease expired error", "antigravity", "error", antigravityLeaseExpired, LoginExpired},

@@ -399,6 +399,14 @@ func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredential
 		if _, keep := want[e.Name()]; keep || e.Name() == StateFile || isProviderDir(e.Name()) {
 			continue
 		}
+		if e.Name() == agyLiveDir {
+			c, err := d.pruneAgyDirs(logins)
+			changed = changed || c
+			if err != nil {
+				return changed, err
+			}
+			continue
+		}
 		gone := wipe
 		if e.IsDir() {
 			gone = wipeTree // such as the login mirrors the retired Docker sandboxes kept
@@ -577,6 +585,108 @@ func (d Dir) linkLoginDir(provider, dir string) error {
 		}
 	}
 	return nil
+}
+
+// agyLiveDir holds, per leased Antigravity login, the .gemini that kept agents run on (AgyDir).
+const agyLiveDir = "agy-live"
+
+// AgyPlaceholder is the refresh token in an AgyDir: worth nothing at Google, and known only to the
+// relay that answers agy's refresh with the leased token (internal/agylease).
+const AgyPlaceholder = "intelligence-leased-login"
+
+// agyState is what agy makes in its app data directory. A name linked from there before agy first
+// runs keeps its state in the home, on disk; what agy made itself in the RAM directory would fill
+// that (16 MB on a devbox, and nothing in it can be executed) and be lost with the lease.
+var agyState = []string{"annotations", "bin", "brain", "builtin", "cache", "conversations", "crashes", "implicit", "log", "mcp", "media_cas", "updater"}
+
+// AgyDir makes the .gemini directory that agy runs on for a leased login when its token is renewed
+// for it (internal/agylease): gemini, the user's own, linked in entry by entry, but for the token
+// file, which holds no token until agy asks for one. It has to be here, in RAM: agy saves each
+// renewed token beside the old one and renames it into place, which would turn a link to RAM into a
+// token on the disk. Every agent on the login shares it, and it is wiped with the lease.
+func (d Dir) AgyDir(login, gemini string) (string, error) {
+	if err := d.check(); err != nil {
+		return "", err
+	}
+	creds, err := d.CredentialDir("antigravity", login)
+	if err != nil {
+		return "", err
+	}
+	leased, err := os.ReadFile(filepath.Join(creds, credFiles["antigravity"]))
+	if err != nil {
+		return "", err
+	}
+	const app = "antigravity-cli"
+	for _, n := range agyState {
+		if err := os.MkdirAll(filepath.Join(gemini, app, n), 0o700); err != nil {
+			return "", err
+		}
+	}
+	dir := d.Path
+	for _, n := range []string{agyLiveDir, LoginDirName(login), "gemini", app} {
+		dir = filepath.Join(dir, n)
+		if err := mkdirPrivate(dir); err != nil {
+			return "", err
+		}
+	}
+	out := filepath.Dir(dir)
+	if err := linkShared(out, gemini, app, d.Path); err != nil {
+		return "", err
+	}
+	if err := linkShared(dir, filepath.Join(gemini, app), credFiles["antigravity"], d.Path); err != nil {
+		return "", err
+	}
+	// SQLite follows a link to a database that is not there yet
+	const db = "conversation_summaries.db"
+	if err := os.Symlink(filepath.Join(gemini, app, db), filepath.Join(dir, db)); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	var meta struct {
+		AuthMethod string `json:"auth_method,omitempty"`
+		Email      string `json:"id_token_email,omitempty"`
+		Token      any    `json:"token"`
+	}
+	if err := json.Unmarshal(leased, &meta); err != nil {
+		return "", errors.New("the leased credential file is unreadable")
+	}
+	if meta.AuthMethod == "" {
+		meta.AuthMethod = "consumer"
+	}
+	meta.Token = map[string]string{"access_token": AgyPlaceholder, "refresh_token": AgyPlaceholder, "token_type": "Bearer", "expiry": "2020-01-01T00:00:00Z"}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "", err
+	}
+	// not put: agents start side by side, and its temporary file has one name
+	f, err := os.CreateTemp(dir, ".token-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	_, werr := f.Write(b)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return out, os.Rename(f.Name(), filepath.Join(dir, credFiles["antigravity"]))
+}
+
+// pruneAgyDirs wipes the AgyDirs of logins no longer leased (logins as applyLogins takes them).
+func (d Dir) pruneAgyDirs(logins map[string][]byte) (changed bool, err error) {
+	root := filepath.Join(d.Path, agyLiveDir)
+	es, err := os.ReadDir(root)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range es {
+		if _, leased := logins[filepath.Join(providerDirs["antigravity"], e.Name())]; leased {
+			continue
+		}
+		changed = true
+		if err := wipeTree(filepath.Join(root, e.Name())); err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
 }
 
 // mkdirPrivate makes dir (0700) if it is missing, and refuses one that is a symlink or not a

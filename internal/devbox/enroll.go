@@ -138,6 +138,14 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 			}
 		}
 	}
+	// agy runs under the provider wrapper, which renews its leased token for it (internal/agylease).
+	bin := "/home/" + user + "/.local/bin/"
+	agy, ok := paseoProviders["antigravity"].(map[string]any)
+	if !ok {
+		agy = map[string]any{}
+		paseoProviders["antigravity"] = agy
+	}
+	agy["command"] = []string{bin + "intelligence", "sandbox", "exec", "--", bin + "agy", "acp"}
 	if models := hostclient.PaseoModels(req.ClaudeModels); len(models) > 0 {
 		claude, ok := paseoProviders["claude"].(map[string]any)
 		if !ok {

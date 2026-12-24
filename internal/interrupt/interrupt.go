@@ -56,6 +56,8 @@ var patterns = []pattern{
 	// token) and holds the expired token in memory until Paseo reloads it to read the fresh lease.
 	{"antigravity", regexp.MustCompile(`^\[System Error\] Antigravity authentication failed\b`), nil, AuthRejected},
 	{"antigravity", regexp.MustCompile(`^\[System Error\] agent executor error:`), regexp.MustCompile(`oauth2: token expired and refresh token is not set`), LoginExpired},
+	// the same from an agy whose refresh was refused (its lease had ended: internal/agylease)
+	{"antigravity", regexp.MustCompile(`^\[System Error\] Authentication expired\. Please log back in\b`), nil, LoginExpired},
 }
 
 // Classify says whether a transcript entry (its provider, kind and text) is a turn the provider
