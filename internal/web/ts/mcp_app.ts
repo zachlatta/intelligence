@@ -521,6 +521,7 @@ const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
   bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
   bot_delete: "Archive/delete any bot (requires scope all)",
+  bot_unarchive: "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
 };
 const AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
 const AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
@@ -1142,6 +1143,7 @@ const OPERATION: Record<string, string> = {
   bot_create: "New bot proposal",
   bot_update: "Bot change proposal",
   bot_delete: "Bot deletion proposal",
+  bot_unarchive: "Bring back an archived bot",
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -1305,6 +1307,7 @@ const SHORT_ACTION: Record<string, string> = {
   "proposal-approve-privileged": "approve privileged changes",
   bot_edit: "edit any bot",
   bot_delete: "delete any bot",
+  bot_unarchive: "bring back any archived bot",
 };
 
 function joinList(items: string[]): string {
@@ -1330,6 +1333,15 @@ function compactAgentTokenScope(d: Row): string {
     case "run": return str(d.requested_run_title) || "One run";
   }
   return scope || "";
+}
+
+// comebackFacts says what a bot_unarchive proposal brings back and what it does not.
+function comebackFacts(d: Row): Array<[string, string]> {
+  const doc = parseJsonVal(d.proposed_doc);
+  if (!isObj(doc)) return [];
+  const list = (v: Json | undefined): string => strings(v).map((s) => s.replace(/\.$/, "")).join(". ");
+  const facts: Array<[string, string]> = [["Comes back", list(doc.comesBack)], ["Does not", list(doc.staysEnded)]];
+  return facts.filter(([, v]) => v !== "");
 }
 
 function compactProposalSecretNames(d: Row): string[] {
@@ -1361,6 +1373,9 @@ function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text:
     }
     if (actions.includes("bot_delete")) {
       risks.push({ danger: true, text: "Can delete: may archive or delete any bot." });
+    }
+    if (actions.includes("bot_unarchive")) {
+      risks.push({ danger: true, text: "Wide scope: can bring back any archived bot, with its routines." });
     }
   } else if (t.kind === "proposal") {
     const op = str(d.operation) || str(state.args.operation);
@@ -1467,10 +1482,12 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       bot_create: "create bot",
       bot_update: "update bot",
       bot_delete: "delete bot",
+      bot_unarchive: "bring back archived bot",
     };
     const sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
     const facts: Array<[string, string]> = [];
     if (summary) facts.push(["What", summary]);
+    if (op === "bot_unarchive") facts.push(...comebackFacts(d));
     const comp = str(d.host) || str(d.workflow_host);
     if (comp) facts.push(["Computer", compactComputer(comp)]);
     const exp = localShortTime(d.expires_at);
@@ -1731,6 +1748,8 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
       block(inner, "Proposed", pretty(d.proposed_doc));
     } else if (op === "bot_delete" && d.before_doc) {
       block(inner, "Bot to archive", pretty(d.before_doc));
+    } else if (op === "bot_unarchive") {
+      for (const [k, v] of comebackFacts(d)) block(inner, k, v, "prose");
     }
     if (str(s.reject_reason)) block(inner, "Declined because", str(s.reject_reason), "prose");
     renderPrefill(inner);
@@ -2262,6 +2281,8 @@ function render(): void {
       block(card, "New bot", pretty(d.proposed_doc));
     } else if (op === "bot_delete" && d.before_doc) {
       block(card, "Bot to archive", pretty(d.before_doc));
+    } else if (op === "bot_unarchive") {
+      for (const [k, v] of comebackFacts(d)) block(card, k, v, "prose");
     }
   }
   if (str(s.reject_reason)) block(card, "Rejected because", str(s.reject_reason), "prose");

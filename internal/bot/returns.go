@@ -389,6 +389,7 @@ const runTold = "6 hours"
 
 // tellRunOutcomes tells each bot with OwnerMain of the end of the runs it started for something the owner
 // asked for, once each, in the thread it started them from: a run ends hours later, and wakes nobody.
+// Not of one that ended before the bot was last brought back from the archive: that wakes it no more.
 func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.account_id, r.title, r.status, r.error, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
 		FROM workflow_runs r CROSS JOIN LATERAL (
@@ -404,6 +405,7 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 		JOIN bots b ON b.id = t.bot_id AND b.owner_main AND b.deleted_at IS NULL
 		WHERE r.status IN ('succeeded', 'failed', 'canceled') AND r.finished_at > $1::timestamptz - interval '`+runTold+`'
 		  AND EXISTS (SELECT 1 FROM bots WHERE owner_main)
+		  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= r.finished_at)
 		  AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id)
 		ORDER BY r.finished_at LIMIT $2`, e.Store.now(), engineBatch)
 	if err != nil {
@@ -474,7 +476,8 @@ const askedWithOwnerMain = `EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_mess
 // or keeps quiet; only when that comes to nothing too are they told by a post. When that bot itself had the
 // last turn and kept quiet on purpose, that is its decision: the main chat's next turn is told of it
 // (backgroundWorkTx), and the owner of nothing. While any of the work is still open (a turn, a goal, a one-time
-// routine, a run, an ask or a topic that waits for them), and where a post told them of it, there is nothing to do.
+// routine, a run, an ask or a topic that waits for them), and where a post told them of it, there is nothing to do,
+// nor for what was over before the bot they asked was last brought back from the archive.
 func (e *Engine) tellSilentEnds(ctx context.Context) error {
 	now := e.Store.now()
 	rows, err := e.Store.DB.Query(ctx, `SELECT m.id, m.account_id, m.bot_id::text, last.id::text,
@@ -484,6 +487,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		JOIN bots b ON b.id = m.bot_id AND b.owner_main AND b.deleted_at IS NULL
 		CROSS JOIN LATERAL (SELECT t.id, t.bot_id, t.status, t.outcome, t.finished_at FROM bot_turns t WHERE `+worksForAsked+` ORDER BY t.finished_at DESC NULLS FIRST, t.created_at DESC, t.id LIMIT 1) last
 		WHERE last.finished_at BETWEEN $1 AND $2
+		  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= last.finished_at)
 		  AND NOT (last.bot_id = m.bot_id AND last.status = 'succeeded' AND last.outcome = 'no_change')
 		  AND `+askedWithOwnerMain+`
 		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))

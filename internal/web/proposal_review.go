@@ -331,8 +331,22 @@ func (p proposalView) OperationIcon() string {
 		return "✎"
 	case "delete", "bot_delete":
 		return "−"
+	case "bot_unarchive":
+		return "↺"
 	}
 	return "•"
+}
+
+// Comeback is what a bot_unarchive proposal brings back and what it does not: as it was approved, else
+// as it was proposed. Nil for the others.
+func (p proposalView) Comeback() *bot.BotSnapshot {
+	if p.Operation != "bot_unarchive" {
+		return nil
+	}
+	if p.AppliedBot != nil {
+		return p.AppliedBot
+	}
+	return p.AfterBot
 }
 
 // HostName is the host a run proposal starts on: the one it names, else its workflow's.
@@ -358,6 +372,9 @@ func (p proposalView) Decision() proposalDecision {
 		if run {
 			return proposalDecision{"Ready to approve", "Starts one run on approval. Nothing runs before then."}
 		}
+		if p.Operation == "bot_unarchive" {
+			return proposalDecision{"Ready to approve", "Brings the archived bot back on approval."}
+		}
 		return proposalDecision{"Ready to approve", "Applies this change on approval. Later " + noun + " edits block it."}
 	case "stale":
 		return proposalDecision{"Out of date", "The " + noun + " changed after this was proposed. Propose again."}
@@ -369,6 +386,9 @@ func (p proposalView) Decision() proposalDecision {
 	case "applied":
 		if run {
 			return proposalDecision{"Approved", "Its run started. Cancel it from the run page."}
+		}
+		if p.Operation == "bot_unarchive" {
+			return proposalDecision{"Applied", "The bot is back. Undo archives it again unless it changed since."}
 		}
 		return proposalDecision{"Applied", "Undo restores the prior " + noun + " state unless the " + noun + " changed since."}
 	case "withdrawn":

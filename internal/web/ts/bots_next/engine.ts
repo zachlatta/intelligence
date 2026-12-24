@@ -13,6 +13,8 @@ import type {
   BotsNextBoot,
   BotThread,
   BotThreadRequest,
+  BotUnarchived,
+  BotUnarchiveRequest,
   DecideProposalRequest,
   NeedsYou,
 } from "../api/types.gen";
@@ -55,6 +57,13 @@ export interface GoalRef {
 export interface Toast {
   text: string;
   warn: boolean;
+  action?: ToastAction;
+}
+
+/** ToastAction is a button in the toast, such as Undo. */
+export interface ToastAction {
+  label: string;
+  run: () => void;
 }
 
 export interface AppState {
@@ -75,12 +84,15 @@ export interface AppState {
   offlineUpdated: string; // non-empty ISO time when viewing cached offline data (nothing looks live)
   bootRev: number; // increments when boot config (presets, dictation) is hydrated after offline start
   toast: Toast | null;
+  slugTaken: Record<string, string>; // by archived bot, why it could not come back under its own short name
 }
 
 /** Chats kept on the page: switching back to one is instant, and its MCP Apps are not loaded again. */
 const PANES = 5;
 const OFFLINE_AFTER_MS = 4000;
 const TOAST_MS = 6000;
+/** One with a button leaves time to reach it; it also waits while it is pointed at or used (holdToast). */
+const TOAST_ACTION_MS = 20_000;
 /** A row settled here stays away this long: what the server sends meanwhile may be from before. */
 const SETTLED_MS = 10_000;
 /** A sent message should come back on the stream; past this, the stream is asked again from before it. */
@@ -172,6 +184,8 @@ export class Engine {
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly cleanups: (() => void)[] = [];
   private silentNav = false;
+  private readonly returning = new Map<string, Promise<boolean>>(); // bots being brought back
+  private shownBot = ""; // the id of the bot the address names
 
   constructor(deps: EngineDeps) {
     this.boot = deps.boot;
@@ -226,6 +240,7 @@ export class Engine {
       offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
       bootRev: 0,
       toast: null,
+      slugTaken: {},
     });
   }
 
@@ -238,7 +253,8 @@ export class Engine {
           this.store.set({ roster: bots });
           if (this.accountId) this.cache.scheduleRoster(this.accountId, bots);
           this.badge();
-          this.routed(); // the bot shown may be new here, renamed or archived
+          this.readdress();
+          this.routed(); // the bot shown may be new here
         },
         needs: (needs) => {
           this.store.set({ needs });
@@ -360,9 +376,17 @@ export class Engine {
     return b.archived ? b.id : b.slug;
   }
 
+  /** readdress keeps the shown bot shown when its address changes: it was archived, brought back or renamed, here or elsewhere. */
+  private readdress(): void {
+    const { route } = this.router;
+    const bot = this.store.get().roster.find((b) => b.id === this.shownBot);
+    if (route.bot && bot && Engine.refOf(bot) !== route.bot) this.router.go({ ...route, bot: Engine.refOf(bot) }, "replace");
+  }
+
   private routed(popped = false, prev?: Route, how?: "push" | "replace"): void {
     const route = this.router.route;
     const bot = this.botOf(route.bot);
+    this.shownBot = bot?.id ?? "";
     if (this.store.get().route !== route) this.store.set({ route });
     if (!bot) {
       this.follow("", "");
@@ -895,10 +919,70 @@ export class Engine {
 
   // --- doing
 
-  say(text: string, warn = false): void {
+  say(text: string, warn = false, action?: ToastAction): void {
     clearTimeout(this.toastTimer);
-    this.store.set({ toast: text ? { text, warn } : null });
-    if (text) this.toastTimer = setTimeout(() => this.store.set({ toast: null }), TOAST_MS);
+    this.store.set({ toast: text ? { text, warn, ...(action && { action }) } : null });
+    if (text) this.holdToast(false);
+  }
+
+  /** holdToast keeps the toast while on, and lets it go in its time after. */
+  holdToast(on: boolean): void {
+    clearTimeout(this.toastTimer);
+    const { toast } = this.store.get();
+    if (toast && !on) this.toastTimer = setTimeout(() => this.store.set({ toast: null }), toast.action ? TOAST_ACTION_MS : TOAST_MS);
+  }
+
+  /** archive archives a bot, goes to the roster and offers to undo it. */
+  async archive(b: BotRosterRow): Promise<void> {
+    const ok = await this.attempt(() => fetchJSON("DELETE", `/api/bots/${encodeURIComponent(b.id)}`, undefined, { redirectOnUnauthorized: true }));
+    if (!ok) return;
+    this.router.go({}, "replace");
+    const row: BotRosterRow = { ...b, archived: true, primary: false, status: "archived", label: "Archived" };
+    this.patchBot(row);
+    this.say(`${b.name} is archived.`, false, { label: "Undo", run: () => void this.unarchive(row) });
+  }
+
+  /**
+   * unarchive brings an archived bot back as it was, under slug when it is not "". When a live bot has
+   * its short name, nothing changes and its chat offers another one (slugTaken).
+   */
+  unarchive(b: BotRosterRow, slug = ""): Promise<boolean> {
+    let on = this.returning.get(b.id); // a second tap waits for the first
+    if (!on) this.returning.set(b.id, (on = this.bringBack(b, slug).finally(() => this.returning.delete(b.id))));
+    return on;
+  }
+
+  private async bringBack(b: BotRosterRow, slug: string): Promise<boolean> {
+    try {
+      const out = await fetchJSON<BotUnarchived, BotUnarchiveRequest>("POST", `/api/bots/${encodeURIComponent(b.id)}/unarchive`, slug ? { slug } : {},
+        { redirectOnUnauthorized: true });
+      const { status, name } = out.bot;
+      this.setTaken(b.id, "");
+      this.patchBot({ ...b, name, slug: out.bot.slug, archived: false, primary: out.bot.primary, status, label: status === "paused" ? "Paused" : "Idle" });
+      this.say([`${name} is back.`, ...out.notes].join(" "));
+      this.haptics.play("confirm");
+      return true;
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      this.haptics.play("reject");
+      if (err instanceof APIError && (err.status === 409 || (slug && err.status === 400))) {
+        this.say("");
+        this.setTaken(b.id, why);
+        if (this.shownBot !== b.id) this.router.go({ bot: b.id });
+      } else this.say(why, true);
+      return false;
+    }
+  }
+
+  private setTaken(botId: string, why: string): void {
+    const { [botId]: _, ...rest } = this.store.get().slugTaken;
+    this.store.set({ slugTaken: why ? { ...rest, [botId]: why } : rest });
+  }
+
+  /** patchBot shows b's row as it is now, before the roster stream says so. */
+  private patchBot(row: BotRosterRow): void {
+    this.store.set({ roster: this.store.get().roster.map((b) => (b.id === row.id ? row : b)) });
+    this.readdress();
   }
 
   /** attempt runs an action and says what went wrong, if anything; it answers whether it worked. */

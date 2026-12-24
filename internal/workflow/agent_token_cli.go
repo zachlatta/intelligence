@@ -26,7 +26,7 @@ time he allows (README, Agent approval tokens).
 
   request --scope all|repo|workflow|workflows|run [--repo <path>|.|origin|<host/owner/name>]
           [--workflow <id>[,<id>...]]... [--run <id>]
-          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,bot_edit,bot_delete
+          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,bot_edit,bot_delete,bot_unarchive
           [--launch-repo <repo>]...
           [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The

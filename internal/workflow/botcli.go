@@ -60,6 +60,10 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
   intelligence bot delete <bot>                                                        (needs bot_delete)
+  intelligence bot unarchive <bot> [--slug <new slug>]                                 (needs bot_unarchive)
+      Brings an archived (deleted) bot back as it was: its chat, files, settings, status and routines. Not its
+      goals and access. Name it by its id, or by its slug when only one archived bot had it. --slug gives it
+      a new one, for when a live bot has its own.
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
       asks for none. --urgent goes before the bot's other background work.
@@ -74,6 +78,7 @@ make the first line of --summary say in plain words what changes for the owner, 
       [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without the owner's
       standing rules: only the owner changes it (/bots, Settings) or approves it, never an agent token.
   intelligence bot propose delete <bot> --summary <text> [--base-updated-at <RFC3339>]
+  intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
@@ -422,6 +427,16 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(err)
 		}
 		return withToken(http.MethodDelete, "/api/bots/"+ref, nil)
+	case "unarchive":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		body := map[string]any{}
+		if *slug != "" {
+			body["slug"] = *slug
+		}
+		return withToken(http.MethodPost, "/api/bots/"+ref+"/unarchive", body)
 	case "owner-rules":
 		switch sub {
 		case "get":
@@ -480,8 +495,21 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if *baseUpdatedAt != "" {
 				req["baseUpdatedAt"] = *baseUpdatedAt
 			}
+		case "unarchive":
+			ref, err := bot()
+			if err != nil {
+				return usage(err)
+			}
+			req["operation"] = "bot_unarchive"
+			req["botId"] = ref
+			if *baseUpdatedAt != "" {
+				req["baseUpdatedAt"] = *baseUpdatedAt
+			}
+			if *slug != "" {
+				req["bot"] = map[string]any{"slug": *slug}
+			}
 		default:
-			return usage(fmt.Errorf("propose %q: want create, update or delete", sub))
+			return usage(fmt.Errorf("propose %q: want create, update, delete or unarchive", sub))
 		}
 		return c.printJSON(c.do(http.MethodPost, "/api/workflow-proposals", "", req))
 	case "message":

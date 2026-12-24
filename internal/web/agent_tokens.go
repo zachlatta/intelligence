@@ -270,6 +270,9 @@ func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWork
 	if t.HasAction(workflow.AgentTokenBotDelete) {
 		parts = append(parts, "delete (archive) bots")
 	}
+	if t.HasAction(workflow.AgentTokenBotUnarchive) {
+		parts = append(parts, "bring back (unarchive) bots")
+	}
 	var propActs []string
 	for _, act := range t.Actions {
 		if slices.Contains(workflow.AgentTokenProposalActions, act) {

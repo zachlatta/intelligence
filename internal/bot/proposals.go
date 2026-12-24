@@ -15,7 +15,8 @@ import (
 )
 
 // BotSnapshot is the canonical bot state stored in workflow_proposals (before_state,
-// proposed_state, after_state, undo_state) for bot_create, bot_update and bot_delete proposals.
+// proposed_state, after_state, undo_state) for bot_create, bot_update, bot_delete and
+// bot_unarchive proposals.
 type BotSnapshot struct {
 	ID                    string            `json:"id,omitempty"`
 	Slug                  string            `json:"slug"`
@@ -54,8 +55,11 @@ type BotSnapshot struct {
 	// so Undo restores it if it is still live and no other bot has since become primary.
 	PreviousPrimaryBotID string `json:"previousPrimaryBotId,omitempty"`
 	// EndedRoutines records routines ended by a bot_delete (routine id -> prior status), so Undo
-	// restores their status and recomputes next_at for active routines.
+	// restores them. Undo reads bot_archives; this is for a server from before it.
 	EndedRoutines map[string]string `json:"endedRoutines,omitempty"`
+	// ComesBack and StaysEnded say in plain words what a bot_unarchive brings back and what it does not.
+	ComesBack  []string `json:"comesBack,omitempty"`
+	StaysEnded []string `json:"staysEnded,omitempty"`
 }
 
 // ProposalPatch is the payload of a bot_update proposal: any Patch fields plus optional file
@@ -247,7 +251,7 @@ func filesEqual(current, expected map[string]string, paths []string) bool {
 	return true
 }
 
-// PrepareProposalTx validates a bot_create, bot_update or bot_delete proposal and returns the
+// PrepareProposalTx validates a bot_create, bot_update, bot_delete or bot_unarchive proposal and returns the
 // target bot ID (empty for bot_create) and its before_state and proposed_state JSON snapshots.
 func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64, op, botRef, baseUpdatedAt string, rawBot json.RawMessage) (string, []byte, []byte, error) {
 	switch op {
@@ -468,63 +472,13 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		pJSON, _ := json.Marshal(proposedSnap)
 		return b.ID, bJSON, pJSON, nil
 
+	case "bot_unarchive":
+		id, bJSON, pJSON, err := s.prepareUnarchiveTx(ctx, tx, account, botRef, baseUpdatedAt, rawBot)
+		return id, bJSON, pJSON, toWorkflowErr(err)
+
 	default:
 		return "", nil, nil, toWorkflowErr(bad("unknown bot proposal operation %q", op))
 	}
-}
-
-// archiveBot archives botID in tx: it takes no more turns, its queued and active turns are
-// canceled, its routines end, and its agent session (README, Bots: Agent sessions) ends with it,
-// with a request still waiting denied, so approving it later never revives an archived bot's
-// reach. It answers the routines it ended with their prior status (nil when none), for Undo.
-func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName string, now time.Time) (map[string]string, error) {
-	if _, err := tx.Exec(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1`, botID, now); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3
-		WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, botID, actorName, now); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'canceled', pause_reason = 'bot archived', next_round_after = NULL, updated_at = $2
-		WHERE bot_id = $1 AND status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')`, botID, now); err != nil {
-		return nil, err
-	}
-	rrows, err := tx.Query(ctx, `SELECT id::text, status FROM bot_routines WHERE bot_id = $1 AND status <> 'ended' FOR UPDATE`, botID)
-	if err != nil {
-		return nil, err
-	}
-	endedRoutines := map[string]string{}
-	for rrows.Next() {
-		var rid, st string
-		if err := rrows.Scan(&rid, &st); err != nil {
-			rrows.Close()
-			return nil, err
-		}
-		endedRoutines[rid] = st
-	}
-	rrows.Close()
-	if err := rrows.Err(); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET status = 'ended', status_reason = 'bot deleted', next_at = NULL, updated_at = $2
-		WHERE bot_id = $1 AND status <> 'ended'`, botID, now); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $2, revoked_by = $3, revoke_reason = 'bot archived'
-		WHERE bot_id = $1 AND status = 'approved' AND revoked_at IS NULL`, botID, now, actorName); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $2, decided_by = $3, decision_note = 'bot archived'
-		WHERE bot_id = $1 AND status = 'pending'`, botID, now, actorName); err != nil {
-		return nil, err
-	}
-	if err := publish(ctx, tx, account, botID); err != nil {
-		return nil, err
-	}
-	if len(endedRoutines) == 0 {
-		return nil, nil
-	}
-	return endedRoutines, nil
 }
 
 // saveSnapshot writes s's settings to the bot id in tx (not its files, slug or template).
@@ -548,7 +502,7 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 		AllowEmergencyNotices: s.AllowEmergencyNotices}, now)
 }
 
-// ApplyProposalTx applies an approved bot_create, bot_update or bot_delete proposal atomically.
+// ApplyProposalTx applies an approved bot_create, bot_update, bot_delete or bot_unarchive proposal atomically.
 func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (string, []byte, bool, error) {
 	actor := Actor{Name: actorName, Origin: OriginOwner}
 	now := s.now()
@@ -707,12 +661,20 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		afterJSON, _ := json.Marshal(proposed)
 		return b.ID, afterJSON, false, nil
 
+	case "bot_unarchive":
+		var before, proposed BotSnapshot
+		if err := errors.Join(json.Unmarshal(beforeJSON, &before), json.Unmarshal(proposedJSON, &proposed)); err != nil {
+			return "", nil, false, err
+		}
+		id, afterJSON, stale, err := applyUnarchiveTx(ctx, tx, account, actorName, botID, before, proposed, now)
+		return id, afterJSON, stale, toWorkflowErr(err)
+
 	default:
 		return "", nil, false, toWorkflowErr(bad("unknown bot proposal operation %q", op))
 	}
 }
 
-// UndoProposalTx reverts an applied bot_create, bot_update or bot_delete proposal if the bot has
+// UndoProposalTx reverts an applied bot_create, bot_update, bot_delete or bot_unarchive proposal if the bot has
 // not changed since approval.
 func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, afterJSON []byte) ([]byte, error) {
 	actor := Actor{Name: actorName, Origin: OriginOwner}
@@ -729,11 +691,12 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		return nil, toWorkflowErr(conflict("bot changed after approval; cannot undo"))
 	}
 	switch op {
-	case "bot_create":
+	case "bot_create", "bot_unarchive": // of the second: it is archived again
 		if _, err := archiveBot(ctx, tx, account, cur.ID, actorName, now); err != nil {
 			return nil, err
 		}
 		undoSnap := after
+		undoSnap.ComesBack, undoSnap.StaysEnded = nil, nil
 		undoSnap.Deleted = true
 		undoSnap.Status = StatusArchived
 		undoSnap.Primary = false
@@ -810,57 +773,9 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		if err := json.Unmarshal(beforeJSON, &before); err != nil {
 			return nil, err
 		}
-		if before.Primary {
-			if _, err := demoteOtherPrimary(ctx, tx, account, cur.ID, now); err != nil {
-				return nil, err
-			}
-		}
-		_, err = tx.Exec(ctx, `UPDATE bots SET deleted_at = NULL, status = $2, is_primary = $3, updated_at = $4 WHERE id = $1`,
-			cur.ID, before.Status, before.Primary, now)
-		if isUnique(err, "bots_account_slug") {
-			return nil, toWorkflowErr(conflict("another live bot already uses slug %s; cannot undo delete", before.Slug))
-		}
+		restored, _, err := restoreBot(ctx, tx, cur, "", actorName, stateOfDelete(before, after), now)
 		if err != nil {
-			return nil, err
-		}
-		if len(after.EndedRoutines) > 0 {
-			rids := make([]string, 0, len(after.EndedRoutines))
-			for rid := range after.EndedRoutines {
-				rids = append(rids, rid)
-			}
-			slices.Sort(rids)
-			for _, rid := range rids {
-				priorStatus := after.EndedRoutines[rid]
-				if priorStatus != RoutineActive && priorStatus != RoutinePaused {
-					continue
-				}
-				r, rerr := lockRoutine(ctx, tx, account, cur.ID, rid)
-				if errors.Is(rerr, ErrNotFound) {
-					continue
-				}
-				if rerr != nil {
-					return nil, rerr
-				}
-				if r.Status != RoutineEnded || r.StatusReason != "bot deleted" {
-					continue
-				}
-				r.Status = priorStatus
-				r.StatusReason = ""
-				r.NextAt = nil
-				if r.Status == RoutineActive {
-					activate(&r, now)
-				}
-				if err := saveRoutine(ctx, tx, r, now); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if err := publish(ctx, tx, account, cur.ID); err != nil {
-			return nil, err
-		}
-		restored, err := loadBot(ctx, tx, account, cur.ID, false)
-		if err != nil {
-			return nil, err
+			return nil, toWorkflowErr(err)
 		}
 		undoSnap := snapshotFromBot(restored, false, nil)
 		b, _ := json.Marshal(undoSnap)
@@ -879,6 +794,10 @@ func (s *Store) CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int
 	var before BotSnapshot
 	if err := json.Unmarshal(beforeJSON, &before); err != nil {
 		return false, err
+	}
+	if op == "bot_unarchive" {
+		_, ok, err := unchangedArchivedTx(ctx, tx, account, botID, before)
+		return ok, err
 	}
 	b, err := loadBot(ctx, tx, account, botID, true)
 	if errors.Is(err, ErrNotFound) {

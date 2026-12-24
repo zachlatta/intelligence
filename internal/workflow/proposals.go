@@ -16,11 +16,11 @@ import (
 
 // IsBotOperation reports whether op is a bot lifecycle proposal operation.
 func IsBotOperation(op string) bool {
-	return op == "bot_create" || op == "bot_update" || op == "bot_delete"
+	return op == "bot_create" || op == "bot_update" || op == "bot_delete" || op == "bot_unarchive"
 }
 
 // BotProposalHandler validates, applies, undoes and checks freshness of bot lifecycle proposals
-// (bot_create, bot_update, bot_delete) inside workflow_proposals transactions.
+// (bot_create, bot_update, bot_delete, bot_unarchive) inside workflow_proposals transactions.
 type BotProposalHandler interface {
 	PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64, op, botRef, baseUpdatedAt string, rawBot json.RawMessage) (botID string, beforeJSON, proposedJSON []byte, err error)
 	ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (appliedBotID string, afterJSON []byte, stale bool, err error)
@@ -41,7 +41,7 @@ type ProposalRequest struct {
 	BaseVersion int            `json:"baseVersion,omitempty"`
 	Summary     string         `json:"summary"`
 	Workflow    *WorkflowState `json:"workflow,omitempty"`
-	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete).
+	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete, bot_unarchive).
 	BotID         string          `json:"botId,omitempty"`
 	BotSlug       string          `json:"botSlug,omitempty"`
 	BaseUpdatedAt string          `json:"baseUpdatedAt,omitempty"`
@@ -189,8 +189,15 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 		if hasBot {
 			return "", bad("bot_delete takes no bot")
 		}
+	case "bot_unarchive": // bot is optional: {"slug": <a new short name>} when a live bot has its own
+		if strings.TrimSpace(r.BotID) != "" && strings.TrimSpace(r.BotSlug) != "" {
+			return "", bad("give either botId or botSlug, not both")
+		}
+		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
+			return "", bad("botId or botSlug is required for bot_unarchive")
+		}
 	default:
-		return "", bad("operation must be create, update, delete, run, bot_create, bot_update or bot_delete")
+		return "", bad("operation must be create, update, delete, run, bot_create, bot_update, bot_delete or bot_unarchive")
 	}
 	if isBot {
 		if r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil {
@@ -201,7 +208,7 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 		}
 	} else {
 		if r.BotID != "" || r.BotSlug != "" || r.BaseUpdatedAt != "" || hasBot {
-			return "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for bot_create, bot_update and bot_delete proposals")
+			return "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for bot_create, bot_update, bot_delete and bot_unarchive proposals")
 		}
 	}
 	if r.Operation != "run" && r.Input != "" {

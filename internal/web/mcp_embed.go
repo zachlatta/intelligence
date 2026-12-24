@@ -347,6 +347,8 @@ type embedProposalPageData struct {
 	InputTruncated    bool
 	ChangeLabels      []string
 	CreateDetails     string
+	ComesBack         []string // of a bot_unarchive proposal
+	StaysEnded        []string
 	Status            string
 	StartedRunID      string
 	Pending           bool
@@ -374,6 +376,8 @@ func embedOperationLabel(op string) string {
 		return "Bot change proposal"
 	case "bot_delete":
 		return "Bot deletion proposal"
+	case "bot_unarchive":
+		return "Bring back an archived bot"
 	default:
 		return "Proposal"
 	}
@@ -532,6 +536,10 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				case "bot_delete":
 					if beforeBot != nil {
 						data.CreateDetails = "Archives bot " + beforeBot.Slug + " and ends its active turns and routines."
+					}
+				case "bot_unarchive":
+					if proposedBot != nil {
+						data.ComesBack, data.StaysEnded = proposedBot.ComesBack, proposedBot.StaysEnded
 					}
 				}
 				break

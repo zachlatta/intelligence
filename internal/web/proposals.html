@@ -28,7 +28,7 @@
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
 .review-hero-icon { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 10px; flex: none;
   font-size: 1.15rem; font-weight: 700; line-height: 1; color: var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); }
-.review-hero-icon.op-create, .review-hero-icon.op-bot_create { color: var(--green); background: var(--green-bg); }
+.review-hero-icon.op-create, .review-hero-icon.op-bot_create, .review-hero-icon.op-bot_unarchive { color: var(--green); background: var(--green-bg); }
 .review-hero-icon.op-update, .review-hero-icon.op-bot_update { color: var(--orange); background: var(--orange-bg); }
 .review-hero-icon.op-delete, .review-hero-icon.op-bot_delete { color: var(--red); background: var(--red-bg); }
 .review-hero-main { min-width: 0; }
@@ -205,7 +205,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <div><dt>Proposed from</dt><dd>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · Agent: {{.}}{{end}}</dd></div>{{with .RunID}}<div><dt>From run</dt><dd><code>{{.}}</code></dd></div>{{end}}
 {{with .ReplacesID}}<div><dt>Replaces</dt><dd><a href="/workflow-proposals/{{.}}">an earlier proposal</a>, which was withdrawn</dd></div>{{end}}
 {{with .StartedRunID}}<div><dt>Approved run</dt><dd><a href="/workflow-runs/{{.}}">View workflow run</a></dd></div>{{end}}
-{{if and .IsBot .BotSlug}}<div><dt>Bot</dt><dd><a href="/bots/{{.BotSlug}}">{{.Target}} (<code>{{.BotSlug}}</code>)</a></dd></div>{{end}}
+{{if and .IsBot .BotSlug}}<div><dt>Bot</dt><dd><a href="/bots/{{if and .BotID (eq .Operation "bot_unarchive")}}{{.BotID}}{{else}}{{.BotSlug}}{{end}}">{{.Target}} (<code>{{.BotSlug}}</code>)</a></dd></div>{{end}}
 {{if gt .Revision 1}}<div><dt>Revision</dt><dd>rev {{.Revision}}</dd></div>{{end}}
 {{with .DecidedAgentTokenID}}<div><dt>Decided via</dt><dd><a href="/agent-tokens#token-{{.}}">agent token {{short .}}</a>{{with $.DecidedAgentID}} ({{.}}){{end}}, on your behalf</dd></div>{{end}}
 {{if .ResultVersion}}<div><dt>Result</dt><dd><a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">View resulting workflow version v{{.ResultVersion}}</a>{{if .UndoState}} · Undo restored the prior workflow state.{{end}}</dd></div>{{end}}</dl>
@@ -263,7 +263,9 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <div class="task-input md">{{markdown .Input}}</div>
 <details class="review-raw"><summary>Plain text</summary><pre class="review-text">{{.Input}}</pre></details></section>
 <details class="review-card review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>
-{{else}}<section class="review-card" id="changes"><div class="review-card-head"><div><p class="eyebrow">Changes</p><h2>Changed fields</h2></div><span class="chip">{{len .Changes}} changed</span></div>
+{{else}}{{with .Comeback}}<section class="review-card" id="comeback"><h2>What comes back</h2><ul>{{range .ComesBack}}<li>{{.}}</li>{{end}}</ul>
+{{if .StaysEnded}}<h2>What does not</h2><ul>{{range .StaysEnded}}<li>{{.}}</li>{{end}}</ul>{{end}}</section>{{end}}
+<section class="review-card" id="changes"><div class="review-card-head"><div><p class="eyebrow">Changes</p><h2>Changed fields</h2></div><span class="chip">{{len .Changes}} changed</span></div>
 <p class="meta">Review each change below.{{if not .IsBot}} Unchanged fields and automatic version numbers are omitted. Setting the default workflow is not proposable.{{end}}</p>
 <p class="review-legend"><span><ins>Underlined</ins> added</span><span><del>Struck through</del> removed</span></p></section>
 {{range .Changes}}<section class="review-card change-card"><h3>{{.Label}}</h3><div class="review-inline">{{inlineDiff .Before .After}}</div><div class="change-tools">

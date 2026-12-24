@@ -278,6 +278,8 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	case "comms": // the turn posts in a topic of Channels
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/comms/post", map[string]any{"channel": v("channel"), "topic": v("topic"), "text": v("text"),
 			"refs": json.RawMessage(cmp.Or(v("refs"), "[]"))})
+	case "propose_bot": // an agent proposes a change to a bot
+		return "", demo.asHost(ctx, "/api/workflow-proposals", json.RawMessage(v("body")))
 	case "propose": // a bot proposes a run
 		return "", demo.asHost(ctx, "/api/workflow-proposals", map[string]string{"operation": "run", "workflowId": demo.workflow,
 			"summary": v("summary"), "input": cmp.Or(v("input"), "Do the made-up job"), "proposedBy": "bot:" + v("bot")})
@@ -338,7 +340,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "saved_cards", "saved_posts", "live", "search", "stored", "dropped", "broken", "owner_main"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "saved_cards", "saved_posts", "live", "search", "stored", "dropped", "broken", "owner_main", "archived"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

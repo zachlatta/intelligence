@@ -381,6 +381,16 @@ export interface BotMessageRequest {
   timeZone?: string;
 }
 
+export interface BotUnarchiveRequest {
+  slug?: string;
+}
+
+export interface BotUnarchived {
+  bot: Bot;
+  already: boolean;
+  notes: string[];
+}
+
 export interface BotFileRequest {
   path: string;
   content: string;

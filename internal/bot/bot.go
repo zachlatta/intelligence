@@ -804,7 +804,8 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 }
 
 // Delete archives the account's bot ref names: it takes no more turns, its queued and active
-// turns are canceled and its routines end; its files, threads and history stay readable.
+// turns are canceled and its routines end; its files, threads and history stay readable, and
+// Unarchive brings it back.
 func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref string) error {
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)

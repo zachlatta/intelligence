@@ -36,6 +36,7 @@ var botActionWords = map[string]string{
 	bot.ActionBotCreate:          "make a new bot",
 	bot.ActionBotUpdate:          "change its settings, model, role and status, and which bot is primary",
 	bot.ActionBotDelete:          "archive it",
+	bot.ActionBotUnarchive:       "bring it back from the archive",
 	bot.ActionBotFilePut:         "write its files",
 	bot.ActionBotFileDelete:      "delete its files",
 	bot.ActionBotRoutineCreate:   "add routines, which run on their own schedule",
@@ -47,7 +48,7 @@ var botActionWords = map[string]string{
 var botActionOrder = []string{
 	bot.ActionBotCreate, bot.ActionBotMessage, bot.ActionBotThread, bot.ActionBotUpdate, bot.ActionBotFilePut, bot.ActionBotFileDelete,
 	bot.ActionBotRoutineCreate, bot.ActionBotRoutineUpdate, bot.ActionBotRoutineDelete, bot.ActionBotRoutineRun,
-	bot.ActionBotTurnCancel, bot.ActionBotTurnRetry, bot.ActionBotGateTest, bot.ActionBotGateTestCommand, bot.ActionBotDelete,
+	bot.ActionBotTurnCancel, bot.ActionBotTurnRetry, bot.ActionBotGateTest, bot.ActionBotGateTestCommand, bot.ActionBotDelete, bot.ActionBotUnarchive,
 }
 
 // botPowers lists what a token with action may do to a bot, as bot.TokenGrants has it.
@@ -151,6 +152,8 @@ func agentTokenDo(action, scope string, session bool) (do, risk string) {
 		return "change any bot", tokenHighRisk
 	case workflow.AgentTokenBotDelete:
 		return "archive any bot", tokenHighRisk
+	case workflow.AgentTokenBotUnarchive:
+		return "bring back any archived bot", tokenHighRisk
 	case workflow.AgentTokenProposalApprove:
 		return "approve proposed runs", tokenHighRisk
 	case workflow.AgentTokenProposalApprovePrivileged:
@@ -163,6 +166,11 @@ func agentTokenDo(action, scope string, session bool) (do, risk string) {
 		return "withdraw proposals", ""
 	}
 	return "", ""
+}
+
+// neverForSessions reports whether the server refuses action to a bot's own agent session.
+func neverForSessions(action string) bool {
+	return slices.Contains([]string{workflow.AgentTokenCreate, workflow.AgentTokenBotEdit, workflow.AgentTokenBotDelete, workflow.AgentTokenBotUnarchive}, action)
 }
 
 // agentTokenText is what a known action allows at scope.
@@ -184,7 +192,7 @@ func agentTokenText(action, scope string, session bool) string {
 	if proposals == "" && slices.Contains(workflow.AgentTokenProposalActions, action) {
 		return noProposals
 	}
-	if session && slices.Contains([]string{workflow.AgentTokenCreate, workflow.AgentTokenBotEdit, workflow.AgentTokenBotDelete}, action) {
+	if session && neverForSessions(action) {
 		return "Does nothing here: the server never lets a bot’s own session carry it."
 	}
 	switch action {
@@ -225,7 +233,12 @@ func agentTokenText(action, scope string, session bool) string {
 		if !all {
 			return needsAll
 		}
-		return "Reaches every bot, the primary one too. It can " + botPowers(action) + ": the bot stops for good, and its history stays readable."
+		return "Reaches every bot, the primary one too. It can " + botPowers(action) + ": the bot stops until you bring it back, and its history stays readable."
+	case workflow.AgentTokenBotUnarchive:
+		if !all {
+			return needsAll
+		}
+		return "Reaches every archived bot. It can " + botPowers(action) + ", with its chat, files, settings and routines. It gives back no goals and no access."
 	case workflow.AgentTokenProposalApprove:
 		of := map[string]string{workflow.AgentTokenScopeAll: "a run of any workflow", workflow.AgentTokenScopeRepo: "a run in that repository"}[scope]
 		if of == "" {
@@ -273,6 +286,7 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	bot.ActionBotCreate:          {"Made the bot", "make a bot", "bot"},
 	bot.ActionBotUpdate:          {"Changed the bot", "change the bot", "bot"},
 	bot.ActionBotDelete:          {"Archived the bot", "archive the bot", "bot"},
+	bot.ActionBotUnarchive:       {"Brought back the bot", "bring back the bot", "bot"},
 	bot.ActionBotFilePut:         {"Wrote a file of", "write a file of", "bot"},
 	bot.ActionBotFileDelete:      {"Deleted a file of", "delete a file of", "bot"},
 	bot.ActionBotRoutineCreate:   {"Added a routine to", "add a routine to", "bot"},

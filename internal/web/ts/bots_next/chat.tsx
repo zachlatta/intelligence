@@ -4,6 +4,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { BotRosterRow, BotStreamBackground, BotStreamGoal } from "../api/types.gen";
 import { chatItems, isOpen, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, liveStatus, threadGoals, threadStatus, type LiveStatus, type ThreadState } from "./chatstate";
+import { Unarchive } from "./archive";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
@@ -225,7 +226,8 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             <span className="min-w-0 flex-1 truncate">Its work for others and on its own</span><span className="shrink-0 font-medium text-fg-2">Main chat</span>
           </Link>
         ))}
-      {bot.archived ? <Banner>This bot is archived: its history stays readable, and it takes no more turns.</Banner>
+      {bot.archived ? <><Banner>This bot is archived: its history stays readable, and it takes no more turns.</Banner>
+        {!offlineSnapshot && shown && <Unarchive bot={bot} center className="shrink-0 border-0 border-b border-solid border-line px-4 py-2 text-center" />}</>
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
       <div className="relative min-h-0 flex-1">
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>

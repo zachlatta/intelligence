@@ -999,6 +999,9 @@ body.bots-next-body {
 #bots-next .grow {
   flex-grow: 1;
 }
+#bots-next .basis-40 {
+  flex-basis: calc(var(--spacing, 0.25rem) * 40);
+}
 #bots-next .-translate-x-1\/2 {
   --tw-translate-x: calc(calc(1 / 2 * 100%) * -1);
   translate: var(--tw-translate-x) var(--tw-translate-y);

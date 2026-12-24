@@ -58,6 +58,7 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenProposalApprovePrivileged: "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
 	workflow.AgentTokenBotEdit:                   "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
 	workflow.AgentTokenBotDelete:                 "Archive/delete any bot (requires scope all)",
+	workflow.AgentTokenBotUnarchive:              "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
 }
 
 // embedAgentTokenAction is one action; Default says whether the panel checks it as it opens:

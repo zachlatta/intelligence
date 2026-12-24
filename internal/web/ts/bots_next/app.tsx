@@ -1,6 +1,6 @@
 // The app's layout: the roster beside (on a phone, instead of) the chat, and what opens over them.
 
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Channels } from "./channels";
 import { ChatPane } from "./chat";
 import { Engine } from "./engine";
@@ -62,11 +62,32 @@ function NotFound(): ReactNode {
 function Toast(): ReactNode {
   const engine = useEngine();
   const toast = useApp((s) => s.toast);
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // what was used is gone: the keyboard and a screen reader go on at the button
+    if (!toast?.action) return;
+    const t = setTimeout(() => {
+      const at = document.activeElement;
+      if (!at || at === document.body || at.closest("[inert], [hidden]")) button.current?.focus({ preventScroll: true });
+    }, 50);
+    return () => clearTimeout(t);
+  }, [toast]);
   if (!toast) return null;
+  const { action } = toast;
   return (
     <div popover="manual" ref={(el) => el?.showPopover?.()} role={toast.warn ? "alert" : "status"} data-toast onClick={() => engine.say("")}
+      onMouseEnter={() => engine.holdToast(true)} onMouseLeave={() => engine.holdToast(false)} onKeyDown={() => engine.holdToast(true)} onBlur={() => engine.holdToast(false)}
       className={cx("fixed inset-x-0 bottom-auto top-[calc(4rem+env(safe-area-inset-top,0px))] m-auto w-fit max-w-[min(30rem,90vw)] rounded-xl border border-solid border-line-strong bg-panel px-4 py-2.5 text-[13.5px] shadow-md", toast.warn ? "text-red" : "text-fg")}>
-      {toast.text}
+      {!action ? toast.text : (
+        <span className="flex items-center gap-3">
+          <span id="toast-text" className="min-w-0">{toast.text}</span>
+          <button ref={button} type="button" className="btn sm shrink-0" aria-describedby="toast-text" onClick={(e) => {
+            e.stopPropagation();
+            engine.say("");
+            action.run();
+          }}>{action.label}</button>
+        </span>
+      )}
     </div>
   );
 }

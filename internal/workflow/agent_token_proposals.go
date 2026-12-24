@@ -782,8 +782,8 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", op, AgentTokenProposalApprovePrivileged)
 		}
 		if IsBotOperation(op) && cur.BotID != "" {
-			// A bot's session never edits or deletes bots directly (bot_edit and bot_delete are
-			// refused for it), so it never approves a bot lifecycle change either.
+			// A bot's session never edits or deletes bots directly (bot_edit, bot_delete and
+			// bot_unarchive are refused for it), so it never approves a bot lifecycle change either.
 			return forbidden("a bot's agent session cannot approve a %s proposal: Zach, or an agent token granted %s, approves bot changes", op, AgentTokenProposalApprovePrivileged)
 		}
 		if status != "pending" {
@@ -918,7 +918,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 }
 
 // approveBotProposalWithAgentTokenTx applies pending bot lifecycle proposal proposalID (bot_create,
-// bot_update or bot_delete) for live token cur, whose permissions, scope and actor checks
+// bot_update, bot_delete or bot_unarchive) for live token cur, whose permissions, scope and actor checks
 // ApproveProposalWithAgentToken has already made. A stale proposal is marked stale and refused
 // through refusal; an applied one records the token as its decider, on the owner's behalf.
 func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, agentID, proposalID, op string, bid *string, before, proposed []byte, rev int, out *AgentTokenProposalResult, refusal *error) error {

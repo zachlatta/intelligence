@@ -452,7 +452,8 @@ WHERE t.id = '$ID' LIMIT 1`;
     "proposal-withdraw": "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
     "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
     bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
-    bot_delete: "Archive/delete any bot (requires scope all)"
+    bot_delete: "Archive/delete any bot (requires scope all)",
+    bot_unarchive: "Bring back (unarchive) any archived bot, with its routines (requires scope all)"
   };
   var AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
   var AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
@@ -1120,7 +1121,8 @@ WHERE t.id = '$ID' LIMIT 1`;
     delete: "Workflow deletion proposal",
     bot_create: "New bot proposal",
     bot_update: "Bot change proposal",
-    bot_delete: "Bot deletion proposal"
+    bot_delete: "Bot deletion proposal",
+    bot_unarchive: "Bring back an archived bot"
   };
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -1292,7 +1294,8 @@ WHERE t.id = '$ID' LIMIT 1`;
     "proposal-withdraw": "withdraw proposals",
     "proposal-approve-privileged": "approve privileged changes",
     bot_edit: "edit any bot",
-    bot_delete: "delete any bot"
+    bot_delete: "delete any bot",
+    bot_unarchive: "bring back any archived bot"
   };
   function joinList(items) {
     if (items.length === 0)
@@ -1321,6 +1324,14 @@ WHERE t.id = '$ID' LIMIT 1`;
         return str(d.requested_run_title) || "One run";
     }
     return scope || "";
+  }
+  function comebackFacts(d) {
+    const doc = parseJsonVal(d.proposed_doc);
+    if (!isObj(doc))
+      return [];
+    const list = (v) => strings(v).map((s) => s.replace(/\.$/, "")).join(". ");
+    const facts = [["Comes back", list(doc.comesBack)], ["Does not", list(doc.staysEnded)]];
+    return facts.filter(([, v]) => v !== "");
   }
   function compactProposalSecretNames(d) {
     const parsed = parseJsonVal(d.secret_slots);
@@ -1351,6 +1362,9 @@ WHERE t.id = '$ID' LIMIT 1`;
       }
       if (actions.includes("bot_delete")) {
         risks.push({ danger: true, text: "Can delete: may archive or delete any bot." });
+      }
+      if (actions.includes("bot_unarchive")) {
+        risks.push({ danger: true, text: "Wide scope: can bring back any archived bot, with its routines." });
       }
     } else if (t.kind === "proposal") {
       const op = str(d.operation) || str(state.args.operation);
@@ -1453,12 +1467,15 @@ WHERE t.id = '$ID' LIMIT 1`;
         delete: "delete workflow",
         bot_create: "create bot",
         bot_update: "update bot",
-        bot_delete: "delete bot"
+        bot_delete: "delete bot",
+        bot_unarchive: "bring back archived bot"
       };
       const sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
       const facts = [];
       if (summary)
         facts.push(["What", summary]);
+      if (op === "bot_unarchive")
+        facts.push(...comebackFacts(d));
       const comp = str(d.host) || str(d.workflow_host);
       if (comp)
         facts.push(["Computer", compactComputer(comp)]);
@@ -1748,6 +1765,9 @@ WHERE t.id = '$ID' LIMIT 1`;
         block(inner, "Proposed", pretty(d.proposed_doc));
       } else if (op === "bot_delete" && d.before_doc) {
         block(inner, "Bot to archive", pretty(d.before_doc));
+      } else if (op === "bot_unarchive") {
+        for (const [k, v] of comebackFacts(d))
+          block(inner, k, v, "prose");
       }
       if (str(s.reject_reason))
         block(inner, "Declined because", str(s.reject_reason), "prose");
@@ -2287,6 +2307,9 @@ WHERE t.id = '$ID' LIMIT 1`;
         block(card, "New bot", pretty(d.proposed_doc));
       } else if (op === "bot_delete" && d.before_doc) {
         block(card, "Bot to archive", pretty(d.before_doc));
+      } else if (op === "bot_unarchive") {
+        for (const [k, v] of comebackFacts(d))
+          block(card, k, v, "prose");
       }
     }
     if (str(s.reject_reason))
