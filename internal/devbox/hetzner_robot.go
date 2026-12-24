@@ -68,7 +68,8 @@ type OverlayFile struct {
 // RobotProvider orders, installs, wipes and cancels Hetzner auction servers on the devboxes
 // Robot account. Create installs the devbox image onto LUKS2 from Rescue with a random key that
 // exists only in this process's memory, unlocks the box once through its initramfs dropbear,
-// and zeroes the key. Wipe runs the repository's devbox-wipe in Rescue; Delete cancels now.
+// and zeroes the key (with Diagnostics set, once the box has joined or its wipe begins). Wipe runs
+// the repository's devbox-wipe in Rescue; Delete cancels now.
 type RobotProvider struct {
 	Robot *RobotClient
 	Image RobotImage // the store, and the env image (DEVBOXES_IMAGE_KEY/SHA256) used when ActiveImage has none
@@ -104,6 +105,9 @@ type RobotProvider struct {
 	// LiveHeaderWipe, if set, destroys the LUKS header on the running box before the Rescue wipe
 	// (devbox-wipe header --live, through the host client). Best effort: its error is logged.
 	LiveHeaderWipe func(ctx context.Context, providerID string) error
+	// Diagnostics, if set, gets why an unlocked box never joined, scrubbed and bounded, just before
+	// its Rescue wipe (diagnose.go). Unset, no key outlives Create and nothing is read. Best effort.
+	Diagnostics func(ctx context.Context, providerID, summary string) error
 
 	PollEvery time.Duration // default 15 s
 	// CreateTimeout bounds a whole Create; default AuctionProvisionTimeout less ProvisionMargin
@@ -121,6 +125,7 @@ type RobotProvider struct {
 
 	mu    sync.Mutex
 	wipes map[string]*wipeJob
+	held  map[string]*heldKey // boxes unlocked but not joined yet (holdKey)
 }
 
 type wipeJob struct {
@@ -841,7 +846,8 @@ type installOutput struct {
 
 // Create orders the server (with the race guard), names it after the host, installs the image on
 // LUKS2 from Rescue, reboots it and unlocks it once over its initramfs dropbear. The LUKS
-// passphrase is 32 random bytes that live only in this call and are zeroed before it returns. On
+// passphrase is 32 random bytes that live only in this call and are zeroed before it returns, but
+// for the copy holdKey keeps of an unlocked box's until it joins. On
 // any failure after the order, the server is cancelled (crypto-erased: its key is gone) and the
 // error names it; the orphan sweep is the backstop if that cancellation fails too. Handed over
 // (ErrHandover), it keeps the server. Resuming (req.Resume), it waits for the order already placed
@@ -1119,6 +1125,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, img RobotI
 	if err := p.unlock(ctx, req.HostName, unlock, pass); err != nil {
 		return "", "", err
 	}
+	p.holdKey(strconv.Itoa(number), pass)
 	clear(pass)
 	req.step(ctx, StepConnect, "unlocked; waiting for the host to join")
 	return sshHostKey, sshFP, nil
@@ -1271,6 +1278,7 @@ func (p *RobotProvider) Delete(ctx context.Context, providerID string) error {
 	if err != nil {
 		return err
 	}
+	p.ForgetKey(providerID)
 	p.mu.Lock()
 	if j := p.wipes[providerID]; j != nil {
 		j.cancel()
@@ -1368,6 +1376,7 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 	if err != nil {
 		return WipeResult{}, err
 	}
+	p.diagnose(ctx, providerID, rescue)
 	x := p.ssh()
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-wipe && chmod 700 /root/devbox-wipe", deploydevbox.WipeScript); err != nil {
 		return WipeResult{}, fmt.Errorf("copying devbox-wipe: %w", err)

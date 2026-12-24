@@ -17,10 +17,11 @@ the wipe from here (`scripts.go`), so a box always runs the scripts these tests 
 | `refreshversions/` | Moves every pin in a copy of `versions.env` to releases at least a day old |
 | `rebuild`, `systemd/` | Refresh, build, smoke-test and publish; the builder's every-two-or-three-days timer |
 | `install/devbox-install` | The Rescue installer (LUKS2 over NVMe RAID0, dropbear unlock) |
+| `diagnose/devbox-diagnose` | In Rescue, before the wipe: why an unlocked box never joined |
 | `wipe/devbox-wipe` | Header destruction, disk wipe and verification, with a JSON result |
 | `upload` | Puts an artifact in S3-compatible object storage |
 | `bucket` | Creates the private image bucket and checks it is not public |
-| `scripts.go` | Embeds `devbox-install` and `devbox-wipe` for the Robot provider |
+| `scripts.go` | Embeds the installer, unlock, diagnose and wipe scripts for the Robot provider |
 | `vm/` | The QEMU/KVM dry run of install, encrypted boot, unlock and wipe |
 | `devbox_test.go` | Unit tests for the scripts (part of the repository's `make test`) |
 
@@ -354,7 +355,8 @@ server refuses to start with any other value.
   and runs the installer with a presigned image URL (1 hour), the image sha256 and a fresh unlock
   key. The LUKS passphrase is 32 random bytes as 64 hex characters, in this process's memory only,
   sent on stdin; after the reboot it goes once to the dropbear pinned from the installer's output,
-  and every buffer holding it is zeroed before Create returns. Once the order is ready, before
+  and every buffer holding it is zeroed before Create returns, but for one copy kept in memory until
+  the box joins (Boxes that never join, below). Once the order is ready, before
   anything is installed, Create reports the server through `CreateReq.OnOrdered`, and `Provision`
   records it in `devbox_instances`, so the orphan sweep (which also leaves untracked servers alone
   while an order is still in flight) never wipes or cancels a box mid-install. Create waits for
@@ -421,6 +423,24 @@ server refuses to start with any other value.
   duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the
   box's teardown time on the run page and in the Needs you tray. A restart loses the jobs;
   the next tick starts them again from the rows.
+- **Boxes that never join.** A box that unlocked but never joined the tailnet can say why only in its
+  journal, on the encrypted disk the wipe destroys. So the provider keeps one copy of that box's
+  passphrase in its own process's memory after Create, never on disk or in the database. It is zeroed
+  when the box connects to Intelligence, when it is deleted, once a wipe has used it, or an hour after
+  the unlock at the latest, and it is lost when the process ends (every deploy), so a box stuck across
+  a deploy is not explained. While it is held, that process could unlock that disk. The wipe, once in
+  Rescue and before `devbox-wipe`, copies `diagnose/devbox-diagnose` there and sends it the
+  passphrase on stdin. The script opens the volume and mounts its root read-only (`ro,noload`, in a
+  mount namespace of its own), and prints whether the Tailscale join file is still there and the last
+  journal lines of `tailscaled`, `intelligence-host`, the network units and systemd's warnings. It
+  reads no other file. Before anything is kept or logged, `internal/devbox/scrub.go` leaves out PEM
+  blocks and every line that names a credential, cuts known token shapes, URL logins and queries,
+  environment values and long random-looking runs, and holds the rest to 12 KiB. The result is in the
+  box's history: `SELECT at, detail FROM devbox_instance_events WHERE detail LIKE 'Why it never
+  joined%'` (the Devboxes section shows its first 500 characters). The look has one try and at most
+  90 seconds, or a quarter of the wipe's time left if that is less, and whatever happens to it the
+  wipe runs. Leaving `RobotProvider.Diagnostics` unset (`cmd/intelligence/main.go`) turns all of it
+  off, and no key then outlives Create.
 - **Delete** posts `cancellation_date=now`, `reserve_location=false`; an unknown or already
   cancelled server counts as deleted. **ListActive** lists servers that are not cancelled; on the
   dedicated devboxes account every one is managed, so an order that crashed before it was named is

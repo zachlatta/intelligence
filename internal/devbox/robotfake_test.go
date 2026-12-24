@@ -527,6 +527,12 @@ type fakeBox struct {
 	wipeJSON       string
 	wipeExit       int
 	wipeDelay      chan struct{} // if set, the wipe blocks until closed
+
+	diagnosis       string // what devbox-diagnose prints
+	diagnoseStdin   []byte
+	diagnoseErr     error
+	diagnoseCopyErr error
+	diagnoseHangs   bool
 }
 
 func newFakeBox(t *testing.T) *fakeBox {
@@ -639,6 +645,18 @@ func (b *fakeBox) rescue(ctx context.Context, ip string, t devbox.SSHTarget, cmd
 	case strings.HasPrefix(cmd, "umask 077 && cat > /root/devbox-wipe "):
 		b.write("devbox-wipe", stdin)
 		return nil, nil
+	case strings.HasPrefix(cmd, "umask 077 && cat > /root/devbox-diagnose "):
+		b.write("devbox-diagnose", stdin)
+		return nil, b.diagnoseCopyErr
+	case strings.HasPrefix(cmd, "timeout ") && strings.HasSuffix(cmd, " /root/devbox-diagnose"):
+		if b.diagnoseHangs {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.diagnoseStdin = append([]byte(nil), stdin...)
+		return []byte(b.diagnosis), b.diagnoseErr
 	case strings.Contains(cmd, "tar -x"):
 		tr := tar.NewReader(bytes.NewReader(stdin))
 		for {

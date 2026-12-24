@@ -129,7 +129,7 @@ const devboxesQuery = `SELECT coalesce(jsonb_agg(b ORDER BY (b->>'active')::bool
 FROM (
 	SELECT to_jsonb(s) || jsonb_build_object(
 		'events', coalesce((SELECT jsonb_agg(jsonb_build_object('at', e.at, 'state', e.state, 'step', e.step,
-				'detail', e.detail, 'error', e.error) ORDER BY e.id)
+				'detail', left(e.detail, 500), 'error', e.error) ORDER BY e.id)
 			FROM (SELECT * FROM devbox_instance_events e WHERE e.instance_id = s.id ORDER BY e.id DESC LIMIT 60) e), '[]'::jsonb),
 		'runs', coalesce((SELECT jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title, 'status', r.status) ORDER BY r.created_at)
 			FROM workflow_runs r

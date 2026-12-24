@@ -13,6 +13,12 @@ var InstallScript []byte
 //go:embed install/devbox-unlock
 var UnlockScript []byte
 
+// DiagnoseScript is diagnose/devbox-diagnose, which reads in Rescue why an unlocked box never joined,
+// before the wipe.
+//
+//go:embed diagnose/devbox-diagnose
+var DiagnoseScript []byte
+
 // WipeScript is wipe/devbox-wipe, the wipe-and-verify script the Robot provider runs in Rescue
 // before cancelling a box.
 //

@@ -399,7 +399,8 @@ The hierarchy is hosts > workspaces > agents:
   50%/80%/100% monthly Web Push budget alerts, each sent once for a monthly limit and again for a
   higher one, `ceiling_usd`): account-isolated by RLS (`internal/devbox`). The
   view `devbox_status` adds each box's host status, newest resource minute, active workflow runs
-  and burst-moved runs (the Devboxes section of `/hosts`). The same trigger announces each state
+  and burst-moved runs (the Devboxes section of `/hosts`). A box that never joined the tailnet also has
+  the last log lines from its disk, scrubbed, in its history. The same trigger announces each state
   change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
 - `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd` and `box_usd`, NULL

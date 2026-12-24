@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# devbox-diagnose: in Rescue, before the wipe, collect why an unlocked box never joined.
+#
+#   timeout -k 5 60 unshare -m --propagation private /root/devbox-diagnose < passphrase
+#
+# Opens the box's LUKS volume read-only with the passphrase on stdin (every byte of it, no newline),
+# mounts its root read-only without replaying the ext4 journal, prints the last journal lines of the
+# units named below, then unmounts and closes it. unshare keeps the mount out of Rescue's own
+# namespace, so nothing here can make devbox-wipe find a disk mounted, even if this is killed.
+#
+# It prints those log lines and fixed words, nothing else: no file on the box is read or copied. Of
+# the Tailscale join key it says only whether its file is still there (the box deletes it once it
+# has joined). A log line can still hold a secret, so the caller scrubs all of this before it keeps
+# or logs any (internal/devbox/scrub.go). Its own errors are fixed words on stderr, never a tool's.
+#
+# DEVBOX_DIAGNOSE_ROOT (the mount point) is for tests only.
+set -uo pipefail
+export LC_ALL=C SYSTEMD_COLORS=0
+
+mnt=${DEVBOX_DIAGNOSE_ROOT:-/run/devbox-diagnose}
+name=devbox-diagnose
+max_bytes=65536
+
+# the passphrase stays on fd 3, for cryptsetup alone
+exec 3<&0 </dev/null
+
+die() { printf 'devbox-diagnose: %s\n' "$*" >&2; exit 1; }
+
+cleanup() {
+  umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null
+  cryptsetup close "$name" 2>/dev/null
+}
+trap 'exit 1' HUP INT TERM
+
+# volume: the device holding the LUKS volume devbox-install made (its label), or nothing
+volume() {
+  local d
+  for d in $(blkid -c /dev/null -o device -t TYPE=crypto_LUKS 2>/dev/null); do
+    if [ "$(blkid -c /dev/null -s LABEL -o value "$d" 2>/dev/null)" = devbox-root ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+}
+
+# logs TITLE LINES MATCH...: the last LINES journal lines MATCH picks
+logs() {
+  local title=$1 lines=$2
+  shift 2
+  printf '== %s\n' "$title"
+  journalctl -D "$mnt/var/log/journal" --quiet --no-pager --no-hostname --utc -o short -n "$lines" "$@" 2>/dev/null ||
+    echo "(its journal could not be read)"
+}
+
+dev=$(volume)
+if [ -z "$dev" ]; then
+  mdadm --assemble --scan --readonly >/dev/null 2>&1
+  udevadm settle --timeout=10 >/dev/null 2>&1
+  dev=$(volume)
+fi
+[ -n "$dev" ] || die "found no devbox volume on the disks"
+
+trap cleanup EXIT
+cryptsetup open --type luks2 --readonly --key-file=- "$dev" "$name" <&3 >/dev/null 2>&1 ||
+  die "the encrypted volume did not open"
+exec 3<&-
+mkdir -p "$mnt"
+mount -t ext4 -o ro,noload,nosuid,nodev,noexec "/dev/mapper/$name" "$mnt" >/dev/null 2>&1 ||
+  die "the root filesystem did not mount read-only"
+
+{
+  if [ -s "$mnt/etc/intelligence/tailscale-authkey" ]; then
+    echo "Tailscale join: not done (the box still has its join file)"
+  else
+    echo "Tailscale join: done (the box deleted its join file)"
+  fi
+  if [ -d "$mnt/var/log/journal" ]; then
+    logs "tailscaled" 40 -u tailscaled.service
+    logs "intelligence-host" 30 _SYSTEMD_USER_UNIT=intelligence-host.service
+    logs "network" 25 -u systemd-networkd.service -u systemd-resolved.service
+    logs "systemd warnings and failed units" 25 -p warning _PID=1
+  else
+    echo "No journal on the disk: the box never got far enough to write one"
+  fi
+} | head -c "$max_bytes"

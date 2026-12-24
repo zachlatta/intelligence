@@ -56,7 +56,7 @@ func run(t *testing.T, env []string, stdin string, name string, args ...string) 
 func TestShellScriptsPassShellcheck(t *testing.T) {
 	t.Parallel()
 	need(t, "shellcheck")
-	scripts := []string{"image/build", "rebuild", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
+	scripts := []string{"image/build", "rebuild", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "diagnose/devbox-diagnose", "upload", "bucket", "vm/dryrun",
 		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
 	args := []string{"-x"}
 	for _, s := range scripts {
@@ -708,7 +708,7 @@ func TestScriptsNeverPipeIntoGrepQ(t *testing.T) {
 			t.Fatalf("the check flags %q", ok)
 		}
 	}
-	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "image/build", "rebuild", "upload", "bucket",
+	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "diagnose/devbox-diagnose", "image/build", "rebuild", "upload", "bucket",
 		"vm/dryrun", "vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"} {
 		for i, line := range strings.Split(readFile(t, s), "\n") {
 			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && quiet.MatchString(l) {

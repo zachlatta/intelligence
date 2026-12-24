@@ -506,6 +506,8 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 	}
 	// at teardown, the box's own host client destroys its LUKS header before the Rescue wipe
 	prov.LiveHeaderWipe = rec.HostHeaderWipe(prov.Name())
+	// and one that never joined has its last log lines read, scrubbed, before that wipe
+	prov.Diagnostics = rec.RecordDiagnostics(prov.Name())
 	det := &devbox.Detector{
 		Reconciler:     rec,
 		ProviderName:   prov.Name(),

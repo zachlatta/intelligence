@@ -668,6 +668,9 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				return nil, nil, nil, err
 			}
 			if connected {
+				if k, ok := r.Providers[inst.provider].(KeyForgetter); ok {
+					k.ForgetKey(inst.providerInstanceID) // it joined: there will be nothing to explain
+				}
 				nextStep := StepVerify
 				if inst.repoCount > 0 {
 					nextStep = StepRepos
