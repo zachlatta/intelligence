@@ -97,7 +97,7 @@ func TestRepositoryAccessRoute(t *testing.T) {
 
 	unset := newPinRig(t)
 	rec = call(t, unset.h, http.MethodGet, "/api/repository-access?repo="+demoRepo, "", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unconfigured"`) || !strings.Contains(rec.Body.String(), githubInstallationsPage) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unconfigured"`) || !strings.Contains(rec.Body.String(), secretbroker.GitHubInstallationsPage) {
 		t.Fatalf("no broker: %d %s", rec.Code, rec.Body)
 	}
 }
@@ -235,7 +235,7 @@ func TestSetUpARepositoryWithoutAnApp(t *testing.T) {
 	g.workflow("Any other", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick."}))
 	b, _ := json.Marshal(map[string]string{"workflowId": setupWorkflow(t, g), "input": "Set it up", "repo": demoRepo})
 	rec := call(t, g.h, http.MethodPost, "/api/workflow-runs", string(b), sameOriginFetch)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "no GitHub App") || !strings.Contains(rec.Body.String(), githubInstallationsPage) {
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "no GitHub App") || !strings.Contains(rec.Body.String(), secretbroker.GitHubInstallationsPage) {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 }
