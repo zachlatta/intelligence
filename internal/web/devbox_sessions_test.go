@@ -163,8 +163,9 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 		t.Skip("no pdw CLI (INTELLIGENCE_TEST_PDW_CLI or PATH)")
 	}
 	var logged bytes.Buffer
+	before := log.Writer() // captureServerLog's, which later tests read
 	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	t.Cleanup(func() { log.SetOutput(before) })
 
 	d := dbtest.New(t)
 	pdw := &fakePDWIngest{}
