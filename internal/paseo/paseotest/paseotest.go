@@ -24,9 +24,10 @@ import (
 // subscriptions and pushed updates. Everything it was sent is recorded. An agent listing honours
 // its page's archived filter, as the daemon does (listedAgents).
 type Daemon struct {
-	t     *testing.T
-	token string
-	srv   *httptest.Server
+	onCancel func(agent string) bool
+	t        *testing.T
+	token    string
+	srv      *httptest.Server
 
 	mu                 sync.Mutex
 	hellos             []map[string]any
@@ -151,6 +152,17 @@ func (f *Daemon) SetAgents(a ...map[string]any) { f.mu.Lock(); f.agents = a; f.m
 
 // SetWorkspaces sets the workspace descriptors fetch_workspaces serves (see Workspace).
 func (f *Daemon) SetWorkspaces(w ...map[string]any) { f.mu.Lock(); f.workspaces = w; f.mu.Unlock() }
+
+// OnCancel is called with each agent asked to stop its turn, before it stops; false refuses, and
+// the turn goes on. It may call SetAgents, AddAgent or MoveAgent.
+func (f *Daemon) OnCancel(fn func(agent string) bool) { f.mu.Lock(); f.onCancel = fn; f.mu.Unlock() }
+
+// AddAgent adds one agent snapshot to those fetch_agents serves.
+func (f *Daemon) AddAgent(a map[string]any) {
+	f.mu.Lock()
+	f.agents = append(f.agents, a)
+	f.mu.Unlock()
+}
 
 // AgentStatus is an agent's status as the daemon has it ("" for none).
 func (f *Daemon) AgentStatus(id string) string {
@@ -670,6 +682,21 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 			f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": f.agents[i]})
 			f.write(c, session("send_agent_message_response", map[string]any{"requestId": id, "agentId": ag, "accepted": true, "error": nil}))
 		case "cancel_agent_request":
+			// The daemon interrupts a running turn, and does nothing to an agent that runs none.
+			if on := f.onCancel; on != nil {
+				f.mu.Unlock()
+				stops := on(ag)
+				f.mu.Lock()
+				if i = f.find(f.agents, ag); i < 0 || !stops {
+					f.write(c, session("rpc_error", map[string]any{"requestId": id, "requestType": msg["type"],
+						"error": "Request failed: no active run was cancelled", "code": "handler_error"}))
+					return true
+				}
+			}
+			if f.agents[i]["status"] == "running" || f.agents[i]["status"] == "initializing" {
+				f.agents[i]["status"] = "idle"
+				f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": f.agents[i]})
+			}
 			f.write(c, session("cancel_agent_response", map[string]any{"requestId": id, "agentId": ag, "agent": f.agents[i], "error": nil}))
 		case "archive_agent_request":
 			if f.archivedAgents == nil {

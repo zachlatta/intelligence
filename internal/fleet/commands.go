@@ -90,6 +90,9 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 		case hostclient.DevboxHeaderWipeKind:
 			// destroys the box's disk: only the devbox reconciler queues it (EnqueueTx), at teardown
 			return &BadCommandError{errors.New("devbox_header_wipe is queued only by devbox teardown")}
+		case hostclient.StopRunAgentsKind:
+			// ends processes, on the word of whoever names the run's agents: only the engine does
+			return &BadCommandError{errors.New("stop_run_agents is queued only when a workflow run ends")}
 		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxPushBranchKind:
 			return &BadCommandError{fmt.Errorf("%s is queued only by devbox management", kind)}
 		}

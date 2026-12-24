@@ -25,6 +25,8 @@ type Watcher struct {
 	RetryEvery  time.Duration // between dial attempts; default 5s
 	ConnectWait time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
 	TurnPoll    time.Duration // between checks for a turn to end before archiving or parking; default 1s
+	StopQuiet   time.Duration // how long stop_run_agents looks on after its last interrupt; default 30s
+	StopLimit   time.Duration // the longest it looks in all; default 2m
 	Now         func() time.Time
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.
@@ -90,6 +92,7 @@ type Watcher struct {
 	// queued messages (queue.go): each agent's, in order; when a queued one was last sent, until
 	// word of its turn arrives; and a channel closed (and replaced) on every change to look again
 	queues   map[string][]queuedMessage
+	messaged map[string]time.Time // when each agent's newest message was created (stoprun.go)
 	settling map[string]time.Time
 	wake     chan struct{}
 
