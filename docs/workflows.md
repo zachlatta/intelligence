@@ -3597,6 +3597,28 @@ decision and the start are made in one transaction holding the host's queue lock
 lock per host), so runs started at the same moment are judged one after another, each counting
 those just before it.
 
+**A run is passed for 45 minutes at most** (`Limits.HoldAfter`, `internal/workflow/queue_hold.go`).
+What keeps a run waiting may also be a run from before it, or another program on the host. Later runs
+that fit then pass it, and so do runs that had begun, which go ahead of new ones. Once a run has waited
+45 minutes (`workflow_run_queue_waits.waiting_since`) the queue holds for it: every other ordinary run
+that is behind it in the queue, or came to the queue later, waits (“the queue holds for "…", which has
+waited over 45 minutes for room”) until it has started, those that had begun included. The queue holds
+for one run at a time, the one that has waited longest, so no two runs keep each other waiting. Most
+waits are over well before 45 minutes, so only the few that drag on hold anyone. It never freezes a host:
+
+- it holds only when that helps, that is when the run fits now or would with every run on the host gone
+  (the minute less the memory, CPU and load their agents used). Otherwise another program has the room,
+  or the run needs more than the host has: later runs go on passing it, and its `queue_reason` ends “the
+  queue does not hold for it, as it would not fit even with every run on host-1 gone”;
+- runs started by hand, immediate, approved, landing, watched and scheduled ones (tiers 1 to 4 below)
+  never wait behind it, nor do light runs (an estimate of at most 1.5 GiB, or measured light). A
+  schedule set to `normal` order has its runs wait as other new runs do;
+- a start retry of a run whose project finder or orchestrator has run never waits behind it either: its
+  room is kept for it, and the run fails if the retry is not sent in time;
+- a run that only the checks of heavy starts keep waiting holds only other heavy runs;
+- a run that waits for something else than room (its host to reconnect, a model, its retry to be due,
+  its repository's turn) holds none, however long it waits.
+
 Every move, launch and answer on the host waits for that lock, so nothing read under it may turn slow
 as history grows or as Postgres's planner statistics age (`host_minutes`' are gathered only every few
 days). When a transaction waits half a second or more for a host's queue lock, or holds it that long,
@@ -3645,7 +3667,8 @@ A schedule's `queuePriority` (`workflow_schedules.queue_priority`) is `scheduled
 its runs in tier 6, back in line by age, for background work such as an audit.
 
 - **A run holds the queue only for its own tier and those after it.** A large new run that waits for
-  room never holds a scheduled or approved one.
+  room never holds a scheduled or approved one. Once it has waited 45 minutes it does hold those of
+  tier 5 that would pass it (above).
 - **The fairness turn.** Once three scheduled runs have started on a host while a run of tier 5 or 6
   waited there, with none of those tiers starting in between, the first of those waiting is offered
   the next turn, ahead of tier 4 (reason `fairness`). It takes it only if it fits now: one that needs

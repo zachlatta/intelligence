@@ -98,6 +98,9 @@ type Limits struct {
 	// processor) at which the dynamic check stops starts, and CPUPressureResume what it must fall
 	// below before they go on. A zero CPUPressureStop turns it off.
 	CPUPressureStop, CPUPressureResume float64
+	// HoldAfter is how long a queued run may be passed by later runs that fit before the queue holds
+	// for it (queue_hold.go; 0 never does).
+	HoldAfter time.Duration
 }
 
 type overrideFlags struct {
@@ -239,6 +242,7 @@ func DefaultLimits() Limits {
 		SwapGrowthPct:        8,
 		CPUPressureStop:      25,
 		CPUPressureResume:    15,
+		HoldAfter:            45 * time.Minute,
 	}
 }
 
@@ -336,7 +340,7 @@ type hostRun struct {
 	// ParkedResident is the newest-minute memory of agents actually parked by a succeeded
 	// park_agents command while this run is waiting. Only this portion is released from usedBytes.
 	ParkedResident int64
-	// Cores is the CPUs its agents used in the newest minute, for the dynamic check.
+	// Cores is the CPUs its agents used in the newest minute, for the dynamic check and withoutRuns.
 	Cores float64
 }
 
@@ -621,11 +625,16 @@ type candidate struct {
 	Repo     string
 	// Scheduled: a schedule started it. It never waits at the checks of heavy starts.
 	Scheduled bool
+	// BegunRetry: its start retry is pending, and an agent of it has run (nothingRan is false). Its room
+	// is kept (hostRun.Reserving), and it fails if the retry waits too long. So it never waits for an
+	// overdue run (passesHold).
+	BegunRetry bool
 }
 
 // candidate is r asking for room, in the queue since created.
 func (r run) candidate(created time.Time) candidate {
-	return candidate{ID: r.ID, Created: created, Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Workflow: r.WorkflowID, Repo: r.Repo, Scheduled: r.Scheduled}
+	return candidate{ID: r.ID, Created: created, Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Workflow: r.WorkflowID, Repo: r.Repo, Scheduled: r.Scheduled,
+		BegunRetry: r.StartRetryAt != nil && !r.nothingRan()}
 }
 
 // fits says why c's host has no room for k, or "" if it has. With alone, it counts only the runs
@@ -1219,7 +1228,8 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 // memory estimate; its queue tier 1..6) has to wait on host (blockReason), or why it can start now
 // (admitReason: normal, balloon ceiling, light run, solo or unmonitored, after measured light when
 // it is past a limit). A run waits only for runs queued strictly ahead of it in (tier, age) order
-// that can start now, or for one ahead that only runs started after it keep waiting (heldFor). A
+// that can start now, for one ahead that only runs started after it keep waiting (heldFor), or for the
+// one that has waited longest, once that is long (overdueHold). A
 // lower-tier run (for example a large developer run) ahead only by creation time is never ahead of
 // a higher-tier run (for example a scheduled or approved run) and cannot block it, and one given a
 // fairness turn is ahead of a scheduled run only while it can start now. Exactly one of blockReason
@@ -1276,7 +1286,8 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	}
 	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo, Scheduled: scheduledStart(ctx)}
 	if candidateID != "" {
-		if err := tx.QueryRow(ctx, "SELECT schedule_id IS NOT NULL FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Scheduled); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT schedule_id IS NOT NULL, start_retry_at IS NOT NULL AND (project_agent_id <> '' OR orchestrator_id <> '')
+			FROM workflow_runs WHERE id::text = $1`, candidateID).Scan(&k.Scheduled, &k.BegunRetry); err != nil {
 			return "", "", err
 		}
 	}
@@ -1293,8 +1304,10 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	}
 	var ahead []int
 	mayHold := map[int]bool{} // those ahead without a fairness turn
+	own := queueRank{Tier: candidateTier}
 	for i, q := range queue {
 		if q.ID == candidateID {
+			own.Since = ranks[i].Since
 			continue
 		}
 		qTier := ranks[i].ownTier()
@@ -1313,8 +1326,18 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 		}
 		return reason, admit, nil
 	}
+	hold, err := e.overdueHold(ctx, tx, c, queue, created, ranks, nil)
+	if err != nil {
+		return "", "", err
+	}
+	if hold.holds(c, own, k, mayHold[hold.at]) {
+		return logDecision(hold.reason(c), "")
+	}
 	for _, i := range ahead {
 		q := queue[i]
+		if hold.holds(c, ranks[i], q.candidate(created[i]), i > hold.at) {
+			continue // it does not go next, so it keeps nobody waiting
+		}
 		if q.skipsQueue() {
 			qk := q.candidate(created[i])
 			if c.fitsHard(qk) == "" {
@@ -1538,6 +1561,10 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	holdsFrom := 0   // the first tier it holds
 	var holdingK candidate
 	passed := 0
+	overdue, err := e.overdueHold(ctx, tx, c, queue, created, ranks, held)
+	if err != nil {
+		return false, err
+	}
 	for i := range queue {
 		r := queue[i]
 		rk := ranks[i]
@@ -1625,6 +1652,10 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			pick, why, admitReason, priorityReason = &r, "immediate priority, ahead of the queue", "immediate priority", PriorityReasonImmediate
 			break
 		}
+		if overdue.holds(c, rk, k, i > overdue.at) {
+			reasons[r.ID] = overdue.reason(c)
+			continue
+		}
 		if holding != nil && rk.Tier >= holdsFrom && c.holdsFor(holdingK, k) {
 			reasons[r.ID] = heldFor(i, host, *holding)
 			continue
@@ -1636,9 +1667,13 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			reasons[r.ID] = reason
 			waits = append(waits, c.check(k, "", checkWaited))
 			passed++
-			// One that holds only other heavy starts gives way to one that holds every run.
-			if c.fits(k, true) == "" && (holding == nil || !c.holdsEvery(holdingK)) {
-				holding, holdingK, holdsFrom = &queue[i], k, rk.ownTier()
+			if c.fits(k, true) == "" {
+				// One that holds only other heavy starts gives way to one that holds every run.
+				if holding == nil || !c.holdsEvery(holdingK) {
+					holding, holdingK, holdsFrom = &queue[i], k, rk.ownTier()
+				}
+			} else if c.hold == "" && c.overdue(rk, e.Now()) && !c.holdHelps(k) {
+				reasons[r.ID] += c.holdIsNoHelp()
 			}
 			continue
 		}
