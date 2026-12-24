@@ -265,7 +265,7 @@ func (c *Config) setupEnv(proxy string) []string {
 	var env []string
 	for _, kv := range c.environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "PDW_") || strings.HasPrefix(k, "INTELLIGENCE_") || (strings.HasSuffix(strings.ToUpper(k), "_PROXY") && !strings.EqualFold(k, "NO_PROXY")) {
+		if strings.HasPrefix(k, "PDW_") || (isReservedEnv(k) && !setupKeeps[k]) {
 			continue
 		}
 		env = append(env, kv)

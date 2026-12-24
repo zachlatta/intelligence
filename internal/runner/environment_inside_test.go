@@ -398,15 +398,24 @@ func TestABadEnvironmentFileFailsTheStart(t *testing.T) {
 }
 
 // The setup and check hold none of the run's logins, routes or settings, and their way out opens
-// tunnels only: the gateway's provider, PDW and secret routes answer 403.
+// tunnels only: the gateway's provider, PDW and secret routes answer 403. It holds whatever the runner
+// was started with, a provider's login in its own environment included.
 func TestSetupHoldsNoLogin(t *testing.T) {
-	t.Parallel()
+	const inherited = "inherited-login"
+	logins := []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY",
+		"OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "CLOUD_CODE_URL", "PDW_TEST_X"}
+	for _, p := range reservedEnvPrefixes {
+		logins = append(logins, p+"TEST_LOGIN") // whatever else env may not set
+	}
+	for _, k := range logins {
+		t.Setenv(k, inherited)
+	}
 	gw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = gw.Close() }()
-	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nservices: [{name: postgres, image: " + pgImage + "}]\nsetup:\n  - env > setup.env\n"})
+	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nservices: [{name: postgres, image: " + pgImage + "}]\nsetup:\n  - env > setup.env\ncheck: env > check.env\n"})
 	r := newEnvRig(t, repo)
 	r.c.PDW = true
 	r.c.Environ = append(r.c.Environ, "INTELLIGENCE_GATEWAY_PROXY="+gw.Addr().String(), "INTELLIGENCE_GATEWAY_URL=https://gateway.invalid:8443",
@@ -415,11 +424,15 @@ func TestSetupHoldsNoLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := strings.Split(strings.TrimSpace(r.read(t, "setup.env")), "\n")
-	for _, kv := range env {
+	for _, kv := range append(slices.Clone(env), strings.Split(r.read(t, "check.env"), "\n")...) {
 		k, v, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "INTELLIGENCE_") || strings.HasPrefix(k, "PDW_") || strings.HasPrefix(k, "ANTHROPIC_") || strings.Contains(v, "agent.sock") {
+		if strings.HasPrefix(k, "INTELLIGENCE_") || strings.HasPrefix(k, "PDW_") || strings.HasPrefix(k, "ANTHROPIC_") || strings.Contains(v, "agent.sock") ||
+			slices.Contains(logins, k) || strings.Contains(v, inherited) {
 			t.Errorf("the setup has %s", k)
 		}
+	}
+	if envOf(env, "PATH") == "" || envOf(env, "HOME") != r.c.home() {
+		t.Errorf("the setup lacks what it needs: PATH %q, HOME %q", envOf(env, "PATH"), envOf(env, "HOME"))
 	}
 	proxy := envOf(env, "HTTPS_PROXY")
 	if !strings.HasPrefix(proxy, "http://run:"+RelayPlaceholder+"@127.0.0.1:") || envOf(env, "https_proxy") != proxy {

@@ -177,6 +177,12 @@ var (
 	reservedEnvPrefixes = []string{"INTELLIGENCE_", "ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_", "GEMINI_", "PASEO_", "GIT_", "LD_", "DOCKER_"}
 )
 
+// setupKeeps are the reserved names a setup keeps from the runner's own environment: they describe the
+// container. It gets no other (setupEnv), so a name reserved for a login is one no setup sees, whatever
+// the runner was started with.
+var setupKeeps = map[string]bool{"HOME": true, "PATH": true, "USER": true, "SHELL": true, "GOTMPDIR": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "NODE_EXTRA_CA_CERTS": true, "NO_PROXY": true, "no_proxy": true}
+
 func isReservedEnv(k string) bool {
 	if reservedEnv[k] || strings.HasSuffix(strings.ToUpper(k), "_PROXY") {
 		return true

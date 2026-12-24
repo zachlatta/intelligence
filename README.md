@@ -2166,7 +2166,9 @@ FROM run_container_events WHERE run_id = '<run id>' ORDER BY id;
 ```
 
 **No login during setup.** From the first of these phases until the check has passed, the container
-holds no provider login, PDW access or secret. The host replaces the gateway token in
+holds no provider login, PDW access or secret, and the commands get none of the names `env` may not set
+from the runner's own environment but those that describe the container (`PATH`, certificates and the like).
+The host replaces the gateway token in
 `io/gateway.json` with one for the `egress` route, which opens tunnels through the gateway's
 CONNECT port and nothing else (no provider, `/pdw/`, `/git/`, `/ssh/` or `/secrets/`), and closes the
 agent socket, so a setup downloads public packages but nothing of a private repository. The run's own
