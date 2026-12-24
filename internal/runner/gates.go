@@ -515,6 +515,12 @@ func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (Gat
 
 func runCheck(ctx context.Context, env []string, dir string, c GateCheck) GateOutcome {
 	o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy}
+	// The run's environment: a check finds the services and values its setup did.
+	env, err := withCheckEnvironment(env)
+	if err != nil {
+		o.Result, o.ExitCode, o.Output = GateError, -1, err.Error()
+		return o
+	}
 	cctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "sh", "-c", c.Run)
@@ -526,7 +532,7 @@ func runCheck(ctx context.Context, env []string, dir string, c GateCheck) GateOu
 	out := &tailBuffer{max: maxGateOutput}
 	cmd.Stdout, cmd.Stderr = out, out
 	start := time.Now()
-	err := cmd.Run()
+	err = cmd.Run()
 	o.DurationMS = time.Since(start).Milliseconds()
 	var ee *exec.ExitError
 	switch {

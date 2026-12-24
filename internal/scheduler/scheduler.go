@@ -71,7 +71,14 @@ type Request struct {
 	Labels     map[string]string `json:"labels,omitempty"`
 	Arch       string            `json:"arch,omitempty"`
 	OCIRuntime string            `json:"oci_runtime,omitempty"`
+
+	// services is the memory of the services the run's pinned environment starts beside it
+	// (BookServices): the host needs room for both, and only Mem limits the run's own container.
+	services int64
 }
+
+// memory is what the run takes of its host in all.
+func (r Request) memory() int64 { return r.Mem + r.services }
 
 func (r Request) withDefaults() (Request, error) {
 	if r.CPUs < 0 || r.Mem < 0 || r.Disk < 0 || r.GPUs < 0 || r.GPUMinVRAM < 0 {
@@ -208,6 +215,76 @@ func Enqueue(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pool = $2, queue_reason = '', updated_at = $3 WHERE id = $1`,
 		runID, req.Pool, at)
+	return err
+}
+
+// BookServices books mem beside container run runID's own memory, for the services its environment
+// starts, from now on: on the host it is on, and in every later placement. It answers why that
+// host has no room for them beside what it already holds, "" when it has.
+func BookServices(ctx context.Context, tx pgx.Tx, runID string, mem int64, at time.Time) (noRoom string, err error) {
+	if mem < 0 {
+		return "", ErrBadRequest
+	}
+	var account int64
+	var pool, name string
+	err = tx.QueryRow(ctx, `SELECT account_id, pool, coalesce(host, '') FROM run_placements WHERE run_id = $1`, runID).Scan(&account, &pool, &name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil // a run no scheduler placed: nothing is booked for it
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := lockPool(ctx, tx, account, pool); err != nil {
+		return "", err
+	}
+	hosts, err := loadHosts(ctx, tx, account, pool, at)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE run_placements SET services_mem = $2 WHERE run_id = $1`, runID, mem); err != nil {
+		return "", err
+	}
+	for _, h := range hosts {
+		if h.name == name && mem > h.freeMem() {
+			return fmt.Sprintf("they need %s memory, and %s only has %s free", gibs(mem), name, gibs(h.freeMem())), nil
+		}
+	}
+	return "", nil
+}
+
+// Requeue puts a placed run back in its pool, to be placed with what it now needs. A run no host
+// of the pool could take, its services counted, is ErrNoEligibleHost.
+func Requeue(ctx context.Context, tx pgx.Tx, runID string, at time.Time) error {
+	req, account, err := request(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	if err := checkEligible(ctx, tx, account, req, at); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE run_placements SET host = NULL, gpu_uuids = '{}', queued_at = $2, queue_reason = '' WHERE run_id = $1`, runID, at); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pending_command = NULL, queue_reason = '', error = '', updated_at = $2 WHERE id = $1`, runID, at)
+	return err
+}
+
+// request is the placement request kept for runID, and its account.
+func request(ctx context.Context, tx pgx.Tx, runID string) (Request, int64, error) {
+	var req Request
+	var account int64
+	var labels []byte
+	err := tx.QueryRow(ctx, `SELECT account_id, pool, affinity, req_cpus, req_mem, services_mem, req_disk, gpus, gpu_min_vram, gpu_model, labels, arch, oci_runtime
+		FROM run_placements WHERE run_id = $1`, runID).Scan(&account, &req.Pool, &req.Host, &req.CPUs, &req.Mem, &req.services, &req.Disk, &req.GPUs,
+		&req.GPUMinVRAM, &req.GPUModel, &labels, &req.Arch, &req.OCIRuntime)
+	if err != nil {
+		return req, 0, err
+	}
+	return req, account, json.Unmarshal(labels, &req.Labels)
+}
+
+func lockPool(ctx context.Context, tx pgx.Tx, account int64, pool string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('scheduler:' || $1::bigint || ':' || $2::text, 0))`, account, pool)
 	return err
 }
 
@@ -516,11 +593,11 @@ func (w waiting) subject() subject { return subject{run: w.id} }
 // no host fits waits and says why; later, lighter runs may still go (backfill). It returns the
 // Launch errors (each rolled back alone) apart from the transaction's.
 func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, pool string) ([]error, error) {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('scheduler:' || $1::bigint || ':' || $2::text, 0))`, account, pool); err != nil {
+	if err := lockPool(ctx, tx, account, pool); err != nil {
 		return nil, err
 	}
 	now := s.now()
-	rows, err := tx.Query(ctx, `SELECT p.run_id::text, r.title, r.workflow_id::text, p.affinity, p.req_cpus, p.req_mem, p.req_disk,
+	rows, err := tx.Query(ctx, `SELECT p.run_id::text, r.title, r.workflow_id::text, p.affinity, p.req_cpus, p.req_mem, p.services_mem, p.req_disk,
 			p.gpus, p.gpu_min_vram, p.gpu_model, p.labels, p.arch, p.oci_runtime, p.lost_host,
 			p.lost_host <> '' AND p.placed_at IS NOT NULL AND p.placed_at <= p.queued_at, p.queue_reason
 		FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
@@ -534,7 +611,7 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 	queue, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (waiting, error) {
 		var w waiting
 		var labels []byte
-		err := row.Scan(&w.id, &w.title, &w.workflow, &w.req.Host, &w.req.CPUs, &w.req.Mem, &w.req.Disk, &w.req.GPUs,
+		err := row.Scan(&w.id, &w.title, &w.workflow, &w.req.Host, &w.req.CPUs, &w.req.Mem, &w.req.services, &w.req.Disk, &w.req.GPUs,
 			&w.req.GPUMinVRAM, &w.req.GPUModel, &labels, &w.req.Arch, &w.req.OCIRuntime, &w.lostHost, &w.rescheduled, &w.reason)
 		if err == nil {
 			err = json.Unmarshal(labels, &w.req.Labels)
@@ -695,7 +772,7 @@ func weigh(hosts []*host, req Request, sticky string, w Weights) ([]Candidate, *
 // queueReason says why req waits: the binding constraint on the roomiest host that could take it
 // were it free, or why no host of the pool can.
 func queueReason(req Request, hosts []*host, cands []Candidate) string {
-	needs := fmt.Sprintf("needs %s memory and %s CPUs", gibs(req.Mem), cpus(req.CPUs))
+	needs := fmt.Sprintf("needs %s memory and %s CPUs", gibs(req.memory()), cpus(req.CPUs))
 	if req.GPUs > 0 {
 		needs += fmt.Sprintf(" and %d GPU%s", req.GPUs, plural(req.GPUs))
 	}

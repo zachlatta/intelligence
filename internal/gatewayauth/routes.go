@@ -8,6 +8,9 @@ const (
 	RouteSecrets = "secrets" // every proxy secret granted to the run; "secrets/<name>" one of them
 	RouteGit     = "git"     // fetch from the repositories granted to the run
 	RouteLand    = "land"    // push, with git, while the run holds the repository's land lease
+	// RouteEgress names no route: a token with it alone opens only what every live token does, tunnels
+	// through the CONNECT port. A run's setup and check have it (README, Repository environments).
+	RouteEgress = "egress"
 )
 
 // AllowsPDW is whether the token may use the /pdw/ route.

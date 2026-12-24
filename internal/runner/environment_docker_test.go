@@ -1,0 +1,346 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
+)
+
+// dockerPostgres is the image scripts/with-test-postgres runs too, so a host that runs the suite
+// has it.
+const dockerPostgres = "postgres:18-bookworm"
+
+// dockerT runs docker for a test and returns its output.
+func dockerT(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("docker", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// dockerPostgresByDigest skips without Docker, and is the test Postgres as an environment names it.
+func dockerPostgresByDigest(t *testing.T) string {
+	t.Helper()
+	if out, err := exec.Command("docker", "version", "--format", "{{.Server.Version}}").CombinedOutput(); err != nil {
+		t.Skipf("no Docker: %s", strings.TrimSpace(string(out)))
+	}
+	if exec.Command("docker", "image", "inspect", dockerPostgres).Run() != nil {
+		dockerT(t, "pull", "--quiet", dockerPostgres)
+	}
+	_, digest, ok := strings.Cut(dockerT(t, "image", "inspect", "--format", "{{index .RepoDigests 0}}", dockerPostgres), "@")
+	if !ok {
+		t.Fatal("the test Postgres has no digest")
+	}
+	return "docker.io/library/postgres@" + digest
+}
+
+// A real Postgres starts as a service does, with the three capabilities and nothing else, and
+// removing the run's containers leaves neither it nor its data volume.
+func TestDockerServiceIsConfined(t *testing.T) {
+	t.Parallel()
+	image := dockerPostgresByDigest(t)
+	d, ctx := Docker{}, t.Context()
+	run := randomRunID(t)
+	names, _ := netfw.NamesFor(run)
+	dockerT(t, "network", "create", names.Network)
+	t.Cleanup(func() {
+		_ = d.RemoveRun(context.Background(), run)
+		_ = exec.Command("docker", "network", "rm", names.Network).Run()
+	})
+	netArgs, err := netfw.ContainerArgs(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := func(gen int) ServiceSpec {
+		return ServiceSpec{RunID: run, Generation: gen, Network: netArgs, Service: Service{Name: "postgres", Image: image,
+			Env: map[string]string{"POSTGRES_PASSWORD": "postgres"}, Command: []string{"postgres", "-c", "fsync=off"}, MemoryMB: 256}}
+	}
+	for gen := range 2 {
+		if err := d.RunService(ctx, spec(gen)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := spec(0)
+	for try := 0; ; try++ {
+		if res, err := d.Exec(ctx, s.Name(), "", "", []string{"sh", "-c", "pg_isready -h 127.0.0.1 -U postgres"}); err == nil && res.ExitCode == 0 {
+			break
+		}
+		if try > 240 {
+			logs, _ := d.Logs(ctx, s.Name())
+			t.Fatalf("Postgres never became ready:\n%s", logs)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	var got []struct {
+		HostConfig struct {
+			CapAdd, CapDrop, SecurityOpt, Binds, Links, ExtraHosts []string
+			Privileged                                             bool
+			PortBindings                                           map[string]any
+			Memory, MemorySwap, NanoCpus, PidsLimit                int64
+			PidMode, IpcMode                                       string
+		}
+		Mounts []struct{ Type, Destination string }
+		Config struct{ Env []string }
+	}
+	if err := json.Unmarshal([]byte(dockerT(t, "inspect", s.Name())), &got); err != nil {
+		t.Fatal(err)
+	}
+	h := got[0].HostConfig
+	for i := range h.CapAdd {
+		h.CapAdd[i] = strings.TrimPrefix(h.CapAdd[i], "CAP_")
+	}
+	if !slices.Equal(h.CapAdd, ServiceCapabilities) || !slices.Equal(h.CapDrop, []string{"ALL"}) || h.Privileged ||
+		!slices.Equal(h.SecurityOpt, []string{"no-new-privileges"}) || len(h.Binds)+len(h.PortBindings)+len(h.Links)+len(h.ExtraHosts) != 0 ||
+		h.PidMode != "" || h.IpcMode == "host" {
+		t.Errorf("host configuration %+v", h)
+	}
+	if h.Memory != 256<<20 || h.MemorySwap != 256<<20 || h.NanoCpus != 2e9 || h.PidsLimit != servicePidsLimit {
+		t.Errorf("caps %+v", h)
+	}
+	for _, m := range got[0].Mounts {
+		if m.Type != "volume" { // the image's own data volume, anonymous
+			t.Errorf("mounted %+v", m)
+		}
+	}
+	// CHOWN 1, SETGID 1<<6, SETUID 1<<7: the kernel's own word on what a process in it may have.
+	if caps := dockerT(t, "exec", s.Name(), "grep", "CapBnd", "/proc/1/status"); !strings.HasSuffix(caps, "\t00000000000000c1") {
+		t.Errorf("bounding set %q", caps)
+	}
+	volumes := strings.Fields(dockerT(t, "inspect", "--format", "{{range .Mounts}}{{.Name}} {{end}}", s.Name(), spec(1).Name()))
+	if err := d.RemoveServices(ctx, run, 0); err != nil {
+		t.Fatal(err)
+	}
+	if left := dockerT(t, "ps", "-a", "--filter", "label="+LabelRun+"="+run, "--format", "{{.Names}}"); left != spec(1).Name() {
+		t.Fatalf("after generation 0's services went: %q", left)
+	}
+	if err := d.RemoveRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if left := dockerT(t, "ps", "-aq", "--filter", "label="+LabelRun+"="+run); left != "" {
+		t.Fatalf("left %s", left)
+	}
+	if len(volumes) != 2 {
+		t.Fatalf("volumes %v", volumes)
+	}
+	for _, v := range volumes {
+		if exec.Command("docker", "volume", "inspect", v).Run() == nil {
+			t.Errorf("the data volume %s is left", v)
+		}
+	}
+}
+
+// Capabilities are the fewest the official Postgres needs: with any one of them missing it does
+// not start.
+func TestDockerPostgresNeedsEachCapability(t *testing.T) {
+	t.Parallel()
+	image := dockerPostgresByDigest(t)
+	for _, missing := range ServiceCapabilities {
+		name := "environment-test-without-" + strings.ToLower(missing) + "-" + randomRunID(t)[:8]
+		args := []string{"run", "-d", "--name", name, "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-e", "POSTGRES_PASSWORD=x"}
+		for _, c := range ServiceCapabilities {
+			if c != missing {
+				args = append(args, "--cap-add", c)
+			}
+		}
+		dockerT(t, append(args, image)...)
+		t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
+		waitFor(t, "failure without "+missing, func() bool {
+			if exec.Command("docker", "exec", name, "pg_isready", "-h", "127.0.0.1").Run() == nil {
+				t.Fatalf("Postgres starts without %s, so it should not be kept", missing)
+			}
+			return dockerT(t, "inspect", "--format", "{{.State.Status}}", name) == "exited"
+		})
+	}
+}
+
+func randomRunID(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("/proc/sys/kernel/random/uuid")
+	if err != nil {
+		t.Skipf("no random run id: %v", err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// runImageEngine runs every run container from a local image, in place of the published runtime
+// image, which is private.
+type runImageEngine struct {
+	Docker
+	image string
+}
+
+func (e runImageEngine) Run(ctx context.Context, s ContainerSpec) error {
+	s.Image = e.image
+	return e.Docker.Run(ctx, s)
+}
+
+// TestEnvironmentOnDocker is the whole of it on a real host: a repository whose file asks for
+// Postgres starts in a real run container on a fenced network, its setup and check reach the
+// database by name, and nothing else is in reach: not the internet, the host or another run's
+// service, from the service or from the run container. It needs Docker and, for the fence, nft
+// (INTELLIGENCE_NETFW_NFT, as netfw's own acceptance test takes it: "sudo -n nft"), and is skipped
+// where either is missing. It changes the host's firewall only for br-ir* bridges.
+//
+//	INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestEnvironmentOnDocker -v ./internal/runner
+func TestEnvironmentOnDocker(t *testing.T) {
+	image := dockerPostgresByDigest(t)
+	nft := strings.Fields(os.Getenv("INTELLIGENCE_NETFW_NFT"))
+	if len(nft) == 0 {
+		nft = []string{"nft"}
+	}
+	fence := &netfw.Manager{NFT: nft}
+	if c := fence.Probe(t.Context()); !c.Available {
+		t.Skipf("this host cannot fence run networks (INTELLIGENCE_NETFW_NFT): %s", c.Error)
+	}
+	tableWasThere := exec.Command(nft[0], append(slices.Clone(nft[1:]), "list", "table", "inet", netfw.Table)...).Run() == nil
+
+	// The run image's part that matters here: git, a shell and a Postgres client, and no more.
+	const runImage = "intelligence-environment-test-run"
+	build := exec.Command("docker", "build", "--quiet", "--tag", runImage, "-")
+	build.Stdin = strings.NewReader("FROM " + dockerPostgres + "\nRUN apt-get update -qq && apt-get install -yqq git >/dev/null\n")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building the run image: %v: %s", err, out)
+	}
+	bin := filepath.Join(t.TempDir(), "intelligence")
+	compile := exec.Command("go", "build", "-o", bin, "./cmd/intelligence")
+	compile.Dir, compile.Env = "../..", append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := compile.CombinedOutput(); err != nil {
+		t.Fatalf("building the runner: %v: %s", err, out)
+	}
+
+	file := "version: 1\nservices:\n  - name: postgres\n    image: " + image + "\n" +
+		"    env: {POSTGRES_PASSWORD: postgres, POSTGRES_DB: app}\n    command: [postgres, -c, fsync=off]\n" +
+		"    ready: pg_isready -h 127.0.0.1 -U postgres -d app\n    memoryMB: 256\n" +
+		"env: {DATABASE_URL: \"postgresql://postgres:postgres@postgres:5432/app\"}\n" +
+		"setup:\n  - psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -c 'CREATE TABLE IF NOT EXISTS widgets (n int)' -c 'INSERT INTO widgets VALUES (7)'\n" +
+		"  - cat \"/run/intelligence/sock/gateway.json\" > setup-gateway.json; env > setup.env\n" +
+		"check: test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT sum(n) FROM widgets')\" = 7\n"
+	gates := "checks:\n  - name: database\n    run: test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT sum(n) FROM widgets')\" = 7\n"
+	_, src := repoWith(t, map[string]string{EnvironmentFile: file, GatesFile: gates})
+	bare := filepath.Join(filepath.Dir(src), "app.git")
+
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &stubServer{gen: -1}
+	hs := httptest.NewServer(http.HandlerFunc(server.handler))
+	t.Cleanup(hs.Close)
+	m, err := NewManager(HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
+		Engine: runImageEngine{image: runImage}, Network: fence, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Binary: bin, Heartbeat: time.Hour, StopGrace: 5 * time.Second, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := []string{randomRunID(t), randomRunID(t)}
+	t.Cleanup(func() {
+		for _, id := range runs {
+			if _, err := m.Remove(context.Background(), id, false); err != nil {
+				t.Errorf("removing %s: %v", id, err)
+			}
+		}
+		m.Close()
+		if !tableWasThere {
+			_ = exec.Command(nft[0], append(slices.Clone(nft[1:]), "delete", "table", "inet", netfw.Table)...).Run()
+		}
+		_ = os.RemoveAll(state)
+	})
+	containers := map[string]string{}
+	for _, id := range runs {
+		dir, err := m.runDir(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "work"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// The repository, where the container finds it.
+		gitT(t, dir, "clone", "-q", "--bare", bare, filepath.Join(dir, "work", "app.git"))
+		server.mu.Lock()
+		server.gen, server.row, server.env = -1, nil, nil // the stub keeps one run at a time
+		server.mu.Unlock()
+		res, err := m.Create(t.Context(), CreateSpec{RunID: id, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+			Repo: "file:///work/app.git", Branch: "wf-task-1", CPUs: 2, MemoryMB: 1024, NoPaseo: true, NoRestore: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		containers[id] = res.Container
+		if want := []string{PhaseServices, PhaseSetup, PhaseCheck, PhaseReady}; !slices.Equal(server.phases()[len(server.phases())-4:], want) {
+			t.Fatalf("phases %v", server.phases())
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "work", "app", "setup-gateway.json")); err != nil || !bytes.Contains(b, []byte("igt_setup")) {
+			t.Errorf("the setup saw the gateway token %s (%v)", b, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "work", "app", "setup.env")); err != nil || bytes.Contains(b, []byte("INTELLIGENCE_")) || bytes.Contains(b, []byte("igt_test")) {
+			t.Errorf("the setup's environment (%v):\n%s", err, b)
+		}
+	}
+	first, second := containers[runs[0]], containers[runs[1]]
+	head := dockerT(t, "exec", "--user", fmt.Sprint(os.Getuid()), "--workdir", "/work/app", first, "git", "rev-parse", "HEAD")
+	if g, err := m.Gate(t.Context(), runs[0], head, nil); err != nil || !g.Passed() || len(g.Checks) != 1 {
+		t.Fatalf("a gate's check on its scratch checkout: %+v (%v)", g, err)
+	}
+
+	// What each container can open a connection to.
+	host, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = host.Close() }()
+	_, hostPort, _ := net.SplitHostPort(host.Addr().String())
+	names, _ := netfw.NamesFor(runs[0])
+	bridge := dockerT(t, "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}", names.Network)
+	sibling := dockerT(t, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", second+"-postgres")
+	reach := func(args []string, addr, port string) bool {
+		cmd := exec.Command("docker", append(args, "timeout", "4", "bash", "-c", "exec 3<>/dev/tcp/"+addr+"/"+port)...)
+		return cmd.Run() == nil
+	}
+	if !reach([]string{"run", "--rm", "--entrypoint", "", runImage}, "1.1.1.1", "80") {
+		t.Skip("Docker's own bridge cannot reach the internet, so the refusals below would prove nothing")
+	}
+	for _, c := range []string{first + "-postgres", first} {
+		from := []string{"exec", c}
+		if !reach(from, "postgres", "5432") {
+			t.Errorf("%s cannot reach the run's own service by name", c)
+		}
+		for what, to := range map[string][2]string{"the internet": {"1.1.1.1", "80"}, "the internet by name": {"example.com", "80"},
+			"the metadata address": {"169.254.169.254", "80"}, "the host": {bridge, hostPort}, "another run's service": {sibling, "5432"},
+			"another run's service by name": {second + "-postgres", "5432"}} {
+			if reach(from, to[0], to[1]) {
+				t.Errorf("%s reaches %s", c, what)
+			}
+		}
+	}
+	if !reach([]string{"exec", second}, "postgres", "5432") {
+		t.Errorf("the second run lost its own service")
+	}
+	for _, id := range runs {
+		if _, err := m.Remove(t.Context(), id, false); err != nil {
+			t.Fatal(err)
+		}
+		if left := dockerT(t, "ps", "-aq", "--filter", "label="+LabelRun+"="+id); left != "" {
+			t.Errorf("run %s left containers %s", id, left)
+		}
+		n, _ := netfw.NamesFor(id)
+		if exec.Command("docker", "network", "inspect", n.Network).Run() == nil {
+			t.Errorf("run %s left its network", id)
+		}
+	}
+	runs = nil
+}

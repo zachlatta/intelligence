@@ -663,6 +663,9 @@
 <section class="card side-card"><div class="card-head"><h2>Request</h2></div><div class="card-body"><div class="request">{{.Run.Input}}</div>
   <p class="meta side-line {{if .Run.MissingAnswer}}missing{{end}}">{{.Run.AnswerTiming}}{{with .Run.UncheckedTiming}} · {{.}}{{end}} · Asked {{at .Run.RequestedAt "minute"}}</p>
   <p class="meta side-line">Estimated run memory: {{memoryGiB .Run.EstimatedMemory}} GiB{{if .Run.Repo}} for <span class="mono">{{.Run.Repo}}</span>{{end}}.</p></div></section>
+{{with .Environment}}<section class="card side-card" id="run-environment"><div class="card-head"><h2>Environment</h2><span class="meta grow" title=".intelligence/environment.yaml at {{.Commit}}">declared at <span class="mono">{{short .Commit}}</span></span></div><div class="card-body">
+  <ul class="env-parts">{{range .Parts}}<li><b>{{.Name}}</b><span class="env-what">{{.What}}</span>{{with .Took}}<span class="meta">{{.}}</span>{{end}}</li>{{end}}</ul>
+  {{with .NotApplied}}<p class="meta side-line">Not applied yet: {{join . ", "}}. Read and recorded; nothing acts on them.</p>{{end}}</div></section>{{end}}
 {{if .ActiveStandingInputs}}<section class="card side-card" id="run-standing-inputs"><div class="card-head"><h2>Standing inputs</h2><span class="badge">{{len .ActiveStandingInputs}}</span><span class="meta grow">active for this scope</span></div><div class="card-body"><ul class="standing-list">{{range .ActiveStandingInputs}}<li class="standing-item">
   <div><span class="badge">{{.ScopeLabel}}</span> <span class="meta">expires {{at .ExpiresAt "short"}}</span></div>
   <div class="standing-text">{{.Text}}</div>

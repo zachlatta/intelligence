@@ -401,14 +401,15 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		}
 	}
 	argv := []string{"intelligence", "runner", "land", "--sha", q.Sha}
+	var vars []string
 	if dl, ok := ctx.Deadline(); ok {
-		argv = append([]string{"env", LandDeadlineEnv + "=" + strconv.FormatInt(dl.Unix(), 10)}, argv...)
+		vars = append(vars, LandDeadlineEnv+"="+strconv.FormatInt(dl.Unix(), 10))
 	}
 	if q.Attested != "" {
 		argv = append(argv, "--attested", q.Attested)
 	}
 	argv = append(argv, "--out", filepath.Join(IODir, name))
-	ex, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+	ex, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, r.checkEnv()...)))
 	_ = os.Remove(token)
 	uncertain := func(why string) LandResult {
 		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,

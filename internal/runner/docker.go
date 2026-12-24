@@ -117,7 +117,8 @@ type Engine interface {
 	Exec(ctx context.Context, container, user, dir string, argv []string) (ExecResult, error)
 	// Stop sends SIGTERM and waits up to grace before SIGKILL; a missing container is no error.
 	Stop(ctx context.Context, container string, grace time.Duration) error
-	// RemoveRun removes every container labelled with runID, running or not.
+	// RemoveRun removes every container labelled with runID, running or not: the run container and
+	// its services.
 	RemoveRun(ctx context.Context, runID string) error
 	// Running reports whether container is running.
 	Running(ctx context.Context, container string) (bool, error)
@@ -193,7 +194,17 @@ func (d Docker) Stop(ctx context.Context, container string, grace time.Duration)
 }
 
 func (d Docker) RemoveRun(ctx context.Context, runID string) error {
-	out, err := d.cmd(ctx, "ps", "-aq", "--filter", "label="+LabelRun+"="+runID)
+	return d.removeLabelled(ctx, LabelRun+"="+runID)
+}
+
+// removeLabelled removes every container that has all of labels, running or not, with its anonymous
+// volumes (a service's data).
+func (d Docker) removeLabelled(ctx context.Context, labels ...string) error {
+	args := []string{"ps", "-aq"}
+	for _, l := range labels {
+		args = append(args, "--filter", "label="+l)
+	}
+	out, err := d.cmd(ctx, args...)
 	if err != nil {
 		return err
 	}
@@ -201,7 +212,7 @@ func (d Docker) RemoveRun(ctx context.Context, runID string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err = d.cmd(ctx, append([]string{"rm", "-f"}, ids...)...)
+	_, err = d.cmd(ctx, append([]string{"rm", "-f", "-v"}, ids...)...)
 	return err
 }
 

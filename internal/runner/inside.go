@@ -182,6 +182,11 @@ type Config struct {
 	Stdout    io.Writer
 	Now       func() time.Time
 
+	// Environment is whether to look for the repository's environment file (EnvEnvironment), and
+	// environment the one the run uses, once Prepare settled it (pinEnvironment); nil for none.
+	Environment bool
+	environment *Environment
+
 	// relay is the loopback address of the gateway relay Supervise serves for the daemon's
 	// agents ("" when the container has no gateway).
 	relay string
@@ -233,7 +238,7 @@ func CloneURL(raw string) (string, string, error) {
 // git as arguments.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
-		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", GitName: getenv(EnvGitName),
+		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", GitName: getenv(EnvGitName),
 		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir)}
 	if c.SecretDir == "" {
 		c.SecretDir = SecretDir
@@ -461,7 +466,7 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 		// checkpoint, so it is kept as it is.
 		st.Head, _ = git(ctx, env, repo, "rev-parse", "HEAD")
 		st.Base = c.Base
-		return st, nil
+		return st, c.keptEnvironment()
 	}
 	c.report(Status{Phase: PhaseCloning, Repo: repo, Branch: c.Branch})
 	tmp := repo + ".clone"
@@ -478,17 +483,32 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 		base = strings.TrimPrefix(ref, "origin/")
 	}
 	st.Base = base
-	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/"+base); err != nil {
-		return st, err
-	}
-	// The commit the run starts from, for its sign-off reviews (startBaseKey).
-	start, err := git(ctx, env, tmp, "rev-parse", "--verify", "refs/remotes/origin/"+base+"^{commit}")
+	m, restoring, err := readRestore(c.IO)
 	if err != nil {
 		return st, err
 	}
-	if m, ok, err := readRestore(c.IO); err != nil {
+	from := "refs/remotes/origin/" + base
+	if fresh, err := c.pinEnvironment(ctx, cloneURL, base, restoring); err != nil {
 		return st, err
-	} else if ok {
+	} else if fresh != "" {
+		// The checkout starts from the commit its environment was read at, though the branch may have
+		// moved on since the clone.
+		if _, err := git(ctx, env, tmp, "cat-file", "-e", fresh+"^{commit}"); err != nil {
+			if _, err := git(ctx, env, tmp, "fetch", "--filter=blob:none", "origin"); err != nil {
+				return st, err
+			}
+		}
+		from = fresh
+	}
+	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, from); err != nil {
+		return st, err
+	}
+	// The commit the run starts from, for its sign-off reviews (startBaseKey).
+	start, err := git(ctx, env, tmp, "rev-parse", "--verify", from+"^{commit}")
+	if err != nil {
+		return st, err
+	}
+	if restoring {
 		c.report(Status{Phase: PhaseRestoring, Repo: repo, Branch: c.Branch, Base: base, Head: m.Head})
 		if err := restore(ctx, env, tmp, filepath.Join(c.IO, RestoreName), m); err != nil {
 			return st, fmt.Errorf("restoring checkpoint %s: %w", short(m.Head), err)
@@ -950,8 +970,10 @@ func (c *Config) paseoEnv() []string {
 			env = append(env, kv)
 		}
 	}
+	// The repository's own values first: none can take the place of what the run sets below.
+	env = checkEnvironment{Env: c.environment.forChecks().Env}.apply(env)
 	if c.relay == "" {
-		return withEnv(env, set...)
+		return c.withServiceNames(withEnv(env, set...))
 	}
 	relay := "http://" + c.relay
 	noProxy := loopbackNoProxy(envOf(c.environ(), "NO_PROXY"))
@@ -964,7 +986,7 @@ func (c *Config) paseoEnv() []string {
 	if c.PDW {
 		set = append(set, "PDW_API_URL="+relay+"/pdw", "PDW_SECRET_TOKEN="+RelayPlaceholder, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
 	}
-	return withEnv(env, set...)
+	return c.withServiceNames(withEnv(env, set...))
 }
 
 // The relay's SSH and secrets routes, as a run container's agents find them.
@@ -1141,6 +1163,9 @@ func Supervise(ctx context.Context, c *Config) error {
 			return fail(fmt.Errorf("the agents' startup instructions: %w", err))
 		}
 	}
+	if err := c.readyEnvironment(ctx, &st); err != nil {
+		return fail(err)
+	}
 	home := filepath.Join(c.Work, ".paseo")
 	var env []string
 	if c.Paseo {
@@ -1205,6 +1230,9 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		return 2
 	}
 	c.Stdout = stdout
+	if v := getenv(EnvCheckEnvironment); v != "" {
+		c.Environ = withEnv(c.environ(), EnvCheckEnvironment+"="+v)
+	}
 	switch {
 	case len(args) == 0:
 		if err := Supervise(ctx, &c); err != nil {

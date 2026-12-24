@@ -351,6 +351,10 @@ func sockMessage(w http.ResponseWriter, code int, msg string) {
 }
 
 func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.r.closed.Load() {
+		sockMessage(w, http.StatusForbidden, "the run's agent socket is closed while its environment is set up: setup and check hold no login")
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path == SelfHealthRoute && r.URL.RawQuery == "" && r.URL.RawPath == "" {
 		p.serverHealth(w, r)
 		return

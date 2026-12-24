@@ -41,6 +41,9 @@ type stubServer struct {
 	row     *phaseRow
 	reports []phaseRow
 	revoked []string
+	env     map[string]any // the run's pinned environment; nil for none
+	pins    int
+	noRoom  string
 }
 
 func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +85,27 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		answer(map[string]any{"token": "igt_test", "expires_at": time.Now().Add(time.Hour)})
+		tok := "igt_test"
+		if routes, ok := in["routes"].([]any); ok && len(routes) == 1 && routes[0] == "egress" && in["providers"] == nil {
+			tok = "igt_setup"
+		}
+		answer(map[string]any{"token": tok, "expires_at": time.Now().Add(time.Hour)})
+	case strings.HasSuffix(p, "/environment/pinned"):
+		if s.env == nil {
+			answer(map[string]any{"pinned": false})
+			return
+		}
+		answer(s.env)
+	case strings.HasSuffix(p, "/environment"):
+		if s.env == nil {
+			s.env = map[string]any{"pinned": true, "found": in["found"], "commit": in["commit"], "source": in["source"]}
+		}
+		s.pins++
+		if s.noRoom != "" {
+			answer(map[string]any{"pinned": true, "found": true, "commit": in["commit"], "source": in["source"], "no_room": s.noRoom})
+			return
+		}
+		answer(s.env)
 	case strings.HasSuffix(p, "/checkpoints/latest"):
 		refuse(http.StatusNotFound, "no checkpoint")
 	case strings.HasSuffix(p, "/revoke"):

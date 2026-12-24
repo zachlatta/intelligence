@@ -218,6 +218,9 @@ type state struct {
 	// Transcripts are what the run's removal has copied so far, for the receipts of the one run
 	// again after it failed: the agents' home may be gone by then.
 	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
+	// Environment is the repository's environment the run uses (environment.go); nil before one is
+	// settled, or for a run that looks for none.
+	Environment *PinnedEnvironment `json:"environment,omitempty"`
 	// CreatedAt is when this container generation was created on this host.
 	CreatedAt time.Time `json:"created_at,omitzero"`
 }
@@ -244,6 +247,10 @@ type run struct {
 	// removed is set by the run's removal: a start still waiting for this container stops, and
 	// leaves the removal's outcome as it is.
 	removed atomic.Bool
+	// closed has the agent socket refuse everything: the run's setup and check are running (isolate).
+	closed atomic.Bool
+	// env is the start's own view of the run's environment.
+	env envStart
 	// sessionsSent is the last agent-sessions report the server took (sessionsKey), so an
 	// unchanged one is not sent again every heartbeat.
 	sessionsSent string
@@ -267,6 +274,8 @@ type Manager struct {
 	// for when it was: a start of that generation or older that was in flight stands down.
 	asked          map[string]int
 	removedThrough map[string]int
+	// public are the service images this host client has pulled with no login (pullService).
+	public map[string]bool
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -555,7 +564,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	report := func(phase, detail, head, restored string) { reportWith(ctx, phase, detail, head, restored) }
 	report(PhaseCreating, "", "", "")
-	r := &run{st: st, dir: dir}
+	r := &run{st: st, dir: dir, env: envStart{on: spec.Repo != "" && spec.BotID == "", cpus: spec.CPUs}}
 	fail := func(err error) (CreateResult, error) {
 		lock() // no newer generation's start acts on the run while this one tears down
 		if r.removed.Load() {
@@ -590,6 +599,12 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err := m.renewGateway(ctx, r); err != nil {
 		return fail(fmt.Errorf("the gateway token: %w", err))
 	}
+	if r.env.on {
+		// The environment an earlier container of the run settled on, on this host or another.
+		if err := m.loadEnvironment(ctx, r); err != nil {
+			return fail(fmt.Errorf("the run's environment: %w", err))
+		}
+	}
 	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && spec.Repo != "" && !spec.NoRestore {
 		if err := m.fetchRestore(ctx, r, filepath.Join(ioDir, RestoreName)); err != nil {
 			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
@@ -620,6 +635,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	if spec.NoPaseo {
 		env[EnvPaseo] = "off"
+	}
+	if r.env.on {
+		env[EnvEnvironment] = "on"
 	}
 	if spec.BotID != "" {
 		env[EnvBotID], env[EnvBotTurnID], env[EnvBotDir] = spec.BotID, spec.RunID, BotWorkDir
@@ -679,7 +697,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 // waitReady waits for the runner's ready (or failed) status, reporting its phases as they come.
 func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 	ioDir := filepath.Join(r.dir, "io")
-	deadline := m.now().Add(m.cfg.ReadyTimeout)
+	limit := m.cfg.ReadyTimeout + m.startAllowance(r)
+	started := m.now()
 	last := ""
 	checks := 0
 	for {
@@ -696,7 +715,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 			last = s.Phase
 			switch s.Phase {
 			case PhaseReady:
-				return s, nil
+				return s, m.restoreLogins(ctx, r)
 			case PhaseFailed:
 				return s, fmt.Errorf("the run container failed: %s", s.Error)
 			default:
@@ -705,6 +724,23 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 					m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, s.Phase, rerr)
 				}
 			}
+			switch s.Phase {
+			case PhaseServices, PhaseSetup, PhaseCheck:
+				if err := m.environmentPhase(ctx, r, s.Phase); err != nil {
+					return s, err
+				}
+			case PhaseStarting:
+				if err := m.restoreLogins(ctx, r); err != nil {
+					return s, err
+				}
+			}
+		}
+		if r.env.on && !r.env.pinned {
+			more, err := m.pinFound(ctx, r)
+			if err != nil {
+				return s, err
+			}
+			limit += more
 		}
 		if checks++; checks%25 == 0 {
 			if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err == nil && !ok {
@@ -714,8 +750,8 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 				return s, m.exited(ctx, r.st.Container)
 			}
 		}
-		if m.now().After(deadline) {
-			return s, fmt.Errorf("the run container was not ready within %s (last phase %q)", m.cfg.ReadyTimeout, last)
+		if m.now().After(started.Add(limit)) {
+			return s, fmt.Errorf("the run container was not ready within %s (last phase %q)", limit, last)
 		}
 		select {
 		case <-ctx.Done():
@@ -1065,10 +1101,11 @@ func (m *Manager) Gate(ctx context.Context, runID, sha string, reviewed []string
 			ok = append(ok, c)
 		}
 	}
+	var vars []string
 	if len(ok) > 0 {
-		argv = append([]string{"env", GateReviewedEnv + "=" + strings.Join(ok, ",")}, argv...)
+		vars = append(vars, GateReviewedEnv+"="+strings.Join(ok, ","))
 	}
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, append(vars, r.checkEnv()...)))
 	if err != nil {
 		return GateResult{}, err
 	}
@@ -1111,7 +1148,7 @@ func (m *Manager) Verify(ctx context.Context, runID, sha, base string) (VerifyRe
 		argv = append(argv, "--base", base)
 	}
 	argv = append(argv, "--out", filepath.Join(IODir, name))
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, withVars(argv, r.checkEnv()))
 	if err != nil {
 		return VerifyResult{}, err
 	}

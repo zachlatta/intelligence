@@ -84,8 +84,8 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		byName[h.name], names[i] = h, h.name
 	}
 	// What placed, room-holding container runs booked.
-	booked, err := tx.Query(ctx, `SELECT p.host, sum(p.req_cpus), sum(p.req_mem)::bigint, sum(p.req_disk)::bigint,
-			coalesce(sum(p.req_mem) FILTER (WHERE r.status = 'starting'), 0)::bigint
+	booked, err := tx.Query(ctx, `SELECT p.host, sum(p.req_cpus), sum(p.req_mem + p.services_mem)::bigint, sum(p.req_disk)::bigint,
+			coalesce(sum(p.req_mem + p.services_mem) FILTER (WHERE r.status = 'starting'), 0)::bigint
 		FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
 		WHERE p.host = ANY($1) AND `+holdsRoom+`
 		GROUP BY p.host`, names)
@@ -186,7 +186,7 @@ func (h *host) staticReason(req Request) string {
 		}
 	}
 	switch {
-	case req.Mem > h.allocMem:
+	case req.memory() > h.allocMem:
 		return fmt.Sprintf("has %s memory to give in all", gibs(h.allocMem))
 	case req.CPUs > h.allocCPUs:
 		return fmt.Sprintf("has %s CPUs to give in all", cpus(h.allocCPUs))
@@ -208,7 +208,7 @@ func (h *host) reason(req Request) string {
 		return "is " + h.availability
 	case h.slots != nil && h.activeRuns >= *h.slots:
 		return fmt.Sprintf("has all %d run slot%s taken", *h.slots, plural(*h.slots))
-	case req.Mem > h.freeMem():
+	case req.memory() > h.freeMem():
 		return fmt.Sprintf("only has %s memory free", gibs(h.freeMem()))
 	case req.CPUs > h.freeCPUs():
 		return fmt.Sprintf("only has %s CPUs free", cpus(h.freeCPUs()))
@@ -233,7 +233,7 @@ func (h *host) reason(req Request) string {
 func (h *host) score(req Request, sticky string, w Weights) (float64, map[string]float64) {
 	fit := 0.0
 	if h.allocMem > 0 {
-		fit = float64(h.freeMem()-req.Mem) / float64(h.allocMem)
+		fit = float64(h.freeMem()-req.memory()) / float64(h.allocMem)
 	}
 	if h.ephemeral {
 		fit = 1 - fit // pack burst hosts, so the emptiest can go idle and be torn down
@@ -285,8 +285,8 @@ func (h *host) giveBack(uuids []string) {
 // book counts a run just placed on the host.
 func (h *host) book(req Request) {
 	h.bookedCPUs += req.CPUs
-	h.bookedMem += req.Mem
+	h.bookedMem += req.memory()
 	h.bookedDisk += req.Disk
-	h.startingMem += req.Mem
+	h.startingMem += req.memory()
 	h.activeRuns++
 }
