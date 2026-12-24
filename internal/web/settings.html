@@ -14,7 +14,7 @@
   .limit p { margin: .3rem 0; }
   .limit-now { font-size: 13.5px; }
   .limit-now b { font-size: 1.35rem; font-variant-numeric: tabular-nums; margin-right: .35rem; }
-  .limit-spent { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .limit-used { font-size: 13px; font-variant-numeric: tabular-nums; }
   .limit-bar { display: block; height: 6px; max-width: 20rem; margin-top: .3rem; border-radius: 3px; background: var(--bg-muted); overflow: hidden; }
   .limit-bar i { display: block; height: 100%; background: var(--accent); }
   .limit-bar.near i { background: var(--orange); }
@@ -48,33 +48,34 @@
     <div class="limits">
     {{range .Limits}}<form class="limit" data-limit="{{.Name}}" novalidate>
       <h3>{{.Title}}</h3>
-      <p class="limit-now"><b>{{usd .InForce}}</b> {{if .Saved}}your limit{{else}}the server's value{{end}}</p>
-      {{if .Spent}}<p class="limit-spent">This month: {{usd .Spent}} spent of {{usd .InForce}}<span class="limit-bar {{.SpentLevelCSS}}"><i style="width: {{.SpentPct}}%"></i></span></p>{{end}}
+      <p class="limit-now"><b>{{.InForce}}</b> {{if .Saved}}your limit{{else}}the server's value{{end}}</p>
+      {{if .Used}}<p class="limit-used">{{.Used}}<span class="limit-bar {{.UsedLevelCSS}}"><i style="width: {{.UsedPct}}%"></i></span></p>{{end}}
       <p class="meta">{{.Help}}</p>
-      <label for="limit-{{.Name}}">Your limit <span class="meta">(dollars; empty for the server's {{usd .Server}})</span></label>
+      <label for="limit-{{.Name}}">Your limit <span class="meta">({{.Unit}}; empty for the server's {{.Server}})</span></label>
       <div class="limit-entry">
-        <input id="limit-{{.Name}}" name="usd" inputmode="decimal" autocomplete="off" value="{{.Input}}" placeholder="{{printf "%.2f" .Server}}">
+        <input id="limit-{{.Name}}" name="{{.Field}}" inputmode="{{.Mode}}" autocomplete="off" value="{{.Input}}" placeholder="{{.Placeholder}}">
         <button class="btn primary" type="submit">Save</button>
-        {{if .Saved}}<button class="btn" type="button" data-act="clear">Use the server's value ({{usd .Server}})</button>{{end}}
+        {{if .Saved}}<button class="btn" type="button" data-act="clear">Use the server's value ({{.Server}})</button>{{end}}
       </div>
       <div class="limit-confirm" role="alert" hidden>
         <p data-confirm-text></p>
         <div class="form-actions"><button class="btn danger" type="button" data-act="confirm">Yes, raise it</button>
-          <button class="btn" type="button" data-act="cancel">Keep {{usd .InForce}}</button></div>
+          <button class="btn" type="button" data-act="cancel">Keep {{.InForce}}</button></div>
       </div>
       <p class="progress" role="status"></p>
     </form>
     {{end}}</div>
     <ul class="limit-facts">
       <li>A change applies at once, to the next devbox proposed, approved or ordered.</li>
-      <li>Lowering a limit never stops a devbox that is already running: it keeps the limit it was ordered with. Below what this month has already cost, it only stops new ones.</li>
+      <li>Lowering a limit never stops a devbox that is already running: it keeps the limit it was ordered with. Below what this month has already cost, or how many run now, it only stops new ones.</li>
+      <li>Raising the max devboxes orders none by itself: each is still proposed and approved as before.</li>
       <li>Raising the monthly limit starts its 50%, 80% and 100% alerts again for the new amount.</li>
     </ul>
     <h3 id="limit-changes">Changes</h3>
     {{if .Changes}}<ul class="limit-changes">{{range .Changes}}
       <li><b>{{.Limit}}</b>: {{.Was}} → {{.Now}} <span class="meta">by {{.By}}, {{at .At "minute"}}</span></li>{{end}}
     </ul>{{else}}<p class="meta">No changes yet.</p>{{end}}
-  {{else}}<p class="meta">This server has no devboxes, so there is no spend to limit.</p>{{end}}
+  {{else}}<p class="meta">This server has no devboxes, so there is nothing to limit.</p>{{end}}
   </div>
 </section>
 

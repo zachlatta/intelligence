@@ -152,6 +152,8 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "SaveDevboxSpendLimitRequest", goType: reflect.TypeFor[saveDevboxSpendLimitRequest]()},
 	{tsName: "DevboxSpendLimits", goType: reflect.TypeFor[devbox.SpendLimits]()},
 	{tsName: "DevboxLargeRaise", goType: reflect.TypeFor[devboxLargeRaise]()},
+	{tsName: "SaveDevboxMaxActiveRequest", goType: reflect.TypeFor[saveDevboxMaxActiveRequest]()},
+	{tsName: "DevboxLargeActiveRaise", goType: reflect.TypeFor[devboxLargeActiveRaise]()},
 	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},
 	{tsName: "ApproveDevboxProposalResponse", goType: reflect.TypeFor[approveDevboxProposalResponse]()},
 	{tsName: "AllowDevboxWorkRequest", goType: reflect.TypeFor[allowDevboxWorkRequest]()},

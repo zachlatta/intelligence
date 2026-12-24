@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-max-at-once",
+    "released": "2026-12-24",
+    "title": "Choose how many devboxes may run at once",
+    "summary": "Settings (/settings, in the page menu) has a third devbox limit: Max devboxes at once, with how many are active now beside it. A change applies from the next check, a large raise asks once more, and an empty field goes back to the server's value. Raising it orders nothing by itself, and your monthly limit and limit per devbox still hold. Lowering it never stops a devbox that is running. Changes to all three limits are in one list below them.",
+    "media": "devbox-max-at-once.png",
+    "mediaAlt": "The Devboxes section of Settings on a local instance with throwaway data: a monthly limit, a limit per devbox, and Max devboxes at once set to 3 with 1 of 3 active now, what lowering a limit does, and a list of earlier changes to all three."
+  },
+  {
     "id": "bots-learn-in-the-background",
     "released": "2026-12-24",
     "title": "Bots learn from use by themselves",

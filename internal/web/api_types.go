@@ -151,6 +151,22 @@ type devboxLargeRaise struct {
 	ToUSD         float64 `json:"toUsd"`
 }
 
+// saveDevboxMaxActiveRequest is PUT /api/devbox/max-active: count is required, and null brings the
+// server's value back. confirm answers a 409 with confirmNeeded.
+type saveDevboxMaxActiveRequest struct {
+	Count   json.RawMessage `json:"count" tstype:"number | null"`
+	Confirm bool            `json:"confirm,omitempty"`
+}
+
+// devboxLargeActiveRaise is the 409 to many more devboxes at once that no one confirmed: nothing
+// was saved.
+type devboxLargeActiveRaise struct {
+	Error         string `json:"error"`
+	ConfirmNeeded bool   `json:"confirmNeeded"`
+	From          int    `json:"from"`
+	To            int    `json:"to"`
+}
+
 type proposeDevboxRequest struct {
 	Repos []devbox.RepoSpec `json:"repos,omitempty"`
 	// Quote is the specs and price ceiling for this proposal; each unset field takes the account's

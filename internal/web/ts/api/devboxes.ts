@@ -12,6 +12,7 @@ import type {
   DevboxSpendLimits,
   ProposeDevboxRequest,
   ProposeDevboxResponse,
+  SaveDevboxMaxActiveRequest,
   SaveDevboxSpendLimitRequest,
   VerifyDevboxResponse,
 } from "./types.gen";
@@ -71,6 +72,11 @@ export function saveDevboxSpendLimit(limit: string, req: SaveDevboxSpendLimitReq
     req,
     OPTS,
   );
+}
+
+/** Saves how many of the account's devboxes may be active at once; null brings the server's value back. */
+export function saveDevboxMaxActive(req: SaveDevboxMaxActiveRequest): Promise<DevboxSpendLimits> {
+  return fetchJSON<DevboxSpendLimits, SaveDevboxMaxActiveRequest>("PUT", "/api/devbox/max-active", req, OPTS);
 }
 
 /** Approves a pending burst devbox proposal: the box is recorded and provisions on the server. */

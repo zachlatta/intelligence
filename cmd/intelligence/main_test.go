@@ -692,7 +692,7 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if _, ok := c.DevboxReconciler.Providers["hetzner_auction"]; !ok {
 		t.Fatalf("missing hetzner_auction provider: %+v", c.DevboxReconciler.Providers)
 	}
-	if c.DevboxDetector.MaxActiveBoxes != 1 || c.DevboxDetector.QueueMinRuns != 2 ||
+	if c.DevboxReconciler.MaxActiveBoxes != 1 || c.DevboxDetector.QueueMinRuns != 2 ||
 		c.DevboxDetector.QueueShortWait != 5*time.Minute || c.DevboxDetector.QueueLongWait != 10*time.Minute ||
 		c.DevboxDetector.DenyCooldown != 30*time.Minute {
 		t.Errorf("unexpected detector defaults: %+v", c.DevboxDetector)
@@ -719,7 +719,7 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("override devbox serverConfig: %v", err)
 	}
-	if c.DevboxDetector.MaxActiveBoxes != 2 || c.DevboxDetector.QueueMinRuns != 3 ||
+	if c.DevboxReconciler.MaxActiveBoxes != 2 || c.DevboxDetector.QueueMinRuns != 3 ||
 		c.DevboxDetector.QueueShortWait != 4*time.Minute || c.DevboxDetector.QueueLongWait != 12*time.Minute ||
 		c.DevboxDetector.DenyCooldown != 45*time.Minute || len(c.DevboxDetector.PrimaryHosts) != 2 {
 		t.Errorf("detector overrides not applied: %+v", c.DevboxDetector)

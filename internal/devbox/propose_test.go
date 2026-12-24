@@ -77,7 +77,7 @@ func TestProposeByHandSkipsOnlyTheQueueThreshold(t *testing.T) {
 	}
 
 	// The monthly budget.
-	det.MaxActiveBoxes = 2
+	rec.MaxActiveBoxes = 2
 	f.exec(`UPDATE devbox_instances SET accrued_usd = 50.0 WHERE host_name = 'devbox-active-1'`)
 	if _, err := det.Propose(context.Background(), f.accountID, "zach"); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
 		t.Fatalf("Propose at the budget ceiling = %v, want ErrMonthlyBudgetExceeded", err)

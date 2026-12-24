@@ -118,6 +118,7 @@ type Reconciler struct {
 	AlertAccountID   int64         // fallback account for Web Push alerts on orphans with no DB row
 	MonthlyBudgetUSD float64       // for accounts that saved none (SpendLimits); default DefaultMonthlyBudgetUSD ($50.00)
 	BoxSpendCapUSD   float64       // likewise; default DefaultBoxSpendCapUSD ($2.50)
+	MaxActiveBoxes   int           // likewise; default DefaultMaxActiveBoxes (1)
 	IdleTimeout      time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime     time.Duration // default DefaultHardLifetime (8 h)
 	// WipeTimeout is the wipe budget: after it (or at the hard cap) a teardown records

@@ -17,6 +17,7 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/deny", a.write(a.devboxProposalDeny))
 	mux.HandleFunc("POST /api/devbox/quote-defaults", a.write(a.devboxQuoteDefaultsSave))
 	mux.HandleFunc("PUT /api/devbox/spend-limits/{limit}", a.browserWrite(a.devboxSpendLimitSave))
+	mux.HandleFunc("PUT /api/devbox/max-active", a.browserWrite(a.devboxMaxActiveSave))
 	mux.HandleFunc("POST /api/devbox/allowed-work", a.write(a.devboxAllowWork))
 	mux.HandleFunc("DELETE /api/devbox/allowed-work/{workflow}/{owner}/{name}", a.write(a.devboxDisallowWork))
 	mux.HandleFunc("GET /api/devboxes", a.read(a.devboxesGet))

@@ -504,10 +504,12 @@ The hierarchy is hosts > workspaces > agents:
   the last log lines from its disk, scrubbed, in its history. The same trigger announces each state
   change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
-- `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd` and `box_usd`, NULL
-  for the server's value), `devbox_spend_limit_changes` (its history: old and new value, who, when)
-  and `devbox_spend_limit_server` (the server's own values, which the reconciler writes when they
-  change). The view `devbox_spend_limit_status` has the limits in force and this month's spend.
+- `devbox_spend_limits` (what an account's owner saved in Settings: `monthly_usd`, `box_usd` and
+  `max_active`, NULL for the server's value) and `devbox_spend_limit_server` (the server's own values,
+  which the reconciler writes when they change). The view `devbox_spend_limit_status` has the limits in
+  force, this month's spend and how many devboxes are active (`active_now`); the view
+  `devbox_spend_limit_history` has every change (`unit` `usd` or `count`, old and new value, who, when),
+  from `devbox_spend_limit_changes` for the two in dollars and `audit_events` for `max_active`.
   Settings, below.
 - `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
   need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
@@ -7497,22 +7499,26 @@ what's new and Dismiss.
 
 Settings (`/settings`, in the page menu, and linked from the budget line of `/hosts`' Devboxes) holds
 an account's own choices over the server's. It links PDW settings (`/settings/pdw`) and has the
-account's two burst devbox spend limits, with this month's spend and the latest changes:
+account's three burst devbox limits, with this month's spend, how many are active and the latest changes:
 
 - **Monthly limit**: at it, no new devbox is proposed, approved or ordered until the next UTC month.
   Unset, `DEVBOXES_MONTHLY_BUDGET_USD` applies (default $50).
 - **Limit per devbox**: what a box may cost before it is torn down. Unset, `DEVBOXES_BOX_SPEND_CAP_USD`
   applies (default $2.50), and only as the default: a proposal with a higher price ceiling gets a cap
   that covers it. A saved limit is a ceiling nothing goes over. The monthly limit bounds a box too.
+- **Max devboxes at once**: with that many active (being set up, ready or draining), no new one is
+  proposed or approved. Unset, `DEVBOXES_MAX_ACTIVE_BOXES` applies (default 1). Raising it orders
+  nothing by itself and gets no box past the two limits above.
 
 Every check reads the limits again (`devbox.Reconciler.SpendLimits`), so a change applies at once, on
 every server instance, to the next proposal, approval, order and alert; a proposal made before it is
 approved under the new limits. A box keeps the cap it was ordered with (`devbox_instances.spend_cap_usd`),
-so lowering a limit, even below what is spent, stops new boxes and never a running one. Raising the
+so lowering a limit, even below what is spent or how many run, stops new boxes and never a running one. Raising the
 monthly limit re-arms its 50%, 80% and 100% alerts for the new amount.
 
 An amount is whole cents from $0.01 to $1,000,000. A raise to five times the limit in force or more,
-or by $500 or more, asks once more: the route answers 409 until it is sent again with `confirm`.
+or by $500 or more, asks once more: the route answers 409 until it is sent again with `confirm`. A
+count is a whole number from 1 to 50, and a raise to five times as many, or by five or more, asks too.
 
 Only the owner can change a limit, in a browser. `browserWrite` (`internal/web/auth.go`) needs the
 session cookie and a request the browser says came from this site, and refuses any with an
@@ -8216,6 +8222,10 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   `serverMonthlyUsd` and the same for `box`); 400 for an amount that is not whole cents above 0; 409
   `{"error", "confirmNeeded": true, "fromUsd", "toUsd"}` for a large raise sent without `confirm`;
   503 on a server without devboxes.
+- `PUT /api/devbox/max-active` `{"count": 3, "confirm"?: true}`: saves how many of the account's
+  devboxes may be active at once, 1 to 50; `"count": null` brings the server's value back. The same
+  caller, answer (`maxActive`, `savedMaxActive`, `serverMaxActive`) and errors as the spend limits
+  above, with `{"error", "confirmNeeded": true, "from", "to"}` for a large raise.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
   another account's, 409 once decided or expired). Approving first checks the listing or an equivalent

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
-import { mountLimit, parseUSD } from "./lib/spendlimits.ts";
+import { mountLimit, parseCount, parseUSD } from "./lib/spendlimits.ts";
 
 const FORM = `<body><form data-limit="monthly">
   <input name="usd" value="10.00"><button type="submit">Save</button>
@@ -111,5 +111,47 @@ describe("spend limits in Settings", () => {
     expect(el(".progress").textContent).toContain("change this from a page of this site");
     expect(el<HTMLButtonElement>("button[type=submit]").disabled).toBe(false);
     expect(saved).toBe(0);
+  });
+});
+
+describe("max devboxes at once in Settings", () => {
+  beforeEach(() => {
+    form.outerHTML = form.outerHTML.replace('data-limit="monthly"', 'data-limit="active"').replace('name="usd" value="10.00"', 'name="count" value="1"');
+    form = document.querySelector("form") as HTMLFormElement;
+    mountLimit(form, () => void saved++);
+  });
+
+  test("reads a whole number strictly", () => {
+    expect(parseCount(" 3 ")).toBe(3);
+    expect(parseCount("")).toBeNull();
+    for (const bad of ["0", "-1", "1.5", "2.0", "1e1", "three", "$3", "1,000", "NaN"]) {
+      expect(typeof parseCount(bad)).toBe("string");
+    }
+  });
+
+  test("saves a count, or none for the server's", async () => {
+    await save("3");
+    await click("clear");
+    expect(sent).toEqual([
+      { method: "PUT", url: "/api/devbox/max-active", body: { count: 3 } },
+      { method: "PUT", url: "/api/devbox/max-active", body: { count: null } },
+    ]);
+    expect(saved).toBe(2);
+  });
+
+  test("a bad count says so and sends nothing", async () => {
+    await save("2.5");
+    expect(sent).toEqual([]);
+    expect(el(".progress").textContent).toContain("whole number");
+  });
+
+  test("a large raise asks once more in devboxes, not dollars", async () => {
+    answers = [{ status: 409, body: { error: "confirm", confirmNeeded: true, from: 1, to: 10 } }];
+    await save("10");
+    expect(saved).toBe(0);
+    expect(el("[data-confirm-text]").textContent).toContain("from 1 to 10 devboxes at once");
+    await click("confirm");
+    expect(sent.at(-1)?.body).toEqual({ count: 10, confirm: true });
+    expect(saved).toBe(1);
   });
 });

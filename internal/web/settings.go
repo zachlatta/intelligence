@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,8 +17,9 @@ import (
 )
 
 // Settings (/settings) is the account's own choices over the server's: its burst devbox spend
-// limits, with this month's spend and who changed what, and a link to PDW settings. settings.js
-// saves a limit through PUT /api/devbox/spend-limits/{limit}, which only the owner's browser may.
+// limits and how many devboxes may be active at once, with this month's spend, how many are active
+// and who changed what, and a link to PDW settings. settings.js saves one through
+// PUT /api/devbox/spend-limits/{limit} or PUT /api/devbox/max-active, which only the owner's browser may.
 
 //go:embed settings.html
 var settingsHTML string
@@ -38,43 +40,52 @@ func (a *app) settingsRoutes(mux *http.ServeMux) {
 
 func usdText(v float64) string { return fmt.Sprintf("$%.2f", v) }
 
-// limitForm is one spend limit as the page shows it.
+// limitForm is one devbox limit as the page shows it, its values written out in its own unit.
 type limitForm struct {
-	Name          string // devbox.LimitName, in the route
-	Title, Help   string
-	InForce       float64
-	Saved         *float64
-	Server        float64
-	Spent         *float64 // this month's spend, beside the monthly limit
-	SpentPct      int      // of InForce, at most 100
-	SpentLevelCSS string
+	Name         string // devbox.LimitName, in the route, or active
+	Title, Help  string
+	Field, Mode  string // the input's name (the request's field) and inputmode
+	Unit         string // what to type
+	InForce      string
+	Saved        bool
+	Server       string
+	Input        string // the saved limit as the field holds it: empty when the server's applies
+	Placeholder  string
+	Used         string // how much of it is used now, if the page says so
+	UsedPct      int    // at most 100
+	UsedLevelCSS string
 }
 
-// Input is the saved limit as the form's field holds it: empty when the server's applies.
-func (f limitForm) Input() string {
-	if f.Saved == nil {
-		return ""
+func usdForm(name devbox.LimitName, title, help string, inForce float64, saved *float64, server float64) limitForm {
+	f := limitForm{Name: string(name), Title: title, Help: help, Field: "usd", Mode: "decimal", Unit: "dollars",
+		InForce: usdText(inForce), Saved: saved != nil, Server: usdText(server), Placeholder: fmt.Sprintf("%.2f", server)}
+	if saved != nil {
+		f.Input = fmt.Sprintf("%.2f", *saved)
 	}
-	return fmt.Sprintf("%.2f", *f.Saved)
+	return f
 }
 
 type limitChange struct {
-	Limit    string
-	Old, New *float64
-	Server   float64
-	By       string
-	At       time.Time
+	Limit, Unit string
+	Old, New    *float64
+	Server      float64
+	By          string
+	At          time.Time
 }
 
 // Was and Now are the limits in force before and after the change.
-func (c limitChange) Was() string { return changedLimit(c.Old, c.Server) }
-func (c limitChange) Now() string { return changedLimit(c.New, c.Server) }
+func (c limitChange) Was() string { return c.text(c.Old) }
+func (c limitChange) Now() string { return c.text(c.New) }
 
-func changedLimit(saved *float64, server float64) string {
-	if saved == nil {
-		return usdText(server) + " (the server's)"
+func (c limitChange) text(saved *float64) string {
+	show := usdText
+	if c.Unit == "count" {
+		show = func(v float64) string { return strconv.Itoa(int(v)) }
 	}
-	return usdText(*saved)
+	if saved == nil {
+		return show(c.Server) + " (the server's)"
+	}
+	return show(*saved)
 }
 
 func (a *app) settingsPage(v viewer) http.HandlerFunc {
@@ -86,12 +97,16 @@ func (a *app) settingsPage(v viewer) http.HandlerFunc {
 			Changes             []limitChange
 		}{Configured: a.devboxRec != nil}
 		if a.devboxRec != nil {
+			var active int
 			limits, err := a.devboxRec.SpendLimits(r.Context(), v.acct.ID)
 			if err == nil {
 				data.Spent, err = a.devboxRec.MonthlySpend(r.Context(), v.acct.ID, a.cfg.Now())
 			}
 			if err == nil {
-				data.Changes, err = spendLimitChanges(r, v)
+				active, err = a.devboxRec.ActiveBoxes(r.Context(), v.acct.ID)
+			}
+			if err == nil {
+				data.Changes, err = devboxLimitChanges(r, v)
 			}
 			if err != nil {
 				log.Printf("settings page: %v", err)
@@ -109,13 +124,21 @@ func (a *app) settingsPage(v viewer) http.HandlerFunc {
 			if limits.SavedBoxUSD == nil {
 				boxHelp = "What one devbox may cost before it is torn down. Asking for a dearer devbox in Hosts goes over the server's value, never over a limit you save."
 			}
-			data.Limits = []limitForm{
-				{Name: string(devbox.LimitMonthly), Title: "Monthly limit", Help: "What all your devboxes may cost in a calendar month (UTC).",
-					InForce: limits.MonthlyUSD, Saved: limits.SavedMonthlyUSD, Server: limits.ServerMonthlyUSD,
-					Spent: &data.Spent, SpentPct: int(min(100*data.Spent/limits.MonthlyUSD, 100)), SpentLevelCSS: level},
-				{Name: string(devbox.LimitBox), Title: "Limit per devbox", Help: boxHelp,
-					InForce: limits.BoxUSD, Saved: limits.SavedBoxUSD, Server: limits.ServerBoxUSD},
+			monthly := usdForm(devbox.LimitMonthly, "Monthly limit", "What all your devboxes may cost in a calendar month (UTC).",
+				limits.MonthlyUSD, limits.SavedMonthlyUSD, limits.ServerMonthlyUSD)
+			monthly.Used, monthly.UsedPct, monthly.UsedLevelCSS = fmt.Sprintf("This month: %s spent of %s", usdText(data.Spent), usdText(limits.MonthlyUSD)),
+				int(min(100*data.Spent/limits.MonthlyUSD, 100)), level
+			box := usdForm(devbox.LimitBox, "Limit per devbox", boxHelp, limits.BoxUSD, limits.SavedBoxUSD, limits.ServerBoxUSD)
+			server := strconv.Itoa(limits.ServerMaxActive)
+			atOnce := limitForm{Name: "active", Title: "Max devboxes at once", Help: "How many devboxes may run at the same time, those being set up included. However many this allows, none starts once the monthly limit is reached, and each keeps to the limit per devbox.",
+				Field: "count", Mode: "numeric", Unit: fmt.Sprintf("a whole number, 1 to %d", devbox.MaxMaxActive),
+				InForce: strconv.Itoa(limits.MaxActive), Saved: limits.SavedMaxActive != nil, Server: server, Placeholder: server}
+			if limits.SavedMaxActive != nil {
+				atOnce.Input = strconv.Itoa(*limits.SavedMaxActive)
 			}
+			// All of them in use is no warning, unlike money spent.
+			atOnce.Used, atOnce.UsedPct, atOnce.UsedLevelCSS = fmt.Sprintf("Now: %d of %d", active, limits.MaxActive), min(100*active/limits.MaxActive, 100), "ok"
+			data.Limits = []limitForm{monthly, box, atOnce}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		// No other page may frame this one and trick a click on Save.
@@ -127,17 +150,17 @@ func (a *app) settingsPage(v viewer) http.HandlerFunc {
 	}
 }
 
-// spendLimitChanges is the account's 20 newest spend limit changes, newest first.
-func spendLimitChanges(r *http.Request, v viewer) ([]limitChange, error) {
-	rows, err := v.pool.Query(r.Context(), `SELECT CASE limit_name WHEN 'monthly' THEN 'Monthly limit' ELSE 'Limit per devbox' END,
-			old_usd, new_usd, server_usd, changed_by, changed_at
-		FROM devbox_spend_limit_changes ORDER BY id DESC LIMIT 20`)
+// devboxLimitChanges is the account's 20 newest changes of a devbox limit, newest first.
+func devboxLimitChanges(r *http.Request, v viewer) ([]limitChange, error) {
+	rows, err := v.pool.Query(r.Context(), `SELECT CASE limit_name WHEN 'monthly' THEN 'Monthly limit' WHEN 'active' THEN 'Max devboxes at once' ELSE 'Limit per devbox' END,
+			unit, old_value, new_value, server_value, changed_by, changed_at
+		FROM devbox_spend_limit_history ORDER BY changed_at DESC LIMIT 20`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (limitChange, error) {
 		var c limitChange
-		return c, row.Scan(&c.Limit, &c.Old, &c.New, &c.Server, &c.By, &c.At)
+		return c, row.Scan(&c.Limit, &c.Unit, &c.Old, &c.New, &c.Server, &c.By, &c.At)
 	})
 }
 
@@ -163,6 +186,37 @@ func (a *app) devboxSpendLimitSave(v viewer) http.HandlerFunc {
 		limits, err := a.devboxRec.SaveSpendLimit(r.Context(), v.acct.ID, v.acct.Username, devbox.LimitName(r.PathValue("limit")), usd, req.Confirm)
 		if raise := (*devbox.LargeRaiseError)(nil); errors.As(err, &raise) {
 			writeJSONStatus(w, http.StatusConflict, devboxLargeRaise{Error: raise.Error(), ConfirmNeeded: true, FromUSD: raise.FromUSD, ToUSD: raise.ToUSD})
+			return
+		}
+		if err != nil {
+			devboxHTTPError(w, err)
+			return
+		}
+		writeJSON(w, limits)
+	}
+}
+
+// devboxMaxActiveSave is PUT /api/devbox/max-active {"count": 3 or null, "confirm"?}: it saves how
+// many devboxes may be active at once, as devboxSpendLimitSave does a limit in dollars.
+func (a *app) devboxMaxActiveSave(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.devboxRec == nil {
+			http.Error(w, "devbox autoscaling is not configured on this server", http.StatusServiceUnavailable)
+			return
+		}
+		var req saveDevboxMaxActiveRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		// A missing count must not clear it: only an explicit null does.
+		var count *int
+		if len(req.Count) == 0 || json.Unmarshal(req.Count, &count) != nil {
+			http.Error(w, `send "count" as a whole number of devboxes, or null for the server's value`, http.StatusBadRequest)
+			return
+		}
+		limits, err := a.devboxRec.SaveMaxActive(r.Context(), v.acct.ID, v.acct.Username, count, req.Confirm)
+		if raise := (*devbox.LargeActiveRaiseError)(nil); errors.As(err, &raise) {
+			writeJSONStatus(w, http.StatusConflict, devboxLargeActiveRaise{Error: raise.Error(), ConfirmNeeded: true, From: raise.From, To: raise.To})
 			return
 		}
 		if err != nil {

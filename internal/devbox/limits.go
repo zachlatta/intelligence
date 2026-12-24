@@ -40,8 +40,8 @@ func (e *LargeRaiseError) Error() string {
 	return fmt.Sprintf("this raises the limit from $%.2f to $%.2f: confirm it to save", e.FromUSD, e.ToUSD)
 }
 
-// SpendLimits are an account's devbox spend limits: MonthlyUSD and BoxUSD are in force, each the
-// one its owner saved (devbox_spend_limits) or else the server's.
+// SpendLimits are an account's devbox limits: MonthlyUSD, BoxUSD and MaxActive (boxes at once) are in
+// force, each the one its owner saved (devbox_spend_limits) or else the server's.
 type SpendLimits struct {
 	MonthlyUSD       float64  `json:"monthlyUsd"`
 	BoxUSD           float64  `json:"boxUsd"`
@@ -49,6 +49,9 @@ type SpendLimits struct {
 	SavedBoxUSD      *float64 `json:"savedBoxUsd"`
 	ServerMonthlyUSD float64  `json:"serverMonthlyUsd"`
 	ServerBoxUSD     float64  `json:"serverBoxUsd"`
+	MaxActive        int      `json:"maxActive"`
+	SavedMaxActive   *int     `json:"savedMaxActive"`
+	ServerMaxActive  int      `json:"serverMaxActive"`
 }
 
 // maxCap is the most one box may be given. A saved limit per box is a ceiling. The server's is only
@@ -83,17 +86,19 @@ func (r *Reconciler) SpendLimits(ctx context.Context, accountID int64) (SpendLim
 }
 
 func (r *Reconciler) spendLimits(ctx context.Context, q queryRunner, accountID int64) (SpendLimits, error) {
-	l := SpendLimits{ServerMonthlyUSD: orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), ServerBoxUSD: orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD)}
-	err := q.QueryRow(ctx, `SELECT monthly_usd, box_usd FROM devbox_spend_limits WHERE account_id = $1`, accountID).
-		Scan(&l.SavedMonthlyUSD, &l.SavedBoxUSD)
+	l := SpendLimits{ServerMonthlyUSD: orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), ServerBoxUSD: orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD),
+		ServerMaxActive: orDefault(r.MaxActiveBoxes, DefaultMaxActiveBoxes)}
+	err := q.QueryRow(ctx, `SELECT monthly_usd, box_usd, max_active FROM devbox_spend_limits WHERE account_id = $1`, accountID).
+		Scan(&l.SavedMonthlyUSD, &l.SavedBoxUSD, &l.SavedMaxActive)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return SpendLimits{}, err
 	}
 	l.MonthlyUSD, l.BoxUSD = orServer(l.SavedMonthlyUSD, l.ServerMonthlyUSD), orServer(l.SavedBoxUSD, l.ServerBoxUSD)
+	l.MaxActive = orServer(l.SavedMaxActive, l.ServerMaxActive)
 	return l, nil
 }
 
-func orServer(saved *float64, server float64) float64 {
+func orServer[T int | float64](saved *T, server T) T {
 	if saved != nil {
 		return *saved
 	}
@@ -171,9 +176,9 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 // publishServerLimitsTx writes the server's own limits where SQL can read them
 // (devbox_spend_limit_server), when they differ from what is there.
 func (r *Reconciler) publishServerLimitsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_server AS s (monthly_usd, box_usd, updated_at) VALUES ($1, $2, $3)
-		ON CONFLICT (only_row) DO UPDATE SET monthly_usd = $1, box_usd = $2, updated_at = $3
-		WHERE (s.monthly_usd, s.box_usd) IS DISTINCT FROM ($1, $2)`,
-		orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD), now)
+	_, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_server AS s (monthly_usd, box_usd, updated_at, max_active) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (only_row) DO UPDATE SET monthly_usd = $1, box_usd = $2, updated_at = $3, max_active = $4
+		WHERE (s.monthly_usd, s.box_usd, s.max_active) IS DISTINCT FROM ($1, $2, $4)`,
+		orDefault(r.MonthlyBudgetUSD, DefaultMonthlyBudgetUSD), orDefault(r.BoxSpendCapUSD, DefaultBoxSpendCapUSD), now, orDefault(r.MaxActiveBoxes, DefaultMaxActiveBoxes))
 	return err
 }

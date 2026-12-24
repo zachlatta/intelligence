@@ -160,7 +160,7 @@ func TestDetectorRespectsMaxActiveBoxesAndBudget(t *testing.T) {
 	}
 
 	// Raising MaxActiveBoxes=2 allows proposing a second box.
-	det.MaxActiveBoxes = 2
+	rec.MaxActiveBoxes = 2
 	props, err = det.Detect(context.Background())
 	if err != nil {
 		t.Fatalf("Detect with MaxActiveBoxes=2: %v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1298,6 +1299,39 @@ func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {
 	}
 	if left != 1 || refused != 3 {
 		t.Errorf("%d sessions left and %d refusals recorded, want bob's 1 and 3", left, refused)
+	}
+}
+
+// How many devboxes may be active at once is changed with who, from which session, device and
+// address in audit_log, said in plain words on /audit.
+func TestAuditDevboxMaxActive(t *testing.T) {
+	t.Parallel()
+	h, _, _ := settingsServer(t)
+	header := maps.Clone(sameOriginFetch)
+	header["X-Forwarded-For"] = "203.0.113.77"
+	header["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	for _, tc := range []struct {
+		body string
+		want int
+	}{{`{"count":3}`, http.StatusOK}, {`{"count":null}`, http.StatusOK}, {`{"count":40}`, http.StatusConflict}} {
+		if r := call(t, h, http.MethodPut, maxActivePath, tc.body, header); r.Code != tc.want {
+			t.Fatalf("PUT %s = %d %s, want %d", tc.body, r.Code, r.Body, tc.want)
+		}
+	}
+	code, sr := sqlPost(t, h, q(`SELECT source, actor_kind, actor_id, action, object_id, result, session_id IS NOT NULL, device, client_addr, summary->'after'->'in_force_count'
+		FROM audit_log WHERE object_id IN ('devbox_max_active', 'PUT /api/devbox/max-active') ORDER BY created_at`))
+	b, _ := json.Marshal(sr.Rows)
+	want := `[["audit_events","browser","someone","spending_limit.update","devbox_max_active","done",true,"Chrome on Mac","203.0.113.77",3],` +
+		`["audit_events","browser","someone","spending_limit.clear","devbox_max_active","done",true,"Chrome on Mac","203.0.113.77",1],` +
+		`["audit_events","browser","someone","request.refused","PUT /api/devbox/max-active","refused",true,"Chrome on Mac","203.0.113.77",null]]`
+	if code != http.StatusOK || string(b) != want {
+		t.Errorf("audit_log = %d %s, want %s", code, b, want)
+	}
+	page := strings.Join(strings.Fields(get(t, h, "/audit", nil).Body.String()), " ")
+	for _, want := range []string{"changed the limit of devboxes at once from 1 to 3", "reset the limit of devboxes at once from 3 to the server&#39;s value (1)"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("/audit lacks %q", want)
+		}
 	}
 }
 

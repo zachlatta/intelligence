@@ -32,7 +32,7 @@ const (
 	DefaultQueueShortWait = 5 * time.Minute
 	// DefaultQueueLongWait is the wait threshold when at least 1 run is queued (10 min).
 	DefaultQueueLongWait = 10 * time.Minute
-	// DefaultMaxActiveBoxes caps concurrent active burst boxes per account to start.
+	// DefaultMaxActiveBoxes caps concurrent active burst boxes for accounts that saved no count.
 	DefaultMaxActiveBoxes = 1
 	// DefaultProposalTTL is how long a quoted auction proposal stays valid before expiring.
 	DefaultProposalTTL = 30 * time.Minute
@@ -118,7 +118,6 @@ type Detector struct {
 	QueueMinRuns   int           // default DefaultQueueMinRuns (2)
 	QueueShortWait time.Duration // default DefaultQueueShortWait (5 min)
 	QueueLongWait  time.Duration // default DefaultQueueLongWait (10 min)
-	MaxActiveBoxes int           // default DefaultMaxActiveBoxes (1)
 	ProposalTTL    time.Duration // default DefaultProposalTTL (30 min)
 	DenyCooldown   time.Duration // default DefaultDenyCooldown (30 min)
 	MinRAMGiB      int           // default DefaultMinRAMGiB (64)
@@ -177,13 +176,6 @@ func (d *Detector) queueLongWait() time.Duration {
 		return d.QueueLongWait
 	}
 	return DefaultQueueLongWait
-}
-
-func (d *Detector) maxActiveBoxes() int {
-	if d.MaxActiveBoxes > 0 {
-		return d.MaxActiveBoxes
-	}
-	return DefaultMaxActiveBoxes
 }
 
 func (d *Detector) proposalTTL() time.Duration {
@@ -722,15 +714,13 @@ type queryRunner interface {
 // (ErrMaxActiveBoxes), no unexpired pending proposal (ErrProposalPending) and monthly budget
 // headroom (ErrMonthlyBudgetExceeded).
 func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int64, now time.Time) error {
-	// 1. Active box cap (provisioning, bootstrapping, ready, draining).
-	var activeBoxes int
-	if err := q.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
-		WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')`,
-		accountID).Scan(&activeBoxes); err != nil {
+	// 1. Active box cap.
+	limits, err := d.spendLimits(ctx, q, accountID)
+	if err != nil {
 		return err
 	}
-	if activeBoxes >= d.maxActiveBoxes() {
-		return ErrMaxActiveBoxes
+	if err := limits.checkActive(ctx, q, accountID); err != nil {
+		return err
 	}
 
 	// 2. No pending unexpired proposal already open for this account.
@@ -751,10 +741,6 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 	if err := q.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0) FROM devbox_instances
 		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`,
 		accountID, monthStart, monthEnd).Scan(&spent); err != nil {
-		return err
-	}
-	limits, err := d.spendLimits(ctx, q, accountID)
-	if err != nil {
 		return err
 	}
 	return limits.checkMonth(spent)
@@ -993,14 +979,8 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 			return fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
 		}
 
-		var activeBoxes int
-		if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
-			WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')`,
-			accountID).Scan(&activeBoxes); err != nil {
+		if err := limits.checkActive(ctx, tx, accountID); err != nil {
 			return err
-		}
-		if activeBoxes >= d.maxActiveBoxes() {
-			return ErrMaxActiveBoxes
 		}
 
 		monthStart := utcMonthStart(now)

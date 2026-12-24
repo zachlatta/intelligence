@@ -1027,6 +1027,9 @@ export interface DevboxSpendLimits {
   savedBoxUsd?: number | null;
   serverMonthlyUsd: number;
   serverBoxUsd: number;
+  maxActive: number;
+  savedMaxActive?: number | null;
+  serverMaxActive: number;
 }
 
 export interface DevboxLargeRaise {
@@ -1034,6 +1037,18 @@ export interface DevboxLargeRaise {
   confirmNeeded: boolean;
   fromUsd: number;
   toUsd: number;
+}
+
+export interface SaveDevboxMaxActiveRequest {
+  count: number | null;
+  confirm?: boolean;
+}
+
+export interface DevboxLargeActiveRaise {
+  error: string;
+  confirmNeeded: boolean;
+  from: number;
+  to: number;
 }
 
 export interface ApproveDevboxProposalRequest {

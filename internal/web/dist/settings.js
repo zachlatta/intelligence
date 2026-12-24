@@ -123,6 +123,9 @@
   function saveDevboxSpendLimit(limit, req) {
     return fetchJSON("PUT", `/api/devbox/spend-limits/${encodeURIComponent(limit)}`, req, OPTS);
   }
+  function saveDevboxMaxActive(req) {
+    return fetchJSON("PUT", "/api/devbox/max-active", req, OPTS);
+  }
 
   // internal/web/ts/lib/spendlimits.ts
   function parseUSD(text) {
@@ -140,15 +143,41 @@
   function usd(v) {
     return "$" + v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
-  function largeRaise(err) {
+  function parseCount(text) {
+    const t = text.trim();
+    if (t === "")
+      return null;
+    if (!/^\d+$/.test(t) || Number(t) < 1)
+      return "Give a whole number of devboxes, 1 or more. Empty the field for the server's value.";
+    return Number(t);
+  }
+  function confirmBody(err) {
     if (!(err instanceof APIError) || err.status !== 409)
       return null;
-    const body = err.body;
-    return body?.confirmNeeded ? body : null;
+    return err.body?.confirmNeeded ? err.body : null;
   }
+  function dollars(limit) {
+    return {
+      parse: parseUSD,
+      save: (value, confirm) => saveDevboxSpendLimit(limit, confirm ? { usd: value, confirm } : { usd: value }),
+      raise: (body) => {
+        const r = body;
+        return `from ${usd(r.fromUsd)} to ${usd(r.toUsd)}`;
+      }
+    };
+  }
+  var devboxes = {
+    parse: parseCount,
+    save: (value, confirm) => saveDevboxMaxActive(confirm ? { count: value, confirm } : { count: value }),
+    raise: (body) => {
+      const r = body;
+      return `from ${r.from} to ${r.to} devboxes at once`;
+    }
+  };
   function mountLimit(form, saved) {
     const limit = form.dataset.limit ?? "";
-    const input = form.querySelector('input[name="usd"]');
+    const unit = limit === "active" ? devboxes : dollars(limit);
+    const input = form.querySelector("input");
     const ask = form.querySelector(".limit-confirm");
     const askText = form.querySelector("[data-confirm-text]");
     const progress = form.querySelector(".progress");
@@ -168,18 +197,18 @@
       for (const b of form.querySelectorAll("button"))
         b.disabled = disabled;
     };
-    const send = async (amount, confirm) => {
+    const send = async (value, confirm) => {
       drop();
       say("Saving…", "meta");
       buttons(true);
       try {
-        await saveDevboxSpendLimit(limit, confirm ? { usd: amount, confirm } : { usd: amount });
+        await unit.save(value, confirm);
         saved();
       } catch (err) {
-        const raise = largeRaise(err);
+        const raise = confirmBody(err);
         if (raise) {
-          asked = { usd: amount };
-          askText.textContent = `This raises the limit from ${usd(raise.fromUsd)} to ${usd(raise.toUsd)}. Are you sure?`;
+          asked = { value };
+          askText.textContent = `This raises the limit ${unit.raise(raise)}. Are you sure?`;
           ask.hidden = false;
           say("", "");
         } else {
@@ -191,13 +220,13 @@
     };
     form.addEventListener("submit", (e) => {
       e.preventDefault();
-      const amount = parseUSD(input.value);
-      if (typeof amount === "string") {
+      const value = unit.parse(input.value);
+      if (typeof value === "string") {
         drop();
-        say(amount, "warn");
+        say(value, "warn");
         return;
       }
-      send(amount, false);
+      send(value, false);
     });
     input.addEventListener("input", drop);
     form.addEventListener("click", (e) => {
@@ -205,7 +234,7 @@
       if (act === "clear")
         send(null, false);
       if (act === "confirm" && asked)
-        send(asked.usd, true);
+        send(asked.value, true);
       if (act === "cancel") {
         drop();
         input.value = before;

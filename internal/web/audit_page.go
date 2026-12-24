@@ -508,15 +508,20 @@ func (a *auditRow) say(names auditNames, me string) {
 	}
 }
 
-// spendLimitAuditDid describes a devbox_spend_limit_changes row in plain words, naming which limit
-// and its dollar amounts before and after. It returns "" for quote-default rows, which use auditWords.
+// spendLimitAuditDid describes a change of a devbox limit (a devbox_spend_limit_changes row, or
+// SaveMaxActive's audit_events row) in plain words, naming which limit and its values before and
+// after. It returns "" for quote-default rows, which use auditWords.
 func spendLimitAuditDid(action string, summary map[string]any) string {
 	var label string
+	unit, show := "usd", usdText
 	switch summary["limit"] {
 	case "monthly":
 		label = "monthly devbox spend limit"
 	case "box":
 		label = "per-devbox spend limit"
+	case "active":
+		label = "limit of devboxes at once"
+		unit, show = "count", func(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 	default:
 		return ""
 	}
@@ -525,26 +530,26 @@ func spendLimitAuditDid(action string, summary map[string]any) string {
 		if !ok {
 			return 0, false
 		}
-		v, ok := m["in_force_usd"].(float64)
+		v, ok := m["in_force_"+unit].(float64)
 		return v, ok
 	}
 	before, hasBefore := inForce("before")
 	after, hasAfter := inForce("after")
 	if action == "spending_limit.clear" {
-		server, hasServer := summary["server_usd"].(float64)
+		server, hasServer := summary["server_"+unit].(float64)
 		if hasBefore && hasServer {
-			return fmt.Sprintf("reset the %s from $%.2f to the server's value ($%.2f)", label, before, server)
+			return fmt.Sprintf("reset the %s from %s to the server's value (%s)", label, show(before), show(server))
 		}
 		if hasServer {
-			return fmt.Sprintf("reset the %s to the server's value ($%.2f)", label, server)
+			return fmt.Sprintf("reset the %s to the server's value (%s)", label, show(server))
 		}
 		return "reset the " + label + " to the server's value"
 	}
 	if hasBefore && hasAfter {
-		return fmt.Sprintf("changed the %s from $%.2f to $%.2f", label, before, after)
+		return fmt.Sprintf("changed the %s from %s to %s", label, show(before), show(after))
 	}
 	if hasAfter {
-		return fmt.Sprintf("changed the %s to $%.2f", label, after)
+		return fmt.Sprintf("changed the %s to %s", label, show(after))
 	}
 	return "changed the " + label
 }

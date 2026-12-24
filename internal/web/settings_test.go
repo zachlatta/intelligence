@@ -15,6 +15,7 @@ import (
 const (
 	monthlyLimitPath = "/api/devbox/spend-limits/monthly"
 	boxLimitPath     = "/api/devbox/spend-limits/box"
+	maxActivePath    = "/api/devbox/max-active"
 )
 
 // settingsServer is a server with devboxes on, whose own limits are $75 a month and $5 a box.
@@ -76,7 +77,8 @@ func TestSettingsPage(t *testing.T) {
 	first := page()
 	wants(first, `id="devboxes"`, `href="/settings/pdw"`, `src="/settings.js"`,
 		"$4.50 spent of $75.00", "<b>$75.00</b> the server's value", "<b>$5.00</b> the server's value",
-		`data-limit="monthly"`, `data-limit="box"`, "never stops a devbox that is already running", "No changes yet")
+		`data-limit="monthly"`, `data-limit="box"`, "never stops a devbox that is already running", "No changes yet",
+		`data-limit="active"`, "Max devboxes at once", "<b>1</b> the server's value", "Now: 0 of 1", "empty for the server's 1)")
 	if strings.Contains(first, "has reached the monthly limit") {
 		t.Error("Settings says the limit is reached at $4.50 of $75")
 	}
@@ -86,6 +88,20 @@ func TestSettingsPage(t *testing.T) {
 	}
 	wants(page(), "$4.50 spent of $4.00", "<b>$4.00</b> your limit", `value="4.00"`, "Use the server's value ($75.00)",
 		"has reached the monthly limit", "$75.00 (the server&#39;s)", "by someone")
+
+	if rec := call(t, h, http.MethodPut, maxActivePath, `{"count":3}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("save 3 at once: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, state, created_at, hard_expires_at)
+		VALUES ($1, 'devbox-two', 'hetzner_auction', 0.25, 'ready', now(), now() + interval '1 hour')`, h.acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	third := page()
+	wants(third, "<b>3</b> your limit", `value="3"`, "Use the server's value (1)", "Now: 1 of 3",
+		"<b>Max devboxes at once</b>: 1 (the server&#39;s) → 3 <span class=\"meta\">by someone", "<b>Monthly limit</b>: $75.00 (the server&#39;s) → $4.00")
+	if strings.Index(third, "<b>Max devboxes at once</b>:") > strings.Index(third, "<b>Monthly limit</b>:") {
+		t.Error("Changes does not list the newest first across the limits")
+	}
 
 	if rec := get(t, h, "/settings.js", nil); rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 		t.Errorf("GET /settings.js = %d", rec.Code)
@@ -164,7 +180,65 @@ func TestDevboxSpendLimitsAPI(t *testing.T) {
 	}
 }
 
-// Only a person at a browser signed in here can change a spend limit. A bot, an agent token, a host
+// Saving and clearing how many devboxes may be active at once applies on the running server at once.
+func TestDevboxMaxActiveAPI(t *testing.T) {
+	t.Parallel()
+	h, d, rec := settingsServer(t)
+	put := func(body string, want int) map[string]any {
+		t.Helper()
+		r := call(t, h, http.MethodPut, maxActivePath, body, sameOriginFetch)
+		if r.Code != want {
+			t.Fatalf("PUT %s %s = %d %s, want %d", maxActivePath, body, r.Code, r.Body, want)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(r.Body.Bytes(), &out)
+		return out
+	}
+	propose := func(want int) {
+		t.Helper()
+		if r := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); r.Code != want {
+			t.Fatalf("proposing = %d %s, want %d", r.Code, r.Body, want)
+		}
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, state, created_at, hard_expires_at)
+		VALUES ($1, 'devbox-one', 'hetzner_auction', 0.25, 'ready', now(), now() + interval '1 hour')`, h.acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	propose(http.StatusConflict)
+	if out := put(`{"count":2}`, http.StatusOK); out["maxActive"] != 2.0 || out["savedMaxActive"] != 2.0 || out["serverMaxActive"] != 1.0 || out["monthlyUsd"] != 75.0 {
+		t.Errorf("saved = %v", out)
+	}
+
+	for _, body := range []string{`{}`, `{"count":0}`, `{"count":-2}`, `{"count":1.5}`, `{"count":"3"}`, `{"count":51}`, `{"count":1000000}`, `{"count":1e999}`,
+		`{"count":99999999999999999999}`, `{"count":true}`, `{"count":[3]}`, `{"count":NaN}`, `{"count":3,"account":2}`, `{"usd":3}`, `not json`} {
+		put(body, http.StatusBadRequest)
+	}
+	out := put(`{"count":10}`, http.StatusConflict)
+	if out["confirmNeeded"] != true || out["from"] != 2.0 || out["to"] != 10.0 || out["error"] == "" {
+		t.Errorf("large raise = %v", out)
+	}
+	if l := limitsNow(t, h, rec); l.MaxActive != 2 {
+		t.Errorf("a refused count changed it to %d", l.MaxActive)
+	}
+	propose(http.StatusOK)
+	put(`{"count":10,"confirm":true}`, http.StatusOK)
+	put(`{"count":null}`, http.StatusOK)
+	if l := limitsNow(t, h, rec); l.MaxActive != 1 || l.SavedMaxActive != nil {
+		t.Errorf("after clearing = %+v, want the server's 1", l)
+	}
+	code, sr := sqlPost(t, h, q(`SELECT limit_name, unit, old_value, new_value, server_value, changed_by FROM devbox_spend_limit_history ORDER BY changed_at`))
+	b, _ := json.Marshal(sr.Rows)
+	if want := `[["active","count",null,2,1,"someone"],["active","count",2,10,1,"someone"],["active","count",10,null,1,"someone"]]`; code != http.StatusOK || string(b) != want {
+		t.Errorf("history in SQL = %d %s, want %s", code, b, want)
+	}
+
+	none, _ := dbServer(t)
+	if r := call(t, none, http.MethodPut, maxActivePath, `{"count":2}`, sameOriginFetch); r.Code != http.StatusServiceUnavailable {
+		t.Errorf("saving a count without devboxes = %d, want 503", r.Code)
+	}
+}
+
+// Only a person at a browser signed in here can change a devbox limit. A bot, an agent token, a host
 // key, an MCP client and a SQL token cannot, alone or beside a session cookie, and neither can
 // another site through the signed-in browser. They can all read the limits their credential reads.
 func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
@@ -183,14 +257,14 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	unchanged := func(who string) {
 		t.Helper()
 		var n int
-		if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM devbox_spend_limits) + (SELECT count(*) FROM devbox_spend_limit_changes)`).Scan(&n); err != nil || n != 0 {
+		if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM devbox_spend_limits) + (SELECT count(*) FROM devbox_spend_limit_history)`).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("%s changed a spend limit: %d rows, %v", who, n, err)
 		}
 	}
-	const body = `{"usd":60,"confirm":true}`
+	const body, countBody = `{"usd":60,"confirm":true}`, `{"count":3,"confirm":true}`
 	refused := func(who string, on http.Handler, header map[string]string) {
 		t.Helper()
-		for _, path := range []string{monthlyLimitPath, boxLimitPath} {
+		for path, body := range map[string]string{monthlyLimitPath: body, boxLimitPath: body, maxActivePath: countBody} {
 			for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodPatch, http.MethodDelete} {
 				r := call(t, on, method, path, body, header)
 				if method == http.MethodPut && r.Code != http.StatusUnauthorized && r.Code != http.StatusForbidden && r.Code != http.StatusUnsupportedMediaType {
@@ -234,16 +308,20 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	}
 
 	// SQL, the way MCP, bots and hosts read everything, reads the limits and writes nothing.
-	const read = `SELECT monthly_usd, box_usd, saved_monthly_usd FROM devbox_spend_limit_status`
+	const read = `SELECT monthly_usd, box_usd, saved_monthly_usd, max_active, saved_max_active FROM devbox_spend_limit_status`
 	writes := []string{
 		`UPDATE devbox_spend_limits SET monthly_usd = 500`,
 		`INSERT INTO devbox_spend_limits (account_id, monthly_usd) SELECT id, 500 FROM accounts`,
 		`WITH w AS (INSERT INTO devbox_spend_limits (account_id, monthly_usd) SELECT id, 500 FROM accounts RETURNING 1) SELECT * FROM w`,
 		`UPDATE devbox_spend_limit_server SET monthly_usd = 500`,
+		`UPDATE devbox_spend_limits SET max_active = 9`,
+		`INSERT INTO devbox_spend_limits (account_id, max_active) SELECT id, 9 FROM accounts`,
+		`UPDATE devbox_spend_limit_server SET max_active = 9`,
+		`UPDATE devbox_spend_limit_status SET saved_max_active = 9`,
 	}
 	for _, who := range []string{"host key", "SQL token"} {
 		header := map[string]string{"Authorization": "Bearer " + bearers[who]}
-		if r := call(t, anon(h), http.MethodPost, "/api/sql", q(read), header); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "[75,5,null]") {
+		if r := call(t, anon(h), http.MethodPost, "/api/sql", q(read), header); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "[75,5,null,1,null]") {
 			t.Errorf("%s reads the limits: %d %s", who, r.Code, r.Body)
 		}
 		for _, w := range writes {
@@ -262,7 +340,7 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 		}
 	}
 	for _, tool := range mcpTools() {
-		if s := strings.ToLower(tool.Name); strings.Contains(s, "spend") || strings.Contains(s, "limit") || strings.Contains(s, "setting") {
+		if s := strings.ToLower(tool.Name); strings.Contains(s, "spend") || strings.Contains(s, "limit") || strings.Contains(s, "setting") || strings.Contains(s, "active") {
 			t.Errorf("MCP tool %s: no MCP tool may change a spend limit", tool.Name)
 		}
 	}
@@ -273,10 +351,13 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 	if r := call(t, anon(h), http.MethodPut, monthlyLimitPath, body, sameOriginFetch, sessionFor(t, h.store, bob)); r.Code != http.StatusOK {
 		t.Fatalf("bob saves a limit: %d %s", r.Code, r.Body)
 	}
-	if l := limitsNow(t, h, rec); l.SavedMonthlyUSD != nil {
+	if r := call(t, anon(h), http.MethodPut, maxActivePath, countBody, sameOriginFetch, sessionFor(t, h.store, bob)); r.Code != http.StatusOK {
+		t.Fatalf("bob saves a count: %d %s", r.Code, r.Body)
+	}
+	if l := limitsNow(t, h, rec); l.SavedMonthlyUSD != nil || l.SavedMaxActive != nil {
 		t.Errorf("bob's limit reached this account: %+v", l)
 	}
-	if code, sr := sqlPost(t, h, q(`SELECT account_id FROM devbox_spend_limits UNION ALL SELECT account_id FROM devbox_spend_limit_changes`)); code != http.StatusOK || sr.RowCount != 0 {
+	if code, sr := sqlPost(t, h, q(`SELECT account_id FROM devbox_spend_limits UNION ALL SELECT account_id FROM devbox_spend_limit_history`)); code != http.StatusOK || sr.RowCount != 0 {
 		t.Errorf("this account reads bob's limits: %d %+v", code, sr.Rows)
 	}
 
@@ -285,9 +366,12 @@ func TestOnlyTheOwnersBrowserChangesSpendLimits(t *testing.T) {
 		if r := call(t, h, http.MethodPut, monthlyLimitPath, body, header); r.Code != http.StatusOK {
 			t.Errorf("the owner's browser with %v: %d %s", header, r.Code, r.Body)
 		}
+		if r := call(t, h, http.MethodPut, maxActivePath, countBody, header); r.Code != http.StatusOK {
+			t.Errorf("the owner's browser saves a count with %v: %d %s", header, r.Code, r.Body)
+		}
 	}
-	if l := limitsNow(t, h, rec); l.MonthlyUSD != 60 {
-		t.Errorf("the owner's limit = $%v, want $60", l.MonthlyUSD)
+	if l := limitsNow(t, h, rec); l.MonthlyUSD != 60 || l.MaxActive != 3 {
+		t.Errorf("the owner's limits = %+v, want $60 and 3 at once", l)
 	}
 }
 
