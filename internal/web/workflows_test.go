@@ -1,13 +1,17 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -1184,12 +1188,45 @@ func TestArchiveStatusUsesNeutralStyleUnlessFailed(t *testing.T) {
 	}
 }
 
+// patientReads gives a test's server streamWait, not the read-only role's 10 seconds, for each
+// statement a page or the SQL API runs: enough on a machine so loaded that a small query takes
+// that long. A query that hangs or fails still fails the test, with its error.
+func patientReads(t *testing.T, d dbtest.DB) func(*Config) {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(d.ReadonlyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 4
+	// a connection's own setting wins over its role's; the account's pool copies this one's
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(streamWait.Milliseconds(), 10)
+	p, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return func(c *Config) { c.Readonly, c.SQLTimeout = p, streamWait }
+}
+
+// agentsCard is the Agents card of a run's page. The rest of the page links to the orchestrator
+// too, whatever the card lists.
+func agentsCard(t *testing.T, page string) string {
+	t.Helper()
+	_, card, ok := strings.Cut(page, `id="run-agents"`)
+	card, _, closed := strings.Cut(card, "</section>")
+	if !ok || !closed {
+		t.Fatalf("the run page has no whole Agents card: %d bytes", len(page))
+	}
+	return card
+}
+
 func TestLegacyFinishedRunKeepsLiveAgentLinksAndBackfillsHistory(t *testing.T) {
 	t.Parallel()
 	for _, status := range []string{"succeeded", "failed", "canceled"} {
 		t.Run(status, func(t *testing.T) {
 			t.Parallel()
-			h, d := dbServer(t)
+			d := dbtest.New(t)
+			h := newServer(t, d, d.Owner, "v", patientReads(t, d))
 			rep := wfReport()
 			rep.Paseo.Agents = append([]hostclient.Agent{}, rep.Paseo.Agents...)
 			rep.Paseo.Agents[1].ParentID = agentA1
@@ -1210,13 +1247,13 @@ func TestLegacyFinishedRunKeepsLiveAgentLinksAndBackfillsHistory(t *testing.T) {
 			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
-			page := get(t, h, "/workflow-runs/"+run, nil)
+			card := agentsCard(t, okPage(t, h, "/workflow-runs/"+run))
 			for _, a := range wfReport().Paseo.Agents {
-				if !strings.Contains(page.Body.String(), "/agents/"+a.ID) {
+				if !strings.Contains(card, "/agents/"+a.ID) {
 					t.Errorf("legacy %s lost agent %s", status, a.ID)
 				}
 			}
-			if strings.Contains(page.Body.String(), "/agents/later-legacy-agent") {
+			if strings.Contains(card, "/agents/later-legacy-agent") {
 				t.Error("legacy fallback includes later work")
 			}
 			if _, err := d.Owner.Exec(t.Context(), "DELETE FROM schema_migrations WHERE version='0021_workflow_history_upgrade'"); err != nil {
@@ -1227,20 +1264,68 @@ func TestLegacyFinishedRunKeepsLiveAgentLinksAndBackfillsHistory(t *testing.T) {
 			}
 			code, rows := sqlPost(t, h, q(`SELECT count(*) FROM workflow_run_agents WHERE run_id='`+run+`'`))
 			if code != http.StatusOK || rows.Rows[0][0] != float64(3) {
-				t.Fatalf("legacy backfill missing or includes later work: %+v", rows)
+				t.Fatalf("legacy backfill missing or includes later work: %d %+v", code, rows)
 			}
 			rep.Paseo.Workspaces = nil
 			rep.Paseo.Agents = nil
 			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
-			page = get(t, h, "/workflow-runs/"+run, nil)
+			card = agentsCard(t, okPage(t, h, "/workflow-runs/"+run))
 			for _, a := range wfReport().Paseo.Agents {
-				if !strings.Contains(page.Body.String(), "/agents/"+a.ID) {
+				if !strings.Contains(card, "/agents/"+a.ID) {
 					t.Errorf("backfilled run lost %s", a.ID)
 				}
 			}
 		})
+	}
+}
+
+// A run page the server cannot build answers with the error and logs it: a page's 500 was
+// otherwise seen only by whoever loaded it.
+func TestRunPageSaysAndLogsWhyItFailed(t *testing.T) {
+	t.Parallel()
+	logs := captureServerLog(t)
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "unreadable")
+	tx, err := d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck
+	if _, err := tx.Exec(t.Context(), "LOCK TABLE workflow_run_secrets IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	var reading sync.WaitGroup
+	reading.Go(func() { answered <- get(t, h, "/workflow-runs/"+run, nil) })
+	defer func() { // get logs to t, so it must return before a failed test ends
+		_ = tx.Rollback(context.Background())
+		reading.Wait()
+	}()
+	// cancel the page's query once it waits on the lock, as statement_timeout would after 10s
+	var rec *httptest.ResponseRecorder
+	for deadline := time.Now().Add(streamWait); rec == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("the page never waited on the lock")
+		}
+		if _, err := d.Owner.Exec(t.Context(), `SELECT pg_cancel_backend(pid) FROM pg_locks WHERE NOT granted
+			AND relation = 'workflow_run_secrets'::regclass
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case rec = <-answered:
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	const why = "ERROR: canceling statement due to user request (SQLSTATE 57014)"
+	if got, want := pageProblem(rec), "status 500: "+why; got != want {
+		t.Errorf("page problem %q, want %q", got, want)
+	}
+	if want := "run page " + run + ": " + why; !strings.Contains(logs(), want) {
+		t.Errorf("the server did not log %q", want)
 	}
 }
 

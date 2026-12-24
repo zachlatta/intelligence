@@ -1518,6 +1518,11 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		ctx := r.Context()
 		rows, err := v.pool.Query(ctx, runRowSelect+"WHERE r.id = $1", id)
+		defer func() { // each failure below answers 500 with err
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("run page %s: %v", id, err)
+			}
+		}()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -1662,7 +1667,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		// approvals it waits on and its SSH grants, read through /api/sql and changed through the
 		// owner's existing routes. A V1 run, and an embedded page, have none.
 		var v2 bool
-		if err := v.pool.QueryRow(ctx, `SELECT runtime = 'container' FROM workflow_runs WHERE id = $1::uuid`, id).Scan(&v2); err != nil {
+		if err = v.pool.QueryRow(ctx, `SELECT runtime = 'container' FROM workflow_runs WHERE id = $1::uuid`, id).Scan(&v2); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

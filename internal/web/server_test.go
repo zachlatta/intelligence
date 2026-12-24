@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -24,7 +25,29 @@ func get(t *testing.T, h http.Handler, path string, header map[string]string) *h
 	signedIn(h, req)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	if problem := pageProblem(rec); problem != "" {
+		t.Logf("GET %s: %s", path, problem) // printed if the test fails, which may not look at the status
+	}
 	return rec
+}
+
+// pageProblem is why rec is not a page: its status and the start of its body, or "" for a 200.
+func pageProblem(rec *httptest.ResponseRecorder) string {
+	if rec.Code == http.StatusOK {
+		return ""
+	}
+	return fmt.Sprintf("status %d: %.300s", rec.Code, strings.TrimSpace(rec.Body.String()))
+}
+
+// okPage is the page at path. Any answer but a 200 ends the test with its status and error, so a
+// page the server could not build is not mistaken for one with something missing.
+func okPage(t *testing.T, h http.Handler, path string) string {
+	t.Helper()
+	rec := get(t, h, path, nil)
+	if rec.Code != http.StatusOK {
+		t.FailNow() // get has logged why
+	}
+	return rec.Body.String()
 }
 
 func TestHealthzReportsOKAndVersion(t *testing.T) {
