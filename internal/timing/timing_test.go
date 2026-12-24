@@ -113,7 +113,7 @@ func TestRunFlushesOnStop(t *testing.T) {
 	}
 }
 
-// Rows older than Retention are pruned from both tables; newer ones are kept.
+// Rows older than Retention are pruned from every table; newer ones are kept.
 func TestPrune(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -130,15 +130,18 @@ func TestPrune(t *testing.T) {
 		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms) VALUES ($1, $2, '/', 'navigate', 1, 2, 3, 3)`, at, acct); err != nil {
 			t.Fatal(err)
 		}
+		if err := RecordChatOpening(t.Context(), d.Owner, ChatOpening{At: at, AccountID: acct, Opened: "load", Source: "stream", Outcome: "left", EndedMS: new(1.0)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	n, err := Prune(t.Context(), d.Owner, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 2 {
-		t.Errorf("pruned %d rows, want 2", n)
+	if n != 3 {
+		t.Errorf("pruned %d rows, want 3", n)
 	}
-	for _, table := range []string{"http_requests", "page_loads"} {
+	for _, table := range []string{"http_requests", "page_loads", "bot_chat_openings"} {
 		var left time.Time
 		var count int
 		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*), max(at) FROM `+table).Scan(&count, &left); err != nil {

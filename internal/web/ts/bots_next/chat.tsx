@@ -162,6 +162,10 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       scroller.current?.settle();
     }
   }, [items, unfolded, lastMessage, here, open, more, older, engine, threadId]);
+  const drawn = shown && (thread.ready || (here && lastMessage > 0));
+  useLayoutEffect(() => {
+    if (drawn) engine.drawn(threadId);
+  }, [drawn, thread, engine, threadId]);
   useEffect(() => {
     if (wantsOlder) loadOlder(FILL_SCREENS); // short enough to be near its top already
   }, [wantsOlder, items, loadOlder]);

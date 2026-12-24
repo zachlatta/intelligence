@@ -280,6 +280,12 @@ The hierarchy is hosts > workspaces > agents:
   sending it took; a page's own time to first byte in the browser is `page_loads.ttfb_ms`, which
   also counts the network and the service worker. The service worker turns on navigation preload,
   so a page's request does not wait for the worker to start.
+- `bot_chat_openings`: how long each opening of a bot's chat took in the browser, from the reader's
+  tap until its messages were on screen (`shown_ms`) and until the live chat was (`ready_ms`), which
+  `page_loads` cannot say of a switch inside the app. The view `bot_chat_opening_times` has the
+  count, median and p95 of both, by how the chat was opened and what it showed first. Rows are read,
+  and pruned after 30 days, as page loads are. What is timed, and what is left out: Bots, How long
+  chats take to open, below.
 - `push_subscriptions`: the account's devices that turned on Web Push notifications (`/account`),
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
@@ -6200,6 +6206,32 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     in the old part of the chat which **Latest** or a sent message leaves is only held: it keeps its
     frame, and what was typed in it (`Engine.jumpToLatest`). A reader who scrolled in the copy is not moved. A copy that an older version
     saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.
+  - *How long chats take to open* (`ts/bots_next/openings.ts`, `POST /api/bot-chat-openings`,
+    `bot_chat_openings`). Each time a chat comes on screen is one row, also when a living page over it
+    is closed. `opened` is `load` (a page loaded at the chat, timed from the navigation's start) or
+    `switch` (inside the app, from the tap or key press's own time, or the browser's Back or Forward;
+    a new chat or bot from the tap that made it). `source` is what the chat shows first: `memory`
+    (seen this visit), `saved` (this device's saved copy) or `stream` (nothing until the live stream
+    has sent it). `shown_ms` runs until the first frame with messages, or with an empty chat's empty
+    state, has been painted, and `ready_ms` until the one with the live chat has. `outcome` is
+    `ready`, or how it ended before that, with the time waited in `ended_ms`: `left` (the reader went
+    to another chat or page, or closed this one), `hidden` (the page was hidden: another app or tab,
+    or the screen off) or `failed` (three tries in a row did not reach the stream); `shown_ms` is NULL
+    when no message ever showed. So no time counts while the page was hidden: an opening is marked
+    `hidden` with what was waited until then, one that begins on a hidden page is left out, and so is
+    a page loaded in a background tab (where the browser tells: Chrome does).
+    A row has those words and times, its account and when it was reported, and nothing that says which
+    chat it was. A report goes out only once no messages are waited for, never while the device is
+    offline, and its failing changes nothing; one that could not be sent (20 at most) goes with a later
+    one, or when the connection is back. What a page has to report as it closes stays on the device
+    until the next Bots page (`cache:openings:`, cleared by a sign-out), as a request made then can be
+    lost, so `at`, when the report came, may be much later than the opening. The median and p95 for each
+    kind and source over 30 days: `SELECT * FROM bot_chat_opening_times ORDER BY opened, source`
+    (`never_shown` and `never_ready` are how many ended first; they count with the time they had
+    waited, so slow ones do not vanish, and their real time was longer). Over the last day:
+    `SELECT opened, source, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY coalesce(shown_ms,
+    ended_ms)) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY coalesce(shown_ms, ended_ms)) AS
+    p95 FROM bot_chat_openings WHERE at > now() - interval '24 hours' GROUP BY opened, source`.
   - The page's data can be older than the script. What it lacks gets a default
     (`ts/bots_next/boot.ts`), and the app fetches the rest from `/bots` once connected, as it does
     after an offline start.
@@ -7458,6 +7490,12 @@ origin (another site's request is refused with 403), and those with a body must 
   never the path itself. `navigationType` is `navigate`, `reload`, `back_forward` or `prerender`;
   timings are milliseconds, 0 or more, clamped to ten minutes; 400 for anything else, an unknown
   field or a body over 8 KiB.
+- `POST /api/bot-chat-openings` with `{"opened": "switch", "source": "saved", "outcome": "ready",
+  "shownMs": 31.5, "readyMs": 420}`: stores how long a bot's chat took to open in
+  `bot_chat_openings` (204). `opened` is `load` or `switch`, `source` is `memory`, `saved` or
+  `stream`, and `outcome` is `ready`, `left`, `hidden` or `failed`; one that is not `ready` has
+  `endedMs` in place of `readyMs`, and `shownMs` only if it showed messages. Timings as for page
+  loads; 400 for anything else, any other word or an unknown field.
 - `POST /api/page-errors` with `{"message", "component", "version"}`: writes a page that failed to
   draw to the server's log as one line, `page error: …` (204). The browser cuts the message at the
   first thing it quotes, so it holds no chat text. 400 without a message or for a field over 1,000 bytes.

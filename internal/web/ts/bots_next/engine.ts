@@ -27,6 +27,7 @@ import { Haptics } from "./haptics";
 import { needKey, type Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue, type ScrollPlace } from "./memory";
 import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
+import { Openings, tapTime } from "./openings";
 import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
 import { indexedDBFileStore } from "./outbox_files";
 import { BASE, parseRoute, Router, type Route } from "./router";
@@ -147,6 +148,7 @@ export class Engine {
   readonly drafts: Drafts;
   readonly places: ScrollPlaces;
   readonly haptics: Haptics;
+  readonly openings: Openings;
   boot: BotsNextBoot;
 
   private readonly tab: Tab;
@@ -180,6 +182,7 @@ export class Engine {
     this.tab = new Tab(local, session, deps.locks);
     this.cache = new OfflineCache(local);
     this.accountId = deps.boot.account || deps.offlineSnapshot?.accountId || "";
+    this.openings = new Openings(local, this.accountId);
     this.streamDown = Boolean(deps.offlineSnapshot);
     this.stale = Boolean(deps.stale);
     this.needsBootHydration = Boolean(deps.offlineSnapshot) || this.stale;
@@ -267,6 +270,7 @@ export class Engine {
       this.outbox.flush(true, { abortInFlight: true });
     });
     this.listen(window, "pagehide", () => {
+      this.openings.closing();
       this.places.save();
       this.cache.flush();
       this.tab.hidden();
@@ -278,6 +282,7 @@ export class Engine {
     const watch = setInterval(() => this.checkAlive(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
+    setTimeout(() => this.openings.send());
     if (!this.stale) void this.adopt().catch(() => {}); // it stays where it is, for the next tab
   }
 
@@ -331,6 +336,7 @@ export class Engine {
   }
 
   stop(): void {
+    this.openings.stop();
     for (const fn of this.cleanups.splice(0)) fn();
     clearTimeout(this.offlineTimer);
     clearTimeout(this.toastTimer);
@@ -363,9 +369,11 @@ export class Engine {
   private routed(popped = false, prev?: Route, how?: "push" | "replace"): void {
     const route = this.router.route;
     const bot = this.botOf(route.bot);
+    if (prev) this.openings.navigated();
     if (this.store.get().route !== route) this.store.set({ route });
     if (!bot) {
       this.follow("", "");
+      this.openings.show("");
       return;
     }
     const threadId = route.thread || bot.defaultThreadId;
@@ -381,6 +389,8 @@ export class Engine {
       });
     }
     this.follow(bot.id, threadId, popped ? "back" : "link", popped ? 0 : route.message);
+    const t = this.store.get().threads[threadId];
+    this.openings.show(route.page ? "" : threadId, t?.ready ? "memory" : t?.updating && t.messages.length ? "saved" : "stream");
     this.markRead(); // a living page that covered the chat may have closed
   }
 
@@ -425,9 +435,18 @@ export class Engine {
         CHAT_EVENTS.map((name) => [name, (data: never) => this.received(botId, threadId, name, data)]),
       ),
       connected: (up) => this.connected(up),
-      failing: () => void this.checkSignedIn(),
+      failing: () => {
+        this.openings.end("failed");
+        void this.checkSignedIn();
+      },
     });
     void this.loadThreads(botId, threadId);
+  }
+
+  /** drawn: the chat's messages, or that it has none, are in the page now (ChatPane). */
+  drawn(threadId: string): void {
+    const chat = this.chat?.threadId === threadId ? this.chat : null;
+    this.openings.drawn(threadId, chat !== null && !chat.catching && !chat.opening);
   }
 
   /**
@@ -761,7 +780,10 @@ export class Engine {
       this.streamDown = false;
       const s = this.store.get();
       if (s.offline || s.offlineUpdated) this.store.set({ offline: false, offlineUpdated: "" });
-      if (reconnected) this.outbox.flush(true, { abortInFlight: true });
+      if (reconnected) {
+        this.outbox.flush(true, { abortInFlight: true });
+        this.openings.send();
+      }
       if (this.needsBootHydration) void this.hydrateBoot();
       return;
     }
@@ -826,6 +848,7 @@ export class Engine {
   /** awake runs on visibilitychange: flushes cache when hidden and immediately retries waiting messages on return. */
   private awake(): void {
     if (document.visibilityState !== "visible") {
+      this.openings.end("hidden");
       this.places.save();
       this.cache.flush();
       if (this.chat && this.awayUntil !== Infinity) this.chat.awayId = 0;
@@ -974,9 +997,11 @@ export class Engine {
   }
 
   async newThread(b: BotRosterRow): Promise<void> {
+    const tapped = tapTime();
     await this.attempt(async () => {
       const th = await fetchJSON<BotThread, BotThreadRequest>("POST", `/api/bots/${encodeURIComponent(b.id)}/threads`, { title: "" },
         { redirectOnUnauthorized: true });
+      this.openings.tapped = tapped;
       this.router.go({ bot: Engine.refOf(b), thread: th.id });
     });
   }
@@ -1086,9 +1111,10 @@ export class Engine {
       { redirectOnUnauthorized: true }), op === "cancel" ? "Goal canceled." : `Goal ${op}d.`);
   }
 
-  /** created opens a bot just made, which the roster stream may not have sent yet. */
-  async created(b: Bot): Promise<void> {
+  /** created opens a bot just made, as asked at tapped, which the roster stream may not have sent yet. */
+  async created(b: Bot, tapped: number): Promise<void> {
     this.store.set({ roster: this.botOf(b.slug) ? this.store.get().roster : [...this.store.get().roster, newRow(b)] });
+    this.openings.tapped = tapped;
     this.router.go({ bot: b.slug }, "replace");
   }
 }
