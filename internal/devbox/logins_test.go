@@ -710,6 +710,154 @@ func TestARunMissingALoginOnABoxGoesHomeOnce(t *testing.T) {
 	}
 }
 
+// landAfter makes the step after the one running runs are at the landing step id, with a step after it.
+func (f *loginsFixture) landAfter(id string) {
+	f.t.Helper()
+	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow,
+		strings.Replace(fmt.Sprintf(loginsDef, "seed-host"), `"prompt":"send it"}`,
+			fmt.Sprintf(`"prompt":"send it"},{"id":%q,"title":"Ship it","kind":"work","prompt":"ship it"},{"id":"after","title":"After","kind":"work","prompt":"after"}`, id), 1))
+}
+
+// pushed finishes the box's push of run's branch with status.
+func (f *loginsFixture) pushed(run, status, errText string) {
+	f.t.Helper()
+	push := f.text(`SELECT id::text FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3`, loginsBox, hostclient.DevboxPushBranchKind, run)
+	f.exec(`UPDATE commands SET status = $2, error = $3, finished_at = $4 WHERE id = $1`, push, status, errText, f.now)
+	if err := f.eng.CommandUpdated(f.t.Context(), push); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Landing and deploying run on a run's own computer: as a run on a box enters that step, its branch
+// is pushed and it starts the step at home, though nothing is missing and its work is allowed there.
+func TestARunOnABoxGoesHomeToLand(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ step, move string }{{"land", "next"}, {"land", "skip"}, {"deploy", "next"}, {"land-and-deploy", "next"}} {
+		t.Run(tc.step+"/"+tc.move, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			f.allow("example/app")
+			f.landAfter(tc.step)
+			run := f.running("/w/app")
+			msg, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: tc.move, Summary: "Sent.", Why: "Nothing to send."})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(msg, "Step 3 of 4: Ship it") || !strings.Contains(msg, "seed-host") || !strings.Contains(msg, "nd your turn") {
+				t.Errorf("the agent on the box was told %q", msg)
+			}
+			f.pass()
+			f.on(run, loginsBox, "while its branch is being pushed")
+			for _, again := range []string{"land", "next", "ask"} {
+				if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: again, Summary: "x", Note: "x"}); err == nil || !strings.Contains(err.Error(), "own computer") {
+					t.Errorf("%s from the box while it goes home: %v", again, err)
+				}
+			}
+			f.pushed(run, "succeeded", "")
+			f.on(run, "seed-host", "after its branch was pushed")
+			if got := f.text(`SELECT status || ' ' || step || ' ' || branch || ' ' || burst_barred FROM workflow_runs WHERE id = $1`, run); got != "queued 2 wf-work landing" {
+				t.Errorf("run = %q, want queued at the landing step with its branch", got)
+			}
+			f.pass()
+			f.on(run, "seed-host", "while queued at home beside a box with room")
+			if _, err := f.eng.MoveRunHost(workflow.WithDevboxAccepted(t.Context()), f.accountID, run, loginsBox); err == nil {
+				t.Error("it was put back on the box")
+			}
+			f.now = f.now.Add(time.Minute)
+			f.load("seed-host", 5)
+			f.pass()
+			prompt := f.text(`SELECT c.args->'agent'->>'prompt' FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)
+			if !strings.Contains(prompt, "step 3 of 4") || strings.Contains(prompt, "said it was missing") {
+				t.Error("the agent at home is not told to start at the landing step, or is told of a missing login")
+			}
+		})
+	}
+}
+
+// A landing begun at the landing step itself (a run already there) goes home too; a report of one
+// already pushed, and leaving the step, are taken where they are.
+func TestALandOnABoxIsSentHome(t *testing.T) {
+	t.Parallel()
+	for move, home := range map[string]bool{"land": true, "base-check": true, "next": false} {
+		t.Run(move, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			f.allow("example/app")
+			f.landAfter("land")
+			run := f.running("/w/app")
+			f.exec(`UPDATE workflow_runs SET step = 2 WHERE id = $1`, run)
+			if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: move, Summary: "Landed."}); err != nil {
+				t.Fatal(err)
+			}
+			want := "2 landing"
+			if !home {
+				want = "3 "
+			}
+			if got := f.text(`SELECT step || ' ' || burst_barred FROM workflow_runs WHERE id = $1`, run); got != want {
+				t.Errorf("run is %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A push that failed is said to the agent that lands at home, so it does not land an old branch.
+func TestALandingAfterAFailedPushSaysSo(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.landAfter("land")
+	run := f.running("/w/app")
+	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."}); err != nil {
+		t.Fatal(err)
+	}
+	f.pushed(run, "failed", "remote hung up")
+	f.on(run, "seed-host", "after its push failed")
+	f.now = f.now.Add(time.Minute)
+	f.load("seed-host", 5)
+	f.pass()
+	prompt := f.text(`SELECT c.args->'agent'->>'prompt' FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)
+	if !strings.Contains(prompt, "remote hung up") || !strings.Contains(prompt, "do not land until") {
+		t.Error("the agent at home is not told that the branch may be old")
+	}
+}
+
+// With no computer of its own to go to, a run lands where it is.
+func TestARunWithNoOtherHostLandsOnItsBox(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.landAfter("land")
+	run := f.running("/w/app")
+	f.exec(`UPDATE hosts SET archived_at = $1 WHERE name = 'seed-host'`, f.now)
+	msg, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "next", Summary: "Sent."})
+	if err != nil || !strings.Contains(msg, "Step 3 of 4: Ship it") {
+		t.Fatalf("%q %v", msg, err)
+	}
+	if got := f.text(`SELECT step || ' ' || burst_barred FROM workflow_runs WHERE id = $1`, run); got != "2 " {
+		t.Errorf("run is %q", got)
+	}
+}
+
+// Going home to land is no missing login: a retry or follow-up of such a run may use a box again.
+func TestARunThatLandedAtHomeDoesNotKeepItsRetryOffBoxes(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	run := f.queued("seed-host", "/w/app")
+	allows := func() string {
+		return f.text(`SELECT devbox_allows($1, $2, $3, ARRAY['/w/app'])::text`, f.accountID, f.workflow, run)
+	}
+	for _, tc := range []struct{ barred, status, want string }{
+		{"landing", "queued", "false"}, {"landing", "running", "false"}, {"landing", "succeeded", "true"}, {"landing", "failed", "true"},
+		{"returned", "failed", "false"}, {"scheduled", "succeeded", "false"},
+	} {
+		f.exec(`UPDATE workflow_runs SET burst_barred = $2, status = $3 WHERE id = $1`, run, tc.barred, tc.status)
+		if got := allows(); got != tc.want {
+			t.Errorf("%s, %s: allowed = %s, want %s", tc.barred, tc.status, got, tc.want)
+		}
+	}
+}
+
 // signoffStep makes the step running runs are at a sign-off.
 func (f *loginsFixture) signoffStep() {
 	f.t.Helper()
@@ -894,8 +1042,8 @@ func TestAnAgentOnABoxWithPDWIsToldItMayRead(t *testing.T) {
 			if !strings.Contains(prompt, "fail --run "+run+" --blocked-by credential") {
 				t.Error("not told the way home")
 			}
-			if tc.pdw && !strings.Contains(prompt, "landing or deploying") {
-				t.Error("not told that landing and deploying with a missing login goes home")
+			if !strings.Contains(prompt, "Landing and deploying always run on the run's own computer") {
+				t.Error("not told that landing and deploying run at home")
 			}
 		})
 	}

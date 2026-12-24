@@ -240,7 +240,8 @@ func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Defin
 
 	var missing string
 	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT text FROM workflow_run_events
-		WHERE run_id = $1 AND kind = 'devbox_return' ORDER BY id DESC LIMIT 1), '')`, r.ID).Scan(&missing); err != nil {
+		WHERE run_id = $1 AND kind = 'devbox_return'
+			AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND burst_barred = 'landing') ORDER BY id DESC LIMIT 1), '')`, r.ID).Scan(&missing); err != nil {
 		return "", err
 	}
 	if missing != "" {

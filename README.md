@@ -519,7 +519,7 @@ The hierarchy is hosts > workspaces > agents:
 - `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
   need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
-  `workflow_runs.burst_barred` (`scheduled`, or `returned` from a box for a missing login) and
+  `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, or `landing`: it left one to land) and
   `burst_accepted_at` (a person chose the box, warned) are what it remembers of a run (Burst
   devboxes and logins, below).
 - `devbox_listing_refusals`: the devbox orders Hetzner refused (Robot's 412), with its message, until
@@ -4389,12 +4389,19 @@ guessed from a task's text.
   queued on its own host at the same step (a `devbox_return` event). Its new orchestrator is told that part of
   the step may be done already, and to check before repeating anything outside the repository (a
   message, an order). Any ask that would get a password field counts, on a sign-off step too. An agent
-  on a box that reads PDW is told so when it starts, and that a PDW write, the vault, SSH to another
-  computer, or landing or deploying a project that takes one of those is a missing login too. Any other ask
+  on a box that reads PDW is told so when it starts, and that a PDW write, the vault or SSH to another
+  computer is a missing login too. Any other ask
   there must say what it is about with `--blocked-by`, or it is refused before anyone is asked, so a
   login asked for in other words is named first; a sign-off needs that only when its note mentions
   logins. After that it never goes to a box again, and asks as usual. An account with no
   other host has nowhere to send it, so there the ask waits as usual.
+- **Landing and deploying run on the run's own computer.** A V1 run on a box goes home the same way,
+  without its agent asking, as it moves into a step that lands or deploys: one whose id is `land` or
+  `deploy`, or has either word in it (`land-and-deploy`). `workflow land` from a box at that step
+  sends it home too. The step starts there with another agent, which is told if the branch could not be
+  pushed. Every agent on a box is told this as it starts, whether or not the box reads PDW. The run
+  stays off boxes from then on; a retry or follow-up of it may use one. Only a run no permanent host
+  can take lands from its box.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`, or another host's folder for a

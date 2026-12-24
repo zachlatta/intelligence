@@ -1821,7 +1821,8 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	e.afterCommit(ctx, func(ctx context.Context) {
 		e.sendFailureAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
-		if m.Move == "ask" || m.Move == "fail" {
+		switch m.Move {
+		case "ask", "fail", "next", "skip", "back", "land", "base-check": // what may send it home
 			e.reconcileDevboxReturnsBestEffort(ctx)
 		}
 		flushPushes()
@@ -2231,6 +2232,15 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
 			return "", err
 		}
+		if landsAt(r.Def, r.Step+1) {
+			entered := r
+			entered.Status, entered.Step = Running, r.Step+1
+			if msg, gone, err := e.goHomeToLand(ctx, tx, entered); err != nil {
+				return "", err
+			} else if gone {
+				return fmt.Sprintf("Step %d is done.\n\n%s", r.Step+1, msg), set(Running, r.Step+1, "")
+			}
+		}
 		d, err := e.fillModels(ctx, tx, r, r.Step+1)
 		if err != nil {
 			return "", err
@@ -2284,6 +2294,15 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
 			return "", err
+		}
+		if landsAt(r.Def, to) {
+			entered := r
+			entered.Status, entered.Step = Running, to
+			if msg, gone, err := e.goHomeToLand(ctx, tx, entered); err != nil {
+				return "", err
+			} else if gone {
+				return msg, set(Running, to, "")
+			}
 		}
 		d, err := e.fillModels(ctx, tx, r, to)
 		if err != nil {

@@ -76,7 +76,9 @@ What is in it, matching the primary agent host:
 - Tailscale, Go, Node, Bun, uv, a JDK (21), gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
   `codex` and `paseo` (npm), all at the primary agent host's versions. `agy` and `pdw` have no public pinned
   download, so the build copies them from its own `PATH` (or `DEVBOX_AGY`/`DEVBOX_PDW`) and
-  records their sha256. Both update themselves.
+  records their sha256. `agy` updates itself. `pdw` does until the box
+  reads PDW through the server (PDW, below), which serves no `pdw` releases: from then on it stays at
+  the version it has.
 - `intelligence` built from the commit, at `~/.local/bin/intelligence` (the host client, a user
   unit) and `/usr/local/lib/intelligence/intelligence` (the probe). Both units start only once
   provisioning writes `~/.config/intelligence/host.env` and `/etc/intelligence/probe.env`.

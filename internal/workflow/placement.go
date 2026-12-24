@@ -556,11 +556,14 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 				return err
 			}
 			if toBox {
-				var returned bool
-				if err := tx.QueryRow(ctx, "SELECT burst_barred = 'returned' FROM workflow_runs WHERE id = $1", r.ID).Scan(&returned); err != nil {
+				var barred string
+				if err := tx.QueryRow(ctx, "SELECT burst_barred FROM workflow_runs WHERE id = $1", r.ID).Scan(&barred); err != nil {
 					return err
 				}
-				if returned {
+				if barred == "landing" {
+					return conflict("this run left a burst devbox to land: landing and deploying run on a permanent host")
+				}
+				if barred == "returned" {
 					return conflict("this run already came back from a burst devbox, where a login it needs was missing: it stays on a permanent host")
 				}
 				if !devboxAccepted(ctx) {
