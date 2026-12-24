@@ -392,10 +392,9 @@ func TestMultiScheduleBurstDoesNotStarveDeveloperRun(t *testing.T) {
 	devRun := startRun(t, h, wf, "waiting developer run")
 	// 5 scheduled runs arrive right behind it.
 	var schedRuns []string
-	for i := range 5 {
+	for range 5 {
 		clock.Add(time.Second)
 		schedRuns = append(schedRuns, runScheduleNowAPI(t, h, schedID))
-		_ = i
 	}
 
 	// Open 1 slot per minute (70% CPU). First 3 scheduled runs go first; on the 4th slot,

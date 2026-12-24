@@ -5308,8 +5308,8 @@ else from `created_at`):
 3. `approved_signoff`, `landing` or `watch`: runs whose sign-off was approved, that are landing, or
    whose change landed.
 4. `scheduled`: runs a schedule started.
-5. `resumed`: runs that began and are back in the queue (answered, a start retry, or home from a
-   devbox).
+5. `resumed`: runs that began and are back in the queue (answered, home from a devbox, or a
+   start retry once an agent or workspace of theirs exists).
 6. `normal`: new runs.
 
 Tiers 3 to 6 all start only with room on the host (above). `workflow_run_queue_priority` adds each

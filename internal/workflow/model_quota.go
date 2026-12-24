@@ -357,7 +357,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				if _, err := e.resolveModelWait(ctx, tx, r.ID, "ask_resolved", nil); err != nil {
 					return err
 				}
-				if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, fmt.Sprintf("Resolved model-availability ask for %s: an eligible model returned; queued at the front to resume.", token)); err != nil {
+				if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, fmt.Sprintf("Resolved model-availability ask for %s: an eligible model returned; queued to resume.", token)); err != nil {
 					return err
 				}
 				if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {

@@ -23,6 +23,7 @@ type ScheduledRun struct {
 	RequestedAt   time.Time
 }
 
+// scheduledRunContext is the schedule starting a run: its id and queue priority.
 type scheduledRunContext struct {
 	scheduleID    string
 	queuePriority string
@@ -30,6 +31,7 @@ type scheduledRunContext struct {
 
 type scheduledRunCtxKey struct{}
 
+// withScheduledRun marks ctx as starting a run of schedule scheduleID.
 func withScheduledRun(ctx context.Context, scheduleID, queuePriority string) context.Context {
 	return context.WithValue(ctx, scheduledRunCtxKey{}, scheduledRunContext{
 		scheduleID:    scheduleID,
@@ -50,7 +52,7 @@ func (e *Engine) StartScheduledRunTx(ctx context.Context, tx pgx.Tx, account int
 		return "", bad("schedule %q is not a schedule id", sr.ScheduleID)
 	}
 	ctx = withExplicitTitle(ctx, strings.TrimSpace(sr.Title))
-	ctx = WithOrchestratorOverride(withScheduledRun(withSchedule(ctx), sr.ScheduleID, sr.QueuePriority), sr.Override)
+	ctx = WithOrchestratorOverride(withScheduledRun(ctx, sr.ScheduleID, sr.QueuePriority), sr.Override)
 	var deps []resolvedDep
 	if len(sr.DependsOn) > 0 {
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {

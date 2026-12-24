@@ -1004,15 +1004,14 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 
 // roomDecision says why a run (candidate's id, "" for a new one; its workflow, repository and
 // memory estimate; its queue tier 1..6) has to wait on host (blockReason), or why it can start now
-// (admitReason: normal, balloon ceiling, light run, solo or unmonitored, after measured light when it is
-// past a limit). A run waits only for runs
-// queued strictly ahead of it in (tier, age) order that can start now, or for one ahead that only
-// runs started after it keep waiting (heldFor). A lower-tier run (for example a large developer
-// run) ahead only by creation time is never ahead of a higher-tier run (for example a scheduled or
-// approved run) and cannot block it, and one given a fairness turn is ahead of a scheduled run only
-// while it can start now. Exactly one of blockReason and admitReason is non-empty.
-// It is judged at its own place, by when it was queued (a new run: now). Call it holding the host's
-// queue lock (lockQueue).
+// (admitReason: normal, balloon ceiling, light run, solo or unmonitored, after measured light when
+// it is past a limit). A run waits only for runs queued strictly ahead of it in (tier, age) order
+// that can start now, or for one ahead that only runs started after it keep waiting (heldFor). A
+// lower-tier run (for example a large developer run) ahead only by creation time is never ahead of
+// a higher-tier run (for example a scheduled or approved run) and cannot block it, and one given a
+// fairness turn is ahead of a scheduled run only while it can start now. Exactly one of blockReason
+// and admitReason is non-empty. It is judged at its own place, by when it was queued (a new run:
+// now). Call it holding the host's queue lock (lockQueue).
 func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, workflowID, repo string, memory memoryEstimate, candidateTier int) (blockReason, admitReason string, err error) {
 	queuedAt := e.Now()
 	if candidateID != "" {

@@ -27,10 +27,7 @@ func unwarned(host string) error {
 	return conflict("%s Only the account's owner can use it anyway, by confirming that they read this (acceptNoLogins).", DevboxNoLogins(host))
 }
 
-type (
-	devboxAcceptedKey struct{}
-	scheduledKey      struct{}
-)
+type devboxAcceptedKey struct{}
 
 // WithDevboxAccepted marks ctx as a person's choice of a burst devbox by name, made after reading
 // DevboxNoLogins.
@@ -43,14 +40,9 @@ func devboxAccepted(ctx context.Context) bool {
 	return ok
 }
 
-// withSchedule marks ctx as starting a schedule's run.
-func withSchedule(ctx context.Context) context.Context {
-	return context.WithValue(ctx, scheduledKey{}, true)
-}
-
+// scheduledStart says whether ctx is starting a schedule's run (withScheduledRun).
 func scheduledStart(ctx context.Context) bool {
-	ok, _ := ctx.Value(scheduledKey{}).(bool)
-	return ok
+	return scheduledRunFrom(ctx).scheduleID != ""
 }
 
 // devboxWork is what the rule decides on: a workflow in the projects it works in, as run (""

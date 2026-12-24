@@ -53,7 +53,8 @@ func (rk queueRank) ownTier() int {
 	return rk.Tier
 }
 
-// SQL expressions matching workflow_run_queue for table alias r (workflow_runs), v (workflow_versions),
+// SQL expressions with the same rules as the workflow_run_queue_priority view (change both together: a
+// view change is a new migration), for table alias r (workflow_runs), v (workflow_versions),
 // and ws (LEFT JOIN workflow_schedules ON ws.id = r.schedule_id).
 const queueTierSQL = `CASE
 	WHEN r.started_by_hand THEN 1
