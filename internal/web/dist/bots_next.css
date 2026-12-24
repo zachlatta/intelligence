@@ -473,6 +473,21 @@ body.bots-next-body {
   border-radius: 14px;
   background: var(--panel);
 }
+#bots-next .outliner-card-frame {
+  display: block;
+  width: 100%;
+  height: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+}
+#bots-next [data-outliner-card]:not([data-state=shown]) .outliner-card-frame {
+  position: absolute;
+  inset: 0;
+  height: 100% !important;
+  opacity: 0;
+  pointer-events: none;
+}
 #bots-next .search-pill:focus-within {
   outline: 2px solid var(--accent);
 }
@@ -893,6 +908,9 @@ body.bots-next-body {
 }
 #bots-next .min-h-11 {
   min-height: calc(var(--spacing, 0.25rem) * 11);
+}
+#bots-next .min-h-20 {
+  min-height: calc(var(--spacing, 0.25rem) * 20);
 }
 #bots-next .min-h-56 {
   min-height: calc(var(--spacing, 0.25rem) * 56);

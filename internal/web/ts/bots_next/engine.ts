@@ -785,7 +785,7 @@ export class Engine {
         return;
       }
       const { boot: next, complete } = completeBoot(JSON.parse(raw));
-      this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs };
+      this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs, outliner: next.outliner };
       if (this.stale && complete) {
         this.stale = false;
         this.bots = new Set(next.roster.bots.map((b) => b.id));

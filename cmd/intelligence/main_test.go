@@ -416,6 +416,33 @@ func TestServerConfigReadsTheAssemblyAIKey(t *testing.T) {
 	}
 }
 
+// OUTLINER_URL is one exact origin, written as a browser writes it, and never Intelligence's own: the
+// page frames it with allow-same-origin.
+func TestServerConfigReadsTheOutlinersAddress(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app", "PUBLIC_URL": "https://intelligence.example.com:8443"}
+	for raw, want := range map[string]string{
+		"":                                  "",
+		"https://outliner.example.com:8443": "https://outliner.example.com:8443",
+		" https://Outliner.example.com/ ":   "https://outliner.example.com",
+		"https://outliner.example.com:443":  "https://outliner.example.com",
+		"http://localhost:8765":             "http://localhost:8765",
+		"http://127.0.0.1:80":               "http://127.0.0.1",
+	} {
+		base["OUTLINER_URL"] = raw
+		if c, err := serverConfig(env(base)); err != nil || c.OutlinerURL != want {
+			t.Errorf("OUTLINER_URL=%q: %q, %v; want %q", raw, c.OutlinerURL, err, want)
+		}
+	}
+	for _, bad := range []string{"outliner.example.com", "http://outliner.example.com", "https://outliner.example.com/proposals", "https://outliner.example.com?x=1", "https://outliner.example.com#x",
+		"https://someone@example.com", "https://*.example.com", "https://a.example.com,https://b.example.com", "https://a.example.com https://b.example.com", "https://a.example.com:0", "https://a.example.com:99999",
+		"https://a.example.com:", "javascript:alert(1)", "https://intelligence.example.com:8443", "https://INTELLIGENCE.example.com:8443/"} {
+		base["OUTLINER_URL"] = bad
+		if c, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "OUTLINER_URL") {
+			t.Errorf("OUTLINER_URL=%q accepted as %q: %v", bad, c.OutlinerURL, err)
+		}
+	}
+}
+
 func TestServerConfigTurnsEmailTriggersOnWithBothGoogleSettings(t *testing.T) {
 	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
 	if c, err := serverConfig(env(base)); err != nil || c.Google != nil || c.EmailKey != nil {

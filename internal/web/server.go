@@ -44,6 +44,9 @@ import (
 type Config struct {
 	// PDWURL, PDWKey and PDWAccount turn voice memo triggers on for the account named PDWAccount.
 	PDWURL, PDWKey, PDWAccount string
+	// OutlinerURL is the Outliner's origin (OUTLINER_URL): the one site whose proposal cards a bot's
+	// chat frames. "": none.
+	OutlinerURL string
 	// HostAlerts, when set, gets one phone notification when a host of PDWAccount's stops
 	// reporting for hostwatch.After, and one when it reports again (internal/hostwatch),
 	// and one when an answer-expected run of PDWAccount's fails (workflow.Engine.Notify).

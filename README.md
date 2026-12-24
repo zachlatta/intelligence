@@ -240,7 +240,7 @@ The hierarchy is hosts > workspaces > agents:
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
   `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
-  invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
+  invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
@@ -2751,6 +2751,39 @@ no network access of its own. Tests:
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
 `TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`), `TestBotChatSecretSignoffBrowser` (all four cards in light and dark at 390 px and desktop, and a sign-off's secrets given in the chat) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
+
+#### The Outliner's proposal card
+
+A proposal in the Outliner (a separate app, with its own sign-in) shows as a card in Bots
+(`/bots`), under the reply of the bot that made it: the owner reads, edits, approves and rejects it
+there. The card is the Outliner's own page in a frame. Nothing about the proposal goes through
+Intelligence, which keeps only its id. `OUTLINER_URL` turns the cards on; without it a reply's link is
+all there is.
+
+- **What makes a card.** Only the result of the `outliner` MCP server's own `propose_mutation` or
+  `review_proposals`, called directly by the bot's agent, whose `card.resource_uri` is
+  `ui://outliner/proposal`. The same text from another server or tool, a shell command or a message
+  makes none (`internal/bot/outliner_cards.go`). Of the result the server keeps the proposal's id, a
+  UUID, or that it was the list, in `bot_mcp_app_invocations`; the address in it is never read. It
+  keeps that without the setting too, so a card of an earlier message shows once it is set.
+- **The address** is made from `OUTLINER_URL` alone: `/proposals/{id}/card`, or `/proposals/card` for
+  the list. The page checks it again before it frames it.
+- **The frame** (`mountOutlinerCard` in `ts/bots/mcp_host.ts`) is no MCP App and has rules of its own:
+  `sandbox="allow-scripts allow-forms allow-same-origin"`, no popups, and never this site's own origin.
+  `allow-same-origin` lets the card use the Outliner's own cookie, which the browser sends only when
+  the two addresses are of one site; the Outliner names the one origin that may frame it. Intelligence
+  sends nothing into the frame and hears three notifications, from that window on that origin alone:
+  `ui/notifications/size-changed` (40 to 1400 px), `ui/open-link` (safe links; one that leaves the
+  Outliner asks first) and `outliner/proposal-changed`.
+- **A change is not a decision.** `outliner/proposal-changed` loads the other open cards that show that
+  proposal again. It tells no bot, starts nothing and is stored nowhere; the Outliner holds what was
+  decided.
+- **One card for a proposal in a chat**, at its newest place, and one for the list. A card the owner has
+  used stays where it is and as it is, with what was typed in it, while messages arrive; the newer
+  place links to it. A signed-out card gives back the focus it takes when it loads, so what is being
+  written to the bot does not go on in its password field.
+- **Open in Outliner** is under every card. When the frame does not load, or the phone is offline, a
+  line says so, with **Try again**; it also loads by itself once the phone is back online.
 
 ### Accounts and host keys
 
@@ -6165,7 +6198,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
   `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
-  confirm before opening external links. Living pages open from the header's ▾ menu and
+  confirm before opening external links. A proposal in the Outliner has a card of its own kind (The
+  Outliner's proposal card). Living pages open from the header's ▾ menu and
   from the slide-over Workspace drawer, over the whole chat (with Edit and All pages), each at its
   own address, `/bots/{slug}/pages/{name}`. Its composer is one rounded pill (Enter sends,
   Shift+Enter adds a new line, ⌘/Ctrl+Enter also sends; on touch-only devices Enter keeps its
@@ -8073,6 +8107,11 @@ Server:
   Retry deadlines and exponential backoff (1–64s plus jitter, or a longer `Retry-After`)
   are stored in `gmail_connections`, shared across server instances and restarts.
 - `PUBLIC_URL`: optional; the server's origin, for Google's redirect. Default each request's.
+- `OUTLINER_URL`: optional, not secret; the Outliner's origin, exactly `https://host[:port]` with no
+  path or closing slash, which shows its proposals as cards in Bots (The Outliner's proposal card).
+  Empty by default: no cards. It must be on the same site as `PUBLIC_URL` (or the card's sign-in does not
+  hold) but not the same origin, and the Outliner must allow `PUBLIC_URL`'s origin to frame it. The
+  server does not start with another form of address. Pages already open show cards once reloaded.
 - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT`: optional, together; turn on native
   Web Push notifications for the installable PWA (Android Chrome "Add to Home screen" / "Install
   app"). Generate a fresh key pair with `intelligence vapid-keys -subject mailto:you@example.com`

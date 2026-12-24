@@ -8,6 +8,7 @@ import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
+import { isOutlinerCard, OutlinerCard } from "./outliner_card";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 
@@ -187,7 +188,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       {post && <PostReason post={post} chat={chat} />}
       {html && <Html html={html} className="text-base" />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
-      {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />)}
+      {message?.cards?.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />))}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
       )}

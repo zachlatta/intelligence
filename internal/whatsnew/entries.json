@@ -1,5 +1,13 @@
 [
   {
+    "id": "outliner-proposal-cards",
+    "released": "2026-12-24",
+    "title": "Decide on contract proposals right in a bot's chat",
+    "summary": "When a bot proposes a change to your contracts in the Outliner, the proposal now shows as a card under its reply in Bots (/bots), on the web and in the Android app. Read it, edit the wording, then approve or reject it there. You sign in to the Outliner in the card itself, and Intelligence never sees that password. What you type stays while new messages arrive. Open in Outliner under each card opens the full page. The cards show once your server has the Outliner's address (OUTLINER_URL).",
+    "media": "outliner-proposal-cards.png",
+    "mediaAlt": "The Bots page on a local instance with invented data. Under Chief's reply, I proposed a sign at the gate, and a time for the watering, is a card titled Proposed change to the contracts, with a changed wording and a new bullet, each in a box to edit, then the buttons Approve, Reject, Save edits, Reload and Open review page. Below the card is the link Open in Outliner."
+  },
+  {
     "id": "urgent-alarm-and-emergency-notices",
     "released": "2026-12-23",
     "title": "Urgent bot notices sound like an alarm by day, stay quiet at night, and emergency notices can wake you",

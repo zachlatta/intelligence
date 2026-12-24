@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,6 +37,7 @@ type botsNextDemo struct {
 	hostKey    string
 	transcript *runPageDemo
 	workflow   string // that bots propose runs of
+	outliner   *fakeOutliner
 
 	mu          sync.Mutex // the transcript, and one control call at a time
 	agents      int
@@ -60,11 +62,21 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 		demo.srv.CloseClientConnections()
 		demo.srv.Close()
 	})
+	if at := os.Getenv("BOTS_NEXT_ADDR"); at != "" {
+		l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = demo.srv.Listener.Close()
+		demo.srv.Listener = l
+	}
 	demo.URL = "http://" + demo.srv.Listener.Addr().String()
+	demo.outliner = newFakeOutliner(t, demo.URL)
 	aai := fakeAssemblyAI(t, "throwaway", "temp-token")
 	h, d := dbServerWithPublicURL(t, demo.URL, func(c *Config) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 		c.AssemblyAIKey, c.AssemblyAITokenURL = "throwaway", aai.URL
+		c.OutlinerURL = cmp.Or(os.Getenv("BOTS_NEXT_OUTLINER"), demo.outliner.URL)
 	})
 	ts := h.(*testServer)
 	ctx := t.Context()
@@ -235,6 +247,9 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	case "oldpages": // whether Bots pages are an older version's
 		demo.oldPages.Store(v("on") != "")
 		return "", nil
+	case "outliner": // whether the Outliner can be reached
+		demo.outliner.down.Store(v("down") != "")
+		return demo.outliner.URL, nil
 	case "pass": // the engine's next pass, which nothing here runs by itself
 		return "", demo.ts.srv.botEngine.Pass(ctx)
 	case "posts": // how the next posted messages fare
@@ -271,6 +286,18 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 			err = demo.transcript.add(ctx, agent, time.Now(), item)
 		}
 		return "", err
+	case "mcp": // the turn's agent called a tool of an MCP server, which answered result
+		var agent string
+		if err := db.QueryRow(ctx, `SELECT agent_id FROM bot_turns WHERE id = $1`, v("turn")).Scan(&agent); err != nil {
+			return "", err
+		}
+		item, err := json.Marshal(map[string]any{"type": "tool_call", "name": "mcp__" + v("server") + "__" + v("tool"), "status": "completed",
+			"mcp":    map[string]string{"server": v("server"), "tool": v("tool")},
+			"detail": map[string]any{"type": "unknown", "output": map[string]any{"output": json.RawMessage(v("result"))}}})
+		if err != nil {
+			return "", err
+		}
+		return "", demo.transcript.add(ctx, agent, time.Now(), string(item))
 	case "reply": // the turn posts its reply, as intelligence bot reply does
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/reply", map[string]string{"text": v("text")})
 	case "host": // the turn's agent runs another of intelligence bot's commands: delegate, notify
@@ -338,7 +365,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "saved_cards", "saved_posts", "live", "search", "stored", "dropped", "broken", "owner_main"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "saved_cards", "saved_posts", "live", "search", "stored", "dropped", "broken", "owner_main", "outliner"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
@@ -358,7 +385,8 @@ func TestBotsNextBrowser(t *testing.T) {
 // TestBotsNextScript serves the same throwaway bots to BOTS_NEXT_SCRIPT (a Python browser driver),
 // for the What's New demo, measurements and reviews: BOTS_NEXT_SCRIPT=driver.py BOTS_NEXT_OUT=dir
 // go test -run TestBotsNextScript ./internal/web. The script gets the URL, the session cookie's
-// name and value, and the output directory.
+// name and value, and the output directory. BOTS_NEXT_ADDR is where it serves (any free port unless
+// set) and BOTS_NEXT_OUTLINER the origin of an Outliner to use instead of the stand-in.
 func TestBotsNextScript(t *testing.T) {
 	t.Parallel()
 	script := os.Getenv("BOTS_NEXT_SCRIPT")

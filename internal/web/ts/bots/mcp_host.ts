@@ -12,6 +12,8 @@
 //   enforces server-side app-visible read-only tool allowlisting.
 // - `ui/open-link` only opens safe relative `/` or `https:` (or same-origin `http:`) URLs;
 //   `javascript:`, `data:`, `vbscript:` and protocol-relative `//` URLs are refused.
+// - The Outliner's proposal card is not an MCP App and shares none of the above but the link check:
+//   mountOutlinerCard, at the end, has its rules.
 
 import { fetchJSON, querySQL } from "../api/client";
 import type { BotStreamCard, SQLResponse } from "../api/types.gen";
@@ -490,4 +492,181 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       mq?.removeEventListener?.("change", onThemeChange);
     },
   };
+}
+
+// The Outliner's proposal card is no MCP App: it is the Outliner's own page, on its own origin, with
+// its own sign-in (README, The Outliner's proposal card). So it has a host of its own here, which
+// frames only the origin the server is set to, hears three notifications from it, and sends nothing.
+
+const OUTLINER_CARD_PATH = /^\/proposals\/(?:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/)?card$/;
+/** A card that has loaded and said nothing for this long is a browser's error page. */
+const OUTLINER_QUIET_MS = 5000;
+/** So long after it has loaded a card may still ask to sign in, and take the focus for its password field. */
+const OUTLINER_SETTLE_MS = 3000;
+/** So long a browser counts a tap or a key as the reader's (navigator.userActivation.isActive). */
+const ACTIVATION_MS = 5000;
+const ACTS = ["keydown", "mousedown", "pointerup"]; // a touch that scrolls ends in none of them, and is no tap
+
+/** isOutlinerCardURL allows only origin's two card pages, written exactly so; origin is the server's setting, "" for none. */
+export function isOutlinerCardURL(raw: string, origin: string): boolean {
+  return origin !== "" && raw.startsWith(origin) && !/\s/.test(raw) && OUTLINER_CARD_PATH.test(raw.slice(origin.length));
+}
+
+/** What a card's place shows: loading until the card first says its height, failed when it does not. */
+export type OutlinerCardState = "loading" | "shown" | "failed";
+
+export interface OutlinerFrameOptions {
+  openLink?: (url: string) => void;
+  confirmOpenLink?: (url: string) => boolean;
+  onState?: (state: OutlinerCardState) => void;
+  /** The reader is in the card: what they type there is lost if its frame goes or loads again. */
+  onUsed?: () => void;
+  window?: Window;
+  document?: Document;
+}
+
+export interface OutlinerFrame {
+  iframe: HTMLIFrameElement;
+  quiet: number;
+  settle: number;
+  retry(): void;
+  destroy(): void;
+}
+
+/** The cards on the page: a change in one loads the others that show it again, but for those in use. */
+const outlinerFrames = new Set<{ of: string; used: boolean; load: () => void }>();
+
+/** mountOutlinerCard frames the Outliner's card at url; null when that is not a card of origin, or origin is this site. */
+export function mountOutlinerCard(url: string, origin: string, opts: OutlinerFrameOptions = {}): OutlinerFrame | null {
+  const win = opts.window ?? window;
+  const doc = opts.document ?? document;
+  // allow-same-origin would let a page of this site's own origin out of its sandbox
+  if (!isOutlinerCardURL(url, origin) || origin === win.location.origin) return null;
+  const openLink = opts.openLink ?? ((to: string) => void win.open(to, "_blank", "noopener,noreferrer"));
+  const confirmOpenLink = opts.confirmOpenLink ?? ((to: string) => win.confirm(`Open external link?\n\n${to}`));
+
+  const iframe = doc.createElement("iframe");
+  iframe.className = "outliner-card-frame";
+  iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-same-origin"); // no popups
+  iframe.setAttribute("loading", "lazy");
+  iframe.title = "Contract proposal in the Outliner";
+  iframe.src = url;
+
+  let state: OutlinerCardState = "loading";
+  let heard = false; // from the page loaded last
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settling = true; // the page loaded last may take the focus unasked
+  let settled: ReturnType<typeof setTimeout> | undefined;
+  let last: HTMLElement | null = null; // what has the focus here, or had it until the card took it
+  const show = (next: OutlinerCardState): void => {
+    if (next === state) return;
+    state = next;
+    opts.onState?.(next);
+  };
+  const load = (): void => {
+    heard = false;
+    settling = true;
+    clearTimeout(timer);
+    clearTimeout(settled);
+    iframe.src = url;
+  };
+  const self = { of: OUTLINER_CARD_PATH.exec(url.slice(origin.length))?.[1] ?? "", used: false, load };
+
+  const onMessage = (ev: MessageEvent): void => {
+    if (ev.origin !== origin || !iframe.contentWindow || ev.source !== iframe.contentWindow) return;
+    const msg: unknown = ev.data;
+    if (!isObj(msg) || msg.jsonrpc !== "2.0") return;
+    const params = isObj(msg.params) ? msg.params : {};
+    switch (msg.method) {
+      case "ui/notifications/size-changed": {
+        const h = params.height;
+        if (typeof h !== "number" || !Number.isFinite(h) || h <= 0) return;
+        iframe.style.height = `${Math.min(MAX_FRAME_HEIGHT, Math.max(MIN_FRAME_HEIGHT, Math.ceil(h)))}px`;
+        heard = true;
+        clearTimeout(timer);
+        show("shown");
+        return;
+      }
+      case "ui/open-link": {
+        const safe = isSafeOpenLinkURL(typeof params.url === "string" ? params.url : "", origin);
+        if (!safe || safe.startsWith("/")) return; // a path would be this site's, not the Outliner's
+        if (new URL(safe).origin === origin || confirmOpenLink(safe)) openLink(safe);
+        return;
+      }
+      case "outliner/proposal-changed": {
+        // Only what other cards show may be old now. It is no proof of a decision, and nobody is told.
+        const { id, status } = params;
+        if (typeof id !== "string" || !UUID_RE.test(id) || (status !== "saved" && status !== "approved" && status !== "rejected")) return;
+        for (const f of outlinerFrames) if (f !== self && !f.used && (f.of === "" || f.of === id)) f.load();
+        return;
+      }
+    }
+  };
+  let acted = -Infinity; // when the reader last tapped or typed in this page
+  const onAct = (): void => void (acted = performance.now());
+  const onFocusIn = (ev: Event): void => {
+    if (ev.target !== iframe) last = ev.target as HTMLElement;
+  };
+  const onFocusOut = (): void => void setTimeout(() => {
+    if (doc.activeElement === doc.body) last = null;
+  });
+  // A tap in the frame counts here too, though no event tells of it: so one that is not of this page.
+  const tapped = (): boolean => win.navigator.userActivation?.isActive === true && performance.now() - acted > ACTIVATION_MS;
+  // A page hears of a click in a frame of another origin only by losing its focus to it. A card that asks
+  // to sign in takes the focus too, once, when it has loaded: that goes back where it was, or what the
+  // reader is writing to the bot would go on in the card's password field. Not during the blur event: then
+  // the page shows the focus back in its place, while the keys still go to the card.
+  const onFocus = (): void => void setTimeout(() => {
+    if (doc.activeElement !== iframe) return;
+    if (settling && !tapped()) {
+      settling = false;
+      if (last?.isConnected) last.focus({ preventScroll: true });
+      else iframe.blur();
+      return;
+    }
+    if (self.used) return;
+    self.used = true;
+    opts.onUsed?.();
+  });
+  const onLoad = (): void => {
+    clearTimeout(settled);
+    settled = setTimeout(() => void (settling = false), frame.settle);
+    clearTimeout(timer);
+    if (!heard) timer = setTimeout(() => show("failed"), frame.quiet);
+  };
+  const retry = (): void => {
+    show("loading");
+    load();
+  };
+  const onOnline = (): void => {
+    if (state !== "shown") retry();
+  };
+
+  const frame: OutlinerFrame = {
+    iframe,
+    quiet: OUTLINER_QUIET_MS,
+    settle: OUTLINER_SETTLE_MS,
+    retry,
+    destroy(): void {
+      clearTimeout(timer);
+      clearTimeout(settled);
+      outlinerFrames.delete(self);
+      doc.removeEventListener("focusin", onFocusIn);
+      doc.removeEventListener("focusout", onFocusOut);
+      for (const t of ACTS) doc.removeEventListener(t, onAct, true);
+      win.removeEventListener("message", onMessage);
+      win.removeEventListener("blur", onFocus);
+      win.removeEventListener("online", onOnline);
+    },
+  };
+  outlinerFrames.add(self);
+  iframe.addEventListener("load", onLoad);
+  if (doc.activeElement !== doc.body) last = doc.activeElement as HTMLElement | null;
+  doc.addEventListener("focusin", onFocusIn);
+  doc.addEventListener("focusout", onFocusOut);
+  for (const t of ACTS) doc.addEventListener(t, onAct, true);
+  win.addEventListener("message", onMessage);
+  win.addEventListener("blur", onFocus);
+  win.addEventListener("online", onOnline);
+  return frame;
 }

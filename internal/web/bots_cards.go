@@ -473,6 +473,14 @@ func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, serve
 		}
 		return c, true
 
+	case bot.MCPServerOutliner:
+		path := bot.OutlinerCardPath(toolResult)
+		if a.cfg.OutlinerURL == "" || uri != bot.OutlinerProposalURI || path == "" {
+			return botStreamCard{}, false
+		}
+		c.AppURL = a.cfg.OutlinerURL + path // the Outliner's own page, framed as it is
+		return c, true
+
 	default:
 		// Never emit a dead 404 iframe for an MCP server this host cannot serve.
 		return botStreamCard{}, false
