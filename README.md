@@ -312,7 +312,7 @@ The hierarchy is hosts > workspaces > agents:
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
-  `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
@@ -5985,25 +5985,31 @@ turn's agent (`send_message`, `steer`, headed with the turn's id and asking for 
 both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
 (`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
 steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
-other. A turn goes `queued`, `starting` (a host took it),
+other. Before longer work on an owner's message the bot says in a line what it is checking
+(`intelligence bot reply --ack`, `bot_messages.ack`): that is no reply, so follow-ups still steer
+into the turn and its answer is still posted and notified. The turn prompt asks for it only when the
+turn has a message of the owner's, and never of a `legacy_prompt` bot, and a topic's turn may not post one; the first such turn
+(`firstOwnerTurnTx`) is also told to shape the bot's own files. A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
 threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
 
-**Lanes** (`internal/bot/lanes.go`). A bot runs one turn at a time until its owner lets it run more
-(`bots.max_turns`, below). Then it chats while it works: its turns run one at a time in
+**Lanes** (`internal/bot/lanes.go`). Newly created bots default to two turns at once
+(`bot.NewBotDefaultMaxTurns`: 2, one place always kept for chat; pass `maxTurns: 1` for a
+single-lane bot, and existing bots with `bots.max_turns IS NULL` stay at `bot.DefaultMaxTurns`: 1).
+With more than one, a bot chats while it works: its turns run one at a time in
 each lane, and lanes run at once. A thread's chat and goal turns are one lane, and each routine's
 turns are a lane of their own (`bot_turns.lane_id`), so neither a goal's long round in its own
 thread nor a routine holds up the main chat. The rules:
 
 - *One active turn per lane*: the unique index `bot_turns_one_active` on `(bot_id, lane_id)`. The
   server starts a turn once, under the bot's row lock, however many turns the bot runs.
-- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; NULL is the default,
-  `bot.DefaultMaxTurns`: 1, one turn at a time, each in the bot's main folder, chat first). More is
-  opted into, bot by bot; 3 is a goal, a routine and a chat (an agent is a process of several
-  hundred MB, and the smallest hosts have 16 GiB for every bot and workflow). With more than one,
-  one of the places is always chat's: goal rounds and routines never take the last. It holds
-  from the next turn on, with no restart.
+- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; new bots start at 2 via
+  `bot.NewBotDefaultMaxTurns`, while legacy rows with NULL stay at `bot.DefaultMaxTurns`: 1, one
+  turn at a time, each in the bot's main folder, chat first). Higher caps can be set per bot; 3 is
+  a goal, a routine and a chat (an agent is a process of several hundred MB, and the smallest hosts
+  have 16 GiB for every bot and workflow). With more than one, one of the places is always chat's:
+  goal rounds and routines never take the last. It holds from the next turn on, with no restart.
 - *Raising it for one bot*. The owner: `PUT /api/bots/{id} {"maxTurns": 3}`, or with an agent token
   that has `bot_edit`, `intelligence bot update <bot> --max-turns 3`. An agent proposes it for the
   owner to approve, with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":
@@ -6140,8 +6146,9 @@ cannot have it (400), as its two sides would share the checkout. With it on:
 - *The owner never waits for it.* The place `max_turns` keeps for chat is the main chat's alone.
   In the background, within one thread too, the owner's answers and urgent messages go first, then other
   messages, then goal rounds and routines (`turnRank`). A
-  bot that runs one turn at a time (`max_turns` 1, the default) runs one in the background and the
-  main chat's beside it, so the owner's message starts at once. On a host whose client is older than
+  bot that runs one turn at a time (existing bots with `max_turns` NULL or explicit `1`, while new
+  bots default to `2`) runs one in the background and the main chat's beside it, so the owner's
+  message starts at once. On a host whose client is older than
   lanes the two share the bot's main folder. When background work
   has waited an hour for a start, the owner is told once (`bots.stall_told_at`).
   `bot_turns.from_owner` says whether a waiting turn keeps the owner waiting.
@@ -6196,8 +6203,8 @@ containers and model groups:
   made (`threadId`): its rounds, progress and questions are there, and a reply there answers it.
   The main chat gets one short line with a link when a goal starts, needs input, pauses or finishes
   (the background, with `owner_main`: The main chat, above).
-  It stays free to chat only for a bot with `owner_main`, or one that may run more than one turn at a time (`maxTurns` above 1,
-  and on the `paseo` runtime no repository: Lanes, above); for any other, the default, a message
+  It stays free to chat only for a bot with `owner_main`, or one that may run more than one turn at a time (`maxTurns` above 1 — the default for new bots is 2 —
+  and on the `paseo` runtime no repository: Lanes, above); for single-lane bots (`maxTurns` 1 or legacy NULL, or a shared Paseo checkout), a message
   there waits for the round at work, and the answer to `/goal` says so. A goal made before this keeps the thread it had. A bot works on one goal at a
   time; the others wait their turn.
 - **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
@@ -6621,7 +6628,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
@@ -6640,7 +6647,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
-| `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
+| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`); with `"ack": true`, posts a short word of what it is checking, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |

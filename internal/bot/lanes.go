@@ -18,11 +18,15 @@ import (
 // own, on a host that keeps them (hosts.bot_lanes). On an older host every turn works in the main
 // folder, so there they still run one at a time.
 
-// DefaultMaxTurns is how many turns of one bot run at once unless its maxTurns setting
-// (bots.max_turns) says otherwise: more than one is opted into, bot by bot. Three is a goal, a
-// routine and a chat; an agent is a process of several hundred MB, and the smallest hosts have
-// 8 CPUs and 16 GiB for every bot's and every workflow's agents.
+// DefaultMaxTurns is how many turns of a bot with bots.max_turns IS NULL run at once: kept at 1 so
+// existing bots never change concurrency on deploy. New bots start at NewBotDefaultMaxTurns.
 const DefaultMaxTurns = 1
+
+// NewBotDefaultMaxTurns is how many turns a newly created bot runs at once when maxTurns is not
+// set: two lets the owner chat while a goal or routine works, with one place always kept for chat.
+// Pass maxTurns: 1 for a single-lane bot (such as a canary); an attached Paseo checkout still runs
+// one turn at a time regardless (oneAtATime).
+const NewBotDefaultMaxTurns = 2
 
 // maxMaxTurns is the most a bot may be set to.
 const maxMaxTurns = 20

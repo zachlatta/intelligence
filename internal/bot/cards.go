@@ -585,7 +585,7 @@ func invocationDedupKey(server, resourceURI, toolName string, toolResult json.Ra
 
 func latestTurnBotMessageID(ctx context.Context, tx pgx.Tx, turnID string) (*int64, error) {
 	var id int64
-	err := tx.QueryRow(ctx, `SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, turnID).Scan(&id)
+	err := tx.QueryRow(ctx, `SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot' AND NOT ack ORDER BY id DESC LIMIT 1`, turnID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

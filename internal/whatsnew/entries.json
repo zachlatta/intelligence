@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-good-from-birth",
+    "released": "2026-12-24",
+    "title": "New bots chat while working and set themselves up from message 1",
+    "summary": "Newly created bots now default to 2 parallel turns (with 1 place always reserved for chat), so you can keep chatting while a goal or routine runs from the very first message; existing bots keep their current concurrency unchanged. In Bots (/bots), New bot -> Advanced settings and Bot settings now include a Turns at once field (default 2 for new bots; set 1 for a single-lane bot). Brand-new bots also tailor SOUL.md, USER.md, AGENTS.md, starter skills, and gated routines naturally on their first message from you, and send a quick one-line reply before longer tool work.",
+    "media": "bots-good-from-birth.png",
+    "mediaAlt": "The Bots app at /bots on a local instance with throwaway data, showing the New bot dialog with Advanced settings expanded and the Turns at once field defaulted to 2 (1 always kept for chat; new bots default to 2)."
+  },
+  {
     "id": "unarchive-a-bot",
     "released": "2026-12-24",
     "title": "Bring an archived bot back with one tap",

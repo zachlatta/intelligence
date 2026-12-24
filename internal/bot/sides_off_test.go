@@ -40,6 +40,7 @@ func TestWithOwnerMainOffABotIsExactlyAsBefore(t *testing.T) {
 	f := newEngineFixture(t)
 	f.laneHosts()
 	b := f.bot(f.ann, "helper")
+	f.maxTurns("helper", 1)
 	agent := Token(f.token(f.ann, "input"), "")
 	fresh := []string{"ackground thread", "--reason", "--pass-on", "only the owner and you", "side by side", "What your background work did"}
 	first := f.post1("helper", agent, NewMessage{Text: "A report", Urgent: true})

@@ -238,6 +238,7 @@ export interface BotSpec {
   repoUrl: string;
   notifyPolicy: string;
   allowEmergencyNotices: boolean;
+  maxTurns?: number;
   quietHours?: BotQuietHours | null;
   files: Record<string, string>;
 }
@@ -815,6 +816,7 @@ export interface BotStreamMessage {
   body: string;
   html: string;
   turnId: string;
+  ack?: boolean;
   backupModel?: string;
   backupFor?: string;
   clientMessageId?: string;

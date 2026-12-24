@@ -929,11 +929,13 @@ def creating(browser):
     expect(slug).to_have_value("gardener")
     group = form.get_by_label(re.compile("^Foreground model group"))
     check(group.evaluate("s => s.selectedOptions[0].textContent") == "Frontier Models", f"Frontier Models is not chosen: {group.inner_text()}")
+    expect(form.get_by_label(re.compile("^Turns at once"))).to_have_value("2")
     form.get_by_label("Emoji").fill("🌱")
     form.get_by_role("button", name="Create bot").click()
     expect(form).to_have_count(0)
     expect(app.chat.get_by_role("heading", name="Gardener")).to_be_visible()
     check(app.page.url == base + ROOT + "/gardener", f"at {app.page.url}")
+    check(sql("SELECT max_turns FROM bots WHERE slug = 'gardener'")[0][0] == 2, "new bot did not default to max_turns = 2")
     expect(app.roster("gardener")).to_contain_text("Waters the example plants.")
     # taken: the form stays and says so
     app.page.get_by_role("button", name="New bot").click()

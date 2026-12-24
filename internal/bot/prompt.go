@@ -144,6 +144,7 @@ type PromptInput struct {
 	OwnerRules        string         // account-level owner standing rules (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
+	FirstOwnerTurn    bool           // true on a non-legacy bot's first turn that answers the owner (firstOwnerTurnTx)
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -460,6 +461,16 @@ approved (yours alone, across turns); never ask for create.
 			t.WriteString(boundNote(m))
 			fmt.Fprintf(&t, "\n[%s, %s]\n%s\n", saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), body)
 		}
+		if in.FirstOwnerTurn && !bt.LegacyPrompt {
+			t.WriteString("\n## First-turn setup\n" +
+				"This is your first message from the owner. Act on what they asked right away instead of asking redundant setup questions.\n" +
+				"- Tailor `SOUL.md` (clear role/mission), `USER.md` (relevant owner context), and `AGENTS.md` (domain boundaries) to match their request (keep what is already specific).\n" +
+				"- If their request implies a repeatable bot-specific procedure, create your first `" + hostclient.BotSkillPath("<name>") + "` (with YAML `name` and `description` frontmatter). Keep fleet-wide tool/API/host/repo knowledge in PDW shared skills.\n" +
+				"- If their request implies a recurring check, set up (or propose, if scope/cadence needs confirmation) the right routine using a lightweight `--gate` command when possible.\n")
+		}
+		if !bt.LegacyPrompt && hasOwnerMessage(in.Messages) {
+			t.WriteString(ackPrompt)
+		}
 		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.\n")
 	default:
 		t.WriteString("\nThis is a heartbeat: check on your work. If there is nothing to tell the owner, answer exactly " + HeartbeatOK + ".\n")
@@ -545,6 +556,14 @@ func (in PromptInput) retryNote() string {
 	}
 	b.WriteString("The earlier try may have already taken actions before it failed. Check your thread history, files, and external state before taking any external or real-world action so you do not duplicate work.\n")
 	return b.String()
+}
+
+// ackPrompt is told on a turn with a message of the owner's, but to a bot with LegacyPrompt.
+const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s).\n"
+
+// hasOwnerMessage: one of msgs is the owner's, or a copy of theirs.
+func hasOwnerMessage(msgs []Message) bool {
+	return slices.ContainsFunc(msgs, func(m Message) bool { return m.Origin == OriginOwner || m.copyOf != 0 })
 }
 
 // historyMark says why a recalled message has no answer, if it has none.

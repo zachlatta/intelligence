@@ -42,7 +42,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model] [--bg-prefer-model]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>]             (needs create; primary also needs bot_edit)
+      New bots default to 2 parallel turns (1 always reserved for chat); pass --max-turns 1 for one turn at a time.
       A model group (its token, name or id: read model_groups) gives each new session the group's best
       eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
@@ -55,7 +56,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
       [--allow-emergency[=false]]                                                      (needs bot_edit; granting --allow-emergency requires owner approval in settings or via proposal)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
-      while a goal or routine runs. The default is 1, one turn at a time; 0 goes back to it.
+      while a goal or routine runs. New bots default to 2; 0 resets to the legacy default of 1.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
@@ -94,7 +95,8 @@ include --reason saying which request of the owner's this belongs to, and make t
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
-  intelligence bot reply --turn <id> --text <text>|@<file>|-
+  intelligence bot reply [--ack] --turn <id> --text <text>|@<file>|-
+      --ack posts a short progress acknowledgment without replacing your final answer or blocking follow-up steering.
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
       [--urgent] [--no-answer]   (primary bot only; its answer comes back by itself, once, unless --no-answer)
@@ -291,6 +293,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	maxTurns := fs.Int("max-turns", 0, "")
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
+	ack := fs.Bool("ack", false, "")
 	preempt := fs.Bool("preempt", false, "")
 	jsonOut := fs.Bool("json", false, "")
 	sessionFile := str("session-file")
@@ -353,6 +356,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
 			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
 		setBools(spec, visited)
+		if visited["max-turns"] {
+			spec["maxTurns"] = *maxTurns
+		}
 		return spec
 	}
 	buildUpdatePatch := func() map[string]any {
@@ -747,7 +753,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return usage(errors.Join(errors.New("reply needs --text <text>|@<file>|-"), err))
 		}
-		return withKey("/reply", map[string]string{"text": msg})
+		req := map[string]any{"text": msg}
+		if *ack {
+			req["ack"] = true
+		}
+		return withKey("/reply", req)
 	case "advise":
 		reqID := strings.TrimSpace(*goalIDFlag)
 		if reqID == "" && len(pos) > 0 {

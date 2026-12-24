@@ -603,6 +603,7 @@ var twoTurns = map[string]func(f *engineFixture) (first, second string){
 	"one turn at a time": func(f *engineFixture) (string, string) {
 		f.laneHosts()
 		f.bot(f.ann, "chief")
+		f.maxTurns("chief", 1)
 		return f.twoChats()
 	},
 	"routines at two places, one kept for chat": func(f *engineFixture) (string, string) {

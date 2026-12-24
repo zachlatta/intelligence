@@ -313,6 +313,7 @@ type Spec struct {
 	RepoURL               string            `json:"repoUrl"`
 	NotifyPolicy          string            `json:"notifyPolicy"`
 	AllowEmergencyNotices bool              `json:"allowEmergencyNotices"`
+	MaxTurns              int               `json:"maxTurns,omitempty"` // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
 	QuietHours            *QuietHours       `json:"quietHours"`
 	Files                 map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
 }
@@ -519,7 +520,7 @@ func normalize(b *Bot, quiet QuietHours) error {
 		return bad("notify policy is all, important, urgent_only or none, not %q", b.NotifyPolicy)
 	}
 	if b.MaxTurns < 0 || b.MaxTurns > maxMaxTurns {
-		return bad("maxTurns is 1 to %d turns at once, or 0 for the default (%d)", maxMaxTurns, DefaultMaxTurns)
+		return bad("maxTurns is 1 to %d turns at once, or 0 for the default (%d for new bots; %d for existing)", maxMaxTurns, NewBotDefaultMaxTurns, DefaultMaxTurns)
 	}
 	if b.OwnerMain && b.sharesCheckout() {
 		return bad("its main chat cannot be only you and the bot while its turns share one checkout: two would edit it at once. Take its repository off first")
@@ -576,7 +577,10 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
-		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt}
+		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt}
+	if b.MaxTurns == 0 {
+		b.MaxTurns = NewBotDefaultMaxTurns
+	}
 	if b.Runtime == "" {
 		b.Runtime = RuntimePaseo
 	}
@@ -633,13 +637,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
-				allow_emergency_notices)
+				allow_emergency_notices, max_turns)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28)
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0))
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -982,10 +986,14 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	if err != nil {
 		return "", "", err
 	}
+	posted := "If you already posted with `intelligence bot reply`, reply again for this."
+	if !b.LegacyPrompt {
+		posted = "If you already posted your answer with `intelligence bot reply` (an `--ack` is not one), reply again for this."
+	}
 	text := fmt.Sprintf("--- Follow-up in turn %s (bot %s) ---\n\n[%s, %s]\n%s\n\n"+
 		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
-		"answer (posted to the thread for you). If you already posted with `intelligence bot reply`, reply again for this.\n",
-		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
+		"answer (posted to the thread for you). %s\n",
+		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body, posted)
 	tells := b.OwnerMain && thread == b.DefaultThreadID && m.Origin == OriginOwner && seen != nil
 	if tells { // what came into the chat after the turn began, which the owner may be speaking of
 		var o otherSide

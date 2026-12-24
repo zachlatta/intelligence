@@ -179,4 +179,13 @@ describe("logic", () => {
     has(botPatch(form({ legacyPrompt: false })), { legacyPrompt: false });
     expect("legacyPrompt" in botPatch(form())).toBe(false);
   });
+
+  test("a new bot's empty turns at once is left to the server, and an emptied setting goes back to the default", () => {
+    has(botSpec(form({ maxTurns: "2" })), { maxTurns: 2 });
+    has(botSpec(form({ maxTurns: "1" })), { maxTurns: 1 });
+    expect("maxTurns" in botSpec(form({ maxTurns: "" }))).toBe(false);
+    has(botPatch(form({ maxTurns: "3" })), { maxTurns: 3 });
+    has(botPatch(form({ maxTurns: "" })), { maxTurns: 0 });
+    expect("maxTurns" in botPatch(form())).toBe(false);
+  });
 });

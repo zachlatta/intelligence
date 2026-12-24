@@ -114,6 +114,8 @@ func TestALateStartIsStoppedInAFolderInUse(t *testing.T) {
 			if repo {
 				f.maxTurns("chief", 3)
 				f.exec(`UPDATE bots SET repo = '/srv/checkout'`)
+			} else {
+				f.maxTurns("chief", 1)
 			}
 			late := f.say("chief", f.thread("chief", "Side"), "First.")
 			f.pass()

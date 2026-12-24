@@ -206,8 +206,8 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 	if err := d.Owner.QueryRow(t.Context(), `SELECT name, runtime, is_primary FROM bots WHERE id = $1`, chief.ID).Scan(&name, &runtime, &isPrimary); err != nil {
 		t.Fatal(err)
 	}
-	if n := maxTurns(); n != 0 {
-		t.Errorf("max_turns = %d after the undo, want the default", n)
+	if n := maxTurns(); n != bot.NewBotDefaultMaxTurns {
+		t.Errorf("max_turns = %d after the undo, want %d", n, bot.NewBotDefaultMaxTurns)
 	}
 	if name != "Chief" || runtime != "paseo" || isPrimary {
 		t.Fatalf("undone bot = %q %q primary=%v", name, runtime, isPrimary)

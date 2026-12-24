@@ -237,8 +237,21 @@ func turnActor(t Turn) Actor {
 	return Actor{Name: "turn:" + t.ID, Origin: origin, TurnID: t.ID}
 }
 
-// Reply posts text to the thread of the turn host is running, as the bot; in a topic's turn, to the topic.
+// Reply posts text to the thread of the turn host is running, as the bot, and marks the turn
+// replied so the agent's final transcript message is not posted again; in a topic's turn, to the topic.
 func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
+	return s.reply(ctx, account, host, turnID, text, false)
+}
+
+// AckReply posts a short word of what the turn is checking (bot_messages.ack), which is not its
+// answer: the turn has not replied, so the owner's follow-ups still steer into it, its final answer
+// is still posted and told to the owner, and failing after it is failing to answer. A topic's turn
+// has none.
+func (s *Store) AckReply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
+	return s.reply(ctx, account, host, turnID, text, true)
+}
+
+func (s *Store) reply(ctx context.Context, account int64, host, turnID, text string, ack bool) (Message, error) {
 	text, err := checkBody(text)
 	if err != nil {
 		return Message{}, err
@@ -247,20 +260,28 @@ func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text str
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		a := turnActor(*t)
 		if t.Kind == KindComms {
+			if ack { // the topic would take it for what the bot said
+				return conflict("a topic's turn posts no ack: go on, and answer in the topic")
+			}
 			posted, err := replyInTopicTx(ctx, tx, account, *t, text, now)
 			out = Message{ID: posted.Message.ID, BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
 			return err
 		}
 		out = Message{BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
-			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&out.ID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at, ack)
+			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8, $9) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now, ack).Scan(&out.ID); err != nil {
 			return err
 		}
-		if _, err := captureTurnMCPAppsTx(ctx, tx, account, *t, out.ID, now); err != nil {
-			return err
+		if !ack { // the turn's cards go with its answer
+			if _, err := captureTurnMCPAppsTx(ctx, tx, account, *t, out.ID, now); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
 			return err
+		}
+		if ack {
+			return nil
 		}
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
 		return err

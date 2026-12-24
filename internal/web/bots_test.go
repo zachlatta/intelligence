@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -372,5 +373,57 @@ func TestBotTurnDelegateRoute(t *testing.T) {
 	// Non-primary bot (and delegated turn) is refused 403.
 	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+delMsg.TurnID+"/delegate", `{"to":"chief","text":"Bounce"}`, hostJSON); rec.Code != http.StatusForbidden {
 		t.Fatalf("non-primary delegate = %d %s, want 403", rec.Code, rec.Body)
+	}
+}
+
+// POST /api/bot-turns/{id}/reply with {"ack": true} posts the short ack without marking the turn
+// replied so the final answer still posts and owner follow-ups still steer.
+func TestBotTurnAckReplyRoute(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	key := keyOf(t, h, "host-1")
+	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"chief","name":"Chief","provider":"claude","model":"m"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	rec := call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Audit the backups."}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("msg = %d %s", rec.Code, rec.Body)
+	}
+	var m bot.Message
+	decodeBotBody(t, rec.Body.Bytes(), &m)
+	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", "a-1"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/reply", `{"text":"Checking backups now.","ack":true}`, hostJSON(key)); rec.Code != http.StatusCreated {
+		t.Fatalf("ack reply = %d %s", rec.Code, rec.Body)
+	}
+	var replied bool
+	var outcome string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT replied, outcome FROM bot_turns WHERE id = $1`, m.TurnID).Scan(&replied, &outcome); err != nil {
+		t.Fatal(err)
+	}
+	if replied || outcome != "" {
+		t.Fatalf("after ack: replied=%v outcome=%q, want false and empty", replied, outcome)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/reply", `{"text":"All backups are green."}`, hostJSON(key)); rec.Code != http.StatusCreated {
+		t.Fatalf("final reply = %d %s", rec.Code, rec.Body)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT replied, outcome FROM bot_turns WHERE id = $1`, m.TurnID).Scan(&replied, &outcome); err != nil {
+		t.Fatal(err)
+	}
+	if !replied || outcome != "replied" {
+		t.Fatalf("after final reply: replied=%v outcome=%q, want true and replied", replied, outcome)
+	}
+	_, r := openBotStream(t, serve(t, h), ts.cookie, "/api/bots/chief/stream", "")
+	var frames runStreamLog
+	frames.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
+	acks := map[string]bool{}
+	for _, f := range frames.of("message") {
+		m := decodeFrame[botStreamMessage](t, f)
+		acks[m.Body] = m.Ack
+	}
+	if want := map[string]bool{"Audit the backups.": false, "Checking backups now.": true, "All backups are green.": false}; !maps.Equal(acks, want) {
+		t.Errorf("acks in the chat's stream = %v, want %v", acks, want)
 	}
 }

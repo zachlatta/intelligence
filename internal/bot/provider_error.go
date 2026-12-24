@@ -325,7 +325,7 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 			}
 			var replyMsgID int64
 			var body string
-			if err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' AND NOT ack ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, err
 			}
 			return turnNoticeMessageTx(ctx, tx, b, t.ID, t.ThreadID, replyMsgID, "bot_reply", b.Name, body, now)

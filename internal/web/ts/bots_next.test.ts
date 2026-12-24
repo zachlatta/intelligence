@@ -3,7 +3,7 @@ import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
-import { applyEvent, chatItems, emptyThread, hasNewer, hasOlder, isOpen, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
+import { applyEvent, chatItems, emptyThread, hasNewer, hasOlder, isOpen, lastMessageId, liveStatus, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { hitSpeaker, messageSearchQuery, parseSearchRow, searchTerms, snippetSegments } from "./bots_next/search.ts";
 import { answerTo, Engine, type GoalRef } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
@@ -131,6 +131,19 @@ describe("a thread's state", () => {
     expect(keys(t, [out])).toEqual(["message:c-x"]);
     t = applyEvent(t, "th-1", "turns", { turns: [turn("a", "failed")] });
     expect(keys(t)).toEqual(["message:c-x", "failed:failed-a"]);
+  });
+
+  test("an ack is a message of its own: the turn works on, and a failure after it is still said", () => {
+    let t = applyEvent(emptyThread(), "th-1", "message", msg(1, { role: "user", turnId: "a", fromOwner: true }));
+    t = applyEvent(t, "th-1", "turns", { turns: [turn("a", "running", { startedAt: "2026-12-21T10:00:01Z" })] });
+    t = applyEvent(t, "th-1", "activity", activity("a", ""));
+    t = applyEvent(t, "th-1", "message", msg(2, { turnId: "a", ack: true }));
+    expect(keys(t)).toEqual(["message:m-1", "message:m-2", "live:turn-a"]);
+    expect(liveStatus(t)?.text).toBe("Writing its reply"); // not "Finishing up"
+    const failed = applyEvent(applyEvent(t, "th-1", "turns", { turns: [turn("a", "failed")] }), "th-1", "ready", state());
+    expect(keys(failed)).toEqual(["message:m-1", "message:m-2", "failed:failed-a"]);
+    t = applyEvent(applyEvent(t, "th-1", "turns", { turns: [turn("a", "succeeded")] }), "th-1", "message", msg(3, { turnId: "a" }));
+    expect(keys(t)).toEqual(["message:m-1", "message:m-2", "message:turn-a"]);
   });
 
   test("a turn that could not start is said once, under the last message it had", () => {
