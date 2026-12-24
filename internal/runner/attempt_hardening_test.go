@@ -963,14 +963,44 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	h, fe := newFaultHost(t, "https://github.com/acme/app", shim)
 	baseNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	var clockOffset atomic.Int64
-	h.cfg.Now = func() time.Time { return baseNow.Add(time.Duration(clockOffset.Load())) }
+	var nowCalls atomic.Int64
+	nowTick := make(chan struct{}, 1)
+	h.cfg.Now = func() time.Time {
+		t := baseNow.Add(time.Duration(clockOffset.Load()))
+		nowCalls.Add(1)
+		select {
+		case nowTick <- struct{}{}:
+		default:
+		}
+		return t
+	}
+	waitNowCalls := func(want int64) int64 {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			if n := nowCalls.Load(); n >= want {
+				return n
+			}
+			select {
+			case <-nowTick:
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %d Now() calls (got %d)", want, nowCalls.Load())
+			}
+		}
+	}
 	h.cfg.AttemptPoll = 10 * time.Millisecond
 	h.cfg.AttemptLiveness = 0 // exercise the 10s default directly
 	h.restart()
 
 	var probes atomic.Int32
+	probeFired := make(chan struct{}, 4)
 	fe.onAlive = func(context.Context) (ExecResult, error, bool) {
 		probes.Add(1)
+		select {
+		case probeFired <- struct{}{}:
+		default:
+		}
 		return ExecResult{}, nil, false
 	}
 
@@ -985,29 +1015,42 @@ printf '{"head":"%s","source":".intelligence/gates.yaml","checks":[{"name":"test
 	}()
 	waitForFile(t, started, 5*time.Second)
 
-	// Multiple 10ms file polls at +0s and +9s must fire zero liveness probes before the 10s cadence.
-	time.Sleep(100 * time.Millisecond)
+	// Wait for runTrackedAttempt's StartedAt (1), waitAttempt's initial nextProbe (2), and at
+	// least 5 poll ticks (3..7) at +0s so nextProbe is guaranteed to be initialized to +10s
+	// before advancing the virtual clock.
+	waitNowCalls(7)
 	if n := probes.Load(); n != 0 {
 		t.Fatalf("fired %d liveness probes at +0s before 10s AttemptLiveness elapsed", n)
 	}
+
+	// Advance to +9s and wait for multiple poll ticks to observe +9s: still zero probes.
 	clockOffset.Store(int64(9 * time.Second))
-	time.Sleep(60 * time.Millisecond)
+	at9 := nowCalls.Load()
+	waitNowCalls(at9 + 3)
 	if n := probes.Load(); n != 0 {
 		t.Fatalf("fired %d liveness probes at +9s before 10s AttemptLiveness elapsed", n)
 	}
 
-	// Advancing past 10s must fire exactly one liveness probe and schedule the next 10s later.
+	// Advance past 10s: exactly one liveness probe must fire and reschedule nextProbe to +20.1s.
 	clockOffset.Store(int64(10*time.Second + 100*time.Millisecond))
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && probes.Load() < 1 {
-		time.Sleep(10 * time.Millisecond)
+	probeTimer := time.NewTimer(5 * time.Second)
+	select {
+	case <-probeFired:
+		probeTimer.Stop()
+	case <-probeTimer.C:
+		t.Fatalf("expected 1 liveness probe after 10s elapsed, got %d", probes.Load())
 	}
+	// fe.onAlive fires inside attemptAlive strictly before waitAttempt reschedules nextProbe via
+	// m.now().Add(liveness), so waiting for afterProbe+1 guarantees nextProbe is now +20.1s.
+	afterProbe := nowCalls.Load()
+	waitNowCalls(afterProbe + 1)
+
+	// Advance to +15s and wait for multiple poll ticks: must NOT re-fire before +20.1s.
+	clockOffset.Store(int64(15 * time.Second))
+	at15 := nowCalls.Load()
+	waitNowCalls(at15 + 3)
 	if n := probes.Load(); n != 1 {
-		t.Fatalf("expected 1 liveness probe after 10s elapsed, got %d", n)
-	}
-	time.Sleep(60 * time.Millisecond)
-	if n := probes.Load(); n != 1 {
-		t.Fatalf("liveness probe re-fired without waiting another 10s: got %d probes", n)
+		t.Fatalf("liveness probe re-fired at +15s without waiting another 10s: got %d probes", n)
 	}
 
 	if err := os.WriteFile(release, []byte("go\n"), 0o600); err != nil {
