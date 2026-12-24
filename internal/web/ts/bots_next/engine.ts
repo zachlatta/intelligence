@@ -453,7 +453,7 @@ export class Engine {
   /** showCopy shows the saved copy t until the stream, opened after this, is ready. */
   private showCopy(chat: Chat, t: ThreadState): void {
     chat.catching = true;
-    chat.opening = { ...emptyThread(), open: t.open };
+    chat.opening = { ...emptyThread(), open: t.open, pagedBefore: t.pagedBefore };
     this.store.set({ threads: { ...this.store.get().threads, [chat.threadId]: t } });
   }
 
@@ -545,7 +545,8 @@ export class Engine {
       chat.entry = entry;
       let t = this.threadOf(chat.threadId);
       // messages loaded under a saved copy keep the row keys they had in it
-      if (this.store.get().threads[chat.threadId]?.updating && !t.windowed) t = { ...t, pagedBefore: 0 };
+      const copy = this.store.get().threads[chat.threadId];
+      if (copy?.updating && !t.windowed) t = { ...t, pagedBefore: copy.pagedBefore };
       this.publish(chat.threadId, this.opened(chat, t));
       this.markRead();
     };
@@ -608,13 +609,18 @@ export class Engine {
     return s.offline || s.offlineUpdated !== "" || (typeof navigator !== "undefined" && !navigator.onLine);
   }
 
-  /** jumpToLatest leaves a historical window and restores the cached or live tail without ever emptying the chat, scrolling to the end. */
+  /**
+   * jumpToLatest leaves a historical window and restores the cached or live tail without ever emptying the chat,
+   * scrolling to the end. What was in the window keeps its row (pagedBefore), and stays as the live chat had it,
+   * so a card in it that someone is typing in is not drawn again.
+   */
   jumpToLatest(botId: string, threadId: string, forSend = false): void {
     const t = this.threadOf(threadId);
     if (!t.windowed || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
     const cached = this.cache.loadThread(this.accountId, botId, threadId);
     if (cached) {
-      this.showCopy(this.chat, { ...cached, open: openEnd(t).open });
+      const live = new Map(t.messages.map((m) => [m.id, m]));
+      this.showCopy(this.chat, { ...cached, messages: cached.messages.map((m) => live.get(m.id) ?? m), open: openEnd(t).open, pagedBefore: t.pagedBefore });
       this.resumeFrom = 0;
       this.chat.live.reopen();
       return;
@@ -628,7 +634,7 @@ export class Engine {
       return;
     }
     this.chat.replacingTail = true;
-    this.chat.opening = emptyThread();
+    this.chat.opening = { ...emptyThread(), pagedBefore: t.pagedBefore };
     this.resumeFrom = 0;
     this.chat.live.reopen();
   }

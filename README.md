@@ -6196,7 +6196,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     about what waits, its cards (approvals) and posts (**Answer**, **Dismiss**) are drawn dimmed
     and cannot be used, and there is no Stop:
     only the box works. Each card is then drawn anew from the live data, so one answered meanwhile
-    never works again. A copy opened offline, or by **Latest**, is held the same way. A reader who scrolled in the copy is not moved. A copy that an older version
+    never works again. A copy opened offline, or by **Latest**, is held the same way. A card that was live
+    in the old part of the chat which **Latest** or a sent message leaves is only held: it keeps its
+    frame, and what was typed in it (`Engine.jumpToLatest`). A reader who scrolled in the copy is not moved. A copy that an older version
     saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.
   - The page's data can be older than the script. What it lacks gets a default
     (`ts/bots_next/boot.ts`), and the app fetches the rest from `/bots` once connected, as it does

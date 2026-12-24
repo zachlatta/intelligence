@@ -2965,6 +2965,69 @@ def saved_cards(browser):
     app.done()
 
 
+def typed_card(browser):
+    """What someone types in a card in an old part of the chat is still there once they leave it by Latest, or by sending a message, also from the card."""
+    chief = main_thread("chief")
+    control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, CASE WHEN n % 2 = 1 THEN 'user' ELSE 'bot' END, CASE WHEN n % 2 = 1 THEN 'owner' ELSE 'bot' END, 'seed', 'Example line ' || n || '.', now() - interval '2 days' + n * interval '1 minute'
+        FROM bot_threads, generate_series(1, 130) n WHERE id = '{chief}'""")
+    at = lambda n: int(sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' AND body = 'Example line {n}.'")[0][0])
+    # the card is in a turn's reply that both the window around line 25 and the newest 100 messages have
+    control("sql", q=f"""WITH t AS (INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
+            SELECT account_id, 'host-1', 'ag-1', 'Example request', 'all', '', ARRAY['approve'], 3600, 'claim-typed', now() + interval '1 hour', now() FROM bot_threads WHERE id = '{chief}' RETURNING *),
+        turn AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, status, host, outcome, replied, created_by, created_at, started_at, finished_at)
+            SELECT account_id, bot_id, id, 'message', 'foreground', 'succeeded', 'host-1', 'replied', true, 'seed', now() - interval '2 days', now() - interval '2 days', now() - interval '2 days' FROM bot_threads WHERE id = '{chief}' RETURNING *),
+        m AS (UPDATE bot_messages SET turn_id = (SELECT id FROM turn) WHERE id = {at(44)} RETURNING *)
+        INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+        SELECT m.account_id, m.bot_id, m.thread_id, m.id, 'intelligence', 'ui://intelligence/review', 'show_agent_token', jsonb_build_object('id', t.id, 'agentTokenURL', '{base}/agent-tokens#token-' || t.id) FROM m, t""")
+    was = at(130)
+
+    def latest(app, _):
+        app.chat.locator("[data-to-end]").tap()
+
+    def send(app, words):
+        app.box.fill(words)
+        app.chat.get_by_role("button", name="Send").tap()
+
+    def from_card(app, words):
+        app.page.frames[1].evaluate("text => parent.postMessage({ jsonrpc: '2.0', id: 'typed-card', method: 'ui/message', params: { content: [{ type: 'text', text }] } }, '*')", words)
+
+    lost = []
+    for copy in [True, False]:
+        for leave in [latest, send, from_card]:
+            what = f"{leave.__name__}, {'with' if copy else 'without'} a saved copy"
+            app = App(browser, f"{ROOT}/chief" if copy else ROOT, viewport={"width": 412, "height": 915}, has_touch=True, is_mobile=True)
+            if copy:
+                expect(app.row(f"Example line 130.")).to_have_count(1)
+                expect(app.chat.locator("[data-updating]")).to_have_count(0)
+            app.page.goto(f"{base}{ROOT}/chief?message={at(25)}")
+            app.page.evaluate("window.samePage = true")
+            expect(app.chat.locator("[data-newer], [data-to-end]").first).to_be_attached()
+            frame = app.chat.locator("iframe.mcp-app-frame")
+            expect(frame).to_have_count(1)
+            frame.evaluate("f => f.scrollIntoView({ block: 'center' })")
+            card = app.chat.frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame")
+            card.get_by_text("Narrow or add note").tap()
+            card.get_by_label("Note").fill("Only for the example notes")
+            check(app.chat.locator(f"article[data-message-id='{was}']").count() == 0, f"{what}: the newest message is in the window already")
+            app.mark(frame)
+            loads = []
+            app.page.on("framenavigated", lambda f: loads.append(f.url) if f != app.page.main_frame else None)
+            leave(app, f"Sent by {what}")
+            expect(app.chat.locator(f"article[data-message-id='{was}']")).to_have_count(1)
+            expect(app.chat.locator("[data-updating]")).to_have_count(0)
+            app.page.wait_for_timeout(500)  # a frame drawn again would have loaded by now
+            expect(frame).to_have_count(1)
+            same = app.marked(frame) and not loads
+            note = card.get_by_label("Note").input_value(timeout=5000) if same else None
+            print(f"{what}: same frame {same}, loaded again {len(loads)} times, typed {note!r}")
+            if note != "Only for the example notes" or not frame.evaluate("f => !f.closest('[inert]')"):
+                lost.append(what)
+            app.done()
+    check(not lost, f"the card was drawn again on: {lost}")
+
+
 def saved_posts(browser):
     """In a chat shown from its saved copy a post in the main chat cannot be answered or dismissed until the live chat is here; one closed meanwhile never can."""
     api("PUT", "/api/bots/scout", {"ownerMain": True})

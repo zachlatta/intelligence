@@ -54,7 +54,8 @@ function addCopyButtons(root: HTMLElement): void {
  * McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows; the card
  * sent again updates it in place. In a saved copy of the chat (saved) nothing in it can be used, as what
  * it asks may be answered already: the live chat's card then takes its place, in a frame of its own that
- * knows nothing of the copy's.
+ * knows nothing of the copy's. A live card that a saved copy shows again for a while (Engine.jumpToLatest)
+ * is only held meanwhile: its frame, and what was typed in it, stay.
  */
 export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStreamCard; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
   const engine = useEngine();
@@ -65,6 +66,9 @@ export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStr
   cardRef.current = card;
   const appRef = useRef<MountedMCPApp | null>(null);
   const height = useRef(""); // the frame before's, so its place does not jump
+  const copy = useRef(saved); // the frame is a saved copy's: it has not been live yet
+  copy.current &&= saved;
+  const fromCopy = copy.current;
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
       sendMessage: (text) => sendRef.current(text),
@@ -79,8 +83,10 @@ export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStr
       app.destroy();
       app.element.remove();
     };
-  }, [engine, saved]);
-  useLayoutEffect(() => appRef.current?.update(card), [card]);
+  }, [engine, fromCopy]);
+  useLayoutEffect(() => {
+    if (saved === fromCopy) appRef.current?.update(card); // a live frame hears nothing from a copy
+  }, [card, saved, fromCopy]);
   return <div ref={ref} inert={saved} data-saved-card={saved || undefined} className={cx(saved && "opacity-60")} />;
 }, (a, b) => a.card === b.card && a.saved === b.saved);
 
