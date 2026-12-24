@@ -38,6 +38,9 @@ ALTER TABLE secret_policy_events ADD CONSTRAINT secret_policy_events_action_chec
 COMMENT ON TABLE secret_policy_events IS
     'Changes to the account''s PDW policy from PDW settings: standing read enabled or revoked, standing full access enabled or revoked, a workflow grant superseded by standing access or restored; who (actor), when (at) and scope';
 
+COMMENT ON TABLE secret_broker_status IS
+    'The secret broker that last served the account: its version, capabilities (standing_v2_read: it enforces standing read-only PDW; standing_v2_full: standing full access over it) and when it was last seen; a broker that predates this table writes nothing';
+
 -- PDW settings reads this beside pdw_standing_read: one row per account with a pdw catalog entry.
 CREATE VIEW pdw_standing_full WITH (security_invoker = true) AS
 SELECT s.account_id,

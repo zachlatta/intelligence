@@ -1,4 +1,4 @@
-// The PDW settings page (/settings/pdw): standing read-only PDW for the account's V2 workflows.
+// The PDW settings page (/settings/pdw): standing PDW, read-only or full, for the account's V2 workflows.
 
 import { mountStanding } from "./lib/pdwstanding";
 

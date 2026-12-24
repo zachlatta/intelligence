@@ -42,8 +42,8 @@ type Definition struct {
 	// Signoff is a V2 workflow's sign-off policy (internal/signoff): none, risk (also "") or always.
 	// A V1 workflow names none: its sign-off steps work as they always have.
 	Signoff string `json:"signoff,omitempty"`
-	// PDW is a V2 workflow's PDW access: "" (the default, read), read, write, or none to opt out
-	// (EffectivePDW). Its runs request the account's pdw secret catalog entry with that access
+	// PDW is a V2 workflow's PDW access: "" (the default: read, or full where the owner's
+	// standing full access gives it), read, write, or none to opt out (EffectivePDW). Its runs request the account's pdw secret catalog entry with that access
 	// when their container is admitted, their gateway tokens carry the pdw route, and their agents
 	// are told at startup to read the start-here skill with pdw, as a V1 host's are; the secret
 	// broker gives a run PDW only where an owner's grant meets that request (requested ∩

@@ -10,10 +10,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
-// PDW settings (README "Secret broker", Standing read-only PDW): the account's owner turns
-// standing read-only PDW for every V2 workflow on or off. The page reads pdw_standing_read and
-// secret_policy_events through /api/sql (pdw_settings.js); its changes go through the two signed-in
-// browser routes below. Each V2 workflow's PDW panel links here.
+// PDW settings (README "Secret broker", Standing read-only PDW and Standing full PDW): the account's
+// owner turns standing read-only PDW for every V2 workflow on or off, and raises it to full access or
+// returns it. The page reads pdw_standing_read, pdw_standing_full and secret_policy_events through
+// /api/sql (pdw_settings.js); its changes go through the two signed-in browser routes below. Each V2 workflow's PDW panel links here.
 
 //go:embed pdw_settings.html
 var pdwSettingsHTML string
