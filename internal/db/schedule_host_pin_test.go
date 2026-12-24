@@ -82,4 +82,4 @@ func TestExistingSchedulesArePinnedToTheirWorkflowsHost(t *testing.T) {
 	}
 }
 
-const schedulePinMigration = "20261224T0502_pin_existing_schedules_host.sql"
+const schedulePinMigration = "20261224T1140_pin_existing_schedules_host.sql"

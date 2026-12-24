@@ -633,7 +633,7 @@ func TestAPinnedScheduleStaysUntilItsHostIsCleared(t *testing.T) {
 	if code != http.StatusCreated {
 		t.Fatalf("create schedule = %d %s", code, status)
 	}
-	pin, err := os.ReadFile("../db/migrations/20261224T0502_pin_existing_schedules_host.sql")
+	pin, err := os.ReadFile("../db/migrations/20261224T1140_pin_existing_schedules_host.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
