@@ -16,6 +16,7 @@ interface TreeSource {
 interface ProjectConfig {
   mode: string;
   directory?: string;
+  modelGroup?: string; // match: a model group's token, instead of provider, model, thinking and serviceTier
   provider?: string;
   model?: string;
   thinking?: string;
@@ -27,6 +28,7 @@ interface ProjectConfig {
 }
 
 interface AgentConfig {
+  modelGroup?: string; // a model group's token, instead of provider, model, thinking and serviceTier
   provider?: string;
   model?: string;
   thinking?: string;
@@ -151,6 +153,7 @@ interface WorkflowEditorData {
   emails: RecentEmail[];
   others: OtherEmailWorkflow[];
   providers: string[];
+  modelGroups: ModelGroup[] | null;
   apiKeys: APIKeyInfo[] | null;
   resourceDefaults: Required<ContainerResources>;
 }
@@ -191,6 +194,41 @@ const V = (n: string): string => "{{" + n + "}}";
 
 function modelTokenChips(groups: ModelGroup[]): string {
   return `<div class="model-token-chips" data-model-token-chips><p class="meta">Model groups · <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p><div class="vars">${groups.map((g) => `<button type="button" data-var="${esc(V(g.token))}" title="${esc(g.name)}">${esc(V(g.token))}</button>`).join("")}</div></div>`;
+}
+
+// modelGroups are the account's model groups: as the group editor on this page last read them, else as
+// the page came with them.
+function modelGroups(): ModelGroup[] {
+  const live = (window.modelGroups?.groups() as ModelGroup[] | undefined) || [];
+  return live.length ? live : data.modelGroups || [];
+}
+
+// agentModel is what an agent starts on, in words.
+function agentModel(o: AgentConfig, groups: ModelGroup[]): string {
+  if (o.modelGroup) return `model group ${groups.find((g) => g.token === o.modelGroup)?.name || o.modelGroup}`;
+  return [o.provider, o.model, o.thinking, o.serviceTier].filter(Boolean).join(" · ");
+}
+
+// setAgentModel puts an agent on the model group token, or with "" back on a fixed model: one replaces
+// the other.
+function setAgentModel(o: AgentConfig, token: string): void {
+  delete o.modelGroup;
+  delete o.model;
+  delete o.thinking;
+  delete o.serviceTier;
+  o.provider = token ? "" : "claude";
+  if (token) o.modelGroup = token;
+}
+
+// agentModelSelect chooses between a fixed model and each model group.
+function agentModelSelect(o: AgentConfig, pre: string, groups: ModelGroup[]): string {
+  const list: [string, string][] = [["", "A fixed model"], ...groups.map((g): [string, string] => [g.token, `Model group: ${g.name}`])];
+  if (o.modelGroup && !groups.some((g) => g.token === o.modelGroup)) list.push([o.modelGroup, `${o.modelGroup} (no such group)`]);
+  return `<label>Runs on</label><select data-agent-model="${pre}">${opts(list, o.modelGroup || "")}</select>${
+    o.modelGroup
+      ? `<p class="hint">Each time it starts, it gets the group's best model with quota on the run's host. With none, the run waits and starts by itself when quota returns. <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p>`
+      : ""
+  }`;
 }
 
 const KIND: Record<string, string> = { step: "Step", gate: "Gate", signoff: "Sign-off" };
@@ -320,14 +358,14 @@ function fixedCards(): string {
         ? `Always ${esc(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc(p.directory)}</span>.`
         : p.mode === "map"
           ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.`
-          : `An agent (${esc(p.provider)}${p.model ? " · " + esc(p.model) : ""}) picks one of the host's repositories, or none. Then the worktree is made.`,
+          : `An agent (${esc(agentModel(p, modelGroups()))}) picks one of the host's repositories, or none. Then the worktree is made.`,
     ) +
     `<div class="link"></div>` +
     card(
       "__orch",
       "In the worktree",
       "Orchestrator",
-      `${esc(o.provider)}${o.model ? " · " + esc(o.model) : ""}${o.thinking ? " · " + esc(o.thinking) : ""}${o.serviceTier ? " · " + esc(o.serviceTier) : ""}. ` +
+      `Runs on ${esc(agentModel(o, modelGroups()))}. ` +
         "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.",
     ) +
     `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`
@@ -621,7 +659,9 @@ function inspector(): string {
     .join("")}</div>`;
   const agentFields = (o: AgentConfig, pre: string): string => {
     const ag = (o.provider || "").trim() === "antigravity";
-    return `<div class="fields">
+    const choose = agentModelSelect(o, pre, modelGroups());
+    if (o.modelGroup) return choose;
+    return `${choose}<div class="fields">
       <div><label>Provider</label><input data-${pre}="provider" value="${esc(o.provider)}" list="providers"></div>
       <div><label>Model</label><input data-${pre}="model" value="${esc(o.model)}" placeholder="provider default"></div>
       <div><label>Thinking</label><select data-${pre}="thinking"${ag ? " disabled" : ""}>${ag ? `<option value="">in model ID</option>` : opts(THINKING.map((t) => [t, t || "default"]), o.thinking || "")}</select></div>
@@ -736,7 +776,7 @@ function inspector(): string {
     <p class="hint mono">id: ${esc(s.id)} · <code>intelligence workflow back ${esc(s.id)}</code> returns here</p>
     <label>Kind</label><select data-s="kind">${opts(Object.entries(KIND), s.kind)}</select>
     ${s.kind === "signoff" ? `<label class="check" style="margin-top:.7rem"><input type="checkbox" data-s="requireHumanSignoff"${s.requireHumanSignoff ? " checked" : ""}> Require explicit browser sign-off approval (blocks API/email/plain-text replies and skips)</label>` : ""}
-    <label>Instructions to the orchestrator</label><textarea data-s="instructions" class="prompt">${esc(s.instructions)}</textarea>${chips}${modelTokenChips((window.modelGroups?.groups() as ModelGroup[]) || [])}
+    <label>Instructions to the orchestrator</label><textarea data-s="instructions" class="prompt">${esc(s.instructions)}</textarea>${chips}${modelTokenChips(modelGroups())}
     <p class="hint">${s.kind === "gate" ? "Say what to check and which step to send work back to." : s.kind === "signoff" ? "Say when to skip it, and what the note should hold. Zach replies on the run's page; his reply goes to the orchestrator." : "Say when the step is done."}</p>`,
   );
 }
@@ -935,6 +975,13 @@ function bindAPIKeys(): void {
 function bind(): void {
   const modelGroupsButton = $<HTMLButtonElement>("#inspector [data-model-groups-open]");
   if (modelGroupsButton) modelGroupsButton.onclick = () => window.modelGroups?.open();
+  const agentModelEl = $<HTMLSelectElement>("#inspector [data-agent-model]");
+  if (agentModelEl) {
+    agentModelEl.onchange = () => {
+      setAgentModel(agentModelEl.dataset.agentModel === "p" ? def().project : def().orchestrator, agentModelEl.value);
+      markDirty(true);
+    };
+  }
   bindAPIKeys();
   bindRuntime();
   mountPDWAccess($("#pdw-access"), wf.id);
@@ -1026,6 +1073,7 @@ function bind(): void {
           const p = obj as ProjectConfig;
           if (el.value === "map") {
             delete p.directory;
+            delete p.modelGroup;
             delete p.provider;
             delete p.model;
             delete p.thinking;
@@ -1036,6 +1084,7 @@ function bind(): void {
             delete p.routes;
             delete p.treeSource;
             if (el.value === "fixed") {
+              delete p.modelGroup;
               delete p.provider;
               delete p.model;
               delete p.thinking;
@@ -1043,7 +1092,7 @@ function bind(): void {
               delete p.instructions;
             } else {
               delete p.directory;
-              if (!p.provider) p.provider = "claude";
+              if (!p.provider && !p.modelGroup) p.provider = "claude";
               if (!p.instructions) p.instructions = "";
             }
           }

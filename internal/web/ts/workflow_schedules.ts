@@ -27,13 +27,15 @@ async function api(method: string, path: string, body?: unknown): Promise<Respon
 
 const base = "/api/workflow-schedules/";
 
-async function act(action: string, id: string): Promise<string> {
+// act sends one action; version is the schedule as it was shown, which an approval names so that it
+// approves nothing newer.
+async function act(action: string, id: string, version = ""): Promise<string> {
   const path = base + encodeURIComponent(id);
   if (action === "delete") {
     await api("DELETE", path);
     return "";
   }
-  const res = await api("POST", path + "/" + action, {});
+  const res = await api("POST", path + "/" + action, version ? { version } : {});
   if (action === "run") {
     const { runId } = (await res.json()) as { runId?: string };
     return runId ?? "";
@@ -41,9 +43,37 @@ async function act(action: string, id: string): Promise<string> {
   return "";
 }
 
+// approveModels approves every change of model the page shows, one at a time, and says which could
+// not be: the rest stand.
+async function approveModels(button: HTMLButtonElement): Promise<void> {
+  const waiting = [...document.querySelectorAll<HTMLButtonElement>("#model-changes button[data-ws-action=approve]")];
+  button.disabled = true;
+  const failed: string[] = [];
+  for (const [i, b] of waiting.entries()) {
+    say(`Approving ${i + 1} of ${waiting.length}…`);
+    try {
+      await act("approve", b.dataset.schedule ?? "", b.dataset.version);
+      b.closest("tr")?.remove();
+    } catch (err) {
+      failed.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (!failed.length) {
+    location.reload();
+    return;
+  }
+  button.disabled = false;
+  say(`${failed.length} of ${waiting.length} not approved: ${failed.join("; ")}`, true);
+}
+
 document.addEventListener("click", async (e) => {
   const target = e.target;
   if (!(target instanceof Element)) return;
+  const all = target.closest<HTMLButtonElement>("button[data-ws-approve-models]");
+  if (all) {
+    void approveModels(all);
+    return;
+  }
   const b = target.closest<HTMLButtonElement>("button[data-ws-action]");
   if (!b) return;
   if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
@@ -54,7 +84,7 @@ document.addEventListener("click", async (e) => {
   });
   say("Sending…");
   try {
-    const run = await act(action, b.dataset.schedule ?? "");
+    const run = await act(action, b.dataset.schedule ?? "", b.dataset.version);
     if (run) location.href = "/workflow-runs/" + run;
     else if (action === "delete" && document.querySelector("main[data-page=wfschedule]")) location.href = "/schedules";
     else location.reload();
@@ -89,9 +119,9 @@ function scheduleBody(form: HTMLFormElement, patch: boolean): Record<string, unk
     input: (form.elements.namedItem("input") as HTMLTextAreaElement | null)?.value ?? "",
     host: field(form, "host"),
     repo: field(form, "repo"),
-    provider: field(form, "provider"),
-    model: field(form, "model"),
-    thinking: field(form, "thinking"),
+    ...(field(form, "modelGroup")
+      ? { modelGroup: field(form, "modelGroup"), provider: "", model: "", thinking: "" }
+      : { modelGroup: "", provider: field(form, "provider"), model: field(form, "model"), thinking: field(form, "thinking") }),
     overlap: field(form, "overlap") || "skip",
     queuePriority: field(form, "queuePriority") || "scheduled",
   };
@@ -115,7 +145,7 @@ function scheduleBody(form: HTMLFormElement, patch: boolean): Record<string, unk
   if (expires) body.expiresAt = new Date(expires).toISOString();
   else if (patch) body.expiresAt = "";
   if (!patch) {
-    for (const k of ["host", "repo", "provider", "model", "thinking"]) if (body[k] === "") delete body[k];
+    for (const k of ["host", "repo", "modelGroup", "provider", "model", "thinking"]) if (body[k] === "") delete body[k];
   }
   return body;
 }
@@ -126,7 +156,10 @@ function setUp(form: HTMLFormElement): void {
     form.querySelectorAll<HTMLElement>("[data-cadence]").forEach((el) => {
       el.hidden = el.dataset.cadence !== kind;
     });
+    const fixed = form.querySelector<HTMLElement>("[data-fixed-model]");
+    if (fixed) fixed.hidden = field(form, "modelGroup") !== "";
   };
+  form.querySelector("[name=modelGroup]")?.addEventListener("change", show);
   form.querySelectorAll<HTMLInputElement>("[name=cadence]").forEach((r) => r.addEventListener("change", show));
   show();
   form.querySelectorAll<HTMLInputElement>("input[data-utc]").forEach((el) => {

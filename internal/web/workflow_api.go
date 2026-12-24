@@ -404,7 +404,7 @@ func verifyScopedRun(ctx context.Context, p *pgxpool.Pool, workflowID, runID str
 }
 
 func readRunEventsWithID(ctx context.Context, p *pgxpool.Pool, runID string, afterID int64) ([]apiRunEvent, []runEvent, error) {
-	rows, err := p.Query(ctx, `SELECT e.id, e.kind, e.step, e.to_step, e.text, e.at, s.snapshot->'selected', s.token,
+	rows, err := p.Query(ctx, `SELECT e.id, e.kind, e.step, e.to_step, e.text, e.at, s.snapshot->'selected', s.token, coalesce(s.role, ''),
 		coalesce(e.api_key_id::text, ''), coalesce(ek.name, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_model_suggestions s ON s.id = e.suggestion_id
@@ -420,11 +420,12 @@ func readRunEventsWithID(ctx context.Context, p *pgxpool.Pool, runID string, aft
 		var ev apiRunEvent
 		var selected []byte
 		var token *string
-		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.Step, &ev.ToStep, &ev.Text, &ev.At, &selected, &token, &ev.APIKeyID, &ev.APIKeyName); err != nil {
+		var role string
+		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.Step, &ev.ToStep, &ev.Text, &ev.At, &selected, &token, &role, &ev.APIKeyID, &ev.APIKeyName); err != nil {
 			return nil, nil, err
 		}
 		if ev.Kind == "model_suggestion" {
-			ev.Text = modelSuggestionLine(selected, token)
+			ev.Text = modelSuggestionLine(selected, token, role)
 		}
 		ev.At = ev.At.UTC()
 		apiEvents = append(apiEvents, ev)

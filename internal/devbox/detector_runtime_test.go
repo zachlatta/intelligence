@@ -42,3 +42,23 @@ func TestDetectorIgnoresContainerRuns(t *testing.T) {
 	f.exec(`UPDATE workflow_runs SET runtime = 'paseo' WHERE id = $1`, container)
 	detect(1, "two paseo runs")
 }
+
+// A run queued for its model group's quota needs no box: a box would share the quota.
+func TestDetectorIgnoresRunsWaitingForAModel(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := t0
+	_, det := newTestDetector(f, devbox.NewFakeProvider("hetzner_auction"), &fakePush{}, &now)
+	run := f.queueForBox(now.Add(-20 * time.Minute))
+	f.exec(`WITH g AS (INSERT INTO model_groups(account_id, name, token) SELECT account_id, 'Everyday', 'everyday_model' FROM workflow_runs WHERE id = $1 RETURNING id)
+		INSERT INTO workflow_model_waits(account_id, run_id, host, step, group_id, token, role, since, last_checked_at)
+		SELECT r.account_id, r.id, r.host, 0, g.id, 'everyday_model', 'orchestrator', now(), now() FROM workflow_runs r, g WHERE r.id = $1`, run)
+	props, err := det.Detect(context.Background())
+	if err != nil || len(props) != 0 {
+		t.Fatalf("waiting for a model: %d boxes proposed (%v), want none", len(props), err)
+	}
+	f.exec(`UPDATE workflow_model_waits SET resolved_at = now() WHERE run_id = $1`, run)
+	if props, err = det.Detect(context.Background()); err != nil || len(props) != 1 {
+		t.Fatalf("waiting for room: %d boxes proposed (%v), want 1", len(props), err)
+	}
+}

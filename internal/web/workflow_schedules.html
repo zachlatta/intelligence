@@ -12,6 +12,9 @@
 <button class="btn sm ghost" data-ws-action="delete" data-schedule="{{.ID}}" data-confirm="Delete the schedule {{.Name}}? Its runs stay.">Delete</button>
 {{end}}
 
+{{define "wsmodelactions"}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}" data-version="{{.Version}}">Approve</button>
+<button class="btn sm" data-ws-action="keep-model" data-schedule="{{.ID}}">Keep current</button>{{end}}
+
 {{define "wssection"}}{{/* the workflow schedules on /schedules */}}
 <div class="host-head" id="workflow-schedules">
   <h2>Workflow schedules</h2><span class="meta">{{len .WorkflowSchedules}} schedule{{if ne (len .WorkflowSchedules) 1}}s{{end}}</span>
@@ -20,6 +23,17 @@
 </div>
 <p class="sub">Each slot starts a run of a workflow, placed and queued like any other run. Intelligence fires them, so they outlive any one host.</p>
 {{if .Pending}}<p class="banner">Waiting for your approval: {{.Pending}} schedule{{if ne .Pending 1}}s{{end}} an agent made or changed. They fire only once you approve them.</p>{{end}}
+{{with .WaitingModels}}
+<section class="card model-changes" id="model-changes" aria-labelledby="model-changes-heading">
+  <div class="card-head"><h2 id="model-changes-heading">New models waiting for your approval</h2><span class="grow"></span>
+    {{if gt (len .) 1}}<button class="btn sm primary" data-ws-approve-models>Approve all {{len .}}</button>{{end}}</div>
+  <div class="card-body"><p class="meta">Nothing stops meanwhile: each schedule keeps running on its current model until you approve.</p>
+  <div class="table-wrap"><table class="table"><thead><tr><th>Schedule</th><th>Now</th><th>Asked for</th><th></th></tr></thead><tbody>
+  {{range .}}<tr><td><a href="/schedules/{{.ID}}">{{.Name}}</a></td><td>{{.ModelNow}}</td><td><b>{{.ModelAsked}}</b></td>
+    <td class="act"><div class="sched-actions">{{template "wsmodelactions" .}}</div></td></tr>
+  {{end}}</tbody></table></div></div>
+</section>
+{{end}}
 {{if .WorkflowSchedules}}
 <div class="table-wrap"><table class="table sched-table">
   <thead><tr><th>Schedule</th><th>When</th><th>Next</th><th>Last</th><th></th></tr></thead>
@@ -27,7 +41,7 @@
   {{range .WorkflowSchedules}}
   <tr>
     <td><a class="sched-name" href="/schedules/{{.ID}}">{{.Name}}</a> {{template "wsstatus" .Status}}
-      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}{{if eq .QueuePriority "normal"}} · normal queue order{{end}}{{if .RunsMayEnd}} · its V2 runs may end it{{end}}</div>
+      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if or .Uses.ModelGroup .Uses.Provider}} · {{.ModelNow}}{{end}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}{{if eq .QueuePriority "normal"}} · normal queue order{{end}}{{if .RunsMayEnd}} · its V2 runs may end it{{end}}</div>
       {{if eq .Status "ended"}}<div class="meta">{{.EndReason}}</div>{{end}}</td>
     <td class="when-col" data-label="When">{{.Cadence}}{{if .Timezone}}<div class="meta">{{.Timezone}}</div>{{end}}</td>
     <td class="when-col" data-label="Next">{{with .NextFireAt}}{{until $.Now .}}<div class="meta">{{at . "weekday"}}</div>{{else}}<span class="meta">—</span>{{end}}</td>
@@ -80,6 +94,14 @@
       <datalist id="ws-repos">{{range .Repos}}<option value="{{.}}">{{end}}</datalist></div>
   </div>
   <div class="fields">
+    <div><label for="ws-model-group">Orchestrator model</label>
+      <select id="ws-model-group" name="modelGroup">
+        <option value="">the workflow's, or the fixed model below</option>
+        {{range .Groups}}<option value="{{.ID}}"{{if $.S}}{{if eq .ID $.S.ModelGroup}} selected{{end}}{{end}}>model group {{.Name}}</option>{{end}}
+        {{with .S}}{{if .ModelGroup}}{{$known := false}}{{range $.Groups}}{{if eq .ID $.S.ModelGroup}}{{$known = true}}{{end}}{{end}}{{if not $known}}<option value="{{.ModelGroup}}" selected>{{.ModelGroup}} (deleted)</option>{{end}}{{end}}{{end}}
+      </select></div>
+  </div>
+  <div class="fields" data-fixed-model>
     <div><label for="ws-provider">Orchestrator provider <span class="meta">(empty: the workflow's)</span></label><input id="ws-provider" name="provider" value="{{with .S}}{{.Provider}}{{end}}"></div>
     <div><label for="ws-model">Model</label><input id="ws-model" name="model" value="{{with .S}}{{.Model}}{{end}}"></div>
     <div><label for="ws-thinking">Thinking</label><input id="ws-thinking" name="thinking" value="{{with .S}}{{.Thinking}}{{end}}"></div>
@@ -121,11 +143,13 @@
 <div class="actions">{{template "wsactions" .S}}</div></div>
 <p id="progress" class="progress"></p>
 {{if eq .S.Status "pending_approval"}}<p class="banner">An agent ({{.S.UpdatedBy}}) made or changed this schedule. It fires only once you approve it: read its input below first.</p>{{end}}
+{{if .S.PendingModel}}<div class="banner" id="model-change"><p>An agent ({{.S.PendingModel.By}}) asked for another model {{ago .Now .S.PendingModel.At}}: <b>{{.ModelAsked}}</b>, instead of {{.ModelNow}}. The schedule keeps running on its current model until you approve.</p>
+<div class="sched-actions">{{template "wsmodelactions" .S}}</div></div>{{end}}
 <section class="card">
   <dl class="facts">
     <dt>Workflow</dt><dd><a href="/workflows/{{.S.WorkflowID}}">{{or .WorkflowName .S.WorkflowID}}</a></dd>
     <dt>Runs on</dt><dd>{{template "wsplace" .S}}</dd>
-    {{if .S.Provider}}<dt>Orchestrator</dt><dd>{{.S.Provider}} · {{.S.Model}}{{if .S.Thinking}} · {{.S.Thinking}} thinking{{end}}</dd>{{end}}
+    <dt>Orchestrator</dt><dd>{{.ModelNow}}</dd>
     <dt>Cadence</dt><dd>{{if .S.Cron}}<span class="mono">{{.S.Cron}}</span> in {{or .S.Timezone "UTC"}}{{else}}{{.S.Cadence}}{{end}}</dd>
     <dt>Overlap</dt><dd>{{if eq .S.Overlap "skip"}}a slot is skipped while a run is still going{{else if eq .S.Overlap "queue"}}a slot starts a run that waits for the last one{{else}}a slot starts a run even while one is going{{end}}</dd>
     <dt>Queue order</dt><dd>{{if eq .S.QueuePriority "normal"}}normal order by age (back in line){{else}}scheduled priority (ahead of resumed and new runs, obeying capacity checks){{end}}</dd>

@@ -1578,7 +1578,16 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		renderWorkflows(w, "editor", map[string]any{"Version": cfg.Version, "Workflow": wfs[0], "Hosts": hosts, "Repos": repos,
+		groups, err := readModelGroups(r.Context(), v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		modelGroups := make([]map[string]string, len(groups))
+		for i, g := range groups {
+			modelGroups[i] = map[string]string{"token": g.ID, "name": g.Name}
+		}
+		renderWorkflows(w, "editor", map[string]any{"ModelGroups": modelGroups, "Version": cfg.Version, "Workflow": wfs[0], "Hosts": hosts, "Repos": repos,
 			"VoiceStatus": voiceStatus, "EmailOn": a.mail != nil, "Mailbox": mb.Address, "Emails": previews(emails), "Others": others,
 			"Dictation": dictationPath(cfg), "Providers": providers, "APIKeys": apiKeys, "SecretsConfigured": cfg.SecretBox != nil,
 			"ResourceDefaults": workflow.DefaultContainerResources()})
@@ -1589,7 +1598,7 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 // page shows them: a model suggestion reads as its saved choice (its full text stays in SQL), and
 // an input carries how far its delivery got.
 func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, afterID int64) ([]runEvent, error) {
-	rows, err := p.Query(ctx, `SELECT e.id,e.kind,e.step,e.to_step,e.text,e.at,s.snapshot->'selected',s.token,
+	rows, err := p.Query(ctx, `SELECT e.id,e.kind,e.step,e.to_step,e.text,e.at,s.snapshot->'selected',s.token,coalesce(s.role,''),
             CASE WHEN i.delivered THEN 'delivered'
                  WHEN i.pending AND i.command_id IS NULL THEN 'queued'
                  WHEN i.pending THEN 'pending'
@@ -1615,9 +1624,10 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 		var e runEvent
 		var selected []byte
 		var token *string
-		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.ActorName, &e.StandingInputID, &e.AgentTokenID)
+		var role string
+		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &role, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.ActorName, &e.StandingInputID, &e.AgentTokenID)
 		if err == nil && e.Kind == "model_suggestion" {
-			e.Text = modelSuggestionLine(selected, token)
+			e.Text = modelSuggestionLine(selected, token, role)
 		}
 		return e, err
 	})
@@ -1867,7 +1877,7 @@ func readRunSecrets(ctx context.Context, p *pgxpool.Pool, runID string) ([]runSe
 }
 
 // modelSuggestionLine uses the saved choice, including labels that may have changed since.
-func modelSuggestionLine(selected []byte, token *string) string {
+func modelSuggestionLine(selected []byte, token *string, role string) string {
 	if token == nil {
 		return "Model suggestion recorded"
 	}
@@ -1889,6 +1899,10 @@ func modelSuggestionLine(selected []byte, token *string) string {
 	}
 	if choice.Thinking != "" {
 		choice.Label += " (" + strings.ToUpper(choice.Thinking[:1]) + choice.Thinking[1:] + ")"
+	}
+	if role != "" {
+		who := strings.ReplaceAll(role, "_", " ")
+		return fmt.Sprintf("%s%s: %s on %s, from {{%s}}", strings.ToUpper(who[:1]), who[1:], choice.Label, choice.LoginLabel, *token)
 	}
 	return fmt.Sprintf("Suggested %s on %s for {{%s}}", choice.Label, choice.LoginLabel, *token)
 }

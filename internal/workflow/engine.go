@@ -620,25 +620,25 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
 	var r run
 	var def []byte
-	var ovProvider, ovModel, ovThinking string
+	var ov OrchestratorOverride
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ovProvider, &ovModel, &ovThinking, &r.HostNamed)
+		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
 	if err == nil {
 		err = json.Unmarshal(def, &r.Def)
 	}
-	if err == nil && (ovProvider != "" || ovModel != "") {
-		applyOrchestratorOverride(&r.Def, OrchestratorOverride{Provider: ovProvider, Model: ovModel, Thinking: ovThinking})
+	if err == nil {
+		applyOrchestratorOverride(&r.Def, ov)
 	}
 	return r, err
 }
@@ -647,6 +647,11 @@ func applyOrchestratorOverride(d *Definition, ov OrchestratorOverride) {
 	if ov.IsZero() {
 		return
 	}
+	if ov.Group != "" {
+		d.Orchestrator = Orchestrator{ModelGroup: ov.Group, Instructions: d.Orchestrator.Instructions}
+		return
+	}
+	d.Orchestrator.ModelGroup = ""
 	if ov.Provider != "" && ov.Provider != d.Orchestrator.Provider {
 		d.Orchestrator.ServiceTier = ""
 		d.Orchestrator.Thinking = ""
@@ -1025,10 +1030,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, created_at, updated_at,
 				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING id::text`,
+				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named, orchestrator_model_group)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING id::text`,
 				account, workflowID, version, host, title, initialSummary, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
-				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named).Scan(&id); err != nil {
+				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named, ov.Group).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -1146,7 +1151,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		// Not even immediate priority starts a run on a host that cannot run its plan's models.
-		why, err := catalogReason(ctx, tx, host, d.modelNeeds(!selected))
+		why, err := catalogReason(ctx, tx, host, d.modelNeeds(account, !selected))
 		if err != nil {
 			return err
 		}
@@ -1173,9 +1178,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking, schedule_id, queue_priority_reason, host_named, orchestrator_model_group)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking, nullUUID(schedCtx.scheduleID), newRank.Reason, named, ov.Group).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -1246,8 +1251,11 @@ func checkWorkflowProviders(ctx context.Context, tx pgx.Tx, d Definition, needFi
 	if err != nil {
 		return err
 	}
-	providers := []string{d.Orchestrator.Provider}
-	if d.Project.Mode == ProjectMatch && needFinder {
+	var providers []string // a model group offers no disabled provider
+	if groupRef(d.Orchestrator.ModelGroup) == "" {
+		providers = append(providers, d.Orchestrator.Provider)
+	}
+	if d.Project.Mode == ProjectMatch && needFinder && groupRef(d.Project.ModelGroup) == "" {
 		providers = append(providers, d.Project.Provider)
 	}
 	for _, provider := range providers {
@@ -1270,7 +1278,7 @@ func (e *Engine) startFirst(ctx context.Context, tx pgx.Tx, r run) error {
 
 // startFinder queues r's project finder: on its host, or in its container for a V2 run.
 func (e *Engine) startFinder(ctx context.Context, tx pgx.Tx, r run) error {
-	args, err := projectStartArgs(ctx, tx, r)
+	args, err := e.projectStartArgs(ctx, tx, r)
 	if err != nil {
 		return err
 	}
@@ -1294,7 +1302,7 @@ func repositories(ctx context.Context, q repoQuerier, host string) ([]string, er
 
 // Rebuild starts from the run's unresolved input. Reusing commands.args would both
 // replay a stale repository catalog and try to resolve already-delivered images twice.
-func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
+func (e *Engine) projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
 	container := r.Runtime == RuntimeContainer
 	var repos []string
 	var err error
@@ -1314,7 +1322,10 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 	if err != nil {
 		return nil, credentialRefusal(err)
 	}
-	p := r.Def.Project
+	p, err := e.startModel(ctx, tx, r, roleProjectFinder)
+	if err != nil {
+		return nil, err
+	}
 	login, cwd := "", containerHome // a V2 run's agents use the gateway's logins
 	if !container {
 		cwd = "~"
@@ -1334,6 +1345,14 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	start := 0
 	if r.Runtime == RuntimeContainer && r.Step >= 0 && r.Step < len(r.Def.Steps) {
 		start = r.Step
+	}
+	// Before the step's own models: what it gets ends the run's wait for one.
+	var o launchModel
+	if r.ContinuedRun == "" || r.Orchestrator == "" { // else its orchestrator goes on as it is
+		var err error
+		if o, err = e.startModel(ctx, tx, r, roleOrchestrator); err != nil {
+			return nil, err
+		}
 	}
 	d, err := e.fillModels(ctx, tx, r, start)
 	if err != nil {
@@ -1385,7 +1404,6 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	if err != nil {
 		return nil, credentialRefusal(err)
 	}
-	o := r.Def.Orchestrator
 	login := "" // a V2 run's agents use the gateway's logins
 	if r.Runtime != RuntimeContainer {
 		if login, err = plans.BrokerLogin(ctx, tx, r.Host, o.Provider); err != nil {
@@ -1568,7 +1586,12 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 				var handled bool
 				if provider := missingProvider(c.Error); provider != "" {
 					// The host lacks the provider: permanent there, never retried.
-					handled, msg, err = e.providerRefused(ctx, tx, r, provider, what, c.Error, res.WorkspaceID, at)
+					var refused string
+					if handled, refused, err = e.providerRefused(ctx, tx, r, provider, what, c.Error, res.WorkspaceID, at); refused != "" {
+						msg = refused
+					} else if !handled && err == nil { // its model group has another model for the host
+						handled, msg, err = e.retryStart(ctx, tx, r, c, msg, res.WorkspaceID, at)
+					}
 				} else {
 					handled, msg, err = e.retryStart(ctx, tx, r, c, msg, res.WorkspaceID, at)
 				}
@@ -1933,7 +1956,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		// A run started by hand or with immediate priority went ahead of the queue and whatever
 		// the load: its orchestrator starts too, rather than waiting behind the queue it skipped.
 		// Its orchestrator, too, needs a host that can run its model.
-		why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(false))
+		why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(r.Account, false))
 		if err != nil {
 			return "", err
 		}
@@ -1974,6 +1997,10 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		})
 		if err != nil {
 			return "", err
+		}
+		var noModel *noModelError
+		if errors.As(startErr, &noModel) {
+			return "Project selected. The orchestrator is queued until its model group has an eligible model. Stop now.", nil
 		}
 		if terminal {
 			return fmt.Sprintf("This run failed: %s. Stop now: do nothing more for it.", startErr), nil
@@ -2273,7 +2300,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return "", err
 			}
 			if blocked && looksLikeModelAsk(m.Note, token) {
-				if err := e.openModelWait(ctx, tx, r, r.Step, groupID, token, exclude); err != nil {
+				if err := e.openModelWaitFor(ctx, tx, r, r.Step, "", groupID, token, exclude); err != nil {
 					return "", err
 				}
 				return fmt.Sprintf("Not asked: this run is waiting on model quota for %s. Do not ask Zach and do not launch a worker without an eligible suggestion. Poll %s every minute, or end your turn and Intelligence will resume this run automatically when an eligible model returns.", token, suggestPollCommand(r.ID, token, exclude)), nil

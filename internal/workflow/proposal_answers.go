@@ -186,6 +186,16 @@ Quoted proposal context (JSON):
 		return bad("proposal discussion context is too large to dispatch")
 	}
 	o := state.Definition.Orchestrator
+	if group := groupRef(o.ModelGroup); group != "" {
+		m, err := e.SuggestGroupModelTx(ctx, tx, account, "proposal:"+p.ID, ModelRequest{Group: group, Host: location.Host})
+		if err != nil {
+			return err
+		}
+		if !m.Eligible {
+			return conflict("no model can answer now: %s", m.Message)
+		}
+		o.Provider, o.Model, o.Thinking = m.Provider, m.Model, m.Thinking
+	}
 	if agentMode(o.Provider) == "" {
 		return bad("the workflow provider %q has no unattended mode for answering questions", o.Provider)
 	}

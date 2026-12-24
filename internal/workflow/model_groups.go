@@ -263,7 +263,8 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 		}
 		var used bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_versions v WHERE v.account_id=$1
-    AND EXISTS(SELECT 1 FROM unnest($2::text[]) t WHERE position('{{'||t||'}}' in v.definition::text)>0)
+    AND EXISTS(SELECT 1 FROM unnest($2::text[]) t WHERE position('{{'||t||'}}' in v.definition::text)>0 OR t=v.definition->'orchestrator'->>'modelGroup'
+      OR (v.definition->'project'->>'mode'='match' AND t=v.definition->'project'->>'modelGroup'))
     AND (EXISTS(SELECT 1 FROM workflows w WHERE w.id=v.workflow_id AND w.version=v.version AND w.deleted_at IS NULL)
       OR EXISTS(SELECT 1 FROM workflow_runs r WHERE r.workflow_id=v.workflow_id AND r.version=v.version AND r.finished_at IS NULL)))`, account, tokens).Scan(&used); err != nil {
 			return err
@@ -271,8 +272,22 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 		if used {
 			return conflict("group token is used by a workflow or active run; remove those references first")
 		}
+		var schedule string
+		err := tx.QueryRow(ctx, `SELECT name FROM workflow_schedules WHERE account_id=$1 AND status<>'ended' AND (orchestrator_model_group=ANY($2) OR pending_model->>'modelGroup'=ANY($2))
+    ORDER BY name LIMIT 1`, account, tokens).Scan(&schedule)
+		if err == nil {
+			return conflict("group is the model of schedule “%s”; give that schedule another model first (/schedules)", schedule)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE account_id=$1 AND orchestrator_model_group=ANY($2) AND finished_at IS NULL)", account, tokens).Scan(&used); err != nil {
+			return err
+		}
+		if used {
+			return conflict("group is the orchestrator's model of an unfinished run; let it finish first")
+		}
 		var bot string
-		err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE account_id=$1 AND deleted_at IS NULL AND (model_group_id=$2 OR bg_model_group_id=$2)
+		err = tx.QueryRow(ctx, `SELECT slug FROM bots WHERE account_id=$1 AND deleted_at IS NULL AND (model_group_id=$2 OR bg_model_group_id=$2)
     ORDER BY slug LIMIT 1`, account, id).Scan(&bot)
 		if err == nil {
 			return conflict("group is the model of bot %s; give that bot another model first (/bots/%s, Soul & settings)", bot, bot)
@@ -304,6 +319,13 @@ func modelGroupByToken(ctx context.Context, tx pgx.Tx, account int64, token stri
 // The caller holds the account row, as do group deletion and all workflow persistence paths.
 // Run delivery only takes the model lock, so it can expand while holding a host's queue lock.
 func validateModelTokens(ctx context.Context, tx pgx.Tx, account int64, d Definition) error {
+	for _, n := range d.modelNeeds(account, true) {
+		if n.Group != "" {
+			if err := CheckModelGroup(ctx, tx, account, roleWords(n.Who), n.Group); err != nil {
+				return err
+			}
+		}
+	}
 	for _, s := range d.Steps {
 		for _, m := range groupToken.FindAllStringSubmatch(s.Instructions, -1) {
 			if _, _, err := modelGroupByToken(ctx, tx, account, m[1]); errors.Is(err, pgx.ErrNoRows) {
@@ -357,9 +379,17 @@ func (e *Engine) fillModels(ctx context.Context, tx pgx.Tx, r run, step int) (De
 type modelSuggestion struct {
 	Inline, Note string
 	Eligible     bool
+	chosen       map[string]any
 }
 
+// suggestModel asks token's group for a model for one of step's workers.
 func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, token string, exclude []string) (modelSuggestion, error) {
+	return e.suggestModelFor(ctx, tx, r, step, "", token, exclude)
+}
+
+// suggestModelFor asks token's group for a model for r's agent of role (startModel), or with none
+// for one of step's workers, and records the answer.
+func (e *Engine) suggestModelFor(ctx context.Context, tx pgx.Tx, r run, step int, role, token string, exclude []string) (modelSuggestion, error) {
 	exclude = cleanExclude(exclude)
 	if err := lockModels(ctx, tx, r.Account); err != nil {
 		return modelSuggestion{}, err
@@ -392,14 +422,18 @@ func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, t
 		p := chosen["provider"].(string)
 		inline = inlineChoice(chosen)
 		msg = routeChoice(chosen) + ". Launch settings: " + launchSettings(chosen) + ". Ranked by available quota and time to reset; plan " + chosen["login"].(string) + "; meter read " + chosen["last_observed"].(string) + ". Use these settings over generic model lists unless the task explicitly names another model."
+		if role != "" {
+			msg = fmt.Sprintf("The %s starts on %s, suggested by %s. Ranked by available quota and time to reset; plan %s; meter read %s.",
+				roleWords(role), routeChoice(chosen), token, candidateString(chosen, "login"), candidateString(chosen, "last_observed"))
+		}
 		provider = p
 		login = chosen["login"]
 		window = chosen["long_window"]
 	}
 	snapshot, _ := json.Marshal(map[string]any{"candidates": candidates, "selected": chosen, "excluded": exclude})
 	var id string
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_model_suggestions(account_id,run_id,step,group_id,token,revision,provider,login,long_window,snapshot,message,exclude,host)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id::text`, r.Account, r.ID, step, group, token, revision, provider, login, window, snapshot, msg, exclude, r.Host).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_model_suggestions(account_id,run_id,step,group_id,token,revision,provider,login,long_window,snapshot,message,exclude,host,role)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id::text`, r.Account, r.ID, step, group, token, revision, provider, login, window, snapshot, msg, exclude, r.Host, role).Scan(&id); err != nil {
 		return modelSuggestion{}, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, suggestion_id)
@@ -407,7 +441,7 @@ func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, t
 		return modelSuggestion{}, err
 	}
 	if chosen == nil && len(candidates) > 0 {
-		if err := e.openModelWait(ctx, tx, r, step, group, token, exclude); err != nil {
+		if err := e.openModelWaitFor(ctx, tx, r, step, role, group, token, exclude); err != nil {
 			return modelSuggestion{}, err
 		}
 	} else if chosen != nil {
@@ -421,7 +455,7 @@ func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, t
 			}
 		}
 	}
-	return modelSuggestion{Inline: inline, Note: msg + " Suggestion " + id + ". Before another worker, refresh with intelligence workflow suggest --run " + r.ID + " " + token + ".", Eligible: chosen != nil}, nil
+	return modelSuggestion{Inline: inline, Note: msg + " Suggestion " + id + ". Before another worker, refresh with intelligence workflow suggest --run " + r.ID + " " + token + ".", Eligible: chosen != nil, chosen: chosen}, nil
 }
 
 // SuggestModel records a new allocation without advancing the step.

@@ -100,6 +100,32 @@ func TestRevisionCountsChangesNotFirings(t *testing.T) {
 	at(len(steps)+1, "an end")
 }
 
+// Another model group is a new version; one a host key asks for is not until it is approved.
+func TestRevisionCountsModelGroups(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.exec(`INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Everyday', 'everyday_model'), ($1, 'Best', 'best_model')`, f.account)
+	id := f.create(browser, Spec{Every: "1h", RunsMayEnd: true})
+	for _, s := range []struct {
+		what string
+		do   func() error
+		want int
+	}{
+		{"the owner's change", func() error {
+			return f.svc.Update(f.ctx, f.account, browser, id, Patch{ModelGroup: ptr("everyday_model")})
+		}, 2},
+		{"a host's request", func() error { return f.svc.Update(f.ctx, f.account, agent, id, Patch{ModelGroup: ptr("best_model")}) }, 2},
+		{"its approval", func() error { return f.svc.Approve(f.ctx, f.account, browser, id) }, 3},
+	} {
+		if err := s.do(); err != nil {
+			t.Fatalf("%s: %v", s.what, err)
+		}
+		if got := f.get(id); got.Revision != s.want || !got.RunsMayEnd {
+			t.Fatalf("after %s: revision %d (runs may end %t), want %d", s.what, got.Revision, got.RunsMayEnd, s.want)
+		}
+	}
+}
+
 // A host key may ask for the permission; it takes effect only with the owner's approval.
 func TestRunsMayEndWaitsForApproval(t *testing.T) {
 	t.Parallel()

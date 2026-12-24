@@ -16,8 +16,10 @@ import (
 )
 
 // OrchestratorOverride overrides a workflow version's orchestrator settings for a single run,
-// persisted on workflow_runs so launches, queue checks and retries all honor it.
+// persisted on workflow_runs so launches, queue checks and retries all honor it: a provider and
+// model, or a model group's token.
 type OrchestratorOverride struct {
+	Group    string
 	Provider string
 	Model    string
 	Thinking string
@@ -25,7 +27,7 @@ type OrchestratorOverride struct {
 
 // IsZero reports whether no override is set.
 func (o OrchestratorOverride) IsZero() bool {
-	return strings.TrimSpace(o.Provider) == "" && strings.TrimSpace(o.Model) == ""
+	return strings.TrimSpace(o.Group) == "" && strings.TrimSpace(o.Provider) == "" && strings.TrimSpace(o.Model) == ""
 }
 
 // CatalogModel is one model entry reported by a host's Paseo daemon (provider_models).
@@ -341,7 +343,8 @@ func loadWorkflowVariants(ctx context.Context, tx pgx.Tx, account int64, workflo
 		FROM workflows w
 		JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
 		JOIN base b ON w.variant_of = b.root_id
-		WHERE w.account_id = $2 AND w.deleted_at IS NULL`, workflowID, account)
+		WHERE w.account_id = $2 AND w.deleted_at IS NULL
+		  AND coalesce(v.definition->'orchestrator'->>'modelGroup', '') = '' -- its name names no one model`, workflowID, account)
 	if err != nil {
 		return nil, err
 	}

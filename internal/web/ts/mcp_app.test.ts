@@ -447,6 +447,25 @@ describe("mcp review app", () => {
     expect(document.querySelector("iframe.embed-frame")).toBeNull();
   });
 
+  test("show_schedule offers a new model on a schedule that keeps running", async () => {
+    const h = start(() => sqlResult({
+      id: SCHEDULE, name: "Price watch", status: "active", approved_at: "2026-12-19T12:00:00Z", workflow_name: "Scheduled task",
+      cron: "0 2 * * *", timezone: "UTC", host: "", input: "Look.", created_by: "browser:someone", updated_by: "browser:someone",
+      model_now: { modelGroup: "", provider: "claude", model: "claude-opus-5-5", thinking: "medium" },
+      pending_model: { modelGroup: "everyday_model", provider: "", model: "", thinking: "", by: "host:build-box" },
+      group_names: { everyday_model: "Everyday" },
+    }), ORIGIN);
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: false, structuredContent: {
+      id: SCHEDULE, name: "Price watch", status: "active", needsApproval: true, scheduleURL: `${ORIGIN}/schedules/${SCHEDULE}`,
+      embedURL: `${ORIGIN}/embed/workflow-schedules/${SCHEDULE}?token=v1.1.1000.2000.sig`,
+    } } });
+    await settle();
+    expect(text()).toContain("New model waiting for your approval");
+    expect(text()).toContain("claude · claude-opus-5-5 · medium thinking → model group Everyday");
+    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+  });
+
   test("a schedule's embedURL must name that schedule's panel; a proposal's panel is refused", async () => {
     const h = start(() => sqlResult({ id: SCHEDULE, name: "Watch", status: "pending_approval", approved_at: null, cron: "0 2 * * *", timezone: "UTC" }), ORIGIN);
     await settle();

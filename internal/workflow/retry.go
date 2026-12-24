@@ -410,7 +410,7 @@ func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, 
 	// deliveries, including failures.
 	var args json.RawMessage
 	if r.Status == FindingProject {
-		args, err = projectStartArgs(ctx, tx, r)
+		args, err = e.projectStartArgs(ctx, tx, r)
 	} else {
 		args, err = e.orchestratorStartArgs(ctx, tx, r)
 	}

@@ -23,7 +23,7 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
        intelligence schedule create --workflow <id or name> --name <name> --input <text>|@<file>|-
                                     (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
                                     [--host <host>|auto] [--repo <directory>]
-                                    [--provider <p> --model <m> [--thinking <t>]]
+                                    [--model-group <token> | --provider <p> --model <m> [--thinking <t>]]
                                     [--overlap skip|queue|allow] [--queue-priority scheduled|normal] [--catch-up <duration>]
                                     [--max-runs <n>] [--expires-at <RFC 3339> | --expires-in <duration>]
                                     [--source <text>] [--paused] [--runs-may-end]
@@ -46,10 +46,16 @@ of resumed and normal runs (scheduled, default) or wait by normal age (normal, f
 audit schedules). --catch-up: how late a slot may still run
 after a restart (default 1h); later ones are recorded missed. --max-runs and --expires-at end it.
 
+Its runs' orchestrators use the workflow's model unless the schedule names one: --model-group is a
+model group's token (read model_groups), asked for its best model at each run; --provider and --model
+are a fixed one. Either replaces the other; on update an empty value ('') clears one.
+
 Made or changed with this host's key, a schedule waits for approval in a browser (/schedules)
-before it fires. pause and delete always work with it (so a V1 run's stop condition can end its own
-schedule); resume and run only work on a schedule that was approved. create --paused stages one: approval
-keeps it paused, and resume starts it when you choose (a cutover from another scheduler).
+before it fires. An approved schedule whose model alone changes keeps firing with its approved model
+until the change is approved, so it misses no run. pause and delete always work with it (so a V1 run's
+stop condition can end its own schedule); resume and run only work on a schedule that was approved.
+create --paused stages one: approval keeps it paused, and resume starts it when you choose (a cutover
+from another scheduler).
 
 A V2 run has no host key. It can do one thing to a schedule: end, for the schedule whose slot started
 it, when that schedule was approved with --runs-may-end (--runs-may-end=false takes it back) and has
@@ -185,6 +191,10 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 			if _, code := scheduleRequest(ctx, http.MethodPut, "/api/workflow-schedules/"+url.PathEscape(id), body, getenv, stderr, client); code != 0 {
 				return code
 			}
+			if modelOnly(body) {
+				fmt.Fprintf(stdout, "asked to change the model of schedule %s; approve it in a browser (/schedules/%s). An approved schedule keeps firing with its current model until then\n", id, id)
+				return 0
+			}
 			fmt.Fprintf(stdout, "updated schedule %s (a change made with a host key waits for approval in a browser)\n", id)
 			return 0
 		}
@@ -240,9 +250,22 @@ func endOwnSchedule(ctx context.Context, id, why string, getenv func(string) str
 	return 0
 }
 
+// modelOnly says an update's body changes only the model.
+func modelOnly(body map[string]any) bool {
+	for k := range body {
+		if k != "modelGroup" && k != "provider" && k != "model" && k != "thinking" {
+			return false
+		}
+	}
+	return len(body) > 0
+}
+
 const scheduleListSQL = `SELECT id, name, status, workflow_name AS workflow,
   CASE WHEN cron <> '' THEN cron || ' ' || coalesce(nullif(timezone, ''), 'UTC') WHEN every_seconds IS NOT NULL THEN 'every ' || every_seconds || 's' ELSE 'once ' || run_at END AS cadence,
-  coalesce(nullif(host, ''), '(workflow''s)') AS host, repo, queue_priority, next_fire_at, last_outcome, last_run_status, started, skipped, missed, refused
+  coalesce(nullif(host, ''), '(workflow''s)') AS host, repo,
+  coalesce(nullif(orchestrator_model_group, ''), nullif(orchestrator_provider || '/' || orchestrator_model, '/'), '(workflow''s)') AS model,
+  CASE WHEN pending_model IS NOT NULL THEN coalesce(nullif(pending_model->>'modelGroup', ''), nullif((pending_model->>'provider') || '/' || (pending_model->>'model'), '/'), '(workflow''s)') END AS model_waiting_for_approval,
+  queue_priority, next_fire_at, last_outcome, last_run_status, started, skipped, missed, refused
 FROM workflow_schedule_status ORDER BY status, next_fire_at NULLS LAST, name`
 
 const scheduleShowSQL = `SELECT s.*, w.name AS workflow_name FROM workflow_schedules s JOIN workflows w ON w.id = s.workflow_id WHERE s.id = '$ID'`
@@ -254,7 +277,7 @@ WHERE schedule_id = '$ID' ORDER BY created_at DESC, id DESC LIMIT 30`
 func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, error) {
 	fs := flag.NewFlagSet("intelligence schedule "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	for _, name := range []string{"workflow", "name", "input", "cron", "tz", "every", "at", "host", "repo", "provider", "model",
+	for _, name := range []string{"workflow", "name", "input", "cron", "tz", "every", "at", "host", "repo", "model-group", "provider", "model",
 		"thinking", "overlap", "queue-priority", "catch-up", "max-runs", "expires-at", "expires-in", "source"} {
 		fs.String(name, "", "")
 	}
@@ -271,7 +294,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	fs.VisitAll(func(f *flag.Flag) { strs[f.Name] = f.Value.String() })
 	body := map[string]any{}
 	keys := map[string]string{"workflow": "workflowId", "name": "name", "cron": "cron", "tz": "timezone", "every": "every",
-		"host": "host", "repo": "repo", "provider": "provider", "model": "model", "thinking": "thinking", "overlap": "overlap",
+		"host": "host", "repo": "repo", "model-group": "modelGroup", "provider": "provider", "model": "model", "thinking": "thinking", "overlap": "overlap",
 		"queue-priority": "queuePriority", "catch-up": "catchUp", "source": "source"}
 	for flagName, key := range keys {
 		if set[flagName] {

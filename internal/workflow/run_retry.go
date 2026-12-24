@@ -145,8 +145,8 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 		nullif(r.task_summary, ''),
 		(SELECT p.summary FROM workflow_proposals p WHERE p.started_run_id = r.id ORDER BY p.created_at DESC, p.id DESC LIMIT 1),
 		''
-	), r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking
-	FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary, &ov.Provider, &ov.Model, &ov.Thinking); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	), r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.orchestrator_model_group
+	FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary, &ov.Provider, &ov.Model, &ov.Thinking, &ov.Group); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
 	// Someone who put the failed run on its burst devbox by name put its retry there too, unless the

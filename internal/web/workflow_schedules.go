@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/runcreds"
@@ -48,7 +49,7 @@ func (a *app) routeWorkflowSchedules(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/workflow-schedules", a.scheduleRoute(a.createSchedule))
 	mux.HandleFunc("PUT /api/workflow-schedules/{id}", a.scheduleRoute(a.updateSchedule))
 	mux.HandleFunc("DELETE /api/workflow-schedules/{id}", a.scheduleRoute(a.scheduleAction("delete")))
-	for _, action := range []string{"pause", "resume", "approve"} {
+	for _, action := range []string{"pause", "resume", "approve", "keep-model"} {
 		mux.HandleFunc("POST /api/workflow-schedules/{id}/"+action, a.scheduleRoute(a.scheduleAction(action)))
 	}
 	mux.HandleFunc("POST /api/workflow-schedules/{id}/run", a.scheduleRoute(a.runScheduleNow))
@@ -94,12 +95,30 @@ func (a *app) updateSchedule(account int64, actor schedule.Actor) http.HandlerFu
 	}
 }
 
-// scheduleAction: POST /api/workflow-schedules/{id}/pause, /resume, /approve with {}, and DELETE
-// /api/workflow-schedules/{id}: 204.
+// scheduleAction: POST /api/workflow-schedules/{id}/pause, /resume, /approve and /keep-model (turn
+// down the change of model that waits for approval) with {}, and DELETE /api/workflow-schedules/{id}:
+// 204. approve takes {"version"}, the schedule's updated_at in microseconds as the approver read it,
+// and refuses (412) what changed since.
 func (a *app) scheduleAction(action string) func(int64, schedule.Actor) http.HandlerFunc {
 	return func(account int64, actor schedule.Actor) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodDelete || r.ContentLength > 0 {
+			var seen *time.Time
+			if action == "approve" {
+				var req struct {
+					Version string `json:"version"`
+				}
+				if !decodeJSON(w, r, &req) {
+					return
+				}
+				if req.Version != "" {
+					at, ok := parseScheduleVersion(req.Version)
+					if !ok {
+						http.Error(w, "version: want the schedule's updated_at in microseconds", http.StatusBadRequest)
+						return
+					}
+					seen = &at
+				}
+			} else if r.Method != http.MethodDelete || r.ContentLength > 0 {
 				var req struct{}
 				if !decodeJSON(w, r, &req) {
 					return
@@ -113,7 +132,13 @@ func (a *app) scheduleAction(action string) func(int64, schedule.Actor) http.Han
 			case "resume":
 				err = a.schedules.Resume(r.Context(), account, actor, id)
 			case "approve":
-				err = a.schedules.Approve(r.Context(), account, actor, id)
+				if seen != nil {
+					err = a.schedules.ApproveSeen(r.Context(), account, actor, id, *seen)
+				} else {
+					err = a.schedules.Approve(r.Context(), account, actor, id)
+				}
+			case "keep-model":
+				err = a.schedules.KeepModel(r.Context(), account, actor, id)
 			case "delete":
 				err = a.schedules.Delete(r.Context(), account, actor, id)
 			}

@@ -686,7 +686,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		return err
 	}
 
-	why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(!selected))
+	why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(r.Account, !selected))
 	if err != nil {
 		return err
 	}

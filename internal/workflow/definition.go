@@ -192,6 +192,7 @@ type Project struct {
 	Directory    string             `json:"directory,omitempty"`  // fixed: the repository's main checkout on the host
 	Routes       []ProjectRoute     `json:"routes,omitempty"`     // map: reviewed key -> repository directory mappings
 	TreeSource   *ProjectTreeSource `json:"treeSource,omitempty"` // map: optional Git file on host that verifies caller-supplied contract_tree
+	ModelGroup   string             `json:"modelGroup,omitempty"` // match: the model group (its token) the finder starts on, instead of a provider and model
 	Provider     string             `json:"provider,omitempty"`   // match: the finder agent
 	Model        string             `json:"model,omitempty"`
 	Thinking     string             `json:"thinking,omitempty"`
@@ -216,8 +217,10 @@ type ProjectRoute struct {
 	Slug      string   `json:"slug,omitempty"`
 }
 
-// Orchestrator is the agent that runs the steps, and its standing instructions.
+// Orchestrator is the agent that runs the steps, and its standing instructions. It starts on a fixed
+// provider and model, or on what a model group suggests (ModelGroup).
 type Orchestrator struct {
+	ModelGroup   string `json:"modelGroup,omitempty"` // a model group's token; then provider, model, thinking and serviceTier are empty
 	Provider     string `json:"provider"`
 	Model        string `json:"model,omitempty"`
 	Thinking     string `json:"thinking,omitempty"`
@@ -290,6 +293,7 @@ func (d Definition) normalized() Definition {
 	if d.Resources != nil && *d.Resources == (ContainerResources{}) {
 		d.Resources = nil // names nothing: the same as leaving it out
 	}
+	d.Orchestrator.ModelGroup, d.Project.ModelGroup = groupRef(d.Orchestrator.ModelGroup), groupRef(d.Project.ModelGroup)
 	if d.Project.Mode == ProjectFixed && d.Project.Directory != "" && !d.IsV2() { // V2: a URL, kept as written
 		d.Project.Directory = path.Clean(d.Project.Directory)
 	}
@@ -370,8 +374,8 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("only an email trigger has an email filter, not %s", d.Trigger)
 	case !d.IsV2() && d.Project.Mode == ProjectFixed && (d.Project.Directory == "" || !path.IsAbs(d.Project.Directory)):
 		return errors.New("a fixed project needs the absolute directory of its repository on the host")
-	case d.Project.Mode == ProjectMatch && blank(d.Project.Provider):
-		return errors.New("the project finder needs a provider")
+	case d.Project.Mode == ProjectMatch && blank(d.Project.Provider) && groupRef(d.Project.ModelGroup) == "":
+		return errors.New("the project finder needs a provider or a modelGroup")
 	case d.Project.Mode == ProjectMatch && strings.TrimSpace(d.Project.Provider) == "antigravity" && !blank(d.Project.Thinking):
 		return errors.New("project finder: antigravity selects thinking level through the model ID; leave thinking empty")
 	case d.Project.Mode == ProjectMatch && blank(d.Project.Instructions):
@@ -384,10 +388,10 @@ func (d Definition) Validate() error {
 		return errors.New("project treeSource is only valid when project mode is map")
 	case d.Project.Mode == ProjectMap && len(d.Project.Routes) == 0:
 		return errors.New("a mapped project needs at least one route")
-	case d.Project.Mode == ProjectMap && (!blank(d.Project.Directory) || !blank(d.Project.Provider) || !blank(d.Project.Model) || !blank(d.Project.Thinking) || !blank(d.Project.ServiceTier) || !blank(d.Project.Instructions)):
+	case d.Project.Mode == ProjectMap && (!blank(d.Project.Directory) || !blank(d.Project.ModelGroup) || !blank(d.Project.Provider) || !blank(d.Project.Model) || !blank(d.Project.Thinking) || !blank(d.Project.ServiceTier) || !blank(d.Project.Instructions)):
 		return errors.New("a mapped project must not set fixed directory or finder agent fields")
-	case blank(d.Orchestrator.Provider):
-		return errors.New("the orchestrator needs a provider")
+	case blank(d.Orchestrator.Provider) && groupRef(d.Orchestrator.ModelGroup) == "":
+		return errors.New("the orchestrator needs a provider or a modelGroup")
 	case strings.TrimSpace(d.Orchestrator.Provider) == "antigravity" && !blank(d.Orchestrator.Thinking):
 		return errors.New("orchestrator: antigravity selects thinking level through the model ID; leave thinking empty")
 	case blank(d.Orchestrator.Instructions):
@@ -404,7 +408,14 @@ func (d Definition) Validate() error {
 	if d.Signoff != "" && !d.IsV2() {
 		return fmt.Errorf("signoff %q: a sign-off policy needs the V2 runtime (runtime v2)", d.Signoff)
 	}
+	o, p := d.Orchestrator, d.Project
+	if err := checkOneModel("orchestrator", o.ModelGroup, o.Provider, o.Model, o.Thinking, o.ServiceTier); err != nil {
+		return err
+	}
 	if d.Project.Mode == ProjectMatch {
+		if err := checkOneModel("project finder", p.ModelGroup, p.Provider, p.Model, p.Thinking, p.ServiceTier); err != nil {
+			return err
+		}
 		if err := checkServiceTier("project finder", d.Project.Provider, d.Project.ServiceTier); err != nil {
 			return err
 		}

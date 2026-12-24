@@ -63,6 +63,7 @@ type embedSchedulePageData struct {
 	Limits         string
 	Overlap        string
 	Orchestrator   string
+	ModelAsked     string // a change of only the model waits for approval
 	CreatedBy      string
 	UpdatedBy      string
 	Source         string
@@ -170,15 +171,20 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 			_ = v.pool.QueryRow(r.Context(), "SELECT name FROM workflows WHERE id = $1", s.WorkflowID).Scan(&data.WorkflowName)
 			data.Name, data.Cadence, data.Timezone = s.Name, s.Cadence(), s.Timezone
 			data.Place, data.Limits, data.Overlap = schedulePlace(s.Host, s.Repo), scheduleLimits(s), scheduleOverlapText(s.Overlap)
-			if s.Provider != "" {
-				data.Orchestrator = s.Provider + " · " + s.Model
+			groups, _ := readModelGroups(r.Context(), v.pool) // names only: a group reads as its token without them
+			names := modelGroupNames(groups)
+			if s.Uses() != (schedule.Model{}) || s.PendingModel != nil {
+				data.Orchestrator = s.Uses().Text(names)
+			}
+			if s.PendingModel != nil {
+				data.ModelAsked = s.PendingModel.Text(names)
 			}
 			data.CreatedBy, data.UpdatedBy, data.Source = s.CreatedBy, s.UpdatedBy, s.Source
 			data.Input, data.InputTruncated = truncateRunes(strings.TrimSpace(s.Input), embedScheduleInputRunes)
 			data.Status, data.StatusText, data.Approved = s.Status, scheduleStatusText(s), s.ApprovedAt != nil
-			data.NeedsApproval = scheduleNeedsApproval(s.Status, s.ApprovedAt)
+			data.NeedsApproval = s.NeedsApproval()
 			data.RunsMayEnd = s.RunsMayEnd
-			data.Staged = s.Status == schedule.StatusPaused
+			data.Staged = s.Status == schedule.StatusPaused && s.PendingModel == nil
 			data.Version = scheduleVersion(s.UpdatedAt)
 			if data.NeedsApproval {
 				data.Token = tok
