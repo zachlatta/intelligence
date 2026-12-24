@@ -902,7 +902,9 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 	}
 	df := readFile(t, "image/Dockerfile")
 	for _, want := range []string{`'run-devbox\x2dsecrets.mount'`, "personal-data-warehouse-agent-sessions-upload.service personal-data-warehouse-agent-sessions-upload.path",
-		"ufw-after.rules >> /etc/ufw/after.rules", "ufw-after6.rules >> /etc/ufw/after6.rules"} {
+		"ufw-after.rules >> /etc/ufw/after.rules", "ufw-after6.rules >> /etc/ufw/after6.rules",
+		// what the test suites of repositories on boxes need: a JDK, and the host from a container
+		"openjdk-21-jdk-headless", "ufw allow in on docker0 "} {
 		if !strings.Contains(df, want) {
 			t.Errorf("Dockerfile lacks %q", want)
 		}

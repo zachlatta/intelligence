@@ -63,7 +63,7 @@ RUN apt-get install -y \
       nvme-cli gdisk dosfstools e2fsprogs util-linux \
       openssh-server sudo ufw iptables locales tzdata less vim-tiny tmux htop rsync \
       git git-lfs gh build-essential pkg-config jq unzip zstd xz-utils file procps psmisc lsof \
-      python3 python3-venv poppler-utils postgresql postgresql-client \
+      python3 python3-venv poppler-utils postgresql postgresql-client openjdk-21-jdk-headless \
       "docker-ce=${DOCKER_CE_VERSION}" "docker-ce-cli=${DOCKER_CE_VERSION}" containerd.io \
       docker-buildx-plugin docker-compose-plugin \
       "tailscale=${TAILSCALE_VERSION}" \
@@ -114,7 +114,9 @@ COPY mirrors.lock /usr/share/devbox/mirrors.lock
 ARG DEVBOX_VERSION
 RUN printf 'DEVBOX_VERSION=%s\n' "$DEVBOX_VERSION" > /etc/devbox-release
 
-# Configuration: firewall (UFW, and DOCKER-USER so published container ports are tailscale-only),
+# Configuration: firewall (UFW, which also lets containers on Docker's default bridge reach the host,
+# as test suites do through host.docker.internal; V2 run containers have networks of their own; and
+# DOCKER-USER so published container ports are tailscale-only),
 # Docker, zram, network, units, the RAM-only secrets mount with the CLI login symlinks into it
 # (subscription logins arrive there at boot), the wipe script.
 COPY rootfs/ /
@@ -124,6 +126,7 @@ RUN chmod 755 /usr/local/sbin/devbox-wipe /usr/local/sbin/devbox-firstboot \
  && ufw --force reset >/dev/null \
  && ufw default deny incoming && ufw default allow outgoing && ufw default deny routed \
  && ufw allow in on tailscale0 comment 'tailscale only' \
+ && ufw allow in on docker0 comment 'containers on the default bridge' \
  && cat /usr/share/devbox/ufw-after.rules >> /etc/ufw/after.rules \
  && cat /usr/share/devbox/ufw-after6.rules >> /etc/ufw/after6.rules \
  && sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf \
