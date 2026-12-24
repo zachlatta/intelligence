@@ -595,7 +595,7 @@ const GateResultName = "result.json"
 // ReadGateResult reads a `runner gate` result from dir.
 func ReadGateResult(dir string) (GateResult, error) {
 	var r GateResult
-	b, err := readGuest(dir, GateResultName)
+	b, err := readGuestResult(dir, GateResultName)
 	if err != nil {
 		return r, err
 	}

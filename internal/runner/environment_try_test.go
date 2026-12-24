@@ -568,9 +568,10 @@ func TestATrysStatusThatIsNoFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, spoil := range map[string]string{
-		"a FIFO":                  "mkfifo \"$TEST_IO/status\"; mv -f \"$TEST_IO/status\" \"$TEST_IO/" + StatusName + "\"",
-		"a link to a device":      "ln -sf /dev/zero \"$TEST_IO/" + StatusName + "\"",
-		"a link to a host's file": "ln -sf " + outside + " \"$TEST_IO/" + StatusName + "\"",
+		"a FIFO":                     "mkfifo \"$TEST_IO/status\"; mv -f \"$TEST_IO/status\" \"$TEST_IO/" + StatusName + "\"",
+		"a link to a device":         "ln -sf /dev/zero \"$TEST_IO/" + StatusName + "\"",
+		"a link to the run's record": "ln -sf ../../run.json \"$TEST_IO/" + StatusName + "\"",
+		"a link to a host's file":    "ln -sf " + outside + " \"$TEST_IO/" + StatusName + "\"",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -717,5 +718,106 @@ func TestATrysReportIsBounded(t *testing.T) {
 	}
 	if len(got.Error) > maxTryError || strings.ContainsRune(got.Error, 0) || len(got.Phases) != maxTryPhases {
 		t.Errorf("sent %d bytes and %d phases", len(got.Error), len(got.Phases))
+	}
+}
+
+// A link is refused wherever it leads, by the name the host reads and by a directory on the way: to the
+// run's record beside the io directory, with the run's credential in it, or to another file in io.
+func TestTheHostFollowsNoLinkOfAGuests(t *testing.T) {
+	t.Parallel()
+	const secret = "irt_the-runs-own-credential"
+	record := `{"phase":"ready","head":"` + strings.Repeat("a", 40) + `","sha":"` + strings.Repeat("a", 40) + `","outcome":"landed","root":"` + secret + `"}`
+	base := t.TempDir()
+	io := filepath.Join(base, "io")
+	writeFiles(t, base, map[string]string{"run.json": record, "io/real": record, "io/inside/" + MetaName: record, "io/ok/" + MetaName: record})
+	read := map[string]func(string) error{
+		StatusName: func(string) error { _, err := ReadStatus(io); return err },
+		PaseoCredName: func(string) error {
+			b, err := readGuest(io, PaseoCredName)
+			if strings.Contains(string(b), secret) {
+				t.Errorf("read %s", b)
+			}
+			return err
+		},
+		GateResultName:   func(dir string) error { _, err := ReadGateResult(dir); return err },
+		LandResultName:   func(dir string) error { _, err := ReadLandResult(dir); return err },
+		VerifyResultName: func(dir string) error { _, err := ReadVerifyResult(dir); return err },
+		MetaName:         func(dir string) error { _, err := ReadMeta(dir); return err },
+		BundleName: func(dir string) error {
+			return (&Manager{}).upload(t.Context(), "http://127.0.0.1:0", dir, BundleName, 1)
+		},
+	}
+	dir := filepath.Join(io, "result")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range read {
+		at, up := dir, "../"
+		if name == StatusName || name == PaseoCredName {
+			at, up = io, ""
+		}
+		for _, to := range []string{up + "../run.json", up + "real", filepath.Join(base, "run.json")} {
+			link := filepath.Join(at, name)
+			_ = os.Remove(link)
+			if err := os.Symlink(to, link); err != nil {
+				t.Fatal(err)
+			}
+			if err := f(dir); !errors.Is(err, errNotRegular) {
+				t.Errorf("%s, a link to %s: %v", name, to, err)
+			}
+			if _, err := readIO(&run{dir: base}, name); at == io && !errors.Is(err, errNotRegular) {
+				t.Errorf("readIO of %s, a link to %s: %v", name, to, err)
+			}
+		}
+	}
+	for _, to := range []string{"inside", ".."} {
+		link := filepath.Join(io, "linked")
+		_ = os.Remove(link)
+		if err := os.Symlink(to, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadMeta(link); err == nil {
+			t.Errorf("read through a directory linked to %s", to)
+		}
+	}
+	if _, err := ReadMeta(filepath.Join(io, "ok")); err != nil {
+		t.Errorf("a plain file: %v", err)
+	}
+}
+
+// The host reads the status while the runner replaces it: it always gets a whole one.
+func TestAStatusReplacedAsItIsReadIsRead(t *testing.T) {
+	t.Parallel()
+	io := t.TempDir()
+	write := func() error {
+		return writeFileAtomic(filepath.Join(io, StatusName), []byte(`{"phase":"setup"}`), 0o600)
+	}
+	if err := write(); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			case <-time.After(time.Millisecond):
+				if err := write(); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	for range 2000 {
+		if s, err := ReadStatus(io); err != nil || s.Phase != PhaseSetup {
+			t.Errorf("%+v (%v)", s, err)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

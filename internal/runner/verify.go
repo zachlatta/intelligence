@@ -544,7 +544,7 @@ func gitInput(ctx context.Context, env []string, dir, stdin string, args ...stri
 // ReadVerifyResult reads a `runner verify` result from dir.
 func ReadVerifyResult(dir string) (VerifyResult, error) {
 	var r VerifyResult
-	b, err := readGuest(dir, VerifyResultName)
+	b, err := readGuestResult(dir, VerifyResultName)
 	if err != nil {
 		return r, err
 	}

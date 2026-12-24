@@ -659,7 +659,7 @@ func landDeadline(v string) (time.Time, bool) {
 // ReadLandResult reads a `runner land` result from dir.
 func ReadLandResult(dir string) (LandResult, error) {
 	var r LandResult
-	b, err := readGuest(dir, LandResultName)
+	b, err := readGuestResult(dir, LandResultName)
 	if err != nil {
 		return r, err
 	}
