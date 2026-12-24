@@ -40,8 +40,8 @@ var (
 	gitSHARE     = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 	sha256HexRE  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	gitRefNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
-	runPhases    = map[string]bool{"creating": true, "cloning": true, "restoring": true, "starting": true, "ready": true,
-		"collecting": true, "stopped": true, "failed": true, "removed": true}
+	runPhases    = map[string]bool{"creating": true, "cloning": true, "restoring": true, "services": true, "setup": true, "check": true,
+		"starting": true, "ready": true, "collecting": true, "stopped": true, "failed": true, "removed": true}
 	checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "collect": true, "manual": true}
 )
 
@@ -52,6 +52,8 @@ func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints", a.hostWrite(a.createCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))
+	mux.HandleFunc("POST /api/v2/runs/{id}/environment", a.hostWrite(a.pinRunEnvironment))
+	mux.HandleFunc("POST /api/v2/runs/{id}/environment/pinned", a.hostWrite(a.pinnedRunEnvironment))
 	mux.HandleFunc("POST /api/v2/run-credentials/git-credential", a.hostWrite(a.runGitCredential))
 }
 

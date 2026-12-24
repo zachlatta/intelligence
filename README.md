@@ -105,6 +105,8 @@ One binary, with these commands:
 - `intelligence commit-check pre-commit|commit-msg`: what the commit hooks a host installs in a
   public repository's workflow worktree run (Preflight, below). It refuses a commit that names one
   of the account's runs, private repositories or hosts, and says what to write instead.
+- `intelligence environment check [file]`: checks a repository's `.intelligence/environment.yaml`
+  offline and prints what a V2 run would start with (Repository environments (V2), below).
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
   `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` for Web Push notifications (`-subject mailto:you@example.com`).
 - `intelligence version`: prints the commit the binary was built from.
@@ -1953,8 +1955,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   through its CONNECT port with the gateway token. It then starts the run's own Paseo daemon
   through `intelligence-runtime-env` (so its agents get the gateway logins, at its relay) and serves it on
   `io/paseo.sock`, a Unix socket it bridges to the daemon's loopback port, with the daemon's local
-  credential in `io/paseo-credential`. It reports each phase (`cloning`, `restoring`, `starting`,
-  `ready`, `failed`, ...) in `io/status.json` and as a JSON line on stdout, with any token redacted.
+  credential in `io/paseo-credential`. Before the daemon it makes the repository's environment ready,
+  when the repository declares one (Repository environments (V2), below). It reports each phase
+  (`cloning`, `restoring`, `services`, `setup`, `check`, `starting`, `ready`, `failed`, ...) in
+  `io/status.json` and as a JSON line on stdout, with any token redacted.
   On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
 - **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
   connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own. It dials
@@ -2193,6 +2197,165 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `run_agent_transcripts` (above). A host client that restarts picks its running run containers up
   again from `run.json` in each run's directory.
 
+### Repository environments (V2)
+
+A repository says in one committed file, `.intelligence/environment.yaml`, how it is set up, and a
+V2 run of it starts with that environment ready, before any agent exists: its services running,
+its setup done and its check passed. `internal/runner/environment.go` parses the file,
+`environment_host.go` and `services.go` are the host's part, `environment_inside.go` the runner's.
+A repository without the file starts as it always has; V1 runs and bots never read it.
+
+**The file.** This is its whole format; only `version` is required.
+
+```yaml
+version: 1
+
+services: # containers beside the run's, each reachable by its name
+  - name: postgres # its host name: lower-case letters, digits and '-'
+    image: docker.io/library/postgres@sha256:<64 hex digits> # public, docker.io or ghcr.io, by digest
+    env: {POSTGRES_PASSWORD: postgres, POSTGRES_DB: app}
+    command: [postgres, -c, fsync=off] # in place of the image's; one item an argument
+    ready: {run: pg_isready -h 127.0.0.1 -U postgres, timeout: 60s} # run in the service with sh until it succeeds
+    memoryMB: 1024 # default 512
+
+env: # for setup, check, gates and agents; never a secret
+  DATABASE_URL: postgresql://postgres:postgres@postgres:5432/app
+
+setup: # from the top of the checkout, in order; or just the list
+  run:
+    - uv sync --frozen
+    - npm ci
+  timeout: 20m # for all of it (the default)
+
+check: make smoke # one command that proves it works; or {run: ..., timeout: 5m}
+
+# Read, checked and recorded, but not applied yet:
+packages: [libpq-dev] # Debian or Ubuntu packages the work needs
+inputs: [uv.lock, package-lock.json] # files whose change makes the setup's result out of date
+resources: {cpus: 4, memoryMB: 8192, diskGB: 40}
+secrets:
+  - {name: maps-key, why: the map tests call the live service}
+```
+
+- **How it is written.** The part of YAML above and no more: mappings, lists, `{…}` and `[…]` on one
+  line, and plain or quoted one-line values. An unknown or repeated key, an anchor, a block scalar or
+  a value out of range is refused with its line, and so is anything that looks like a token or key.
+  At most 64 KiB, 8 services (32 to 32768 MB each, 64 GiB in all), 64 items a list or values an
+  `env`. `ready` takes up to 10 minutes, `setup` 45, `check` 15 (default 5), and together at most 50.
+- **`intelligence environment check [file]`** checks a file offline (by default the one in the
+  working directory) and prints what would start, so an agent can write one: exit 1 with the line for
+  a bad one. It only reads the file: it pulls, starts and runs nothing, so a file it calls valid may
+  still name an image that does not exist or a setup that fails.
+- **`env`** may not set what the run sets itself: `HOME`, `PATH`, `USER`, `SHELL`, `ENV`, `BASH_ENV`,
+  `GOTMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`,
+  `CLOUD_CODE_URL`, proxies (`*_PROXY`), the run's PDW settings (`PDW_API_URL`, `PDW_SECRET_TOKEN`,
+  `PDW_CLIENT_NAME`, `PDW_NO_AUTO_UPDATE`), and names that start with `INTELLIGENCE_`, `GIT_`, `LD_`,
+  `DOCKER_`, `ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`, `GEMINI_` or `PASEO_`.
+- **`.agents/setup`.** With no `setup` key, an executable `.agents/setup` in the checkout is the setup.
+- **`secrets`** are a name and a reason. There is no key for a value; a run asks for nothing, is
+  granted nothing and is given nothing because of them.
+
+**Which version counts.** The file on origin's base branch when the run first clones, and for a run
+in progress no other. The runner clones with a git configuration of its own, before anything reads the
+run's `HOME` (which outlives a container, so an earlier agent of the run may have left a hook or a URL
+rewrite there), and reads the file at the commit the checkout then starts from. A project finder's work
+directory does not reach the first container with a repository: the host copies the finder's
+transcripts out and removes it. The host parses the file, and the server pins it
+(`run_environments`, the first one for good: `POST /api/v2/runs/{id}/environment`). Every later
+container of the run, restarted or on another host, gets the pinned one
+(`.../environment/pinned`). So an edit to the file on the run's branch, in its refs, or landed on
+main meanwhile changes nothing about that run; it counts for runs started after it lands. A run
+that began before its server pinned environments goes on without one. `.agents/setup` and the scripts
+a setup calls are the checkout's own, so a restarted container runs them as the run's branch has them.
+
+**A start.** After `cloning` (and `restoring`), and before `starting`, up to three new phases:
+
+1. `services`: the host pulls each image as anyone could, with no registry login of its own (a file
+   cannot name a private image the host can read), starts the containers and waits until each is
+   ready. A pull that meets a rate limit, a registry's 5xx or a network fault is tried four times in
+   all, 2, 5 and 15 seconds apart; a private or missing image fails at once. An image pulled this way
+   before and still on the host is not asked for again, even after the host client restarts (Service
+   images on disk, below). A service with no `ready` is ready when it runs. For Postgres give
+   `-h 127.0.0.1`: while its entrypoint initializes, a server answers on the Unix socket only.
+2. `setup`: the commands, each with `sh -c`. Whatever a command leaves running, in a session of its
+   own too, is killed with it before the start goes on (`internal/runner/confine_linux.go`).
+3. `check`.
+
+The container's `/tmp` is `noexec`, for setup, gates and agents alike: work that writes a script there
+and runs it needs `env: {TMPDIR: /work/tmp}` and a setup that makes the directory. They run once a
+start, a restart onto a kept checkout included, so write a setup that can run again. A
+failure fails the start, and the run's error has the command, its exit code and the last 20 lines of
+its output (and a service's own), credentials redacted; it is not retried as a passing fault is.
+
+**A bad file on the base branch** stops every new V2 run of the repository from starting, so no V2 run
+can fix it. Fix or remove the file with a V1 run or a direct commit to the base branch, then retry the
+failed runs: a retry is a new run and reads the file as it is then (the failed one keeps the one it
+pinned). The run's error says so too. A V2 run cannot be started from a trial branch yet: it always
+starts from the repository's default branch, so a file is first tried for real by the first run after
+it lands. Until then, `intelligence environment check` and the services, setup and check run by hand
+are what there is.
+
+```sql
+-- how long each part of a run's start took
+SELECT generation, phase, lead(at) OVER (PARTITION BY generation ORDER BY id) - at AS took
+FROM run_container_events WHERE run_id = '<run id>' ORDER BY id;
+```
+
+**No login during setup.** From the first of these phases until the check has passed, the container
+holds no provider login, PDW access or secret, and the commands get none of the names `env` may not set
+from the runner's own environment but those that describe the container (`PATH`, certificates and the
+like). The host replaces the gateway token in `io/gateway.json` with one for the `egress` route, which
+opens tunnels through the gateway's CONNECT port and nothing else (no provider, `/pdw/`, `/git/`,
+`/ssh/` or `/secrets/`), and closes the agent socket, so a setup downloads public packages but nothing
+of a private repository. The run's own
+token and socket are back before the daemon's first agent, and only once no process of the setup's or
+check's is left and the runner has handed back a random value the host gave it, which it took out of
+their reach before the first command: the run's status alone, a file they can write, gives nothing
+back. The run's record (`run.json`) has it that a container is without logins (`isolated`), so a host
+client that restarts meanwhile keeps it so. What a setup leaves on disk is there for the agents, who
+may run it with the run's logins, as they may anything else in the repository.
+
+**Services** are fenced like the run container: on its network, with its DNS contract, so they
+answer by name there and reach neither the internet, the host nor another run. The one address the
+fence lets the network reach is the gateway, which refuses them: they have no token for it. They have no mounts
+(a data volume an image declares is anonymous and goes with the container), no published ports, no
+Docker socket, no gateway token, no agent socket and none of the run's environment. All capabilities
+are dropped but `CHOWN`, `SETGID` and `SETUID`, the fewest the official Postgres entrypoint needs to
+give its data to the `postgres` user and become it, with `no-new-privileges`. Memory is capped at
+`memoryMB`, CPU at the run's own limit (2 without one) and processes at 2048. They carry the run's
+label, so whatever removes the run container removes them: the run's end, a failed start, a newer
+generation, and a lost host's cleanup (that generation's only).
+
+**Service images on disk.** Nothing limits an image's size, and it is not counted in the disk the
+scheduler books: PDW's Postgres is 709 MB. The host keeps which images it pulled for services in
+`<HOST_RUNNER_STATE_DIR>/public-images.json` (`internal/runner/images.go`; the 256 last used). When the
+host client starts, and after each pull, it removes those that no service has started with for 7 days,
+but never one that the host had before, that has a tag or another name, or that a container uses,
+running or stopped. The runtime image is not among them.
+
+**Booking.** Pinning an environment books its services' memory beside the run's own
+(`run_placements.services_mem`; `req_mem` stays the run container's own limit), on its host and
+wherever it is placed next. A host with no room for both starts none of them, and the run goes back to
+its pool to wait for one that has; when no host of the pool could ever take both, the run fails and
+says so.
+
+**Gates and agents.** The agents' daemon starts with the file's `env`. Gate checks, a land's rechecks
+and a deploy's smoke checks, on their scratch checkouts, get the same `env` and reach the same
+services: the host passes it with each command from its own record, so nothing an agent writes in the
+container changes it. Setup does not run on a scratch checkout. The services' names are in
+`NO_PROXY`.
+
+**State.** `run_environments`: each run's pinned file (`source`, `commit_sha`, the parsed
+`definition`, `not_applied`, `services_mem`; `found` false for a repository without one). A run's
+page shows its environment, how long each part took and what is not applied yet.
+
+**Docker tests.** `go test -run TestDocker ./internal/runner` runs a real Postgres as a service does.
+`INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestEnvironmentOnDocker -v ./internal/runner` is
+the whole of it on fenced networks: a small repository's setup, check and gate reach its Postgres by
+name, and neither the service nor the run container reaches the internet, the host or another run's
+service. They skip without Docker, and the second without `nft`.
+`INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
+
 ### Run container liveness (V2)
 
 V1's stall watchdog (below) reads the agents a host reports; a container run's agents live in
@@ -2218,7 +2381,7 @@ without a word is working; one that makes no call and burns no CPU is idle.
   `container_running`, `phase`, `gateway_up`, `state`, and the watchdog's last reading). `state`
   is the first that holds of: `no_container` (none, or removed), `container_down` (phase `failed`
   or `stopped`, or a fresh sample says it is not running), `starting` (creating, cloning,
-  restoring, starting), `stopping` (collecting), `streaming` (a request in flight), `calling` (a
+  restoring, services, setup, check, starting), `stopping` (collecting), `streaming` (a request in flight), `calling` (a
   request in the last 10 minutes), `working_silently` (2% of a core in the last 10 minutes),
   `gateway_down` (the newest gateway heartbeat is over 3 minutes old), `no_signal` (no CPU sample
   in 3 minutes: the host is silent, the scheduler's case) and `idle`.
@@ -3379,7 +3542,7 @@ order (started by hand, immediate, runs whose host was lost, answered, oldest), 
 - **Filters** the pool's hosts with runtime `container` or `both`: lifecycle `ready`, `available`,
   a container engine, a capacity frame, the run's labels, architecture, OCI runtime and free GPUs,
   a free run slot, and room. Room is the tighter of the host's book (`host_capacity`'s allocatable
-  less what its placed, room-holding container runs booked) and its newest minute (memory available
+  less what its placed, room-holding container runs booked, their services included) and its newest minute (memory available
   less the reserves, less what runs still starting will take, less 5% of allocatable).
 - **Scores** the hosts that fit: 25 × fit (free memory left after it, of allocatable: spread on
   owned hosts, pack on ephemeral ones), 15 for an owned host, −20 × the newest minute's CPU or

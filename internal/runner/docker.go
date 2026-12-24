@@ -117,7 +117,8 @@ type Engine interface {
 	Exec(ctx context.Context, container, user, dir string, argv []string) (ExecResult, error)
 	// Stop sends SIGTERM and waits up to grace before SIGKILL; a missing container is no error.
 	Stop(ctx context.Context, container string, grace time.Duration) error
-	// RemoveRun removes every container labelled with runID, running or not.
+	// RemoveRun removes every container labelled with runID, running or not: the run container and
+	// its services.
 	RemoveRun(ctx context.Context, runID string) error
 	// Running reports whether container is running.
 	Running(ctx context.Context, container string) (bool, error)
@@ -166,12 +167,8 @@ func (d Docker) Exec(ctx context.Context, container, user, dir string, argv []st
 	if name == "" {
 		name = "docker"
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	out, err := cmd.CombinedOutput()
-	if len(out) > maxExecOutput {
-		out = out[len(out)-maxExecOutput:]
-	}
-	res := ExecResult{Output: string(out)}
+	out, err := outputEnd(exec.CommandContext(ctx, name, args...))
+	res := ExecResult{Output: out}
 	var ee *exec.ExitError
 	switch {
 	case errors.As(err, &ee):
@@ -184,6 +181,15 @@ func (d Docker) Exec(ctx context.Context, container, user, dir string, argv []st
 	return res, nil
 }
 
+// outputEnd runs cmd and returns the last maxExecOutput bytes of what it prints, holding no more
+// of it than that however much it is: a container prints what it likes.
+func outputEnd(cmd *exec.Cmd) (string, error) {
+	out := &tailBuffer{max: maxExecOutput}
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	return string(out.b), err
+}
+
 func (d Docker) Stop(ctx context.Context, container string, grace time.Duration) error {
 	_, err := d.cmd(ctx, "stop", "--time", strconv.Itoa(int(grace/time.Second)), container)
 	if err != nil && strings.Contains(err.Error(), "No such container") {
@@ -193,7 +199,17 @@ func (d Docker) Stop(ctx context.Context, container string, grace time.Duration)
 }
 
 func (d Docker) RemoveRun(ctx context.Context, runID string) error {
-	out, err := d.cmd(ctx, "ps", "-aq", "--filter", "label="+LabelRun+"="+runID)
+	return d.removeLabelled(ctx, LabelRun+"="+runID)
+}
+
+// removeLabelled removes every container that has all of labels, running or not, with its anonymous
+// volumes (a service's data).
+func (d Docker) removeLabelled(ctx context.Context, labels ...string) error {
+	args := []string{"ps", "-aq"}
+	for _, l := range labels {
+		args = append(args, "--filter", "label="+l)
+	}
+	out, err := d.cmd(ctx, args...)
 	if err != nil {
 		return err
 	}
@@ -201,7 +217,7 @@ func (d Docker) RemoveRun(ctx context.Context, runID string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err = d.cmd(ctx, append([]string{"rm", "-f"}, ids...)...)
+	_, err = d.cmd(ctx, append([]string{"rm", "-f", "-v"}, ids...)...)
 	return err
 }
 
@@ -219,11 +235,7 @@ func (d Docker) Logs(ctx context.Context, container string) (string, error) {
 	if name == "" {
 		name = "docker"
 	}
-	out, err := exec.CommandContext(ctx, name, "logs", "--tail", "20", container).CombinedOutput()
-	if len(out) > maxExecOutput {
-		out = out[len(out)-maxExecOutput:]
-	}
-	return string(out), err
+	return outputEnd(exec.CommandContext(ctx, name, "logs", "--tail", "20", container))
 }
 
 func (d Docker) Running(ctx context.Context, container string) (bool, error) {

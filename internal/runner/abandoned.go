@@ -123,6 +123,9 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 		} else {
 			_ = m.removeContainerScoped(ctx, targetContainer)
 		}
+		if err := m.removeServices(ctx, req.RunID, targetGen); err != nil {
+			errs = append(errs, err)
+		}
 		if len(errs) > 0 {
 			if res.FailureKind == RemoveFailureNone {
 				res.FailureKind = RemoveFailureTransient
@@ -147,6 +150,11 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 		if rerr != nil {
 			res.FailureKind = RemoveFailureTransient
 			return removeOutcome{res: res}, fmt.Errorf("checking container %s: %w", targetContainer, rerr)
+		}
+		// Before anything else can end this removal: its services never outlive the run container.
+		if err := m.removeServices(ctx, req.RunID, targetGen); err != nil {
+			res.FailureKind = RemoveFailureTransient
+			return removeOutcome{res: res}, err
 		}
 		if req.Redelivery && !running {
 			why := "redelivered abandoned cleanup has no local receipt and the target container is absent"
@@ -236,6 +244,9 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 		errs = append(errs, fmt.Errorf("removing %s: %w", targetContainer, err))
 	} else {
 		stopped = true
+	}
+	if err := m.removeServices(ctx, req.RunID, targetGen); err != nil {
+		errs = append(errs, err)
 	}
 	if cur.st.Root != "" {
 		if err := m.api.revoke(ctx, cur.st.Root, cur.st.Container, "container_exit"); err != nil {

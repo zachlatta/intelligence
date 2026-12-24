@@ -1,0 +1,199 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/scheduler"
+)
+
+// V2 run environments (README, Repository environments): the environment.yaml a run uses, as its
+// host read it from origin before any agent of the run existed. The first one pinned is the run's
+// for good: every later container of it, on any host, gets that one.
+
+type runEnvironmentJSON struct {
+	Pinned bool   `json:"pinned"`
+	Found  bool   `json:"found"`
+	Commit string `json:"commit,omitempty"`
+	Source string `json:"source,omitempty"`
+	NoRoom string `json:"no_room,omitempty"`
+}
+
+const selectRunEnvironment = `SELECT true, found, commit_sha, source FROM run_environments WHERE run_id = $1`
+
+func (e *runEnvironmentJSON) scan(row pgx.Row) error {
+	return row.Scan(&e.Pinned, &e.Found, &e.Commit, &e.Source)
+}
+
+// pinnedRunEnvironment is POST /api/v2/runs/{id}/environment/pinned {"container_id"} with the
+// container's run credential: {"pinned", "found", "commit", "source"}, pinned false for a run that
+// has settled on none yet.
+func (a *app) pinnedRunEnvironment(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		var out runEnvironmentJSON
+		if err := out.scan(a.cfg.DB.QueryRow(r.Context(), selectRunEnvironment, runID)); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, out)
+	}
+}
+
+// pinRunEnvironment is POST /api/v2/runs/{id}/environment {"container_id", "generation", "found",
+// "commit", "source"} with the container's run credential: the run uses source, the repository's
+// environment.yaml at commit, or none (found false). A run that has one already keeps it, and the
+// answer is always the one it has. Its services' memory is booked on the run's host with it;
+// "no_room" says why that host cannot take them, and the run is then to be placed again. A file
+// that does not parse is 400.
+func (a *app) pinRunEnvironment(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Generation  int    `json:"generation"`
+			Found       bool   `json:"found"`
+			Commit      string `json:"commit"`
+			Source      string `json:"source"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if !gitSHARE.MatchString(in.Commit) || (!in.Found && in.Source != "") {
+			workflowMessage(w, http.StatusBadRequest, "want the full commit the environment was read at, and its source when it was found")
+			return
+		}
+		env, err := runner.PinnedEnvironment{Found: in.Found, Commit: in.Commit, Source: in.Source}.Environment()
+		if err != nil {
+			workflowMessage(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		runID := r.PathValue("id")
+		cred, ok := a.runRoot(w, r, host, runID, in.ContainerID)
+		if !ok {
+			return
+		}
+		if cred.Generation != in.Generation {
+			runCredentialError(w, runcreds.ErrStaleGeneration)
+			return
+		}
+		definition, notApplied, mem := []byte("{}"), []string{}, int64(0)
+		if env != nil {
+			if definition, err = json.Marshal(env); err != nil {
+				runCredentialError(w, err)
+				return
+			}
+			notApplied = append(notApplied, env.NotApplied()...)
+			mem = int64(env.ServicesMemoryMB()) << 20
+		}
+		var out runEnvironmentJSON
+		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
+				return err
+			}
+			made, err := tx.Exec(r.Context(), `INSERT INTO run_environments (run_id, account_id, found, commit_sha, source, definition, not_applied, services_mem, pinned_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (run_id) DO NOTHING`,
+				runID, acct.ID, in.Found, in.Commit, in.Source, definition, notApplied, mem, a.now())
+			if err != nil {
+				return err
+			}
+			noRoom := ""
+			if made.RowsAffected() == 1 && mem > 0 {
+				if noRoom, err = scheduler.BookServices(r.Context(), tx, runID, mem, a.now()); err != nil {
+					return err
+				}
+			}
+			if err := out.scan(tx.QueryRow(r.Context(), selectRunEnvironment, runID)); err != nil {
+				return err
+			}
+			out.NoRoom = noRoom
+			return nil
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, out)
+	}
+}
+
+// environmentPart is one part of a run's environment on its page: a service, the setup or the check.
+type environmentPart struct{ Name, What, Took string }
+
+// runEnvironmentView is a run's environment on its page, from what is recorded of it.
+type runEnvironmentView struct {
+	Commit     string
+	Parts      []environmentPart
+	NotApplied []string
+}
+
+// readRunEnvironment is run's environment as the page's reader may see it; nil for a run with none.
+func readRunEnvironment(ctx context.Context, p *pgxpool.Pool, run string) (*runEnvironmentView, error) {
+	var definition []byte
+	v := &runEnvironmentView{}
+	err := p.QueryRow(ctx, `SELECT commit_sha, definition, not_applied FROM run_environments WHERE run_id = $1::uuid AND found`, run).
+		Scan(&v.Commit, &definition, &v.NotApplied)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var e runner.Environment
+	if err := json.Unmarshal(definition, &e); err != nil {
+		return nil, err
+	}
+	// How long each part took in the run's newest container: to the phase after it.
+	rows, err := p.Query(ctx, `SELECT phase, extract(epoch FROM next - at)::float8 FROM (
+			SELECT phase, at, lead(at) OVER (ORDER BY id) AS next, generation, max(generation) OVER () AS newest
+			FROM run_container_events WHERE run_id = $1::uuid) e
+		WHERE generation = newest AND phase IN ('services', 'setup', 'check') AND next IS NOT NULL`, run)
+	if err != nil {
+		return nil, err
+	}
+	took := map[string]string{}
+	var phase string
+	var seconds float64
+	if _, err := pgx.ForEachRow(rows, []any{&phase, &seconds}, func() error {
+		took[phase] = humanDuration(time.Duration(seconds * float64(time.Second)))
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for i, s := range e.Services {
+		part := environmentPart{Name: s.Name, What: fmt.Sprintf("service, up to %d MB", s.MemoryMB)}
+		if i == 0 {
+			part.Took = took[runner.PhaseServices] // they start together
+		}
+		v.Parts = append(v.Parts, part)
+	}
+	switch {
+	case e.Setup != nil:
+		v.Parts = append(v.Parts, environmentPart{"Setup", strings.Join(e.Setup.Run, "; "), took[runner.PhaseSetup]})
+	case took[runner.PhaseSetup] != "":
+		v.Parts = append(v.Parts, environmentPart{"Setup", runner.AgentsSetup, took[runner.PhaseSetup]})
+	}
+	if e.Check != nil {
+		v.Parts = append(v.Parts, environmentPart{"Check", e.Check.Run, took[runner.PhaseCheck]})
+	}
+	return v, nil
+}

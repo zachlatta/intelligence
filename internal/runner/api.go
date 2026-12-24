@@ -154,14 +154,19 @@ func (a api) deriveGateway(ctx context.Context, root, container string, provider
 // provider, living at most ttl. The gateway and the broker push with it only while the run holds
 // the repository's land lease.
 func (a api) deriveLandToken(ctx context.Context, root, container string, ttl time.Duration) (GatewayToken, error) {
+	return a.deriveRoutes(ctx, root, container, []string{"git", "land"}, ttl)
+}
+
+// deriveRoutes derives a gateway token for routes only, no provider, living at most ttl.
+func (a api) deriveRoutes(ctx context.Context, root, container string, routes []string, ttl time.Duration) (GatewayToken, error) {
 	var g struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	in := map[string]any{"container_id": container, "routes": []string{"git", "land"}, "ttl_seconds": int64(ttl / time.Second)}
+	in := map[string]any{"container_id": container, "routes": routes, "ttl_seconds": int64(ttl / time.Second)}
 	err := a.post(ctx, "/api/v2/run-credentials/gateway-tokens", root, in, &g)
 	if err == nil && !strings.HasPrefix(g.Token, "igt_") {
-		err = errors.New("the server minted no land token")
+		err = errors.New("the server minted no gateway token")
 	}
 	return GatewayToken(g), err
 }

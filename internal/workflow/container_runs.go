@@ -323,7 +323,27 @@ func (e *Engine) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.Pla
 			return err
 		}
 	}
-	return e.createContainer(ctx, tx, r, p.CPUs, p.Mem)
+	after, err := pendingRemoval(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	return e.createContainerAfter(ctx, tx, r, p.CPUs, p.Mem, after)
+}
+
+// pendingRemoval is the removal of the run's failed container still to be done on its host
+// (requeueForServices): the next container starts after it, for a removal takes any container of
+// the run asked for before it.
+func pendingRemoval(ctx context.Context, tx pgx.Tx, r run) (*string, error) {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM commands WHERE kind = $1 AND host = $2 AND args->>'runId' = $3 AND NOT args ? 'containerId'
+		AND status IN ('queued', 'sent', 'running') ORDER BY created_at DESC LIMIT 1`, hostclient.RunContainerRemoveKind, r.Host, r.ID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
 }
 
 // createContainer queues r's container on r.Host at the run's next generation, from the newest
@@ -422,6 +442,10 @@ const containerStartRetryLimit = 1
 func transientContainerStartFailure(c fleet.Command, repo string) (string, bool) {
 	if c.Status == hostclient.CommandExpired {
 		return "timed out", true
+	}
+	// The repository's own environment failed the start: it would again, whatever its output says.
+	if runner.IsEnvironmentFailure(c.Error) {
+		return "", false
 	}
 	// Before the deny-list: the exact match admits nothing else, and the checkout's name in it (a
 	// repository called quota-timeout, say) must not read as another cause.
@@ -559,6 +583,44 @@ func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, rea
 	return err
 }
 
+// noServiceRoom is why a start's host had no room for the run's services, if that is what msg is:
+// the host's own error starts with it, and anything a container or its programs said comes later in one.
+func noServiceRoom(msg string) (string, bool) {
+	return strings.CutPrefix(msg, runner.NoServiceRoom)
+}
+
+// requeueForServices sends a run whose host has no room for its services back to its pool, which
+// places it where there is room for both (scheduler.BookServices booked them), and removes what its
+// start left. Nothing of the run has run yet. A pool that could never take both fails the run.
+func (e *Engine) requeueForServices(ctx context.Context, tx pgx.Tx, r run, why string, at time.Time) error {
+	if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return scheduler.Requeue(ctx, sp, r.ID, at) }); err != nil {
+		if !errors.Is(err, scheduler.ErrNoEligibleHost) {
+			return err
+		}
+		msg := "could not start the run's container: no host has room for it with its services: " + err.Error()
+		if err := e.event(ctx, tx, r, "error", nil, nil, msg); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = $3, pending_command = NULL, updated_at = $4, finished_at = $4
+			WHERE id = $1`, r.ID, Failed, msg, at); err != nil {
+			return err
+		}
+		if err := e.recordFailureAlert(ctx, tx, r, msg); err != nil {
+			return err
+		}
+		noteEndedRun(ctx, r, Failed)
+		return e.archiveRun(ctx, tx, r)
+	}
+	args, err := json.Marshal(hostclient.RunContainerRemoveArgs{RunID: r.ID})
+	if err != nil {
+		return err
+	}
+	if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerRemoveKind, args, replyTTL, at); err != nil {
+		return err
+	}
+	return e.event(ctx, tx, r, "container", nil, nil, fmt.Sprintf("%s has no room for the run's services (%s): the run goes back to its pool to wait for a host with room for both", r.Host, why))
+}
+
 // containerCommandUpdated follows a V2 run's command that finished: its container is ready (or
 // not), its finder started, or its orchestrator started. Late answers for an ended run, a run
 // back in the queue, or a run now placed on another host are ignored after clearing any stale
@@ -570,6 +632,11 @@ func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, 
 		return err
 	}
 	if c.Status != hostclient.CommandSucceeded {
+		if c.Kind == hostclient.RunContainerCreateKind {
+			if why, ok := noServiceRoom(c.Error); ok {
+				return e.requeueForServices(ctx, tx, r, why, at)
+			}
+		}
 		if c.Kind == hostclient.RunContainerCreateKind && r.StartRetries < containerStartRetryLimit {
 			if reason, ok := transientContainerStartFailure(c, r.Repo); ok {
 				return e.retryContainerCreate(ctx, tx, r, reason, at)
