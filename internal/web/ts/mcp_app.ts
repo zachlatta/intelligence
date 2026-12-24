@@ -72,6 +72,8 @@ interface State {
   checkedAt: Date | null;
   polling: boolean;
   unfamiliar: string[]; // what about an agent token request the card cannot show
+  groupExcluded: Record<string, true>;
+  groupOutcomes: Record<string, { status: string; message?: string }> | null;
 }
 
 const state: State = {
@@ -95,6 +97,8 @@ const state: State = {
   checkedAt: null,
   polling: false,
   unfamiliar: [],
+  groupExcluded: {},
+  groupOutcomes: null,
 };
 
 const host: Window = window.parent;
@@ -259,6 +263,8 @@ function onToolResult(result: Obj): void {
   state.confirmRevoke = false;
   state.changedWhileOpen = false;
   state.unfamiliar = [];
+  state.groupExcluded = {};
+  state.groupOutcomes = null;
   if (result.isError === true) {
     const content = Array.isArray(result.content) ? result.content : [];
     const text = content.map((c) => (isObj(c) && c.type === "text" ? str(c.text) : "")).join("\n").trim();
@@ -346,12 +352,14 @@ async function query(sql: string): Promise<Row[]> {
 
 // The app's reads. Each is one whole statement, marked so a Go test can run it against the
 // schema; $ID is replaced with a checked UUID.
-const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.input, p.host, p.repo,
-       p.proposer, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
+const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.reason, p.input, p.host, p.repo,
+       p.proposer, p.revision, p.secret_slots, p.created_at, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
        md5(coalesce(p.summary, '') || E'\x1f' || coalesce(p.input, '') || E'\x1f' || coalesce(p.host, '') || E'\x1f' || coalesce(p.repo, '') || E'\x1f' || coalesce(p.proposed_state::text, '')) AS content_hash,
        r.status AS run_status,
        p.bot_id, p.bot_slug, p.bot_name,
+       pa.asker_kind, pa.asker_name AS pa_asker_name, pa.asker_verified, coalesce(pa.asker_run_id::text, '') AS asker_run_id, pa.asker_host,
        coalesce(
+         CASE WHEN pa.asker_verified AND pa.asker_name <> '' THEN pa.asker_name END,
          (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
          (SELECT nullif(btrim(a.title), '') FROM agents a WHERE wp.filed_by_agent_id <> '' AND a.id = wp.filed_by_agent_id AND 'host:' || a.host = wp.proposer LIMIT 1),
          substring(btrim(wp.proposed_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
@@ -371,6 +379,19 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
             WHEN p.operation LIKE 'bot_%' THEN p.proposed_state - 'updatedAt'
             ELSE jsonb_build_object('name', p.proposed_state->'name',
               'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
+       CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END AS bot_effects,
+       CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(
+         (SELECT jsonb_agg(jsonb_build_object(
+            'proposalId', m.proposal_id::text, 'revision', m.revision,
+            'botId', coalesce(m.bot_id::text, ''), 'botSlug', m.bot_slug, 'botName', m.bot_name, 'botEmoji', m.bot_emoji,
+            'summary', m.summary, 'reason', m.reason,
+            'adviceBotName', m.advice_bot_name, 'adviceVerdict', m.advice_verdict,
+            'adviceReason', m.advice_reason, 'adviceAboutSelf', m.advice_about_self,
+            'fromPrimaryBot', m.from_primary_bot
+          ) ORDER BY lower(m.bot_name), m.created_at DESC, m.proposal_id)
+          FROM bot_update_proposal_groups g
+          JOIN bot_update_proposal_groups m ON m.account_id = g.account_id AND m.group_key = g.group_key
+          WHERE g.proposal_id = p.id), '[]'::jsonb) ELSE '[]'::jsonb END AS group_members,
        coalesce(adv.bot_name, '') AS advice_bot_name,
        coalesce(adv.recommendation, '') AS advice_verdict,
        coalesce(adv.note, '') AS advice_reason,
@@ -378,6 +399,7 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
+CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, wp.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
 LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
 LEFT JOIN LATERAL (
   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
@@ -1413,6 +1435,140 @@ interface CompactSummary {
   subject: string;
 }
 
+interface BotEffectItem {
+  key: string;
+  label: string;
+  effect: string;
+  old: string;
+  new: string;
+  ownerOnly: boolean;
+}
+
+interface BotGroupMemberItem {
+  proposalId: string;
+  revision: number;
+  botId: string;
+  botSlug: string;
+  botName: string;
+  botEmoji: string;
+  summary: string;
+  reason: string;
+  adviceBotName: string;
+  adviceVerdict: string;
+  adviceReason: string;
+  adviceAboutSelf: boolean;
+  fromPrimaryBot: boolean;
+}
+
+function parseBotEffects(d: Row): BotEffectItem[] {
+  const raw = parseJsonVal(d.bot_effects);
+  if (!Array.isArray(raw)) return [];
+  const out: BotEffectItem[] = [];
+  for (const item of raw) {
+    if (!isObj(item)) continue;
+    out.push({
+      key: str(item.key),
+      label: str(item.label) || str(item.key),
+      effect: str(item.effect),
+      old: str(item.old),
+      new: str(item.new),
+      ownerOnly: item.ownerOnly === true,
+    });
+  }
+  return out;
+}
+
+function parseGroupMembers(d: Row): BotGroupMemberItem[] {
+  const raw = parseJsonVal(d.group_members);
+  if (!Array.isArray(raw)) return [];
+  const out: BotGroupMemberItem[] = [];
+  for (const item of raw) {
+    if (!isObj(item) || !UUID_RE.test(str(item.proposalId))) continue;
+    out.push({
+      proposalId: str(item.proposalId),
+      revision: Number(item.revision ?? 0),
+      botId: str(item.botId),
+      botSlug: str(item.botSlug),
+      botName: str(item.botName) || str(item.botSlug),
+      botEmoji: str(item.botEmoji),
+      summary: str(item.summary),
+      reason: str(item.reason),
+      adviceBotName: str(item.adviceBotName),
+      adviceVerdict: str(item.adviceVerdict),
+      adviceReason: str(item.adviceReason),
+      adviceAboutSelf: item.adviceAboutSelf === true,
+      fromPrimaryBot: item.fromPrimaryBot === true,
+    });
+  }
+  return out;
+}
+
+function truthfulProposalAsker(d: Row): { label: string; claimed: boolean; unknown: boolean; runId: string; host: string; at: string } {
+  const kind = str(d.asker_kind);
+  const host = str(d.asker_host);
+  const at = localShortTime(d.created_at);
+  if (kind === "bot") return { label: str(d.pa_asker_name) || str(d.asker_name) || "A bot", claimed: false, unknown: false, runId: "", host, at };
+  if (kind === "run") return { label: str(d.pa_asker_name) || str(d.asker_name) || "A workflow run", claimed: false, unknown: false, runId: str(d.asker_run_id), host, at };
+  if (kind === "agent") return { label: str(d.pa_asker_name) || str(d.asker_name) || "An agent session", claimed: false, unknown: false, runId: "", host, at };
+  if (kind === "claimed") return { label: str(d.pa_asker_name) || str(d.asker_name) || "An agent", claimed: true, unknown: false, runId: "", host, at };
+  if (kind === "unknown") return { label: "Unknown asker", claimed: false, unknown: true, runId: "", host, at };
+  return { label: str(d.asker_name) || "An agent", claimed: false, unknown: false, runId: "", host, at };
+}
+
+function renderBotEffectsEl(effects: BotEffectItem[]): HTMLElement {
+  const ul = el("ul", "bot-effects");
+  for (const e of effects) {
+    const li = el("li", "bot-effect-item");
+    if (e.effect) li.append(el("div", "bot-effect-sentence", e.effect));
+    const vals = el("div", "bot-effect-values");
+    vals.append(document.createTextNode(e.label + ": "), el("code", "", e.old), document.createTextNode(" → "), el("code", "", e.new));
+    li.append(vals);
+    ul.append(li);
+  }
+  return ul;
+}
+
+function runGroupDecision(action: "approve" | "reject", members: BotGroupMemberItem[]): void {
+  if (state.actionBusy) return;
+  const selected = members.filter((m) => !state.groupExcluded[m.proposalId]);
+  if (selected.length === 0) return;
+  state.actionBusy = true;
+  state.actionError = "";
+  render();
+  const ids = selected.map((m) => m.proposalId);
+  const revisions: Record<string, number> = {};
+  for (const m of selected) {
+    if (m.revision > 0) revisions[m.proposalId] = m.revision;
+  }
+  const selSet = new Set(ids);
+  request("intelligence/decide-proposal-group", { action, ids, revisions, reason: action === "reject" ? "Not now" : "" })
+    .then((res) => {
+      state.actionBusy = false;
+      const outcomes: Record<string, { status: string; message?: string }> = {};
+      const list = isObj(res) && Array.isArray(res.results) ? res.results : [];
+      const byId = new Map<string, { status: string; message?: string }>();
+      for (const r of list) {
+        if (isObj(r) && typeof r.id === "string") {
+          byId.set(r.id, { status: str(r.status), message: str(r.message) });
+        }
+      }
+      for (const m of members) {
+        const got = byId.get(m.proposalId);
+        if (got) outcomes[m.proposalId] = got;
+        else if (!selSet.has(m.proposalId)) outcomes[m.proposalId] = { status: "left_out" };
+        else outcomes[m.proposalId] = { status: "error", message: "no result" };
+      }
+      state.groupOutcomes = outcomes;
+      pollStarted = Date.now();
+      return refreshStatus().then(() => schedulePoll());
+    })
+    .catch((e: unknown) => {
+      state.actionBusy = false;
+      state.actionError = e instanceof Error ? e.message : String(e);
+      render();
+    });
+}
+
 function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   if (t.kind === "agent_token") {
     const who = str(d.asker_name) || "An agent";
@@ -1468,13 +1624,38 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       bot_update: "update bot",
       bot_delete: "delete bot",
     };
-    const sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
+    const asker = op === "bot_update" ? truthfulProposalAsker(d) : null;
+    const members = op === "bot_update" ? parseGroupMembers(d) : [];
+    const effects = op === "bot_update" ? parseBotEffects(d) : [];
+    const isGroup = members.length > 1;
+    let sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
+    if (op === "bot_update" && asker) {
+      const actionText = isGroup ? `change ${members.length} bots` : `update bot ${wf}`;
+      if (asker.unknown) {
+        sentence = `Unknown asker wants to ${actionText} (did not say who it is${asker.host ? " · " + asker.host : ""}${asker.at ? " · " + asker.at : ""}).`;
+      } else if (asker.claimed) {
+        sentence = `${asker.label} (claimed) wants to ${actionText}.`;
+      } else if (asker.runId) {
+        sentence = `Run "${asker.label}" wants to ${actionText}.`;
+      } else {
+        sentence = `${asker.label} wants to ${actionText}.`;
+      }
+    }
     const facts: Array<[string, string]> = [];
-    if (summary) facts.push(["What", summary]);
-    const comp = str(d.host) || str(d.workflow_host);
-    if (comp) facts.push(["Computer", compactComputer(comp)]);
-    const exp = localShortTime(d.expires_at);
-    if (exp) facts.push(["Expires", exp]);
+    if (str(d.reason)) facts.push(["Why", str(d.reason)]);
+    if (op === "bot_update" && effects.length) {
+      for (const ef of effects) {
+        facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + `${ef.old} → ${ef.new}`]);
+      }
+      if (isGroup) facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
+      if (summary) facts.push(["Filer’s words", summary]);
+    } else {
+      if (summary) facts.push(["What", summary]);
+      const comp = str(d.host) || str(d.workflow_host);
+      if (comp) facts.push(["Computer", compactComputer(comp)]);
+      const exp = localShortTime(d.expires_at);
+      if (exp) facts.push(["Expires", exp]);
+    }
     // Any workflow or bot change/create/delete has a real diff or definition not shown in the summary.
     return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance: true, subject: summary || wf };
   }
@@ -1884,8 +2065,12 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
 
   const { sentence, facts, closedFacts, hasFoldedSubstance, subject } = compactSummaryAndFacts(t, d, s);
   const pending = isPendingTarget();
+  const op = str(d.operation) || str(state.args.operation);
+  const botEffects = t.kind === "proposal" && op === "bot_update" ? parseBotEffects(d) : [];
+  const groupMembers = t.kind === "proposal" && op === "bot_update" ? parseGroupMembers(d) : [];
+  const isBotGroup = groupMembers.length > 1;
 
-  if (!pending) {
+  if (!pending && !state.groupOutcomes) {
     factsObserver?.disconnect();
     const info = compactDecidedInfo(t, d, s);
     const line = el("div", "decided-line");
@@ -1991,14 +2176,112 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     return;
   }
 
-  card.append(el("p", "card-summary", sentence));
-  const adviceEl = buildAdviceEl(t, d, s);
-  if (adviceEl) card.append(adviceEl);
+  const summaryEl = el("p", "card-summary", sentence);
+  if (t.kind === "proposal" && op === "bot_update") {
+    const asker = truthfulProposalAsker(d);
+    if (asker.runId && t.url) {
+      const runLink = el("button", "link", "Open run");
+      runLink.type = "button";
+      runLink.style.marginLeft = "6px";
+      runLink.addEventListener("click", () => openLink(safeURL(new URL(t.url).origin + "/workflow-runs/" + asker.runId)));
+      summaryEl.append(runLink);
+    }
+  }
+  card.append(summaryEl);
+  if (!isBotGroup) {
+    const adviceEl = buildAdviceEl(t, d, s);
+    if (adviceEl) card.append(adviceEl);
+  }
   let tooLargeDiff = false;
-  if (state.readOpened) {
-    const built = buildWholeBox(t, d, s, facts);
-    tooLargeDiff = built.tooLarge;
-    card.append(built.box);
+  if (state.readOpened || state.groupOutcomes) {
+    if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
+      const box = el("div", "whole-box");
+      box.dataset.whole = "";
+      if (str(d.reason)) {
+        const why = el("p", "note");
+        why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
+        box.append(why);
+      }
+      box.append(renderBotEffectsEl(botEffects));
+      const sum = str(d.summary) || str(state.args.summary);
+      if (sum) {
+        const fn = el("div", "filer-note");
+        fn.append(el("strong", "", "Filer’s words"), document.createTextNode(sum));
+        box.append(fn);
+      }
+      if (isBotGroup) {
+        const ul = el("ul", "group-bots");
+        for (const m of groupMembers) {
+          const li = el("li", "group-bot-row");
+          const top = el("div", "group-bot-top");
+          const outcome = state.groupOutcomes?.[m.proposalId];
+          const ticked = !state.groupExcluded[m.proposalId];
+          const lbl = el("label", "group-bot-label");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = ticked;
+          cb.disabled = state.actionBusy || outcome !== undefined;
+          cb.addEventListener("change", () => {
+            if (cb.checked) delete state.groupExcluded[m.proposalId];
+            else state.groupExcluded[m.proposalId] = true;
+            render();
+          });
+          const av = el("span", "group-bot-avatar", m.botEmoji || (m.botName[0] ?? "?").toUpperCase());
+          lbl.append(cb, av, document.createTextNode(m.botName));
+          top.append(lbl);
+          if (outcome) {
+            const st = el("span", "group-bot-status " + (outcome.status === "approved" ? "ok" : outcome.status === "rejected" || outcome.status === "left_out" || outcome.status === "undone" ? "muted" : "bad"));
+            st.textContent = outcome.status === "approved" ? "Applied"
+              : outcome.status === "rejected" ? "Not now"
+                : outcome.status === "left_out" ? "Left open"
+                  : outcome.status === "undone" ? "Undone"
+                    : "Failed: " + (outcome.message || outcome.status);
+            top.append(st);
+            if (outcome.status === "approved") {
+              const undo = el("button", "secondary", "Undo");
+              undo.type = "button";
+              undo.style.padding = "2px 8px";
+              undo.style.fontSize = "11.5px";
+              undo.disabled = state.actionBusy;
+              undo.addEventListener("click", () => {
+                state.actionBusy = true;
+                render();
+                request("intelligence/undo-proposal", { id: m.proposalId })
+                  .then(() => {
+                    state.actionBusy = false;
+                    if (state.groupOutcomes) state.groupOutcomes[m.proposalId] = { status: "undone" };
+                    render();
+                  })
+                  .catch((e: unknown) => {
+                    state.actionBusy = false;
+                    state.actionError = e instanceof Error ? e.message : String(e);
+                    render();
+                  });
+              });
+              top.append(undo);
+            }
+          } else if (!ticked) {
+            top.append(el("span", "group-bot-status muted", "Stays open"));
+          }
+          li.append(top);
+          if (m.adviceVerdict && m.adviceReason) {
+            const ap = el("p", "card-advice v-" + m.adviceVerdict);
+            const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
+            ap.append(el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
+            li.append(ap);
+          } else if (m.fromPrimaryBot) {
+            li.append(el("p", "card-advice muted", "Own request — no separate advice."));
+          }
+          ul.append(li);
+        }
+        box.append(ul);
+      }
+      card.append(box);
+    } else {
+      const built = buildWholeBox(t, d, s, facts);
+      tooLargeDiff = built.tooLarge;
+      card.append(built.box);
+    }
   } else if (closedFacts.length) {
     const list = el("div", "card-facts");
     for (const [label, value] of closedFacts) {
@@ -2009,9 +2292,20 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     }
     if (list.childElementCount) card.append(list);
   }
+  if (isBotGroup && !state.readOpened && !state.groupOutcomes) {
+    for (const m of groupMembers) {
+      if (m.adviceVerdict && m.adviceReason) {
+        const ap = el("p", "card-advice v-" + m.adviceVerdict);
+        const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
+        ap.append(document.createTextNode(m.botName + ": "), el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
+        card.append(ap);
+      }
+    }
+  }
   for (const r of compactRisks(t, d, s)) {
     card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
   }
+  if (state.actionError) card.append(el("p", "error", state.actionError));
   if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
 
   body.replaceWith(card);
@@ -2033,8 +2327,27 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     }
   }
 
-  const needsRead = !state.readOpened && (hasFoldedSubstance || cutNow);
-  if (tooLargeDiff) {
+  const needsRead = !state.readOpened && !state.groupOutcomes && (hasFoldedSubstance || cutNow);
+  if (state.groupOutcomes) {
+    syncEmbed(embedSlot, null, false);
+    embedSlot.replaceChildren();
+  } else if (isBotGroup && state.readOpened) {
+    syncEmbed(embedSlot, null, false);
+    const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
+    const acts = el("div", "group-actions");
+    const noBtn = el("button", "secondary", "Not now");
+    noBtn.type = "button";
+    noBtn.dataset.action = "group-reject";
+    noBtn.disabled = state.actionBusy || selCount === 0;
+    noBtn.addEventListener("click", () => runGroupDecision("reject", groupMembers));
+    const yesBtn = el("button", "primary", selCount > 0 ? `Approve (${selCount})` : "Approve");
+    yesBtn.type = "button";
+    yesBtn.dataset.action = "group-approve";
+    yesBtn.disabled = state.actionBusy || selCount === 0;
+    yesBtn.addEventListener("click", () => runGroupDecision("approve", groupMembers));
+    acts.append(noBtn, yesBtn);
+    embedSlot.replaceChildren(acts);
+  } else if (tooLargeDiff) {
     // M9: diff is too large to display here — never show Approve; offer Open in Intelligence only.
     syncEmbed(embedSlot, null, false);
     if (t.url) {
@@ -2090,7 +2403,7 @@ function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
-  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
+  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable", state.groupExcluded, state.groupOutcomes]);
   if (sig === lastRender) {
     if (footEl) footEl.textContent = footText();
     return;
@@ -2180,7 +2493,20 @@ function render(): void {
     const by = str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? str(d.created_by) + " · changed by " + str(d.updated_by) : str(d.created_by);
     field(meta, "From", by);
   } else {
-    if (op.startsWith("bot_")) {
+    if (op === "bot_update") {
+      const asker = truthfulProposalAsker(d);
+      const whoText = asker.unknown
+        ? `Did not say who it is${asker.host ? " · " + asker.host : ""}${asker.at ? " · " + asker.at : ""}`
+        : asker.claimed ? `${asker.label} (claimed — not verified)` : asker.label;
+      field(meta, "Asked by", whoText);
+      if (str(d.reason)) field(meta, "Why", str(d.reason));
+      const members = parseGroupMembers(d);
+      if (members.length > 1) {
+        field(meta, "Bots", `${members.length}: ${members.map((m) => m.botName).join(", ")}`);
+      } else {
+        field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
+      }
+    } else if (op.startsWith("bot_")) {
       field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
     }
     field(meta, "Host", str(d.host) || str(args.host) || str(d.workflow_host));
@@ -2252,9 +2578,17 @@ function render(): void {
     block(card, "Input each run gets", str(d.input));
     if (str(s.status) === "ended" && str(s.end_reason)) block(card, "Ended because", str(s.end_reason), "prose");
   } else {
-    block(card, "Summary", str(d.summary) || str(args.summary), "prose");
+    const effects = op === "bot_update" ? parseBotEffects(d) : [];
+    if (effects.length > 0) {
+      card.append(renderBotEffectsEl(effects));
+      block(card, "Filer’s words", str(d.summary) || str(args.summary), "prose");
+    } else {
+      block(card, "Summary", str(d.summary) || str(args.summary), "prose");
+    }
     if (op === "run") block(card, "Task brief", str(d.input) || str(args.input));
-    if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
+    if (op === "update" && d.before_doc && d.proposed_doc) {
+      block(card, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
+    } else if (op === "bot_update" && effects.length === 0 && d.before_doc && d.proposed_doc) {
       block(card, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
     } else if (op === "create") {
       block(card, "New workflow", pretty(d.proposed_doc));

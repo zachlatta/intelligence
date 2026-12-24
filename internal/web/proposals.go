@@ -108,8 +108,8 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 	}
 }
 
-// maxBatchApprove is the most proposals one batch approval takes.
-const maxBatchApprove = 10
+// maxBatchApprove is the most proposals one batch approval or rejection takes.
+const maxBatchApprove = 100
 
 // approveProposalsBatch is POST /api/workflow-proposals/approve-batch {"ids": [...]}: a signed-in
 // human approves several pending proposals in one click. Each is approved as the single approve
@@ -177,6 +177,78 @@ func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 			results = append(results, batchApproveResult(id, err))
 		}
 		writeJSON(w, approveProposalsBatchResponse{Results: results})
+	}
+}
+
+// rejectProposalsBatch is POST /api/workflow-proposals/reject-batch {"ids": [...], "revisions": {...}, "reason": "..."}:
+// a signed-in human turns down several pending proposals in one click (leaving any unticked proposal open).
+func (a *app) rejectProposalsBatch(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var body rejectProposalsBatchRequest
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if len(body.IDs) == 0 {
+			http.Error(w, "ids: give at least one proposal id", http.StatusBadRequest)
+			return
+		}
+		if len(body.IDs) > maxBatchApprove {
+			http.Error(w, fmt.Sprintf("ids: at most %d proposals at once", maxBatchApprove), http.StatusBadRequest)
+			return
+		}
+		seen := map[string]bool{}
+		for i, id := range body.IDs {
+			id = strings.ToLower(strings.TrimSpace(id))
+			if !proposalIDRe.MatchString(id) {
+				http.Error(w, fmt.Sprintf("ids[%d]: %q is not a proposal id", i, body.IDs[i]), http.StatusBadRequest)
+				return
+			}
+			if seen[id] {
+				http.Error(w, fmt.Sprintf("ids[%d]: %s is listed twice", i, id), http.StatusBadRequest)
+				return
+			}
+			seen[id] = true
+			body.IDs[i] = id
+		}
+		revisions := make(map[string]int, len(body.Revisions))
+		for k, rev := range body.Revisions {
+			if rev <= 0 {
+				http.Error(w, fmt.Sprintf("revisions[%q]: revision must be positive", k), http.StatusBadRequest)
+				return
+			}
+			revisions[strings.ToLower(strings.TrimSpace(k))] = rev
+		}
+		reason := strings.TrimSpace(body.Reason)
+		if reason == "" {
+			reason = "Not now"
+		}
+		results := make([]rejectProposalsBatchResult, 0, len(body.IDs))
+		for _, id := range body.IDs {
+			ctx := r.Context()
+			if rev := revisions[id]; rev > 0 {
+				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
+			}
+			err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, "reject", reason, nil)
+			results = append(results, batchRejectResult(id, err))
+		}
+		writeJSON(w, rejectProposalsBatchResponse{Results: results})
+	}
+}
+
+func batchRejectResult(id string, err error) rejectProposalsBatchResult {
+	var ref *workflow.Refusal
+	switch {
+	case err == nil:
+		return rejectProposalsBatchResult{ID: id, Status: "rejected"}
+	case errors.Is(err, workflow.ErrNotFound):
+		return rejectProposalsBatchResult{ID: id, Status: "not_found", Message: "no such proposal in this account"}
+	case errors.As(err, &ref) && ref.Conflict:
+		return rejectProposalsBatchResult{ID: id, Status: "conflict", Message: ref.Msg}
+	case errors.As(err, &ref):
+		return rejectProposalsBatchResult{ID: id, Status: "error", Message: ref.Msg}
+	default:
+		return rejectProposalsBatchResult{ID: id, Status: "error", Message: err.Error()}
 	}
 }
 

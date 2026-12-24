@@ -41,7 +41,10 @@ const bot = (slug: string, id = `bot-${slug}`): BotRosterRow => ({
   openGoals: 0, model: "claude/claude-opus-5-6", modelIsGroup: false, host: "host-1", defaultThreadId: `th-${slug}`,
 });
 
-const noAdvice = { adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, link: "", postId: "", postBotName: "", postText: "" };
+const noAdvice = {
+  adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, link: "", postId: "", postBotName: "", postText: "",
+  askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "", groupKey: "", groupCount: 1, botUpdate: null,
+};
 
 const proposalNeed = (id = "00000000-0000-0000-0000-000000000010"): Need => ({
   key: `proposal:${id}`, kind: "proposal", id, asker: "Scout", text: "Run a test workflow",

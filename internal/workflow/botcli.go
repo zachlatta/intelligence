@@ -67,13 +67,13 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot file rm <bot> --path <path>                                         (needs create or bot_edit)
 
 Propose bot changes for human review (this host's key, no agent token needed; prints id and approvalURL;
-make the first line of --summary say in plain words what changes for the owner, with no settings names):
-  intelligence bot propose create --slug <slug> --name <name> --summary <text> [...]
-  intelligence bot propose update <bot> --summary <text> [--base-updated-at <RFC3339>] [...]
-      e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"
+include --reason saying which request of the owner's this belongs to, and make the first line of --summary say in plain words what changes for the owner):
+  intelligence bot propose create --slug <slug> --name <name> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [...]
+  intelligence bot propose update <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>] [...]
+      e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
       [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without the owner's
       standing rules: only the owner changes it (/bots, Settings) or approves it, never an agent token.
-  intelligence bot propose delete <bot> --summary <text> [--base-updated-at <RFC3339>]
+  intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
@@ -271,7 +271,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		fs.StringVar(withdrawPost, "withdraw", "", "")
 	}
 	proposalID := str("proposal")
-	why, proposedState, hold := str("why"), str("proposed-state"), str("hold")
+	why, proposedState, hold, proposedBy := str("why"), str("proposed-state"), str("hold"), str("proposed-by")
 	clearRepo := fs.Bool("clear-repo", false, "")
 	ttl := fs.String("ttl", "1h", "")
 	var wfs, launchRepos listFlag
@@ -456,6 +456,37 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(errors.Join(errors.New("propose needs --summary <text>|@<file>|-"), err))
 		}
 		req := map[string]any{"summary": sum}
+		var rsn string
+		if visited["reason"] {
+			rsn, err = readText("--reason", *reason)
+			if err != nil {
+				return usage(err)
+			}
+		} else if visited["why"] {
+			rsn, err = readText("--why", *why)
+			if err != nil {
+				return usage(err)
+			}
+		}
+		rsn = strings.TrimSpace(rsn)
+		if rsn != "" {
+			req["reason"] = rsn
+		}
+		runVal := strings.TrimSpace(*runRef)
+		if runVal == "" {
+			runVal = strings.TrimSpace(getenv("INTELLIGENCE_RUN_ID"))
+		}
+		if runVal != "" {
+			req["runId"] = runVal
+		}
+		pbVal := strings.TrimSpace(*proposedBy)
+		if pbVal != "" {
+			req["proposedBy"] = pbVal
+		}
+		hasWho := strings.TrimSpace(getenv("PASEO_AGENT_ID")) != "" || runVal != "" || pbVal != "" || currentBotTurn(getenv) != ""
+		if !hasWho && rsn == "" {
+			fmt.Fprintln(stderr, "Note: neither who asked nor why is known (the review card will say the asker did not say who it is). Add --reason \"<which request of the owner's this belongs to>\", and identify the asker with --run <run-id>, --proposed-by <name>, or PASEO_AGENT_ID.")
+		}
 		switch sub {
 		case "create":
 			req["operation"] = "bot_create"

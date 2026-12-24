@@ -43,6 +43,16 @@ const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   botId: "",
   threadId: "",
   asker: "Scout",
+  askerKind: "bot",
+  askerVerified: true,
+  askerRunId: "",
+  askerHost: "",
+  askerClaimed: "",
+  reason: "",
+  operation: "run",
+  groupKey: "",
+  groupCount: 1,
+  botUpdate: null,
   text: `ask ${id}`,
   action: "decide",
   revision: 1,
@@ -217,5 +227,101 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     FakeResizeObserver.fireAll();
     expect(container.querySelector('[data-need-id="rot-1"] button[data-look]')).not.toBeNull();
     expect(container.querySelector('[data-need-id="rot-1"] button[data-approve]')).toBeNull();
+  });
+
+  test("bot_update group card shows plain-word effects, lets bots be left out, and reports per-bot outcomes with Undo", async () => {
+    const p1 = "00000000-0000-4000-8000-000000000001";
+    const p2 = "00000000-0000-4000-8000-000000000002";
+    const p3 = "00000000-0000-4000-8000-000000000003";
+    const row = need(p1, {
+      asker: "Unknown asker",
+      askerKind: "unknown",
+      askerVerified: false,
+      askerHost: "host-1",
+      reason: "Owner asked to enable shared rules",
+      operation: "bot_update",
+      action: "preview",
+      groupKey: "unknown:host:host-1:|abc",
+      groupCount: 3,
+      botUpdate: {
+        ownerOnly: true,
+        changes: [{
+          key: "legacyPrompt",
+          label: "Legacy prompt",
+          effect: "Uses the new instructions about skills, and your standing rules.",
+          old: "true",
+          new: "false",
+          ownerOnly: true,
+        }],
+        members: [
+          { proposalId: p1, revision: 1, botId: "b1", botSlug: "fern", botName: "Fern", avatar: "🌿", tone: 0, summary: "Move Fern", reason: "Owner asked to enable shared rules", createdAt: new Date().toISOString(), adviceBotName: "Chief", adviceVerdict: "approve", adviceReason: "Ready.", adviceAboutSelf: false, fromPrimaryBot: false },
+          { proposalId: p2, revision: 1, botId: "b2", botSlug: "maple", botName: "Maple", avatar: "🍁", tone: 1, summary: "Move Maple", reason: "", createdAt: new Date().toISOString(), adviceBotName: "Chief", adviceVerdict: "look_first", adviceReason: "Check Maple's skill first.", adviceAboutSelf: false, fromPrimaryBot: false },
+          { proposalId: p3, revision: 1, botId: "b3", botSlug: "clover", botName: "Clover", avatar: "🍀", tone: 2, summary: "Move Clover", reason: "", createdAt: new Date().toISOString(), adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false },
+        ],
+      },
+    });
+    renderNeeds([row]);
+
+    // Closed card: shows unknown asker note, why, plain-word sentence + values, all 3 bot pills, differing advices, and Read button (not Approve).
+    expect(container.textContent).toContain("The asker did not say who it is");
+    expect(container.textContent).toContain("host-1");
+    expect(container.textContent).toContain("Owner asked to enable shared rules");
+    expect(container.textContent).toContain("Uses the new instructions about skills, and your standing rules.");
+    expect(container.textContent).toContain("Legacy prompt:");
+    expect(container.textContent).toContain("Check Maple's skill first.");
+    expect(container.querySelector("button[data-approve]")).toBeNull();
+
+    // Open card via Read (after MOVED_MS).
+    const origNow = performance.now;
+    let fakeNow = 2000;
+    performance.now = () => fakeNow;
+    const origFetch = globalThis.fetch;
+    let postedBody = "";
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      postedBody = String(init?.body ?? "");
+      return new Response(JSON.stringify({
+        results: [
+          { id: p1, status: "approved" },
+          { id: p2, status: "conflict", message: "proposal is stale; bot changed" },
+        ],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+
+    try {
+      flushSync(() => {
+        container.querySelector<HTMLButtonElement>("button[data-look]")?.click();
+      });
+      expect(container.querySelector("[data-filer-words]")?.textContent).toContain("Filer’s words");
+      expect(container.querySelector("button[data-approve]")?.textContent).toBe("Approve (3)");
+
+      // Untick Clover (p3) to leave it out.
+      const cloverCb = container.querySelector<HTMLInputElement>(`[data-group-member="${p3}"] input[type="checkbox"]`);
+      expect(cloverCb).not.toBeNull();
+      flushSync(() => {
+        cloverCb!.click();
+      });
+      expect(container.querySelector("button[data-approve]")?.textContent).toBe("Approve (2)");
+
+      // Advance past MOVED_MS and click Approve (2).
+      fakeNow += 600;
+      flushSync(() => {
+        container.querySelector<HTMLButtonElement>("button[data-approve]")?.click();
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const sent = JSON.parse(postedBody) as { ids: string[]; revisions: Record<string, number> };
+      expect(sent.ids).toEqual([p1, p2]);
+      expect(sent.revisions).toEqual({ [p1]: 1, [p2]: 1 });
+
+      // Outcome card shows Fern Applied + Undo, Maple Failed (stale), Clover Left open.
+      expect(container.querySelector(`[data-outcome-member="${p1}"]`)?.getAttribute("data-outcome-status")).toBe("approved");
+      expect(container.querySelector(`button[data-undo-member="${p1}"]`)).not.toBeNull();
+      expect(container.querySelector(`[data-outcome-member="${p2}"]`)?.getAttribute("data-outcome-status")).toBe("failed");
+      expect(container.querySelector(`[data-outcome-member="${p2}"]`)?.textContent).toContain("stale");
+      expect(container.querySelector(`[data-outcome-member="${p3}"]`)?.getAttribute("data-outcome-status")).toBe("left_out");
+    } finally {
+      performance.now = origNow;
+      globalThis.fetch = origFetch;
+    }
   });
 });

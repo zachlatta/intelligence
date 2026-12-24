@@ -2,7 +2,7 @@
 // (bot_status.unread_count, README: Bots), or, when anything waits on the owner (needs_you, README:
 // Needs you), how many things do. Each is read through the account's own /api/sql.
 
-export const PROPOSALS_QUERY = "SELECT count(*) FROM workflow_proposal_status WHERE effective_status='pending'";
+export const PROPOSALS_QUERY = "SELECT count(*) FROM needs_you WHERE kind = 'proposal'";
 export const BOTS_UNREAD_QUERY = "SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0";
 export const NEEDS_YOU_QUERY = "SELECT count(*) FROM needs_you WHERE NOT older";
 

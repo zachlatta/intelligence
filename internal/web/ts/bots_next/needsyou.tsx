@@ -4,11 +4,11 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { querySQLRows } from "../api/client";
-import type { BotRosterRow } from "../api/types.gen";
+import type { BotRosterRow, NeedsYouBotChange, NeedsYouBotMember, NeedsYouBotUpdate } from "../api/types.gen";
 import { Engine } from "./engine";
 import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
 import { parseRoute } from "./router";
-import { AnswerButton, cx, Icon, Link, useApp, useEngine } from "./ui";
+import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
 
 /** A tap this soon after the rows moved was meant for the one that was there. */
 const MOVED_MS = 500;
@@ -29,6 +29,20 @@ interface Use {
   setBusy: (on: boolean) => void;
 }
 
+interface BotGroupOutcomeItem {
+  member: NeedsYouBotMember;
+  status: "approved" | "rejected" | "left_out" | "failed" | "undone";
+  message?: string;
+}
+
+interface BotGroupOutcomeCard {
+  id: string;
+  action: "approve" | "reject";
+  askerLabel: string;
+  changes: NeedsYouBotChange[];
+  items: BotGroupOutcomeItem[];
+}
+
 export function NeedsYou(): ReactNode {
   const engine = useEngine();
   const roster = useApp((s) => s.roster);
@@ -47,6 +61,7 @@ export function NeedsYou(): ReactNode {
   const [opened, setOpened] = useState<Marks>({});
   const [busy, setBusy] = useState<Marks>({});
   const [touched, setTouched] = useState<Marks>({});
+  const [outcomes, setOutcomes] = useState<BotGroupOutcomeCard[]>([]);
   const active = (key: string): boolean => Boolean(opened[key] || busy[key]);
   const prevKeys = useRef<Set<string>>(new Set());
   // If a run with a saved inline answer draft mounts or reappears after temporarily going running,
@@ -88,14 +103,28 @@ export function NeedsYou(): ReactNode {
     engine.store.set({ needsAll: on, ...(on ? {} : { needsOlder: fold.older.some((n) => active(n.key)) }) });
     if (!on) requestAnimationFrame(() => toggle.current?.scrollIntoView({ block: "nearest" }));
   };
+  const recordOutcome = (card: BotGroupOutcomeCard): void => {
+    setOutcomes((prev) => [card, ...prev.filter((c) => c.id !== card.id)]);
+  };
+  const updateOutcomeStatus = (cardId: string, proposalId: string, status: BotGroupOutcomeItem["status"]): void => {
+    setOutcomes((prev) => prev.map((c) => c.id !== cardId ? c : {
+      ...c,
+      items: c.items.map((it) => it.member.proposalId === proposalId ? { ...it, status } : it),
+    }));
+  };
+  const dismissOutcome = (cardId: string): void => {
+    setOutcomes((prev) => prev.filter((c) => c.id !== cardId));
+  };
   const rows = (list: Need[]): ReactNode => (
     <ul className="flex flex-col gap-1.5">
-      {list.map((n) => <NeedRow key={n.key} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} use={use(n)} />)}
+      {list.map((n) => n.kind === "proposal" && n.operation === "bot_update" && n.botUpdate
+        ? <BotUpdateNeedRow key={n.key} need={n} update={n.botUpdate} now={now} steady={steady} use={use(n)} onOutcome={recordOutcome} />
+        : <NeedRow key={n.key} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} use={use(n)} />)}
     </ul>
   );
   const count = lists.recent.length;
   const olderCount = lists.olderCount - (lists.older.length - fold.older.length);
-  if (!count && !lists.olderCount) {
+  if (!count && !lists.olderCount && outcomes.length === 0) {
     if (offlineSnapshot) return null;
     return <p data-needs data-needs-none role="status" className="px-2.5 pb-2 text-[13px] text-muted">Nothing needs you</p>;
   }
@@ -104,6 +133,17 @@ export function NeedsYou(): ReactNode {
       <h2 className={cx("flex items-center gap-2 px-2.5 pb-1 text-[13px] font-semibold text-muted", count > 0 && "max-md:sr-only")}>{/* on a phone the switch above says it */}
         {count ? <>Needs you <span data-needs-count className="tabular-nums text-orange">{count}</span></> : "Nothing new needs you"}
       </h2>
+      {outcomes.length > 0 && (
+        <ul className="mb-1.5 flex flex-col gap-1.5">
+          {outcomes.map((o) => (
+            <BotGroupOutcomeView key={o.id} outcome={o}
+              onUndo={async (proposalId) => {
+                if (await engine.undoProposal(proposalId)) updateOutcomeStatus(o.id, proposalId, "undone");
+              }}
+              onDismiss={() => dismissOutcome(o.id)} />
+          ))}
+        </ul>
+      )}
       {rows(fold.shown)}
       {fold.showOlder && (
         <details data-needs-older open={olderOpen} onToggle={(e) => engine.store.set({ needsOlder: e.currentTarget.open })} className="group/older mt-1.5">
@@ -139,21 +179,27 @@ function adviceVerdictLabel(v: string | undefined): string {
   }
 }
 
-function NeedAdvice({ need: n }: { need: Need }): ReactNode {
-  if (n.kind !== "proposal" && n.kind !== "permission") return null;
-  const label = adviceVerdictLabel(n.adviceVerdict);
-  if (label && n.adviceReason) {
-    const border = n.adviceVerdict === "approve" ? "border-green" : n.adviceVerdict === "look_first" ? "border-orange" : "border-line-strong";
-    const speaker = n.adviceAboutSelf ? `${n.adviceBotName}, about itself` : n.adviceBotName;
+function AdviceLine({ botName, verdict, reason, aboutSelf, fromPrimary, prefix }: {
+  botName: string; verdict: string; reason: string; aboutSelf: boolean; fromPrimary: boolean; prefix?: string;
+}): ReactNode {
+  const label = adviceVerdictLabel(verdict);
+  if (label && reason) {
+    const border = verdict === "approve" ? "border-green" : verdict === "look_first" ? "border-orange" : "border-line-strong";
+    const speaker = aboutSelf ? `${botName}, about itself` : botName;
     return (
-      <span data-advice data-advice-verdict={n.adviceVerdict}
+      <span data-advice data-advice-verdict={verdict}
         className={cx("mt-0.5 block border-0 border-l-2 border-solid pl-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere", border)}>
-        <strong className="font-semibold text-fg">{speaker}: {label}.</strong> {n.adviceReason}
+        {prefix && <span className="font-medium text-muted">{prefix}: </span>}
+        <strong className="font-semibold text-fg">{speaker}: {label}.</strong> {reason}
       </span>
     );
   }
-  if (n.fromPrimaryBot && !n.postText) {
-    return <span data-advice data-advice-self className="mt-0.5 block text-[12px] text-muted">Own request — no separate advice.</span>;
+  if (fromPrimary) {
+    return (
+      <span data-advice data-advice-self className="mt-0.5 block text-[12px] text-muted">
+        {prefix ? `${prefix}: ` : ""}Own request — no separate advice.
+      </span>
+    );
   }
   return null;
 }
@@ -177,6 +223,97 @@ function PostWords({ need: n }: { need: Need }): ReactNode {
         <button type="button" data-more-words aria-expanded={all} onClick={() => { engine.haptics.play("tick"); setAll(!all); }}
           className="tap flex items-center pl-2.5 text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">{all ? "Less" : "More"}</button>
       )}
+    </div>
+  );
+}
+
+function NeedAdvice({ need: n }: { need: Need }): ReactNode {
+  if (n.kind !== "proposal" && n.kind !== "permission") return null;
+  return (
+    <AdviceLine
+      botName={n.adviceBotName}
+      verdict={n.adviceVerdict}
+      reason={n.adviceReason}
+      aboutSelf={n.adviceAboutSelf}
+      fromPrimary={n.fromPrimaryBot && !n.postText}
+    />
+  );
+}
+
+/** Small avatar circle matching the roster's bot picture and tone colour. */
+function MiniAvatar({ avatar, tone }: { avatar: string; tone: number }): ReactNode {
+  return (
+    <span aria-hidden="true"
+      className={cx("avatar inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold leading-none text-white", `tone-${tone}`)}>
+      {avatar}
+    </span>
+  );
+}
+
+/** ExpandableText wraps cleanly and opens in place when long — never ends in "…" without a way to read it. */
+function ExpandableText({ text, limit = 180, className }: { text: string; limit?: number; className?: string }): ReactNode {
+  const [more, setMore] = useState(false);
+  if (text.length <= limit) return <span className={cx("wrap-anywhere", className)}>{text}</span>;
+  return (
+    <span className={cx("wrap-anywhere", className)}>
+      {more ? text : text.slice(0, limit).trimEnd()}{" "}
+      <button type="button" onClick={(e) => { e.stopPropagation(); setMore(!more); }}
+        className="inline border-0 bg-transparent p-0 text-[12px] font-semibold text-link underline">
+        {more ? "Show less" : "Show all"}
+      </button>
+    </span>
+  );
+}
+
+/** AskerHeader renders who asked truthfully: verified bot, linked run, agent title, claimed (never as proof), or unknown with host & time. */
+function AskerHeader({ need: n, wait }: { need: Need; wait: { short: string; long: string } }): ReactNode {
+  let heading: ReactNode;
+  let sub: ReactNode = null;
+  if (n.askerKind === "run" && n.askerRunId) {
+    heading = (
+      <span data-asker className="min-w-0 flex-1 text-[14px] font-semibold leading-snug text-fg wrap-anywhere">
+        Run:{" "}
+        <a href={`/workflow-runs/${encodeURIComponent(n.askerRunId)}`} onClick={(e) => e.stopPropagation()}
+          className="text-fg underline decoration-line-strong underline-offset-2 hover:text-link">
+          {n.asker || "Workflow run"}
+        </a>
+      </span>
+    );
+  } else if (n.askerKind === "claimed") {
+    heading = (
+      <span data-asker className="min-w-0 flex-1 text-[14px] font-semibold leading-snug text-fg wrap-anywhere">
+        {n.askerClaimed || n.asker}{" "}
+        <span data-asker-claimed className="ml-1 inline-flex items-center rounded-full bg-orange-bg px-1.5 py-0.5 text-[11px] font-semibold text-orange align-middle">claimed</span>
+      </span>
+    );
+    sub = (
+      <span data-asker-note className="text-[12px] text-muted wrap-anywhere">
+        Name claimed by the filer, not verified{n.askerHost ? ` · ${n.askerHost}` : ""} · <Time at={n.askedAt} />
+      </span>
+    );
+  } else if (n.askerKind === "unknown") {
+    heading = <span data-asker className="min-w-0 flex-1 text-[14px] font-semibold leading-snug text-fg wrap-anywhere">Unknown asker</span>;
+    sub = (
+      <span data-asker-note className="text-[12px] text-muted wrap-anywhere">
+        The asker did not say who it is{n.askerHost ? ` · ${n.askerHost}` : ""} · <Time at={n.askedAt} />
+      </span>
+    );
+  } else {
+    heading = (
+      <span data-asker className="min-w-0 flex-1 text-[14px] font-semibold leading-snug text-fg wrap-anywhere">
+        {n.asker}
+        {n.askerKind === "agent" && n.askerHost && <span className="ml-1.5 text-[12px] font-normal text-muted">· {n.askerHost}</span>}
+      </span>
+    );
+  }
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <div className="flex items-start gap-2">
+        {heading}
+        <time dateTime={n.askedAt} title={`Waits for ${wait.long}`} aria-label={`waits for ${wait.long}`}
+          className="shrink-0 pt-0.5 text-[12px] tabular-nums text-muted">{wait.short}</time>
+      </div>
+      {sub}
     </div>
   );
 }
@@ -235,6 +372,337 @@ export function PostRequest({ need: n, saved, children }: { need: Need; saved: b
   );
 }
 
+function ChangeEffectList({ changes }: { changes: NeedsYouBotChange[] }): ReactNode {
+  return (
+    <ul data-bot-effects className="flex flex-col gap-1.5">
+      {changes.map((c) => (
+        <li key={c.key} data-effect-key={c.key} className="rounded-[10px] border border-solid border-line bg-bg px-2.5 py-1.5 text-[13px] leading-snug">
+          {c.effect && <div data-effect-sentence className="font-medium text-fg wrap-anywhere">{c.effect}</div>}
+          <div data-effect-values className={cx("text-[12.5px] text-fg-2 wrap-anywhere", c.effect && "mt-0.5")}>
+            <span className="font-medium text-muted">{c.label}:</span>{" "}
+            <code className="rounded bg-raised px-1 py-0.5 text-[11.5px]"><ExpandableText text={c.old} limit={120} /></code>
+            {" → "}
+            <code className="rounded bg-raised px-1 py-0.5 text-[11.5px]"><ExpandableText text={c.new} limit={120} /></code>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** summarizeGroupAdvice collapses identical advice across a group into one line, or keeps every differing advice visible. */
+function GroupAdviceSummary({ members }: { members: NeedsYouBotMember[] }): ReactNode {
+  const withAdvice = members.filter((m) => (m.adviceVerdict && m.adviceReason) || m.fromPrimaryBot);
+  if (withAdvice.length === 0) return null;
+  const sig = (m: NeedsYouBotMember): string =>
+    `${m.adviceBotName}|${m.adviceVerdict}|${m.adviceReason}|${m.adviceAboutSelf}|${m.fromPrimaryBot}`;
+  const allSame = withAdvice.length === members.length && withAdvice.every((m) => sig(m) === sig(withAdvice[0]!));
+  if (allSame) {
+    const first = withAdvice[0]!;
+    return (
+      <AdviceLine
+        botName={first.adviceBotName}
+        verdict={first.adviceVerdict}
+        reason={first.adviceReason}
+        aboutSelf={first.adviceAboutSelf}
+        fromPrimary={first.fromPrimaryBot}
+      />
+    );
+  }
+  return (
+    <div data-group-advice-list className="flex flex-col gap-0.5">
+      {withAdvice.map((m) => (
+        <AdviceLine
+          key={m.proposalId}
+          prefix={members.length > 1 ? m.botName : undefined}
+          botName={m.adviceBotName}
+          verdict={m.adviceVerdict}
+          reason={m.adviceReason}
+          aboutSelf={m.adviceAboutSelf}
+          fromPrimary={m.fromPrimaryBot}
+        />
+      ))}
+    </div>
+  );
+}
+
+function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
+  need: Need;
+  update: NeedsYouBotUpdate;
+  now: number;
+  steady: () => boolean;
+  use: Use;
+  onOutcome: (card: BotGroupOutcomeCard) => void;
+}): ReactNode {
+  const engine = useEngine();
+  const { opened, busy, setOpened, setBusy } = use;
+  const members = update.members;
+  const isGroup = members.length > 1;
+  // Snapshot of the exact members when opened so newly arriving proposals are never silently approved with this card.
+  const [snapshot, setSnapshot] = useState<NeedsYouBotMember[] | null>(null);
+  const [excluded, setExcluded] = useState<Record<string, true>>({});
+  const [notesOpen, setNotesOpen] = useState(false);
+  const openedAt = useRef(0);
+
+  const activeMembers = opened && snapshot ? snapshot : members;
+  const selectedMembers = activeMembers.filter((m) => !excluded[m.proposalId]);
+  const wait = waited(n.askedAt, now);
+  const card = cardURL(n);
+
+  const toggleOpen = (): void => {
+    if (!opened && !steady()) return;
+    engine.haptics.play("tick");
+    if (!opened) {
+      setSnapshot(members);
+      setExcluded({});
+      openedAt.current = performance.now();
+      setOpened(true);
+    } else {
+      setOpened(false);
+    }
+  };
+
+  const toggleMember = (proposalId: string): void => {
+    engine.haptics.play("tick");
+    setExcluded((prev) => {
+      if (prev[proposalId]) {
+        const { [proposalId]: _, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [proposalId]: true };
+    });
+  };
+
+  const submitDecision = (yes: boolean): void => {
+    if (busy || selectedMembers.length === 0) return;
+    if (performance.now() - openedAt.current < MOVED_MS) return;
+    setBusy(true);
+    const ids = selectedMembers.map((m) => m.proposalId);
+    const revisions: Record<string, number> = {};
+    for (const m of selectedMembers) {
+      if (m.revision > 0) revisions[m.proposalId] = m.revision;
+    }
+    const selSet = new Set(ids);
+    const snapCopy = [...activeMembers];
+    void engine.decideBotUpdateGroup(ids, revisions, yes).then((results) => {
+      if (!results) return;
+      const byId = new Map(results.map((r) => [r.id, r]));
+      const items: BotGroupOutcomeItem[] = snapCopy.map((m) => {
+        const res = byId.get(m.proposalId);
+        if (!res) return { member: m, status: selSet.has(m.proposalId) ? "failed" : "left_out" };
+        if (res.status === "approved") return { member: m, status: "approved" };
+        if (res.status === "rejected") return { member: m, status: "rejected" };
+        return { member: m, status: "failed", message: res.message || res.status };
+      });
+      const askerLabel = n.askerKind === "unknown"
+        ? `Unknown asker${n.askerHost ? ` (${n.askerHost})` : ""}`
+        : n.askerKind === "claimed" ? `${n.askerClaimed || n.asker} (claimed)` : n.asker;
+      onOutcome({
+        id: `${n.key}:${Date.now()}`,
+        action: yes ? "approve" : "reject",
+        askerLabel,
+        changes: update.changes,
+        items,
+      });
+      setOpened(false);
+    }).finally(() => setBusy(false));
+  };
+
+  // Deduplicate identical filer summaries across the group so the card isn't repetitive, while keeping every distinct note readable.
+  const distinctSummaries = useMemo(() => {
+    const out: Array<{ botName: string; summary: string }> = [];
+    const seen = new Set<string>();
+    for (const m of activeMembers) {
+      const s = m.summary.trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      out.push({ botName: m.botName, summary: s });
+    }
+    return out;
+  }, [activeMembers]);
+
+  return (
+    <li data-need="proposal" data-need-op="bot_update" data-need-id={n.id} data-group-count={activeMembers.length}
+      className="flex flex-col gap-2 rounded-[14px] border border-solid border-line bg-raised px-3 py-2.5">
+      <div className="flex flex-col gap-1.5">
+        <AskerHeader need={n} wait={wait} />
+        <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold text-fg">
+          <span>{isGroup ? `Change ${activeMembers.length} bots` : `Change ${activeMembers[0]?.botName || "a bot"}`}</span>
+          {update.ownerOnly && <span className="rounded-full bg-bg px-2 py-0.5 text-[11px] font-semibold text-fg-2 border border-solid border-line">Owner only</span>}
+        </div>
+        {n.reason && (
+          <p data-need-reason className="m-0 text-[13px] leading-snug text-fg-2 wrap-anywhere">
+            <span className="font-semibold text-fg">Why:</span> <ExpandableText text={n.reason} limit={220} />
+          </p>
+        )}
+        <ChangeEffectList changes={update.changes} />
+        {!opened && (
+          <div data-bot-pills className="flex flex-wrap gap-1.5 pt-0.5">
+            {members.map((m) => (
+              <span key={m.proposalId} className="inline-flex items-center gap-1.5 rounded-full border border-solid border-line bg-bg py-0.5 pl-1 pr-2 text-[12.5px] font-medium text-fg">
+                <MiniAvatar avatar={m.avatar} tone={m.tone} />
+                <span className="wrap-anywhere">{m.botName}</span>
+              </span>
+            ))}
+          </div>
+        )}
+        {!opened && <GroupAdviceSummary members={members} />}
+      </div>
+
+      {opened && (
+        <div data-whole className="flex min-w-0 flex-col gap-2.5 border-0 border-t border-solid border-line pt-2 text-[13px]">
+          {distinctSummaries.length > 0 && (
+            <div data-filer-words className="rounded-[10px] border border-dashed border-line-strong bg-bg px-2.5 py-2 text-[12.5px] leading-snug text-fg-2">
+              <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Filer’s words</div>
+              {distinctSummaries.length === 1 ? (
+                <ExpandableText text={distinctSummaries[0]!.summary} limit={220} />
+              ) : (
+                <>
+                  <ExpandableText text={distinctSummaries[0]!.summary} limit={180} />
+                  <div className="mt-1">
+                    <button type="button" onClick={() => setNotesOpen(!notesOpen)}
+                      className="border-0 bg-transparent p-0 text-[12px] font-semibold text-link underline">
+                      {notesOpen ? "Hide per-bot notes" : `Show all ${distinctSummaries.length} notes`}
+                    </button>
+                  </div>
+                  {notesOpen && (
+                    <ul className="mt-1.5 flex flex-col gap-1 border-0 border-t border-solid border-line pt-1.5">
+                      {distinctSummaries.map((d, i) => (
+                        <li key={i} className="wrap-anywhere"><strong className="text-fg">{d.botName}:</strong> {d.summary}</li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            {isGroup && (
+              <div className="flex items-center justify-between gap-2 text-[12px] text-muted">
+                <span>Select bots ({selectedMembers.length} of {activeMembers.length}) — untick to leave open</span>
+              </div>
+            )}
+            <ul data-bot-checklist className="flex flex-col gap-1.5">
+              {activeMembers.map((m) => {
+                const ticked = !excluded[m.proposalId];
+                return (
+                  <li key={m.proposalId} data-group-member={m.proposalId}
+                    className={cx("flex flex-col gap-1 rounded-[10px] border border-solid border-line bg-bg px-2.5 py-1.5", !ticked && "opacity-70")}>
+                    <div className="flex items-center gap-2">
+                      {isGroup ? (
+                        <label className="m-0 flex min-w-0 flex-1 cursor-pointer items-center gap-2 font-semibold text-fg">
+                          <input type="checkbox" checked={ticked} disabled={busy} onChange={() => toggleMember(m.proposalId)}
+                            className="size-4 shrink-0 accent-accent" />
+                          <MiniAvatar avatar={m.avatar} tone={m.tone} />
+                          <span className="wrap-anywhere">{m.botName}</span>
+                        </label>
+                      ) : (
+                        <span className="flex min-w-0 flex-1 items-center gap-2 font-semibold text-fg">
+                          <MiniAvatar avatar={m.avatar} tone={m.tone} />
+                          <span className="wrap-anywhere">{m.botName}</span>
+                        </span>
+                      )}
+                      {!ticked && <span data-left-out className="shrink-0 text-[11.5px] font-medium text-muted">Stays open</span>}
+                    </div>
+                    <AdviceLine
+                      botName={m.adviceBotName}
+                      verdict={m.adviceVerdict}
+                      reason={m.adviceReason}
+                      aboutSelf={m.adviceAboutSelf}
+                      fromPrimary={m.fromPrimaryBot}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" data-approve disabled={busy || selectedMembers.length === 0}
+              onClick={() => submitDecision(true)} className={primaryPill}>
+              {isGroup ? `Approve (${selectedMembers.length})` : "Approve"}
+            </button>
+            <button type="button" data-not-now disabled={busy || selectedMembers.length === 0}
+              onClick={() => submitDecision(false)} className={quietPill}>
+              Not now
+            </button>
+            <button type="button" disabled={busy} onClick={toggleOpen} className="tap px-1.5 text-[13px] text-muted pointer-coarse:min-h-11">Close</button>
+            <a data-page href={card} className="tap ml-auto inline-flex items-center px-1 text-[13px] text-muted pointer-coarse:min-h-11">Open its page</a>
+          </div>
+        </div>
+      )}
+
+      {!opened && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" data-look onClick={toggleOpen} className={primaryPill}>Read</button>
+          <a data-page href={card} className="tap ml-auto inline-flex items-center px-1 text-[13px] text-muted pointer-coarse:min-h-11">Open its page</a>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function BotGroupOutcomeView({ outcome, onUndo, onDismiss }: {
+  outcome: BotGroupOutcomeCard;
+  onUndo: (proposalId: string) => Promise<void>;
+  onDismiss: () => void;
+}): ReactNode {
+  const [undoing, setUndoing] = useState<Record<string, true>>({});
+  const okCount = outcome.items.filter((i) => i.status === (outcome.action === "approve" ? "approved" : "rejected")).length;
+  const failCount = outcome.items.filter((i) => i.status === "failed").length;
+  const leftCount = outcome.items.filter((i) => i.status === "left_out").length;
+  return (
+    <li data-bot-group-outcome className="flex flex-col gap-2 rounded-[14px] border border-solid border-line-strong bg-raised px-3 py-2.5 text-[13px]">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-semibold text-fg wrap-anywhere">
+            {outcome.action === "approve" ? "Bot changes applied" : "Turned down for now"}
+            {failCount > 0 && <span className="ml-1.5 text-red">· {failCount} failed</span>}
+            {leftCount > 0 && <span className="ml-1.5 font-normal text-muted">· {leftCount} left open</span>}
+          </div>
+          <div className="text-[12px] text-muted wrap-anywhere">
+            {outcome.askerLabel} · {okCount} {outcome.action === "approve" ? "applied" : "declined"}
+          </div>
+        </div>
+        <button type="button" data-dismiss-outcome onClick={onDismiss} className="tap shrink-0 rounded-full border border-solid border-line-strong px-2.5 py-0.5 text-[12px] font-medium text-fg">Done</button>
+      </div>
+      <ul className="flex flex-col gap-1">
+        {outcome.items.map((it) => (
+          <li key={it.member.proposalId} data-outcome-member={it.member.proposalId} data-outcome-status={it.status}
+            className="flex flex-wrap items-center gap-2 rounded-[10px] border border-solid border-line bg-bg px-2.5 py-1.5">
+            <MiniAvatar avatar={it.member.avatar} tone={it.member.tone} />
+            <span className="font-semibold text-fg wrap-anywhere">{it.member.botName}</span>
+            <span className={cx("ml-auto text-[12px] font-semibold wrap-anywhere",
+              it.status === "approved" && "text-green",
+              it.status === "failed" && "text-red",
+              (it.status === "rejected" || it.status === "left_out" || it.status === "undone") && "text-muted")}>
+              {it.status === "approved" && "Applied"}
+              {it.status === "rejected" && "Not now"}
+              {it.status === "left_out" && "Left open"}
+              {it.status === "undone" && "Undone"}
+              {it.status === "failed" && `Failed: ${it.message || "could not apply"}`}
+            </span>
+            {it.status === "approved" && (
+              <button type="button" data-undo-member={it.member.proposalId} disabled={Boolean(undoing[it.member.proposalId])}
+                onClick={() => {
+                  setUndoing((p) => ({ ...p, [it.member.proposalId]: true }));
+                  void onUndo(it.member.proposalId).finally(() => setUndoing((p) => {
+                    const { [it.member.proposalId]: _, ...rest } = p;
+                    return rest;
+                  }));
+                }}
+                className="tap rounded-full border border-solid border-line-strong px-2.5 py-0.5 text-[12px] font-semibold text-fg disabled:opacity-50">
+                Undo
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </li>
+  );
+}
+
 function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean; use: Use }): ReactNode {
   const engine = useEngine();
   const { opened, busy, setOpened, setBusy } = use;
@@ -261,7 +729,9 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const what = (
     <>
       <span className="flex items-center gap-2">
-        <span data-asker className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-fg">{n.asker}</span>
+        <span data-asker className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-fg">
+          {n.askerKind === "claimed" ? `${n.askerClaimed || n.asker} (claimed)` : n.asker}
+        </span>
         <time dateTime={n.askedAt} title={`Waits for ${wait.long}`} aria-label={`waits for ${wait.long}`} className="shrink-0 text-[12.5px] tabular-nums text-muted">{wait.short}</time>
       </span>
       <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>

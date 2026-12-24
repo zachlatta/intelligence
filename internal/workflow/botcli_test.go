@@ -447,3 +447,63 @@ func TestBotCLIOfTwoTurnsAtOnce(t *testing.T) {
 		t.Errorf("commands per turn = %v", got)
 	}
 }
+
+func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
+	t.Parallel()
+	calls, base, srv := botCLIServer(t)
+	run := func(extraEnv map[string]string, args ...string) (int, string, string, map[string]any) {
+		t.Helper()
+		getenv := func(k string) string {
+			if v, ok := extraEnv[k]; ok {
+				return v
+			}
+			return base(k)
+		}
+		before := len(calls())
+		var out, errBuf bytes.Buffer
+		code := BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, srv.Client())
+		var body map[string]any
+		if cs := calls(); len(cs) > before {
+			body = cs[len(cs)-1].body
+		}
+		return code, out.String(), errBuf.String(), body
+	}
+
+	// Neither who nor why known: still files (backward compatible), and stderr explains how to add them.
+	code, _, errOut, body := run(nil, "propose", "update", "fern", "--legacy-prompt=false", "--summary", "Use new prompt")
+	if code != 0 {
+		t.Fatalf("propose without who/why exit = %d: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "--reason") || !strings.Contains(errOut, "--run") || !strings.Contains(errOut, "--proposed-by") {
+		t.Errorf("expected stderr note on missing who/why, got %q", errOut)
+	}
+	if body["operation"] != "bot_update" {
+		t.Errorf("body = %#v", body)
+	}
+
+	// With --reason and --proposed-by: no warning, both sent.
+	code, _, errOut, body = run(nil, "propose", "update", "fern", "--legacy-prompt=false", "--summary", "Use new prompt",
+		"--reason", "Owner asked to upgrade garden bots", "--proposed-by", "Garden helper")
+	if code != 0 {
+		t.Fatalf("propose with reason/proposed-by exit = %d: %s", code, errOut)
+	}
+	if strings.Contains(errOut, "neither who asked") {
+		t.Errorf("unexpected unknown-asker warning when reason given: %q", errOut)
+	}
+	if body["reason"] != "Owner asked to upgrade garden bots" || body["proposedBy"] != "Garden helper" {
+		t.Errorf("body = %#v", body)
+	}
+
+	// With INTELLIGENCE_RUN_ID env: automatically populates runId and suppresses unknown-asker warning.
+	code, _, errOut, body = run(map[string]string{"INTELLIGENCE_RUN_ID": testWorkflow},
+		"propose", "update", "fern", "--legacy-prompt=false", "--summary", "Use new prompt")
+	if code != 0 {
+		t.Fatalf("propose with INTELLIGENCE_RUN_ID exit = %d: %s", code, errOut)
+	}
+	if strings.Contains(errOut, "neither who asked") {
+		t.Errorf("unexpected unknown-asker warning when INTELLIGENCE_RUN_ID set: %q", errOut)
+	}
+	if body["runId"] != testWorkflow {
+		t.Errorf("runId = %#v, want %q", body["runId"], testWorkflow)
+	}
+}

@@ -78,6 +78,25 @@ type approveProposalsBatchResponse struct {
 	Results []approveProposalsBatchResult `json:"results"`
 }
 
+// rejectProposalsBatchRequest is POST /api/workflow-proposals/reject-batch: up to
+// maxBatchApprove proposal IDs, each different, with optional reviewed revisions and reason.
+type rejectProposalsBatchRequest struct {
+	IDs       []string       `json:"ids"`
+	Revisions map[string]int `json:"revisions,omitempty" tstype:"Record<string, number>"`
+	Reason    string         `json:"reason,omitempty"`
+}
+
+// rejectProposalsBatchResult is one proposal's outcome: "rejected", "conflict", "not_found", or "error".
+type rejectProposalsBatchResult struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+}
+
+type rejectProposalsBatchResponse struct {
+	Results []rejectProposalsBatchResult `json:"results"`
+}
+
 type replyToRunRequest struct {
 	Text       string `json:"text"`
 	Approve    bool   `json:"approve,omitempty"`

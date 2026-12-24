@@ -375,6 +375,41 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           });
         return;
       }
+      case "intelligence/decide-proposal-group": {
+        if (!firstParty) {
+          if (id !== undefined) replyError(id, -32601, "action is only available to first-party apps");
+          return;
+        }
+        const action = params.action === "approve" || params.action === "reject" ? params.action : "";
+        const rawIds = Array.isArray(params.ids) ? params.ids : [];
+        const ids = rawIds.filter((v): v is string => typeof v === "string" && UUID_RE.test(v));
+        if (!action || ids.length === 0 || ids.length !== rawIds.length) {
+          if (id !== undefined) replyError(id, -32602, "valid action and proposal ids are required");
+          return;
+        }
+        const revisions: Record<string, number> = {};
+        if (isObj(params.revisions)) {
+          for (const [k, v] of Object.entries(params.revisions)) {
+            if (UUID_RE.test(k) && typeof v === "number" && Number.isInteger(v) && v > 0) {
+              revisions[k] = v;
+            }
+          }
+        }
+        const url = action === "approve" ? "/api/workflow-proposals/approve-batch" : "/api/workflow-proposals/reject-batch";
+        const body: Obj = action === "approve" ? { ids, revisions } : { ids, revisions, reason: typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : "Not now" };
+        const key = `decision:proposal-group:${action}:${ids.join(",")}`;
+        void fetchJSON<Obj, Obj>("POST", url, body, { redirectOnUnauthorized: true })
+          .then((res) => {
+            opts.onDecision?.("confirm", key);
+            if (id !== undefined) replyResult(id, res);
+          })
+          .catch((err: unknown) => {
+            opts.onDecision?.("reject", key);
+            const message = err instanceof Error ? err.message : String(err);
+            if (id !== undefined) replyError(id, -32000, message || "request failed");
+          });
+        return;
+      }
       case "intelligence/decision-result": {
         // Only first-party ui://intelligence/review cards may report server-confirmed decision results.
         if (!firstParty) return;

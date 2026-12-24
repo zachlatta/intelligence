@@ -411,3 +411,132 @@ async function errorText(res: Response): Promise<string> {
     void send("/api/workflow-prefills/" + encodeURIComponent(dismiss.dataset.dismissPrefill ?? "") + "/dismiss", {});
   });
 })();
+
+// Grouped bot_update approval/rejection with per-bot checkboxes, per-bot outcomes, and per-bot Undo.
+(() => {
+  const card = document.getElementById("bot-group-card");
+  if (!card) return;
+  const approveBtn = document.getElementById("group-approve-btn") as HTMLButtonElement | null;
+  const rejectBtn = document.getElementById("group-reject-btn") as HTMLButtonElement | null;
+  const countEl = document.getElementById("group-selected-count");
+  const errEl = document.getElementById("error");
+
+  const memberRows = (): HTMLElement[] => [...card.querySelectorAll<HTMLElement>("[data-group-member]")];
+  const selectedMembers = (): Array<{ id: string; revision: number; row: HTMLElement }> => {
+    const out: Array<{ id: string; revision: number; row: HTMLElement }> = [];
+    for (const row of memberRows()) {
+      const id = row.dataset.groupMember ?? "";
+      const cb = row.querySelector<HTMLInputElement>("[data-member-check]");
+      if (id && cb && !cb.disabled && cb.checked) {
+        out.push({ id, revision: Number(row.dataset.memberRevision ?? "0"), row });
+      }
+    }
+    return out;
+  };
+
+  const syncCounts = (): void => {
+    const sel = selectedMembers();
+    if (countEl) countEl.textContent = String(sel.length);
+    if (approveBtn) {
+      approveBtn.textContent = sel.length > 0 ? `Approve (${sel.length})` : "Approve";
+      approveBtn.disabled = sel.length === 0;
+    }
+    if (rejectBtn) rejectBtn.disabled = sel.length === 0;
+  };
+
+  card.addEventListener("change", (ev) => {
+    if (ev.target instanceof HTMLInputElement && ev.target.dataset.memberCheck !== undefined) {
+      syncCounts();
+    }
+  });
+
+  const renderOutcome = (row: HTMLElement, id: string, status: string, message?: string): void => {
+    const slot = row.querySelector<HTMLElement>(`[data-member-outcome="${id}"]`);
+    const cb = row.querySelector<HTMLInputElement>("[data-member-check]");
+    if (!slot) return;
+    slot.replaceChildren();
+    slot.className = "group-member-outcome";
+    if (status === "approved") {
+      if (cb) cb.disabled = true;
+      slot.classList.add("ok");
+      slot.append(document.createTextNode("Applied"));
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "btn sm";
+      undoBtn.textContent = "Undo";
+      undoBtn.dataset.memberUndo = id;
+      undoBtn.onclick = async () => {
+        undoBtn.disabled = true;
+        if (errEl) errEl.textContent = "";
+        try {
+          const res = await fetch("/api/workflow-proposals/" + encodeURIComponent(id) + "/undo", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          if (!res.ok) throw new Error(await errorText(res));
+          slot.replaceChildren(document.createTextNode("Undone"));
+          slot.className = "group-member-outcome left-out";
+        } catch (e) {
+          if (errEl) errEl.textContent = e instanceof Error ? e.message : String(e);
+          undoBtn.disabled = false;
+        }
+      };
+      slot.append(undoBtn);
+    } else if (status === "rejected") {
+      if (cb) cb.disabled = true;
+      slot.classList.add("left-out");
+      slot.textContent = "Not now";
+    } else if (status === "left_out") {
+      slot.classList.add("left-out");
+      slot.textContent = "Left open";
+    } else {
+      slot.classList.add("bad");
+      slot.textContent = message ? `Failed: ${message}` : `Failed (${status})`;
+    }
+  };
+
+  const runBatch = async (action: "approve" | "reject"): Promise<void> => {
+    const sel = selectedMembers();
+    if (sel.length === 0) return;
+    if (errEl) errEl.textContent = "";
+    if (approveBtn) approveBtn.disabled = true;
+    if (rejectBtn) rejectBtn.disabled = true;
+    const ids = sel.map((m) => m.id);
+    const revisions: Record<string, number> = {};
+    for (const m of sel) {
+      if (m.revision > 0) revisions[m.id] = m.revision;
+    }
+    const selSet = new Set(ids);
+    const url = action === "approve" ? "/api/workflow-proposals/approve-batch" : "/api/workflow-proposals/reject-batch";
+    const body = action === "approve" ? { ids, revisions } : { ids, revisions, reason: "Not now" };
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(await errorText(res));
+      const data = (await res.json()) as { results?: Array<{ id: string; status: string; message?: string }> };
+      const byId = new Map((data.results ?? []).map((r) => [r.id, r]));
+      for (const row of memberRows()) {
+        const id = row.dataset.groupMember ?? "";
+        const r = byId.get(id);
+        if (r) {
+          renderOutcome(row, id, r.status, r.message);
+        } else if (!selSet.has(id)) {
+          const cb = row.querySelector<HTMLInputElement>("[data-member-check]");
+          if (cb && !cb.disabled) renderOutcome(row, id, "left_out");
+        }
+      }
+    } catch (e) {
+      if (errEl) errEl.textContent = e instanceof Error ? e.message : String(e);
+    } finally {
+      syncCounts();
+    }
+  };
+
+  approveBtn?.addEventListener("click", () => void runBatch("approve"));
+  rejectBtn?.addEventListener("click", () => void runBatch("reject"));
+  syncCounts();
+})();

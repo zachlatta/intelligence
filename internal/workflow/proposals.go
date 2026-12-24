@@ -50,6 +50,8 @@ type ProposalRequest struct {
 	ReplacesID    string          `json:"replacesId,omitempty"`
 	ProposedBy    string          `json:"proposedBy,omitempty"`
 	RunID         string          `json:"runId,omitempty"`
+	// Reason is a short plain note from the filer saying which request of the owner's this belongs to.
+	Reason string `json:"reason,omitempty"`
 	// Host is the host a run proposal's run starts on, one of the account's ("": the workflow's).
 	Host string `json:"host,omitempty"`
 	// Repo is an optional explicit repository directory on the target host for a run proposal.
@@ -151,6 +153,13 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 	}
 	if len(r.ProposedBy) > 500 || len(r.RunID) > 200 {
 		return "", bad("proposedBy or runId is too long")
+	}
+	r.Reason = strings.TrimSpace(r.Reason)
+	if strings.ContainsRune(r.Reason, 0) {
+		return "", bad("reason cannot contain a NUL character")
+	}
+	if len(r.Reason) > 500 {
+		return "", bad("reason is longer than 500 bytes")
 	}
 	if strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 2000 {
 		return "", bad("summary is required (up to 2000 characters)")
@@ -434,8 +443,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				return oerr
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug,reason)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -562,6 +571,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 				return set("expired")
 			}
 			if action == "reject" {
+				if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
+					return conflict("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", rev, wantRev)
+				}
 				now := e.Now()
 				decidedBy := ""
 				if actorUsername != "" {

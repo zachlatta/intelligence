@@ -354,6 +354,9 @@ type embedProposalPageData struct {
 	InputPreview      string
 	InputTruncated    bool
 	ChangeLabels      []string
+	BotEffects        []needsYouBotChange
+	Reason            string
+	AskerLine         string
 	CreateDetails     string
 	Status            string
 	StartedRunID      string
@@ -454,20 +457,27 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 	default:
 		data.Username = v.acct.Username
 		var (
-			inputText, botSlug, botName         string
-			beforeJSON, proposedJSON, slotsJSON []byte
+			inputText, botSlug, botName                 string
+			askerKind, askerName, askerHost             string
+			askerVerified                               bool
+			beforeJSON, proposedJSON, slotsJSON, effRaw []byte
 		)
 		qErr := v.pool.QueryRow(r.Context(), `SELECT p.operation, p.effective_status, coalesce(p.started_run_id::text, ''),
 				p.summary, p.input, p.host, p.repo,
 				coalesce(nullif(p.bot_name, ''), p.proposed_state->>'name', p.before_state->>'name', w.name, ''),
 				p.bot_slug, p.bot_name,
-				p.before_state, p.proposed_state, p.secret_slots, p.revision
+				p.before_state, p.proposed_state, p.secret_slots, p.revision,
+				p.reason, pa.asker_kind, pa.asker_name, pa.asker_verified, pa.asker_host,
+				CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END
 			FROM workflow_proposal_status p
+			LEFT JOIN workflow_proposals wp ON wp.id = p.id
+			CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, wp.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
 			LEFT JOIN workflows w ON w.id = p.workflow_id
 			WHERE p.id = $1`, id).
 			Scan(&data.Operation, &data.Status, &data.StartedRunID,
 				&data.Summary, &inputText, &data.Host, &data.Repo,
-				&data.WorkflowName, &botSlug, &botName, &beforeJSON, &proposedJSON, &slotsJSON, &data.Revision)
+				&data.WorkflowName, &botSlug, &botName, &beforeJSON, &proposedJSON, &slotsJSON, &data.Revision,
+				&data.Reason, &askerKind, &askerName, &askerVerified, &askerHost, &effRaw)
 		switch {
 		case errors.Is(qErr, pgx.ErrNoRows):
 			data.State = "not-found"
@@ -475,6 +485,31 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, qErr.Error(), http.StatusInternalServerError)
 			return
 		default:
+			switch askerKind {
+			case "bot":
+				data.AskerLine = "Asked by " + askerName
+			case "run":
+				data.AskerLine = "Asked by run: " + askerName
+			case "agent":
+				data.AskerLine = "Asked by " + askerName
+				if askerHost != "" {
+					data.AskerLine += " · " + askerHost
+				}
+			case "claimed":
+				data.AskerLine = "Claimed asker (not verified): " + askerName
+				if askerHost != "" {
+					data.AskerLine += " · " + askerHost
+				}
+			default:
+				data.AskerLine = "The asker did not say who it is"
+				if askerHost != "" {
+					data.AskerLine += " · " + askerHost
+				}
+			}
+			_ = askerVerified
+			if len(effRaw) > 0 && string(effRaw) != "[]" {
+				_ = json.Unmarshal(effRaw, &data.BotEffects)
+			}
 			data.State = "ready"
 			data.OperationLabel = embedOperationLabel(data.Operation)
 			data.Pending = data.Status == "pending"

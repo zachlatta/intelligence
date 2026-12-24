@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-change-groups-and-askers",
+    "released": "2026-12-24",
+    "title": "Bot change requests say who asks, why and what changes, and group the same change",
+    "summary": "Requests to change bots in Needs you (/bots), on their proposal page (/workflow-proposals) and in chat now show who asked (the bot, the workflow run with a link, the host's agent session, a claimed name marked as unverified, or an unknown asker with host and time), why it belongs to your request, and one plain sentence per setting with old and new values before the filer's own words. Pending requests from the same asker making the exact same setting change now appear as one card and count as one, with checkboxes to leave any bot out, one Approve and Not now, per-bot results, and per-bot Undo.",
+    "media": "bot-change-groups-and-askers.png",
+    "mediaAlt": "The Bots app at /bots on a local instance with throwaway data, showing a grouped request from Bot prompt rollout on host-1 to change 2 bots with an Owner only badge, the plain-word why line, the server-written effect for Legacy prompt (true to false), a dashed Filer's words box, checkboxes for Clover and Maple with Fern's separate advice on each, and Approve (2) and Not now buttons."
+  },
+  {
     "id": "audit-log",
     "released": "2026-12-24",
     "title": "Audit log: who changed what, when and from where",

@@ -15,7 +15,8 @@ export interface Need extends NeedsYouRow {
 const OLDER_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** needKey names a row; a proposal that was changed since is another one. */
-export function needKey(n: Pick<NeedsYouRow, "kind" | "id" | "revision">): string {
+export function needKey(n: Pick<NeedsYouRow, "kind" | "id" | "revision"> & { groupKey?: string }): string {
+  if (n.kind === "proposal" && n.groupKey) return `group:${n.groupKey}`;
   return `${n.kind}:${n.id}:${n.revision}`;
 }
 
@@ -23,6 +24,7 @@ function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): 
   const words = m.text.replace(/\s+/g, " ").trim() || m.files.join(", ");
   return {
     key: `unsent:${m.clientId}`, kind: "unsent", id: m.clientId, botId: m.botId, threadId: m.threadId, asker: `To ${nameOf(m.botId)}`,
+    askerKind: "bot", askerVerified: true, askerRunId: "", askerHost: "", askerClaimed: "", reason: "", operation: "", groupKey: "", groupCount: 1, botUpdate: null,
     text: `Not sent: “${words.length > 200 ? `${words.slice(0, 200).trimEnd()}…` : words}”`, action: "retry", revision: 0,
     askedAt: m.createdAt, older: now - Date.parse(m.createdAt) > OLDER_MS,
     adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "", postId: "", postBotName: "", postText: "",

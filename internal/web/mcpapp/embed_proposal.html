@@ -162,12 +162,19 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       {{if .Host}}<span class="substance-meta">{{.Host}}{{if .Repo}} · {{.Repo}}{{end}}</span>{{end}}
     </div>
     {{if .WorkflowName}}<p class="substance-wf">{{.WorkflowName}}</p>{{end}}
-    {{if .Summary}}<p class="substance-summary">{{.Summary}}</p>{{end}}
+    {{if .AskerLine}}<p class="muted">{{.AskerLine}}</p>{{end}}
+    {{if .Reason}}<p class="substance-summary"><strong>Why:</strong> {{.Reason}}</p>{{end}}
+    {{if .BotEffects}}
+    <ul class="changes">
+      {{range .BotEffects}}<li>{{if .Effect}}<strong>{{.Effect}}</strong><br>{{end}}{{.Label}}: <code>{{.Old}}</code> → <code>{{.New}}</code></li>{{end}}
+    </ul>
+    {{end}}
+    {{if .Summary}}<p class="substance-summary">{{if eq .Operation "bot_update"}}<span class="muted">Filer’s words:</span> {{end}}{{.Summary}}</p>{{end}}
     {{if .InputPreview}}
     <pre class="substance-pre">{{.InputPreview}}{{if .InputTruncated}}
 …{{end}}</pre>
     {{end}}
-    {{if .ChangeLabels}}
+    {{if and .ChangeLabels (not .BotEffects)}}
     <ul class="changes">
       {{range .ChangeLabels}}<li>{{.}}</li>{{end}}
     </ul>

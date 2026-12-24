@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -29,26 +30,73 @@ const needsYouRunes = 260
 // needsYouPostRunes is how much of a bot's own words about it: the row shows two lines, and all of it opened.
 const needsYouPostRunes = 600
 
-// needsYouRow is one thing that waits on the owner.
-type needsYouRow struct {
-	Kind            string    `json:"kind"` // goal, decision, proposal, permission, run, failed or topic
-	ID              string    `json:"id"`   // the goal, post, proposal, token, run, turn or topic
-	BotID           string    `json:"botId"`
-	ThreadID        string    `json:"threadId"`
-	Asker           string    `json:"asker"`
-	Text            string    `json:"text"`   // what is asked, as plain text on one line
-	Action          string    `json:"action"` // answer, answer_post, decide, preview, review or retry (needs_you.action)
+// needsYouBotChange is one server-described changed setting in a bot_update proposal or group.
+type needsYouBotChange struct {
+	Key       string `json:"key"`
+	Label     string `json:"label"`
+	Effect    string `json:"effect"`
+	Old       string `json:"old"`
+	New       string `json:"new"`
+	OwnerOnly bool   `json:"ownerOnly"`
+}
+
+// needsYouBotMember is one pending bot_update proposal inside a single or grouped bot_update card.
+type needsYouBotMember struct {
+	ProposalID      string    `json:"proposalId"`
 	Revision        int       `json:"revision"`
-	AskedAt         time.Time `json:"askedAt" tstype:"string"`
-	Older           bool      `json:"older"` // for over 7 days: folded
+	BotID           string    `json:"botId"`
+	BotSlug         string    `json:"botSlug"`
+	BotName         string    `json:"botName"`
+	Avatar          string    `json:"avatar"`
+	Tone            int       `json:"tone"`
+	Summary         string    `json:"summary"`
+	Reason          string    `json:"reason"`
+	CreatedAt       time.Time `json:"createdAt" tstype:"string"`
 	AdviceBotName   string    `json:"adviceBotName"`
-	AdviceVerdict   string    `json:"adviceVerdict"` // approve, not_now, look_first
+	AdviceVerdict   string    `json:"adviceVerdict"`
 	AdviceReason    string    `json:"adviceReason"`
 	AdviceAboutSelf bool      `json:"adviceAboutSelf"`
 	FromPrimaryBot  bool      `json:"fromPrimaryBot"`
-	Waiting         int       `json:"waiting"` // more decisions of the bot that wait for this one
-	Link            string    `json:"link"`    // where a topic is read; "" for the rest
-	// The newest decision a bot posted about this request: why it asks, in its words. Empty when none.
+}
+
+// needsYouBotUpdate carries the server-authored setting effects and exact member list for a
+// pending bot_update proposal (single or grouped).
+type needsYouBotUpdate struct {
+	OwnerOnly bool                `json:"ownerOnly"`
+	Changes   []needsYouBotChange `json:"changes"`
+	Members   []needsYouBotMember `json:"members"`
+}
+
+// needsYouRow is one thing that waits on the owner.
+type needsYouRow struct {
+	Kind            string             `json:"kind"` // goal, decision, proposal, permission, run, failed or topic
+	ID              string             `json:"id"`   // the goal, post, proposal, token, run, turn or topic
+	BotID           string             `json:"botId"`
+	ThreadID        string             `json:"threadId"`
+	Asker           string             `json:"asker"`
+	AskerKind       string             `json:"askerKind"`     // bot, run, agent, claimed, or unknown
+	AskerVerified   bool               `json:"askerVerified"` // false for claimed or unknown
+	AskerRunID      string             `json:"askerRunId"`
+	AskerHost       string             `json:"askerHost"`
+	AskerClaimed    string             `json:"askerClaimed"`
+	Reason          string             `json:"reason"`
+	Operation       string             `json:"operation"`
+	GroupKey        string             `json:"groupKey"`
+	GroupCount      int                `json:"groupCount"`
+	BotUpdate       *needsYouBotUpdate `json:"botUpdate"`
+	Text            string             `json:"text"`   // what is asked, as plain text on one line
+	Action          string             `json:"action"` // answer, answer_post, decide, preview, review or retry (needs_you.action)
+	Revision        int                `json:"revision"`
+	AskedAt         time.Time          `json:"askedAt" tstype:"string"`
+	Older           bool               `json:"older"` // for over 7 days: folded
+	AdviceBotName   string             `json:"adviceBotName"`
+	AdviceVerdict   string             `json:"adviceVerdict"` // approve, not_now, look_first
+	AdviceReason    string             `json:"adviceReason"`
+	AdviceAboutSelf bool               `json:"adviceAboutSelf"`
+	FromPrimaryBot  bool               `json:"fromPrimaryBot"`
+	Waiting         int                `json:"waiting"` // more decisions of the bot that wait for this one
+	Link            string             `json:"link"`    // where a topic is read; "" for the rest
+	// The newest decision a bot posted about this request, or one of its group: why it asks, in its words. Empty when none.
 	PostID      string `json:"postId"`
 	PostBotName string `json:"postBotName"`
 	PostText    string `json:"postText"` // as plain text on one line
@@ -66,6 +114,7 @@ func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	rows, err := p.Query(ctx, `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, 2000), action, revision,
 		asked_at, older, advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot, more_waiting, link,
 		coalesce(post_id::text, ''), post_bot_name, post_title, left(post_body, 4000),
+		asker_kind, asker_verified, coalesce(asker_run_id::text, ''), asker_host, asker_claimed, reason, operation, group_key, group_count,
 		count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT $1`, needsYouMost)
 	if err != nil {
 		return needsYou{}, err
@@ -73,19 +122,95 @@ func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	out := needsYou{Items: []needsYouRow{}}
 	var r needsYouRow
 	var title, detail, postTitle, postBody string
+	var groupKeys []string
+	groupIdx := map[string][]int{}
 	_, err = pgx.ForEachRow(rows, []any{&r.Kind, &r.ID, &r.BotID, &r.ThreadID, &r.Asker, &title, &detail, &r.Action, &r.Revision, &r.AskedAt, &r.Older,
 		&r.AdviceBotName, &r.AdviceVerdict, &r.AdviceReason, &r.AdviceAboutSelf, &r.FromPrimaryBot, &r.Waiting, &r.Link,
-		&r.PostID, &r.PostBotName, &postTitle, &postBody, &out.Total, &out.Recent}, func() error {
+		&r.PostID, &r.PostBotName, &postTitle, &postBody,
+		&r.AskerKind, &r.AskerVerified, &r.AskerRunID, &r.AskerHost, &r.AskerClaimed, &r.Reason, &r.Operation, &r.GroupKey, &r.GroupCount,
+		&out.Total, &out.Recent}, func() error {
 		r.AskedAt = r.AskedAt.UTC()
 		r.Text = needsYouText(r.Kind, title, detail)
 		r.PostText = needsYouPost(postTitle, postBody)
 		if r.Action == "decide" && !(needsYouShows(title) && needsYouShows(detail)) {
 			r.Action = "preview"
 		}
+		if r.Kind == "proposal" && r.Operation == "bot_update" && r.GroupKey != "" {
+			if _, seen := groupIdx[r.GroupKey]; !seen {
+				groupKeys = append(groupKeys, r.GroupKey)
+			}
+			groupIdx[r.GroupKey] = append(groupIdx[r.GroupKey], len(out.Items))
+		}
 		out.Items = append(out.Items, r)
 		return nil
 	})
-	return out, err
+	if err != nil || len(groupKeys) == 0 {
+		return out, err
+	}
+	groups, err := readBotUpdateGroupsByKey(ctx, p, groupKeys)
+	if err != nil {
+		return out, err
+	}
+	for k, idxs := range groupIdx {
+		if g, ok := groups[k]; ok {
+			for _, idx := range idxs {
+				out.Items[idx].BotUpdate = g
+				out.Items[idx].GroupCount = len(g.Members)
+			}
+		}
+	}
+	return out, nil
+}
+
+func readBotUpdateGroupsByKey(ctx context.Context, p *pgxpool.Pool, keys []string) (map[string]*needsYouBotUpdate, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	rows, err := p.Query(ctx, `SELECT group_key, proposal_id::text, revision, coalesce(bot_id::text, ''), bot_slug, bot_name, bot_emoji,
+		summary, reason, created_at, bot_effects, owner_only,
+		advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot
+		FROM bot_update_proposal_groups
+		WHERE group_key = ANY($1)
+		ORDER BY group_key, lower(bot_name), created_at DESC, proposal_id`, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]*needsYouBotUpdate, len(keys))
+	for rows.Next() {
+		var gk, emoji string
+		var m needsYouBotMember
+		var effectsJSON []byte
+		var ownerOnly bool
+		if err := rows.Scan(&gk, &m.ProposalID, &m.Revision, &m.BotID, &m.BotSlug, &m.BotName, &emoji,
+			&m.Summary, &m.Reason, &m.CreatedAt, &effectsJSON, &ownerOnly,
+			&m.AdviceBotName, &m.AdviceVerdict, &m.AdviceReason, &m.AdviceAboutSelf, &m.FromPrimaryBot); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = m.CreatedAt.UTC()
+		if m.BotName == "" {
+			m.BotName = m.BotSlug
+		}
+		br := botRow{Slug: m.BotSlug, Name: m.BotName, Emoji: emoji}
+		m.Avatar = br.Avatar()
+		m.Tone = br.Tone()
+		g := out[gk]
+		if g == nil {
+			var changes []needsYouBotChange
+			if len(effectsJSON) > 0 {
+				if err := json.Unmarshal(effectsJSON, &changes); err != nil {
+					return nil, err
+				}
+			}
+			g = &needsYouBotUpdate{OwnerOnly: ownerOnly, Changes: changes}
+			out[gk] = g
+		}
+		if ownerOnly {
+			g.OwnerOnly = true
+		}
+		g.Members = append(g.Members, m)
+	}
+	return out, rows.Err()
 }
 
 // needsYouText says in one line what a row of kind asks.

@@ -3,6 +3,9 @@
 
 import { APIError, fetchJSON, querySQLRows } from "../api/client";
 import type {
+  ApproveProposalsBatchRequest,
+  ApproveProposalsBatchResponse,
+  ApproveProposalsBatchResult,
   Bot,
   BotReadResponse,
   BotRosterRow,
@@ -15,6 +18,9 @@ import type {
   BotThreadRequest,
   DecideProposalRequest,
   NeedsYou,
+  RejectProposalsBatchRequest,
+  RejectProposalsBatchResponse,
+  RejectProposalsBatchResult,
 } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
@@ -1050,6 +1056,49 @@ export class Engine {
     const key = n.kind === "proposal" && n.revision > 0 ? `decision:proposal:${n.id}:${n.revision}` : `decision:${n.kind}:${n.id}`;
     this.haptics.once(key, ok ? "confirm" : "reject");
     return ok;
+  }
+
+  /** decideBotUpdateGroup approves or declines only the ticked bot_update proposals at their shown revisions. */
+  async decideBotUpdateGroup(
+    ids: string[],
+    revisions: Record<string, number>,
+    yes: boolean,
+  ): Promise<Array<ApproveProposalsBatchResult | RejectProposalsBatchResult> | null> {
+    if (ids.length === 0) return null;
+    const opts = { redirectOnUnauthorized: true };
+    const key = `decision:proposal-group:${yes ? "approve" : "reject"}:${ids.join(",")}`;
+    try {
+      const results = yes
+        ? (await fetchJSON<ApproveProposalsBatchResponse, ApproveProposalsBatchRequest>(
+          "POST", "/api/workflow-proposals/approve-batch", { ids, revisions }, opts,
+        )).results
+        : (await fetchJSON<RejectProposalsBatchResponse, RejectProposalsBatchRequest>(
+          "POST", "/api/workflow-proposals/reject-batch", { ids, revisions, reason: "Not now" }, opts,
+        )).results;
+      const okCount = results.filter((r) => r.status === (yes ? "approved" : "rejected")).length;
+      const failCount = results.length - okCount;
+      this.haptics.once(key, failCount === 0 ? "confirm" : "reject");
+      if (yes) {
+        this.say(failCount === 0
+          ? `Applied to ${okCount} ${okCount === 1 ? "bot" : "bots"}.`
+          : `Applied to ${okCount}, ${failCount} failed.`, failCount > 0);
+      } else {
+        this.say(failCount === 0
+          ? `Turned down ${okCount} ${okCount === 1 ? "request" : "requests"} for now.`
+          : `Turned down ${okCount}, ${failCount} failed.`, failCount > 0);
+      }
+      return results;
+    } catch (err) {
+      this.haptics.once(key, "reject");
+      this.say(err instanceof Error ? err.message : String(err), true);
+      return null;
+    }
+  }
+
+  /** undoProposal reverts one applied bot or workflow proposal. */
+  undoProposal(id: string): Promise<boolean> {
+    return this.attempt(() => fetchJSON("POST", `/api/workflow-proposals/${encodeURIComponent(id)}/undo`, {},
+      { redirectOnUnauthorized: true }), "Undone.");
   }
 
   /** setRunAnswerDraft persists a typed inline answer for runId (and the askEventId it was written for) across row unmounts. */

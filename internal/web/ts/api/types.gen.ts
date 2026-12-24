@@ -103,6 +103,22 @@ export interface ApproveProposalsBatchResponse {
   results: ApproveProposalsBatchResult[];
 }
 
+export interface RejectProposalsBatchRequest {
+  ids: string[];
+  revisions?: Record<string, number>;
+  reason?: string;
+}
+
+export interface RejectProposalsBatchResult {
+  id: string;
+  status: string;
+  message?: string;
+}
+
+export interface RejectProposalsBatchResponse {
+  results: RejectProposalsBatchResult[];
+}
+
 export interface ReplyToRunRequest {
   text: string;
   approve?: boolean;
@@ -576,12 +592,55 @@ export interface CommsPosted {
   unknown: string[];
 }
 
+export interface NeedsYouBotChange {
+  key: string;
+  label: string;
+  effect: string;
+  old: string;
+  new: string;
+  ownerOnly: boolean;
+}
+
+export interface NeedsYouBotMember {
+  proposalId: string;
+  revision: number;
+  botId: string;
+  botSlug: string;
+  botName: string;
+  avatar: string;
+  tone: number;
+  summary: string;
+  reason: string;
+  createdAt: string;
+  adviceBotName: string;
+  adviceVerdict: string;
+  adviceReason: string;
+  adviceAboutSelf: boolean;
+  fromPrimaryBot: boolean;
+}
+
+export interface NeedsYouBotUpdate {
+  ownerOnly: boolean;
+  changes: NeedsYouBotChange[];
+  members: NeedsYouBotMember[];
+}
+
 export interface NeedsYouRow {
   kind: string;
   id: string;
   botId: string;
   threadId: string;
   asker: string;
+  askerKind: string;
+  askerVerified: boolean;
+  askerRunId: string;
+  askerHost: string;
+  askerClaimed: string;
+  reason: string;
+  operation: string;
+  groupKey: string;
+  groupCount: number;
+  botUpdate?: NeedsYouBotUpdate | null;
   text: string;
   action: string;
   revision: number;

@@ -248,9 +248,32 @@ type proposalView struct {
 	AdviceBotName, AdviceVerdict, AdviceReason                                                                                         string
 	AdviceAboutSelf                                                                                                                    bool
 	FromPrimaryBot                                                                                                                     bool
+	Why                                                                                                                                string
+	AskerKind, AskerName, AskerRunID, AskerHost, AskerClaimed                                                                          string
+	AskerVerified                                                                                                                      bool
+	BotEffects                                                                                                                         []needsYouBotChange
+	OwnerOnly                                                                                                                          bool
+	GroupKey                                                                                                                           string
+	GroupCount                                                                                                                         int
+	GroupMembers                                                                                                                       []needsYouBotMember
 }
 
 func (p proposalView) AdviceVerdictLabel() string { return bot.AdviceVerdictLabel(p.AdviceVerdict) }
+
+func (p proposalView) IsGroup() bool {
+	return p.Pending && p.Operation == "bot_update" && len(p.GroupMembers) > 1
+}
+
+func (m needsYouBotMember) AdviceVerdictLabel() string {
+	return bot.AdviceVerdictLabel(m.AdviceVerdict)
+}
+
+func (m needsYouBotMember) AdviceSpeaker() string {
+	if m.AdviceAboutSelf {
+		return m.AdviceBotName + ", about itself"
+	}
+	return m.AdviceBotName
+}
 
 func (p proposalView) AdviceSpeaker() string {
 	if p.AdviceAboutSelf {
@@ -420,8 +443,17 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
    CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at, wp.id) k
    JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL
-   WHERE wp.id = p.id)
+   WHERE wp.id = p.id),
+ p.reason,
+ pa.asker_kind, pa.asker_name, pa.asker_verified, coalesce(pa.asker_run_id::text, ''), pa.asker_host,
+ CASE WHEN pa.asker_kind = 'claimed' THEN pa.asker_name ELSE '' END,
+ CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END,
+ CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_key, '') ELSE '' END,
+ CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_count, 1) ELSE 1 END
  FROM workflow_proposal_status p
+ LEFT JOIN workflow_proposals wp_raw ON wp_raw.id = p.id
+ CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, wp_raw.owner_bot_id, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at) pa
+ LEFT JOIN bot_update_proposal_groups bg ON p.operation = 'bot_update' AND p.effective_status = 'pending' AND bg.proposal_id = p.id
  LEFT JOIN LATERAL (
    SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
    FROM workflow_prefills pf
@@ -435,11 +467,21 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
 		var p proposalView
-		var before, after, applied, undo, slotsJSON []byte
+		var before, after, applied, undo, slotsJSON, effectsJSON []byte
 		var onDevbox bool
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot, &p.Why, &p.AskerKind, &p.AskerName, &p.AskerVerified, &p.AskerRunID, &p.AskerHost, &p.AskerClaimed, &effectsJSON, &p.GroupKey, &p.GroupCount)
 		if err != nil {
 			return p, err
+		}
+		if len(effectsJSON) > 0 && string(effectsJSON) != "[]" {
+			if err := json.Unmarshal(effectsJSON, &p.BotEffects); err != nil {
+				return p, err
+			}
+			for _, ef := range p.BotEffects {
+				if ef.OwnerOnly {
+					p.OwnerOnly = true
+				}
+			}
 		}
 		if len(slotsJSON) > 0 {
 			if err := json.Unmarshal(slotsJSON, &p.SecretSlots); err != nil {
@@ -573,6 +615,23 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 				http.Error(w, err.Error(), 500)
 				return
 			}
+			if ps[0].Operation == "bot_update" && ps[0].GroupKey != "" {
+				if groups, gerr := readBotUpdateGroupsByKey(r.Context(), v.pool, []string{ps[0].GroupKey}); gerr == nil {
+					if g := groups[ps[0].GroupKey]; g != nil {
+						ps[0].GroupMembers = g.Members
+						ps[0].GroupCount = len(g.Members)
+						ps[0].OwnerOnly = g.OwnerOnly
+						if ps[0].Why == "" {
+							for _, m := range g.Members {
+								if m.Reason != "" {
+									ps[0].Why = m.Reason
+									break
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 		ps[0].Dictation = dictationPath(cfg)
 		ps[0].SecretsConfigured = cfg.SecretBox != nil
@@ -595,6 +654,34 @@ func proposalsPage(v viewer) http.HandlerFunc {
 			return
 		}
 		if len(ps) > 0 {
+			// Collapse pending bot_update proposals sharing a group_key into one row on the list page.
+			var groupKeys []string
+			seenGroup := map[string]bool{}
+			collapsed := make([]proposalView, 0, len(ps))
+			for _, p := range ps {
+				if p.Pending && p.Operation == "bot_update" && p.GroupKey != "" {
+					if seenGroup[p.GroupKey] {
+						continue
+					}
+					seenGroup[p.GroupKey] = true
+					groupKeys = append(groupKeys, p.GroupKey)
+				}
+				collapsed = append(collapsed, p)
+			}
+			ps = collapsed
+			if len(groupKeys) > 0 {
+				if groups, gerr := readBotUpdateGroupsByKey(r.Context(), v.pool, groupKeys); gerr == nil {
+					for i := range ps {
+						if ps[i].Pending && ps[i].Operation == "bot_update" {
+							if g := groups[ps[i].GroupKey]; g != nil {
+								ps[i].GroupMembers = g.Members
+								ps[i].GroupCount = len(g.Members)
+								ps[i].OwnerOnly = g.OwnerOnly
+							}
+						}
+					}
+				}
+			}
 			ids := make([]string, len(ps))
 			for i := range ps {
 				ids[i] = ps[i].ID

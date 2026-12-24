@@ -1,6 +1,6 @@
 (() => {
   // internal/web/ts/lib/navbadges.ts
-  var PROPOSALS_QUERY = "SELECT count(*) FROM workflow_proposal_status WHERE effective_status='pending'";
+  var PROPOSALS_QUERY = "SELECT count(*) FROM needs_you WHERE kind = 'proposal'";
   var BOTS_UNREAD_QUERY = "SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0";
   var NEEDS_YOU_QUERY = "SELECT count(*) FROM needs_you WHERE NOT older";
   var AGAIN_MS = [500, 1000, 2000];
