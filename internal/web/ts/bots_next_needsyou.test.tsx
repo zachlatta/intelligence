@@ -66,6 +66,7 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
   let root: Root;
   let container: HTMLElement;
   let isClipped: (text: string) => boolean;
+  let ownHeights: [string, PropertyDescriptor | undefined][];
   const realES = globalThis.EventSource;
   const realRO = globalThis.ResizeObserver;
   const memory = (): KeyValue => ({ read: () => null, write: () => {}, keys: () => [] });
@@ -81,6 +82,7 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     // Simulate real browser layout metrics: a detached element reports 0x0, while a live
     // [data-ask] span reports scrollHeight > clientHeight when clipped to two lines.
     const proto = dom.window.HTMLElement.prototype as unknown as Record<string, unknown>;
+    ownHeights = ["scrollHeight", "clientHeight"].map((name) => [name, Object.getOwnPropertyDescriptor(proto, name)]);
     Object.defineProperty(proto, "scrollHeight", {
       configurable: true,
       get(this: HTMLElement) {
@@ -116,7 +118,11 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     globalThis.EventSource = realES;
     globalThis.ResizeObserver = realRO;
     // every page of a run has the same HTMLElement: left there, these would lay out the test files after this one
-    for (const name of ["scrollHeight", "clientHeight"]) Reflect.deleteProperty(dom.window.HTMLElement.prototype, name);
+    const proto = dom.window.HTMLElement.prototype;
+    for (const [name, own] of ownHeights) {
+      if (own) Object.defineProperty(proto, name, own);
+      else Reflect.deleteProperty(proto, name);
+    }
     await dom.cleanup();
   });
 
@@ -220,4 +226,13 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     expect(container.querySelector('[data-need-id="rot-1"] button[data-look]')).not.toBeNull();
     expect(container.querySelector('[data-need-id="rot-1"] button[data-approve]')).toBeNull();
   });
+});
+
+test("the page after a Needs you test has happy-dom's own heights again", async () => {
+  const dom = installDom({ html: "<main></main>" });
+  const el = document.createElement("span");
+  el.setAttribute("data-ask", "");
+  document.body.append(el);
+  expect([el.scrollHeight, el.clientHeight]).toEqual([0, 0]);
+  await dom.cleanup();
 });
