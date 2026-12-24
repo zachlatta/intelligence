@@ -412,7 +412,7 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 				FROM agent_approval_token_uses u WHERE u.run_id = r.id AND u.action = 'launch' AND u.allowed
 				UNION ALL
 				SELECT k.turn_id FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
-					CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) k
+					CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
 				WHERE p.started_run_id = r.id) s
 			JOIN bot_turns t ON t.id = s.id WHERE t.asked_message_id IS NOT NULL LIMIT 1) t
 		JOIN bots b ON b.id = t.bot_id AND b.owner_main AND b.deleted_at IS NULL

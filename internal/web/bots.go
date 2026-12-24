@@ -694,7 +694,7 @@ func (a *app) botTurnAdvise(acct accounts.Account, host string) http.HandlerFunc
 
 // botTurnDelegate: POST /api/bot-turns/{id}/delegate {"to", "text", "asGoal"?, "title"?, "criteria"?, "maxRounds"?, "noAnswer"?, "urgent"?}:
 // 201 the delegated message (or {"message", "goal"} when asGoal is true).
-// Primary bot only, depth-1 guarded and rate-limited.
+// Primary bot only and rate-limited; what another bot asked is not handed on (bot.mayHandOnTx).
 func (a *app) botTurnDelegate(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

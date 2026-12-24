@@ -150,3 +150,22 @@ func TestRunIsWokenByAPostThatClosed(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// The end of a run comes back to the bot whose post named its proposal, though that was filed without the bot's name.
+func TestTheEndOfARunComesBackToTheBotWhosePostNamedIt(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.onBot("helper", "Helper")
+	id, run, _, _ := f.seedPendingTargets(f.ann)
+	turn := f.post1("helper", owner, NewMessage{Text: "Update the docs", ThreadID: b.BackgroundThreadID}).TurnID
+	f.pass()
+	f.run(turn, "agent-bg")
+	f.notify(turn, Notice{Title: "May I start?", Body: "It is ready.", Reason: ReasonDecision, Request: id})
+	f.says(turn, "Asked.")
+	f.exec(`UPDATE workflow_proposals SET status = 'applied', decided_at = now(), started_run_id = $2 WHERE id = $1`, id, run)
+	f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, run, f.clock.Now())
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM bot_run_outcomes WHERE run_id = $1`, run); n != 1 {
+		t.Errorf("the bot heard of the run's end %d times, want once", n)
+	}
+}
