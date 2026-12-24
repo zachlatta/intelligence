@@ -1144,6 +1144,7 @@ def tabs(browser):
     check(b.box.input_value() == "A draft in tab B", f"tab B's draft became {b.box.input_value()!r}")
 
     # what one tab is still sending is not another's failure
+    b.page.close()  # HTTP/1.1, as here, has six connections for a browser's tabs: two streams each, and what a third loads
     control("posts", slow=2500)
     a.box.fill("")
     a.send("Slowly from tab A")
@@ -1158,7 +1159,6 @@ def tabs(browser):
 
     # once its tab is closed, an unsent message waits for the next one opened
     a.page.close()
-    c.page.close()  # HTTP/1.1, as here, has six connections for a browser's tabs: two streams each
     d = second(f"{ROOT}/chief")
     failed = d.row("Failed in tab A")
     expect(failed.locator("[data-out=failed]")).to_be_visible()
