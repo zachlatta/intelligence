@@ -20,6 +20,7 @@ ALTER TABLE secret_policy_events ADD COLUMN caller jsonb;
 ALTER TABLE bot_file_revisions ADD COLUMN caller jsonb;
 ALTER TABLE bot_owner_rule_revisions ADD COLUMN caller jsonb;
 ALTER TABLE bot_goal_events ADD COLUMN caller jsonb;
+ALTER TABLE devbox_spend_limit_changes ADD COLUMN caller jsonb;
 
 -- The one trail the view reads that had no index to read an account's newest events by.
 CREATE INDEX workflow_run_events_account ON workflow_run_events (account_id, at DESC);
@@ -428,6 +429,31 @@ SELECT
     NULL::uuid AS session_id,
     ''::text AS device,
     ''::text AS client_addr
-FROM gateway_budget_events e;
+FROM gateway_budget_events e
+
+UNION ALL
+
+SELECT
+    'devbox_spend_limit_changes'::text AS source,
+    'devbox_spend_limit_changes:' || c.id::text AS event_id,
+    c.changed_at AS created_at,
+    c.account_id,
+    coalesce(c.caller->>'kind', 'browser') AS actor_kind,
+    coalesce(nullif(c.caller->>'id', ''), c.changed_by) AS actor_id,
+    CASE WHEN c.new_usd IS NULL THEN 'spending_limit.clear' ELSE 'spending_limit.update' END AS action,
+    'spending_limit'::text AS object_type,
+    'devbox_' || c.limit_name AS object_id,
+    'done'::text AS result,
+    jsonb_build_object(
+        'limit', c.limit_name,
+        'before', jsonb_build_object('usd', c.old_usd, 'in_force_usd', coalesce(c.old_usd, c.server_usd)),
+        'after', jsonb_build_object('usd', c.new_usd, 'in_force_usd', coalesce(c.new_usd, c.server_usd)),
+        'server_usd', c.server_usd
+    ) AS summary,
+    '{}'::jsonb AS deleted_counts,
+    (c.caller->>'session_id')::uuid AS session_id,
+    coalesce(c.caller->>'device', '') AS device,
+    coalesce(c.caller->>'client_addr', '') AS client_addr
+FROM devbox_spend_limit_changes c;
 
 COMMENT ON VIEW audit_log IS 'Changes and refused attempts in the account (README says which refusals are left out): audit_events and the other event tables (source names each), in one shape; an account reads only its own. actor_kind is that of audit_events, or unknown for an act older than its table''s caller column';

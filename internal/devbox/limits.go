@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -154,8 +155,8 @@ func (r *Reconciler) SaveSpendLimit(ctx context.Context, accountID int64, by str
 			accountID, l.SavedMonthlyUSD, l.SavedBoxUSD, now, by); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_changes (account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)`, accountID, string(name), old, usd, server, by, now); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO devbox_spend_limit_changes (account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at, caller)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, accountID, string(name), old, usd, server, by, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))

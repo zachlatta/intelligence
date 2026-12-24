@@ -1300,3 +1300,156 @@ func TestRevokingASessionIsTheAccountsOwn(t *testing.T) {
 		t.Errorf("%d sessions left and %d refusals recorded, want bob's 1 and 3", left, refused)
 	}
 }
+
+// TestAuditDevboxSpendLimits proves that devbox spend limit changes reuse
+// devbox_spend_limit_changes in audit_log with who, when, browser session, device, client IP,
+// before/after amounts, plain-English rendering on /audit, account isolation, and refusal auditing.
+func TestAuditDevboxSpendLimits(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	rec := &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, MonthlyBudgetUSD: 75, BoxSpendCapUSD: 5}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.DevboxReconciler = rec
+		c.DevboxDetector = &devbox.Detector{DB: d.Owner, Reconciler: rec}
+	})
+	ctx := t.Context()
+
+	headers := map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"X-Forwarded-For": "203.0.113.77",
+	}
+	up := call(t, anon(h), http.MethodPost, "/api/accounts", `{"username":"alice","password":"correct-horse-battery-staple"}`, headers)
+	if up.Code != http.StatusCreated {
+		t.Fatalf("sign up: %d %s", up.Code, up.Body)
+	}
+	var aliceAcct struct{ ID int64 }
+	if err := json.Unmarshal(up.Body.Bytes(), &aliceAcct); err != nil {
+		t.Fatal(err)
+	}
+	aliceCookies := up.Result().Cookies()
+
+	var wantSessionID string
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM sessions WHERE account_id = $1`, aliceAcct.ID).Scan(&wantSessionID); err != nil {
+		t.Fatalf("lookup session id: %v", err)
+	}
+
+	// Set monthly limit to $25, set per-box limit to $2.50, then clear monthly limit back to server's $75.
+	for _, tc := range []struct {
+		path, body string
+		want       int
+	}{
+		{"/api/devbox/spend-limits/monthly", `{"usd":25}`, http.StatusOK},
+		{"/api/devbox/spend-limits/box", `{"usd":2.5}`, http.StatusOK},
+		{"/api/devbox/spend-limits/monthly", `{"usd":null}`, http.StatusOK},
+		// Unconfirmed large raise: 409 refused, recorded on Alice's audit log.
+		{"/api/devbox/spend-limits/monthly", `{"usd":1000}`, http.StatusConflict},
+	} {
+		r := call(t, anon(h), http.MethodPut, tc.path, tc.body, headers, aliceCookies...)
+		if r.Code != tc.want {
+			t.Fatalf("PUT %s %s = %d %s, want %d", tc.path, tc.body, r.Code, r.Body, tc.want)
+		}
+	}
+
+	// A token/Authorization attempt refused by browserWrite is recorded as a refusal.
+	authHeaders := map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"Authorization":   "Bearer some-token",
+		"X-Forwarded-For": "198.51.100.88",
+	}
+	if r := call(t, anon(h), http.MethodPut, "/api/devbox/spend-limits/monthly", `{"usd":50}`, authHeaders); r.Code != http.StatusForbidden {
+		t.Fatalf("Authorization PUT spend-limit = %d %s, want 403", r.Code, r.Body)
+	}
+	var authRefused int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events
+		WHERE action = 'request.refused' AND object_type = 'route' AND object_id = 'PUT /api/devbox/spend-limits/monthly'
+			AND result = 'refused' AND client_addr = '198.51.100.88'`).Scan(&authRefused); err != nil || authRefused != 1 {
+		t.Fatalf("browserWrite auth refusal rows = %d (%v), want 1", authRefused, err)
+	}
+
+	// Insert a legacy row without caller (as written by an older server) to verify fallback.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_spend_limit_changes
+		(account_id, limit_name, old_usd, new_usd, server_usd, changed_by, changed_at)
+		VALUES ($1, 'box', 2.5, 4.0, 5.0, 'alice', now() - interval '1 hour')`, aliceAcct.ID); err != nil {
+		t.Fatalf("insert legacy spend limit change: %v", err)
+	}
+
+	// Verify spend-limit changes are reused from devbox_spend_limit_changes (not duplicated into audit_events).
+	var duplicated int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE object_id IN ('devbox_monthly', 'devbox_box')`).Scan(&duplicated); err != nil || duplicated != 0 {
+		t.Fatalf("spend limits duplicated into audit_events: %d (%v)", duplicated, err)
+	}
+
+	// Query audit_log via /api/sql as Alice.
+	sqlRec := call(t, anon(h), http.MethodPost, "/api/sql", q(`
+		SELECT source, actor_kind, actor_id, action, object_type, object_id, result,
+		       coalesce(session_id::text, ''), device, client_addr, summary::text
+		FROM audit_log
+		WHERE source = 'devbox_spend_limit_changes'
+		   OR (action = 'request.refused' AND object_id = 'PUT /api/devbox/spend-limits/monthly')
+		ORDER BY created_at ASC, event_id ASC`), headers, aliceCookies...)
+	if sqlRec.Code != http.StatusOK {
+		t.Fatalf("SQL audit_log: %d %s", sqlRec.Code, sqlRec.Body)
+	}
+	var res sqlResult
+	if err := json.Unmarshal(sqlRec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rows) != 5 {
+		t.Fatalf("got %d rows, want 5: %v", len(res.Rows), res.Rows)
+	}
+	// Row 0: legacy row without caller -> falls back to browser / alice.
+	if res.Rows[0][0] != "devbox_spend_limit_changes" || res.Rows[0][1] != "browser" || res.Rows[0][2] != "alice" || res.Rows[0][5] != "devbox_box" || res.Rows[0][7] != "" {
+		t.Errorf("legacy row = %v", res.Rows[0])
+	}
+	// Rows 1..3: monthly $25, box $2.50, monthly cleared.
+	for i, want := range []struct {
+		action, objID, summarySub string
+	}{
+		{"spending_limit.update", "devbox_monthly", `"in_force_usd":25`},
+		{"spending_limit.update", "devbox_box", `"in_force_usd":2.5`},
+		{"spending_limit.clear", "devbox_monthly", `"usd":null`},
+	} {
+		row := res.Rows[i+1]
+		if row[0] != "devbox_spend_limit_changes" || row[1] != "browser" || row[2] != "alice" || row[3] != want.action ||
+			row[4] != "spending_limit" || row[5] != want.objID || row[6] != "done" ||
+			row[7] != wantSessionID || row[8] != "Chrome on Mac" || row[9] != "203.0.113.77" {
+			t.Errorf("row %d = %v", i+1, row)
+		}
+		summaryText := strings.ReplaceAll(fmt.Sprint(row[10]), " ", "")
+		if !strings.Contains(summaryText, want.summarySub) {
+			t.Errorf("row %d summary = %s, want %s", i+1, summaryText, want.summarySub)
+		}
+	}
+	// Row 4: unconfirmed large raise refusal recorded for Alice.
+	if res.Rows[4][0] != "audit_events" || res.Rows[4][1] != "browser" || res.Rows[4][2] != "alice" || res.Rows[4][6] != "refused" || res.Rows[4][7] != wantSessionID {
+		t.Errorf("refusal row = %v", res.Rows[4])
+	}
+
+	// Verify /audit renders all spend-limit changes in plain English.
+	pageRec := call(t, anon(h), http.MethodGet, "/audit", "", nil, aliceCookies...)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET /audit = %d %s", pageRec.Code, pageRec.Body)
+	}
+	pageText := strings.Join(strings.Fields(pageRec.Body.String()), " ")
+	for _, want := range []string{
+		"changed the monthly devbox spend limit from $75.00 to $25.00",
+		"changed the per-devbox spend limit from $5.00 to $2.50",
+		"reset the monthly devbox spend limit from $25.00 to the server&#39;s value ($75.00)",
+	} {
+		if !strings.Contains(pageText, want) {
+			t.Errorf("/audit lacks %q", want)
+		}
+	}
+
+	// Another account sees none of Alice's spend-limit changes in audit_log.
+	bobUp := call(t, anon(h), http.MethodPost, "/api/accounts", `{"username":"bob","password":"correct-horse-battery-staple"}`, headers)
+	if bobUp.Code != http.StatusCreated {
+		t.Fatalf("bob sign up: %d %s", bobUp.Code, bobUp.Body)
+	}
+	bobSQL := call(t, anon(h), http.MethodPost, "/api/sql", q(`SELECT count(*) FROM audit_log WHERE source = 'devbox_spend_limit_changes'`), headers, bobUp.Result().Cookies()...)
+	if bobSQL.Code != http.StatusOK || !strings.Contains(bobSQL.Body.String(), "[[0]]") {
+		t.Fatalf("bob saw Alice's spend limit changes: %d %s", bobSQL.Code, bobSQL.Body)
+	}
+}

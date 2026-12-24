@@ -470,6 +470,11 @@ func (a *auditRow) say(names auditNames, me string) {
 	if kind, ok := a.Summary["kind"].(string); ok && a.Action == "host.command" {
 		a.Did += " (" + strings.ReplaceAll(kind, "_", " ") + ")"
 	}
+	if a.Result == audit.ResultDone && (a.Action == "spending_limit.update" || a.Action == "spending_limit.clear") {
+		if text := spendLimitAuditDid(a.Action, a.Summary); text != "" {
+			a.Did = text
+		}
+	}
 	if a.Device != "" {
 		a.From = " from " + a.Device
 	}
@@ -499,6 +504,47 @@ func (a *auditRow) say(names auditNames, me string) {
 	if a.ObjectID != "" {
 		a.ObjectURL = auditFilter{Object: a.ObjectID}.url("")
 	}
+}
+
+// spendLimitAuditDid describes a devbox_spend_limit_changes row in plain words, naming which limit
+// and its dollar amounts before and after. It returns "" for quote-default rows, which use auditWords.
+func spendLimitAuditDid(action string, summary map[string]any) string {
+	var label string
+	switch summary["limit"] {
+	case "monthly":
+		label = "monthly devbox spend limit"
+	case "box":
+		label = "per-devbox spend limit"
+	default:
+		return ""
+	}
+	inForce := func(key string) (float64, bool) {
+		m, ok := summary[key].(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		v, ok := m["in_force_usd"].(float64)
+		return v, ok
+	}
+	before, hasBefore := inForce("before")
+	after, hasAfter := inForce("after")
+	if action == "spending_limit.clear" {
+		server, hasServer := summary["server_usd"].(float64)
+		if hasBefore && hasServer {
+			return fmt.Sprintf("reset the %s from $%.2f to the server's value ($%.2f)", label, before, server)
+		}
+		if hasServer {
+			return fmt.Sprintf("reset the %s to the server's value ($%.2f)", label, server)
+		}
+		return "reset the " + label + " to the server's value"
+	}
+	if hasBefore && hasAfter {
+		return fmt.Sprintf("changed the %s from $%.2f to $%.2f", label, before, after)
+	}
+	if hasAfter {
+		return fmt.Sprintf("changed the %s to $%.2f", label, after)
+	}
+	return "changed the " + label
 }
 
 // groupDigits is n with thousands separators ("1,250").

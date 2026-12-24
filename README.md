@@ -229,8 +229,8 @@ The hierarchy is hosts > workspaces > agents:
   (`internal/web/audit_coverage_test.go`): its trail, or why it needs none. The `security_invoker`
   view `audit_log` unions `audit_events` with `workflow_run_events`,
   `workflow_proposal_events`, `agent_approval_token_uses`, `secret_events`, `secret_policy_events`,
-  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`, and
-  `gateway_budget_events`, which are not copied: those a request writes keep who made it in `caller`
+  `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`,
+  `gateway_budget_events`, and `devbox_spend_limit_changes`, which are not copied: those a request writes keep who made it in `caller`
   (some rows from before that column have `actor_kind` `unknown`). Browse it on `/audit` (linked from
   **Account**), or query `audit_log` with `intelligence sql`:
 

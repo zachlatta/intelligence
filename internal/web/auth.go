@@ -200,7 +200,11 @@ func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 // DELETE), and refuses any other. JSON is required because another site cannot send it without
 // the server's leave.
 func (a *app) write(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
-	return a.recordRefused(func(w http.ResponseWriter, r *http.Request) {
+	return a.recordRefused(a.writeBody(h))
+}
+
+func (a *app) writeBody(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
@@ -213,7 +217,7 @@ func (a *app) write(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		h(v)(w, r)
-	})
+	}
 }
 
 // browserWrite is write for what only the account's owner may change, never a bot, a token or a host
@@ -221,8 +225,8 @@ func (a *app) write(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 // request with an Authorization header, whatever cookie is beside it, and one that does not say
 // it is same-origin, which write lets through.
 func (a *app) browserWrite(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
-	next := a.write(h)
-	return func(w http.ResponseWriter, r *http.Request) {
+	next := a.writeBody(h)
+	return a.recordRefused(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			http.Error(w, "only the account's owner can change this, signed in in a browser: a token or key cannot", http.StatusForbidden)
 			return
@@ -233,7 +237,7 @@ func (a *app) browserWrite(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		next(w, r)
-	}
+	})
 }
 
 func (a *app) signedIn(w http.ResponseWriter, r *http.Request) (viewer, bool) {

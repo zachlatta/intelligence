@@ -22,7 +22,8 @@ type auditRouteSpec struct {
 
 // auditTrails are the tables the audit_log view reads.
 var auditTrails = []string{"audit_events", "workflow_run_events", "workflow_proposal_events", "agent_approval_token_uses", "secret_events",
-	"secret_policy_events", "bot_file_revisions", "bot_owner_rule_revisions", "bot_goal_events", "devbox_instance_events", "gateway_budget_events"}
+	"secret_policy_events", "bot_file_revisions", "bot_owner_rule_revisions", "bot_goal_events", "devbox_instance_events", "gateway_budget_events",
+	"devbox_spend_limit_changes"}
 
 // routeAuditPolicy accounts for every changing HTTP route (POST, PUT, PATCH, DELETE, and /mcp)
 // registered in internal/web/*.go. Trail is where a request that changes something is recorded; a route
@@ -220,6 +221,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/devbox/proposals/{id}/approve":                   {Trail: "audit_events"},
 	"POST /api/devbox/proposals/{id}/deny":                      {Trail: "audit_events"},
 	"POST /api/devbox/quote-defaults":                           {Trail: "audit_events"},
+	"PUT /api/devbox/spend-limits/{limit}":                      {Trail: "devbox_spend_limit_changes"},
 	"POST /api/devbox/allowed-work":                             {Trail: "audit_events"},
 	"DELETE /api/devbox/allowed-work/{workflow}/{owner}/{name}": {Trail: "audit_events"},
 	"POST /api/devboxes/{id}/repos":                             {Trail: "audit_events"},
