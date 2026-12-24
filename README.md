@@ -6297,7 +6297,10 @@ it with **Only you and the bot in the main chat** in the bot's settings, `PUT /a
   with what a turn hands on: a message to another bot, a goal, a one-time routine, a workflow run. The
   turn that hears the outcome is told what they asked (`bot_turns.reports`), and its answer is posted as
   `asked` unless it posted one itself or kept quiet. That post's title is the answer's own first sentence
-  (`answerPost`), and beside it is what they asked, or, when that was an answer to a post or a word or three right after
+  (`answerPost`), shortened at a word boundary to 100 characters with `"…"` for lists and notices when longer;
+  in the chat the entire first sentence stands uncut on one bold line followed by the rest, and where title
+  and body appear together (Needs you, notices) the full body is shown once rather than repeating the shortened
+  title. Beside the post is what they asked, or, when that was an answer to a post or a word or three right after
   one, that post's title. For each run the bot started for them, Intelligence
   says once in the background that it ended (`bot_run_outcomes`).
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that

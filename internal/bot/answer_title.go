@@ -36,8 +36,10 @@ var (
 var abbreviations = []string{"mr.", "mrs.", "ms.", "dr.", "st.", "no.", "nr.", "vs.", "e.g.", "i.e.", "approx.", "ca.", "cf.", "a.m.", "p.m."}
 
 // answerPost is the post that a turn's final answer makes: its title, the answer's own first sentence as plain
-// text (or what it has in bold, when it starts with that); the body, which is the rest; and the whole as it stands
-// in the chat, with that sentence in bold. An answer that starts with no sentence (a list, a table) stands as it is.
+// text (shortened to maxAnswerTitle runes with "…" for lists and notices when longer); the body, which is
+// the rest when the first sentence fits or the whole answer (uncut first sentence plus rest) when the title
+// was shortened; and the whole as it stands in the chat, with the entire first sentence uncut on one bold
+// line followed by the rest. An answer that starts with no sentence (a list, a table) stands as it is.
 func answerPost(answer string) (title, body, text string) {
 	answer = strings.TrimSpace(answer)
 	head, rest, ok := answerHead(answer)
@@ -53,37 +55,44 @@ func answerPost(answer string) (title, body, text string) {
 		}
 		return clipText(title, maxAnswerTitle), answer, answer
 	}
+	restBody := strings.TrimLeft(rest, "\n")
+	text = "**" + head + "**"
+	if restBody != "" {
+		text += "\n\n" + restBody
+	}
 	if utf8.RuneCountInString(title) > maxAnswerTitle {
-		at := 0 // as many whole words as fit, with no link or code cut in two; the body goes on from there
-		for i, r := range head {
-			if r != ' ' || !closed(head[:i]) {
-				continue
-			}
-			if utf8.RuneCountInString(plainWords(head[:i])) >= maxAnswerTitle {
-				break
-			}
+		title = clipTitleWords(title, maxAnswerTitle)
+		body = head
+		if restBody != "" {
+			body += "\n\n" + restBody
+		}
+		return title, body, text
+	}
+	return title, restBody, text
+}
+
+// clipTitleWords shortens plain-text s to at most limit runes, preferring a whole-word boundary
+// before appending "…" and falling back to clipText when the first word alone exceeds limit.
+func clipTitleWords(s string, limit int) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	at := 0
+	runes := 0
+	for i, r := range s {
+		if r == ' ' && runes < limit {
 			at = i
 		}
-		if at == 0 {
-			return clipText(title, maxAnswerTitle), answer, answer
+		runes++
+		if runes >= limit {
+			break
 		}
-		join := ""
-		if rest != "" {
-			join = "\n\n"
-			if !strings.HasPrefix(rest, "\n") {
-				join = " "
-			}
-		}
-		rest = "…" + strings.TrimSpace(head[at:]) + join + strings.TrimLeft(rest, "\n")
-		head = head[:at] + "…"
-		title = plainWords(head)
 	}
-	body = strings.TrimLeft(rest, "\n")
-	text = "**" + head + "**"
-	if body != "" {
-		text += "\n\n" + body
+	if at > 0 {
+		return strings.TrimRight(s[:at], " ") + "…"
 	}
-	return title, body, text
+	return clipText(s, limit)
 }
 
 // answerHead splits an answer after its first sentence, without its bold marks. The rest starts with a newline
@@ -103,7 +112,7 @@ func answerHead(answer string) (head, rest string, ok bool) {
 		stop := len(tail) - len(strings.TrimLeft(tail, ".?!…"))
 		next := strings.TrimLeft(tail[stop:], " \t")
 		whole := next == "" || (stop > 0 || strings.ContainsRune(".?!…", lastRune(inner))) && next != tail[stop:]
-		if s := strings.TrimSpace(inner) + tail[:stop]; whole && utf8.RuneCountInString(plainWords(s)) <= maxAnswerTitle {
+		if s := strings.TrimSpace(inner) + tail[:stop]; whole && (utf8.RuneCountInString(plainWords(s)) <= maxAnswerTitle || sentenceEnd(s) == len(s)) {
 			return s, next + after, true
 		}
 		answer = inner + tail + after

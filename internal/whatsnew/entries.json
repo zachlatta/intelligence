@@ -1,5 +1,13 @@
 [
   {
+    "id": "owner-answers-start-and-read-whole",
+    "released": "2026-12-24",
+    "title": "Your answers to a bot's posts start right away and read whole in chat",
+    "summary": "When a bot can run more than one turn at once and background work is busy, your own answer to a post now uses the last free place right away (while a bot's urgent message still waits and the main chat keeps its own place). Posts made from a bot's answer now also keep the entire first sentence uncut on one bold line in the chat, with lists, Needs you, and notices shortening the title without repeating its start.",
+    "media": "owner-answers-start-and-read-whole.png",
+    "mediaAlt": "Harbor's chat and Needs you list on Bots (/bots) on a local instance with throwaway data: two posts with long first sentences each show their whole first sentence uncut in bold above the body, and the Needs you row on the left shows the question without repeating the shortened title."
+  },
+  {
     "id": "final-text-always-reaches-chat",
     "released": "2026-12-24",
     "title": "A bot's final answer always reaches its chat, even after an early reply",

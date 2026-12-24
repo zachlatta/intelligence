@@ -302,13 +302,29 @@ func needsYouText(kind, title, detail string) string {
 	case "run", "permission", "decision":
 		detail = askFormRe.ReplaceAllString(detail, "$1")
 		if detail = needsYouPlain(detail); detail != "" {
-			if last, _ := utf8.DecodeLastRuneInString(title); !strings.ContainsRune("?.!:…", last) {
-				title += ":"
-			}
-			return title + " " + detail
+			return joinTitleDetail(title, detail)
 		}
 	}
 	return title
+}
+
+// joinTitleDetail puts a row's title and detail on one line. When title was shortened with "…"
+// and detail already begins with that sentence, detail alone is shown so the reader gets the whole
+// sentence without reading its start twice.
+func joinTitleDetail(title, detail string) string {
+	if title == "" {
+		return detail
+	}
+	if detail == "" {
+		return title
+	}
+	if prefix, cut := strings.CutSuffix(title, "…"); cut && prefix != "" && strings.HasPrefix(detail, prefix) {
+		return detail
+	}
+	if last, _ := utf8.DecodeLastRuneInString(title); !strings.ContainsRune("?.!:…", last) {
+		title += ":"
+	}
+	return title + " " + detail
 }
 
 // needsYouPost is a bot's post about a request in one line, without the link to it: the row opens that.
@@ -316,10 +332,7 @@ func needsYouPost(title, body string) string {
 	title = needsYouPlain(title)
 	body = lastRequestLinkRe.ReplaceAllString(body, "$1")
 	body = plainLine(requestURLRe.ReplaceAllString(body, "$1"), needsYouPostRunes)
-	if last, _ := utf8.DecodeLastRuneInString(title); title != "" && body != "" && !strings.ContainsRune("?.!:…", last) {
-		title += ":"
-	}
-	return strings.TrimSpace(title + " " + body)
+	return strings.TrimSpace(joinTitleDetail(title, body))
 }
 
 // lastRequestLinkRe is a link to a request that stands by itself at the end of a post, after a whole
