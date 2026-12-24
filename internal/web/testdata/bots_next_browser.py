@@ -1968,7 +1968,9 @@ def reply(browser):
         if phone:
             for left in [0, 200]:
                 pre.evaluate(f"p => {{ p.scrollLeft = {left}; }}")
-                a, b, box = copy.bounding_box(), pre.locator("code").bounding_box(), pre.bounding_box()
+                # all three at one moment: the chat may still be scrolling to its end
+                a, b, box = pre.evaluate("""p => [p.querySelector('.code-copy'), p.querySelector('code'), p].map(e => {
+                    const { x, y, width, height } = e.getBoundingClientRect(); return { x, y, width, height }; })""")
                 check(a["y"] + a["height"] <= b["y"] + .5, f"Copy ({a}) covers the code ({b})")
                 check(a["height"] >= 43.5 and a["width"] >= 43.5, f"Copy is {a['width']}x{a['height']}")
                 check(a["x"] >= box["x"] - .5 and a["x"] + a["width"] <= box["x"] + box["width"] + .5, f"Copy ({a}) is not in view in {box}")
