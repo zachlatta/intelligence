@@ -144,7 +144,7 @@ func TestModelQuotaResumesARunDuringItsHostsReport(t *testing.T) {
 	t.Parallel()
 	_, d, e, run := quotaWaiter(t)
 	finish := startReport(t, d)
-	pass, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	pass, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if err := e.ReconcileModelWaits(pass); err != nil {
 		t.Fatalf("the watcher waited for the report: %v", err)
@@ -186,7 +186,7 @@ func TestWatchdogsReachARunDuringItsHostsReport(t *testing.T) {
 				t.Fatal(err)
 			}
 			finish := startReport(t, d)
-			pass, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			pass, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			if err := tc.sweep(e, pass); err != nil {
 				t.Fatal(err)

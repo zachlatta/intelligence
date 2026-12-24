@@ -603,6 +603,7 @@ def scrolling(browser):
 
     # sending goes to the end from anywhere
     app.page.mouse.wheel(0, -900)
+    app.page.wait_for_timeout(200)
     eventually(lambda: app.scroller(left) > 100, "scrolled up again")
     app.send("From up here")
     eventually(lambda: app.scroller(left) <= 1, "a sent message is in view")

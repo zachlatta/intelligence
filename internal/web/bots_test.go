@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
 )
@@ -259,7 +260,8 @@ func TestBotRoutineTooLateAfterAPI(t *testing.T) {
 	rec := call(t, h, http.MethodPost, routines, `{"name":"a","instructions":"x","at":"2036-01-02T09:00:00-05:00","tooLateAfter":"2036-01-02T10:00:00-05:00"}`, sameOriginFetch)
 	var r bot.Routine
 	decodeBotBody(t, rec.Body.Bytes(), &r)
-	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"tooLateAfter":"2036-01-02T15:00:00Z"`) {
+	// the same moment, in whatever zone the server writes it
+	if want := time.Date(2036, 1, 2, 15, 0, 0, 0, time.UTC); rec.Code != http.StatusCreated || r.TooLateAfter == nil || !r.TooLateAfter.Equal(want) {
 		t.Fatalf("create = %d %s", rec.Code, rec.Body)
 	}
 	if code, res := sqlPost(t, h, q(`SELECT too_late_after = '2036-01-02T15:00:00Z' FROM bot_routines`)); code != http.StatusOK || res.Rows[0][0] != true {
