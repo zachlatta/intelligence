@@ -605,8 +605,9 @@ func botEnvFingerprint(env map[string]string) string {
 
 // continueBotAgent steers the turn into the bot's warm agent when it is still the bot's (in its
 // directory, on the same provider, model and launch environment, not errored), reloading it first
-// if idle-closed or archived. It returns why it fell back when ok is false and err is nil, and
-// errors only when the agent may have got the turn: a new agent would then run it a second time.
+// if idle-closed, archived or holding an Antigravity token from before a lease rotation. It returns
+// why it fell back when ok is false and err is nil, and errors only when the agent may have got the
+// turn: a new agent would then run it a second time.
 func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, envHash string) (CommandResult, string, bool, error) {
 	unlock, err := w.lockAgent(ctx, a.ReuseAgentID)
 	if err != nil {
@@ -633,14 +634,8 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	case ag.Labels[botEnvHashLabel] != envHash:
 		return CommandResult{}, "env_changed", false, nil
 	}
-	needRefresh := ag.Status == "closed" || !ag.ArchivedAt.IsZero()
-	if !needRefresh && ag.Provider == "antigravity" && ag.Status == "idle" {
-		w.ensureAntigravitySeeded()
-		w.mu.Lock()
-		needRefresh = w.agyLeaseGen > 0 && w.agyAgentGen[ag.ID] < w.agyLeaseGen
-		w.mu.Unlock()
-	}
-	if needRefresh {
+	if ag.Status == "closed" || !ag.ArchivedAt.IsZero() ||
+		(ag.Provider == "antigravity" && ag.Status == "idle" && w.antigravityAgentStale(ag.ID)) {
 		gen := w.antigravityLeaseGen()
 		if err := c.RefreshAgent(ctx, ag.ID); err != nil {
 			return CommandResult{}, "refresh_failed", false, nil

@@ -87,17 +87,19 @@ type Watcher struct {
 	fastChanged chan struct{}
 	once        sync.Once
 
-	// queues (queue.go): each agent's, in order; when a queued one was last sent, until
+	// queued messages (queue.go): each agent's, in order; when a queued one was last sent, until
 	// word of its turn arrives; and a channel closed (and replaced) on every change to look again
 	queues   map[string][]queuedMessage
 	settling map[string]time.Time
 	wake     chan struct{}
 
-	// lazy Antigravity lease rotation tracking and per-agent delivery/reload serialization
+	// Antigravity lease rotations: whether the count is seeded from disk, the count, and the count
+	// each agent was last started or reloaded at (an agent behind it holds an old token)
 	agySeeded   bool
 	agyLeaseGen uint64
 	agyAgentGen map[string]uint64
-	agentLocks  map[string]*agentLockEntry
+
+	agentLocks map[string]*agentLockEntry // lockAgent's, one per agent in use
 
 	// pushed timelines: the daemon streams the timelines of live agents (LiveLabel) on this
 	// connection's subscription (subID, for the agents subSet names), and each push goes to
@@ -632,6 +634,7 @@ func (w *Watcher) Timeline(ctx context.Context, agentID string, after *paseo.Cur
 	return c.Timeline(ctx, agentID, after)
 }
 
+// agentLockEntry is one agent's lock; refs counts its holder and waiters, so the last one drops it.
 type agentLockEntry struct {
 	sem  chan struct{}
 	refs int
@@ -690,23 +693,14 @@ func (w *Watcher) seedAntigravityLeaseState(dir string) {
 	w.mu.Unlock()
 }
 
+// ensureAntigravitySeeded seeds from Credentials when no LeaseSync has done so.
 func (w *Watcher) ensureAntigravitySeeded() {
 	w.mu.Lock()
 	seeded := w.agySeeded
-	creds := w.Credentials
 	w.mu.Unlock()
-	if seeded || creds == nil {
-		return
+	if !seeded && w.Credentials != nil {
+		w.seedAntigravityLeaseState(w.Credentials.Path)
 	}
-	hasLease := creds.Path != "" && len(readAntigravityLeaseFiles(creds.Path)) > 0
-	w.mu.Lock()
-	if !w.agySeeded {
-		w.agySeeded = true
-		if hasLease && w.agyLeaseGen == 0 {
-			w.agyLeaseGen = 1
-		}
-	}
-	w.mu.Unlock()
 }
 
 // NoteAntigravityRotated records that an existing leased Antigravity OAuth token file on disk was
@@ -720,6 +714,8 @@ func (w *Watcher) NoteAntigravityRotated() {
 	w.mu.Unlock()
 }
 
+// antigravityLeaseGen is the current rotation count. Read it before starting or reloading an agent
+// and pass it to noteAntigravityAgentFresh after, so a rotation in between still leaves it stale.
 func (w *Watcher) antigravityLeaseGen() uint64 {
 	w.ensureAntigravitySeeded()
 	w.mu.Lock()
@@ -727,6 +723,15 @@ func (w *Watcher) antigravityLeaseGen() uint64 {
 	return w.agyLeaseGen
 }
 
+// antigravityAgentStale reports whether the lease rotated since agentID was last started or reloaded.
+func (w *Watcher) antigravityAgentStale(agentID string) bool {
+	gen := w.antigravityLeaseGen()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.agyAgentGen[agentID] < gen
+}
+
+// noteAntigravityAgentFresh records that agentID was started or reloaded at rotation count gen.
 func (w *Watcher) noteAntigravityAgentFresh(agentID string, gen uint64) {
 	if agentID == "" || gen == 0 {
 		return

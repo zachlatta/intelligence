@@ -583,7 +583,6 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		default:
 			return beforeSend("inspect_workspace", fmt.Errorf("workspace cannot be recovered (%s): %s", recovery.Reason, recovery.Message))
 		}
-		refreshed := false
 		if !ag.ArchivedAt.IsZero() {
 			gen := w.antigravityLeaseGen()
 			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
@@ -592,12 +591,8 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			if ag.Provider == "antigravity" {
 				w.noteAntigravityAgentFresh(a.AgentID, gen)
 			}
-			refreshed = true
-		}
-		if !refreshed {
-			if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
-				return beforeSend("refresh_agent", err)
-			}
+		} else if err := w.refreshLeasedAntigravityBeforeSend(ctx, c, a.AgentID); err != nil {
+			return beforeSend("refresh_agent", err)
 		}
 		if err := c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, paseo.Steer); err != nil {
 			result.FailureStage = "send_message"
@@ -1039,27 +1034,17 @@ func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID
 // before reloading and never reloads an agent while a turn is running or initializing.
 // Caller must hold lockAgent(agentID).
 func (w *Watcher) refreshLeasedAntigravityBeforeSend(ctx context.Context, c *paseo.Client, agentID string) error {
-	w.ensureAntigravitySeeded()
 	w.mu.Lock()
 	ag, live := w.agents[agentID]
-	gen := w.agyLeaseGen
-	agentGen := w.agyAgentGen[agentID]
-	hasCreds := w.Credentials != nil
 	w.mu.Unlock()
 	if !live || ag.Provider != "antigravity" {
 		return nil
 	}
-	stale := gen > 0 && agentGen < gen
-	switch ag.Status {
-	case "idle":
-		if !stale {
-			return nil
-		}
-	case "error":
-		if !hasCreds && !stale {
-			return nil
-		}
-	default:
+	stale := w.antigravityAgentStale(agentID)
+	needsReload := func(status string) bool {
+		return status == "idle" && stale || status == "error" && (stale || w.Credentials != nil)
+	}
+	if !needsReload(ag.Status) {
 		return nil
 	}
 	// Decide from the daemon's live state at this moment, never only an earlier snapshot, so a
@@ -1068,23 +1053,14 @@ func (w *Watcher) refreshLeasedAntigravityBeforeSend(ctx context.Context, c *pas
 	if err != nil || liveAg == nil || !liveAg.ArchivedAt.IsZero() || liveAg.Provider != "antigravity" {
 		return nil
 	}
-	switch liveAg.Status {
-	case "idle":
-		if !stale {
-			return nil
-		}
-	case "error":
-		if !hasCreds && !stale {
-			return nil
-		}
-	default:
+	if busy(liveAg.Status) {
 		w.mu.Lock()
-		if w.agents != nil {
-			if _, ok := w.agents[agentID]; ok {
-				w.agents[agentID] = *liveAg
-			}
+		if _, ok := w.agents[agentID]; ok {
+			w.agents[agentID] = *liveAg // so a queued message waits for this turn
 		}
 		w.mu.Unlock()
+	}
+	if !needsReload(liveAg.Status) {
 		return nil
 	}
 	refreshGen := w.antigravityLeaseGen()

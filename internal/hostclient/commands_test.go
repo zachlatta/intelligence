@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -953,18 +954,13 @@ func TestRefreshAgentCommand(t *testing.T) {
 	}
 }
 
+// reqSeq is the order in which the client sent req, from its request ID.
 func reqSeq(t *testing.T, req map[string]any) uint64 {
 	t.Helper()
 	id, _ := req["requestId"].(string)
-	if !strings.HasPrefix(id, "i") {
+	n, err := strconv.ParseUint(strings.TrimPrefix(id, "i"), 10, 64)
+	if err != nil {
 		t.Fatalf("unexpected requestId %q in %v", id, req)
-	}
-	var n uint64
-	for _, ch := range id[1:] {
-		if ch < '0' || ch > '9' {
-			t.Fatalf("non-numeric requestId %q", id)
-		}
-		n = n*10 + uint64(ch-'0')
 	}
 	return n
 }
