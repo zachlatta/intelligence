@@ -212,6 +212,11 @@ func TestAChatStartsDuringAGoalsLongRoundEndToEnd(t *testing.T) {
 		})
 	}
 	both.Wait()
+	for _, turn := range []string{msg.TurnID, round} { // its folder is read once its agent has stopped
+		agent := str(`SELECT agent_id FROM bot_turns WHERE id = $1`, turn)
+		daemon.Write(agent, paseotest.Message("assistant_message", "Done."))
+		daemon.MoveAgent(agent, "idle")
+	}
 	wait("both turns' files", func() bool {
 		return str(`SELECT count(*) FROM bot_turns WHERE id IN ($1, $2) AND status = 'succeeded' AND collected_at IS NOT NULL`, msg.TurnID, round) == "2"
 	})
@@ -304,10 +309,11 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if code, out := r.cli(r.env(first), "done"); code != 0 {
 		t.Fatalf("done: exit %d: %s", code, out)
 	}
+	write(chatter, "assistant_message", "Done.")
+	r.daemon.MoveAgent(chatter, "idle") // its folder is read once it has stopped
 	r.wait("the first chat's files", func() bool {
 		return r.str(`SELECT collected_at IS NOT NULL FROM bot_turns WHERE id = $1`, first) == "true"
 	})
-	r.daemon.MoveAgent(chatter, "idle")
 
 	// The second is answered by what the agent says last, read from its transcript.
 	write(worker, "assistant_message", "Round: checking the draft.")
@@ -334,6 +340,8 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if code, out := r.cli(r.env(round), "done"); code != 0 {
 		t.Fatalf("done: exit %d: %s", code, out)
 	}
+	write(worker, "assistant_message", "Round: done.")
+	r.daemon.MoveAgent(worker, "idle")
 	r.wait("every turn to end and its files to be back", func() bool {
 		return r.str(`SELECT count(*) FROM bot_turns WHERE status = 'succeeded' AND collected_at IS NOT NULL`) == "3"
 	})
@@ -367,7 +375,7 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if got := list(main); !slices.Equal(got, wantMain) {
 		t.Errorf("the main chat = %q, want %q", got, wantMain)
 	}
-	wantGoal := []string{"user - Plan the example launch end to end.", "bot round Round: still checking."}
+	wantGoal := []string{"user - Plan the example launch end to end.", "bot round Round: done."}
 	if got := list(r.goal.ThreadID); !slices.Equal(got, wantGoal) {
 		t.Errorf("the goal's thread = %q, want %q", got, wantGoal)
 	}

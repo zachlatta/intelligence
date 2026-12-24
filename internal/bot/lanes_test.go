@@ -60,8 +60,13 @@ func (f *engineFixture) run(id, agent string) hostclient.BotTurnStartArgs {
 // end ends the running turn id with done and reports what its agent changed in its folder.
 func (f *engineFixture) end(id string, changed map[string]string, deleted ...string) {
 	f.t.Helper()
-	if _, err := f.s.Done(f.ctx, f.ann, "host-1", id, "done"); err != nil {
+	t, err := f.s.Done(f.ctx, f.ann, "host-1", id, "done")
+	if err != nil {
 		f.t.Fatal(err)
+	}
+	if t.AgentID != "" {
+		now := f.clock.Now()
+		f.report(t.AgentID, "closed", &now)
 	}
 	f.clock.Add(2 * time.Second)
 	f.pass()
@@ -329,6 +334,8 @@ func TestMaxTurnsOneIsOneTurnInTheBotsFolder(t *testing.T) {
 	if _, err := f.s.Done(f.ctx, f.ann, "host-1", round, ""); err != nil {
 		t.Fatal(err)
 	}
+	now := f.clock.Now()
+	f.report("agent-goal", "closed", &now)
 	f.clock.Add(2 * time.Second)
 	f.pass()
 	f.pass()
@@ -824,12 +831,16 @@ func TestMaxTurnsOneDrainsABotWithTwoTurnsActive(t *testing.T) {
 			if _, err := f.s.Done(f.ctx, f.ann, "host-1", chat, ""); err != nil {
 				t.Fatal(err)
 			}
+			now := f.clock.Now()
+			f.report("agent-chat", "closed", &now)
 		}},
 		{"the chat's files back, the round active", func() { f.collect(chat, map[string]string{"notes/chat.md": "chat"}) }},
 		{"the round ended, its files not back", func() {
 			if _, err := f.s.Done(f.ctx, f.ann, "host-1", round, ""); err != nil {
 				t.Fatal(err)
 			}
+			now := f.clock.Now()
+			f.report("agent-goal", "closed", &now)
 		}},
 	}
 	for _, s := range steps {

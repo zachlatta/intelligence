@@ -164,23 +164,22 @@ func (a *app) botTurnBound(h func(accounts.Account, string) http.HandlerFunc) fu
 	}
 }
 
-// botTurnFinish is POST /api/bot-turns/{id}/finish {"answer", "error"}: the host's watcher saw
-// the container turn's agent stop. An error fails the turn; else its last message is the reply
-// unless the turn already replied or kept quiet, and the turn succeeds (bot.Store.FinishContainer).
+// botTurnFinish is POST /api/bot-turns/{id}/finish {"answer", "error", ...}: the host's watcher
+// saw the container turn's agent stop. An error fails the turn; else its last message after the
+// last `bot reply` is posted unless already posted or quiet, and the turn succeeds
+// (bot.Store.FinishContainerTurn).
 func (a *app) botTurnFinish(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Answer string `json:"answer"`
-			Error  string `json:"error"`
-		}
+		var req runner.BotTurnFinish
 		if !decodeBot(w, r, &req) {
 			return
 		}
-		t, err := a.bots.FinishContainer(r.Context(), acct.ID, host, r.PathValue("id"), req.Answer, req.Error)
+		t, err := a.bots.FinishContainerTurn(r.Context(), acct.ID, host, r.PathValue("id"), req)
 		if err != nil {
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick()
 		botJSON(w, http.StatusOK, t)
 	}
 }

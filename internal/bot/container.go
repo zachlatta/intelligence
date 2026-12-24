@@ -148,19 +148,34 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 	return err
 }
 
-// FinishContainer ends the container turn host is running once its agent finished: errText fails
-// it; else answer (the agent's last message after the turn's last `bot reply`) is posted as the
-// bot's reply unless already posted or quiet (HEARTBEAT_OK / NO_REPLY) or a reflection's, which is only
-// its summary, and the turn succeeds —
-// unless answer is a provider/API error, which fails the turn and retries it once. If the turn
-// already ended itself with `intelligence bot done`, FinishContainer still posts any trailing
-// final answer while unsettled and is an idempotent no-op once settled.
+// FinishContainer ends the container turn host is running once its agent finished.
 func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
-	errText = strings.TrimSpace(errText)
-	answer = strings.TrimSpace(answer)
-	if len(answer) > maxMessageBytes {
-		answer = strings.ToValidUTF8(answer[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+	return s.FinishContainerTurn(ctx, account, host, turnID, hostclient.BotContainerFinish{
+		Answer: answer,
+		Error:  errText,
+	})
+}
+
+// FinishContainerTurn ends the container turn host is running once its agent finished: finish.Error
+// fails it; else its final text after the turn's last `bot reply` is posted as the bot's reply
+// unless already posted or quiet (HEARTBEAT_OK / NO_REPLY) or a reflection's, which is only its
+// summary, and the turn succeeds — unless the answer is a provider/API error, which fails the turn and retries it once. When finish.HasReplyMeta
+// is true, the server matches the host's reply-call counts against the turn's recorded replies and
+// fails safe (posts nothing extra) if a recorded reply cannot be placed in the timeline. If the
+// turn already ended itself with `intelligence bot done`, FinishContainerTurn still posts any
+// trailing final answer while unsettled and is an idempotent no-op once settled.
+func (s *Store) FinishContainerTurn(ctx context.Context, account int64, host, turnID string, finish hostclient.BotContainerFinish) (Turn, error) {
+	errText := strings.TrimSpace(finish.Error)
+	rawAnswer := strings.TrimSpace(finish.Answer)
+	afterAny := strings.TrimSpace(finish.AnswerAfterAnyReply)
+	clipAnswer := func(s string) string {
+		if len(s) > maxMessageBytes {
+			return strings.ToValidUTF8(s[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+		}
+		return s
 	}
+	rawAnswer = clipAnswer(rawAnswer)
+	afterAny = clipAnswer(afterAny)
 	var providerErr bool
 	var nonProviderFail bool
 	var alreadyDone bool
@@ -202,7 +217,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			nonProviderFail = true
 			return nil
 		}
-		if msg, ok := DetectProviderError(t.Provider, answer); ok {
+		if msg, ok := DetectProviderError(t.Provider, rawAnswer); ok {
 			providerErr = true
 			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, msg, now)
 			pushes = addPending(pushes, p)
@@ -214,6 +229,23 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			}
 			nonProviderFail = true
 			return nil
+		}
+		answer := rawAnswer
+		if t.Replied && finish.HasReplyMeta {
+			postedCount, err := turnPostedReplyCountTx(ctx, tx, t.ID)
+			if err != nil {
+				return err
+			}
+			switch {
+			case finish.SucceededReplyCalls >= postedCount:
+				answer = rawAnswer
+			case finish.AnyReplyCalls >= postedCount:
+				answer = afterAny
+			default:
+				// Fail safe: a recorded reply cannot be placed in the container timeline, so never
+				// risk posting text that may have been written before that reply.
+				answer = ""
+			}
 		}
 		if !needsFinalCheck(*t) || answer == "" {
 			return nil

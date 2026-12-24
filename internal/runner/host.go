@@ -1892,13 +1892,23 @@ func (m *Manager) BotDir(turnID string) (string, error) {
 	return filepath.Join(r.dir, "work", "bot"), nil
 }
 
-// FinishBotTurn tells the server a container bot's turn's agent finished with answer (its last
-// message, "" for none), or failed (errText), with the turn's run credential: the server posts the
-// answer as the bot's reply unless the turn already replied or kept quiet, and ends the turn.
-func (m *Manager) FinishBotTurn(ctx context.Context, turnID, answer, errText string) error {
+// BotTurnFinish is the payload a container host's watcher posts to POST /api/bot-turns/{id}/finish
+// when the container agent settles or stops.
+type BotTurnFinish struct {
+	Answer              string `json:"answer,omitempty"`
+	AnswerAfterAnyReply string `json:"answerAfterAnyReply,omitempty"`
+	SucceededReplyCalls int    `json:"succeededReplyCalls,omitempty"`
+	AnyReplyCalls       int    `json:"anyReplyCalls,omitempty"`
+	HasReplyMeta        bool   `json:"hasReplyMeta,omitempty"`
+	Error               string `json:"error,omitempty"`
+}
+
+// FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
+// message after the last `bot reply`, or Error), with the turn's run credential.
+func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTurnFinish) error {
 	r := m.get(turnID)
 	if r == nil || r.st.BotID == "" {
 		return ErrNoRun
 	}
-	return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", map[string]string{"answer": answer, "error": errText}, nil)
+	return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", finish, nil)
 }

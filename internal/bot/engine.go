@@ -28,20 +28,20 @@ import (
 
 // Engine limits.
 const (
-	startTTL           = 10 * time.Minute
-	collectTTL         = 10 * time.Minute
-	gateTTL            = 5 * time.Minute
-	defaultSettle      = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
-	containerDoneGrace = 15 * time.Second // how long settleTurn waits after `bot done` for a container watcher to report trailing final text before collecting the container
-	steerGrace         = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
-	steerTTL           = 2 * time.Minute  // a steered follow-up's send_message lives this long
-	idlePoll           = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
-	defaultTimeout     = 2 * time.Hour    // a turn running longer fails
-	agentGoneGrace     = 5 * time.Minute  // a running turn whose agent is missing this long without a break ends (missingFor)
-	silentIdleGrace    = 10 * time.Minute // an idle agent that never answered this long ends its turn
-	maxSentFileBytes   = 12 << 20         // the bot files one bot_turn_start carries
-	engineBatch        = 50
-	maxHostWhys        = 3 // the hosts whose reasons a turn no host can run gives
+	startTTL         = 10 * time.Minute
+	collectTTL       = 10 * time.Minute
+	gateTTL          = 5 * time.Minute
+	defaultSettle    = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
+	doneWaitMax      = 2 * time.Minute  // upper limit settleTurn waits after `bot done` for a still-running agent (Paseo) or container watcher (FinishContainer) to deliver trailing final text
+	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
+	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
+	idlePoll         = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
+	defaultTimeout   = 2 * time.Hour    // a turn running longer fails
+	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long without a break ends (missingFor)
+	silentIdleGrace  = 10 * time.Minute // an idle agent that never answered this long ends its turn
+	maxSentFileBytes = 12 << 20         // the bot files one bot_turn_start carries
+	engineBatch      = 50
+	maxHostWhys      = 3 // the hosts whose reasons a turn no host can run gives
 )
 
 // ErrNoHost: no host of the account can run the bot's turn now; it stays queued.
@@ -447,13 +447,6 @@ func (e *Engine) settle() time.Duration {
 		return e.Settle
 	}
 	return defaultSettle
-}
-
-func (e *Engine) containerDoneSettle() time.Duration {
-	if e.Settle > 0 {
-		return e.Settle
-	}
-	return containerDoneGrace
 }
 
 func (e *Engine) timeout() time.Duration {
@@ -1790,13 +1783,31 @@ func alreadyPostedInTurnTx(ctx context.Context, tx pgx.Tx, turnID, candidate str
 	return false, rows.Err()
 }
 
+// turnPostedReplyCountTx returns how many bot replies have already been recorded for turnID.
+func turnPostedReplyCountTx(ctx context.Context, tx pgx.Tx, turnID string) (int, error) {
+	var n int
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM bot_messages
+		WHERE turn_id = $1 AND role = 'bot' AND author <> 'goal-engine'`, turnID).Scan(&n)
+	return n, err
+}
+
 // finalTranscriptTextTx reads t's transcript entries after t's starting transcript_seq in pure
 // transcript order (seq_start ASC) and returns the last non-empty assistant_message written after
-// the turn's last successful `intelligence bot reply` tool call (or "" if nothing was said after).
+// the turn's last `intelligence bot reply` tool call (or "" if nothing was said after). When t has
+// recorded replies, it matches them against succeeded/proven reply calls first, then any-status
+// `bot reply` shell commands (for compound commands that exited non-zero after posting), and fails
+// safe (returns "") if a recorded reply cannot be placed in the transcript.
 func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, error) {
 	var seq int
 	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
 		return "", err
+	}
+	var postedCount int
+	if t.Replied {
+		var err error
+		if postedCount, err = turnPostedReplyCountTx(ctx, tx, t.ID); err != nil {
+			return "", err
+		}
 	}
 	rows, err := tx.Query(ctx, `SELECT kind, text, item FROM transcript_entries
 		WHERE host = $1 AND agent_id = $2 AND seq_start > $3
@@ -1806,7 +1817,8 @@ func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, erro
 		return "", err
 	}
 	defer rows.Close()
-	var text string
+	var textAfterSucceeded, textAfterAny string
+	var succeededCalls, anyCalls int
 	for rows.Next() {
 		var kind, entryText string
 		var item []byte
@@ -1815,19 +1827,63 @@ func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, erro
 		}
 		switch kind {
 		case "tool_call":
-			if hostclient.IsBotReplyToolCall(item) {
-				text = ""
+			isSucceeded := hostclient.IsBotReplyToolCallForTurn(item, t.ID)
+			isAny := isSucceeded || hostclient.IsBotReplyCommandToolCall(item)
+			if isSucceeded {
+				succeededCalls++
+				textAfterSucceeded = ""
+			}
+			if isAny {
+				anyCalls++
+				textAfterAny = ""
 			}
 		case "assistant_message":
 			if trimmed := strings.TrimSpace(entryText); trimmed != "" {
-				text = trimmed
+				textAfterSucceeded = trimmed
+				textAfterAny = trimmed
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	return text, nil
+	if postedCount == 0 {
+		return textAfterSucceeded, nil
+	}
+	switch {
+	case succeededCalls >= postedCount:
+		return textAfterSucceeded, nil
+	case anyCalls >= postedCount:
+		return textAfterAny, nil
+	default:
+		// Fail safe: a recorded reply cannot be placed in the transcript, so never risk posting
+		// text that may have been written before that reply.
+		return "", nil
+	}
+}
+
+type doneAgentState struct {
+	known, endsOnText bool
+	status            string
+	updatedAt, lastAt *time.Time
+	receivedAt        *time.Time
+}
+
+func doneAgentStateTx(ctx context.Context, tx pgx.Tx, turnID string) (doneAgentState, error) {
+	var st doneAgentState
+	err := tx.QueryRow(ctx, `SELECT a.id IS NOT NULL, coalesce(a.status, ''), a.updated_at,
+			x.at, x.received_at, coalesce(x.kind IN ('assistant_message', 'error'), false)
+		FROM bot_turns t
+		LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
+		LEFT JOIN LATERAL (
+			SELECT max(e.at) AS at, max(e.received_at) AS received_at,
+			       (array_agg(e.kind ORDER BY e.seq_start DESC))[1] AS kind
+			FROM transcript_entries e
+			WHERE e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq
+		) x ON true
+		WHERE t.id = $1`, turnID).Scan(
+		&st.known, &st.status, &st.updatedAt, &st.lastAt, &st.receivedAt, &st.endsOnText)
+	return st, err
 }
 
 // takeFinalAnswer reads the last assistant_message t's agent wrote after the turn's last
@@ -2035,19 +2091,80 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		saysMore := t.Kind != KindReflect // a reflection that ended itself has no more to say
 		if t.Status == TurnSucceeded && runtime == RuntimeContainer && t.Outcome != "no_change" && saysMore && idleSince == nil {
 			// A container turn ended itself (`intelligence bot done`) before its watcher called
-			// FinishContainer: wait briefly so any trailing final text can arrive before the
-			// container is collected and removed.
-			if wait := e.containerDoneSettle(); t.FinishedAt != nil && now.Sub(*t.FinishedAt) < wait {
-				e.wakeIn(wait - now.Sub(*t.FinishedAt))
+			// FinishContainer: wait until FinishContainer arrives (which stamps idle_since and
+			// kicks the engine) up to doneWaitMax, so trailing final text is not lost and the
+			// container is not collected while the agent is still writing.
+			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < doneWaitMax {
+				e.wakeIn(min(doneWaitMax-now.Sub(*t.FinishedAt), idlePoll))
 				return nil, nil
 			}
 		}
 		if !answerChecked && runtime == RuntimePaseo && t.Status == TurnSucceeded && needsFinalCheck(t) && saysMore {
-			// It ended itself (`intelligence bot done`), or settled after a restart: check its
-			// final transcript text as finalize does, once the transcript has had Settle to arrive.
-			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {
-				e.wakeIn(e.settle() - now.Sub(*t.FinishedAt))
-				return nil, nil
+			// It ended itself (`intelligence bot done`), or settled after a restart: wait until its
+			// agent is idle and its transcript has caught up (up to doneWaitMax) before reading
+			// final text, notifying, or collecting.
+			overLimit := t.FinishedAt != nil && now.Sub(*t.FinishedAt) >= doneWaitMax
+			if !overLimit {
+				st, err := doneAgentStateTx(ctx, tx, t.ID)
+				if err != nil {
+					return nil, err
+				}
+				switch {
+				case !st.known || st.status == "error" || st.status == "closed":
+					if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {
+						e.wakeIn(e.settle() - now.Sub(*t.FinishedAt))
+						return nil, nil
+					}
+				case st.status != "idle":
+					if idleSince != nil {
+						if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE id = $1`, t.ID); err != nil {
+							return nil, err
+						}
+					}
+					wait := idlePoll
+					if t.FinishedAt != nil {
+						wait = min(wait, t.FinishedAt.Add(doneWaitMax).Sub(now))
+					}
+					e.wakeIn(max(wait, time.Millisecond))
+					return nil, nil
+				default:
+					// Agent reports idle: ensure the idle is not stale relative to the turn's newest
+					// transcript entry, then wait for the transcript to catch up (settle or lateGrace).
+					base := now
+					if t.FinishedAt != nil {
+						base = *t.FinishedAt
+					}
+					staleIdle := st.lastAt != nil && (st.updatedAt == nil || st.updatedAt.Before(*st.lastAt)) &&
+						now.Sub(latest(base, st.receivedAt)) < lateGrace
+					if staleIdle {
+						if idleSince != nil {
+							if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE id = $1`, t.ID); err != nil {
+								return nil, err
+							}
+						}
+						e.wakeIn(idlePoll)
+						return nil, nil
+					}
+					if idleSince == nil {
+						idleSince = &now
+						if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = $2 WHERE id = $1`, t.ID, now); err != nil {
+							return nil, err
+						}
+					}
+					left := idleSince.Add(lateGrace).Sub(now)
+					if st.endsOnText && st.updatedAt != nil && st.lastAt != nil {
+						if gap := st.updatedAt.Sub(*st.lastAt); gap >= 0 && gap <= idleGap {
+							left = min(left, latest(base, st.receivedAt).Add(e.settle()).Sub(now))
+						}
+					}
+					if t.FinishedAt != nil {
+						left = min(left, t.FinishedAt.Add(doneWaitMax).Sub(now))
+					}
+					if left > 0 {
+						e.wakeIn(min(left, idlePoll))
+						return nil, nil
+					}
+				}
 			}
 			lastMsg, err := lastTurnAssistantMessage(ctx, tx, t)
 			if err != nil {

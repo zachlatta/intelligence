@@ -86,7 +86,7 @@ func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {
 	if _, err := f.s.Done(f.ctx, f.ann, "box-1", m.TurnID, "done"); err != nil {
 		t.Fatal(err)
 	}
-	f.clock.Add(time.Minute)
+	f.clock.Add(doneWaitMax + time.Second)
 	f.pass()
 	collects := f.commands(hostclient.BotWorkspaceCollectKind)
 	if len(collects) != 1 || !strings.Contains(string(collects[0].Args), `"container": true`) || collects[0].Host != "box-1" {

@@ -107,9 +107,22 @@ func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 
 	// Piped and bash -lc invocations ARE recognized as bot reply calls.
 	for name, cmd := range map[string]string{
-		"pipe":    `printf 'done' | intelligence bot reply`,
-		"bash-lc": `bash -lc 'intelligence bot reply --text "done"'`,
-		"and-cmd": `intelligence bot reply --text "a; b" && intelligence bot done`,
+		"pipe":                    `printf 'done' | intelligence bot reply`,
+		"bash-lc":                 `bash -lc 'intelligence bot reply --text "done"'`,
+		"zsh-lc":                  `/bin/zsh -lc 'intelligence bot reply --text hi'`,
+		"and-cmd":                 `intelligence bot reply --text "a; b" && intelligence bot done`,
+		"heredoc-stdin":           "intelligence bot reply --text - <<'EOF'\nIt's done\nEOF",
+		"file-heredoc-balanced":   "cat > r.md <<'EOF'\nAll done\nEOF\nintelligence bot reply --text @r.md",
+		"file-heredoc-apostrophe": "cat > r.md <<'EOF'\nIt's done\nEOF\nintelligence bot reply --text @r.md",
+		"heredoc-strip-tabs":      "cat > r.md <<-EOF\n\tIt's done\n\tEOF\nintelligence bot reply --text @r.md",
+		"timeout-wrapper":         `timeout 60 intelligence bot reply --text hi`,
+		"timeout-flags":           `timeout -k 5 --signal=TERM 60 intelligence bot reply --text hi`,
+		"nice-nohup":              `nohup nice -n 5 intelligence bot reply --text hi`,
+		"if-then":                 `if true; then intelligence bot reply --text hi; fi`,
+		"if-then-multiline":       "if true; then\n  intelligence bot reply --text hi\nfi",
+		"brace-group":             `{ intelligence bot reply --text hi; }`,
+		"comment-apostrophe":      "# don't wait\nintelligence bot reply --text hi",
+		"cmd-subst":               `out=$(intelligence bot reply --text hi)`,
 	} {
 		entries := []paseo.TimelineEntry{
 			user(1, "Go."),
@@ -120,4 +133,52 @@ func TestLastAnswerIgnoresTextBeforeBotReplyAndKeepsTextAfter(t *testing.T) {
 			t.Fatalf("%s: lastAnswer = %q, want empty", name, got)
 		}
 	}
+
+	// SummarizeContainerTimeline tracks both succeeded reply calls and any-status bot-reply
+	// commands (e.g. a compound command where bot reply succeeded and a later grep exited 1), plus
+	// reply JSON output matching for opaque scripts.
+	t.Run("SummarizeContainerTimeline", func(t *testing.T) {
+		const tid = "11111111-2222-4333-8444-555555555555"
+
+		// Compound command where reply ran then grep exited 1, without stdout captured:
+		failingCompound := []paseo.TimelineEntry{
+			user(1, "Status?"),
+			asst(2, "Let me write that up for you."),
+			timelineEntry(t, 3, map[string]any{
+				"type":   "tool_call",
+				"name":   "Bash",
+				"status": "failed",
+				"detail": map[string]any{
+					"type":     "shell",
+					"command":  `intelligence bot reply --text hi; grep -q nope r.md`,
+					"exitCode": 1,
+				},
+			}),
+		}
+		sum := SummarizeContainerTimeline(failingCompound, tid)
+		if !sum.HasReplyMeta || sum.SucceededReplyCalls != 0 || sum.AnyReplyCalls != 1 || sum.AnswerAfterAnyReply != "" {
+			t.Fatalf("failingCompound summary = %+v", sum)
+		}
+
+		// Same failing compound command, but with stdout containing the reply JSON for this turn:
+		failingWithOutput := []paseo.TimelineEntry{
+			user(1, "Status?"),
+			asst(2, "Let me write that up for you."),
+			timelineEntry(t, 3, map[string]any{
+				"type":   "tool_call",
+				"name":   "Bash",
+				"status": "failed",
+				"detail": map[string]any{
+					"type":     "shell",
+					"command":  `./helper.sh`,
+					"exitCode": 1,
+					"output":   `{"id":42,"role":"bot","turnId":"` + tid + `","body":"hi"}`,
+				},
+			}),
+		}
+		sumOut := SummarizeContainerTimeline(failingWithOutput, tid)
+		if sumOut.SucceededReplyCalls != 1 || sumOut.AnyReplyCalls != 1 || sumOut.Answer != "" {
+			t.Fatalf("failingWithOutput summary = %+v", sumOut)
+		}
+	})
 }
