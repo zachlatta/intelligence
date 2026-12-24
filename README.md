@@ -6712,8 +6712,9 @@ turn settling asks for the next as soon as it is due:
   whose output shows its `"id": N`, so output shortened with `head` or `grep` will do, or at any call
   that shows its whole JSON (`internal/hostclient/bot_reply_calls.go`, for both runtimes).
   A reply that cannot be placed, for example one sent to `/dev/null`, has nothing more posted after it.
-  Nothing extra is posted when nothing was said after the last `bot reply`, when the text is empty, `HEARTBEAT_OK` or `NO_REPLY`, or when it is the same as or part of a reply
-  already posted in that turn (ignoring spaces and line breaks). When a turn has not replied yet, a
+  Nothing extra is posted when nothing was said after the last `bot reply`, when the text is empty,
+  `HEARTBEAT_OK` or `NO_REPLY`, or when it is the same as or part of a reply already posted in that
+  turn (ignoring spaces and line breaks). When a turn has not replied yet, a
   routine's `HEARTBEAT_OK` or `NO_REPLY` (alone, or as the first or last word) posts nothing
   (`no_change`). The phone notice (still one notice for the turn), the bot list preview, Needs you,
   the answer returned to another bot that asked, and MCP cards all use the turn's last reply. It fails
@@ -6838,9 +6839,9 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
   (`repliesBefore`). The server keeps only the ids it recorded for the turn (a host's older client sends
-  none, so nothing is posted after a reply) and
-  posts the final answer unless the turn kept quiet, the answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn
-  posted (ignoring spaces and line breaks) — including when the agent already ended itself with
+  none, so nothing is posted after a reply) and posts the final answer unless the turn kept quiet, the
+  answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn posted
+  (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,
   and duplicate `finish` calls are no-ops). An
   errored or closed agent posts `{"error"}` (an errored one with its last message as `answer`) and

@@ -2153,7 +2153,15 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			if err != nil {
 				return nil, err
 			}
-			if provErr, ok := DetectProviderError(t.Provider, lastMsg); ok {
+			var o string
+			provErr, failed := DetectProviderError(t.Provider, lastMsg)
+			if !failed {
+				if o, provErr, err = takeFinalAnswer(ctx, tx, account, t, now); err != nil {
+					return nil, err
+				}
+				failed = provErr != ""
+			}
+			if failed {
 				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
 				if err != nil {
 					return nil, err
@@ -2161,28 +2169,14 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 				kick = retried
 				out = addPending(out, p)
 				t.Status, t.Outcome, t.Replied = TurnFailed, "failed", false
-			} else {
-				o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
-				if err != nil {
+			} else if o != "" {
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, o); err != nil {
 					return nil, err
 				}
-				if provErr != "" {
-					retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
-					if err != nil {
-						return nil, err
-					}
-					kick = retried
-					out = addPending(out, p)
-					t.Status, t.Outcome, t.Replied = TurnFailed, "failed", false
-				} else if o != "" {
-					if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, o); err != nil {
-						return nil, err
-					}
-					t.Outcome, t.Replied = o, o == "replied"
-					postedFinal = o == "replied"
-					if err := publish(ctx, tx, account, t.BotID); err != nil {
-						return nil, err
-					}
+				t.Outcome, t.Replied = o, o == "replied"
+				postedFinal = o == "replied"
+				if err := publish(ctx, tx, account, t.BotID); err != nil {
+					return nil, err
 				}
 			}
 		}
