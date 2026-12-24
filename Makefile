@@ -11,8 +11,8 @@
 #   unbounded (-p 8 -parallel 16):                    1785 MiB peak Go RSS
 #   GOGC=50 GOMEMLIMIT=384MiB -p 8 -parallel 16:      1465 MiB peak Go RSS
 #   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
-# Combined with the shared warm Postgres container (~1.6 GiB, bounded by dbtest stale-hash GC),
-# two at once stay around ~4.2 GiB total RSS.
+# The shared warm Postgres container adds about 2.1 GiB of databases on tmpfs for a suite's 72 slots;
+# dbtest drops what other migration versions left before it makes more.
 # When checks overlap, budget one package per two CPUs, up to six. Each package
 # can run many database tests at once. Small CI runners keep serial checks
 # and one package per CPU. Cap per-package parallelism at twelve.

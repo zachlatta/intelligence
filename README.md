@@ -8070,8 +8070,10 @@ pools across tests. Between tests, `dbtest` verifies a schema/trigger/function/i
 fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables with
 `DELETE` + `setval` on each slot's own reset connection, where `session_replication_role = replica`
 skips the FK cascade triggers (dropping and recreating any slot whose DDL, role, or seeded rows
-changed). Nothing in a reset is DDL, so the tests' backends keep their cached plans. On startup, `dbtest` automatically garbage-collects idle templates, slots, and roles
-left by stale migration hashes while sparing any hash holding an advisory lock or active connection.
+changed). Nothing in a reset is DDL, so the tests' backends keep their cached plans. Before it
+makes a database, `dbtest` drops what other migration versions no longer use: each slot no process
+holds (under the slot's own lock, so nobody claims it meanwhile), and a version's template and roles
+once none of its slots is held. So the warm container never fills up with what other runs left.
 
 Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
 server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`

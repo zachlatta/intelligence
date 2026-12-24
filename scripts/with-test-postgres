@@ -8,12 +8,10 @@
 #
 # By default, reuses a warm tmpfs-backed container (intelligence-test-pg-warm on 127.0.0.1:15432)
 # so repeated runs skip Postgres startup and share pre-migrated dbtest slots.
-# Earlier (before slot reuse), keeping cloned test databases on tmpfs risked pinning gigabytes of
-# RAM because every test cloned an un-reused database. With dbtest's warm slot pool, each active
-# migration hash reuses ~16-24 slots (~350 MiB total) and dbtest automatically garbage-collects
-# idle databases/roles from stale migration hashes (sparing any hash with active locks or
-# connections). A periodic health check below also recycles the container if pg_isready fails or
-# tmpfs reaches >=90% with no active test sessions.
+# Its 4 GB hold a full suite's slots (one database per test running at once, about 27 MB each: 72,
+# about 2.1 GB) and one package's beside them. Nothing else stays: before making a database,
+# dbtest drops what other migration versions left, but for the slots still in use. So the health
+# check below looks only at whether Postgres answers, not at its space.
 #
 # Tests connect to the container's own address on Docker's bridge network when the host can reach
 # it, not to the published 127.0.0.1 port: that port goes through docker-proxy, a userspace relay
@@ -190,7 +188,7 @@ if [ "${INTELLIGENCE_TEST_PG_RESET:-0}" != 1 ] && [ -f "$ready_file" ]; then
   fi
 fi
 
-# Cold start or periodic (5m) health/tmpfs check: serialize container lifecycle across invocations.
+# Cold start or periodic (5m) health check: serialize container lifecycle across invocations.
 (
   flock -x 9
   need_recreate=0
@@ -199,14 +197,6 @@ fi
     need_recreate=1
   elif ! docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
     need_recreate=1
-  else
-    used_pct=$(docker exec "$name" df -P /var/lib/postgresql/18/docker 2>/dev/null | awk 'NR==2 {sub(/%/, "", $5); print $5}')
-    if [ -n "$used_pct" ] && [ "$used_pct" -ge 90 ]; then
-      active_conns=$(docker exec "$name" psql -U postgres -tAc "SELECT count(*) FROM pg_stat_activity WHERE datname LIKE 'tmpl_%' OR datname LIKE 's_%'" 2>/dev/null || echo 1)
-      if [ "${active_conns:-1}" = "0" ]; then
-        need_recreate=1
-      fi
-    fi
   fi
   if [ "$need_recreate" = 1 ]; then
     rm -f "$ready_file"
