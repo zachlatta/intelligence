@@ -182,22 +182,28 @@ func TestCapTeardownUploadsAfterEvacuation(t *testing.T) {
 	}
 }
 
-// A run whose agent never confirms its stop holds the upload one tick, not for good.
+// A run whose agent never confirms its stop holds the upload one tick, not for good: one sent home
+// (cancel_agent), and one no other host can take, which is canceled (stop_run_agents).
 func TestUploadDoesNotWaitLongForAnAgentToStop(t *testing.T) {
 	t.Parallel()
-	b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
-	run := b.insertRun(uploadHost, "running", t0)
-	b.exec(`UPDATE workflow_runs SET orchestrator_id = 'orch-1' WHERE id = $1`, run)
-	end := t0.Add(100 * time.Minute)
-	b.tick(end)
-	if b.uploads() != "0" {
-		t.Fatal("uploaded before the agent was asked to stop")
+	for kind, project := range map[string]string{"cancel_agent": "", "stop_run_agents": "/w/only-here"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
+			run := b.insertRun(uploadHost, "running", t0)
+			b.exec(`UPDATE workflow_runs SET orchestrator_id = 'orch-1', repo = $2, project_selected = $2 <> '' WHERE id = $1`, run, project)
+			end := t0.Add(100 * time.Minute)
+			b.tick(end)
+			if n := b.text(`SELECT count(*) FROM commands WHERE host = $1 AND kind = $2`, uploadHost, kind); n != "1" {
+				t.Fatalf("%s %s commands, want 1", n, kind)
+			}
+			if b.uploads() != "0" {
+				t.Fatal("uploaded before the agent stopped")
+			}
+			b.tick(end.Add(30 * time.Second))
+			b.waiting("a tick later")
+		})
 	}
-	if n := b.text(`SELECT count(*) FROM commands WHERE host = $1 AND kind = 'stop_run_agents'`, uploadHost); n != "1" {
-		t.Fatalf("%s commands stop the canceled run's agents, want 1", n)
-	}
-	b.tick(end.Add(30 * time.Second))
-	b.waiting("a tick later")
 }
 
 // A box that does not answer, or is not there, is wiped at the upload's limit; the answer that
