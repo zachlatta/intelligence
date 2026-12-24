@@ -2128,9 +2128,11 @@ secrets:
   granted nothing and is given nothing because of them.
 
 **Which version counts.** The file on origin's base branch when the run first clones, and for a run
-in progress no other. The runner fetches it into a repository of its own, with none of the run's git
-configuration (its `HOME` outlives a container, so an earlier agent of the run may have written
-there), and the checkout starts from that commit. The host parses it, and the server pins it
+in progress no other. The runner clones with a git configuration of its own, before anything reads the
+run's `HOME` (which outlives a container, so an earlier agent of the run may have left a hook or a URL
+rewrite there), and reads the file at the commit the checkout then starts from. A project finder's work
+directory does not reach the first container with a repository: the host copies the finder's
+transcripts out and removes it. The host parses the file, and the server pins it
 (`run_environments`, the first one for good: `POST /api/v2/runs/{id}/environment`). Every later
 container of the run, restarted or on another host, gets the pinned one
 (`.../environment/pinned`). So an edit to the file on the run's branch, in its refs, or landed on
@@ -2145,7 +2147,8 @@ a setup calls are the checkout's own, so a restarted container runs them as the 
    again), starts the containers and waits until each is
    ready. One with no `ready` is ready when it runs. For Postgres give `-h 127.0.0.1`: while its
    entrypoint initializes, a server answers on the Unix socket only.
-2. `setup`: the commands, each with `sh -c`. What a command leaves running is stopped with it.
+2. `setup`: the commands, each with `sh -c`. Whatever a command leaves running, in a session of its
+   own too, is killed with it before the start goes on (`internal/runner/confine_linux.go`).
 3. `check`.
 
 The container's `/tmp` is `noexec`, for setup, gates and agents alike: work that writes a script there
@@ -2165,7 +2168,12 @@ holds no provider login, PDW access or secret. The host replaces the gateway tok
 `io/gateway.json` with one for the `egress` route, which opens tunnels through the gateway's
 CONNECT port and nothing else (no provider, `/pdw/`, `/git/`, `/ssh/` or `/secrets/`), and closes the
 agent socket, so a setup downloads public packages but nothing of a private repository. The run's own
-token and socket are back before the daemon's first agent.
+token and socket are back before the daemon's first agent, and only once no process of the setup's or
+check's is left and the runner has handed back a random value the host gave it, which it took out of
+their reach before the first command: the run's status alone, a file they can write, gives nothing
+back. The run's record (`run.json`) has it that a container is without logins (`isolated`), so a host
+client that restarts meanwhile keeps it so. What a setup leaves on disk is there for the agents, who
+may run it with the run's logins, as they may anything else in the repository.
 
 **Services** are fenced like the run container: on its network, with its DNS contract, so they
 answer by name there and reach neither the internet, the host nor another run. The one address the

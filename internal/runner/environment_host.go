@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,15 +25,15 @@ const NoServiceRoom = "no room for the run's services: "
 // pullAllowance is how much longer a start may take for its services' images.
 const pullAllowance = 10 * time.Minute
 
-// setupTokenTTL is longer than any setup and check take.
-const setupTokenTTL = MaxEnvironmentTotal + pullAllowance
+// setupTokenTTL is longer than any setup and check take, and than a renewal waits (RenewBefore).
+const setupTokenTTL = 3 * time.Hour
 
 // envStart is what a start knows of its run's environment, while it waits for the container.
 type envStart struct {
-	on       bool // the runner looks for the repository's file
-	pinned   bool // settled: r.st.Environment is what the run uses
-	cpus     float64
-	isolated bool // the container has only the setup's token, and its agent socket is closed
+	on      bool // the runner looks for the repository's file
+	settled bool // r.st.Environment is what the run uses (nil: none), and nothing the container says changes it
+	cpus    float64
+	proof   string // what the runner has to hand back before the logins do (giveProof)
 }
 
 // loadEnvironment gives a new container the environment the run has pinned already, if it has.
@@ -49,11 +50,14 @@ func (m *Manager) setEnvironment(r *run, pin PinnedEnvironment) error {
 	if _, err := pin.Environment(); err != nil {
 		return err
 	}
+	r.mu.Lock()
 	r.st.Environment = &pin
-	if err := m.save(r); err != nil {
+	err := m.save(r)
+	r.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	r.env.pinned = true
+	r.env.settled = true
 	b, err := json.Marshal(pin)
 	if err != nil {
 		return err
@@ -64,7 +68,7 @@ func (m *Manager) setEnvironment(r *run, pin PinnedEnvironment) error {
 // pinFound pins the environment the runner found on origin, once it has said so. It reports how
 // much longer the start may take for it.
 func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
-	b, err := os.ReadFile(filepath.Join(r.dir, "io", EnvFoundName))
+	b, err := readIO(r, EnvFoundName)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
@@ -72,7 +76,7 @@ func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
 		return 0, err
 	}
 	var found PinnedEnvironment
-	if err := json.Unmarshal(b, &found); err != nil || !shaRE.MatchString(found.Commit) {
+	if err := json.Unmarshal([]byte(b), &found); err != nil || !shaRE.MatchString(found.Commit) {
 		return 0, errors.New("the runner's " + EnvFoundName + " is not an environment")
 	}
 	// The host reads the file itself, before anything acts on it.
@@ -138,36 +142,99 @@ func (m *Manager) environmentPhase(ctx context.Context, r *run, phase string) er
 
 // isolate takes the run's logins out of the container before the setup's first command: its gateway
 // token gives way to one that opens tunnels only (no provider, no PDW, no secret), and its agent
-// socket, which fetches Git tokens and secrets, refuses everything.
+// socket, which fetches Git tokens and secrets, refuses everything. The run's record says so first, for
+// a host client that restarts meanwhile.
 func (m *Manager) isolate(ctx context.Context, r *run) error {
-	if r.env.isolated {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.st.Isolated {
 		return nil
 	}
 	r.closed.Store(true)
-	r.env.isolated = true
-	g, err := m.api.deriveSetupToken(ctx, r.st.Root, r.st.Container, setupTokenTTL)
-	if err != nil {
-		return fmt.Errorf("the setup's gateway token: %w", err)
-	}
-	b, err := json.Marshal(g)
-	if err != nil {
+	r.st.Isolated = true
+	if err := m.save(r); err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(r.dir, "io", GatewayName), b, 0o600)
+	if err := m.renewGateway(ctx, r); err != nil {
+		return fmt.Errorf("the setup's gateway token: %w", err)
+	}
+	return nil
 }
 
-// restoreLogins gives the container back what isolate took, once its setup and check are done and
-// before any agent starts.
+// giveProof leaves the runner a random value in the io directory. The runner takes it before
+// anything of the repository's runs and hands it back once none of that is left running.
+func (m *Manager) giveProof(r *run) error {
+	r.env.proof = rand.Text()
+	return writeFileAtomic(filepath.Join(r.dir, "io", EnvProofName), []byte(r.env.proof), 0o600)
+}
+
+// restoreLogins gives the container back what isolate took, before any agent starts. The status that
+// says the setup and check are over does not count alone, for the setup could write it: the
+// host's proof does.
 func (m *Manager) restoreLogins(ctx context.Context, r *run) error {
-	if !r.env.isolated {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.st.Isolated {
 		return nil
 	}
+	if done, err := readIO(r, EnvDoneName); err != nil || r.env.proof == "" || done != r.env.proof {
+		return environmentError(errors.New("the container said its setup was over while it was still running"))
+	}
+	r.st.Isolated = false
 	if err := m.renewGateway(ctx, r); err != nil {
+		r.st.Isolated = true
 		return fmt.Errorf("the gateway token: %w", err)
 	}
-	r.env.isolated = false
 	r.closed.Store(false)
 	return nil
+}
+
+// maxIOFile is more than any environment file the runner leaves for the host.
+const maxIOFile = 1 << 20
+
+// readIO reads a file the container left in its io directory: a regular one, and no more of it
+// than maxIOFile, whatever is there.
+func readIO(r *run, name string) (string, error) {
+	root, err := os.OpenRoot(filepath.Join(r.dir, "io"))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	return readRootRegularBounded(root, name, maxIOFile)
+}
+
+// finderBefore is the run's container on this host when it had no repository (its project
+// finder's) and spec's has one, nil otherwise. Its agent's session is reported while its daemon still
+// answers.
+func (m *Manager) finderBefore(ctx context.Context, spec CreateSpec) *run {
+	if spec.Repo == "" || spec.BotID != "" {
+		return nil
+	}
+	r := m.record(spec.RunID)
+	if r == nil || r.st.Repo != "" {
+		return nil
+	}
+	if err := m.reportAgentSessions(ctx, r); err != nil {
+		m.cfg.Logf("runner: run %s: reporting its project finder's session: %v", spec.RunID, err)
+	}
+	return r
+}
+
+// dropFinderWork removes the work directory a project finder's container left, its HOME included,
+// and returns its transcripts' receipts. The finder is an agent of the run: a git configuration,
+// a hook or a checkout it left would otherwise have a say in the clone, and so in the environment that
+// is pinned from it.
+func (m *Manager) dropFinderWork(finder *run) ([]TranscriptFile, error) {
+	if finder == nil {
+		return nil, nil
+	}
+	finder.mu.Lock()
+	defer finder.mu.Unlock()
+	m.collectTranscripts(finder)
+	if err := removeRunDir(filepath.Join(finder.dir, "work")); err != nil {
+		return nil, fmt.Errorf("removing its project finder's work directory: %w", err)
+	}
+	return finder.st.Transcripts, nil
 }
 
 // checkEnv is the `env` arguments that give the checks a `runner gate`, land or verify runs the

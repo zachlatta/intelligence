@@ -24,11 +24,14 @@ import (
 // Paseo daemon, so before any agent of this container exists. It and the host meet in the io
 // directory:
 //
-//   - A new checkout: the runner reads the file at origin's base branch and leaves it in
-//     EnvFoundName; the host pins it (the run's first one wins, on any host) and answers with what
+//   - A new checkout: the runner reads the file at origin's base branch, in a clone the run's HOME had
+//     no part in, and leaves it in EnvFoundName; the host pins it (the run's first one wins, on any host) and answers with what
 //     the run uses in EnvPinnedName. A run that has one pinned finds the answer already there.
 //   - For each of the services, setup and check phases the runner reports the phase and waits for
 //     the host's go (envGoName): by then the services are ready and the container holds no login.
+//   - Once they are over, and no process of theirs is left, the runner hands back the host's proof
+//     (EnvDoneName). Only then does the container get its logins back: the setup can write all the
+//     rest of the io directory, the runner's status too.
 
 const (
 	// EnvEnvironment is "on" when the runner is to look for the repository's environment: a
@@ -43,6 +46,11 @@ const (
 	EnvFoundName = "environment-found.json"
 	// EnvPinnedName is the run's pinned environment, in IODir, written by the host.
 	EnvPinnedName = "environment.json"
+	// EnvProofName is a random value the host gives a new container, in IODir. The runner takes it
+	// away before it runs anything of the repository's, and hands it back in EnvDoneName once the
+	// setup and check are over: nothing else in the container can say so to the host.
+	EnvProofName = "environment-proof"
+	EnvDoneName  = "environment-done"
 )
 
 // Phases of a repository's environment, between restoring (or cloning) and starting.
@@ -79,11 +87,16 @@ func (p PinnedEnvironment) Environment() (*Environment, error) {
 // that does not parse, a service, setup or check. Starting again would fail the same way.
 const environmentMark = "the repository's environment: "
 
+// containerFailed starts the host's error for a start its container's runner reported failed.
+const containerFailed = "the run container failed: "
+
 func environmentError(err error) error { return fmt.Errorf(environmentMark+"%w", err) }
 
 // IsEnvironmentFailure reports whether msg is the error of a start the repository's own environment
 // failed.
-func IsEnvironmentFailure(msg string) bool { return strings.Contains(msg, environmentMark) }
+func IsEnvironmentFailure(msg string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(msg, containerFailed), environmentMark)
+}
 
 // awaitFile waits for the host to write name in the io directory.
 func (c *Config) awaitFile(ctx context.Context, name string) ([]byte, error) {
@@ -103,58 +116,36 @@ func (c *Config) awaitFile(ctx context.Context, name string) ([]byte, error) {
 	}
 }
 
-// pinEnvironment settles which environment the run uses, for a new checkout in clone: the one the
-// host has pinned, or the file at origin's base branch now, which the host then pins. fresh is the
-// commit that was read just now, for the checkout to start from the same one ("" when the pin is
-// older, or there is no file).
-func (c *Config) pinEnvironment(ctx context.Context, cloneURL, base string, restored bool) (fresh string, err error) {
-	if !c.Environment {
-		return "", nil
+// pinEnvironment settles which environment the run uses, for a new checkout: the one the host has
+// pinned, or the file at commit, origin's base branch in the clone repo, which the host then pins.
+// env is cleanGitEnv's, and the clone was made with it.
+func (c *Config) pinEnvironment(ctx context.Context, env []string, repo, commit string, restored bool) error {
+	if !c.Environment || exists(filepath.Join(c.IO, EnvPinnedName)) || restored {
+		// A run with a checkpoint and none pinned began before environments did, and goes on without.
+		return c.keptEnvironment()
 	}
-	var pin PinnedEnvironment
-	b, err := os.ReadFile(filepath.Join(c.IO, EnvPinnedName))
-	switch {
-	case err == nil:
-	case !errors.Is(err, os.ErrNotExist):
-		return "", err
-	case restored:
-		// The run has a checkpoint and no pin: it began before environments did, and goes on
-		// without one.
-		return "", nil
-	default:
-		found, err := c.readEnvironment(ctx, cloneURL, base)
-		if err != nil {
-			return "", err
-		}
-		fb, err := json.Marshal(found)
-		if err != nil {
-			return "", err
-		}
-		if err := writeFileAtomic(filepath.Join(c.IO, EnvFoundName), fb, 0o600); err != nil {
-			return "", err
-		}
-		if b, err = c.awaitFile(ctx, EnvPinnedName); err != nil {
-			return "", err
-		}
-		if found.Found {
-			fresh = found.Commit
-		}
+	found, err := findEnvironment(ctx, env, repo, commit)
+	if err != nil {
+		return err
 	}
-	if err := json.Unmarshal(b, &pin); err != nil {
-		return "", errors.New("the host's " + EnvPinnedName + " is not an environment")
+	b, err := json.Marshal(found)
+	if err != nil {
+		return err
 	}
-	if c.environment, err = pin.Environment(); err != nil {
-		return "", err
+	if err := writeFileAtomic(filepath.Join(c.IO, EnvFoundName), b, 0o600); err != nil {
+		return err
 	}
-	if pin.Commit != fresh {
-		fresh = "" // pinned by an earlier start of the run
+	if _, err := c.awaitFile(ctx, EnvPinnedName); err != nil {
+		return err
 	}
-	return fresh, nil
+	return c.keptEnvironment()
 }
 
-// keptEnvironment settles the environment of a start onto a checkout the work volume already had:
-// the run's pinned one, never what its checkout or its refs say now. A run with none pinned has
-// none.
+func exists(name string) bool { _, err := os.Lstat(name); return err == nil }
+
+// keptEnvironment settles on the environment the host has pinned for the run, and on none without
+// one. For a checkout the work volume already had it is the only one: never what the checkout or its
+// refs say now.
 func (c *Config) keptEnvironment() error {
 	if !c.Environment {
 		return nil
@@ -174,44 +165,10 @@ func (c *Config) keptEnvironment() error {
 	return err
 }
 
-// readEnvironment reads the environment file at base on the repository itself. It fetches into a
-// repository of its own with none of the run's git configuration: HOME outlives a container, so an
-// earlier agent of the run (its project finder, say) may have written there that origin is somewhere
-// else.
-func (c *Config) readEnvironment(ctx context.Context, cloneURL, base string) (PinnedEnvironment, error) {
-	var found PinnedEnvironment
-	dir, err := os.MkdirTemp("", "environment-*")
-	if err != nil {
-		return found, err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	env := withEnv(c.gitEnv(), "HOME="+dir, "XDG_CONFIG_HOME="+dir, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
-	run := func(args ...string) (string, error) {
-		return git(ctx, env, dir, append([]string{"-c", "credential.helper=", "-c", "credential.https://github.com.helper=!intelligence git-credential",
-			"-c", "credential.https://github.com.useHttpPath=true"}, args...)...)
-	}
-	if _, err := run("init", "--quiet", "--bare", "."); err != nil {
-		return found, err
-	}
-	if _, err := run("remote", "add", "origin", cloneURL); err != nil {
-		return found, err
-	}
-	for try := 1; ; try++ {
-		_, err := run("fetch", "--quiet", "--depth=1", "--filter=blob:none", "--no-tags", "origin", "refs/heads/"+base)
-		if err == nil {
-			break
-		}
-		if try == 3 || ctx.Err() != nil {
-			return found, fmt.Errorf("git fetch of %s: %w", EnvironmentFile, err)
-		}
-		time.Sleep(time.Duration(try) * time.Second)
-	}
-	commit, err := run("rev-parse", "FETCH_HEAD^{commit}")
-	if err != nil {
-		return found, err
-	}
-	found.Commit = commit
-	entry, err := run("ls-tree", commit, "--", EnvironmentFile)
+// findEnvironment reads the environment file of commit in repo.
+func findEnvironment(ctx context.Context, env []string, repo, commit string) (PinnedEnvironment, error) {
+	found := PinnedEnvironment{Commit: commit}
+	entry, err := git(ctx, env, repo, "ls-tree", commit, "--", EnvironmentFile)
 	if err != nil || entry == "" {
 		return found, err
 	}
@@ -220,18 +177,38 @@ func (c *Config) readEnvironment(ctx context.Context, cloneURL, base string) (Pi
 	if len(meta) < 3 || meta[1] != "blob" || !strings.HasPrefix(meta[0], "100") {
 		return found, environmentError(fmt.Errorf("%s is not a regular file", EnvironmentFile))
 	}
-	cmd := exec.CommandContext(ctx, "git", "-c", "credential.helper=", "-c", "credential.https://github.com.helper=!intelligence git-credential",
-		"-c", "credential.https://github.com.useHttpPath=true", "cat-file", "blob", meta[2])
-	cmd.Dir, cmd.Env = dir, env
-	src, err := cmd.Output()
+	src, err := gitBytes(ctx, env, repo, "cat-file", "blob", meta[2])
 	if err != nil {
-		return found, fmt.Errorf("git fetch of %s: %w", EnvironmentFile, err)
+		return found, err
 	}
 	if len(src) > maxEnvironmentFile {
 		return found, environmentError(fmt.Errorf("%s is over %d KiB", EnvironmentFile, maxEnvironmentFile>>10))
 	}
 	found.Source = string(src)
 	return found, nil
+}
+
+// takeProof takes the host's proof out of the io directory.
+func (c *Config) takeProof() error {
+	if !c.Environment {
+		return nil
+	}
+	name := filepath.Join(c.IO, EnvProofName)
+	b, err := os.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	c.proof = b
+	return os.Remove(name)
+}
+
+// finishEnvironment tells the host that the setup and check are over and nothing of theirs runs, so
+// the container may have the run's logins back.
+func (c *Config) finishEnvironment() error {
+	return writeFileAtomic(filepath.Join(c.IO, EnvDoneName), c.proof, 0o600)
 }
 
 type checkEnvironment struct {
@@ -329,10 +306,16 @@ func (c *Config) serveEgress() (addr string, stop func(), err error) {
 // readyEnvironment makes the run's environment ready in st's checkout: its services (the host's
 // part), then its setup, then its check. Every start does it, a restart onto a kept checkout too.
 func (c *Config) readyEnvironment(ctx context.Context, st *Status) error {
-	e := c.environment
-	if e == nil {
+	if c.environment == nil {
 		return nil
 	}
+	if err := c.runEnvironment(ctx, st, c.environment); err != nil {
+		return err
+	}
+	return c.finishEnvironment()
+}
+
+func (c *Config) runEnvironment(ctx context.Context, st *Status, e *Environment) error {
 	phase := func(p string) error {
 		st.Phase = p
 		c.report(*st)
@@ -393,23 +376,19 @@ func pick(first, then error) error {
 	return then
 }
 
-// runEnvironmentCommand runs one setup or check command in dir. What it leaves running is stopped
-// with it: nothing of the setup's outlives the time the container holds no login.
+// runEnvironmentCommand runs one setup or check command in dir, under a process that ends only once
+// everything the command started has (confine): nothing of the setup's outlives the time the container
+// holds no login. A command that succeeded but could not be confined is a failure.
 func runEnvironmentCommand(ctx context.Context, env []string, dir, what, command string, limit time.Duration) error {
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd := exec.CommandContext(ctx, confineExe)
+	cmd.Args = []string{confineArg0, command}
 	cmd.Dir, cmd.Env = dir, env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 15 * time.Second // over confine's own limit
 	out := &tailBuffer{max: maxGateOutput}
 	cmd.Stdout, cmd.Stderr = out, out
 	err := cmd.Run()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	if errors.Is(err, exec.ErrWaitDelay) {
-		err = nil // it succeeded, and something it left behind still held its output
-	}
 	if err == nil {
 		return nil
 	}
@@ -421,7 +400,7 @@ func runEnvironmentCommand(ctx context.Context, env []string, dir, what, command
 		if what == "setup" {
 			how += " for the whole setup"
 		}
-	case errors.As(err, &ee):
+	case errors.As(err, &ee) && ee.ExitCode() >= 0:
 		how = fmt.Sprintf("failed (exit %d)", ee.ExitCode())
 	}
 	msg := fmt.Sprintf("%s command `%s` %s", what, redactOutput(command), how)
@@ -438,14 +417,23 @@ const (
 
 var (
 	urlPasswordRE = regexp.MustCompile(`(://[^/\s:@]*:)[^/\s@]+@`)
-	assignedRE    = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|authorization)["']?\s*[=:]\s*)\S+`)
+	assignedRE    = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key)["']?\s*[=:]\s*)\S+`)
+	headerRE      = regexp.MustCompile(`(?i)((?:authorization|cookie)["']?\s*[=:][ \t]*).+`) // a scheme or several pairs: the rest of the line
+	bearerRE      = regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}`)
+	// A key's lines, without its start or its end when the output's tail cut one off.
+	privateKeyRE = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)`)
+	keyEndRE     = regexp.MustCompile(`(?s)\A.*-----END [A-Z ]*PRIVATE KEY-----`)
 )
 
 // redactOutput is a command's output with anything that looks like a credential taken out: the
 // run's error is readable with SQL.
 func redactOutput(s string) string {
 	s = Redact(strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", ""))
+	s = privateKeyRE.ReplaceAllString(s, "…")
+	s = keyEndRE.ReplaceAllString(s, "…")
 	s = credentialRE.ReplaceAllString(s, "…")
+	s = headerRE.ReplaceAllString(s, "${1}…")
+	s = bearerRE.ReplaceAllString(s, "${1}…")
 	s = urlPasswordRE.ReplaceAllString(s, "${1}…@")
 	return assignedRE.ReplaceAllString(s, "${1}…")
 }

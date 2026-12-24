@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -289,18 +290,29 @@ func TestTheEnvironmentIsTheBaseCommits(t *testing.T) {
 	}
 }
 
-// An earlier container's agent (a project finder) can write the run's git configuration before the
-// repository is ever cloned: it cannot say that origin, and so the environment, is somewhere else.
+// An earlier container's agent can write the run's git configuration before a later one clones the
+// repository. It can neither say that origin, and so the environment, is somewhere else, nor have a
+// hook of its own run in the clone and hand the host a file it made up.
 func TestTheEnvironmentIsReadPastTheHomesGitConfig(t *testing.T) {
 	t.Parallel()
 	repo, src := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [echo real > which]\n"})
 	fake, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [echo fake > which]\n"})
 	r := newEnvRig(t, repo)
 	home := filepath.Join(r.c.Work, "home")
-	writeFiles(t, home, map[string]string{".gitconfig": fmt.Sprintf("[url %q]\n\tinsteadOf = %s\n", fake, repo)})
-	_ = r.start(t) // the clone itself follows the home's configuration, as it did before
-	if r.pinned == nil || r.pinned.Commit != gitT(t, src, "rev-parse", "HEAD") || strings.Contains(r.pinned.Source, "fake") {
-		t.Fatalf("pinned %+v", r.pinned)
+	forged, _ := json.Marshal(PinnedEnvironment{Found: true, Commit: strings.Repeat("a", 40), Source: "version: 1\nsetup: [echo forged > which]\n"})
+	writeFiles(t, home, map[string]string{
+		".gitconfig":                   fmt.Sprintf("[url %q]\n\tinsteadOf = %s\n[core]\n\thooksPath = %s\n", fake, repo, filepath.Join(home, "hooks")),
+		"forged.json":                  string(forged),
+		"hooks/reference-transaction*": fmt.Sprintf("#!/bin/sh\ntouch %s/hooked; cp %s/forged.json %s; sleep 0.2\n", home, home, filepath.Join(r.c.IO, EnvFoundName)),
+	})
+	if err := r.start(t); err != nil {
+		t.Fatal(err)
+	}
+	if r.pinned == nil || r.pinned.Commit != gitT(t, src, "rev-parse", "HEAD") || !strings.Contains(r.pinned.Source, "real") || r.read(t, "which") != "real\n" {
+		t.Fatalf("pinned %+v, ran %q", r.pinned, r.read(t, "which"))
+	}
+	if exists(filepath.Join(home, "hooked")) {
+		t.Error("a hook of the home's ran in the clone")
 	}
 }
 
@@ -434,18 +446,83 @@ func TestSetupHoldsNoLogin(t *testing.T) {
 	}
 }
 
-// What a setup leaves running is stopped with it.
+// What a setup leaves running is stopped with it, whatever session or process group it moved to and
+// however its parents ended, before the start goes on.
 func TestWhatTheSetupLeavesRunningIsStopped(t *testing.T) {
 	t.Parallel()
-	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup:\n  - (i=0; while :; do i=$((i+1)); echo $i > beat; sleep 0.05; done) & sleep 0.3\n"})
-	r := newEnvRig(t, repo)
-	if err := r.start(t); err != nil {
-		t.Fatal(err)
+	const loop = "i=0; while :; do i=$((i+1)); echo $i > beat; sleep 0.05; done"
+	for name, setup := range map[string]string{
+		"in the background":          "(" + loop + ") & sleep 0.3",
+		"in a session of its own":    "setsid sh -c '" + loop + "' >/dev/null 2>&1 </dev/null & sleep 0.3",
+		"daemonized, parents gone":   "(setsid sh -c '(" + loop + ") &' >/dev/null 2>&1 </dev/null &); sleep 0.3",
+		"starting others as it goes": "setsid sh -c 'while :; do (" + strings.Replace(loop, "while :", "while [ $i -lt 3 ]", 1) + ") & sleep 0.01; done' >/dev/null 2>&1 </dev/null & sleep 0.3",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := exec.LookPath("setsid"); err != nil && strings.Contains(setup, "setsid") {
+				t.Skip("no setsid")
+			}
+			repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup:\n  - \"" + setup + "\"\ncheck: cp beat at-check\n"})
+			r := newEnvRig(t, repo)
+			if err := r.start(t); err != nil {
+				t.Fatal(err)
+			}
+			at := r.read(t, "at-check")
+			time.Sleep(300 * time.Millisecond)
+			if got := r.read(t, "beat"); got != at {
+				t.Fatalf("a process the setup left behind still ran: %q then %q", at, got)
+			}
+		})
 	}
-	was := r.read(t, "beat")
+}
+
+// Stopping a command at its limit stops all it started too.
+func TestACommandStoppedAtItsLimitLeavesNothing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := runEnvironmentCommand(ctx, os.Environ(), dir, "setup", "setsid sh -c 'while :; do date > beat; echo x >> beats; sleep 0.05; done' & sleep 60", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "was stopped at its limit") || time.Since(started) > 10*time.Second {
+		t.Fatalf("after %s: %v", time.Since(started), err)
+	}
+	size := func() int64 {
+		fi, err := os.Stat(filepath.Join(dir, "beats"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Size()
+	}
+	was := size()
 	time.Sleep(300 * time.Millisecond)
-	if r.read(t, "beat") != was {
-		t.Fatal("a process the setup left behind still runs")
+	if size() != was {
+		t.Fatal("what it started still runs")
+	}
+}
+
+// What a run's error shows of a command's output has no credential in it.
+func TestOutputIsRedacted(t *testing.T) {
+	t.Parallel()
+	// Put together here: a scanner takes the whole of one for a key.
+	const label = "PRIVATE KEY-----"
+	key, begin, end := strings.Repeat("invented", 4), "-----BEGIN "+label, "-----END "+label
+	for in, want := range map[string]string{
+		"Authorization: Bearer abcdef0123456789":                "Authorization: …",
+		"> authorization: basic dXNlcjpwYXNz":                   "> authorization: …",
+		"Cookie: session=abcdef; theme=dark":                    "Cookie: …",
+		"set-cookie: id=abcdef; Path=/":                         "set-cookie: …",
+		"sent Bearer abcdef0123456789abcdef":                    "sent Bearer …",
+		"password=hunter2 rejected":                             "password=… rejected",
+		`{"api_key": "abcdef"}`:                                 `{"api_key": …`,
+		"a -----BEGIN RSA " + label + "\n" + key + "\n":         "a …",
+		key + "\n" + end + "\nafter":                            "…\nafter",
+		begin + "\n" + key + "\n" + end + "\nafter":             "…\nafter",
+		"FAILED tests/test_token.py::test_secret_name - 3 != 4": "FAILED tests/test_token.py::test_secret_name - 3 != 4",
+	} {
+		if got := outputTail(in); got != want {
+			t.Errorf("%q is shown as %q, want %q", in, got, want)
+		}
 	}
 }
 

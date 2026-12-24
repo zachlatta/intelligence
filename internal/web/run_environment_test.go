@@ -194,6 +194,41 @@ func TestV2RunWhoseSetupFails(t *testing.T) {
 	}
 }
 
+// Only the host's own word sends a run back to its pool for want of room. A setup that prints it, or
+// writes it as the run's status, fails the run and says why.
+func TestV2RunWhoseSetupClaimsThereIsNoRoom(t *testing.T) {
+	t.Parallel()
+	for name, setup := range map[string]string{
+		"printed":       "echo \"" + runner.NoServiceRoom + "try again\"; exit 1",
+		"as the status": "echo '{\"phase\":\"failed\",\"error\":\"" + strings.ReplaceAll(runner.NoServiceRoom, "'", "\\u0027") + "try again\"}' > \"$(cat \"$HOME/io\")/" + runner.StatusName + "\"; sleep 5; exit 1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g, eng := newEnvironmentRig(t, map[string]string{runner.EnvironmentFile: environmentYAML("64", "setup: [sh ./claim]\n"), "claim": setup + "\n"})
+			run := g.start(g.workflow("Ship it", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Add a feature")
+			dir := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12])
+			if err := os.MkdirAll(filepath.Join(dir, "work", "home"), 0o700); err != nil { // where the container's io directory is, in this rig
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "work", "home", "io"), []byte(filepath.Join(dir, "io")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			g.pass()
+			g.deliver()
+			var status, errText string
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, error FROM workflow_runs WHERE id = $1`, run).Scan(&status, &errText); err != nil {
+				t.Fatal(err)
+			}
+			if status != workflow.Failed || !strings.Contains(errText, "try again") {
+				t.Fatalf("the run is %s: %q", status, errText)
+			}
+			if got := eng.names(); len(got) != 0 {
+				t.Fatalf("left %v", got)
+			}
+		})
+	}
+}
+
 // A host with no room for a run's services sends the run back to its pool; it starts there once
 // there is room for both, in a new container with its services. One no host could ever take fails.
 func TestV2RunWaitsForRoomForItsServices(t *testing.T) {

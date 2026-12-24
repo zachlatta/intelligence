@@ -167,12 +167,8 @@ func (d Docker) Exec(ctx context.Context, container, user, dir string, argv []st
 	if name == "" {
 		name = "docker"
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	out, err := cmd.CombinedOutput()
-	if len(out) > maxExecOutput {
-		out = out[len(out)-maxExecOutput:]
-	}
-	res := ExecResult{Output: string(out)}
+	out, err := outputEnd(exec.CommandContext(ctx, name, args...))
+	res := ExecResult{Output: out}
 	var ee *exec.ExitError
 	switch {
 	case errors.As(err, &ee):
@@ -183,6 +179,15 @@ func (d Docker) Exec(ctx context.Context, container, user, dir string, argv []st
 		return res, err
 	}
 	return res, nil
+}
+
+// outputEnd runs cmd and returns the last maxExecOutput bytes of what it prints, holding no more
+// of it than that however much it is: a container prints what it likes.
+func outputEnd(cmd *exec.Cmd) (string, error) {
+	out := &tailBuffer{max: maxExecOutput}
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	return string(out.b), err
 }
 
 func (d Docker) Stop(ctx context.Context, container string, grace time.Duration) error {
@@ -230,11 +235,7 @@ func (d Docker) Logs(ctx context.Context, container string) (string, error) {
 	if name == "" {
 		name = "docker"
 	}
-	out, err := exec.CommandContext(ctx, name, "logs", "--tail", "20", container).CombinedOutput()
-	if len(out) > maxExecOutput {
-		out = out[len(out)-maxExecOutput:]
-	}
-	return string(out), err
+	return outputEnd(exec.CommandContext(ctx, name, "logs", "--tail", "20", container))
 }
 
 func (d Docker) Running(ctx context.Context, container string) (bool, error) {

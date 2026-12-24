@@ -186,6 +186,8 @@ type Config struct {
 	// environment the one the run uses, once Prepare settled it (pinEnvironment); nil for none.
 	Environment bool
 	environment *Environment
+	// proof is the host's (EnvProofName), kept in memory only until finishEnvironment.
+	proof []byte
 
 	// relay is the loopback address of the gateway relay Supervise serves for the daemon's
 	// agents ("" when the container has no gateway).
@@ -436,6 +438,15 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 			return st, err
 		}
 	}
+	// The clone before anything reads the run's HOME, which outlives a container: what an earlier agent
+	// of the run left there takes no part in it, nor in which environment is read from it.
+	kept := repo != "" && isCheckout(repo)
+	if repo != "" && !kept {
+		var err error
+		if st, err = c.freshCheckout(ctx, st, cloneURL); err != nil {
+			return st, err
+		}
+	}
 	env := c.gitEnv()
 	for _, kv := range [][2]string{
 		{"credential.https://github.com.helper", ""}, // clear any helper before ours
@@ -457,20 +468,46 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 			return st, err
 		}
 	}
-	if repo == "" {
-		// No repository yet (a V2 run's project finder): git is configured, nothing to check out.
-		return st, nil
-	}
-	if fi, err := os.Stat(filepath.Join(repo, ".git")); err == nil && fi.IsDir() {
+	if kept {
 		// The volume outlived its container (a restart): its checkout is at least as new as any
 		// checkpoint, so it is kept as it is.
 		st.Head, _ = git(ctx, env, repo, "rev-parse", "HEAD")
 		st.Base = c.Base
 		return st, c.keptEnvironment()
 	}
+	// With no repository yet (a V2 run's project finder) git is configured, and that is all.
+	return st, nil
+}
+
+// cleanGitEnv is gitEnv with a HOME and a git configuration of its own, in dir: the credential helper
+// and nothing else, so no hook, URL rewrite or filter from the run's HOME.
+func (c *Config) cleanGitEnv(dir string) ([]string, error) {
+	const config = "[credential \"https://github.com\"]\n\thelper =\n\thelper = !intelligence git-credential\n\tuseHttpPath = true\n[init]\n\tdefaultBranch = main\n"
+	name := filepath.Join(dir, "gitconfig")
+	if err := os.WriteFile(name, []byte(config), 0o600); err != nil {
+		return nil, err
+	}
+	return withEnv(c.gitEnv(), "HOME="+dir, "XDG_CONFIG_HOME="+dir, "GIT_CONFIG_GLOBAL="+name), nil
+}
+
+// freshCheckout clones the repository on the run's branch into st.Repo, settles the run's
+// environment and restores the checkpoint in IO/restore.
+func (c *Config) freshCheckout(ctx context.Context, st Status, cloneURL string) (Status, error) {
+	clean, err := os.MkdirTemp("", "clone-*")
+	if err != nil {
+		return st, err
+	}
+	defer func() { _ = os.RemoveAll(clean) }()
+	env, err := c.cleanGitEnv(clean)
+	if err != nil {
+		return st, err
+	}
+	repo := st.Repo
 	c.report(Status{Phase: PhaseCloning, Repo: repo, Branch: c.Branch})
 	tmp := repo + ".clone"
-	_ = os.RemoveAll(tmp)
+	if err := os.RemoveAll(tmp); err != nil {
+		return st, err
+	}
 	if _, err := git(ctx, env, c.Work, "clone", "--filter=blob:none", "--no-checkout", "--", cloneURL, tmp); err != nil {
 		return st, err
 	}
@@ -487,25 +524,15 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 	if err != nil {
 		return st, err
 	}
-	from := "refs/remotes/origin/" + base
-	if fresh, err := c.pinEnvironment(ctx, cloneURL, base, restoring); err != nil {
-		return st, err
-	} else if fresh != "" {
-		// The checkout starts from the commit its environment was read at, though the branch may have
-		// moved on since the clone.
-		if _, err := git(ctx, env, tmp, "cat-file", "-e", fresh+"^{commit}"); err != nil {
-			if _, err := git(ctx, env, tmp, "fetch", "--filter=blob:none", "origin"); err != nil {
-				return st, err
-			}
-		}
-		from = fresh
-	}
-	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, from); err != nil {
-		return st, err
-	}
-	// The commit the run starts from, for its sign-off reviews (startBaseKey).
-	start, err := git(ctx, env, tmp, "rev-parse", "--verify", from+"^{commit}")
+	// The commit the run starts from: its environment's, and its sign-off reviews' (startBaseKey).
+	start, err := git(ctx, env, tmp, "rev-parse", "--verify", "refs/remotes/origin/"+base+"^{commit}")
 	if err != nil {
+		return st, err
+	}
+	if err := c.pinEnvironment(ctx, env, tmp, start, restoring); err != nil {
+		return st, err
+	}
+	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/"+base); err != nil {
 		return st, err
 	}
 	if restoring {
@@ -1153,6 +1180,10 @@ func Supervise(ctx context.Context, c *Config) error {
 		c.report(Status{Phase: PhaseFailed, Branch: c.Branch, Error: err.Error()})
 		return err
 	}
+	// First of all: nothing of the repository's or of the run's agents' has run here yet.
+	if err := c.takeProof(); err != nil {
+		return fail(err)
+	}
 	st, err := Prepare(ctx, c)
 	if err != nil {
 		return fail(err)
@@ -1235,6 +1266,10 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 	}
 	switch {
 	case len(args) == 0:
+		if err := keepMemoryPrivate(); err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())
+			return 1
+		}
 		if err := Supervise(ctx, &c); err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())
 			return 1

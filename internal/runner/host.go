@@ -221,6 +221,9 @@ type state struct {
 	// Environment is the repository's environment the run uses (environment.go); nil before one is
 	// settled, or for a run that looks for none.
 	Environment *PinnedEnvironment `json:"environment,omitempty"`
+	// Isolated: the environment's setup may be running, so the container has the setup's gateway token
+	// and a closed agent socket (isolate), whatever host client looks after it.
+	Isolated bool `json:"isolated,omitempty"`
 	// CreatedAt is when this container generation was created on this host.
 	CreatedAt time.Time `json:"created_at,omitzero"`
 }
@@ -533,8 +536,14 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	m.noteStart(spec.RunID, spec.Generation)
 	// One container per run: the run's earlier one (if this host has one) goes.
+	finder := m.finderBefore(ctx, spec)
 	m.detach(spec.RunID)
 	if err := m.cfg.Engine.RemoveRun(ctx, spec.RunID); err != nil {
+		_ = m.api.revoke(ctx, root.Token, name, "container_exit")
+		return CreateResult{}, err
+	}
+	kept, err := m.dropFinderWork(finder)
+	if err != nil {
 		_ = m.api.revoke(ctx, root.Token, name, "container_exit")
 		return CreateResult{}, err
 	}
@@ -555,7 +564,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
 		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
-		BotID: spec.BotID, CreatedAt: m.now().UTC()}
+		BotID: spec.BotID, CreatedAt: m.now().UTC(), Transcripts: kept}
 	reportWith := func(ctx context.Context, phase, detail, head, restored string) {
 		if err := m.api.report(ctx, st.owner(), phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
 			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
@@ -604,11 +613,18 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		if err := m.loadEnvironment(ctx, r); err != nil {
 			return fail(fmt.Errorf("the run's environment: %w", err))
 		}
+		if err := m.giveProof(r); err != nil {
+			return fail(fmt.Errorf("the run's environment: %w", err))
+		}
 	}
 	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && spec.Repo != "" && !spec.NoRestore {
 		if err := m.fetchRestore(ctx, r, filepath.Join(ioDir, RestoreName)); err != nil {
 			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
 		}
+	}
+	if isCheckout(filepath.Join(work, repoName)) || exists(filepath.Join(ioDir, RestoreName)) {
+		// A run that has already worked and pinned none has none: its runner looks for no file.
+		r.env.settled = true
 	}
 	if err := m.serveAgentSock(r); err != nil {
 		return fail(err)
@@ -717,7 +733,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 			case PhaseReady:
 				return s, m.restoreLogins(ctx, r)
 			case PhaseFailed:
-				return s, fmt.Errorf("the run container failed: %s", s.Error)
+				return s, fmt.Errorf(containerFailed+"%s", s.Error)
 			default:
 				if rerr := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
 					Phase: s.Phase, Head: s.Head}); rerr != nil {
@@ -735,7 +751,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 				}
 			}
 		}
-		if r.env.on && !r.env.pinned {
+		if r.env.on && !r.env.settled {
 			more, err := m.pinFound(ctx, r)
 			if err != nil {
 				return s, err
@@ -745,7 +761,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 		if checks++; checks%25 == 0 {
 			if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err == nil && !ok {
 				if s, err := ReadStatus(ioDir); err == nil && s.Phase == PhaseFailed {
-					return s, fmt.Errorf("the run container failed: %s", s.Error)
+					return s, fmt.Errorf(containerFailed+"%s", s.Error)
 				}
 				return s, m.exited(ctx, r.st.Container)
 			}
@@ -837,6 +853,7 @@ func (m *Manager) load(runID string) (*run, error) {
 	}
 	tok := r.st.Root
 	r.root.Store(&tok)
+	r.closed.Store(r.st.Isolated)
 	return r, nil
 }
 
@@ -877,9 +894,18 @@ func (r *run) hasCheckout() bool {
 	return isCheckout(filepath.Join(r.dir, "work", name))
 }
 
-// renewGateway derives a new gateway token from the run's credential and writes it to io.
+// renewGateway derives a new gateway token from the run's credential and writes it to io: the
+// run's own, or the setup's while the container is isolated.
 func (m *Manager) renewGateway(ctx context.Context, r *run) error {
-	g, err := m.api.deriveGateway(ctx, r.st.Root, r.st.Container, r.st.Providers, r.st.Routes, r.st.CapTokens)
+	derive := func() (GatewayToken, error) {
+		return m.api.deriveGateway(ctx, r.st.Root, r.st.Container, r.st.Providers, r.st.Routes, r.st.CapTokens)
+	}
+	if r.st.Isolated {
+		derive = func() (GatewayToken, error) {
+			return m.api.deriveSetupToken(ctx, r.st.Root, r.st.Container, setupTokenTTL)
+		}
+	}
+	g, err := derive()
 	if err != nil {
 		return err
 	}

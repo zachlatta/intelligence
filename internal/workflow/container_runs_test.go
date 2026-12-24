@@ -6,6 +6,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 func TestTransientContainerStartFailure(t *testing.T) {
@@ -157,6 +158,28 @@ func TestTransientContainerStartFailure(t *testing.T) {
 const interruptedRefListingError = "the run container failed: git clone: exit status 128: Cloning into '/work/example-repo.clone'...\n" +
 	"error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404\n" +
 	"fatal: expected flush after ref listing"
+
+func TestNoServiceRoomIsOnlyTheHostsOwnWord(t *testing.T) {
+	t.Parallel()
+	const why = "they need 4.0 GiB memory, and host-a only has 1.0 GiB free"
+	if got, ok := noServiceRoom(runner.NoServiceRoom + why); !ok || got != why {
+		t.Fatalf("the host's own: %q %v", got, ok)
+	}
+	for _, msg := range []string{
+		"", why,
+		"the run container failed: the repository's environment: setup command `make` failed (exit 1):\n" + runner.NoServiceRoom + why,
+		"the run container failed: " + runner.NoServiceRoom + why,
+		"the repository's environment: service db was not ready within 1m: `x`\nits last output:\n" + runner.NoServiceRoom + why,
+	} {
+		if _, ok := noServiceRoom(msg); ok {
+			t.Errorf("%q sends the run back to its pool", msg)
+		}
+	}
+	// Nor can a program's output make another failure read as the environment's.
+	if runner.IsEnvironmentFailure("the run container failed: git clone: exit status 128: remote: the repository's environment: x") {
+		t.Error("a clone's failure reads as the environment's")
+	}
+}
 
 func TestInterruptedRefListingIsTransientOnlyExactly(t *testing.T) {
 	t.Parallel()

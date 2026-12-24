@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -145,6 +146,36 @@ func TestDockerServiceIsConfined(t *testing.T) {
 	}
 }
 
+// What a service or its ready command prints never piles up in the host client, which serves every
+// run on the host: it keeps the end and no more.
+func TestDockerOutputIsBounded(t *testing.T) {
+	t.Parallel()
+	image := dockerPostgresByDigest(t)
+	d, name := Docker{}, "environment-test-output-"+randomRunID(t)[:8]
+	dockerT(t, "run", "-d", "--name", name, "--network", "none", "--log-driver", "local", "--entrypoint", "sh", image, "-c",
+		"head -c 40000000 /dev/zero | tr '\\0' x; echo the end; sleep 60")
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	res, _ := d.Exec(ctx, name, "", "", []string{"sh", "-c", "yes"})
+	if n := len(res.Output); n == 0 || n > maxExecOutput {
+		t.Errorf("Exec kept %d bytes", n)
+	}
+	waitFor(t, "end of the output", func() bool {
+		out, err := d.Logs(t.Context(), name)
+		if len(out) > maxExecOutput {
+			t.Fatalf("Logs kept %d bytes", len(out))
+		}
+		return err == nil && strings.HasSuffix(strings.TrimSpace(out), "the end")
+	})
+	runtime.ReadMemStats(&after)
+	if grew := (after.HeapSys - before.HeapSys) >> 20; int64(grew) > 64 {
+		t.Errorf("the heap grew by %d MB", grew)
+	}
+}
+
 // Capabilities are the fewest the official Postgres needs: with any one of them missing it does
 // not start.
 func TestDockerPostgresNeedsEachCapability(t *testing.T) {
@@ -229,10 +260,23 @@ func TestEnvironmentOnDocker(t *testing.T) {
 		"    ready: pg_isready -h 127.0.0.1 -U postgres -d app\n    memoryMB: 256\n" +
 		"env: {DATABASE_URL: \"postgresql://postgres:postgres@postgres:5432/app\"}\n" +
 		"setup:\n  - psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -c 'CREATE TABLE IF NOT EXISTS widgets (n int)' -c 'INSERT INTO widgets VALUES (7)'\n" +
-		"  - cat \"/run/intelligence/sock/gateway.json\" > setup-gateway.json; env > setup.env\n" +
+		"  - cat \"/run/intelligence/sock/gateway.json\" > setup-gateway.json; env > setup.env; ls -a /run/intelligence/sock > setup.io\n" +
+		"  - sh ./look\n" +
+		"  - \"setsid sh -c 'while :; do cat /run/intelligence/sock/gateway.json >> left-behind; sleep 0.05; done' >/dev/null 2>&1 </dev/null & sleep 0.3\"\n" +
 		"check: test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT sum(n) FROM widgets')\" = 7\n"
 	gates := "checks:\n  - name: database\n    run: test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT sum(n) FROM widgets')\" = 7\n"
-	_, src := repoWith(t, map[string]string{EnvironmentFile: file, GatesFile: gates})
+	// The runner and what runs the setup keep their memory from it, though they have the same user.
+	look := `for p in /proc/[0-9]*; do
+  case "$(tr '\0' ' ' < $p/cmdline 2>/dev/null)" in
+  "/usr/local/bin/intelligence runner "*|"intelligence-confine "*)
+    echo $p >> setup.runners
+    cat $p/environ $p/maps >> setup.memory 2>/dev/null
+    ls $p/fd >> setup.memory 2>/dev/null ;;
+  esac
+done
+true
+`
+	_, src := repoWith(t, map[string]string{EnvironmentFile: file, GatesFile: gates, "look": look})
 	bare := filepath.Join(filepath.Dir(src), "app.git")
 
 	state, err := os.MkdirTemp("", "ir")
@@ -289,6 +333,19 @@ func TestEnvironmentOnDocker(t *testing.T) {
 		}
 		if b, err := os.ReadFile(filepath.Join(dir, "work", "app", "setup.env")); err != nil || bytes.Contains(b, []byte("INTELLIGENCE_")) || bytes.Contains(b, []byte("igt_test")) {
 			t.Errorf("the setup's environment (%v):\n%s", err, b)
+		}
+		read := func(name string) string {
+			b, _ := os.ReadFile(filepath.Join(dir, "work", "app", name))
+			return string(b)
+		}
+		if n := strings.Count(read("setup.runners"), "\n"); n != 2 || read("setup.memory") != "" {
+			t.Errorf("the setup saw %d of the runner's processes and read %d bytes of theirs", n, len(read("setup.memory")))
+		}
+		if strings.Contains(read("setup.io"), EnvProofName) {
+			t.Error("the setup saw the host's proof")
+		}
+		if left := read("left-behind"); !strings.Contains(left, "igt_setup") || strings.Contains(left, "igt_test") {
+			t.Errorf("what the setup left behind read %s", left)
 		}
 	}
 	first, second := containers[runs[0]], containers[runs[1]]

@@ -570,10 +570,10 @@ func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, rea
 	return err
 }
 
-// noServiceRoom is why a start's host had no room for the run's services, if that is what msg says.
+// noServiceRoom is why a start's host had no room for the run's services, if that is what msg is:
+// the host's own error starts with it, and anything a container or its programs said comes later in one.
 func noServiceRoom(msg string) (string, bool) {
-	_, why, ok := strings.Cut(msg, runner.NoServiceRoom)
-	return why, ok
+	return strings.CutPrefix(msg, runner.NoServiceRoom)
 }
 
 // requeueForServices sends a run whose host has no room for its services back to its pool, which

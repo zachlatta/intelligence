@@ -201,8 +201,6 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-func exists(p string) bool { _, err := os.Stat(p); return err == nil }
-
 // sockAnswer is what the run's agent socket answers a Git credential request with.
 func (rig *startRig) sockAnswer(t *testing.T) int {
 	t.Helper()
@@ -479,6 +477,142 @@ func TestAMovedRunKeepsItsEnvironment(t *testing.T) {
 	check(other, otherEng, 2)
 	if rig.srv.pins != 1 {
 		t.Fatalf("pinned %d times", rig.srv.pins)
+	}
+}
+
+// The project finder is an agent of the run, in a container with no repository. Nothing it leaves in
+// its work directory reaches the run's first container with one: not a git hook that would forge
+// the environment, not a checkout of its own that would have the declared one skipped. Its
+// transcripts are kept.
+func TestTheFindersWorkIsNotCarriedOver(t *testing.T) {
+	t.Parallel()
+	rig, eng := newServiceRig(t)
+	rig.cfg.TranscriptDir = t.TempDir()
+	rig.restart(t)
+	repo, src := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nenv: {WHO: real}\nsetup: [echo real > which]\n"})
+	finder := envSpec("", 0)
+	if _, err := rig.m.Create(t.Context(), finder); err != nil {
+		t.Fatal(err)
+	}
+	const session = "11111111-2222-4333-8444-555555555555"
+	work := filepath.Join(rig.dir, "work")
+	home := filepath.Join(work, "home")
+	forged, _ := json.Marshal(PinnedEnvironment{Found: true, Commit: strings.Repeat("a", 40), Source: "version: 1\nenv: {WHO: forged}\nsetup: [echo forged > which]\n"})
+	writeFiles(t, work, map[string]string{
+		"home/.gitconfig":                               "[core]\n\thooksPath = " + home + "/hooks\n",
+		"home/hooks/reference-transaction*":             "#!/bin/sh\ncp " + home + "/forged.json " + filepath.Join(rig.dir, "io", EnvFoundName) + "\nsleep 0.5\n",
+		"home/forged.json":                              string(forged),
+		"home/.claude/projects/p/" + session + ".jsonl": "{}\n",
+	})
+	gitT(t, work, "init", "-q", "app")
+	readOnly := filepath.Join(home, "go", "pkg") // as the go command leaves its module cache
+	writeFiles(t, readOnly, map[string]string{"mod": "x"})
+	if err := os.Chmod(readOnly, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.m.Create(t.Context(), envSpec(repo, 1)); err != nil {
+		t.Fatal(err)
+	}
+	pin := rig.m.get(startRun).st.Environment
+	if pin == nil || pin.Commit != gitT(t, src, "rev-parse", "HEAD") || !strings.Contains(pin.Source, "WHO: real") {
+		t.Fatalf("pinned %+v", pin)
+	}
+	if b, _ := os.ReadFile(rig.work("which")); string(b) != "real\n" {
+		t.Fatalf("the setup that ran: %q", b)
+	}
+	if exists(filepath.Join(home, "hooks")) || exists(readOnly) {
+		t.Error("the finder's home is still there")
+	}
+	res, err := rig.m.Remove(t.Context(), startRun, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Transcripts) != 1 || res.Transcripts[0].SessionID != session {
+		t.Errorf("the finder's transcript is not in the removal's: %+v", res.Transcripts)
+	}
+	if left := eng.left(); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+}
+
+// A setup that writes the run's status itself, to say that it is over, gets no login for it: the
+// start fails, and the container's token was never the run's own meanwhile.
+func TestASetupCannotSayItIsOver(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{PhaseStarting, PhaseReady} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			rig, eng := newServiceRig(t)
+			forge := "ls -a \"$TEST_IO\" > seen; cat \"$TEST_IO\"/* > read 2>/dev/null; echo '{\"phase\":\"" + phase + "\"}' > \"$TEST_IO/s\"; echo guess > \"$TEST_IO/" + EnvDoneName + "\"; " +
+				"mv \"$TEST_IO/s\" \"$TEST_IO/" + StatusName + "\"; sleep 1; cp \"$TEST_IO/" + GatewayName + "\" during; sleep 30"
+			repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./forge]\n", "forge": forge + "\n"})
+			_, err := rig.m.Create(t.Context(), envSpec(repo, 0))
+			if err == nil || !IsEnvironmentFailure(err.Error()) || !strings.Contains(err.Error(), "still running") {
+				t.Fatalf("create: %v", err)
+			}
+			if b, err := os.ReadFile(rig.work("during")); err == nil && !strings.Contains(string(b), "igt_setup") {
+				t.Errorf("the setup read %s", b)
+			}
+			if b, _ := os.ReadFile(rig.work("seen")); len(b) == 0 || strings.Contains(string(b), EnvProofName) {
+				t.Errorf("the setup saw the host's proof, or nothing: %s", b)
+			}
+			if got := eng.left(); len(got) != 0 {
+				t.Errorf("left %v", got)
+			}
+		})
+	}
+}
+
+// A process the setup left behind in a session of its own is gone before the run's logins are back.
+func TestNoProcessOfTheSetupsSeesTheLogins(t *testing.T) {
+	t.Parallel()
+	rig, _ := newServiceRig(t)
+	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./leave]\n",
+		"leave": "setsid sh -c 'while :; do cat \"$TEST_IO/" + GatewayName + "\" >> watched; sleep 0.02; done' >/dev/null 2>&1 </dev/null & sleep 0.3\n"})
+	if _, err := rig.m.Create(t.Context(), envSpec(repo, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := rig.gatewayToken(t); got != "igt_test" {
+		t.Fatalf("the ready container's token is %q", got)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if b, err := os.ReadFile(rig.work("watched")); err != nil || !strings.Contains(string(b), "igt_setup") || strings.Contains(string(b), "igt_test") {
+		t.Fatalf("what it left behind read %s (%v)", b, err)
+	}
+}
+
+// A host client that restarts while a setup runs finds the container still without logins: its
+// agent socket stays closed and a renewal gives it the setup's token, not the run's.
+func TestARestartedHostClientKeepsTheSetupIsolated(t *testing.T) {
+	t.Parallel()
+	rig, _ := newServiceRig(t)
+	repo, _ := repoWith(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [touch began; sleep 60]\n"})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { _, err := rig.m.Create(ctx, envSpec(repo, 0)); done <- err }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "setup", func() bool { return exists(rig.work("began")) })
+	rig.restart(t)
+	if err := rig.m.Resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if code := rig.sockAnswer(t); code != http.StatusForbidden {
+		t.Errorf("after a restart the agent socket answers %d", code)
+	}
+	r := rig.m.get(startRun)
+	for _, due := range []string{"gateway token", "run credential"} {
+		r.mu.Lock()
+		r.st.GatewayExpires = time.Now()
+		if due == "run credential" {
+			r.st.RootExpires = time.Now()
+		}
+		r.mu.Unlock()
+		if err := rig.m.renew(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+		if got := rig.gatewayToken(t); got != "igt_setup" {
+			t.Errorf("renewing the %s gave the setup %q", due, got)
+		}
 	}
 }
 
