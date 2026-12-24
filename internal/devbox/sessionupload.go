@@ -78,8 +78,9 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, id, hostName s
 		// The agents of runs that just ended or left are still being stopped: the next tick's
 		// upload has their last lines. One that will not stop does not hold it longer than that.
 		var stopping bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = $2
-			AND status IN ('queued', 'sent', 'running') AND expires_at > $3)`, hostName, hostclient.CancelAgentKind, now).Scan(&stopping); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = ANY($2)
+			AND status IN ('queued', 'sent', 'running') AND expires_at > $3)`, hostName,
+			[]string{hostclient.CancelAgentKind, hostclient.StopRunAgentsKind}, now).Scan(&stopping); err != nil {
 			return err
 		}
 		if stopping && now.Before(started.Add(limit/5)) {

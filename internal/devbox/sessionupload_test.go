@@ -193,6 +193,9 @@ func TestUploadDoesNotWaitLongForAnAgentToStop(t *testing.T) {
 	if b.uploads() != "0" {
 		t.Fatal("uploaded before the agent was asked to stop")
 	}
+	if n := b.text(`SELECT count(*) FROM commands WHERE host = $1 AND kind = 'stop_run_agents'`, uploadHost); n != "1" {
+		t.Fatalf("%s commands stop the canceled run's agents, want 1", n)
+	}
 	b.tick(end.Add(30 * time.Second))
 	b.waiting("a tick later")
 }

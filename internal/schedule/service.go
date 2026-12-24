@@ -576,10 +576,11 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 			ObjectType: "workflow_schedule",
 			ObjectID:   id,
 			Summary: map[string]any{
-				"name":        sc.Name,
-				"workflow_id": sc.WorkflowID,
-				"status":      sc.Status,
-				"cadence":     sc.Cadence(),
+				"name":         sc.Name,
+				"workflow_id":  sc.WorkflowID,
+				"status":       sc.Status,
+				"cadence":      sc.Cadence(),
+				"runs_may_end": sc.RunsMayEnd,
 			},
 		})
 	})
@@ -729,7 +730,7 @@ func auditState(sc Schedule) map[string]any {
 	return map[string]any{
 		"name": sc.Name, "workflow_id": sc.WorkflowID, "status": sc.Status, "cadence": sc.Cadence(), "host": sc.Host, "repo": sc.Repo,
 		"provider": sc.Provider, "model": sc.Model, "thinking": sc.Thinking, "overlap": sc.Overlap, "queue_priority": sc.QueuePriority,
-		"catch_up_seconds": sc.CatchUpSeconds, "max_runs": sc.MaxRuns, "expires_at": sc.ExpiresAt,
+		"catch_up_seconds": sc.CatchUpSeconds, "max_runs": sc.MaxRuns, "expires_at": sc.ExpiresAt, "runs_may_end": sc.RunsMayEnd,
 	}
 }
 
