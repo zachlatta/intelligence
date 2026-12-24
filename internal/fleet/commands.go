@@ -208,10 +208,10 @@ func (r *Registry) expireCommands(ctx context.Context, at time.Time, scope strin
 }
 
 type ClaimOptions struct {
-	StreamID      string
-	Replay        bool // resend ordinary unfinished commands on connect
-	RetryReady    bool // the stream has acknowledged its report of what the host supports (retry keys, bot lanes)
-	ReplayRetries bool // resend unfinished commands that need it on the first claim after that report
+	StreamID      string // the claiming stream, which must be the host's now; "" for none (tests)
+	Replay        bool   // resend ordinary unfinished commands on connect
+	RetryReady    bool   // the stream has acknowledged its report of what the host supports (retry keys, bot lanes)
+	ReplayRetries bool   // resend unfinished commands that need it on the first claim after that report
 }
 
 // Claim marks eligible commands sent and returns them oldest first. Overdue
@@ -221,9 +221,16 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 	if err := r.expireCommands(ctx, at, "host = $2", host); err != nil {
 		return nil, err
 	}
-	rows, err := r.p.Query(ctx, `UPDATE commands SET status = CASE WHEN status = 'queued' THEN 'sent' ELSE status END,
+	// A stream takes commands only while it is the host's. One that another has replaced can run on for
+	// a while (its connection is dead, or it has not heard yet), and what it marked sent the new
+	// one, which sends again what has no result only when it starts, might never look at. FOR SHARE has
+	// this and Attach wait for each other, so the new stream's first claim sees all this one took.
+	rows, err := r.p.Query(ctx, `WITH current AS MATERIALIZED (
+			SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid FOR SHARE)
+		UPDATE commands SET status = CASE WHEN status = 'queued' THEN 'sent' ELSE status END,
 		sent_at = coalesce(sent_at, $2), attempts = attempts + 1
 		WHERE id IN (SELECT id FROM commands WHERE host = $1 AND expires_at > $2
+			AND ($4 = '' OR EXISTS (SELECT 1 FROM current))
 			AND (status = 'queued' OR (status IN ('sent', 'running')
 				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' THEN $3::boolean ELSE $6::boolean END))
 			AND (NOT args ? 'laneId' OR ($5 AND EXISTS (

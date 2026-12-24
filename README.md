@@ -2354,7 +2354,8 @@ open, dialing again 5 seconds after it drops. Each frame is a JSON `hostclient.F
 Each side pings the other: the host every 30 seconds (an unanswered ping, or a frame not acked in 30
 seconds, drops the stream, and the host dials again) and the server every 20 seconds, recording the
 host as seen. A newer stream for the same host takes it over and ends the older one, on whichever
-server instance holds it.
+server instance holds it. Only the host's current stream is given commands (`fleet.Claim`): one that was
+replaced could mark a command sent and write it to a connection no one reads.
 
 Server instances learn of each other's changes through Postgres `NOTIFY` on the `fleet` channel
 (`fleet.Changes`): a queued command, a command's update, a stream taking a host over, a workflow
