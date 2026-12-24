@@ -111,6 +111,10 @@ func Status(err error) int {
 	if errors.As(err, &e) {
 		return e.Status
 	}
+	var hb *AlertHeldBackError
+	if errors.As(err, &hb) {
+		return 409
+	}
 	return 500
 }
 

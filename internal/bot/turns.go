@@ -447,6 +447,24 @@ func passes(policy, urgency string) bool {
 	return false
 }
 
+// noticeHeldBackReason returns the reason a bot's notify policy or quiet hours hold back a notice
+// at urgency, or "" when it is allowed through. Emergency notices are never held back.
+func noticeHeldBackReason(policy string, quietRaw json.RawMessage, urgency string, now time.Time) string {
+	if urgency == UrgencyEmergency {
+		return ""
+	}
+	var quiet QuietHours
+	_ = json.Unmarshal(quietRaw, &quiet)
+	switch {
+	case !passes(policy, urgency):
+		return "held back: the bot's notify policy is " + policy
+	case urgency != UrgencyUrgent && quiet.quiet(now):
+		return "held back: quiet hours"
+	default:
+		return ""
+	}
+}
+
 // Notify tells the account's owner what the turn host is running asks: a notification_events
 // row (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
 // bot's notify policy or quiet hours hold it back. A turn sends at most one ordinary notice and
@@ -548,14 +566,8 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if msgID == 0 {
 			msgID = turnMessageIDTx(ctx, tx, t.ID)
 		}
-		var quiet QuietHours
-		_ = json.Unmarshal(b.QuietHours, &quiet)
-		switch {
-		case !isEmergency && !passes(b.NotifyPolicy, urgency):
-			out.Reason = "held back: the bot's notify policy is " + b.NotifyPolicy
-			return nil
-		case !isEmergency && urgency != UrgencyUrgent && quiet.quiet(now):
-			out.Reason = "held back: quiet hours"
+		if reason := noticeHeldBackReason(b.NotifyPolicy, b.QuietHours, urgency, now); reason != "" {
+			out.Reason = reason
 			return nil
 		}
 		formattedTitle = clipText(noticeTitle(b.Name, title), maxNoticeTitle)

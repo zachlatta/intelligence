@@ -491,9 +491,7 @@ func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, 
 
 // noticeMessageTx is noticeTx linking directly to msgID (when > 0) inside thread.
 func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID int64, kind, title, body, urgency string, now time.Time) (*pending, error) {
-	var quiet QuietHours
-	_ = json.Unmarshal(b.QuietHours, &quiet)
-	if !passes(b.NotifyPolicy, urgency) || (urgency != UrgencyUrgent && urgency != UrgencyEmergency) && quiet.quiet(now) {
+	if noticeHeldBackReason(b.NotifyPolicy, b.QuietHours, urgency, now) != "" {
 		return nil, nil
 	}
 	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)

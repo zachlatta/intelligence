@@ -222,6 +222,37 @@ export function archivedQuery(botId: string): string {
 FROM bots b WHERE b.id = ${sqlLiteral(botId)}::uuid AND b.deleted_at IS NOT NULL`;
 }
 
+export function alertKeysQuery(botId: string): string {
+  return `SELECT id::text, device_name, key_prefix, created_at, expires_at, last_used_at, revoked_at, active
+FROM bot_alert_key_status WHERE bot_id = ${sqlLiteral(botId)}::uuid
+ORDER BY active DESC, created_at DESC, id DESC LIMIT 100`;
+}
+
+export interface AlertKeyRow {
+  id: string;
+  deviceName: string;
+  prefix: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt: string;
+  revokedAt: string;
+  active: boolean;
+}
+
+export function alertKeyRow(r: unknown[]): AlertKeyRow {
+  const text = (i: number): string => (r[i] == null ? "" : String(r[i]));
+  return {
+    id: text(0),
+    deviceName: text(1),
+    prefix: text(2),
+    createdAt: text(3),
+    expiresAt: text(4),
+    lastUsedAt: text(5),
+    revokedAt: text(6),
+    active: r[7] === true,
+  };
+}
+
 // What the bot forms offer.
 export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY token = 'frontier_models_model' DESC, lower(name), token`;
 export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDER BY name`;

@@ -440,6 +440,29 @@ export interface BotOwnerRulesRequest {
   expectSha256?: string;
 }
 
+export interface BotAlertKey {
+  id: string;
+  botId: string;
+  deviceName: string;
+  prefix: string;
+  key?: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+}
+
+export interface CreateBotAlertKeyRequest {
+  deviceName: string;
+  ttlDays?: number;
+  expiresAt?: string;
+}
+
+export interface RevokeBotAlertKeyResponse {
+  id: string;
+  revoked: boolean;
+}
+
 export interface BotRunResponse {
   turnId: string;
 }

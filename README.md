@@ -320,7 +320,11 @@ The hierarchy is hosts > workspaces > agents:
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
-  start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
+  start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
+  keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and
+  `revoked_at`, exposed without hashes by `bot_alert_key_status`) and `bot_alert_deliveries`
+  (accepted device alerts keyed by `(key_id, idempotency_key)` for durable idempotency and per-key
+  rate limiting), `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
@@ -5985,6 +5989,37 @@ rules, its skills as bare paths, and the earlier skill rules, byte for byte
 changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>
 --legacy-prompt`): an agent token is refused (403), also when it creates a bot or approves a proposal.
 
+**Device alert keys** (`internal/bot/alert_keys.go`, `internal/web/bot_alerts.go`). To let one
+trusted device send plain-text alerts to the owner's phone under a bot even when every host is
+offline, the owner creates a scoped `ibak_` key in that bot's **Settings** tab (`/bots/<slug>#settings`,
+`POST /api/bots/{id}/alert-keys`) and revokes it there (`POST /api/bots/{id}/alert-keys/{keyId}/revoke`).
+Only the owner's browser session can create or revoke one (host keys, agent approval tokens,
+workflow API keys and SQL tokens are refused). Archiving a bot permanently revokes its alert keys
+in the same transaction; undoing the archive does not restore them. Only the SHA-256 hash and prefix are stored
+(`bot_alert_keys`, listed without hashes via `bot_alert_key_status`), and every key requires an
+expiry (up to 365 days). The key is accepted only on `POST /api/bot-alerts` with `Authorization: Bearer <key>` and JSON
+`{"id","title","body","urgency"}` (`urgency` strictly `"normal"` or `"urgent"`; plain text only,
+no links, bare domains, emails, markup, or hidden control/format/separator characters; no unknown
+fields; per-key burst and hourly rate limits: 5 per 5 minutes and 20 per hour). Unknown, expired,
+revoked and wrong-kind credentials all receive the same 401 response. The bot's `notify_policy` and
+`quiet_hours` apply through the same rules as bot turns: when held back, the endpoint answers 409
+with JSON `{"error":"...","code":"held_back"}` without storing a delivery or consuming `id` or
+rate-limit quota, so a caller can tell a held-back alert apart from auth errors. A device whose
+next step depends on acceptance must send `"urgency": "urgent"`, since quiet hours hold back
+`"normal"` alerts while never holding back `"urgent"` alerts. Accepted alerts write a
+`notification_events` row (`kind = 'bot_alert'`, `conversation_id = 'bot-<bot id>'`,
+`url = '/bots/<slug>'`, device name in the title), notify SSE phone clients, and dispatch Web Push
+under a detached context without starting any turn or workflow run; repeating `id` (including
+concurrently) returns the first result without sending twice. A 2xx response promises durable
+Postgres storage, Postgres `NOTIFY` to live SSE clients (with `Last-Event-ID` catch-up), and
+detached best-effort Web Push dispatch (a server crash between commit and push dispatch can still
+miss Web Push while the stored row stays in `notification_events`). It does not promise phone
+connectivity, third-party push relay receipt, OS/DND override, an Android banner while that bot's
+chat is open on screen (device alerts are not written as chat messages and the app suppresses
+banners for the visible chat), or that unread earlier alerts for the same bot stay separate
+(Android replaces an earlier one of the same bot and urgency; Web Push, any earlier one of the
+same bot).
+
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
 start, which reads every new message. A follow-up to the thread's running chat turn (a `paseo`
@@ -6667,6 +6702,9 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
+| `POST /api/bots/{id}/alert-keys` `{"deviceName", "ttlDays"? or "expiresAt"?}` | owner only | 201 the device alert key, its `key` shown this once (90 days when neither is given, at most 365; Device alert keys, above) |
+| `POST /api/bots/{id}/alert-keys/{keyId}/revoke` `{}` | owner only | 200 `{"id", "revoked"}`; 404 when the bot has no such live key |
+| `POST /api/bot-alerts` `{"id", "title", "body"?, "urgency"}` | a device alert key (`ibak_`) only | 201 the alert recorded for the key's bot, 200 when `id` was sent before, 409 when the bot's notify policy or quiet hours hold it back, 429 with `Retry-After` past the key's limits (Device alert keys, above) |
 | `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`); with `"ack": true`, posts a short word of what it is checking, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |

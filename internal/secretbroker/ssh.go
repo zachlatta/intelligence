@@ -312,7 +312,7 @@ var (
 	sshPrivateKeyRE = regexp.MustCompile(`(?i)PRIVATE KEY|Proc-Type:\s*4,ENCRYPTED|PuTTY-User-Key-File|BEGIN SSH2 ENCRYPTED`)
 	// sshTokenRE: common token shapes and a labelled password, outside a key's base64 (which
 	// may hold any of these by chance).
-	sshTokenRE = regexp.MustCompile(`(?i)\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|sk_live_|rk_live_|pdw_|ibk_|imcp_|iwfk_|irt_|igt_)[A-Za-z0-9_-]{8,}|` +
+	sshTokenRE = regexp.MustCompile(`(?i)\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|sk_live_|rk_live_|pdw_|ibk_|ibak_|imcp_|iwfk_|irt_|igt_)[A-Za-z0-9_-]{8,}|` +
 		`\bAKIA[0-9A-Z]{16}\b|\b(password|passphrase|passwd|secret|token|api[_-]?key)\s*[:=]`)
 )
 

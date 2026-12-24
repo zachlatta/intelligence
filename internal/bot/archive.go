@@ -93,6 +93,11 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		WHERE bot_id = $1 AND status = 'pending'`, botID, now, actorName, archivedNote); err != nil {
 		return nil, err
 	}
+	// its device alert keys stay revoked when it comes back, as its agent tokens do
+	if _, err := tx.Exec(ctx, `UPDATE bot_alert_keys SET revoked_at = $3
+		WHERE account_id = $1 AND bot_id = $2 AND revoked_at IS NULL`, account, botID, now); err != nil {
+		return nil, err
+	}
 	routines, err := json.Marshal(was.Routines)
 	if err != nil {
 		return nil, err

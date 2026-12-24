@@ -15,6 +15,9 @@ func TestCredentialPatternsAndSafeReferences(t *testing.T) {
 		{"PDW minimum", "pdw_" + strings.Repeat("a", 12) + "_" + strings.Repeat("x", 30), true},
 		{"PDW maximum ID", "pdw_" + strings.Repeat("z", 24) + "_" + strings.Repeat("X_-", 20), true},
 		{"host key", "ibk_" + strings.Repeat("a", 43), true},
+		{"bot device alert key", "ibak_" + strings.Repeat("k", 43), true},
+		{"bot device alert key in header", "Authorization: Bearer ibak_" + strings.Repeat("k-_9", 10) + "abc", true},
+		{"short bot device alert key", "ibak_" + strings.Repeat("k", 42), false},
 		{"MCP key", "imcp_" + strings.Repeat("b", 43), true},
 		{"workflow API key", "iwfk_" + strings.Repeat("c", 43), true},
 		{"run credential", "irt_" + strings.Repeat("e", 43), true},
@@ -29,7 +32,7 @@ func TestCredentialPatternsAndSafeReferences(t *testing.T) {
 		{"env reference", "Read PDW_TOKEN_FILE from your environment", false},
 		{"file reference", "Use the 0600 file .factory-scratch/access-key", false},
 		{"key inside long text", strings.Repeat("plain words ", 2000) + "iwfk_" + strings.Repeat("d", 43) + " more", true},
-		{"prefix without a key", strings.Repeat("ibk_ imcp_x iwfk_ pdw_y irt_ igt_z ", 50), false},
+		{"prefix without a key", strings.Repeat("ibk_ ibak_ imcp_x iwfk_ pdw_y irt_ igt_z ", 50), false},
 		{"long text without any prefix", strings.Repeat(`{"kind":"send_message","text":"hello"} `, 2000), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
