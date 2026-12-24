@@ -161,7 +161,10 @@ func (w *waiter) step(ctx context.Context) (*Lease, error) {
 
 	suites := line.waiting(kindSuite)
 	if len(suites) > 1 {
-		w.order.refresh(ctx) // it matters who is landing only when several wait
+		// It matters who is landing only when several wait.
+		if !w.order.refresh(ctx, line, w.place) {
+			return nil, nil
+		}
 		suites = w.order.sort(suites)
 	}
 	ahead := w.ahead(suites)

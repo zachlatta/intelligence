@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -24,11 +25,16 @@ const (
 	// answerGood is how long the last answer still orders the line while the server does not
 	// answer: a deploy restarts it, and a landing run should not lose its place to that.
 	answerGood = 5 * time.Minute
+	// answerRenew is how old the line's answer gets before a newer one with the same words goes in.
+	answerRenew = time.Minute
 )
 
 const landingQuery = `SELECT run_id, title, directory FROM landing_place_directories`
 
-type landingRun struct{ ID, Title string }
+type landingRun struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
 
 // landing is the checkouts of the runs that hold a landing place, by real path.
 type landing map[string]landingRun
@@ -74,56 +80,81 @@ func realPath(dir string) string {
 	return filepath.Clean(dir)
 }
 
-// order puts the landing run's suites before the others, and otherwise keeps arrival order.
+// answer is what the server said when it was asked at At. A waiting suite writes its answers in its
+// ticket (place.tell), and every waiter orders the line by the newest one in any ticket
+// (line.answer), never by its own: waiters that went by different answers could each step aside for
+// the other, and leave a free lock free.
+type answer struct {
+	At      time.Time `json:"at"`
+	Landing landing   `json:"landing"`
+}
+
+func (a answer) good() bool { return !a.At.IsZero() && time.Since(a.At) <= answerGood }
+
+// order asks the server who is landing, and puts the landing run's suites before the others in what
+// is otherwise the order of arrival.
 type order struct {
 	ask func(context.Context) (landing, error)
 
-	known   landing // the last answer
-	knownAt time.Time
-	err     error // why the newest question had none
+	mine    answer // the newest this command got itself
+	known   answer // the line's
+	err     error  // why this command's newest question had none
 	asked   bool
 	askedAt time.Time
-	answers chan answer // of the question under way; nil when there is none
+	replies chan reply // to the question under way; nil when there is none
 }
 
-type answer struct {
-	l   landing
+type reply struct {
+	answer
 	err error
 }
 
-// refresh asks again when the answer is due. It waits only for the first one, askLimit at most:
-// before that there is nothing to go by.
-func (o *order) refresh(ctx context.Context) {
-	if o.ask == nil {
-		return
+// refresh asks again when that is due, and orders by the answer in l or a newer one of its own,
+// which it adds to l through p. Without any answer to go by it waits for its first one, askLimit at
+// most, and returns false: the line has changed meanwhile.
+func (o *order) refresh(ctx context.Context, l line, p *place) bool {
+	if o.ask != nil && o.replies == nil && (!o.asked || time.Since(o.askedAt) >= askEvery) {
+		o.askedAt, o.replies = time.Now(), make(chan reply, 1)
+		go func(at time.Time, to chan<- reply) {
+			l, err := o.ask(ctx)
+			to <- reply{answer{at, l}, err}
+		}(o.askedAt.Round(0), o.replies)
 	}
-	if o.answers == nil && (!o.asked || time.Since(o.askedAt) >= askEvery) {
-		o.askedAt, o.answers = time.Now(), make(chan answer, 1)
-		go func(to chan<- answer) { l, err := o.ask(ctx); to <- answer{l, err} }(o.answers)
-	}
-	take := func(a answer) {
-		o.answers, o.asked, o.err = nil, true, a.err
-		if a.err == nil {
-			o.known, o.knownAt = a.l, time.Now()
-		} else if time.Since(o.knownAt) > answerGood {
-			o.known = nil
+	take := func(r reply) {
+		o.replies, o.asked, o.err = nil, true, r.err
+		if r.err == nil {
+			o.mine = r.answer
 		}
 	}
-	if !o.asked {
-		take(<-o.answers)
-		return
+	o.known = l.answer()
+	if o.replies != nil {
+		if !o.asked && !o.known.good() {
+			take(<-o.replies)
+			return false
+		}
+		select {
+		case r := <-o.replies:
+			take(r)
+		default:
+		}
 	}
-	select {
-	case a := <-o.answers:
-		take(a)
-	default:
+	if !o.mine.good() || !o.mine.At.After(o.known.At) ||
+		maps.Equal(o.mine.Landing, o.known.Landing) && o.mine.At.Sub(o.known.At) < answerRenew && o.known.good() {
+		return true
 	}
+	if err := p.tell(o.mine); err != nil {
+		// The others cannot read it, nor what would follow a half-written one: go by theirs from now on.
+		o.ask, o.mine, o.err = nil, answer{}, err
+		return true
+	}
+	o.known = o.mine
+	return true
 }
 
 func (o *order) sort(tickets []ticket) []ticket {
 	var first, rest []ticket
 	for _, t := range tickets {
-		if run, ok := o.known[t.Dir]; ok {
+		if run, ok := o.known.Landing[t.Dir]; ok {
 			t.landing = &run
 			first = append(first, t)
 		} else {
@@ -133,13 +164,13 @@ func (o *order) sort(tickets []ticket) []ticket {
 	return slices.Concat(first, rest)
 }
 
-// note says when the server could not be asked who is landing.
+// note says when nobody in the line could ask the server lately who is landing.
 func (o *order) note() string {
 	switch {
-	case o.err == nil:
+	case o.err == nil || time.Since(o.known.At) < 2*answerRenew:
 		return ""
-	case o.known != nil:
-		return fmt.Sprintf("the server does not say who is landing now (%v): going by its answer of %s", o.err, o.knownAt.UTC().Format(time.RFC3339))
+	case o.known.good():
+		return fmt.Sprintf("the server does not say who is landing now (%v): going by its answer of %s", o.err, o.known.At.UTC().Format(time.RFC3339))
 	}
 	return fmt.Sprintf("the server does not say who is landing (%v): plain order of arrival", o.err)
 }

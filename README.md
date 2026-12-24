@@ -9033,10 +9033,13 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   and it runs out by itself 45 minutes after the run's last move or status report, so a landing run
   that dies holds nobody up. The command reads `landing_place_directories` with `intelligence sql`
   and puts first the suite that runs in the landing run's own checkout, which no other run's does.
-  It asks when several suites wait, every 10 seconds.
+  It asks when several suites wait, every 10 seconds, and adds what the server said to its ticket.
+  Every waiting command orders the line by the newest answer in any ticket, not by its own, so they
+  agree on who is next even when only some of them can ask.
 - **Without the server** (no answer in 5 seconds, no `intelligence` command, an older server, CI)
-  suites run in the plain order they came, and the line says why. The last answer stands for 5
-  minutes, since a deploy restarts the server.
+  for every command in the line, suites run in the plain order they came, and the line says why. The
+  last answer stands for 5 minutes while a command that has it is in the line, since a deploy
+  restarts the server.
 - **The changeover.** Agents used to wrap suites by hand in `flock /tmp/<host>-full-suite.lock`. A
   suite takes that lock too (`INTELLIGENCE_TEST_LEGACY_LOCK` names another, `off` none), so a
   checkout without this command and one with it exclude each other. Inside such a wrapper the

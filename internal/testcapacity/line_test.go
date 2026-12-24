@@ -367,6 +367,138 @@ func TestSuitesRunInPlainOrderWithoutTheServer(t *testing.T) {
 	l.wantExit(0)
 }
 
+// Waiters that got different answers from the server still agree on who goes next. If each went by
+// its own, the landing suite would step aside for one that came first and that one for the landing
+// suite, and the free lock would stay free.
+func TestTheLandingRunGoesNextThoughItsOwnCommandCannotAsk(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	h.landing(h.worktree("landing"))
+	h.command("a")
+	h.wantLog("start a")
+	b := h.command("b")
+	b.wantSaid("nobody is ahead")
+	env, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir() // without an intelligence command
+	if err := os.Symlink(env, filepath.Join(bin, "env")); err != nil {
+		t.Fatal(err)
+	}
+	l := h.start("landing", h.suite("landing"), helperEnv+"="+asCommand, "PATH="+bin)
+	l.wantSaid("worktrees/landing")
+	b.wantSaid("1 ahead", "worktrees/landing")
+	h.end("a", 0)
+	h.wantLog("start a, end a, start landing")
+	h.end("landing", 0)
+	l.wantExit(0)
+	h.wantLog("start a, end a, start landing, end landing, start b")
+	h.end("b", 0)
+	b.wantExit(0)
+}
+
+func TestTheLandingRunGoesNextThoughTheServerWentDownBeforeItCame(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	h.landing(h.worktree("landing"))
+	h.command("a")
+	h.wantLog("start a")
+	b := h.command("b")
+	b.wantSaid("nobody is ahead")
+	c := h.command("c")
+	c.wantSaid("1 ahead")
+	time.Sleep(time.Second) // b, which came first, has its answer too
+	h.serverDown()
+	l := h.command("landing")
+	l.wantSaid("worktrees/landing")
+	time.Sleep(time.Second)
+	h.end("a", 0)
+	h.wantLog("start a, end a, start landing")
+	h.end("landing", 0)
+	l.wantExit(0)
+	h.wantLog("start a, end a, start landing, end landing, start b")
+	h.end("b", 0)
+	h.wantLog("start a, end a, start landing, end landing, start b, end b, start c")
+	h.end("c", 0)
+	c.wantExit(0)
+}
+
+// Every waiter goes by the newest answer in the line, and by its own only once it is in there.
+func TestWaitersGoByTheLinesNewestAnswer(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	at := func(dir string) landing { return landing{dir: {ID: "11111111-2222-3333-4444-555555555555"}} }
+	enter := func() *place {
+		p, err := join(Request{Dir: dir, WorkDir: "/w"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.f.Close() })
+		return p
+	}
+	goesBy := func(o *order, p *place) string {
+		t.Helper()
+		l, err := readLine(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !o.refresh(t.Context(), l, p) {
+			t.Fatal("waits, though it asks nobody")
+		}
+		for d := range o.known.Landing {
+			return d
+		}
+		return "nobody"
+	}
+	now := time.Now().Round(0)
+	b, c, l := enter(), enter(), enter()
+	forB := &order{mine: answer{now.Add(-3 * time.Minute), at("/old")}}
+	forC := &order{mine: answer{now.Add(-2 * time.Minute), at("/new")}}
+	forL := &order{}
+	if got := goesBy(forB, b); got != "/old" {
+		t.Errorf("b, alone with an answer, goes by %q", got)
+	}
+	if got := goesBy(forL, l); got != "/old" {
+		t.Errorf("one with no answer goes by %q, not b's", got)
+	}
+	for name, got := range map[string]string{"c": goesBy(forC, c), "b": goesBy(forB, b), "l": goesBy(forL, l)} {
+		if got != "/new" {
+			t.Errorf("%s goes by %q, not the newest answer", name, got)
+		}
+	}
+	// leaves waits: a process another test is starting may hold p's lock for a moment.
+	leaves := func(p *place) {
+		t.Helper()
+		p.f.Close()
+		eventually(t, func() bool {
+			f, live := alive(p.path)
+			if live {
+				f.Close()
+			}
+			return !live
+		}, func() string { return p.path + " is still held" })
+	}
+	leaves(c) // and its answer with it
+	if b, l := goesBy(forB, b), goesBy(forL, l); b != "/old" || l != "/old" {
+		t.Errorf("without c, b goes by %q and l by %q", b, l)
+	}
+
+	// An answer that cannot go in the line counts for nobody, its own command included.
+	late := enter()
+	leaves(late)
+	forLate := &order{mine: answer{now, at("/late")}}
+	if got := goesBy(forLate, late); got != "/old" {
+		t.Errorf("with an answer nobody else can read it goes by %q", got)
+	}
+
+	leaves(b)
+	old := enter()
+	if got := goesBy(&order{mine: answer{now.Add(-answerGood - time.Second), at("/old")}}, old); got != "nobody" {
+		t.Errorf("an answer older than %s still counts: %q", answerGood, got)
+	}
+}
+
 // Until every checkout has this command, some wrap theirs in the old lock by hand: old and new
 // exclude each other both ways, and this command inside the old wrapper does not wait for itself.
 func TestTheOldLockAndThisCommandExcludeEachOther(t *testing.T) {

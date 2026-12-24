@@ -18,6 +18,9 @@ import (
 // order, so a rename moves a ticket on in one go:
 //
 //	intelligence-test-line.<kind>.<phase>.<arrival, in nanoseconds>.<pid>.json
+//
+// It holds the ticket and then, one a line, the server's answers on who is landing that the command
+// added for everyone (answer): they go when it goes.
 
 const ticketPrefix = "intelligence-test-line."
 
@@ -39,6 +42,7 @@ type ticket struct {
 	Command string `json:"command"`
 	PID     int    `json:"pid"`
 
+	answer  answer      // the newest in the ticket
 	landing *landingRun // set by order.sort
 }
 
@@ -92,6 +96,16 @@ func (p *place) phase(phase string) error {
 	return nil
 }
 
+// tell adds a to the ticket, in one write: who reads the ticket meanwhile finds the answer before it.
+func (p *place) tell(a answer) error {
+	b, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	_, err = p.f.Write(append([]byte{'\n'}, b...))
+	return err
+}
+
 // sweep removes the ticket once nobody holds it: a process the command left behind may.
 func (p *place) sweep() { alive(p.path) }
 
@@ -129,11 +143,15 @@ func readLine(dir string) (line, error) {
 			continue
 		}
 		t := ticket{}
-		err := json.NewDecoder(f).Decode(&t)
-		f.Close()
-		if err != nil {
+		d := json.NewDecoder(f)
+		if err := d.Decode(&t); err != nil {
 			t = ticket{Command: "a command"} // it still counts
+		} else {
+			for a := (answer{}); d.Decode(&a) == nil; a = (answer{}) {
+				t.answer = a
+			}
 		}
+		f.Close()
 		var nanos int64
 		if _, err := fmt.Sscan(strings.TrimLeft(parts[2], "0"), &nanos); err != nil {
 			continue
@@ -143,6 +161,17 @@ func readLine(dir string) (line, error) {
 	}
 	slices.SortFunc(l, func(a, b ticket) int { return strings.Compare(a.name, b.name) })
 	return l, nil
+}
+
+// answer is the newest in the line that is still good, the same for all who read it.
+func (l line) answer() answer {
+	var newest answer
+	for _, t := range l {
+		if t.answer.good() && t.answer.At.After(newest.At) {
+			newest = t.answer
+		}
+	}
+	return newest
 }
 
 func (l line) inPhase(kind, phase string) []ticket {
@@ -242,7 +271,10 @@ func Status(dir string, landing landing, askErr error) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	o := &order{known: landing, err: askErr, asked: true}
+	o := &order{known: answer{time.Now(), landing}, err: askErr}
+	if askErr != nil {
+		o.known = l.answer()
+	}
 	text := "full suites on this host, one at a time:" + describe(l, o.sort(l.waiting(kindSuite)), "")
 	if note := o.note(); note != "" {
 		text += "\n  " + note
