@@ -78,12 +78,12 @@ func ParseConfig(getenv func(string) string) (*Config, error) {
 	if strings.ContainsAny(secret, ": \t\r\n") {
 		return nil, errors.New("DEVBOXES_PDW_ADMIN_TOKEN must be the bare secret, without a client name or spaces")
 	}
-	raw := URL(getenv)
-	u, err := url.Parse(raw)
-	if raw == "" || err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	base, ok := origin(URL(getenv))
+	if !ok {
 		return nil, errors.New("DEVBOXES_PDW_ADMIN_TOKEN needs PDW's HTTPS origin in DEVBOXES_PDW_URL or PDW_URL")
 	}
-	c := &Config{BaseURL: "https://" + u.Host, AdminToken: secret, TTL: DefaultTTL, IdleTimeout: DefaultIdleTimeout}
+	c := &Config{BaseURL: base, AdminToken: secret, TTL: DefaultTTL, IdleTimeout: DefaultIdleTimeout}
+	var err error
 	if c.TTL, err = duration(getenv("DEVBOXES_PDW_TOKEN_TTL"), DefaultTTL); err != nil || c.TTL < time.Hour || c.TTL > MaxTTL {
 		return nil, fmt.Errorf("DEVBOXES_PDW_TOKEN_TTL: want 1h to %dd", int(MaxTTL/(24*time.Hour)))
 	}
@@ -99,6 +99,15 @@ func URL(getenv func(string) string) string {
 		return raw
 	}
 	return strings.TrimSpace(getenv("PDW_URL"))
+}
+
+// origin is raw as an HTTPS origin, or false when it is anything else.
+func origin(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return "https://" + u.Host, true
 }
 
 // duration is time.ParseDuration with a leading whole-days term ("7d", "1d12h"); "" is def.

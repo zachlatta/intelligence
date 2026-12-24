@@ -1,7 +1,9 @@
-# The PDW agent-sessions uploader, as on the primary agent host: uploads Claude Code, Codex and pi transcripts as
-# they are written. Its env file (the ingest signing secret) arrives at boot in RAM; until then the
-# unit is skipped, and the matching .path unit starts it as soon as the file appears. Teardown
-# flushes it before the box is deleted.
+# The PDW agent-sessions uploader, as on the primary agent host: uploads Claude Code, Codex, pi and
+# Antigravity transcripts as they are written. The host client's lease sync writes its env file (an
+# upload-only key) into RAM once the box has joined, when the server has one to give
+# (DEVBOXES_PDW_INGEST_SECRET); until then the unit is skipped, and the matching .path unit starts
+# it as soon as the file appears. Before the box is wiped, the host client stops both units and runs
+# one last incremental pass (devbox_upload_sessions, internal/hostclient/sessionupload.go).
 [Unit]
 Description=Upload local AI agent session transcripts to PDW as they are written
 After=network-online.target

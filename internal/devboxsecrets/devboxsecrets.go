@@ -41,6 +41,7 @@ const (
 	AntigravityFile    = "agy-oauth-token"
 	GitCredentialsFile = "git-credentials" // RAM-only git-credential-store file
 	PDWConfigFile      = "pdw-config.json" // the pdw CLI's config.json, for an ephemeral PDW token
+	PDWIngestFile      = "pdw-ingest.env"  // the PDW uploader's env file, which starts its unit when it appears
 	StateFile          = "leases.json"     // which logins are leased and which Claude login is active; no token
 )
 
@@ -61,6 +62,31 @@ type PDWCredentials struct {
 	Token      string    `json:"token"`
 	TokenID    string    `json:"tokenId,omitempty"`
 	ExpiresAt  time.Time `json:"expiresAt,omitzero"`
+}
+
+// PDWIngest is what a burst devbox's agent-sessions uploader signs its uploads with, as the server
+// sends it: a key that only uploads (never one that reads PDW), and the account its uploads are
+// filed under, without which `pdw ingest agent-sessions` refuses to run.
+type PDWIngest struct {
+	BaseURL string `json:"baseUrl"`
+	Secret  string `json:"secret"`
+	Account string `json:"account"`
+}
+
+// String keeps the key out of anything that prints one.
+func (PDWIngest) String() string { return "PDW ingest key (hidden)" }
+
+// env is the uploader's env file, or nil when a value is missing or would add a line of its own.
+func (p *PDWIngest) env() []byte {
+	if p == nil {
+		return nil
+	}
+	for _, v := range []string{p.BaseURL, p.Secret, p.Account} {
+		if v == "" || strings.ContainsAny(v, "\r\n") {
+			return nil
+		}
+	}
+	return []byte("PDW_API_URL=" + p.BaseURL + "\nPDW_INGEST_SECRET=" + p.Secret + "\nAGENT_SESSIONS_ACCOUNT=" + p.Account + "\n")
 }
 
 // Lease is one leased login as the server sends it (subbroker.Lease's JSON).
@@ -271,25 +297,32 @@ func (d Dir) PDWConfigPath() string {
 	return filepath.Join(d.Path, PDWConfigFile)
 }
 
+// PDWIngestPath returns the absolute path of the RAM-backed env file of the PDW uploader.
+func (d Dir) PDWIngestPath() string {
+	return filepath.Join(d.Path, PDWIngestFile)
+}
+
 // Apply makes the directory hold exactly leases: each lease's file, the active Claude login's in
 // ClaudeFile (the one already active if it is still leased, else the server's pick, else the
 // lowest slot), and the state. Files no longer leased are wiped; no leases at all (revoked or
 // expired) wipes the directory. It reports whether anything changed.
 func (d Dir) Apply(leases []Lease, now time.Time) (bool, error) {
-	return d.ApplyBundle(leases, nil, nil, now)
+	return d.ApplyBundle(leases, nil, nil, nil, now)
 }
 
-// ApplyBundle is Apply plus an optional RAM-only git-credentials file for git fetch and push and
+// ApplyBundle is Apply plus an optional RAM-only git-credentials file for git fetch and push,
 // an optional ephemeral PDW token, kept as the pdw CLI's config.json (PDWConfigFile) for
-// ~/.config/pdw/config.json to link to. When git or pdw is nil or has an empty token, any
-// existing file for it is wiped.
-func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredentials, now time.Time) (bool, error) {
+// ~/.config/pdw/config.json to link to, and an optional upload-only PDW key, kept as the
+// agent-sessions uploader's env file (PDWIngestFile). When one of them is nil or has an empty
+// token, any existing file for it is wiped.
+func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredentials, ingest *PDWIngest, now time.Time) (bool, error) {
 	if err := d.check(); err != nil {
 		return false, err
 	}
 	hasGit := git != nil && strings.TrimSpace(git.Token) != ""
 	hasPDW := pdw != nil && strings.TrimSpace(pdw.Token) != "" && strings.TrimSpace(pdw.BaseURL) != ""
-	if len(leases) == 0 && !hasGit && !hasPDW {
+	ingestEnv := ingest.env()
+	if len(leases) == 0 && !hasGit && !hasPDW && ingestEnv == nil {
 		return d.wipeAll()
 	}
 	prev, _, _ := d.State()
@@ -323,6 +356,9 @@ func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredential
 			return false, err
 		}
 		want[PDWConfigFile] = append(b, '\n')
+	}
+	if ingestEnv != nil {
+		want[PDWIngestFile] = ingestEnv
 	}
 	var claude []Lease
 	for _, l := range leases {
@@ -559,11 +595,17 @@ func (d Dir) linkLoginDir(provider, dir string) error {
 			shared = filepath.Join(d.Home, ".codex")
 		}
 		if shared != "" {
+			if err := mkdirIn(shared, "sessions", "archived_sessions"); err != nil {
+				return err
+			}
 			return linkShared(dir, shared, credFiles[provider], d.Path)
 		}
 	case "antigravity":
 		if d.Home == "" {
 			return nil
+		}
+		if err := mkdirIn(filepath.Join(d.Home, ".gemini", "antigravity-cli"), "brain"); err != nil {
+			return err
 		}
 		home := filepath.Join(dir, "home")
 		for _, step := range []struct{ in, shared, except string }{
@@ -574,6 +616,21 @@ func (d Dir) linkLoginDir(provider, dir string) error {
 			if err := linkShared(step.in, step.shared, step.except, d.Path); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// mkdirIn makes the transcript directories names in shared, when shared itself exists, so a login's
+// directory links to them. Without them a CLI that has never run here (a fresh devbox) makes its own
+// in the lease's RAM directory, where the PDW uploader does not look and which goes with the lease.
+func mkdirIn(shared string, names ...string) error {
+	if _, err := os.Stat(shared); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	for _, n := range names {
+		if err := os.Mkdir(filepath.Join(shared, n), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
 		}
 	}
 	return nil

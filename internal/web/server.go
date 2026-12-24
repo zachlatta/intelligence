@@ -20,6 +20,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gatewaybudget"
@@ -126,6 +127,9 @@ type Config struct {
 	// ephemeral, idle-expiring PDW token, synced RAM-only through POST /api/broker/leases/sync
 	// and revoked at teardown (internal/pdwtokens). Needs SecretBox. Nil: off.
 	DevboxPDW *pdwtokens.Config
+	// DevboxPDWIngest is the upload-only PDW key each active ephemeral devbox gets RAM-only in its
+	// lease sync, for its agent-sessions uploader (pdwtokens.ParseIngest). Nil: off.
+	DevboxPDWIngest *devboxsecrets.PDWIngest
 	// GatewayDefaultCapTokens is a V2 gateway token's token cap when none is asked for and its
 	// workflow has no baseline yet (zero: runcreds.DefaultCapTokens).
 	GatewayDefaultCapTokens int64
