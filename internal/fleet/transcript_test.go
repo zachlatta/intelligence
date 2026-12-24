@@ -137,7 +137,9 @@ func TestTranscriptOfAnAgentNotOnTheHostIsRefused(t *testing.T) {
 
 func TestTranscriptsOutliveADisconnectButNotTheirAgent(t *testing.T) {
 	t.Parallel()
-	r := New(dbtest.New(t).Owner)
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	dbtest.Reader(t, d, "host-1") // it is an account's: only then can the deletion be recorded
 	record(t, r, full(), time.Now())
 	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", Replace: true, Entries: []hostclient.TranscriptEntry{entry(1, 1, userMsg)}})
 	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a3", Epoch: "ep1", Replace: true, Entries: []hostclient.TranscriptEntry{entry(1, 1, userMsg)}})

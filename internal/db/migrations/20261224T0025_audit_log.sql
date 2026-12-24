@@ -15,6 +15,7 @@ COMMENT ON COLUMN sessions.client_ip IS 'Client IP address recorded when the ses
 -- older than this column.
 ALTER TABLE workflow_run_events ADD COLUMN caller jsonb;
 ALTER TABLE workflow_proposal_events ADD COLUMN caller jsonb;
+ALTER TABLE secret_events ADD COLUMN caller jsonb;
 ALTER TABLE secret_policy_events ADD COLUMN caller jsonb;
 ALTER TABLE bot_file_revisions ADD COLUMN caller jsonb;
 ALTER TABLE bot_owner_rule_revisions ADD COLUMN caller jsonb;
@@ -61,10 +62,13 @@ COMMENT ON COLUMN audit_events.device IS 'Plain-English browser/device descripti
 COMMENT ON COLUMN audit_events.client_addr IS 'Client IP address when acted over HTTP';
 
 ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY;
--- The server's cleanups of rows that belong to no account are everyone's to read, as those rows are
--- (http_requests). Refused attempts by callers nobody could name stay out of every account's reach.
+-- A row without an account is no account's to read, whoever it is about: a refused attempt by a
+-- caller nobody could name, or a change to a host that has left its account. The one exception is
+-- how many requests nobody was signed in for were pruned, which everyone could read themselves
+-- (http_requests), named in full so no other row can slip through.
 CREATE POLICY own_or_server ON audit_events FOR SELECT
-    USING (account_id = (SELECT current_account_id()) OR (account_id IS NULL AND actor_kind = 'server'));
+    USING (account_id = (SELECT current_account_id()) OR (account_id IS NULL AND actor_kind = 'server'
+        AND action = 'server_cleanup.prune_request_timings' AND object_type = 'server_cleanup' AND object_id = 'prune_request_timings'));
 
 CREATE FUNCTION audit_events_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -231,14 +235,26 @@ SELECT
     'secret_events:' || e.id::text AS event_id,
     e.at AS created_at,
     e.account_id,
-    CASE WHEN e.host <> '' THEN 'host_key' ELSE 'server' END AS actor_kind,
-    e.host AS actor_id,
+    -- host is the credential's, not always the caller's: whoever asked is in caller. A revocation
+    -- without one is the server's own sweep, or a gateway token's from before caller was kept.
+    CASE
+        WHEN e.caller IS NOT NULL THEN e.caller->>'kind'
+        WHEN e.kind = 'revoke' AND e.detail LIKE 'gateway token:%' THEN 'unknown'
+        WHEN e.kind = 'revoke' OR e.host = '' THEN 'server'
+        ELSE 'host_key'
+    END AS actor_kind,
+    CASE
+        WHEN e.caller IS NOT NULL THEN coalesce(e.caller->>'id', '')
+        WHEN e.kind = 'revoke' THEN ''
+        ELSE e.host
+    END AS actor_id,
     'secret.' || e.kind AS action,
     'secret'::text AS object_type,
     coalesce(nullif(e.secret_name, ''), e.derived_credential_id::text, e.run_credential_id::text, '') AS object_id,
     CASE WHEN e.kind = 'deny' THEN 'refused' ELSE 'done' END AS result,
     jsonb_strip_nulls(jsonb_build_object(
         'secret_name', nullif(e.secret_name, ''),
+        'host', nullif(e.host, ''),
         'delivery', nullif(e.delivery, ''),
         'destination', nullif(e.destination, ''),
         'use_count', e.use_count,
@@ -246,9 +262,9 @@ SELECT
         'detail', nullif(e.detail, '')
     )) AS summary,
     '{}'::jsonb AS deleted_counts,
-    NULL::uuid AS session_id,
-    ''::text AS device,
-    ''::text AS client_addr
+    (e.caller->>'session_id')::uuid AS session_id,
+    coalesce(e.caller->>'device', '') AS device,
+    coalesce(e.caller->>'client_addr', '') AS client_addr
 FROM secret_events e
 
 UNION ALL

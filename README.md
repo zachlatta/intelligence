@@ -212,8 +212,11 @@ The hierarchy is hosts > workspaces > agents:
   metadata before and after (`summary`; a field that can hold a secret or text is only named, in
   `changed_fields`) and how much was deleted (`deleted_counts`). A refused attempt (401, 403, 404, 409,
   410, 412 or 423) is recorded too, up to 10 at once and 6 a minute per caller, and 100 at once and one
-  a minute per account; the next row says how many were left out (`left_out_before`). A refusal of a
-  caller nobody could name is on no account's log, except a failed sign-in to an existing account.
+  a minute per account, with as much again for callers who are not signed in, so failed sign-ins never
+  hide what an account's own callers were refused; the next row says how many were left out
+  (`left_out_before`). A refusal of a caller nobody could name is on no account's log, except a failed
+  sign-in to an existing account. A command sent to a host is recorded with who sent it, its kind and
+  the ids it acts on (`host.command`), never what it says.
   Rows are kept for good: a trigger refuses every `UPDATE`, `DELETE` and `TRUNCATE`, and deleting a
   host or bot leaves its rows. The address is the last `X-Forwarded-For` entry, the one the reverse
   proxy adds. A new `POST`, `PUT`, `PATCH` or `DELETE` route needs an entry in `routeAuditPolicy`
@@ -221,7 +224,7 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_proposal_events`, `agent_approval_token_uses`, `secret_events`, `secret_policy_events`,
   `bot_file_revisions`, `bot_owner_rule_revisions`, `bot_goal_events`, `devbox_instance_events`, and
   `gateway_budget_events`, which are not copied: those a request writes keep who made it in `caller`
-  (a run event from before that column has `actor_kind` `unknown`). Browse it on `/audit` (linked from **Account**), or query `audit_log` with
+  (some rows from before that column have `actor_kind` `unknown`). Browse it on `/audit` (linked from **Account**), or query `audit_log` with
   `intelligence sql`:
 
   What happened to a host (including who removed it, which browser session/device, and how many saved

@@ -867,11 +867,12 @@ func names(in []string) ([]string, error) {
 	return out, nil
 }
 
-// audit appends a secret_events row: by id and name, never a value.
+// audit appends a secret_events row: by id and name, never a value. host is the credential's; who
+// asked is the request's caller.
 func audit(ctx context.Context, tx pgx.Tx, account int64, kind, runID, rootID, derivedID, host, container, delivery, detail string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO secret_events
-		(account_id, kind, run_id, run_credential_id, derived_credential_id, host, container_id, delivery, detail)
-		VALUES ($1, $2, nullif($3, '')::uuid, nullif($4, '')::uuid, nullif($5, '')::uuid, $6, $7, $8, $9)`,
-		account, kind, runID, rootID, derivedID, host, container, delivery, detail)
+		(account_id, kind, run_id, run_credential_id, derived_credential_id, host, container_id, delivery, detail, caller)
+		VALUES ($1, $2, nullif($3, '')::uuid, nullif($4, '')::uuid, nullif($5, '')::uuid, $6, $7, $8, $9, $10)`,
+		account, kind, runID, rootID, derivedID, host, container, delivery, detail, auditlog.Caller(ctx))
 	return err
 }

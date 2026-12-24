@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -116,7 +118,12 @@ func (e *Engine) readOutline(ctx context.Context, slot chan struct{}, wait time.
 	if err != nil {
 		return "", err
 	}
-	cmd, err := e.reg.Enqueue(ctx, k.host, hostclient.ReadGitFileKind, args, outlineReadWait, e.Now())
+	var cmd fleet.Command
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { // the engine's own read, not a command someone sent
+		var err error
+		cmd, err = fleet.EnqueueTx(ctx, tx, k.host, hostclient.ReadGitFileKind, args, outlineReadWait, e.Now())
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, fleet.ErrUnknownHost) {
 			return "", &hostReadNotDone{fmt.Sprintf("host %s has not reported yet", k.host)}

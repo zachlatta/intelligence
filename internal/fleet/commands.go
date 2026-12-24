@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -74,7 +75,8 @@ func scanCommand(row pgx.Row) (Command, error) {
 	return c, err
 }
 
-// Enqueue queues a command for host, created at at, that expires ttl later.
+// Enqueue queues a command someone sends host, created at at, that expires ttl later, and audits
+// who sent it: the commands row does not say, and goes with the host.
 func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time) (Command, error) {
 	if err := refuseOversizedArgs(args); err != nil {
 		return Command{}, err
@@ -104,9 +106,40 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 			}
 		}
 		c, err = EnqueueTx(ctx, tx, host, kind, args, ttl, at)
-		return err
+		if err != nil {
+			return err
+		}
+		return auditCommand(ctx, tx, c)
 	})
 	return c, err
+}
+
+var commandTargetID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// auditCommand records c with the ids of what it acts on. Its other args hold prompts, messages
+// and paths, and are left out.
+func auditCommand(ctx context.Context, tx pgx.Tx, c Command) error {
+	account, err := hostAccountIDTx(ctx, tx, c.Host)
+	if err != nil {
+		return err
+	}
+	summary := map[string]any{"command_id": c.ID, "kind": c.Kind}
+	var target struct {
+		AgentID     string `json:"agentId"`
+		WorkspaceID string `json:"workspaceId"`
+		ScheduleID  string `json:"scheduleId"`
+	}
+	if err := json.Unmarshal(c.Args, &target); err != nil {
+		return err
+	}
+	for key, id := range map[string]string{"agent_id": target.AgentID, "workspace_id": target.WorkspaceID, "schedule_id": target.ScheduleID} {
+		if commandTargetID.MatchString(id) {
+			summary[key] = id
+		}
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: c.CreatedAt, AccountID: account, Action: "host.command", ObjectType: "host", ObjectID: c.Host, Summary: summary,
+	})
 }
 
 // EnqueueTx is Enqueue in tx, so a command is queued with whatever else tx changes, or not at

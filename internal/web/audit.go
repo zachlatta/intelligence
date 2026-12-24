@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/audit"
@@ -88,7 +89,10 @@ func (a *app) recordRefusalOf(r *http.Request, account *int64, actor audit.Actor
 		return
 	}
 	caller := strings.Join([]string{action, actor.Kind, actor.ID, actor.ClientAddr}, " ")
-	if _, err := audit.RecordRefusal(r.Context(), a.cfg.DB, a.refusals, caller, audit.Entry{
+	// a caller that hangs up does not take the record of its attempt with it
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	if _, err := audit.RecordRefusal(ctx, a.cfg.DB, a.refusals, caller, audit.Entry{
 		CreatedAt: a.cfg.Now(), AccountID: account, Actor: actor, Action: action, ObjectType: objectType, ObjectID: objectID,
 		Summary: map[string]any{"reason": reason},
 	}); err != nil {

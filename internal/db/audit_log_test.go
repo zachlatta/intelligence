@@ -49,9 +49,17 @@ func TestAuditEventsAppendOnlyAndAccountSeparation(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `TRUNCATE audit_events`); err == nil {
 		t.Fatal("TRUNCATE of audit_events succeeded; want refusal")
 	}
-	// What the server cleaned up that belonged to no account is every account's to read.
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO audit_events (account_id, actor_kind, action, object_type, result)
-		VALUES (NULL, 'server', 'server_cleanup.prune_request_timings', 'server_cleanup', 'done')`); err != nil {
+	// A server row without an account is hidden, as it may be about another account's host...
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO audit_events (account_id, actor_kind, action, object_type, object_id, result) VALUES
+		(NULL, 'server', 'server_cleanup.remove_chats', 'host', 'host-gamma', 'done'),
+		(NULL, 'server', 'server_cleanup.prune_request_timings', 'host', 'host-gamma', 'done'),
+		(NULL, 'server', 'server_cleanup.prune_host_metrics', 'server_cleanup', 'prune_host_metrics', 'done'),
+		(NULL, 'host_key', 'server_cleanup.prune_request_timings', 'server_cleanup', 'prune_request_timings', 'done')`); err != nil {
+		t.Fatal(err)
+	}
+	// ...except how many requests nobody was signed in for were pruned: everyone could read those.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO audit_events (account_id, actor_kind, action, object_type, object_id, result)
+		VALUES (NULL, 'server', 'server_cleanup.prune_request_timings', 'server_cleanup', 'prune_request_timings', 'done')`); err != nil {
 		t.Fatal(err)
 	}
 

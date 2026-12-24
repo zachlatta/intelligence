@@ -49,7 +49,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/hosts/{host}/archived":     {Trail: "audit_events"},
 	"PUT /api/hosts/{host}/admission":     {Trail: "audit_events"},
 	"DELETE /api/hosts/{host}/admission":  {Trail: "audit_events"},
-	"POST /api/hosts/{host}/commands":     {ExemptReason: "interactive Paseo daemon commands are persisted with full status and results in commands table"},
+	"POST /api/hosts/{host}/commands":     {Trail: "audit_events"},
 
 	// --- Connected devices (Web Push) ---
 	"POST /api/push-subscriptions":        {Trail: "audit_events"},

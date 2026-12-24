@@ -10,8 +10,9 @@ import (
 )
 
 // RefusalLimiter bounds how many refused attempts are written to audit_events, so repeated ones
-// cannot fill a table nobody can delete from: per caller, and per account (all callers without one
-// share a limit), so one flood never hides another account's refusals.
+// cannot fill a table nobody can delete from: per caller, and per account. Callers who are not
+// signed in have a limit of their own on each account (and one between them on none), so neither
+// their flood nor another account's hides what an account's own callers were refused.
 type RefusalLimiter struct {
 	mu                  sync.Mutex
 	burst, scopeBurst   int
@@ -29,7 +30,8 @@ type tokenBucket struct {
 }
 
 // DefaultRefusalLimiter allows each caller 10 refusals at once and 6 a minute after that, and each
-// account 100 at once and one a minute after that: at most 1,440 rows a day however long it goes on.
+// account 100 at once and one a minute after that, and as much again for callers not signed in: at
+// most 1,440 rows a day of either however long it goes on.
 func DefaultRefusalLimiter(now func() time.Time) *RefusalLimiter {
 	return NewRefusalLimiter(10, 10*time.Second, 100, time.Minute, 4096, now)
 }
@@ -76,6 +78,15 @@ func (l *RefusalLimiter) allow(scope, caller string) (ok bool, leftOut int64) {
 	return true, leftOut
 }
 
+// missed counts n refusals of scope as left out after all: the row that was to say so failed.
+func (l *RefusalLimiter) missed(scope string, n int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if s := l.scopes[scope]; s != nil {
+		s.leftOut += n
+	}
+}
+
 func (b *tokenBucket) fill(now time.Time, burst int, every time.Duration) {
 	if now.After(b.lastTime) {
 		b.tokens = min(float64(burst), b.tokens+float64(now.Sub(b.lastTime))/float64(every))
@@ -101,6 +112,9 @@ func RecordRefusal(ctx context.Context, db *pgxpool.Pool, limiter *RefusalLimite
 	if e.AccountID != nil {
 		scope = strconv.FormatInt(*e.AccountID, 10)
 	}
+	if e.Actor.Kind == ActorAnonymous {
+		scope += " anonymous"
+	}
 	ok, leftOut := limiter.allow(scope, caller)
 	if !ok {
 		return false, nil
@@ -114,6 +128,7 @@ func RecordRefusal(ctx context.Context, db *pgxpool.Pool, limiter *RefusalLimite
 		e.Summary = summary
 	}
 	if err := Record(ctx, db, e); err != nil {
+		limiter.missed(scope, leftOut+1)
 		return false, err
 	}
 	return true, nil

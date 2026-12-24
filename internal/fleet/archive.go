@@ -11,9 +11,13 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 )
 
+// hostAccountIDTx is the account host belongs to, or nil when it has left its account.
 func hostAccountIDTx(ctx context.Context, tx pgx.Tx, host string) (*int64, error) {
 	var acct int64
 	err := tx.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = $1`, host).Scan(&acct)
+	if errors.Is(err, pgx.ErrNoRows) { // a devbox torn down: its key is gone, its box is still the account's
+		err = tx.QueryRow(ctx, `SELECT account_id FROM devbox_instances WHERE host_name = $1 ORDER BY created_at DESC LIMIT 1`, host).Scan(&acct)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

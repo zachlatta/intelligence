@@ -1,9 +1,11 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -710,4 +713,255 @@ func TestAuditRecordsChatsDeletedWithArchivedAgents(t *testing.T) {
 	if rows != 1 || chats != 1 || !mine {
 		t.Fatalf("%d rows for %d deleted chats (the account's own: %v), want 1 for 1", rows, chats, mine)
 	}
+}
+
+// TestAuditKeylessHostReportShowsNothingToOthers: a host whose key is gone may still report on its
+// open stream. The chats that report deletes are its account's to know of, and nobody else's.
+func TestAuditKeylessHostReportShowsNothingToOthers(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	ctx := t.Context()
+	asBob := sessionFor(t, ts.store, extraAccountFor(t, h, "bob"))
+	reg := fleet.New(d.Owner)
+	const stream = "00000000-0000-4000-8000-0000000000aa"
+	if err := reg.Attach(ctx, "host-1", stream, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := d.Owner.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := func() {
+		t.Helper()
+		if err := reg.RecordStream(ctx, sampleReport, time.Now(), stream); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func(cookies ...*http.Cookie) string {
+		t.Helper()
+		rec := call(t, h, http.MethodPost, "/api/sql", q(`SELECT object_id, deleted_counts->>'transcripts' FROM audit_log WHERE action = 'server_cleanup.remove_chats'`), sameOriginFetch, cookies...)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		var res sqlResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(res.Rows)
+	}
+	report()
+	exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', 'gone', 'e1', now())`)
+	exec(`DELETE FROM host_keys WHERE host = 'host-1'`)
+
+	// No account can be named: the chats stay, rather than go unrecorded.
+	report()
+	var chats, recorded int
+	if err := d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM transcripts WHERE agent_id = 'gone'), (SELECT count(*) FROM audit_events WHERE action = 'server_cleanup.remove_chats')`).Scan(&chats, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if chats != 1 || recorded != 0 {
+		t.Fatalf("without an account: %d chats left and %d rows, want 1 and 0", chats, recorded)
+	}
+
+	// A torn-down devbox is still its account's.
+	exec(`INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd)
+		VALUES ($1, 'host-1', 'fake', 0.1, 1, 'deleted', now(), now(), 1)`, ts.acct.ID)
+	report()
+	if got := rows(); got != "[[host-1 1]]" {
+		t.Errorf("the host's own account reads %s, want its one deleted chat", got)
+	}
+	if got := rows(asBob); got != "[]" {
+		t.Errorf("another account reads %s", got)
+	}
+}
+
+// TestAuditRecordsCommandsSentToAHost: who sent a host which command outlives the host, without
+// what the command said.
+func TestAuditRecordsCommandsSentToAHost(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	ctx := t.Context()
+	sendReport(t, h, sampleReport)
+	browser := map[string]string{"Sec-Fetch-Site": "same-origin", "X-Forwarded-For": "203.0.113.10",
+		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"}
+	const said = "WORDS_SAID_TO_AN_AGENT"
+	for _, body := range []string{`{"kind":"archive_agent","args":{"agentId":"a-1"}}`, `{"kind":"send_message","args":{"agentId":"a-1","text":"` + said + `"}}`} {
+		if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/commands", body, browser); rec.Code != http.StatusAccepted {
+			t.Fatalf("command: %d %s", rec.Code, rec.Body)
+		}
+	}
+	var sent int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events e JOIN commands c ON c.id::text = e.summary->>'command_id' AND c.kind = e.summary->>'kind'
+		WHERE e.action = 'host.command' AND e.object_id = 'host-1'`).Scan(&sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent != 2 {
+		t.Errorf("%d commands are recorded with their id and kind, want 2", sent)
+	}
+	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-1", "", sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("remove host: %d %s", rec.Code, rec.Body)
+	}
+	var who, all string
+	if err := d.Owner.QueryRow(ctx, `SELECT concat_ws('|', account_id, actor_kind, actor_id, session_id IS NOT NULL, device, client_addr, summary->>'agent_id')
+		FROM audit_log WHERE action = 'host.command' AND summary->>'kind' = 'archive_agent'`).Scan(&who); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("%d|browser|%s|t|Chrome on Mac|203.0.113.10|a-1", ts.acct.ID, ts.acct.Username); who != want {
+		t.Errorf("after the host is removed, its archive_agent command was by %q, want %q", who, want)
+	}
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(e::text, ' ') FROM audit_events e`).Scan(&all); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(all, said) {
+		t.Error("the audit log holds a message sent to an agent")
+	}
+
+	// A command that cannot be recorded is not sent.
+	joinHost(t, ts.store, ts.acct, "host-1")
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen) VALUES ('host-1', now());
+		CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no audit'; END $$;
+		CREATE TRIGGER no_audit BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION no_audit()`); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/commands", `{"kind":"archive_agent","args":{"agentId":"a-1"}}`, sameOriginFetch); rec.Code != http.StatusInternalServerError {
+		t.Errorf("command that cannot be recorded: %d %s, want 500", rec.Code, rec.Body)
+	}
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM commands`).Scan(&sent); err != nil || sent != 0 {
+		t.Errorf("%d commands queued without a record (%v), want 0", sent, err)
+	}
+}
+
+// TestAuditNamesWhoRevokedGatewayTokens: a gateway token's row names its host, which is not who
+// revoked it.
+func TestAuditNamesWhoRevokedGatewayTokens(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	ctx := t.Context()
+	sendReport(t, h, wfReport())
+	run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "Revoke its tokens")
+	var root string
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO run_credentials (account_id, run_id, host, container_id, token_hash, hard_expires_at)
+		VALUES ($1, $2, 'host-1', 'container-1', sha256('root'), now() + interval '1 hour') RETURNING id::text`, ts.acct.ID, run).Scan(&root); err != nil {
+		t.Fatal(err)
+	}
+	token := func() string {
+		t.Helper()
+		var id string
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO derived_credentials (account_id, run_credential_id, kind, host, token_hash, delivery, providers, minted_at, expires_at)
+			VALUES ($1, $2, 'gateway', 'host-1', sha256(gen_random_uuid()::text::bytea), 'exec_env', ARRAY['claude'], now(), now() + interval '1 hour') RETURNING id::text`, ts.acct.ID, root).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	actor := func(id string) string {
+		t.Helper()
+		var who string
+		if err := d.Owner.QueryRow(ctx, `SELECT concat_ws('|', actor_kind, actor_id, session_id IS NOT NULL, device, client_addr, summary->>'host')
+			FROM audit_log WHERE action = 'secret.revoke' AND object_id = $1`, id).Scan(&who); err != nil {
+			t.Fatalf("revocation of %s: %v", id, err)
+		}
+		return who
+	}
+	browser := map[string]string{"Sec-Fetch-Site": "same-origin", "X-Forwarded-For": "203.0.113.10",
+		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"}
+	owner := "browser|" + ts.acct.Username + "|t|Chrome on Mac|203.0.113.10|host-1"
+	key := map[string]string{"Authorization": "Bearer " + ts.keyFor(t, "host-1"), "X-Forwarded-For": "203.0.113.20"}
+
+	one, byHost, ofRun := token(), token(), token()
+	for _, c := range []struct {
+		path, body string
+		header     map[string]string
+		id, want   string
+	}{
+		{"/api/gateway-tokens/" + one + "/revoke", "{}", browser, one, owner},
+		{"/api/v2/hosts/gateway-tokens/" + byHost + "/revoke", "{}", key, byHost, "host_key|host-1|f||203.0.113.20|host-1"},
+		{"/api/workflow-runs/" + run + "/gateway/revoke", "{}", browser, ofRun, owner},
+	} {
+		if rec := call(t, h, http.MethodPost, c.path, c.body, c.header); rec.Code >= 300 {
+			t.Fatalf("%s: %d %s", c.path, rec.Code, rec.Body)
+		}
+		if got := actor(c.id); got != c.want {
+			t.Errorf("%s was by %q, want %q", c.path, got, c.want)
+		}
+	}
+
+	// Without a caller, a revocation is the server's sweep, or from before callers were kept: never the host's.
+	for detail, want := range map[string]string{"read token, token expired: already expired upstream": "server|", "gateway token: run gateway revoke": "unknown|"} {
+		var got string
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO secret_events (account_id, kind, host, detail) VALUES ($1, 'revoke', 'host-1', $2) RETURNING id::text`, ts.acct.ID, detail).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Owner.QueryRow(ctx, `SELECT actor_kind || '|' || actor_id FROM audit_log WHERE event_id = 'secret_events:' || $1::text`, got).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%q was by %q, want %q", detail, got, want)
+		}
+	}
+}
+
+// TestAuditRefusalsCannotBeHidden: neither a path of long characters, a route outside hostWrite,
+// nor a flood of failed sign-ins keeps a refused attempt out of the log.
+func TestAuditRefusalsCannotBeHidden(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	now := time.Now().UTC() // stands still, so no refusal is allowed for time passing
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = func() time.Time { return now } })
+	added := func(want int, what string, do func()) {
+		t.Helper()
+		count := func() (n int) {
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM audit_events WHERE result = 'refused'`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		before := count()
+		do()
+		if got := count() - before; got != want {
+			t.Errorf("%s: %d refusals recorded, want %d", what, got, want)
+		}
+	}
+	refused := func(method, path, body string, header map[string]string, code int) {
+		t.Helper()
+		if rec := call(t, anon(h), method, path, body, header); rec.Code != code {
+			t.Errorf("%s %.60s: %d %s, want %d", method, path, rec.Code, rec.Body, code)
+		}
+	}
+	for _, pad := range []string{"", "x"} {
+		added(1, "a long path of two-byte characters", func() {
+			refused("POST", "/api/agent-token/runs/"+pad+strings.Repeat("%C3%A9", 400)+"/approve", `{}`, map[string]string{"Authorization": "Bearer iapt_not-a-token"}, 401)
+		})
+	}
+	const run = "/api/workflow-runs/00000000-0000-4000-8000-000000000009"
+	for _, path := range []string{run + "/secrets/fetch", run + "/moves", "/api/broker/leases/sync"} {
+		added(1, "a bad host key on "+path, func() {
+			refused("POST", path, `{}`, map[string]string{"Authorization": "Bearer ibk_not-a-key"}, 401)
+		})
+	}
+	added(1, "a caller that hung up", func() {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+		h.srv.recordRefusal(req, nil, "request.refused", "route", "POST /", "forbidden")
+	})
+
+	added(100, "110 failed sign-ins from 11 addresses", func() {
+		for i := range 110 {
+			h.srv.recordFailedSignIn(func() *http.Request {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/session", nil)
+				req.RemoteAddr = fmt.Sprintf("198.51.100.%d:1234", i%11)
+				return req
+			}(), h.acct.Username)
+		}
+	})
+	added(1, "a signed-in refusal after them", func() {
+		if rec := call(t, h, http.MethodDelete, "/api/hosts/not-mine", "", sameOriginFetch); rec.Code != http.StatusNotFound {
+			t.Errorf("removing a host of nobody: %d", rec.Code)
+		}
+	})
 }

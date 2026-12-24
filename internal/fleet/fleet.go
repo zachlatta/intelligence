@@ -215,27 +215,37 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
             AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = d.host AND h.workspace->>'id' = d.workspace_id)`, rep.Name); err != nil {
 			return err
 		}
-		chats, err := tx.Exec(ctx, `DELETE FROM transcripts t WHERE t.host = $1
-			AND NOT EXISTS (SELECT 1 FROM recorded_agents a WHERE a.host = t.host AND a.id = t.agent_id)`, rep.Name)
-		if err != nil {
+		if err := removeArchivedChats(ctx, tx, rep.Name, at); err != nil {
 			return err
-		}
-		if n := chats.RowsAffected(); n > 0 {
-			account, err := hostAccountIDTx(ctx, tx, rep.Name)
-			if err != nil {
-				return err
-			}
-			if err := audit.RecordTx(ctx, tx, audit.Entry{
-				CreatedAt: at, AccountID: account, Actor: audit.Actor{Kind: audit.ActorServer}, Action: "server_cleanup.remove_chats",
-				ObjectType: "host", ObjectID: rep.Name,
-				Summary:       map[string]any{"reason": "agents_archived_on_host"},
-				DeletedCounts: map[string]int64{"transcripts": n},
-			}); err != nil {
-				return err
-			}
 		}
 		_, err = tx.Exec(ctx, notifySQL, AgentsTopic(rep.Name))
 		return err
+	})
+}
+
+// removeArchivedChats deletes the saved chats of agents host no longer has, and audits how many. A
+// host that has left its account (its stream outlives its key a moment) keeps them: nobody's log
+// could say they went.
+func removeArchivedChats(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
+	const gone = `FROM transcripts t WHERE t.host = $1
+		AND NOT EXISTS (SELECT 1 FROM recorded_agents a WHERE a.host = t.host AND a.id = t.agent_id)`
+	var some bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+gone+`)`, host).Scan(&some); err != nil || !some {
+		return err
+	}
+	account, err := hostAccountIDTx(ctx, tx, host)
+	if err != nil || account == nil {
+		return err
+	}
+	chats, err := tx.Exec(ctx, `DELETE `+gone, host)
+	if err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: at, AccountID: account, Actor: audit.Actor{Kind: audit.ActorServer}, Action: "server_cleanup.remove_chats",
+		ObjectType: "host", ObjectID: host,
+		Summary:       map[string]any{"reason": "agents_archived_on_host"},
+		DeletedCounts: map[string]int64{"transcripts": chats.RowsAffected()},
 	})
 }
 

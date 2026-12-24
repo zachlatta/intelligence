@@ -2,6 +2,7 @@ package audit
 
 import (
 	"strings"
+	"unicode/utf8"
 )
 
 // safeKeys are metadata keys whose names contain words like "token", "key", "secret", or
@@ -159,6 +160,9 @@ func sanitizeValue(v any) any {
 	}
 }
 
+// maxText is the most bytes of a text that are kept.
+const maxText = 512
+
 func sanitizeString(s string) string {
 	s = strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
 	for _, p := range secretPrefixes {
@@ -166,8 +170,12 @@ func sanitizeString(s string) string {
 			return "[redacted]"
 		}
 	}
-	if len(s) > 512 {
-		return s[:512] + "…"
+	if len(s) > maxText {
+		cut := maxText
+		for !utf8.RuneStart(s[cut]) { // never through a character: Postgres refuses half of one
+			cut--
+		}
+		return s[:cut] + "…"
 	}
 	return s
 }

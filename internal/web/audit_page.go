@@ -75,6 +75,7 @@ var auditWords = map[string][2]string{
 	"host.remove":                           {"removed host %s", "remove host %s"},
 	"host.archive":                          {"archived host %s", "archive host %s"},
 	"host.unarchive":                        {"unarchived host %s", "unarchive host %s"},
+	"host.command":                          {"sent host %s a command", "send host %s a command"},
 	"host.update":                           {"changed host %s", "change host %s"},
 	"host.admission_update":                 {"changed how much work host %s takes", "change how much work host %s takes"},
 	"host.admission_clear":                  {"cleared the work limits of host %s", "clear the work limits of host %s"},
@@ -448,6 +449,9 @@ func (a *auditRow) say(names auditNames, me string) {
 		a.Who, did = "Someone", "tried to sign in as "+a.ActorID
 	}
 	a.Did = strings.ReplaceAll(did, "%s", auditObject(names, *a))
+	if kind, ok := a.Summary["kind"].(string); ok && a.Action == "host.command" {
+		a.Did += " (" + strings.ReplaceAll(kind, "_", " ") + ")"
+	}
 	if a.Device != "" {
 		a.From = " from " + a.Device
 	}

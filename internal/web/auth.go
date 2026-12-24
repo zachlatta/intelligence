@@ -55,6 +55,7 @@ func (a *app) hostCaller(w http.ResponseWriter, r *http.Request) (accounts.Accou
 		return accounts.Account{}, "", false
 	}
 	if host == "" {
+		a.recordRefusal(r, nil, "request.refused", "route", r.Method+" "+r.URL.Path, "bad_host_key")
 		workflowMessage(w, http.StatusUnauthorized, "bad or missing host key")
 		return accounts.Account{}, "", false
 	}

@@ -113,13 +113,14 @@ func TestRecordRefusalIsRateLimited(t *testing.T) {
 
 	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
 	lim := audit.NewRefusalLimiter(3, 10*time.Second, 5, time.Minute, 16, func() time.Time { return now })
+	kind := audit.ActorAnonymous
 	refuse := func(acct *int64, key string, times int) int {
 		t.Helper()
 		written := 0
 		for range times {
 			ok, err := audit.RecordRefusal(ctx, d.Owner, lim, key, audit.Entry{
 				CreatedAt: now, AccountID: acct, Action: "session.sign_in", ObjectType: "session",
-				Actor:   audit.Actor{Kind: audit.ActorAnonymous, Device: "Chrome on Mac", ClientAddr: "192.0.2.9"},
+				Actor:   audit.Actor{Kind: kind, Device: "Chrome on Mac", ClientAddr: "192.0.2.9"},
 				Summary: map[string]any{"reason": "bad_credentials"},
 			})
 			if err != nil {
@@ -149,6 +150,13 @@ func TestRecordRefusalIsRateLimited(t *testing.T) {
 		t.Fatal("alice's flood kept bob's refusal out")
 	}
 
+	// Nor does a flood of failed sign-ins hide what the account's own callers are refused.
+	kind = audit.ActorBrowser
+	if got := refuse(audit.AccountID(alice), "alice's browser", 1); got != 1 {
+		t.Fatal("failed sign-ins kept a signed-in caller's refusal out")
+	}
+	kind = audit.ActorAnonymous
+
 	now = now.Add(time.Minute) // one row refills, and says how many were left out before it
 	if got := refuse(audit.AccountID(alice), "from 192.0.2.9", 5); got != 1 {
 		t.Fatalf("after a minute wrote %d rows, want 1", got)
@@ -158,8 +166,37 @@ func TestRecordRefusalIsRateLimited(t *testing.T) {
 		FROM audit_events WHERE account_id = $1 AND result = 'refused'`, alice).Scan(&rows, &left); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 6 || left != 15 {
-		t.Fatalf("alice has %d refused rows, %d left out; want 6 and 15", rows, left)
+	if rows != 7 || left != 15 {
+		t.Fatalf("alice has %d refused rows, %d left out; want 7 and 15", rows, left)
+	}
+}
+
+// TestLongTextIsNeverCutThroughACharacter: Postgres refuses a row holding half a character, so a
+// caller could keep its attempt out of the log with a long path of them.
+func TestLongTextIsNeverCutThroughACharacter(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	acct := insertTestAccount(t, d, 1, "alice")
+	for _, char := range []string{"é", "字", "🙂"} {
+		for pad := range len(char) {
+			text := strings.Repeat("x", pad) + strings.Repeat(char, 400)
+			actor := audit.Actor{Kind: audit.ActorHostKey, ID: text, Device: text}
+			if err := audit.Record(t.Context(), d.Owner, audit.Entry{AccountID: audit.AccountID(acct), Actor: actor,
+				Action: "request.refused", ObjectType: "route", ObjectID: text, Summary: map[string]any{"name": text}}); err != nil {
+				t.Errorf("%d bytes, then %s: %v", pad, char, err)
+				continue
+			}
+			var kept string
+			if err := d.Owner.QueryRow(t.Context(), `SELECT object_id FROM audit_events ORDER BY id DESC LIMIT 1`).Scan(&kept); err != nil {
+				t.Fatal(err)
+			}
+			if body, cut := strings.CutSuffix(kept, "…"); !cut || !strings.HasPrefix(text, body) || len(body) <= 512-len(char) || len(body) > 512 {
+				t.Errorf("%d bytes, then %s: kept %d bytes, want the first 512 or just under", pad, char, len(body))
+			}
+			if caller, _ := audit.Caller(audit.WithActor(t.Context(), actor)).(string); strings.Contains(caller, "\ufffd") || strings.Contains(caller, "\uFFFD") {
+				t.Errorf("%d bytes, then %s: the caller holds half a character", pad, char)
+			}
+		}
 	}
 }
 
