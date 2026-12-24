@@ -329,10 +329,12 @@ func TestAgentTokenRowsTellUnnamedAskersApart(t *testing.T) {
 		t.Errorf(`the pending card says "agent on host-1" %d times: %s`, n, shown)
 	}
 
-	for state, set := range map[string]string{
-		"live":  `status = 'approved', scope = 'all', scope_value = '', actions = '{input}', ttl_seconds = 3600, decided_at = now(), decided_by = 'account:1', expires_at = now() + interval '1 hour'`,
-		"ended": `revoked_at = now(), revoked_by = 'account:1'`,
+	// In this order: only a token that was live can end.
+	for _, step := range []struct{ state, set string }{
+		{"live", `status = 'approved', scope = 'all', scope_value = '', actions = '{input}', ttl_seconds = 3600, decided_at = now(), decided_by = 'account:1', expires_at = now() + interval '1 hour'`},
+		{"ended", `revoked_at = now(), revoked_by = 'account:1'`},
 	} {
+		state, set := step.state, step.set
 		needsExec(t, d, `UPDATE agent_approval_tokens SET `+set)
 		page := tokenPage(t, h, "/agent-tokens")
 		for id, who := range map[string]string{unnamed: "An agent on host-1", untitled: "Agent " + short("untitled-agent")} {
