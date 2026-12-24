@@ -626,7 +626,7 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	v := version(os.Getenv)
-	owner, err := db.OpenPool(ctx, c.DatabaseURL)
+	owner, err := db.OpenPool(ctx, c.DatabaseURL, &workflow.QueueLockWatch{})
 	if err != nil {
 		return fmt.Errorf("DATABASE_URL: %w", err)
 	}

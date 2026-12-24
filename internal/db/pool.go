@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -12,12 +13,15 @@ import (
 // their correlated subqueries (and for row-level security) pass jit_above_cost, and Postgres then
 // spends far longer compiling the query than running it: 0.8 s of a 0.83 s dependency scan that
 // every workflow move ran (2026-12-01). Account pools copy the read-only pool's config
-// (AccountRoles.Pool), so they run with it off too.
-func OpenPool(ctx context.Context, url string) (*pgxpool.Pool, error) {
+// (AccountRoles.Pool), so they run with it off too. A tracer, if any, sees every statement.
+func OpenPool(ctx context.Context, url string, tracer ...pgx.QueryTracer) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, err
 	}
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
+	for _, t := range tracer {
+		cfg.ConnConfig.Tracer = t
+	}
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
