@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -522,7 +523,23 @@ func TestRoutinesFireOncePerSlotAndPauseAfterFailures(t *testing.T) {
 		status != RoutineAutoPaused || !strings.Contains(reason, "2 failed turns") {
 		t.Fatalf("after two failures: %s %q (%v)", status, reason, err)
 	}
-
+	if got := f.moves(r.ID); !slices.Equal(got, []string{"auto_pause: active to auto_paused"}) {
+		t.Fatalf("audited %q, want its one pause", got)
+	}
+	// One whose cadence cannot be read is paused.
+	odd, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str("Odd"), Instructions: str("x"), Cron: str("@daily")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bot_routines SET cron = 'not a cron', next_at = NULL WHERE id = $1`, odd.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.FireDue(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.moves(odd.ID); !slices.Equal(got, []string{"auto_pause: active to paused"}) {
+		t.Errorf("a cadence nobody can read: audited %q, want its pause", got)
+	}
 	// A one-time routine fires once and ends.
 	at := f.clock.Now().Add(time.Hour).Format(time.RFC3339)
 	once, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str("Once"), Instructions: str("Check once."), At: &at})

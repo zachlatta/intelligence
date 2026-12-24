@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 // Answer is a sent message, including sends made before the final checked answer.
@@ -62,8 +64,11 @@ func (e *Engine) RecordAnswer(ctx context.Context, host, id string, a Answer) er
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO workflow_run_answers (run_id,account_id,channel,message_id,thread_id,sent_at,checked)
    VALUES ($1,$2,$3,$4,$5,coalesce($6,now()),$7) ON CONFLICT (run_id,channel,message_id) DO NOTHING`, id, r.Account, a.Channel, a.MessageID, a.ThreadID, sentAt, a.Checked)
-		if err != nil || tag.RowsAffected() > 0 {
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() > 0 {
+			return e.auditRun(ctx, tx, r.Account, id, "answer_recorded", map[string]any{"channel": a.Channel, "checked": a.Checked})
 		}
 		var same bool
 		err = tx.QueryRow(ctx, `SELECT thread_id=$4 AND ($5::timestamptz IS NULL OR sent_at=$5) AND checked=$6 FROM workflow_run_answers WHERE run_id=$1 AND channel=$2 AND message_id=$3`, id, a.Channel, a.MessageID, a.ThreadID, sentAt, a.Checked).Scan(&same)
@@ -123,7 +128,15 @@ func (e *Engine) RecordAnswerResolution(ctx context.Context, host, id string, a 
 		if err != nil {
 			return err
 		}
-		return recordResolution(ctx, tx, r, a)
+		recorded, err := recordResolution(ctx, tx, r, a)
+		if err != nil || !recorded {
+			return err
+		}
+		settled := map[string]any{"kind": a.Kind}
+		if a.SteeredTo != "" {
+			settled["steered_to"] = a.SteeredTo
+		}
+		return e.auditRun(ctx, tx, r.Account, id, "answer_resolved", settled)
 	})
 }
 
@@ -149,19 +162,16 @@ func (e *Engine) DismissAnswer(ctx context.Context, account int64, id, reason st
 		if r.Status != Succeeded && r.Status != Failed && r.Status != Canceled {
 			return conflict("only an ended run's answer can be dismissed (%s)", strings.ReplaceAll(r.Status, "_", " "))
 		}
-		var had bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_answer_resolutions WHERE run_id = $1)`, id).Scan(&had); err != nil {
-			return err
-		}
-		if err := recordResolution(ctx, tx, r, a); err != nil || had {
+		if recorded, err := recordResolution(ctx, tx, r, a); err != nil || !recorded {
 			return err
 		}
 		return e.event(ctx, tx, r, "answer_dismissed", nil, nil, "No answer needed: "+strings.TrimSpace(reason))
 	})
 }
 
-// recordResolution is RecordAnswerResolution for r, locked in tx; a is valid for r.
-func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution) error {
+// recordResolution is RecordAnswerResolution for r, locked in tx; a is valid for r. It reports
+// whether this recorded it: an identical retry changes nothing.
+func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution) (bool, error) {
 	id := r.ID
 	var to *string
 	if a.Kind == ResolutionSteered {
@@ -173,13 +183,13 @@ func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution)
   UNION ALL SELECT s.steered_to, c.path || s.steered_to FROM chain c JOIN workflow_run_answer_resolutions s ON s.run_id=c.id AND s.kind='steered' WHERE s.steered_to <> ALL (c.path))
   SELECT 1 FROM chain WHERE id=$3::uuid)`, a.SteeredTo, r.Account, id).Scan(&exists, &loops)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !exists {
-			return bad("no run %s in this account to steer to", a.SteeredTo)
+			return false, bad("no run %s in this account to steer to", a.SteeredTo)
 		}
 		if loops {
-			return bad("run %s already hands its request back to this run", a.SteeredTo)
+			return false, bad("run %s already hands its request back to this run", a.SteeredTo)
 		}
 	}
 	var at *time.Time
@@ -189,15 +199,22 @@ func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution)
 	tag, err := tx.Exec(ctx, `INSERT INTO workflow_run_answer_resolutions (run_id,account_id,kind,steered_to,reason,at)
  VALUES ($1,$2,$3,$4,$5,coalesce($6,now())) ON CONFLICT (run_id) DO NOTHING`, id, r.Account, a.Kind, to, strings.TrimSpace(a.Reason), at)
 	if err != nil || tag.RowsAffected() > 0 {
-		return err
+		return err == nil, err
 	}
 	var same bool
 	err = tx.QueryRow(ctx, `SELECT kind=$2 AND steered_to IS NOT DISTINCT FROM $3::uuid AND reason=$4 AND ($5::timestamptz IS NULL OR at=$5)
  FROM workflow_run_answer_resolutions WHERE run_id=$1`, id, a.Kind, to, strings.TrimSpace(a.Reason), at).Scan(&same)
 	if err == nil && !same {
-		return bad("this run already records a different answer resolution")
+		return false, bad("this run already records a different answer resolution")
 	}
-	return err
+	return false, err
+}
+
+// auditRun records a change to run id that adds no workflow_run_events row.
+func (e *Engine) auditRun(ctx context.Context, tx pgx.Tx, account int64, id, did string, summary map[string]any) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: e.Now(), AccountID: audit.AccountID(account), Action: "workflow_run." + did, ObjectType: "workflow_run", ObjectID: id, Summary: summary,
+	})
 }
 
 // parseAnswerCLI reads `intelligence workflow answer`: a sent answer (--channel, --message-id, ...),

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -486,6 +487,15 @@ func TestBotProposalUndoRestoresPreviousPrimary(t *testing.T) {
 	}
 	if !mainPrimary || otherPrimary {
 		t.Fatalf("after undo: mainPrimary=%v otherPrimary=%v, want true/false", mainPrimary, otherPrimary)
+	}
+	// Both times the bot nobody named changed too, and its own history says so.
+	var history []string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg((summary->'changed_fields')::text || (summary->'before'->>'primary') || (summary->'after'->>'primary') ORDER BY id)
+		FROM audit_events WHERE action = 'bot.update' AND object_id = $1`, mainBot.ID).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{`["primary"]truefalse`, `["primary"]falsetrue`}; !slices.Equal(history, want) {
+		t.Errorf("audited changes of the other bot = %q, want %q", history, want)
 	}
 }
 

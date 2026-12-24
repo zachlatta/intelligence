@@ -134,6 +134,11 @@ func TestProvisioningWaitingOnAnOrderSurvivesARestart(t *testing.T) {
 	if f.hostKeyHash("devbox-resume-1") == oldKey {
 		t.Error("the host key was not replaced")
 	}
+	var replaced int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'host_key.replace' AND object_id = 'devbox-resume-1'
+		AND actor_kind = 'server' AND account_id = $1 AND summary->>'reason' = 'devbox_provisioning_resumed'`, f.accountID).Scan(&replaced); err != nil || replaced != 1 {
+		t.Errorf("%d rows for the one replaced key (%v), want 1", replaced, err)
+	}
 	// Create is over: later passes leave the box alone.
 	if err := second.Reconcile(ctx); err != nil {
 		t.Fatal(err)

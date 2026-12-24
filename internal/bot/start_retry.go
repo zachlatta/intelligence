@@ -95,8 +95,8 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		return nil, err
 	}
 	if t.RoutineID != nil {
-		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET status = 'paused', status_reason = $2, updated_at = $3
-			WHERE id = $1 AND run_at IS NOT NULL AND next_at IS NULL AND run_at <= $3`, *t.RoutineID, oneTimeNotDone, now); err != nil {
+		if err := moveRoutineTx(ctx, tx, now, `UPDATE bot_routines r SET status = 'paused', status_reason = $2, updated_at = $3
+			FROM old WHERE r.id = old.id AND r.run_at IS NOT NULL AND r.next_at IS NULL AND r.run_at <= $3`, *t.RoutineID, oneTimeNotDone, now); err != nil {
 			return nil, err
 		}
 	}
@@ -257,17 +257,39 @@ func oneTimeWaitsTx(ctx context.Context, tx pgx.Tx, routine *string, why string,
 	if routine == nil {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `UPDATE bot_routines SET status = 'active', status_reason = $2, updated_at = $3
-		WHERE id = $1 AND run_at IS NOT NULL AND run_at <= $3 AND next_at IS NULL`, *routine, why, now)
-	return err
+	return moveRoutineTx(ctx, tx, now, `UPDATE bot_routines r SET status = 'active', status_reason = $2, updated_at = $3
+		FROM old WHERE r.id = old.id AND r.run_at IS NOT NULL AND r.run_at <= $3 AND r.next_at IS NULL`, *routine, why, now)
+}
+
+// moveRoutineTx runs update, by which the server moves the routine named by its first argument
+// (locked as old) to another status, and audits the move if it made one.
+func moveRoutineTx(ctx context.Context, tx pgx.Tx, now time.Time, update string, args ...any) error {
+	var id, was string
+	err := tx.QueryRow(ctx, `WITH old AS (SELECT id, status FROM bot_routines WHERE id = $1 FOR UPDATE) `+update+` RETURNING r.id::text, old.status`, args...).Scan(&id, &was)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return auditRoutineMove(ctx, tx, id, was, now)
 }
 
 // oneTimeRanTx ends a one-time routine whose run has an agent now.
 func oneTimeRanTx(ctx context.Context, tx pgx.Tx, turn string, now time.Time) error {
-	_, err := tx.Exec(ctx, `UPDATE bot_routines r SET status = 'ended', status_reason = 'fired its one time', updated_at = $2
-		FROM bot_turns t WHERE t.id = $1 AND r.id = t.routine_id AND r.run_at IS NOT NULL AND r.run_at <= $2 AND r.next_at IS NULL
-		  AND r.status IN ('active', 'paused')`, turn, now)
-	return err
+	var routine *string
+	if err := tx.QueryRow(ctx, `SELECT routine_id::text FROM bot_turns WHERE id = $1`, turn).Scan(&routine); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if routine == nil {
+		return nil
+	}
+	return moveRoutineTx(ctx, tx, now, `UPDATE bot_routines r SET status = 'ended', status_reason = 'fired its one time', updated_at = $2
+		FROM old WHERE r.id = old.id AND r.run_at IS NOT NULL AND r.run_at <= $2 AND r.next_at IS NULL
+		  AND r.status IN ('active', 'paused')`, *routine, now)
 }
 
 // dropWaitingRunsTx cancels the runs of routine id that wait to be tried again: the owner (or the
@@ -309,8 +331,9 @@ func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now t
 		r.Status, r.StatusReason, r.NextAt = RoutineActive, "its gate could not run; it is being retried", &at
 		return nil, saveRoutine(ctx, tx, r, now)
 	}
+	was := r.Status
 	r.Status, r.StatusReason = RoutinePaused, oneTimeGateFailed
-	if err := saveRoutine(ctx, tx, r, now); err != nil {
+	if err := saveMovedRoutine(ctx, tx, r, was, now); err != nil {
 		return nil, err
 	}
 	b, err := loadBotAny(ctx, tx, account, r.BotID)

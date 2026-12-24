@@ -217,6 +217,9 @@ The hierarchy is hosts > workspaces > agents:
   (`left_out_before`). A refusal of a caller nobody could name is on no account's log, except a failed
   sign-in to an existing account. A command sent to a host is recorded with who sent it, its kind and
   the ids it acts on (`host.command`), never what it says.
+  What the server does by itself is recorded as `server`: a routine it pauses, lets go on or ends
+  (`bot_routine.auto_*`; not a one-time routine's own single run), a schedule that ends
+  (`workflow_schedule.auto_end`), a devbox's host key and archiving, and its cleanups.
   Rows are kept for good: a trigger refuses every `UPDATE`, `DELETE` and `TRUNCATE`, and deleting a
   host or bot leaves its rows. The address is the last `X-Forwarded-For` entry, the one the reverse
   proxy adds. A new `POST`, `PUT`, `PATCH` or `DELETE` route needs an entry in `routeAuditPolicy`

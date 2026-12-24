@@ -94,6 +94,9 @@ func (e *Engine) AskProposal(ctx context.Context, account int64, id, text string
 		if err = tx.QueryRow(ctx, `INSERT INTO workflow_proposal_comments(proposal_id,author,text,created_at) VALUES($1,'reviewer',$2,$3) RETURNING id`, id, text, e.Now()).Scan(&question); err != nil {
 			return err
 		}
+		if err := e.auditProposal(ctx, tx, account, id, "commented", map[string]any{"comment_id": question}); err != nil {
+			return err
+		}
 		return e.queueProposalAnswer(ctx, tx, account, p, question)
 	})
 	return question, err
@@ -226,6 +229,9 @@ func (e *Engine) RetryProposalAnswer(ctx context.Context, account int64, id stri
 		if err = checkProposalAnswerCapacity(ctx, tx, id); err != nil {
 			return err
 		}
+		if err := e.auditProposal(ctx, tx, account, id, "question_retried", map[string]any{"comment_id": question}); err != nil {
+			return err
+		}
 		return e.queueProposalAnswer(ctx, tx, account, p, question)
 	})
 }
@@ -312,7 +318,9 @@ func (e *Engine) AnswerProposalReview(ctx context.Context, account int64, id str
 		if err := tx.QueryRow(ctx, "INSERT INTO workflow_proposal_comments(proposal_id,author,text,created_at) VALUES($1,$2,$3,$4) RETURNING id", id, author, text, e.Now()).Scan(&comment); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "UPDATE workflow_proposal_questions SET answer_comment_id=$2 WHERE question_id=$1", question, comment)
-		return err
+		if _, err := tx.Exec(ctx, "UPDATE workflow_proposal_questions SET answer_comment_id=$2 WHERE question_id=$1", question, comment); err != nil {
+			return err
+		}
+		return e.auditProposal(ctx, tx, account, id, "commented", map[string]any{"comment_id": comment, "answers_comment_id": question})
 	})
 }

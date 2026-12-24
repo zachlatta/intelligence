@@ -1205,8 +1205,22 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 		if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true, archived_at = coalesce(archived_at, $2) WHERE name = $1`, hostName, now); err != nil {
+		var account int64
+		var archives bool
+		err := tx.QueryRow(ctx, `WITH old AS (SELECT name, archived_at FROM hosts WHERE name = $1 FOR UPDATE)
+			UPDATE hosts h SET draining = true, archived_at = coalesce(h.archived_at, $2) FROM old WHERE h.name = old.name
+			RETURNING old.archived_at IS NULL, (SELECT account_id FROM devbox_instances WHERE id = $3)`, hostName, now, id).Scan(&archives, &account)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if archives {
+			if err := audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt: now, AccountID: audit.AccountID(account), Actor: audit.Actor{Kind: audit.ActorServer},
+				Action: "host.archive", ObjectType: "host", ObjectID: hostName,
+				Summary: map[string]any{"reason": "devbox_deleted", "before": map[string]any{"archived": false}, "after": map[string]any{"archived": true}},
+			}); err != nil {
+				return err
+			}
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
 			SET state = 'deleted', deleted_at = $2, last_error = `+clearedError+`,

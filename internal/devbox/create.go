@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -349,9 +350,19 @@ func (r *Reconciler) resumeOne(ctx context.Context, id string) error {
 			return err
 		}
 		// Only the hash of the first key was kept, so the reinstalled box gets a new one.
-		if _, err := tx.Exec(ctx, `UPDATE host_keys SET key_hash = $3 WHERE host = $1 AND account_id = $2`,
-			inst.HostName, inst.AccountID, keyHash); err != nil {
+		tag, err := tx.Exec(ctx, `UPDATE host_keys SET key_hash = $3 WHERE host = $1 AND account_id = $2`,
+			inst.HostName, inst.AccountID, keyHash)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() > 0 {
+			if err := audit.RecordTx(ctx, tx, audit.Entry{
+				CreatedAt: r.now(), AccountID: audit.AccountID(inst.AccountID), Actor: audit.Actor{Kind: audit.ActorServer},
+				Action: "host_key.replace", ObjectType: "host_key", ObjectID: inst.HostName,
+				Summary: map[string]any{"for": "devbox", "reason": "devbox_provisioning_resumed"},
+			}); err != nil {
+				return err
+			}
 		}
 		claimed = true
 		return nil

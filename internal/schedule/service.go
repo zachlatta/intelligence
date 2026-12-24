@@ -621,7 +621,7 @@ func (s *Service) change(ctx context.Context, account int64, id string, fn func(
 // is worked out again); a host key's sends it back for approval.
 func (s *Service) Update(ctx context.Context, account int64, actor Actor, id string, p Patch) error {
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		beforeName, beforeStatus, beforeCadence := sc.Name, sc.Status, sc.Cadence()
+		before := *sc
 		set := func(dst *string, v *string) {
 			if v != nil {
 				*dst = *v
@@ -707,12 +707,33 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 			ObjectType: "workflow_schedule",
 			ObjectID:   sc.ID,
 			Summary: map[string]any{
-				"workflow_id": sc.WorkflowID,
-				"before":      map[string]any{"name": beforeName, "status": beforeStatus, "cadence": beforeCadence},
-				"after":       map[string]any{"name": sc.Name, "status": sc.Status, "cadence": sc.Cadence()},
+				"name": sc.Name, "before": auditState(before), "after": auditState(*sc),
+				// but for what follows from the change
+				"changed_fields": audit.ChangedFields(before, *sc, "nextFireAt", "updatedBy", "updatedAt", "approvedAt", "approvedBy", "pausedAt", "endedAt", "endReason"),
 			},
 		})
 	})
+}
+
+// auditState is what of sc its audit rows show. Its input and source are only ever named.
+func auditState(sc Schedule) map[string]any {
+	return map[string]any{
+		"name": sc.Name, "workflow_id": sc.WorkflowID, "status": sc.Status, "cadence": sc.Cadence(), "host": sc.Host, "repo": sc.Repo,
+		"provider": sc.Provider, "model": sc.Model, "thinking": sc.Thinking, "overlap": sc.Overlap, "catch_up_seconds": sc.CatchUpSeconds,
+		"max_runs": sc.MaxRuns, "expires_at": sc.ExpiresAt,
+	}
+}
+
+// saveEnded saves sc, which the scheduler itself just ended, and audits it.
+func saveEnded(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
+	if err := audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(sc.Account), Actor: audit.Actor{Kind: audit.ActorServer},
+		Action: "workflow_schedule.auto_end", ObjectType: "workflow_schedule", ObjectID: sc.ID,
+		Summary: map[string]any{"name": sc.Name, "workflow_id": sc.WorkflowID, "reason": sc.EndReason, "before": StatusActive, "after": sc.Status},
+	}); err != nil {
+		return err
+	}
+	return save(ctx, tx, sc, now)
 }
 
 // Pause stops a schedule firing until it is resumed. Anyone may pause.
@@ -995,12 +1016,12 @@ func (s *Service) fire(ctx context.Context, id string, now time.Time) error {
 		c, err := cadenceOf(sc)
 		if err != nil {
 			end(&sc, now, err.Error())
-			return save(txCtx, tx, sc, now)
+			return saveEnded(txCtx, tx, sc, now)
 		}
 		first := sc.NextFireAt.UTC()
 		if sc.ExpiresAt != nil && first.After(*sc.ExpiresAt) {
 			end(&sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
-			return save(txCtx, tx, sc, now)
+			return saveEnded(txCtx, tx, sc, now)
 		}
 		// Coalesce the slots that came due since: the newest one is the one that fires.
 		slot, count := first, 1
@@ -1058,7 +1079,7 @@ func (s *Service) fire(ctx context.Context, id string, now time.Time) error {
 			}
 			if refused != nil && errors.Is(refused, workflow.ErrNotFound) {
 				end(&sc, now, "its workflow was deleted")
-				return save(txCtx, tx, sc, now)
+				return saveEnded(txCtx, tx, sc, now)
 			}
 			if run != "" {
 				started = true
@@ -1095,6 +1116,9 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, sc *Schedule, c cadenc
 		end(sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
 	default:
 		sc.NextFireAt = &next
+	}
+	if sc.Status == StatusEnded {
+		return saveEnded(ctx, tx, *sc, now)
 	}
 	return save(ctx, tx, *sc, now)
 }

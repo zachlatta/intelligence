@@ -404,8 +404,7 @@ func (s *Store) Revoke(ctx context.Context, tok string, b Binding, reason string
 	case errors.Is(err, ErrSuspended):
 		// still the holder's: revoke it below
 		hash, _ := hashToken(RunPrefix, tok)
-		_, err = s.DB.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = $3
-			WHERE token_hash = $1 AND revoked_at IS NULL`, hash, s.now(), reason)
+		_, err = s.revokeRoot(ctx, reason, `token_hash = $3`, hash)
 		return err
 	case err != nil:
 		return err
@@ -422,9 +421,8 @@ func (s *Store) RevokeByID(ctx context.Context, accountID int64, id, reason stri
 	if !isUUID(id) {
 		return ErrNotFound
 	}
-	tag, err := s.DB.Exec(ctx, `UPDATE run_credentials SET revoked_at = $3, revoke_reason = $4
-		WHERE id = $1::uuid AND account_id = $2 AND revoked_at IS NULL`, id, accountID, s.now(), reason)
-	if err == nil && tag.RowsAffected() == 0 {
+	revoked, err := s.revokeRoot(ctx, reason, `id = $3::uuid AND account_id = $4`, id, accountID)
+	if err == nil && !revoked {
 		var n int
 		if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE id = $1::uuid AND account_id = $2`,
 			id, accountID).Scan(&n); err != nil {
@@ -438,9 +436,30 @@ func (s *Store) RevokeByID(ctx context.Context, accountID int64, id, reason stri
 }
 
 func (s *Store) revokeID(ctx context.Context, id, reason string) error {
-	_, err := s.DB.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = $3
-		WHERE id = $1 AND revoked_at IS NULL`, id, s.now(), reason)
+	_, err := s.revokeRoot(ctx, reason, `id = $3`, id)
 	return err
+}
+
+// revokeRoot revokes the live root where matches (its arguments from $3 on), with a secret_events
+// row of who asked, and reports whether there was one.
+func (s *Store) revokeRoot(ctx context.Context, reason, where string, args ...any) (bool, error) {
+	revoked := false
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var account int64
+		var id, run, host, container string
+		err := tx.QueryRow(ctx, `UPDATE run_credentials SET revoked_at = $1, revoke_reason = $2 WHERE revoked_at IS NULL AND `+where+`
+			RETURNING account_id, id::text, coalesce(run_id::text, ''), host, container_id`, append([]any{s.now(), reason}, args...)...).
+			Scan(&account, &id, &run, &host, &container)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		revoked = true
+		return audit(ctx, tx, account, "revoke", run, id, "", host, container, "", "run credential: "+reason)
+	})
+	return revoked, err
 }
 
 // Sweep revokes every live root past its hard expiry (ttl) or idle timeout (idle), and returns

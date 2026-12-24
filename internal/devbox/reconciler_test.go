@@ -293,6 +293,17 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 	if want := []string{"host_key.create by server", "host_key.revoke by server because devbox_deleted"}; !slices.Equal(history, want) {
 		t.Fatalf("audited host key history = %q, want %q", history, want)
 	}
+	// Its host is archived once, however often the box is looked at again.
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT array_agg(action || ' by ' || actor_kind || ' because ' || (summary->>'reason'))
+		FROM audit_events WHERE action = 'host.archive' AND object_id = $1 AND account_id = $2`, inst.HostName, f.accountID).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"host.archive by server because devbox_deleted"}; !slices.Equal(history, want) {
+		t.Fatalf("audited archiving = %q, want %q", history, want)
+	}
 }
 
 func TestHardLifetimeCapUnconditional(t *testing.T) {

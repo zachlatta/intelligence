@@ -654,6 +654,7 @@ func updateGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPref
 	if err != nil {
 		return Goal{}, err
 	}
+	before := g
 	if g.Status == GoalCompleted || g.Status == GoalCanceled {
 		return Goal{}, conflict("cannot edit a %s goal", g.Status)
 	}
@@ -687,6 +688,16 @@ func updateGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPref
 		WHERE id = $1::uuid RETURNING `+goalColumns,
 		g.ID, g.Title, g.Objective, g.Criteria, maxR, stallL, now))
 	if err != nil {
+		return Goal{}, err
+	}
+	if err := audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(account), Action: "bot_goal.update", ObjectType: "bot_goal", ObjectID: out.ID,
+		Summary: map[string]any{
+			"bot_id": botID, "changed_fields": audit.ChangedFields(before, out, "updatedAt"),
+			"before": map[string]any{"max_rounds": before.MaxRounds, "stall_limit": before.StallLimit},
+			"after":  map[string]any{"max_rounds": out.MaxRounds, "stall_limit": out.StallLimit},
+		},
+	}); err != nil {
 		return Goal{}, err
 	}
 	return out, publish(ctx, tx, account, botID)
@@ -917,7 +928,7 @@ func (s *Store) HostUpdateGoal(ctx context.Context, account int64, host, turnID,
 	var out Goal
 	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		out, err = updateGoalTx(ctx, tx, account, t.BotID, idOrPrefix, in, now)
+		out, err = updateGoalTx(audit.WithActor(ctx, audit.Actor{Kind: audit.ActorBotTurn, ID: turnID}), tx, account, t.BotID, idOrPrefix, in, now)
 		return err
 	})
 	return out, err

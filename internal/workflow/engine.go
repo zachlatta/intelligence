@@ -241,21 +241,26 @@ func (e *Engine) SetDefault(ctx context.Context, account int64, id string, chose
 			return bad("only a task workflow can be the default")
 		}
 		if chosen {
-			if _, err := tx.Exec(ctx, "UPDATE workflows SET is_default = false WHERE account_id = $1 AND is_default", account); err != nil {
+			// the one it was before, if another
+			rows, err := tx.Query(ctx, "UPDATE workflows SET is_default = false WHERE account_id = $1 AND is_default AND id <> $2 RETURNING id::text, name", account, id)
+			if err != nil {
 				return err
+			}
+			type former struct{ ID, Name string }
+			formers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[former])
+			if err != nil {
+				return err
+			}
+			for _, f := range formers {
+				if err := e.auditWorkflow(ctx, tx, account, f.ID, "workflow.set_default", e.Now(), map[string]any{"name": f.Name, "before": true, "after": false}); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := tx.Exec(ctx, "UPDATE workflows SET is_default = $3 WHERE id = $1 AND account_id = $2", id, account, chosen); err != nil {
 			return err
 		}
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:  e.Now(),
-			AccountID:  audit.AccountID(account),
-			Action:     "workflow.set_default",
-			ObjectType: "workflow",
-			ObjectID:   id,
-			Summary:    map[string]any{"name": wfName, "before": wasDefault, "after": chosen},
-		})
+		return e.auditWorkflow(ctx, tx, account, id, "workflow.set_default", e.Now(), map[string]any{"name": wfName, "before": wasDefault, "after": chosen})
 	})
 }
 

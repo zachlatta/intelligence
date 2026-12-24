@@ -284,17 +284,24 @@ func (a *Admin) UpdateCatalog(ctx context.Context, account int64, id string, e C
 	}
 	now := a.now()
 	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE secret_catalog SET name = $3, vault_item_id = $4, field = $5, kind = $6,
+		var was CatalogEntry
+		err := tx.QueryRow(ctx, `SELECT name, engine, vault_item_id, field, kind, delivery_default, proxy_rule, sensitivity, coalesce(approval, ''),
+				extract(epoch FROM max_lease)::bigint, notes FROM secret_catalog WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`, id, account).
+			Scan(&was.Name, &was.Engine, &was.VaultItemID, &was.Field, &was.Kind, &was.DeliveryDefault, &was.ProxyRule, &was.Sensitivity, &was.Approval,
+				&was.MaxLeaseSeconds, &was.Notes)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE secret_catalog SET name = $3, vault_item_id = $4, field = $5, kind = $6,
 				delivery_default = $7, proxy_rule = $8, sensitivity = $9, approval = $10, max_lease = make_interval(secs => $11),
 				notes = $12, updated_at = $13, engine = $14
 			WHERE id = $1::uuid AND account_id = $2`,
 			id, account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
-			e.MaxLeaseSeconds, e.Notes, now, e.Engine)
-		if err != nil {
+			e.MaxLeaseSeconds, e.Notes, now, e.Engine); err != nil {
 			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotFound
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
 			CreatedAt:  now,
@@ -302,13 +309,34 @@ func (a *Admin) UpdateCatalog(ctx context.Context, account int64, id string, e C
 			Action:     "secret_catalog.update",
 			ObjectType: "secret_catalog",
 			ObjectID:   id,
-			Summary:    map[string]any{"name": e.Name, "kind": e.Kind, "delivery": e.DeliveryDefault, "sensitivity": e.Sensitivity},
+			Summary: map[string]any{"name": e.Name, "before": catalogState(was), "after": catalogState(e),
+				"changed_fields": audit.ChangedFields(was.comparable(), e.comparable())},
 		})
 	})
 	if isUnique(err) {
 		return ErrConflict
 	}
 	return err
+}
+
+// catalogState is what of e its audit rows show. Where the secret is kept, its proxy rule and its
+// notes are only ever named.
+func catalogState(e CatalogEntry) map[string]any {
+	return map[string]any{"name": e.Name, "engine": e.Engine, "kind": e.Kind, "delivery": e.DeliveryDefault, "sensitivity": e.Sensitivity,
+		"approval": e.Approval, "max_lease_seconds": e.MaxLeaseSeconds}
+}
+
+// comparable is e with its proxy rule as Postgres keeps one (no spacing, keys in order), so that
+// the same rule compares equal however it was written.
+func (e CatalogEntry) comparable() CatalogEntry {
+	var rule any
+	if len(e.ProxyRule) > 0 && json.Unmarshal(e.ProxyRule, &rule) == nil {
+		e.ProxyRule, _ = json.Marshal(rule)
+	}
+	if rule == nil {
+		e.ProxyRule = nil
+	}
+	return e
 }
 
 // DeleteCatalog removes the account's catalog entry id, with its grants and approvals. Its

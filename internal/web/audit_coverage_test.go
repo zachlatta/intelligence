@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -24,7 +25,8 @@ var auditTrails = []string{"audit_events", "workflow_run_events", "workflow_prop
 	"secret_policy_events", "bot_file_revisions", "bot_owner_rule_revisions", "bot_goal_events", "devbox_instance_events", "gateway_budget_events"}
 
 // routeAuditPolicy accounts for every changing HTTP route (POST, PUT, PATCH, DELETE, and /mcp)
-// registered in internal/web/*.go. Adding a new mutating route without classifying it here fails
+// registered in internal/web/*.go. Trail is where a request that changes something is recorded; a route
+// that also reads (/mcp, a routine list) adds nothing for those. Adding a new mutating route without classifying it here fails
 // TestEveryChangingRouteIsAuditedOrExempt.
 var routeAuditPolicy = map[string]auditRouteSpec{
 	// --- Account, authentication, sessions, and tokens ---
@@ -82,7 +84,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-standing-inputs":               {Trail: "audit_events"},
 	"POST /api/workflow-standing-inputs/{id}/approve":  {Trail: "audit_events"},
 	"POST /api/workflow-standing-inputs/{id}/withdraw": {Trail: "audit_events"},
-	"POST /api/workflow-runs/{id}/suggestions":         {ExemptReason: "read-like model-group suggestion lookup; high frequency"},
+	"POST /api/workflow-runs/{id}/suggestions":         {Trail: "workflow_run_events"},
 	"POST /api/model-suggestions":                      {ExemptReason: "read-like model-group suggestion lookup"},
 
 	// --- Workflow schedules ---
@@ -106,12 +108,12 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-runs/{id}/start":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/host":                    {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/start-anyway":            {Trail: "workflow_run_events"},
-	"POST /api/workflow-runs/{id}/dependencies":            {Trail: "workflow_run_events"},
+	"POST /api/workflow-runs/{id}/dependencies":            {Trail: "audit_events"},
 	"POST /api/workflow-runs/{id}/resume":                  {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/retry":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/moves":                   {Trail: "workflow_run_events"},
-	"POST /api/workflow-runs/{id}/answers":                 {Trail: "workflow_run_events"},
-	"POST /api/workflow-runs/{id}/answer-resolution":       {Trail: "workflow_run_events"},
+	"POST /api/workflow-runs/{id}/answers":                 {Trail: "audit_events"},
+	"POST /api/workflow-runs/{id}/answer-resolution":       {Trail: "audit_events"},
 	"POST /api/workflow-runs/{id}/answer-dismissal":        {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/secrets":                 {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/secrets/fetch":           {Trail: "workflow_run_events"},
@@ -127,11 +129,11 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /embed/form/signoffs/{id}/reply":                 {Trail: "workflow_run_events"},
 
 	// --- Workflow proposals (already tracked in workflow_proposal_events) ---
-	"POST /api/workflow-proposals":                                 {Trail: "workflow_proposal_events"},
-	"POST /api/workflow-proposals/{id}/comments":                   {Trail: "workflow_proposal_events"},
-	"POST /api/workflow-proposals/{id}/comments/agent":             {Trail: "workflow_proposal_events"},
-	"POST /api/workflow-proposals/{id}/questions/{question}/retry": {Trail: "workflow_proposal_events"},
-	"POST /api/workflow-proposals/{id}/withdraw":                   {Trail: "workflow_proposal_events"},
+	"POST /api/workflow-proposals":                                 {Trail: "audit_events"},
+	"POST /api/workflow-proposals/{id}/comments":                   {Trail: "audit_events"},
+	"POST /api/workflow-proposals/{id}/comments/agent":             {Trail: "audit_events"},
+	"POST /api/workflow-proposals/{id}/questions/{question}/retry": {Trail: "audit_events"},
+	"POST /api/workflow-proposals/{id}/withdraw":                   {Trail: "audit_events"},
 	"POST /api/workflow-proposals/approve-batch":                   {Trail: "workflow_proposal_events"},
 	"POST /api/workflow-proposals/{id}/edit":                       {Trail: "workflow_proposal_events"},
 	"POST /api/workflow-proposals/{id}/approve":                    {Trail: "workflow_proposal_events"},
@@ -170,7 +172,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"PUT /api/bots/{id}/routines/{rid}":                      {Trail: "audit_events"},
 	"DELETE /api/bots/{id}/routines/{rid}":                   {Trail: "audit_events"},
 	"POST /api/bots/{id}/goals":                              {Trail: "bot_goal_events"},
-	"PATCH /api/bots/{id}/goals/{goalId}":                    {Trail: "bot_goal_events"},
+	"PATCH /api/bots/{id}/goals/{goalId}":                    {Trail: "audit_events"},
 	"POST /api/bots/{id}/goals/{goalId}/pause":               {Trail: "bot_goal_events"},
 	"POST /api/bots/{id}/goals/{goalId}/resume":              {Trail: "bot_goal_events"},
 	"POST /api/bots/{id}/goals/{goalId}/cancel":              {Trail: "bot_goal_events"},
@@ -196,7 +198,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bot-turns/{id}/done":                          {ExemptReason: "bot turn completion recorded on bot_turns"},
 	"POST /api/bot-turns/{id}/fail":                          {ExemptReason: "bot turn failure recorded on bot_turns"},
 	"POST /api/bot-turns/{id}/finish":                        {ExemptReason: "container bot turn exit recorded on bot_turns"},
-	"POST /api/bot-turns/{id}/agent-session":                 {ExemptReason: "bot session request/revoke delegates to agent_approval_tokens which writes audit_events"},
+	"POST /api/bot-turns/{id}/agent-session":                 {Trail: "audit_events"},
 	"POST /api/bot-turns/{id}/runs/{run}/{action}":           {Trail: "agent_approval_token_uses"},
 	"POST /api/bot-turns/{id}/proposals/{proposal}/{action}": {Trail: "agent_approval_token_uses"},
 	"POST /api/bot-turns/{id}/workflows/{workflow}/runs":     {Trail: "agent_approval_token_uses"},
@@ -270,8 +272,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/page-errors":                  {ExemptReason: "browser client error telemetry"},
 	"POST /api/whats-new/seen":               {ExemptReason: "ephemeral UI release-note read marker"},
 	"POST /api/login-incidents/{id}/resolve": {ExemptReason: "login recovery incident resolution already persisted in login_incidents"},
-	"/mcp":                                   {ExemptReason: "MCP JSON-RPC endpoint; reads write nothing and mutating tools record to workflow_proposals/workflow_run_events"},
-	"/mcp/{$}":                               {ExemptReason: "MCP JSON-RPC endpoint; reads write nothing and mutating tools record to workflow_proposals/workflow_run_events"},
+	"/mcp":                                   {Trail: "audit_events"},
+	"/mcp/{$}":                               {Trail: "audit_events"},
 }
 
 type discoveredRoute struct {
@@ -286,23 +288,48 @@ var routeStringConsts = map[string]string{
 	"workflow.SignoffInlineReply":   workflow.SignoffInlineReply,
 }
 
+// checkChangingRoutesAudited is what is wrong with how files' routes are accounted for in policy: a
+// changing route with no entry, an entry for no route, and any registration whose pattern cannot be
+// read from the source, since that one could be a changing route nobody accounted for.
 func checkChangingRoutesAudited(files map[string]string, policy map[string]auditRouteSpec) []string {
 	var discovered []discoveredRoute
 	seen := map[string]bool{}
 	var errs []string
 
+	fset := token.NewFileSet()
+	parsed := map[string]*ast.File{}
+	known := maps.Clone(constantsOnly) // and this package's string constants
 	for filename, src := range files {
-		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, filename, src, 0)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: parse error: %v", filename, err))
 			continue
 		}
-		walkRouteRegistrations(fset, filename, file, map[string][]string{}, func(r discoveredRoute) {
+		parsed[filename] = file
+		for _, decl := range file.Decls {
+			consts, ok := decl.(*ast.GenDecl)
+			if !ok || consts.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range consts.Specs {
+				if v, ok := spec.(*ast.ValueSpec); ok && len(v.Names) == len(v.Values) {
+					for i, name := range v.Names {
+						if vals := evalRoutePattern(v.Values[i], nil); vals != nil {
+							known[name.Name] = vals
+						}
+					}
+				}
+			}
+		}
+	}
+	for filename, file := range parsed {
+		walkRouteRegistrations(fset, filename, file, known, func(r discoveredRoute) {
 			if isChangingRoutePattern(r.pattern) {
 				discovered = append(discovered, r)
 				seen[r.pattern] = true
 			}
+		}, func(at token.Pos) {
+			errs = append(errs, fmt.Sprintf("%s registers a route this test cannot read: write its pattern as a literal, a constant of this package or a loop over literals (or add its constant to routeStringConsts)", fset.Position(at)))
 		})
 	}
 
@@ -333,64 +360,71 @@ func checkChangingRoutesAudited(files map[string]string, policy map[string]audit
 	return errs
 }
 
+// isChangingRoutePattern reports whether pattern takes requests that can change something: every
+// one but those of a reading method. One with no method takes them all, POST included.
 func isChangingRoutePattern(pattern string) bool {
-	if pattern == "/mcp" || pattern == "/mcp/{$}" {
-		return true
-	}
 	method, _, ok := strings.Cut(pattern, " ")
-	if !ok {
-		return false
-	}
-	switch method {
-	case "POST", "PUT", "PATCH", "DELETE":
-		return true
-	}
-	return false
+	return !ok || !slices.Contains([]string{"GET", "HEAD", "OPTIONS"}, method)
 }
 
-func walkRouteRegistrations(fset *token.FileSet, filename string, node ast.Node, loopVars map[string][]string, emit func(discoveredRoute)) {
-	if node == nil {
-		return
-	}
+// walkRouteRegistrations calls emit with each pattern registered in node, and unread with each
+// registration whose pattern known (constants and loop variables, by name) does not settle.
+func walkRouteRegistrations(fset *token.FileSet, filename string, node ast.Node, known map[string][]string, emit func(discoveredRoute), unread func(token.Pos)) {
+	registers := func(name string) bool { return name == "HandleFunc" || name == "Handle" }
+	called := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.RangeStmt:
-			if vals := extractStringSlice(x.X); len(vals) > 0 {
-				if vIdent, ok := x.Value.(*ast.Ident); ok && vIdent.Name != "_" {
-					child := make(map[string][]string, len(loopVars)+1)
-					for k, v := range loopVars {
-						child[k] = v
-					}
-					child[vIdent.Name] = vals
-					walkRouteRegistrations(fset, filename, x.Body, child, emit)
-					return false
-				}
+			if v, ok := x.Value.(*ast.Ident); ok && v.Name != "_" {
+				inner := maps.Clone(known)
+				inner[v.Name] = extractStringSlice(x.X) // nil when they cannot be read, whatever a constant of that name says
+				walkRouteRegistrations(fset, filename, x.Body, inner, emit, unread)
+				return false
 			}
 		case *ast.CallExpr:
 			sel, ok := x.Fun.(*ast.SelectorExpr)
-			if !ok || (sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle") || len(x.Args) == 0 {
+			if !ok || !registers(sel.Sel.Name) || len(x.Args) != 2 {
 				return true
 			}
-			pos := fset.Position(x.Pos())
-			for _, pat := range evalRoutePattern(x.Args[0], loopVars) {
-				if pat != "" {
-					emit(discoveredRoute{file: filename, line: pos.Line, pattern: pat})
-				}
+			called[sel] = true
+			patterns := evalRoutePattern(x.Args[0], known)
+			if patterns == nil && !startsWithRead(x.Args[0]) {
+				unread(x.Pos())
+			}
+			for _, pattern := range patterns {
+				emit(discoveredRoute{file: filename, line: fset.Position(x.Pos()).Line, pattern: pattern})
+			}
+		case *ast.SelectorExpr: // mux.HandleFunc handed on, for something else to call
+			if registers(x.Sel.Name) && !called[x] {
+				unread(x.Pos())
 			}
 		}
 		return true
 	})
 }
 
+// startsWithRead reports whether pattern e, whatever the rest of it, is one of a reading method.
+func startsWithRead(e ast.Expr) bool {
+	for {
+		sum, ok := e.(*ast.BinaryExpr)
+		if !ok {
+			break
+		}
+		e = sum.X
+	}
+	start := evalRoutePattern(e, nil)
+	return len(start) == 1 && strings.Contains(start[0], " ") && !isChangingRoutePattern(start[0])
+}
+
 func extractStringSlice(e ast.Expr) []string {
-	cl, ok := e.(*ast.CompositeLit)
+	list, ok := e.(*ast.CompositeLit)
 	if !ok {
 		return nil
 	}
 	var out []string
-	for _, elt := range cl.Elts {
-		vals := evalRoutePattern(elt, nil)
-		if len(vals) != 1 || vals[0] == "" {
+	for _, item := range list.Elts {
+		vals := evalRoutePattern(item, constantsOnly)
+		if len(vals) != 1 {
 			return nil
 		}
 		out = append(out, vals[0])
@@ -398,40 +432,40 @@ func extractStringSlice(e ast.Expr) []string {
 	return out
 }
 
-func evalRoutePattern(e ast.Expr, loopVars map[string][]string) []string {
+var constantsOnly = func() map[string][]string {
+	known := map[string][]string{}
+	for name, value := range routeStringConsts {
+		known[name] = []string{value}
+	}
+	return known
+}()
+
+// evalRoutePattern is every value the string expression e can have, or nil when known does not settle it.
+func evalRoutePattern(e ast.Expr, known map[string][]string) []string {
 	switch v := e.(type) {
 	case *ast.BasicLit:
-		if v.Kind == token.STRING {
-			s, err := strconv.Unquote(v.Value)
-			if err == nil {
-				return []string{s}
-			}
+		if s, err := strconv.Unquote(v.Value); err == nil && v.Kind == token.STRING {
+			return []string{s}
 		}
+	case *ast.ParenExpr:
+		return evalRoutePattern(v.X, known)
 	case *ast.Ident:
-		if vals, ok := loopVars[v.Name]; ok {
-			return vals
-		}
-		if c, ok := routeStringConsts[v.Name]; ok {
-			return []string{c}
-		}
+		return known[v.Name]
 	case *ast.SelectorExpr:
 		if pkg, ok := v.X.(*ast.Ident); ok {
-			if c, ok := routeStringConsts[pkg.Name+"."+v.Sel.Name]; ok {
-				return []string{c}
-			}
+			return known[pkg.Name+"."+v.Sel.Name]
 		}
 	case *ast.BinaryExpr:
-		if v.Op == token.ADD {
-			xs := evalRoutePattern(v.X, loopVars)
-			ys := evalRoutePattern(v.Y, loopVars)
-			var out []string
-			for _, a := range xs {
-				for _, b := range ys {
-					out = append(out, a+b)
-				}
-			}
-			return out
+		if v.Op != token.ADD {
+			return nil
 		}
+		var out []string
+		for _, a := range evalRoutePattern(v.X, known) {
+			for _, b := range evalRoutePattern(v.Y, known) {
+				out = append(out, a+b)
+			}
+		}
+		return out
 	}
 	return nil
 }
@@ -458,13 +492,27 @@ func TestEveryChangingRouteIsAuditedOrExempt(t *testing.T) {
 		t.Error(msg)
 	}
 
-	// Prove that adding a new changing route without an audit record or written reason fails.
-	replayFiles := map[string]string{
-		"widgets.go": `package web
-func reg(mux any) { mux.HandleFunc("POST /api/unlisted-widget", nil) }`,
+	// However a new changing route is written, it fails until it is accounted for.
+	for name, c := range map[string]struct{ src, finding string }{
+		"a literal":              {`func reg(mux M) { mux.HandleFunc("POST /api/widgets", nil) }`, `"POST /api/widgets"`},
+		"a constant path":        {`const widgetPath = "/api/widgets"; func reg(mux M) { mux.HandleFunc("POST "+widgetPath, nil) }`, `"POST /api/widgets"`},
+		"a constant route":       {`const widgetRoute = "POST /api/widgets"; func reg(mux M) { mux.HandleFunc(widgetRoute, nil) }`, `"POST /api/widgets"`},
+		"no method":              {`func reg(mux M) { mux.HandleFunc("/api/widgets", nil) }`, `"/api/widgets"`},
+		"another method":         {`func reg(mux M) { mux.HandleFunc("MOVE /api/widgets", nil) }`, `"MOVE /api/widgets"`},
+		"a loop":                 {`func reg(mux M) { for _, p := range []string{"widgets"} { mux.Handle("PUT /api/"+p, nil) } }`, `"PUT /api/widgets"`},
+		"a variable":             {`func reg(mux M, path string) { mux.HandleFunc("POST "+path, nil) }`, "cannot read"},
+		"another package's name": {`func reg(mux M) { mux.HandleFunc(widgets.Route, nil) }`, "cannot read"},
+		"a call":                 {`func reg(mux M) { mux.HandleFunc(route("widgets"), nil) }`, "cannot read"},
+		"a loop over a variable": {`func reg(mux M, ps []string) { for _, p := range ps { mux.HandleFunc("POST /api/"+p, nil) } }`, "cannot read"},
+		"a method value":         {`func reg(mux M) { on := mux.HandleFunc; on("POST /api/widgets", nil) }`, "cannot read"},
+	} {
+		got := checkChangingRoutesAudited(map[string]string{"widgets.go": "package web; " + c.src}, nil)
+		if len(got) != 1 || !strings.Contains(got[0], c.finding) {
+			t.Errorf("%s: got %q, want 1 finding saying %s", name, got, c.finding)
+		}
 	}
-	got := checkChangingRoutesAudited(replayFiles, map[string]auditRouteSpec{})
-	if len(got) != 1 || !strings.Contains(got[0], "POST /api/unlisted-widget") {
-		t.Fatalf("replay unlisted changing route: got %v, want 1 finding naming POST /api/unlisted-widget", got)
+	reads := `package web; func reg(mux M) { mux.HandleFunc("GET /widgets", nil); mux.HandleFunc("GET "+widgets.Path("{id}"), nil) }`
+	if got := checkChangingRoutesAudited(map[string]string{"widgets.go": reads}, nil); len(got) != 0 {
+		t.Errorf("reading routes: got %q, want none", got)
 	}
 }

@@ -273,6 +273,45 @@ func saveRoutine(ctx context.Context, tx pgx.Tx, r Routine, now time.Time) error
 	return err
 }
 
+// saveMovedRoutine is saveRoutine for a routine the server itself may have moved from status was.
+func saveMovedRoutine(ctx context.Context, tx pgx.Tx, r Routine, was string, now time.Time) error {
+	if err := saveRoutine(ctx, tx, r, now); err != nil {
+		return err
+	}
+	return auditRoutineMove(ctx, tx, r.ID, was, now)
+}
+
+// auditRoutineMove records that the server, with nobody asking, moved routine id from status was to
+// the one it has now. A one-time routine's own way through its one run is left out: it ends as its
+// slot fires, and is active again while that run is retried, which bot_routine_firings and bot_turns
+// say; its being paused, or let go on after that, is recorded like any other's.
+func auditRoutineMove(ctx context.Context, tx pgx.Tx, id, was string, now time.Time) error {
+	r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1`, id))
+	if err != nil {
+		return err
+	}
+	paused := func(status string) bool { return status == RoutinePaused || status == RoutineAutoPaused }
+	if r.Status == was || r.RunAt != nil && !paused(was) && !paused(r.Status) {
+		return nil
+	}
+	action := "bot_routine.auto_resume"
+	switch {
+	case paused(r.Status):
+		action = "bot_routine.auto_pause"
+	case r.Status == RoutineEnded:
+		action = "bot_routine.auto_end"
+	}
+	var account int64
+	if err := tx.QueryRow(ctx, `SELECT account_id FROM bot_routines WHERE id = $1`, id).Scan(&account); err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(account), Actor: audit.Actor{Kind: audit.ActorServer},
+		Action: action, ObjectType: "bot_routine", ObjectID: id,
+		Summary: map[string]any{"bot_id": r.BotID, "name": r.Name, "before": was, "after": r.Status, "failures": r.ConsecutiveFailures},
+	})
+}
+
 func lockRoutine(ctx context.Context, tx pgx.Tx, account int64, botID, id string) (Routine, error) {
 	id = strings.TrimSpace(id)
 	if !uuidRe.MatchString(id) {
@@ -834,14 +873,14 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 				c, err := cadenceOf(r)
 				if err != nil {
 					r.Status, r.StatusReason, r.NextAt = RoutinePaused, fmt.Sprintf("bad cadence: %v", err), nil
-					if err := saveRoutine(ctx, tx, r, now); err != nil {
+					if err := saveMovedRoutine(ctx, tx, r, d.r.Status, now); err != nil {
 						return err
 					}
 					continue
 				}
 				if r.NextAt == nil {
 					activate(&r, now)
-					if err := saveRoutine(ctx, tx, r, now); err != nil {
+					if err := saveMovedRoutine(ctx, tx, r, d.r.Status, now); err != nil {
 						return err
 					}
 					if err := publish(ctx, tx, d.account, r.BotID); err != nil {
@@ -878,7 +917,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 						r.StatusReason = "its one time was skipped: " + reason
 					}
 				}
-				if err := saveRoutine(ctx, tx, r, now); err != nil {
+				if err := saveMovedRoutine(ctx, tx, r, d.r.Status, now); err != nil {
 					return err
 				}
 				if strings.HasPrefix(reason, gateRefused) {

@@ -64,6 +64,7 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 		return g, ErrNotFound
 	}
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var before ModelGroup
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
@@ -98,7 +99,7 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 			}
 		} else {
 			var revision int
-			if err := tx.QueryRow(ctx, `SELECT token,revision FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL`, id, account).Scan(&g.Token, &revision); errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.QueryRow(ctx, `SELECT token,revision,name FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL`, id, account).Scan(&g.Token, &revision, &before.Name); errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			} else if err != nil {
 				return err
@@ -109,6 +110,13 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 			g.ID = id
 			g.Revision++
 			if _, err := tx.Exec(ctx, "UPDATE model_groups SET name=$3,revision=$4 WHERE id=$1 AND account_id=$2", id, account, g.Name, g.Revision); err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx, `SELECT provider,model,thinking,login,long_window,eligible_until,enabled FROM model_group_members WHERE group_id=$1 ORDER BY position`, id)
+			if err != nil {
+				return err
+			}
+			if before.Members, err = pgx.CollectRows(rows, pgx.RowToStructByPos[ModelMember]); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, "DELETE FROM model_group_members WHERE group_id=$1", id); err != nil {
@@ -150,9 +158,11 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 				return err
 			}
 		}
-		action := "model_group.update"
-		if id == "" {
-			action = "model_group.create"
+		action, change := "model_group.create", modelGroupState(g)
+		if id != "" {
+			action = "model_group.update"
+			change = map[string]any{"name": g.Name, "revision": g.Revision, "before": modelGroupState(before), "after": modelGroupState(g),
+				"changed_fields": audit.ChangedFields(modelGroupState(before), modelGroupState(g))}
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
 			CreatedAt:  e.Now(),
@@ -160,10 +170,28 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 			Action:     action,
 			ObjectType: "model_group",
 			ObjectID:   g.ID,
-			Summary:    map[string]any{"name": g.Name, "revision": g.Revision, "member_count": len(g.Members)},
+			Summary:    change,
 		})
 	})
 	return g, err
+}
+
+// modelGroupState is what of g its audit rows show: its name, and its members in order.
+func modelGroupState(g ModelGroup) map[string]any {
+	members := make([]string, len(g.Members))
+	for i, m := range g.Members {
+		members[i] = strings.TrimSpace(m.Provider+"/"+m.Model+" "+m.Thinking) + " on " + m.Login
+		if m.EligibleUntil != nil {
+			members[i] += " until " + m.EligibleUntil.UTC().Format(time.RFC3339)
+		}
+		if m.LongWindow != "" {
+			members[i] += " (" + m.LongWindow + ")"
+		}
+		if !m.Enabled {
+			members[i] += ", off"
+		}
+	}
+	return map[string]any{"name": g.Name, "members": members}
 }
 
 // checkQuotaPool checks m's pool against usage, not model-name conventions: the user chooses the

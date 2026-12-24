@@ -365,6 +365,48 @@ func TestBoundsEndSchedules(t *testing.T) {
 		if s.Status != StatusEnded || s.NextFireAt != nil || s.EndReason == "" || f.runs(tt.id) != tt.runs {
 			t.Errorf("%s: status %s next %v reason %q runs %d, want ended with %d runs", tt.id, s.Status, s.NextFireAt, s.EndReason, f.runs(tt.id), tt.runs)
 		}
+		var rows int
+		var reason string
+		if err := f.pool.QueryRow(f.ctx, `SELECT count(*), coalesce(max(summary->>'reason'), '') FROM audit_events
+			WHERE action = 'workflow_schedule.auto_end' AND object_id = $1 AND actor_kind = 'server' AND account_id = $2`, tt.id, f.account).Scan(&rows, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 1 || reason != s.EndReason {
+			t.Errorf("%s: %d rows say the scheduler ended it, because %q; want 1, because %q", tt.id, rows, reason, s.EndReason)
+		}
+	}
+}
+
+// TestUpdatesSayWhatChanged: every field an edit changes is named, and one that holds no words is
+// shown before and after.
+func TestUpdatesSayWhatChanged(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(browser, Spec{Every: "1h"})
+	for _, tt := range []struct {
+		patch                 Patch
+		fields, before, after string
+	}{
+		{Patch{Input: ptr("SECRET WORDS")}, "input", "", ""},
+		{Patch{Overlap: ptr(OverlapQueue), MaxRuns: ptr(7)}, "maxRuns,overlap", "skip/none", "queue/7"},
+		{Patch{Every: ptr("2h")}, "everySeconds", "", ""},
+	} {
+		if err := f.svc.Update(f.ctx, f.account, browser, id, tt.patch); err != nil {
+			t.Fatal(err)
+		}
+		var fields, before, after, all string
+		if err := f.pool.QueryRow(f.ctx, `SELECT (SELECT string_agg(c, ',') FROM jsonb_array_elements_text(summary->'changed_fields') c),
+				concat_ws('/', summary->'before'->>'overlap', coalesce(summary->'before'->>'max_runs', 'none')),
+				concat_ws('/', summary->'after'->>'overlap', coalesce(summary->'after'->>'max_runs', 'none')), summary::text
+			FROM audit_events WHERE action = 'workflow_schedule.update' AND object_id = $1 ORDER BY id DESC LIMIT 1`, id).Scan(&fields, &before, &after, &all); err != nil {
+			t.Fatal(err)
+		}
+		if fields != tt.fields || strings.Contains(all, "SECRET WORDS") {
+			t.Errorf("changed %q, want %q, in %s", fields, tt.fields, all)
+		}
+		if tt.before != "" && (before != tt.before || after != tt.after) {
+			t.Errorf("before %q after %q, want %q and %q", before, after, tt.before, tt.after)
+		}
 	}
 }
 

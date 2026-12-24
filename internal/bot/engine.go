@@ -589,6 +589,9 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time
 	if err != nil || before == after || after != RoutineAutoPaused {
 		return false, nil, err
 	}
+	if err := auditRoutineMove(ctx, tx, id, before, now); err != nil {
+		return true, nil, err
+	}
 	if turnID != "" {
 		var sent int
 		if err := tx.QueryRow(ctx, `SELECT notify_count FROM bot_turns WHERE id = $1`, turnID).Scan(&sent); err != nil {

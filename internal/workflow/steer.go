@@ -246,7 +246,7 @@ func (e *Engine) steer(ctx context.Context, tx pgx.Tx, r run, m *Move) error {
 	if key != "" {
 		reason = key + ": " + note
 	}
-	if err := recordResolution(ctx, tx, r, AnswerResolution{Kind: ResolutionSteered, SteeredTo: into, Reason: truncate(reason, 2000), At: e.Now()}); err != nil {
+	if _, err := recordResolution(ctx, tx, r, AnswerResolution{Kind: ResolutionSteered, SteeredTo: into, Reason: truncate(reason, 2000), At: e.Now()}); err != nil {
 		return err
 	}
 	// the run steered into records it as the message MessageTx sent it

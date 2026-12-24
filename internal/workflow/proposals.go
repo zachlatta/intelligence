@@ -130,8 +130,18 @@ func (e *Engine) withdrawTx(ctx context.Context, tx pgx.Tx, account int64, propo
 	if status != "pending" || expired {
 		return conflict("withdrawal or replacement requires your own pending, unexpired proposal")
 	}
-	_, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='withdrawn',withdraw_reason=$2,decided_at=$3 WHERE id=$1", id, reason, e.Now())
-	return err
+	if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='withdrawn',withdraw_reason=$2,decided_at=$3 WHERE id=$1", id, reason, e.Now()); err != nil {
+		return err
+	}
+	return e.auditProposal(ctx, tx, account, id, "withdrawn", nil)
+}
+
+// auditProposal records what workflow_proposal_events does not: a proposal filed or withdrawn by
+// its proposer, and its discussion. Its words are left out.
+func (e *Engine) auditProposal(ctx context.Context, tx pgx.Tx, account int64, id, did string, summary map[string]any) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: e.Now(), AccountID: audit.AccountID(account), Action: "workflow_proposal." + did, ObjectType: "workflow_proposal", ObjectID: id, Summary: summary,
+	})
 }
 
 // Propose records a reviewed workflow edit or run request without applying it.
@@ -436,7 +446,13 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				return err
 			}
 		}
-		return nil
+		filed := map[string]any{"operation": r.Operation}
+		for key, about := range map[string]string{"workflow_id": r.WorkflowID, "bot_id": botID, "replaces_id": r.ReplacesID} {
+			if about != "" {
+				filed[key] = about
+			}
+		}
+		return e.auditProposal(ctx, tx, account, id, "created", filed)
 	})
 	return id, err
 }

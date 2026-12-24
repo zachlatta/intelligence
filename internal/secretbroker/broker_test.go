@@ -531,7 +531,8 @@ func TestRevokingTheRunCredentialRevokesItsLeases(t *testing.T) {
 	if result(env.CredentialID) != "exposed" || result(proxy.CredentialID) != "ok" {
 		t.Fatalf("results %s %s", result(env.CredentialID), result(proxy.CredentialID))
 	}
-	if f.events(t, "revoke") != 2 || f.events(t, "expose") != 1 {
+	// one for each lease, and one for the root its host revoked
+	if f.events(t, "revoke") != 3 || f.events(t, "expose") != 1 {
 		t.Fatalf("revoke %d expose %d", f.events(t, "revoke"), f.events(t, "expose"))
 	}
 	var detail, name string

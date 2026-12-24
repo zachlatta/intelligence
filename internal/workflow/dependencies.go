@@ -371,6 +371,13 @@ func (e *Engine) AddRunDependencies(ctx context.Context, account int64, runID st
 		if err := insertRunDependenciesTx(ctx, tx, account, runID, deps, e.Now()); err != nil {
 			return err
 		}
+		waits := make([]string, len(deps))
+		for i, d := range deps {
+			waits[i] = d.ID
+		}
+		if err := e.auditRun(ctx, tx, account, runID, "dependencies_added", map[string]any{"depends_on": waits, "condition": deps[0].Condition}); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(runID))
 		return err
 	})

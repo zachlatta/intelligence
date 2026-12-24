@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -134,6 +135,10 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 		return r.ClearAdmissionOverride(ctx, host)
 	}
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		before, err := lockAdmissionOverride(ctx, tx, host)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO host_admission_overrides (
 				host, max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
 				reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note, updated_at
@@ -162,7 +167,7 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 			Action:     "host.admission_update",
 			ObjectType: "host",
 			ObjectID:   host,
-			Summary:    map[string]any{"host": host, "overrides": ov.LogSummary()},
+			Summary:    admissionChange(host, before, ov),
 		})
 	})
 }
@@ -170,6 +175,10 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 // ClearAdmissionOverride removes any admission override row for host.
 func (r *Registry) ClearAdmissionOverride(ctx context.Context, host string) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
+		before, err := lockAdmissionOverride(ctx, tx, host)
+		if err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, "DELETE FROM host_admission_overrides WHERE host = $1", host)
 		if err != nil {
 			return err
@@ -186,8 +195,32 @@ func (r *Registry) ClearAdmissionOverride(ctx context.Context, host string) erro
 			Action:        "host.admission_clear",
 			ObjectType:    "host",
 			ObjectID:      host,
-			Summary:       map[string]any{"host": host},
+			Summary:       admissionChange(host, before, AdmissionOverride{}),
 			DeletedCounts: map[string]int64{"host_admission_overrides": tag.RowsAffected()},
 		})
 	})
+}
+
+// lockAdmissionOverride is host's admission override row, locked, or an empty one with none.
+func lockAdmissionOverride(ctx context.Context, tx pgx.Tx, host string) (AdmissionOverride, error) {
+	var o AdmissionOverride
+	err := tx.QueryRow(ctx, `SELECT max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu, reserved_memory_bytes, reserved_cpus,
+			min_disk_free_bytes, note FROM host_admission_overrides WHERE host = $1 FOR UPDATE`, host).
+		Scan(&o.MaxConcurrentRuns, &o.CPUPct, &o.MemPct, &o.MemPeakPct, &o.LoadPerCPU, &o.ReservedMemoryBytes, &o.ReservedCPUs, &o.MinDiskFreeBytes, &o.Note)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AdmissionOverride{}, nil
+	}
+	return o, err
+}
+
+// admissionChange is the audit summary of host's work limits going from before to after; the note
+// is only ever named.
+func admissionChange(host string, before, after AdmissionOverride) map[string]any {
+	limits := func(o AdmissionOverride) map[string]any {
+		return map[string]any{
+			"max_concurrent_runs": o.MaxConcurrentRuns, "cpu_pct": o.CPUPct, "mem_pct": o.MemPct, "mem_peak_pct": o.MemPeakPct, "load_per_cpu": o.LoadPerCPU,
+			"reserved_memory_bytes": o.ReservedMemoryBytes, "reserved_cpus": o.ReservedCPUs, "min_disk_free_bytes": o.MinDiskFreeBytes,
+		}
+	}
+	return map[string]any{"host": host, "before": limits(before), "after": limits(after), "changed_fields": audit.ChangedFields(before, after, "updatedAt")}
 }

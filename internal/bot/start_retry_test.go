@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,17 @@ func (f *engineFixture) post(slug, text string) Message {
 		f.t.Fatal(err)
 	}
 	return m
+}
+
+// moves are the status changes of routine id the audit log says the server made.
+func (f *fixture) moves(id string) []string {
+	f.t.Helper()
+	var moves []string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce(array_agg(replace(action, 'bot_routine.', '') || ': ' || (summary->>'before') || ' to ' || (summary->>'after') ORDER BY id), '{}')
+		FROM audit_events WHERE action LIKE 'bot_routine.auto%' AND object_id = $1 AND actor_kind = 'server' AND account_id = $2`, id, f.ann).Scan(&moves); err != nil {
+		f.t.Fatal(err)
+	}
+	return moves
 }
 
 func (f *engineFixture) routine(id string) Routine {
@@ -403,6 +415,24 @@ func TestAOneTimeRoutineThatNeverStartsPausesAndCanBeRetried(t *testing.T) {
 	if r = f.routine(r.ID); r.Status != RoutineEnded {
 		t.Fatalf("ran: %+v", r)
 	}
+	if got, want := f.moves(r.ID), []string{"auto_pause: active to paused", "auto_resume: paused to active"}; !slices.Equal(got, want) {
+		t.Errorf("audited %q, want %q, and not its own one run", got, want)
+	}
+}
+
+// A one-time routine that was paused ends when its run starts after all, and the log says so.
+func TestAPausedOneTimeRoutineThatRunsAfterAllIsAuditedAsEnded(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	r := f.oneTime("chief")
+	f.clock.Add(time.Hour)
+	f.pass()
+	f.exec(`UPDATE bot_routines SET status = 'paused' WHERE id = $1`, r.ID)
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "agent-1"}, "")
+	if got := f.moves(r.ID); f.routine(r.ID).Status != RoutineEnded || !slices.Equal(got, []string{"auto_end: paused to ended"}) {
+		t.Fatalf("routine %+v, audited %q", f.routine(r.ID), got)
+	}
 }
 
 // Pausing, rescheduling or deleting a routine takes back its run that is waiting to be retried.
@@ -515,6 +545,9 @@ func TestAOneTimeRoutinesGateIsTriedAgainForADay(t *testing.T) {
 	got := f.routine(r.ID)
 	if seen < 10 || got.Status != RoutinePaused || !strings.Contains(got.StatusReason, "not done") || len(f.push.msgs) != 2 {
 		t.Fatalf("after %d gates, %d pushes: %+v", seen, len(f.push.msgs), got)
+	}
+	if got := f.moves(r.ID); len(got) != 1 || !strings.HasPrefix(got[0], "auto_pause: ") {
+		t.Errorf("audited %q, want its one pause", got)
 	}
 }
 

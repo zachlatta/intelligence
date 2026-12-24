@@ -965,3 +965,172 @@ func TestAuditRefusalsCannotBeHidden(t *testing.T) {
 		}
 	})
 }
+
+// auditOf is what the audit log gained since the row before, and that row's successor to ask from.
+func auditOf(t *testing.T, d dbtest.DB, since int64) ([]string, int64) {
+	t.Helper()
+	var rows []string
+	var last int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(array_agg(concat_ws(' ', action, object_id, 'by', actor_kind, summary - 'name' - 'before' - 'after') ORDER BY id), '{}'), coalesce(max(id), $1)
+		FROM audit_events WHERE id > $1`, since).Scan(&rows, &last); err != nil {
+		t.Fatal(err)
+	}
+	return rows, last
+}
+
+// TestAuditRecordsProposalAndRunBookkeeping calls the routes whose changes no event table keeps,
+// and checks each leaves its row, without the words sent.
+func TestAuditRecordsProposalAndRunBookkeeping(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	host := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
+	wf := createWorkflow(t, h, workflow.Starting)
+	first, second := startRun(t, h, wf, "First"), startRun(t, h, wf, "Second")
+	_, last := auditOf(t, d, 0)
+	step := func(want string, h http.Handler, path, body string, header map[string]string) map[string]any {
+		t.Helper()
+		rec := call(t, h, http.MethodPost, path, body, header)
+		if rec.Code >= 300 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		out := map[string]any{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		var got []string
+		got, last = auditOf(t, d, last)
+		want = strings.ReplaceAll(want, "NEW", fmt.Sprint(out["id"]))
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s recorded %q, want %q", path, got, want)
+		}
+		if strings.Contains(strings.Join(got, ""), "WORDS") {
+			t.Errorf("%s: the audit log holds the words sent", path)
+		}
+		return out
+	}
+	const proposals = "/api/workflow-proposals"
+	file := `{"operation":"create","summary":"WORDS","workflow":` + wfBody(t, "Filed workflow", workflow.Starting) + `}`
+	id := step(`workflow_proposal.created NEW by host_key {"operation": "create"}`, anon(h), proposals, file, host)["id"].(string)
+	question := fmt.Sprint(step(`workflow_proposal.commented `+id+` by browser {"comment_id": NEW}`, h, proposals+"/"+id+"/comments", `{"text":"WORDS"}`, sameOriginFetch)["id"])
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE commands SET status = 'failed', error = 'x' WHERE id = (SELECT command_id FROM workflow_proposal_questions)`); err != nil {
+		t.Fatal(err)
+	}
+	step(`workflow_proposal.question_retried `+id+` by browser {"comment_id": `+question+`}`, h, proposals+"/"+id+"/questions/"+question+"/retry", `{}`, sameOriginFetch)
+	var answer int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT last_value + 1 FROM pg_sequences WHERE sequencename = 'workflow_proposal_comments_id_seq'`).Scan(&answer); err != nil {
+		t.Fatal(err)
+	}
+	step(fmt.Sprintf(`workflow_proposal.commented %s by host_key {"comment_id": %d, "answers_comment_id": %s}`, id, answer, question), anon(h), proposals+"/"+id+"/comments/agent", `{"questionId":`+question+`,"text":"WORDS"}`, host)
+	step(fmt.Sprintf(`workflow_proposal.commented %s by host_key {"comment_id": %d}`, id, answer+1), anon(h), proposals+"/"+id+"/comments/agent", `{"text":"WORDS"}`, host)
+	step(`workflow_proposal.withdrawn `+id+` by host_key {}`, anon(h), proposals+"/"+id+"/withdraw", `{"reason":"WORDS"}`, host)
+
+	batch := step(`workflow_proposal.created NEW by host_key {"operation": "create"}`, anon(h), proposals, file, host)["id"].(string)
+	if rec := call(t, h, http.MethodPost, proposals+"/approve-batch", `{"ids":["`+batch+`"]}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("approve batch: %d %s", rec.Code, rec.Body)
+	}
+	var approved bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM audit_log WHERE action = 'workflow_proposal.approved' AND object_id = $1 AND actor_kind = 'browser')`, batch).Scan(&approved); err != nil || !approved {
+		t.Errorf("approve-batch: approval recorded %v (%v), want true", approved, err)
+	}
+	_, last = auditOf(t, d, last)
+
+	const runs = "/api/workflow-runs/"
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'waiting_dependency' WHERE id = $1`, second); err != nil {
+		t.Fatal(err)
+	}
+	step(`workflow_run.dependencies_added `+second+` by browser {"condition": "on_success", "depends_on": ["`+first+`"]}`, h, runs+second+"/dependencies", `{"dependsOn":["`+first+`"]}`, sameOriginFetch)
+	step(`workflow_run.answer_recorded `+first+` by host_key {"channel": "email", "checked": false}`, anon(h), runs+first+"/answers", `{"channel":"email","messageId":"WORDS"}`, host)
+	step(`workflow_run.answer_resolved `+first+` by host_key {"kind": "not_needed"}`, anon(h), runs+first+"/answer-resolution", `{"kind":"not_needed","reason":"WORDS"}`, host)
+	// The same again changes nothing.
+	for _, again := range []string{runs + first + "/answers|" + `{"channel":"email","messageId":"WORDS"}`, runs + first + "/answer-resolution|" + `{"kind":"not_needed","reason":"WORDS"}`} {
+		path, body, _ := strings.Cut(again, "|")
+		if rec := call(t, anon(h), http.MethodPost, path, body, host); rec.Code != http.StatusOK {
+			t.Fatalf("%s again: %d %s", path, rec.Code, rec.Body)
+		}
+	}
+	if got, _ := auditOf(t, d, last); len(got) != 0 {
+		t.Errorf("identical retries recorded %q", got)
+	}
+}
+
+// TestAuditUpdatesSayWhatChanged: an update names every field it changes, and shows before and
+// after those that hold no words or whereabouts of a secret.
+func TestAuditUpdatesSayWhatChanged(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	do := func(method, path, body string) string {
+		t.Helper()
+		rec := call(t, h, method, path, body, sameOriginFetch)
+		if rec.Code >= 300 {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+		}
+		var out struct{ ID string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.ID
+	}
+	check := func(action, object, fields, before, after string) {
+		t.Helper()
+		var gotFields, gotBefore, gotAfter, all string
+		if err := d.Owner.QueryRow(t.Context(), `SELECT (summary->'changed_fields')::text, jsonb_strip_nulls(summary->'before')::text, jsonb_strip_nulls(summary->'after')::text, summary::text
+			FROM audit_events WHERE action = $1 AND object_id = $2 ORDER BY id DESC LIMIT 1`, action, object).Scan(&gotFields, &gotBefore, &gotAfter, &all); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		if gotFields != fields || gotBefore != before || gotAfter != after {
+			t.Errorf("%s of %s: changed %s, from %s to %s; want %s, from %s to %s", action, object, gotFields, gotBefore, gotAfter, fields, before, after)
+		}
+		if strings.Contains(all, "WORDS") {
+			t.Errorf("%s holds a value it may only name: %s", action, all)
+		}
+	}
+	const limits = "/api/hosts/host-1/admission"
+	do("PUT", limits, `{"maxConcurrentRuns":3}`)
+	check("host.admission_update", "host-1", `["maxConcurrentRuns"]`, `{}`, `{"max_concurrent_runs": 3}`)
+	do("PUT", limits, `{"maxConcurrentRuns":5,"note":"WORDS"}`)
+	check("host.admission_update", "host-1", `["maxConcurrentRuns", "note"]`, `{"max_concurrent_runs": 3}`, `{"max_concurrent_runs": 5}`)
+	do("DELETE", limits, "")
+	check("host.admission_clear", "host-1", `["maxConcurrentRuns", "note"]`, `{"max_concurrent_runs": 5}`, `{}`)
+
+	group := do("POST", "/api/model-groups", `{"name":"Frontier","members":[]}`)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO usage_accounts (provider, account, first_seen, last_seen) VALUES ('claude', 'me@example.com', now(), now())`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
+		SELECT account_id, id, 0, 'claude', 'opus', 'high', 'me@example.com', '7d', false FROM model_groups WHERE id = $1`, group); err != nil {
+		t.Fatal(err)
+	}
+	do("PUT", "/api/model-groups/"+group, `{"name":"Best","revision":1,"members":[]}`)
+	check("model_group.update", group, `["members", "name"]`, `{"name": "Frontier", "members": ["claude/opus high on me@example.com (7d), off"]}`, `{"name": "Best", "members": []}`)
+
+	entry := func(vault, notes, sensitivity, rule string) string {
+		return `{"name":"acme/API","vault_item_id":"` + vault + `","field":"TOKEN","delivery_default":"proxy","sensitivity":"` + sensitivity + `","notes":"` + notes + `","proxy_rule":` + rule + `}`
+	}
+	secret := do("POST", "/api/secret-catalog", entry("item-1", "", "high", `{"host":"api.example.com","header":"Authorization: Bearer {{value}}"}`))
+	state := func(sensitivity string) string {
+		return `{"kind": "static_api_key", "name": "acme/API", "engine": "static", "approval": "", "delivery": "proxy", "sensitivity": "` + sensitivity + `", "max_lease_seconds": 28800}`
+	}
+	do("PUT", "/api/secret-catalog/"+secret, entry("item-WORDS", "WORDS", "low", `{"header":"Authorization: Bearer {{value}}", "host":"api.example.com"}`)) // the same rule, written otherwise
+	check("secret_catalog.update", secret, `["notes", "sensitivity", "vault_item_id"]`, state("high"), state("low"))
+
+	// Making another workflow the default changes the one that was.
+	one, two := createNamedWorkflow(t, h, "One"), createNamedWorkflow(t, h, "Two")
+	do("PUT", "/api/workflows/"+one+"/default", `{"default":true}`)
+	do("PUT", "/api/workflows/"+two+"/default", `{"default":true}`)
+	var history []string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg((summary->>'name') || ' ' || (summary->>'before') || ' ' || (summary->>'after') ORDER BY id)
+		FROM audit_events WHERE action = 'workflow.set_default'`).Scan(&history); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"One false true", "One true false", "Two false true"}; !slices.Equal(history, want) {
+		t.Errorf("default workflow history = %q, want %q", history, want)
+	}
+}
+
+func createNamedWorkflow(t *testing.T, h http.Handler, name string) string {
+	t.Helper()
+	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, name, workflow.Starting), sameOriginFetch)
+	var out struct{ ID string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("create %s: %d %s", name, rec.Code, rec.Body)
+	}
+	return out.ID
+}

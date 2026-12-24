@@ -793,6 +793,15 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 					return nil, rerr
 				}
 				if restoredID != "" {
+					restored, err := loadBot(ctx, tx, account, restoredID, false)
+					if err != nil {
+						return nil, err
+					}
+					was := restored
+					was.Primary = false
+					if err := auditBot(ctx, tx, "bot.update", &was, restored, now); err != nil {
+						return nil, err
+					}
 					if err := publish(ctx, tx, account, restoredID); err != nil {
 						return nil, err
 					}
