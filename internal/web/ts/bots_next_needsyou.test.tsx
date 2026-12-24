@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { BotRosterRow, NeedsYouRow } from "./api/types.gen.ts";
+import type { BotRosterRow, NeedsYouBotChange, NeedsYouBotMember, NeedsYouRow } from "./api/types.gen.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
 import { NeedsYou } from "./bots_next/needsyou.tsx";
@@ -323,5 +323,79 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
       performance.now = origNow;
       globalThis.fetch = origFetch;
     }
+  });
+
+  const botMember = (proposalId: string, botName: string, over: Partial<NeedsYouBotMember> = {}): NeedsYouBotMember => ({
+    proposalId, revision: 1, botId: "", botSlug: botName.toLowerCase(), botName, avatar: botName[0]!, tone: 0, summary: "Same words", reason: "", createdAt: new Date().toISOString(),
+    adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, ...over,
+  });
+  const botChange = (key: string, before: string, after: string): NeedsYouBotChange => ({ key, label: key, effect: "Changes it.", old: before, new: after, ownerOnly: false });
+  const botRequest = (changes: NeedsYouBotChange[], members: NeedsYouBotMember[], over: Partial<NeedsYouRow> = {}): NeedsYouRow =>
+    need(members[0]!.proposalId, { operation: "bot_update", action: "preview", groupKey: "k", groupCount: members.length, botUpdate: { ownerOnly: false, changes, members }, ...over });
+  const open = (): void => {
+    const real = performance.now;
+    performance.now = () => real.call(performance) + 2000; // past MOVED_MS
+    flushSync(() => container.querySelector<HTMLButtonElement>("button[data-look]")!.click());
+    performance.now = real;
+  };
+
+  test("an opened bot_update card shows the lines a file and a long text change, whole, before Approve", () => {
+    const file = Array.from({ length: 60 }, (_, i) => `Line ${i}: water the beds in the morning.`);
+    const role = "Waters the beds and notes the weather. ".repeat(30);
+    renderNeeds([botRequest([
+      botChange("file:SKILL.md", file.join("\n"), file.with(41, "Line 41: water the beds at night.").join("\n")),
+      botChange("role", "Waters the beds.", `${role}THE END`),
+      botChange("maxTurns", "1 (default)", "3"),
+    ], [botMember("p1", "Fern")])]);
+    expect(container.querySelector('[data-effect-key="file:SKILL.md"]')?.textContent).toContain("1 line added, 1 line removed");
+    expect(container.querySelector("[data-effect-diff]")).toBeNull();
+    expect(container.querySelector("button[data-approve]")).toBeNull();
+    open();
+    const lines = [...container.querySelectorAll('[data-effect-key="file:SKILL.md"] [data-effect-diff] > div')].map((l) => l.textContent);
+    expect(lines).toEqual(["  …", `  ${file[39]}`, `  ${file[40]}`, `- ${file[41]}`, "+ Line 41: water the beds at night.", `  ${file[42]}`, `  ${file[43]}`, "  …"]);
+    expect(container.querySelector('[data-effect-key="role"]')?.textContent).toContain(`${role}THE END`);
+    expect(container.querySelector('[data-effect-key="maxTurns"]')?.textContent).toContain("1 (default) → 3");
+    expect(container.querySelector("[data-whole]")?.textContent).not.toContain("Show all");
+    expect(container.querySelector("button[data-approve]")).not.toBeNull();
+  });
+
+  test("a change too large to show offers its page, not Approve", () => {
+    const lines = (word: string): string => Array.from({ length: 700 }, (_, i) => word + i).join("\n");
+    renderNeeds([botRequest([botChange("file:SKILL.md", lines("a"), lines("b"))], [botMember("p1", "Fern"), botMember("p2", "Maple")])]);
+    open();
+    expect(container.querySelector("button[data-approve]")).toBeNull();
+    expect(container.querySelector("[data-too-large]")?.textContent).toContain("too large to show here");
+    expect(container.querySelector("button[data-not-now]")).not.toBeNull();
+    expect(container.querySelector("a[data-page]")?.getAttribute("href")).toBe("/workflow-proposals/p1");
+  });
+
+  test("reasons and filer's words that differ are said for each bot; a shared reason once", () => {
+    const change = [botChange("maxTurns", "1 (default)", "3")];
+    renderNeeds([botRequest(change, [
+      botMember("p1", "Fern", { reason: "Request B", summary: "Let Fern chat" }), botMember("p2", "Maple", { reason: "Request A", summary: "Let Maple chat" }), botMember("p3", "Sage", { summary: "Let Maple chat" }),
+    ], { reason: "" })]);
+    const items = (sel: string): Array<string | null> => [...container.querySelectorAll(`${sel} li`)].map((li) => li.textContent);
+    expect(items("[data-need-reasons]")).toEqual(["Fern: Request B", "Maple: Request A", "Sage: no reason given"]);
+    open();
+    expect(items("[data-need-reasons]")).toEqual(["Fern: Request B", "Maple: Request A", "Sage: no reason given"]);
+    expect(items("[data-filer-words]")).toEqual(["Fern, Maple, each by its own name: Let Fern chat", "Sage: Let Maple chat"]);
+
+    renderNeeds([botRequest(change, [botMember("p4", "Fern", { reason: "Request C" }), botMember("p5", "Maple", { reason: "Request C" })], { reason: "Request C", groupKey: "k2" })]);
+    expect(container.querySelector("[data-need-reasons]")).toBeNull();
+    expect(container.querySelector("[data-need-reason]")?.textContent).toBe("Why: Request C");
+  });
+
+  test("a run the filer only names is linked and marked claimed; the run itself is not", () => {
+    const run = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const change = [botChange("maxTurns", "1 (default)", "3")];
+    renderNeeds([
+      botRequest(change, [botMember("p1", "Fern")], { askerKind: "claimed", askerVerified: false, askerClaimed: "Run: Upgrade garden bots", asker: "Run: Upgrade garden bots", askerRunId: run, askerHost: "host-1" }),
+      botRequest(change, [botMember("p2", "Maple")], { askerKind: "run", asker: "Upgrade garden bots", askerRunId: run, groupKey: "k2" }),
+    ]);
+    const row = (id: string): Element => container.querySelector(`[data-need-id="${id}"]`)!;
+    expect(row("p1").querySelector("[data-asker] a")?.getAttribute("href")).toBe(`/workflow-runs/${run}`);
+    expect(row("p1").querySelector("[data-asker-claimed]")?.textContent).toBe("claimed");
+    expect(row("p1").querySelector("[data-asker-note]")?.textContent).toContain("Run named by the filer, not verified · host-1");
+    expect(row("p2").querySelector("[data-asker-claimed]")).toBeNull();
   });
 });

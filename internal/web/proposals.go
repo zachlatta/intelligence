@@ -108,8 +108,58 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 	}
 }
 
-// maxBatchApprove is the most proposals one batch approval or rejection takes.
-const maxBatchApprove = 100
+// maxBatchApprove is the most proposals one batch decision takes. Only changes to bots may go over
+// maxBatchMixed: one card shows one change once and lists every bot it is for, so however many bots
+// that is, all of it was read. Other proposals each say something of their own.
+const (
+	maxBatchApprove = 100
+	maxBatchMixed   = 10
+)
+
+// checkBatch checks a batch decision's proposal ids and reviewed revisions, writes them in one
+// spelling, and answers for one it refuses.
+func checkBatch(w http.ResponseWriter, r *http.Request, v viewer, ids []string, reviewed map[string]int) (map[string]int, bool) {
+	refuse := func(format string, args ...any) (map[string]int, bool) {
+		http.Error(w, fmt.Sprintf(format, args...), http.StatusBadRequest)
+		return nil, false
+	}
+	if len(ids) == 0 {
+		return refuse("ids: give at least one proposal id")
+	}
+	if len(ids) > maxBatchApprove {
+		return refuse("ids: at most %d proposals at once", maxBatchApprove)
+	}
+	seen := map[string]bool{}
+	for i, id := range ids {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if !proposalIDRe.MatchString(id) {
+			return refuse("ids[%d]: %q is not a proposal id", i, ids[i])
+		}
+		if seen[id] {
+			return refuse("ids[%d]: %s is listed twice", i, id)
+		}
+		seen[id] = true
+		ids[i] = id
+	}
+	revisions := make(map[string]int, len(reviewed))
+	for k, rev := range reviewed {
+		if rev <= 0 {
+			return refuse("revisions[%q]: revision must be positive", k)
+		}
+		revisions[strings.ToLower(strings.TrimSpace(k))] = rev
+	}
+	if len(ids) > maxBatchMixed {
+		var other bool
+		if err := v.pool.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM workflow_proposals WHERE id = ANY($1::uuid[]) AND operation <> 'bot_update')`, ids).Scan(&other); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return nil, false
+		}
+		if other {
+			return refuse("ids: at most %d proposals at once (%d when all of them change bots)", maxBatchMixed, maxBatchApprove)
+		}
+	}
+	return revisions, true
+}
 
 // approveProposalsBatch is POST /api/workflow-proposals/approve-batch {"ids": [...]}: a signed-in
 // human approves several pending proposals in one click. Each is approved as the single approve
@@ -123,35 +173,9 @@ func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		if len(body.IDs) == 0 {
-			http.Error(w, "ids: give at least one proposal id", http.StatusBadRequest)
+		revisions, ok := checkBatch(w, r, v, body.IDs, body.Revisions)
+		if !ok {
 			return
-		}
-		if len(body.IDs) > maxBatchApprove {
-			http.Error(w, fmt.Sprintf("ids: at most %d proposals at once", maxBatchApprove), http.StatusBadRequest)
-			return
-		}
-		seen := map[string]bool{}
-		for i, id := range body.IDs {
-			id = strings.ToLower(strings.TrimSpace(id))
-			if !proposalIDRe.MatchString(id) {
-				http.Error(w, fmt.Sprintf("ids[%d]: %q is not a proposal id", i, body.IDs[i]), http.StatusBadRequest)
-				return
-			}
-			if seen[id] {
-				http.Error(w, fmt.Sprintf("ids[%d]: %s is listed twice", i, id), http.StatusBadRequest)
-				return
-			}
-			seen[id] = true
-			body.IDs[i] = id
-		}
-		revisions := make(map[string]int, len(body.Revisions))
-		for k, rev := range body.Revisions {
-			if rev <= 0 {
-				http.Error(w, fmt.Sprintf("revisions[%q]: revision must be positive", k), http.StatusBadRequest)
-				return
-			}
-			revisions[strings.ToLower(strings.TrimSpace(k))] = rev
 		}
 		plan, err := a.wf.PlanBatchApproval(r.Context(), v.acct.ID, body.IDs)
 		if err != nil {
@@ -189,35 +213,9 @@ func (a *app) rejectProposalsBatch(v viewer) http.HandlerFunc {
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		if len(body.IDs) == 0 {
-			http.Error(w, "ids: give at least one proposal id", http.StatusBadRequest)
+		revisions, ok := checkBatch(w, r, v, body.IDs, body.Revisions)
+		if !ok {
 			return
-		}
-		if len(body.IDs) > maxBatchApprove {
-			http.Error(w, fmt.Sprintf("ids: at most %d proposals at once", maxBatchApprove), http.StatusBadRequest)
-			return
-		}
-		seen := map[string]bool{}
-		for i, id := range body.IDs {
-			id = strings.ToLower(strings.TrimSpace(id))
-			if !proposalIDRe.MatchString(id) {
-				http.Error(w, fmt.Sprintf("ids[%d]: %q is not a proposal id", i, body.IDs[i]), http.StatusBadRequest)
-				return
-			}
-			if seen[id] {
-				http.Error(w, fmt.Sprintf("ids[%d]: %s is listed twice", i, id), http.StatusBadRequest)
-				return
-			}
-			seen[id] = true
-			body.IDs[i] = id
-		}
-		revisions := make(map[string]int, len(body.Revisions))
-		for k, rev := range body.Revisions {
-			if rev <= 0 {
-				http.Error(w, fmt.Sprintf("revisions[%q]: revision must be positive", k), http.StatusBadRequest)
-				return
-			}
-			revisions[strings.ToLower(strings.TrimSpace(k))] = rev
 		}
 		reason := strings.TrimSpace(body.Reason)
 		if reason == "" {

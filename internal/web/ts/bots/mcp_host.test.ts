@@ -271,6 +271,60 @@ describe("mcp_host", () => {
     }
   });
 
+  test("decide-proposal-group posts exactly the ids and revisions it was given, for the first-party app only", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const doc = env.window.document as unknown as Document;
+    const [a, b] = ["11111111-2222-4333-8444-555555555551", "11111111-2222-4333-8444-555555555552"];
+    const posts: Array<{ url: string; body: unknown }> = [];
+    const heard: Array<[string, string]> = [];
+    let status = 200;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      posts.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return status === 200
+        ? new Response(JSON.stringify({ results: [{ id: a, status: "approved" }] }), { status, headers: { "Content-Type": "application/json" } })
+        : new Response("ids: at most 100 proposals at once", { status });
+    }) as typeof fetch;
+    try {
+      mounted = mountMCPAppCard(sampleCard, { window: win, document: doc, onDecision: (outcome, key) => heard.push([outcome, key]) });
+      const frame = makeFakeFrame(win, mounted.iframe);
+      const ask = async (id: number, params: Record<string, unknown>): Promise<unknown> => {
+        frame.send({ jsonrpc: "2.0", id, method: "intelligence/decide-proposal-group", params });
+        await new Promise((r) => setTimeout(r, 10));
+        return frame.posted.at(-1);
+      };
+      expect(await ask(1, { action: "approve", ids: [a, b], revisions: { [a]: 2, [b]: 1 } })).toEqual({ jsonrpc: "2.0", id: 1, result: { results: [{ id: a, status: "approved" }] } });
+      await ask(2, { action: "reject", ids: [b], revisions: { [b]: 1 } });
+      expect(posts).toEqual([
+        { url: "/api/workflow-proposals/approve-batch", body: { ids: [a, b], revisions: { [a]: 2, [b]: 1 } } },
+        { url: "/api/workflow-proposals/reject-batch", body: { ids: [b], revisions: { [b]: 1 }, reason: "Not now" } },
+      ]);
+      expect(heard.map(([outcome]) => outcome)).toEqual(["confirm", "confirm"]);
+
+      // One bad id refuses them all: a smaller group than the one shown is never decided.
+      for (const params of [{ action: "approve", ids: [a, "../runs"] }, { action: "approve", ids: [] }, { action: "undo", ids: [a] }]) {
+        expect(((await ask(3, params)) as { error: { code: number } }).error.code).toBe(-32602);
+      }
+      expect(posts.length).toBe(2);
+
+      status = 400;
+      expect(((await ask(4, { action: "approve", ids: [a] })) as { error: { message: string } }).error.message).toContain("at most 100");
+      expect(heard.at(-1)?.[0]).toBe("reject");
+      mounted.destroy();
+
+      posts.length = 0;
+      mounted = mountMCPAppCard({ ...sampleCard, server: "pdw", resourceUri: "ui://pdw/mutation", appUrl: "/api/bots/mcp/resource?server=pdw&uri=ui%3A%2F%2Fpdw%2Fmutation" }, { window: win, document: doc });
+      const outside = makeFakeFrame(win, mounted.iframe);
+      outside.send({ jsonrpc: "2.0", id: 5, method: "intelligence/decide-proposal-group", params: { action: "approve", ids: [a] } }, "null");
+      await new Promise((r) => setTimeout(r, 10));
+      expect((outside.posted[0] as { error: { code: number } }).error.code).toBe(-32601);
+      expect(posts).toEqual([]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   test("gives apps the page's own colours, field borders and text colours included", () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const root = env.window.document.documentElement as unknown as HTMLElement;

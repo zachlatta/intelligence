@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // The Needs you list (README, Bots: Needs you), at the top of the Bots page: each row of the needs_you
@@ -40,6 +43,43 @@ type needsYouBotChange struct {
 	OwnerOnly bool   `json:"ownerOnly"`
 }
 
+// botChangeLong is how long a value may be before a card shows the lines that change instead of
+// both values (ts/lib/botchange.ts has the same rule for the list and the chat card).
+const botChangeLong = 120
+
+// Long says whether the change is a file or long text, which only its changed lines make readable.
+func (c needsYouBotChange) Long() bool {
+	return strings.HasPrefix(c.Key, "file:") || strings.Contains(c.Old+c.New, "\n") ||
+		utf8.RuneCountInString(c.Old) > botChangeLong || utf8.RuneCountInString(c.New) > botChangeLong
+}
+
+// Lines are the lines that change, whole, each with two unchanged ones around it. A gap is one
+// "skipped" line.
+func (c needsYouBotChange) Lines() []proposalDiffLine {
+	split := func(s string) []string {
+		if strings.HasPrefix(c.Key, "file:") && s == "(not present)" {
+			return nil
+		}
+		return strings.Split(s, "\n")
+	}
+	all := workflow.ProposalTokenDiff(split(c.Old), split(c.New))
+	var out []proposalDiffLine
+	last := -1
+	for i, l := range all {
+		if !slices.ContainsFunc(all[max(0, i-2):min(len(all), i+3)], func(n proposalDiffLine) bool { return n.Kind != "same" }) {
+			continue
+		}
+		if i > last+1 {
+			out = append(out, proposalDiffLine{Kind: "skipped", Text: "…"})
+		}
+		out, last = append(out, l), i
+	}
+	if last >= 0 && last < len(all)-1 {
+		out = append(out, proposalDiffLine{Kind: "skipped", Text: "…"})
+	}
+	return out
+}
+
 // needsYouBotMember is one pending bot_update proposal inside a single or grouped bot_update card.
 type needsYouBotMember struct {
 	ProposalID      string    `json:"proposalId"`
@@ -67,6 +107,26 @@ type needsYouBotUpdate struct {
 	Members   []needsYouBotMember `json:"members"`
 }
 
+// botReason is one reason given for a change, and the bots it was given for.
+type botReason struct{ Bots, Reason string }
+
+// groupReasons are the reasons of a group whose proposals do not all give the same one, in the
+// order of its bots; none when they do.
+func groupReasons(members []needsYouBotMember) []botReason {
+	out := make([]botReason, 0, len(members))
+	for _, m := range members {
+		if i := slices.IndexFunc(out, func(r botReason) bool { return r.Reason == m.Reason }); i >= 0 {
+			out[i].Bots += ", " + m.BotName
+		} else {
+			out = append(out, botReason{m.BotName, m.Reason})
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
+}
+
 // needsYouRow is one thing that waits on the owner.
 type needsYouRow struct {
 	Kind            string             `json:"kind"` // goal, decision, proposal, permission, run, failed or topic
@@ -76,10 +136,10 @@ type needsYouRow struct {
 	Asker           string             `json:"asker"`
 	AskerKind       string             `json:"askerKind"`     // bot, run, agent, claimed, or unknown
 	AskerVerified   bool               `json:"askerVerified"` // false for claimed or unknown
-	AskerRunID      string             `json:"askerRunId"`
+	AskerRunID      string             `json:"askerRunId"`    // the run that asks, or that a claimed asker names
 	AskerHost       string             `json:"askerHost"`
 	AskerClaimed    string             `json:"askerClaimed"`
-	Reason          string             `json:"reason"`
+	Reason          string             `json:"reason"` // "" too when a group's differ: each member has its own
 	Operation       string             `json:"operation"`
 	GroupKey        string             `json:"groupKey"`
 	GroupCount      int                `json:"groupCount"`

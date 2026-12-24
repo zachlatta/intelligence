@@ -8,9 +8,10 @@
 -- 3. bot_setting_effect(key, old_val, new_val) and bot_setting_effects(diff) produce the server's
 --    own plain-word sentence and old/new value text for every changed setting (and name + values
 --    for any setting without a sentence).
--- 4. proposal_asker(...) distinguishes server-verified askers (bot turn, workflow run, or host-
---    reported agent session title) from claimed names (proposed_by, never shown as proof) and
---    unknown askers (host + time only), and yields a canonical asker_key for grouping.
+-- 4. proposal_asker(...) distinguishes server-verified askers (the bot, workflow run or titled
+--    session of the agent that filed) from claimed ones (a run named by run_id, or proposed_by:
+--    never shown as proof) and unknown askers (host + time only), and yields a canonical asker_key
+--    for grouping. A claimed run never shares the run's own key.
 -- 5. bot_update_proposal_groups groups pending bot_update proposals of the same asker with
 --    identical changed settings and values, and needs_you collapses each group into one row and
 --    one count.
@@ -330,7 +331,7 @@ WITH ctx AS MATERIALIZED (
             'run:' || r.id::text
      FROM ctx
      JOIN workflow_runs r ON r.account_id = proposal_asker.account
-     WHERE ctx.agent_id <> '' AND ctx.host_name <> ''
+     WHERE ctx.agent_id <> '' AND ctx.host_name <> '' AND r.host = ctx.host_name
        AND (
            r.orchestrator_id = ctx.agent_id
            OR r.project_agent_id = ctx.agent_id
@@ -342,20 +343,20 @@ WITH ctx AS MATERIALIZED (
      ORDER BY r.created_at DESC
      LIMIT 1)
     UNION ALL
-    -- 3. Workflow run named by run_id in this account (verified when filed from the run's own host).
-    (SELECT 3, 'run', coalesce(nullif(btrim(r.task_summary), ''), r.title),
-            (ctx.host_name <> '' AND r.host = ctx.host_name), NULL::uuid, r.id,
-            'run:' || r.id::text
-     FROM ctx
-     JOIN workflow_runs r ON r.id = ctx.parsed_run_id AND r.account_id = proposal_asker.account
-     LIMIT 1)
-    UNION ALL
-    -- 4. Host-reported Paseo agent session title for X-Paseo-Agent-Id on the filing host.
-    (SELECT 4, 'agent', btrim(a.title), true, NULL::uuid, NULL::uuid,
+    -- 3. Host-reported Paseo agent session title for X-Paseo-Agent-Id on the filing host.
+    (SELECT 3, 'agent', btrim(a.title), true, NULL::uuid, NULL::uuid,
             'agent:' || proposal_asker.proposer || ':' || ctx.agent_id
      FROM ctx
      JOIN agents a ON a.host = ctx.host_name AND a.id = ctx.agent_id
      WHERE ctx.host_name <> '' AND ctx.agent_id <> '' AND btrim(a.title) <> ''
+     LIMIT 1)
+    UNION ALL
+    -- 4. Workflow run in this account that the filer only names by run_id: anyone can write any
+    --    run's id, so it is a claim, on the run's own host too.
+    (SELECT 4, 'claimed', 'Run: ' || coalesce(nullif(btrim(r.task_summary), ''), r.title), false, NULL::uuid, r.id,
+            'claimed-run:' || proposal_asker.proposer || ':' || ctx.agent_id || ':' || r.id::text
+     FROM ctx
+     JOIN workflow_runs r ON r.id = ctx.parsed_run_id AND r.account_id = proposal_asker.account
      LIMIT 1)
     UNION ALL
     -- 5. Self-claimed name (proposed_by): never presented as proof.
@@ -375,7 +376,7 @@ ORDER BY c.prio
 LIMIT 1
 $$;
 
-COMMENT ON FUNCTION proposal_asker(bigint, text, uuid, text, text, text, timestamptz) IS 'Resolves who asked for a proposal: verified bot, workflow run, or host-reported agent session title; otherwise claimed (proposed_by, never as proof) or unknown (host + time only), plus canonical asker_key for grouping';
+COMMENT ON FUNCTION proposal_asker(bigint, text, uuid, text, text, text, timestamptz) IS 'Resolves who asked for a proposal: verified bot, workflow run, or host-reported agent session title of the agent that filed; otherwise claimed (a run it names by run_id, or proposed_by, never as proof) or unknown (host + time only), plus canonical asker_key for grouping';
 
 -- Append reason to workflow_proposal_status (preserving all existing columns in exact order).
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
@@ -659,7 +660,8 @@ FROM (
            g.asker_run_id,
            g.asker_host,
            CASE WHEN g.asker_kind = 'claimed' THEN g.asker_name ELSE '' END AS asker_claimed,
-           coalesce(nullif(g.reason, ''), (SELECT m.reason FROM bot_update_proposal_groups m WHERE m.account_id = g.account_id AND m.group_key = g.group_key AND m.reason <> '' ORDER BY m.created_at DESC, m.proposal_id DESC LIMIT 1), '') AS reason,
+           CASE WHEN EXISTS (SELECT 1 FROM bot_update_proposal_groups m WHERE m.account_id = g.account_id AND m.group_key = g.group_key AND m.reason <> g.reason)
+                THEN '' ELSE g.reason END AS reason,
            'bot_update'::text AS operation,
            g.group_key,
            g.group_count,
@@ -833,12 +835,12 @@ LEFT JOIN LATERAL (
 ) a ON true;
 
 COMMENT ON VIEW needs_you IS 'One row for each thing that waits on the owner: a bot''s goal that asks (goal), the decision open in a bot''s main chat (decision; bots.owner_main), a pending proposal (proposal; equal pending bot_update proposals of the same asker collapse into one row and one count), a request for an agent approval token (permission), a workflow run that waits for their answer (run; workflow_run_wait_status.needs_owner), a message of theirs that a bot failed to answer (failed, its turn) and a topic in Channels that waits on them (topic). The Bots page''s Needs you list and the menu''s badge read it';
-COMMENT ON COLUMN needs_you.asker_kind IS 'How the server knows the asker: bot, run, agent (verified), claimed (proposed_by only, never proof), or unknown';
+COMMENT ON COLUMN needs_you.asker_kind IS 'How the server knows the asker: bot, run, agent (verified), claimed (a run named by run_id, or proposed_by; never proof), or unknown';
 COMMENT ON COLUMN needs_you.asker_verified IS 'True when the server verified the asker (bot turn, run, or host-reported agent session); false for claimed or unknown';
-COMMENT ON COLUMN needs_you.asker_run_id IS 'Workflow run UUID when the asker is a run; NULL otherwise';
+COMMENT ON COLUMN needs_you.asker_run_id IS 'Workflow run UUID when the asker is a run, or only claims to be one (asker_kind claimed); NULL otherwise';
 COMMENT ON COLUMN needs_you.asker_host IS 'Filing host name when known; empty otherwise';
-COMMENT ON COLUMN needs_you.asker_claimed IS 'Raw name the agent claimed in proposed_by when not verified; empty otherwise';
-COMMENT ON COLUMN needs_you.reason IS 'Short plain reason from the filer saying which owner request this belongs to; empty when not given';
+COMMENT ON COLUMN needs_you.asker_claimed IS 'What the filer claims to be when not verified: "Run: " and the title of the run it names, or its proposed_by; empty otherwise';
+COMMENT ON COLUMN needs_you.reason IS 'Short plain reason from the filer saying which owner request this belongs to; empty when not given, or when the proposals of a group do not all give the same one (bot_update_proposal_groups.reason has each)';
 COMMENT ON COLUMN needs_you.operation IS 'Proposal operation when kind = proposal; empty otherwise';
 COMMENT ON COLUMN needs_you.group_key IS 'Grouping key for pending bot_update proposals of the same asker and identical changes; empty otherwise';
 COMMENT ON COLUMN needs_you.group_count IS 'Number of pending proposals represented by this row (1 for ungrouped rows)';

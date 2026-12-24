@@ -1314,4 +1314,168 @@ describe("mcp review app", () => {
       expect(aboutAdv?.textContent).toBe("Chief of Staff, about itself: Approve. Lets me answer chat during goals.");
     });
   });
+
+  describe("a change to several bots", () => {
+    const chatHost = { name: "intelligence-bot-chat", version: "1" };
+    const MAPLE = "11111111-2222-4333-8444-555555555556";
+    const CLOVER = "11111111-2222-4333-8444-555555555557";
+    const member = (proposalId: string, botName: string, over: Record<string, unknown> = {}) => ({
+      proposalId, revision: 1, botId: "", botSlug: botName.toLowerCase(), botName, botEmoji: "", summary: "Move the garden bots", reason: "Owner asked",
+      adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, ...over,
+    });
+    const legacy = { key: "legacyPrompt", label: "Legacy prompt", effect: "Uses the new instructions.", old: "true", new: "false", ownerOnly: true };
+    const request = (over: Record<string, unknown> = {}) => ({
+      id: PROPOSAL, operation: "bot_update", summary: "Move the garden bots", reason: "Owner asked", revision: 1, content_hash: "h1", effective_status: "pending",
+      created_at: "2026-12-24T01:00:00Z", asker_kind: "agent", pa_asker_name: "Bot prompt rollout", asker_name: "Bot prompt rollout", asker_verified: true, asker_run_id: "", asker_host: "host-1",
+      workflow_name: "Fern", bot_slug: "fern", bot_name: "Fern", bot_effects: [legacy],
+      group_members: [member(PROPOSAL, "Fern"), member(MAPLE, "Maple"), member(CLOVER, "Clover")], ...over,
+    });
+    type Decide = (method: string, params: Record<string, unknown>) => { result?: unknown; error?: { code: number; message: string } } | undefined;
+    async function show(row: () => Record<string, unknown>, hostInfo = chatHost, onMethod?: Decide): Promise<void> {
+      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, hostInfo, onMethod);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig` } } });
+      await settle();
+    }
+    const card = (): string => {
+      const clone = document.getElementById("app")!.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll("details").forEach((d) => d.remove());
+      return clone.textContent ?? "";
+    };
+    const button = (name: string): HTMLButtonElement | undefined => [...document.querySelectorAll("button")].find((b) => b.textContent === name);
+    const statuses = (): string[] => [...document.querySelectorAll(".group-bot-row")].map((r) => `${r.querySelector("label")?.textContent?.slice(1)}: ${r.querySelector(".group-bot-status")?.textContent}`);
+
+    test("decides exactly the ticked bots at the revisions shown, says how each went, and undoes one", async () => {
+      const sent: Array<[string, Record<string, unknown>]> = [];
+      let status = "pending";
+      await show(() => request({ effective_status: status }), chatHost, (method, params) => {
+        if (!method.startsWith("intelligence/")) return undefined;
+        sent.push([method, params]);
+        if (method !== "intelligence/decide-proposal-group") return { result: {} };
+        status = "applied";
+        return { result: { results: [{ id: PROPOSAL, status: "approved" }, { id: MAPLE, status: "conflict", message: "proposal is stale; bot changed" }] } };
+      });
+      expect(card()).toContain("Bot prompt rollout wants to change 3 bots.");
+      expect(document.querySelector('[data-action="group-approve"]')).toBeNull();
+      click("read");
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      document.querySelectorAll<HTMLInputElement>(".group-bot-row input")[2]!.click();
+      await settle();
+      expect(card()).toContain("Stays open");
+      expect(document.querySelector('[data-action="group-approve"]')?.textContent).toBe("Approve (2)");
+      click("group-approve");
+      await settle();
+      expect(sent).toEqual([["intelligence/decide-proposal-group", { action: "approve", ids: [PROPOSAL, MAPLE], revisions: { [PROPOSAL]: 1, [MAPLE]: 1 }, reason: "" }]]);
+      expect(statuses()).toEqual(["Fern: Applied", "Maple: Failed: proposal is stale; bot changed", "Clover: Left open"]);
+      expect(document.querySelector('[data-action="group-again"]')).toBeNull(); // this card's own request is settled
+      button("Undo")!.click();
+      await settle();
+      expect(sent[1]).toEqual(["intelligence/undo-proposal", { id: PROPOSAL }]);
+      expect(statuses()[0]).toBe("Fern: Undone");
+    });
+
+    test("when every bot fails, the card can be read and decided again as it is now", async () => {
+      let revision = 1;
+      const revisions: unknown[] = [];
+      const row = () => request({ group_members: [member(PROPOSAL, "Fern"), member(MAPLE, "Maple", { revision })] });
+      await show(row, chatHost, (method, params) => {
+        if (method !== "intelligence/decide-proposal-group") return undefined;
+        revisions.push(params.revisions);
+        return { result: { results: [PROPOSAL, MAPLE].map((id) => ({ id, status: "error", message: "database unavailable" })) } };
+      });
+      click("read");
+      await settle();
+      click("group-approve");
+      await settle();
+      expect(statuses()).toEqual(["Fern: Failed: database unavailable", "Maple: Failed: database unavailable"]);
+      revision = 2;
+      click("group-again");
+      await settle();
+      expect(document.querySelector('[data-action="group-approve"]')).toBeNull(); // read first, again
+      click("read");
+      await settle();
+      click("group-approve");
+      await settle();
+      expect(revisions).toEqual([{ [PROPOSAL]: 1, [MAPLE]: 1 }, { [PROPOSAL]: 1, [MAPLE]: 2 }]);
+    });
+
+    test("a decision that never arrived leaves the buttons and says why", async () => {
+      await show(() => request(), chatHost, (method) => (method === "intelligence/decide-proposal-group" ? { error: { code: -32000, message: "network down" } } : undefined));
+      click("read");
+      await settle();
+      click("group-reject");
+      await settle();
+      expect(card()).toContain("network down");
+      expect((document.querySelector('[data-action="group-approve"]') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    test("reasons and filer's words that differ are said for each bot; shared ones once", async () => {
+      await show(() => request({
+        reason: "Request B", summary: "Water Fern less",
+        group_members: [member(PROPOSAL, "Fern", { reason: "Request B", summary: "Water Fern less" }), member(MAPLE, "Maple", { reason: "Request A", summary: "Water Maple less" }), member(CLOVER, "Clover", { reason: "", summary: "Water Maple less" })],
+      }));
+      expect(card()).toContain("Fern: Request B · Maple: Request A · Clover: no reason given");
+      click("read");
+      await settle();
+      const lists = [...document.querySelectorAll("[data-whole] .per-bot")].map((ul) => [...ul.querySelectorAll("li")].map((li) => li.textContent));
+      expect(lists).toEqual([
+        ["Fern: Request B", "Maple: Request A", "Clover: no reason given"],
+        ["Fern, Maple, each by its own name: Water Fern less", "Clover: Water Maple less"], // Clover's are about another bot
+      ]);
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      await show(() => request());
+      click("read");
+      await settle();
+      expect(document.querySelector("[data-whole] .per-bot")).toBeNull();
+      expect(document.querySelector("[data-whole]")?.textContent?.split("Owner asked").length).toBe(2);
+    });
+
+    test("a file's change is a line diff once read, and one too large to show offers no Approve", async () => {
+      const lines = (n: number, change: (i: number) => string): string => Array.from({ length: n }, (_, i) => change(i)).join("\n");
+      const file = (before: string, after: string) => ({ key: "file:SKILL.md", label: 'File "SKILL.md"', effect: "Changes a file in the bot's own workspace.", old: before, new: after, ownerOnly: false });
+      const small = file(lines(60, (i) => `Line ${i}: morning`), lines(60, (i) => (i === 41 ? "Line 41: night" : `Line ${i}: morning`)));
+      const huge = file(lines(700, (i) => `a${i}`), lines(700, (i) => `b${i}`));
+
+      await show(() => request({ bot_effects: [small] }));
+      expect(card()).toContain("1 line added, 1 line removed");
+      expect(card()).not.toContain("Line 41");
+      click("read");
+      await settle();
+      expect(document.querySelector("[data-effect-diff]")?.textContent).toBe("  …\n  Line 39: morning\n  Line 40: morning\n- Line 41: morning\n+ Line 41: night\n  Line 42: morning\n  Line 43: morning\n  …");
+      expect(document.querySelector('[data-action="group-approve"]')).not.toBeNull();
+
+      for (const group_members of [request().group_members, []]) { // a group, and one bot
+        host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+        await env?.cleanup();
+        await show(() => request({ bot_effects: [legacy, huge], group_members }));
+        click("read");
+        await settle();
+        expect(card()).toContain("too large to show here");
+        expect(document.querySelector('[data-action="group-approve"]')).toBeNull();
+        expect(document.querySelector("iframe.embed-frame")).toBeNull();
+        expect(document.querySelector('.embed-slot [data-action="open"]')?.textContent).toBe("Open in Intelligence");
+      }
+    });
+
+    test("in another app the card says its Approve is for one bot, and shows the whole change", async () => {
+      await show(() => request({ bot_effects: [{ ...legacy, key: "role", label: "Role", old: "Waters the beds.", new: "Waters the beds.\nNotes the weather." }] }), { name: "another-app", version: "1" });
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("[data-one-bot]")?.textContent).toBe("The same change waits for 2 more bots (Maple, Clover). This card decides Fern only: open it in Intelligence to decide them together.");
+      expect(text()).not.toContain("3: Fern");
+      expect(document.querySelector("[data-effect-diff]")?.textContent).toBe("  Waters the beds.\n+ Notes the weather.");
+    });
+
+    test("a run the filer only names is marked claimed, in the chat and in another app", async () => {
+      const claimed = { asker_kind: "claimed", asker_verified: false, asker_run_id: RUN, pa_asker_name: "Run: Upgrade garden bots", asker_name: "An agent" };
+      await show(() => request(claimed));
+      expect(card()).toContain("Run: Upgrade garden bots (claimed) wants to change 3 bots.");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+      await show(() => request(claimed), { name: "another-app", version: "1" });
+      expect(text()).toContain("Run: Upgrade garden bots (claimed — not verified)");
+    });
+  });
 });

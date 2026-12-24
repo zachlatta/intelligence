@@ -4,6 +4,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { querySQLRows } from "../api/client";
+import { botSummaries, botWords, longChange, NO_REASON, type LongChange } from "../lib/botchange";
 import type { BotRosterRow, NeedsYouBotChange, NeedsYouBotMember, NeedsYouBotUpdate } from "../api/types.gen";
 import { Engine } from "./engine";
 import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
@@ -250,7 +251,7 @@ function MiniAvatar({ avatar, tone }: { avatar: string; tone: number }): ReactNo
   );
 }
 
-/** ExpandableText wraps cleanly and opens in place when long — never ends in "…" without a way to read it. */
+/** ExpandableText is long text on a card that is not open yet: cut, with a way to read it all there. */
 function ExpandableText({ text, limit = 180, className }: { text: string; limit?: number; className?: string }): ReactNode {
   const [more, setMore] = useState(false);
   if (text.length <= limit) return <span className={cx("wrap-anywhere", className)}>{text}</span>;
@@ -280,15 +281,19 @@ function AskerHeader({ need: n, wait }: { need: Need; wait: { short: string; lon
       </span>
     );
   } else if (n.askerKind === "claimed") {
+    const name = n.askerClaimed || n.asker;
     heading = (
       <span data-asker className="min-w-0 flex-1 text-[14px] font-semibold leading-snug text-fg wrap-anywhere">
-        {n.askerClaimed || n.asker}{" "}
+        {n.askerRunId ? (
+          <a href={`/workflow-runs/${encodeURIComponent(n.askerRunId)}`} onClick={(e) => e.stopPropagation()}
+            className="text-fg underline decoration-line-strong underline-offset-2 hover:text-link">{name}</a>
+        ) : name}{" "}
         <span data-asker-claimed className="ml-1 inline-flex items-center rounded-full bg-orange-bg px-1.5 py-0.5 text-[11px] font-semibold text-orange align-middle">claimed</span>
       </span>
     );
     sub = (
       <span data-asker-note className="text-[12px] text-muted wrap-anywhere">
-        Name claimed by the filer, not verified{n.askerHost ? ` · ${n.askerHost}` : ""} · <Time at={n.askedAt} />
+        {n.askerRunId ? "Run named" : "Name claimed"} by the filer, not verified{n.askerHost ? ` · ${n.askerHost}` : ""} · <Time at={n.askedAt} />
       </span>
     );
   } else if (n.askerKind === "unknown") {
@@ -372,20 +377,58 @@ export function PostRequest({ need: n, saved, children }: { need: Need; saved: b
   );
 }
 
-function ChangeEffectList({ changes }: { changes: NeedsYouBotChange[] }): ReactNode {
+/** DiffLines is a line diff, whole: it scrolls inside its box, as a run's prompt does. */
+function DiffLines({ label, diff }: { label: string; diff: string }): ReactNode {
+  return (
+    <div data-effect-diff tabIndex={0} role="region" aria-label={`${label}: the lines that change`}
+      className="mt-1 max-h-[40dvh] overflow-y-auto overscroll-contain rounded-[8px] border border-solid border-line bg-raised px-2 py-1.5 font-mono text-[11.5px] leading-normal">
+      {diff.split("\n").map((line, i) => (
+        <div key={i} className={cx("whitespace-pre-wrap wrap-anywhere", line.startsWith("+") ? "text-green" : line.startsWith("-") ? "text-red" : "text-muted")}>{line}</div>
+      ))}
+    </div>
+  );
+}
+
+/** GroupReasons says why, once when the whole group has one reason, else for each bot. */
+function GroupReasons({ members, opened }: { members: NeedsYouBotMember[]; opened: boolean }): ReactNode {
+  const reasons = botWords(members, (m) => m.reason);
+  const words = (text: string): ReactNode => (opened ? text : <ExpandableText text={text} limit={220} />);
+  if (reasons.length === 1) {
+    return reasons[0]!.text ? (
+      <p data-need-reason className="m-0 text-[13px] leading-snug text-fg-2 wrap-anywhere">
+        <span className="font-semibold text-fg">Why:</span> {words(reasons[0]!.text)}
+      </p>
+    ) : null;
+  }
+  return (
+    <div data-need-reasons className="text-[13px] leading-snug text-fg-2 wrap-anywhere">
+      <span className="font-semibold text-fg">Why, for each bot:</span>
+      <ul className="flex flex-col gap-0.5">
+        {reasons.map((r) => <li key={r.text}><strong className="font-semibold text-fg">{r.bots}:</strong> {r.text ? words(r.text) : NO_REASON}</li>)}
+      </ul>
+    </div>
+  );
+}
+
+/** ChangeEffectList says what changes: both values, or for a file or long text (long, by key) how much, and once opened its lines. */
+function ChangeEffectList({ changes, long, opened }: { changes: NeedsYouBotChange[]; long: Map<string, LongChange>; opened: boolean }): ReactNode {
   return (
     <ul data-bot-effects className="flex flex-col gap-1.5">
-      {changes.map((c) => (
-        <li key={c.key} data-effect-key={c.key} className="rounded-[10px] border border-solid border-line bg-bg px-2.5 py-1.5 text-[13px] leading-snug">
+      {changes.map((c) => {
+        const text = long.get(c.key);
+        return <li key={c.key} data-effect-key={c.key} className="rounded-[10px] border border-solid border-line bg-bg px-2.5 py-1.5 text-[13px] leading-snug">
           {c.effect && <div data-effect-sentence className="font-medium text-fg wrap-anywhere">{c.effect}</div>}
           <div data-effect-values className={cx("text-[12.5px] text-fg-2 wrap-anywhere", c.effect && "mt-0.5")}>
             <span className="font-medium text-muted">{c.label}:</span>{" "}
-            <code className="rounded bg-raised px-1 py-0.5 text-[11.5px]"><ExpandableText text={c.old} limit={120} /></code>
-            {" → "}
-            <code className="rounded bg-raised px-1 py-0.5 text-[11.5px]"><ExpandableText text={c.new} limit={120} /></code>
+            {text ? text.size : <>
+              <code className="rounded bg-raised px-1 py-0.5 text-[11.5px]">{c.old}</code>
+              {" → "}
+              <code className="rounded bg-raised px-1 py-0.5 text-[11.5px]">{c.new}</code>
+            </>}
           </div>
-        </li>
-      ))}
+          {opened && text?.diff && <DiffLines label={c.label} diff={text.diff} />}
+        </li>;
+      })}
     </ul>
   );
 }
@@ -441,13 +484,18 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
   // Snapshot of the exact members when opened so newly arriving proposals are never silently approved with this card.
   const [snapshot, setSnapshot] = useState<NeedsYouBotMember[] | null>(null);
   const [excluded, setExcluded] = useState<Record<string, true>>({});
-  const [notesOpen, setNotesOpen] = useState(false);
   const openedAt = useRef(0);
 
   const activeMembers = opened && snapshot ? snapshot : members;
   const selectedMembers = activeMembers.filter((m) => !excluded[m.proposalId]);
   const wait = waited(n.askedAt, now);
   const card = cardURL(n);
+  const long = useMemo(() => new Map(update.changes.flatMap((c) => {
+    const text = longChange(c);
+    return text ? [[c.key, text] as const] : [];
+  })), [update.changes]);
+  // what cannot be read here is not approved here
+  const unreadable = [...long.values()].some((c) => c.tooLarge);
 
   const toggleOpen = (): void => {
     if (!opened && !steady()) return;
@@ -508,18 +556,7 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
     }).finally(() => setBusy(false));
   };
 
-  // Deduplicate identical filer summaries across the group so the card isn't repetitive, while keeping every distinct note readable.
-  const distinctSummaries = useMemo(() => {
-    const out: Array<{ botName: string; summary: string }> = [];
-    const seen = new Set<string>();
-    for (const m of activeMembers) {
-      const s = m.summary.trim();
-      if (!s || seen.has(s)) continue;
-      seen.add(s);
-      out.push({ botName: m.botName, summary: s });
-    }
-    return out;
-  }, [activeMembers]);
+  const summaries = botSummaries(activeMembers);
 
   return (
     <li data-need="proposal" data-need-op="bot_update" data-need-id={n.id} data-group-count={activeMembers.length}
@@ -530,12 +567,8 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
           <span>{isGroup ? `Change ${activeMembers.length} bots` : `Change ${activeMembers[0]?.botName || "a bot"}`}</span>
           {update.ownerOnly && <span className="rounded-full bg-bg px-2 py-0.5 text-[11px] font-semibold text-fg-2 border border-solid border-line">Owner only</span>}
         </div>
-        {n.reason && (
-          <p data-need-reason className="m-0 text-[13px] leading-snug text-fg-2 wrap-anywhere">
-            <span className="font-semibold text-fg">Why:</span> <ExpandableText text={n.reason} limit={220} />
-          </p>
-        )}
-        <ChangeEffectList changes={update.changes} />
+        <GroupReasons members={activeMembers} opened={opened} />
+        <ChangeEffectList changes={update.changes} long={long} opened={opened} />
         {!opened && (
           <div data-bot-pills className="flex flex-wrap gap-1.5 pt-0.5">
             {members.map((m) => (
@@ -551,29 +584,12 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
 
       {opened && (
         <div data-whole className="flex min-w-0 flex-col gap-2.5 border-0 border-t border-solid border-line pt-2 text-[13px]">
-          {distinctSummaries.length > 0 && (
+          {summaries.length > 0 && (
             <div data-filer-words className="rounded-[10px] border border-dashed border-line-strong bg-bg px-2.5 py-2 text-[12.5px] leading-snug text-fg-2">
               <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Filer’s words</div>
-              {distinctSummaries.length === 1 ? (
-                <ExpandableText text={distinctSummaries[0]!.summary} limit={220} />
-              ) : (
-                <>
-                  <ExpandableText text={distinctSummaries[0]!.summary} limit={180} />
-                  <div className="mt-1">
-                    <button type="button" onClick={() => setNotesOpen(!notesOpen)}
-                      className="border-0 bg-transparent p-0 text-[12px] font-semibold text-link underline">
-                      {notesOpen ? "Hide per-bot notes" : `Show all ${distinctSummaries.length} notes`}
-                    </button>
-                  </div>
-                  {notesOpen && (
-                    <ul className="mt-1.5 flex flex-col gap-1 border-0 border-t border-solid border-line pt-1.5">
-                      {distinctSummaries.map((d, i) => (
-                        <li key={i} className="wrap-anywhere"><strong className="text-fg">{d.botName}:</strong> {d.summary}</li>
-                      ))}
-                    </ul>
-                  )}
-                </>
-              )}
+              <ul className="flex flex-col gap-1">
+                {summaries.map((s) => <li key={s.bots} className="whitespace-pre-wrap wrap-anywhere">{s.bots && <strong className="text-fg">{s.bots}: </strong>}{s.text}</li>)}
+              </ul>
             </div>
           )}
 
@@ -618,11 +634,12 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
             </ul>
           </div>
 
+          {unreadable && <p data-too-large className="m-0 text-[12.5px] text-orange">This change is too large to show here. Read it on its page to approve it.</p>}
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" data-approve disabled={busy || selectedMembers.length === 0}
+            {!unreadable && <button type="button" data-approve disabled={busy || selectedMembers.length === 0}
               onClick={() => submitDecision(true)} className={primaryPill}>
               {isGroup ? `Approve (${selectedMembers.length})` : "Approve"}
-            </button>
+            </button>}
             <button type="button" data-not-now disabled={busy || selectedMembers.length === 0}
               onClick={() => submitDecision(false)} className={quietPill}>
               Not now

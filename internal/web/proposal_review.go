@@ -249,6 +249,7 @@ type proposalView struct {
 	AdviceAboutSelf                                                                                                                    bool
 	FromPrimaryBot                                                                                                                     bool
 	Why                                                                                                                                string
+	Whys                                                                                                                               []botReason // instead of Why, when the group's differ
 	AskerKind, AskerName, AskerRunID, AskerHost, AskerClaimed                                                                          string
 	AskerVerified                                                                                                                      bool
 	BotEffects                                                                                                                         []needsYouBotChange
@@ -621,14 +622,7 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 						ps[0].GroupMembers = g.Members
 						ps[0].GroupCount = len(g.Members)
 						ps[0].OwnerOnly = g.OwnerOnly
-						if ps[0].Why == "" {
-							for _, m := range g.Members {
-								if m.Reason != "" {
-									ps[0].Why = m.Reason
-									break
-								}
-							}
-						}
+						ps[0].Whys = groupReasons(g.Members)
 					}
 				}
 			}
@@ -677,6 +671,7 @@ func proposalsPage(v viewer) http.HandlerFunc {
 								ps[i].GroupMembers = g.Members
 								ps[i].GroupCount = len(g.Members)
 								ps[i].OwnerOnly = g.OwnerOnly
+								ps[i].Whys = groupReasons(g.Members)
 							}
 						}
 					}

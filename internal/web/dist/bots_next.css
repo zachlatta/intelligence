@@ -1152,6 +1152,9 @@ body.bots-next-body {
 #bots-next .rounded-\[3px\] {
   border-radius: 3px;
 }
+#bots-next .rounded-\[8px\] {
+  border-radius: 8px;
+}
 #bots-next .rounded-\[10px\] {
   border-radius: 10px;
 }

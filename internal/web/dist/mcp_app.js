@@ -1,4 +1,91 @@
 (() => {
+  // internal/web/ts/lib/botchange.ts
+  var TOO_LARGE_DIFF = "(too large to diff here: open it in Intelligence)";
+  function diffLines(a, b) {
+    if (a.length * b.length > 400000)
+      return null;
+    const n = a.length;
+    const m = b.length;
+    const lcs = new Int32Array((n + 1) * (m + 1));
+    const at = (i, j) => lcs[i * (m + 1) + j] ?? 0;
+    const line = (xs, k) => xs[k] ?? "";
+    for (let i = n - 1;i >= 0; i--) {
+      for (let j = m - 1;j >= 0; j--) {
+        lcs[i * (m + 1) + j] = line(a, i) === line(b, j) ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
+      }
+    }
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && line(a, i) === line(b, j)) {
+        ops.push([" ", line(a, i++)]);
+        j++;
+      } else if (i < n && (j === m || at(i + 1, j) >= at(i, j + 1)))
+        ops.push(["-", line(a, i++)]);
+      else
+        ops.push(["+", line(b, j++)]);
+    }
+    const out = [];
+    let skipped = false;
+    ops.forEach(([c, text], k) => {
+      if (ops.slice(Math.max(0, k - 2), k + 3).some(([near]) => near !== " ")) {
+        out.push(c + " " + text);
+        skipped = false;
+      } else if (!skipped) {
+        out.push("  …");
+        skipped = true;
+      }
+    });
+    return { text: out.join(`
+`), added: ops.filter(([c]) => c === "+").length, removed: ops.filter(([c]) => c === "-").length };
+  }
+  function lineDiff(before, after) {
+    const d = diffLines(before.split(`
+`), after.split(`
+`));
+    if (!d)
+      return TOO_LARGE_DIFF;
+    return d.added || d.removed ? d.text : "(no change to the definition)";
+  }
+  var LONG = 120;
+  function longChange(c) {
+    const file = c.key.startsWith("file:");
+    if (!file && !(c.old + c.new).includes(`
+`) && [...c.old].length <= LONG && [...c.new].length <= LONG)
+      return null;
+    const lines = (s) => file && s === "(not present)" ? [] : s.split(`
+`);
+    const d = diffLines(lines(c.old), lines(c.new));
+    if (!d)
+      return { diff: "", size: "too large to show here", tooLarge: true };
+    const n = (count) => `${count} ${count === 1 ? "line" : "lines"}`;
+    return { diff: d.text, size: [d.added && `${n(d.added)} added`, d.removed && `${n(d.removed)} removed`].filter(Boolean).join(", "), tooLarge: false };
+  }
+  function botWords(members, words) {
+    const by = new Map;
+    for (const m of members) {
+      const text = words(m).trim();
+      by.set(text, [...by.get(text) ?? [], m.botName]);
+    }
+    return [...by].map(([text, names]) => ({ bots: names.join(", "), text }));
+  }
+  function botSummaries(members) {
+    const by = new Map;
+    for (const m of members) {
+      const name = m.botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const words = m.summary.trim();
+      const key = name ? words.replace(new RegExp(`(?<![\\p{L}\\p{N}])${name}(?![\\p{L}\\p{N}])`, "gu"), "\x00") : words;
+      if (words)
+        by.set(key, [...by.get(key) ?? [], m]);
+    }
+    return [...by].map(([key, of]) => {
+      const own = of.length > 1 && key.includes("\x00");
+      return { bots: of.length === members.length && !own ? "" : of.map((m) => m.botName).join(", ") + (own ? ", each by its own name" : ""), text: of[0].summary.trim() };
+    });
+  }
+  var NO_REASON = "no reason given";
+
   // internal/web/ts/mcp_app.ts
   var APP_PROTOCOL = "2026-01-26";
   var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -1196,50 +1283,6 @@ WHERE t.id = '$ID' LIMIT 1`;
     }
     return JSON.stringify(v, null, 2);
   }
-  function lineDiff(before, after) {
-    const a = before.split(`
-`);
-    const b = after.split(`
-`);
-    if (a.length * b.length > 400000)
-      return "(too large to diff here: open it in Intelligence)";
-    const n = a.length;
-    const m = b.length;
-    const lcs = new Int32Array((n + 1) * (m + 1));
-    const at = (i, j) => lcs[i * (m + 1) + j] ?? 0;
-    const line = (xs, k) => xs[k] ?? "";
-    for (let i = n - 1;i >= 0; i--) {
-      for (let j = m - 1;j >= 0; j--) {
-        lcs[i * (m + 1) + j] = line(a, i) === line(b, j) ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
-      }
-    }
-    const ops = [];
-    let i = 0;
-    let j = 0;
-    while (i < n || j < m) {
-      if (i < n && j < m && line(a, i) === line(b, j)) {
-        ops.push([" ", line(a, i++)]);
-        j++;
-      } else if (i < n && (j === m || at(i + 1, j) >= at(i, j + 1)))
-        ops.push(["-", line(a, i++)]);
-      else
-        ops.push(["+", line(b, j++)]);
-    }
-    const keep = ops.map((op, k) => ops.slice(Math.max(0, k - 2), k + 3).some(([c]) => c !== " "));
-    const out = [];
-    let skipped = false;
-    ops.forEach(([c, line], k) => {
-      if (keep[k]) {
-        out.push(c + " " + line);
-        skipped = false;
-      } else if (!skipped) {
-        out.push("  …");
-        skipped = true;
-      }
-    });
-    return ops.some(([c]) => c !== " ") ? out.join(`
-`) : "(no change to the definition)";
-  }
   function footText() {
     const checked = state.checkedAt ? "Checked " + state.checkedAt.toLocaleTimeString() + (state.polling ? " · updating live" : "") + ". " : "";
     if (state.target?.kind === "ask") {
@@ -1483,12 +1526,43 @@ WHERE t.id = '$ID' LIMIT 1`;
       const li = el("li", "bot-effect-item");
       if (e.effect)
         li.append(el("div", "bot-effect-sentence", e.effect));
-      const vals = el("div", "bot-effect-values");
-      vals.append(document.createTextNode(e.label + ": "), el("code", "", e.old), document.createTextNode(" → "), el("code", "", e.new));
+      const vals = el("div", "bot-effect-values", e.label + ": ");
+      const long = longChange(e);
+      if (long)
+        vals.append(document.createTextNode(long.size));
+      else
+        vals.append(el("code", "", e.old), document.createTextNode(" → "), el("code", "", e.new));
       li.append(vals);
+      if (long?.diff) {
+        const pre = el("pre", "whole-text", long.diff);
+        pre.dataset.effectDiff = "";
+        pre.tabIndex = 0;
+        li.append(pre);
+      }
       ul.append(li);
     }
     return ul;
+  }
+  function groupWhys(members) {
+    const reasons = botWords(members, (m) => m.reason);
+    return reasons.length > 1 ? reasons.map((r) => [r.bots, r.text || NO_REASON]) : null;
+  }
+  function perBot(entries) {
+    const ul = el("ul", "per-bot");
+    for (const [bots, words] of entries) {
+      const li = el("li");
+      li.append(el("strong", "", bots + ": "), document.createTextNode(words));
+      ul.append(li);
+    }
+    return ul;
+  }
+  function reviewGroupAgain() {
+    state.groupOutcomes = null;
+    state.groupExcluded = {};
+    state.readOpened = false;
+    state.actionError = "";
+    pollStarted = Date.now();
+    loadDetails().then(() => schedulePoll());
   }
   function runGroupDecision(action, members) {
     if (state.actionBusy)
@@ -1611,16 +1685,20 @@ WHERE t.id = '$ID' LIMIT 1`;
         }
       }
       const facts = [];
-      if (str(d.reason))
+      const whys = groupWhys(members);
+      if (whys)
+        facts.push(["Why", whys.map(([bots, why]) => `${bots}: ${why}`).join(" · ")]);
+      else if (str(d.reason))
         facts.push(["Why", str(d.reason)]);
       if (op === "bot_update" && effects.length) {
         for (const ef of effects) {
-          facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + `${ef.old} → ${ef.new}`]);
+          facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + (longChange(ef)?.size ?? `${ef.old} → ${ef.new}`)]);
         }
         if (isGroup)
           facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
-        if (summary)
-          facts.push(["Filer’s words", summary]);
+        const said = botSummaries(members).map((w) => (w.bots ? w.bots + ": " : "") + w.text).join(" · ") || summary;
+        if (said)
+          facts.push(["Filer’s words", said]);
       } else {
         if (summary)
           facts.push(["What", summary]);
@@ -1688,7 +1766,6 @@ WHERE t.id = '$ID' LIMIT 1`;
       subject: str(d.title) || wf
     };
   }
-  var TOO_LARGE_DIFF = "(too large to diff here: open it in Intelligence)";
   function buildWholeBox(t, d, s, facts) {
     const box = el("div", "whole-box");
     box.dataset.whole = "";
@@ -2206,16 +2283,21 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
         const box = el("div", "whole-box");
         box.dataset.whole = "";
-        if (str(d.reason)) {
+        const whys = groupWhys(groupMembers);
+        if (whys) {
+          box.append(el("strong", "note", "Why, for each bot"), perBot(whys));
+        } else if (str(d.reason)) {
           const why = el("p", "note");
           why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
           box.append(why);
         }
+        tooLargeDiff = botEffects.some((e) => longChange(e)?.tooLarge);
         box.append(renderBotEffectsEl(botEffects));
-        const sum = str(d.summary) || str(state.args.summary);
+        const said = botSummaries(groupMembers);
+        const sum = said[0]?.text || str(d.summary) || str(state.args.summary);
         if (sum) {
           const fn = el("div", "filer-note");
-          fn.append(el("strong", "", "Filer’s words"), document.createTextNode(sum));
+          fn.append(el("strong", "", "Filer’s words"), said[0]?.bots ? perBot(said.map((w) => [w.bots, w.text])) : document.createTextNode(sum));
           box.append(fn);
         }
         if (isBotGroup) {
@@ -2229,7 +2311,7 @@ WHERE t.id = '$ID' LIMIT 1`;
             const cb = document.createElement("input");
             cb.type = "checkbox";
             cb.checked = ticked;
-            cb.disabled = state.actionBusy || outcome !== undefined;
+            cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
             cb.addEventListener("change", () => {
               if (cb.checked)
                 delete state.groupExcluded[m.proposalId];
@@ -2339,7 +2421,16 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (state.groupOutcomes) {
       syncEmbed(embedSlot, null, false);
       embedSlot.replaceChildren();
-    } else if (isBotGroup && state.readOpened) {
+      if (pending && !state.actionBusy) {
+        const again = el("button", "primary", "Review again");
+        again.type = "button";
+        again.dataset.action = "group-again";
+        again.addEventListener("click", reviewGroupAgain);
+        const acts = el("div", "read-actions");
+        acts.append(again);
+        embedSlot.append(acts);
+      }
+    } else if (isBotGroup && state.readOpened && !tooLargeDiff) {
       syncEmbed(embedSlot, null, false);
       const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
       const acts = el("div", "group-actions");
@@ -2458,6 +2549,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (title)
       card.append(el("h1", "title", title));
     const meta = el("div", "meta");
+    let note = "";
     if (t?.kind === "signoff") {
       field(meta, "Task", str(d.workflow_name) ? str(d.title) : "");
       field(meta, "Step", str(d.step_title));
@@ -2502,10 +2594,10 @@ WHERE t.id = '$ID' LIMIT 1`;
         if (str(d.reason))
           field(meta, "Why", str(d.reason));
         const members = parseGroupMembers(d);
-        if (members.length > 1) {
-          field(meta, "Bots", `${members.length}: ${members.map((m) => m.botName).join(", ")}`);
-        } else {
-          field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
+        field(meta, "Bot", str(d.bot_name) || str(d.bot_slug) || str(args.botSlug) || str(args.botId));
+        const others = members.filter((m) => m.proposalId !== t?.id);
+        if (others.length) {
+          note = `The same change waits for ${others.length} more ${others.length === 1 ? "bot" : "bots"} (${others.map((m) => m.botName).join(", ")}). ` + `This card decides ${str(d.bot_name) || str(d.bot_slug) || "this bot"} only: open it in Intelligence to decide them together.`;
         }
       } else if (op.startsWith("bot_")) {
         field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
@@ -2517,6 +2609,11 @@ WHERE t.id = '$ID' LIMIT 1`;
       field(meta, t.kind === "ask" || t.kind === "signoff" ? "Run" : t.kind === "schedule" ? "Schedule" : t.kind === "agent_token" ? "Request" : "Proposal", t.id.slice(0, 8));
     if (meta.childElementCount)
       card.append(meta);
+    if (note && isPendingTarget()) {
+      const p = el("p", "note", note);
+      p.dataset.oneBot = "";
+      card.append(p);
+    }
     const s = state.status ?? {};
     if (t && isPendingTarget()) {
       const adviceEl = buildAdviceEl(t, d, s);

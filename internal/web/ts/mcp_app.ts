@@ -30,6 +30,8 @@
 // card its own tool's prefixed name in hostContext.toolInfo, and the card calls <prefix>query.
 // All text it shows is set with textContent, never parsed as HTML.
 
+import { botSummaries, botWords, lineDiff, longChange, NO_REASON, TOO_LARGE_DIFF } from "./lib/botchange";
+
 const APP_PROTOCOL = "2026-01-26";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const FINISHED_RUN = new Set(["succeeded", "failed", "canceled"]);
@@ -1217,47 +1219,6 @@ function pretty(v: Json | undefined): string {
   return JSON.stringify(v, null, 2);
 }
 
-// lineDiff is a small LCS line diff with two lines of context, for workflow updates.
-function lineDiff(before: string, after: string): string {
-  const a = before.split("\n");
-  const b = after.split("\n");
-  if (a.length * b.length > 400_000) return "(too large to diff here: open it in Intelligence)";
-  const n = a.length;
-  const m = b.length;
-  // lcs[i*(m+1)+j] is the longest common run of a[i:] and b[j:].
-  const lcs = new Int32Array((n + 1) * (m + 1));
-  const at = (i: number, j: number): number => lcs[i * (m + 1) + j] ?? 0;
-  const line = (xs: string[], k: number): string => xs[k] ?? "";
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      lcs[i * (m + 1) + j] = line(a, i) === line(b, j) ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
-    }
-  }
-  const ops: Array<[" " | "-" | "+", string]> = [];
-  let i = 0;
-  let j = 0;
-  while (i < n || j < m) {
-    if (i < n && j < m && line(a, i) === line(b, j)) {
-      ops.push([" ", line(a, i++)]);
-      j++;
-    } else if (i < n && (j === m || at(i + 1, j) >= at(i, j + 1))) ops.push(["-", line(a, i++)]);
-    else ops.push(["+", line(b, j++)]);
-  }
-  const keep = ops.map((op, k) => ops.slice(Math.max(0, k - 2), k + 3).some(([c]) => c !== " "));
-  const out: string[] = [];
-  let skipped = false;
-  ops.forEach(([c, line], k) => {
-    if (keep[k]) {
-      out.push(c + " " + line);
-      skipped = false;
-    } else if (!skipped) {
-      out.push("  …");
-      skipped = true;
-    }
-  });
-  return ops.some(([c]) => c !== " ") ? out.join("\n") : "(no change to the definition)";
-}
-
 function footText(): string {
   const checked = state.checkedAt ? "Checked " + state.checkedAt.toLocaleTimeString() + (state.polling ? " · updating live" : "") + ". " : "";
   if (state.target?.kind === "ask") {
@@ -1520,12 +1481,48 @@ function renderBotEffectsEl(effects: BotEffectItem[]): HTMLElement {
   for (const e of effects) {
     const li = el("li", "bot-effect-item");
     if (e.effect) li.append(el("div", "bot-effect-sentence", e.effect));
-    const vals = el("div", "bot-effect-values");
-    vals.append(document.createTextNode(e.label + ": "), el("code", "", e.old), document.createTextNode(" → "), el("code", "", e.new));
+    const vals = el("div", "bot-effect-values", e.label + ": ");
+    const long = longChange(e);
+    if (long) vals.append(document.createTextNode(long.size));
+    else vals.append(el("code", "", e.old), document.createTextNode(" → "), el("code", "", e.new));
     li.append(vals);
+    if (long?.diff) {
+      const pre = el("pre", "whole-text", long.diff);
+      pre.dataset.effectDiff = "";
+      pre.tabIndex = 0;
+      li.append(pre);
+    }
     ul.append(li);
   }
   return ul;
+}
+
+// groupWhys is why each bot of the group is changed, or null when the whole group has one reason.
+function groupWhys(members: BotGroupMemberItem[]): Array<[string, string]> | null {
+  const reasons = botWords(members, (m) => m.reason);
+  return reasons.length > 1 ? reasons.map((r) => [r.bots, r.text || NO_REASON]) : null;
+}
+
+// perBot lists what is said of each bot of a group when it is not the same for all.
+function perBot(entries: Array<[string, string]>): HTMLElement {
+  const ul = el("ul", "per-bot");
+  for (const [bots, words] of entries) {
+    const li = el("li");
+    li.append(el("strong", "", bots + ": "), document.createTextNode(words));
+    ul.append(li);
+  }
+  return ul;
+}
+
+// reviewGroupAgain leaves the outcomes of a group decision for the request as it is now, when its
+// own proposal still waits: every bot of it that failed or was left out can be decided again.
+function reviewGroupAgain(): void {
+  state.groupOutcomes = null;
+  state.groupExcluded = {};
+  state.readOpened = false;
+  state.actionError = "";
+  pollStarted = Date.now();
+  void loadDetails().then(() => schedulePoll());
 }
 
 function runGroupDecision(action: "approve" | "reject", members: BotGroupMemberItem[]): void {
@@ -1642,13 +1639,16 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       }
     }
     const facts: Array<[string, string]> = [];
-    if (str(d.reason)) facts.push(["Why", str(d.reason)]);
+    const whys = groupWhys(members);
+    if (whys) facts.push(["Why", whys.map(([bots, why]) => `${bots}: ${why}`).join(" · ")]);
+    else if (str(d.reason)) facts.push(["Why", str(d.reason)]);
     if (op === "bot_update" && effects.length) {
       for (const ef of effects) {
-        facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + `${ef.old} → ${ef.new}`]);
+        facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + (longChange(ef)?.size ?? `${ef.old} → ${ef.new}`)]);
       }
       if (isGroup) facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
-      if (summary) facts.push(["Filer’s words", summary]);
+      const said = botSummaries(members).map((w) => (w.bots ? w.bots + ": " : "") + w.text).join(" · ") || summary;
+      if (said) facts.push(["Filer’s words", said]);
     } else {
       if (summary) facts.push(["What", summary]);
       const comp = str(d.host) || str(d.workflow_host);
@@ -1708,8 +1708,6 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     subject: str(d.title) || wf,
   };
 }
-
-const TOO_LARGE_DIFF = "(too large to diff here: open it in Intelligence)";
 
 function buildWholeBox(t: Target, d: Row, s: Row, facts: Array<[string, string]>): { box: HTMLElement; tooLarge: boolean } {
   const box = el("div", "whole-box");
@@ -2197,16 +2195,22 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
       const box = el("div", "whole-box");
       box.dataset.whole = "";
-      if (str(d.reason)) {
+      const whys = groupWhys(groupMembers);
+      if (whys) {
+        box.append(el("strong", "note", "Why, for each bot"), perBot(whys));
+      } else if (str(d.reason)) {
         const why = el("p", "note");
         why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
         box.append(why);
       }
+      // What cannot be read here is not approved here, whether for one bot or for a group.
+      tooLargeDiff = botEffects.some((e) => longChange(e)?.tooLarge);
       box.append(renderBotEffectsEl(botEffects));
-      const sum = str(d.summary) || str(state.args.summary);
+      const said = botSummaries(groupMembers);
+      const sum = said[0]?.text || str(d.summary) || str(state.args.summary);
       if (sum) {
         const fn = el("div", "filer-note");
-        fn.append(el("strong", "", "Filer’s words"), document.createTextNode(sum));
+        fn.append(el("strong", "", "Filer’s words"), said[0]?.bots ? perBot(said.map((w) => [w.bots, w.text])) : document.createTextNode(sum));
         box.append(fn);
       }
       if (isBotGroup) {
@@ -2220,7 +2224,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.checked = ticked;
-          cb.disabled = state.actionBusy || outcome !== undefined;
+          cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
           cb.addEventListener("change", () => {
             if (cb.checked) delete state.groupExcluded[m.proposalId];
             else state.groupExcluded[m.proposalId] = true;
@@ -2331,7 +2335,16 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   if (state.groupOutcomes) {
     syncEmbed(embedSlot, null, false);
     embedSlot.replaceChildren();
-  } else if (isBotGroup && state.readOpened) {
+    if (pending && !state.actionBusy) {
+      const again = el("button", "primary", "Review again");
+      again.type = "button";
+      again.dataset.action = "group-again";
+      again.addEventListener("click", reviewGroupAgain);
+      const acts = el("div", "read-actions");
+      acts.append(again);
+      embedSlot.append(acts);
+    }
+  } else if (isBotGroup && state.readOpened && !tooLargeDiff) {
     syncEmbed(embedSlot, null, false);
     const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
     const acts = el("div", "group-actions");
@@ -2458,6 +2471,7 @@ function render(): void {
   if (title) card.append(el("h1", "title", title));
 
   const meta = el("div", "meta");
+  let note = "";
   if (t?.kind === "signoff") {
     field(meta, "Task", str(d.workflow_name) ? str(d.title) : "");
     field(meta, "Step", str(d.step_title));
@@ -2501,10 +2515,11 @@ function render(): void {
       field(meta, "Asked by", whoText);
       if (str(d.reason)) field(meta, "Why", str(d.reason));
       const members = parseGroupMembers(d);
-      if (members.length > 1) {
-        field(meta, "Bots", `${members.length}: ${members.map((m) => m.botName).join(", ")}`);
-      } else {
-        field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
+      field(meta, "Bot", str(d.bot_name) || str(d.bot_slug) || str(args.botSlug) || str(args.botId));
+      const others = members.filter((m) => m.proposalId !== t?.id);
+      if (others.length) {
+        note = `The same change waits for ${others.length} more ${others.length === 1 ? "bot" : "bots"} (${others.map((m) => m.botName).join(", ")}). ` +
+          `This card decides ${str(d.bot_name) || str(d.bot_slug) || "this bot"} only: open it in Intelligence to decide them together.`;
       }
     } else if (op.startsWith("bot_")) {
       field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
@@ -2514,6 +2529,11 @@ function render(): void {
   }
   if (t) field(meta, t.kind === "ask" || t.kind === "signoff" ? "Run" : t.kind === "schedule" ? "Schedule" : t.kind === "agent_token" ? "Request" : "Proposal", t.id.slice(0, 8));
   if (meta.childElementCount) card.append(meta);
+  if (note && isPendingTarget()) {
+    const p = el("p", "note", note);
+    p.dataset.oneBot = "";
+    card.append(p);
+  }
 
   const s = state.status ?? {};
   if (t && isPendingTarget()) {

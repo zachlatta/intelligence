@@ -459,7 +459,6 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 		var (
 			inputText, botSlug, botName                 string
 			askerKind, askerName, askerHost             string
-			askerVerified                               bool
 			beforeJSON, proposedJSON, slotsJSON, effRaw []byte
 		)
 		qErr := v.pool.QueryRow(r.Context(), `SELECT p.operation, p.effective_status, coalesce(p.started_run_id::text, ''),
@@ -467,7 +466,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				coalesce(nullif(p.bot_name, ''), p.proposed_state->>'name', p.before_state->>'name', w.name, ''),
 				p.bot_slug, p.bot_name,
 				p.before_state, p.proposed_state, p.secret_slots, p.revision,
-				p.reason, pa.asker_kind, pa.asker_name, pa.asker_verified, pa.asker_host,
+				p.reason, pa.asker_kind, pa.asker_name, pa.asker_host,
 				CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END
 			FROM workflow_proposal_status p
 			LEFT JOIN workflow_proposals wp ON wp.id = p.id
@@ -477,7 +476,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			Scan(&data.Operation, &data.Status, &data.StartedRunID,
 				&data.Summary, &inputText, &data.Host, &data.Repo,
 				&data.WorkflowName, &botSlug, &botName, &beforeJSON, &proposedJSON, &slotsJSON, &data.Revision,
-				&data.Reason, &askerKind, &askerName, &askerVerified, &askerHost, &effRaw)
+				&data.Reason, &askerKind, &askerName, &askerHost, &effRaw)
 		switch {
 		case errors.Is(qErr, pgx.ErrNoRows):
 			data.State = "not-found"
@@ -506,9 +505,11 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 					data.AskerLine += " · " + askerHost
 				}
 			}
-			_ = askerVerified
 			if len(effRaw) > 0 && string(effRaw) != "[]" {
-				_ = json.Unmarshal(effRaw, &data.BotEffects)
+				if err := json.Unmarshal(effRaw, &data.BotEffects); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
 			}
 			data.State = "ready"
 			data.OperationLabel = embedOperationLabel(data.Operation)

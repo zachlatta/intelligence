@@ -314,6 +314,8 @@ The hierarchy is hosts > workspaces > agents:
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
   attention; its `waiting_goal*` columns: the goal that waits for the owner's answer, also while
   another runs), `needs_you` (one row for each thing that waits on the owner: Needs you, below),
+  `bot_update_proposal_groups` (each pending change to a bot, with who asks, what changes in plain
+  words and the group of equal changes it is in: Needs you, below),
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
   whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
@@ -2562,20 +2564,37 @@ The response is `201 {"id", "approvalURL"}`. `POST /api/workflow-proposals/{id}/
 `{"reason":"Why this is no longer needed"}` and the same host's bearer key withdraws a pending
 proposal. The reason is required and remains visible on its review page. Optional `proposedBy`
 (Paseo agent id or label) and `runId` record agent/run context alongside the authenticated host.
+Optional `reason` (up to 500 bytes, `workflow_proposals.reason`) says which request of the owner's
+the proposal belongs to; every review card shows it as **Why**. `intelligence bot propose` takes
+them as `--proposed-by`, `--run` (`INTELLIGENCE_RUN_ID` when it is set) and `--reason`, and says how to add
+them when it knows neither who asks nor why.
+
+Who asked is what the server can check (`proposal_asker`, a SQL function): the bot, the workflow run
+or the titled agent session of the agent that filed (`X-Paseo-Agent-Id`, which the CLI sends, on the
+host whose key filed it). `runId` and `proposedBy` are only the filer's word, since any agent can write any run's
+id: without such an agent, the run or name they give is shown as **claimed**, on the run's own
+host too, and with neither the card says that the asker did not say who it is, with the host and time.
 A run of the account named by `runId` that answered in an email thread gives the approved run that
 thread to reply in when it lands (Request and answer tracking, below).
 Optional `replacesId` atomically withdraws that host's earlier pending, unexpired proposal with
 the reason `Replaced: <new summary>` when the new proposal is created. If the earlier proposal
 has been decided, the entire replacement is refused. Browser-only JSON writes are
 `POST /api/workflow-proposals/{id}/approve`, `/reject` and `/undo`, each with `{}`.
-`POST /api/workflow-proposals/approve-batch` with `{"ids": [...]}` (1 to 10 different proposal
-IDs; anything else is 400) approves several at once, also from the browser only: each in its own
+`POST /api/workflow-proposals/approve-batch` with `{"ids": [...], "revisions": {"<id>": 1}}` (1 to
+10 different proposal IDs, or up to 100 when all of them are `bot_update`; anything else is 400)
+approves several at once, also from the browser only. The higher limit is for one card that says one
+change once and lists every bot it is for, so all that it approves was read; other proposals each
+say something of their own. `revisions` (optional) is the revision that was reviewed: a proposal
+changed since is a `conflict`. Each is approved in its own
 transaction as the single approve does, upstream proposals before the ones in the batch that
 depend on them, so one refusal leaves the rest. A proposal that declares secret slots is not
 approved there (its slots are filled on its own approval). It answers `200 {"results": [{"id",
 "status", "message"}]}`, one per ID in the order tried, where `status` is `approved`, `conflict`
 (no longer pending: already decided, expired or stale; or its run names a burst devbox, whose
 warning is read on its own page), `not_found`, `needs_individual` or `error`.
+`POST /api/workflow-proposals/reject-batch` turns several down the same way, with the same limits and
+an optional `reason` ("Not now" when empty); its `status` is `rejected`, `conflict`, `not_found` or
+`error`. Neither takes an agent token: an agent decides one proposal at a time.
 No read endpoints are needed: `workflow_proposals` contains the proposer, snapshots, decision,
 expiry and undo record; `workflow_proposal_status` adds `effective_status`, which shows expiry
 and drift immediately. Both are account-isolated and readable through `/api/sql`.
@@ -6262,7 +6281,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | --- | --- | --- |
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
   | `decision` | the decision open in a bot's main chat (`owner_main`), a goal's too, which then has no row of its own; "2 more wait" counts those behind it (`more_waiting`) | **Answer**: the main chat, the box answering that post; or **Dismiss** |
-  | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it; else **Open** |
+  | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it, and for a change to bots, always after **Read**; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
@@ -6273,7 +6292,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   which get none). Where a bot's decision is about the request, the row has the bot's words too, as the reason
   (`post_id`, `post_bot_name`, `post_title`, `post_body`), and no `decision` row stands beside it. Neither changes a button. `needs_you.action` is
   `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
-  that changes a workflow or bot, and a wider or longer permission. Their row has no Approve, only
+  that changes a workflow or makes or archives a bot, and a wider or longer permission. Their row has no Approve, only
   the way to their page. Nothing else is approved unseen either. `decide` (one tap) is only for an ask
   that the row shows whole: a run's workflow, summary and prompt, or all that a permission would allow
   and why. When its prompt or reason is longer, has formatting or a link that one line would hide, or
@@ -6282,7 +6301,10 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   the workflow, the repository and the computer, read through `/api/sql`, and the second is **Start
   this run** (or **Approve**) or **Not now**. The asker goes by its name: a bot also when only its
   words name it (`asking_bot`: `bot/<slug> turn <id>`, `bot:<slug>`), an agent by its title, and one with
-  neither is "An agent". A run's ask starts with its question or reason, without the "Blocked by"
+  neither is "An agent" (on a change to bots, "Unknown asker"). `needs_you.asker_kind` says how the
+  server knows it: `bot`, `run` or `agent` (`asker_verified`), `claimed` (`asker_claimed`: the run or
+  name the filer gives, which the row marks "claimed") or `unknown`; `asker_run_id` and `asker_host`
+  are the run and the host it filed from. A run's ask starts with its question or reason, without the "Blocked by"
   line's own words. A run that waits for another run or a model says so without asking, so it is not
   listed; one that asks the owner about a date or another run cannot be told from any other ask.
   Approve and Not now call the same routes as those pages (`/api/workflow-proposals/{id}/approve`
@@ -6293,6 +6315,19 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   or that was opened or pressed, stays when newer ones arrive. What waits for over 7
   days (`older`) folds into one line, "6 older requests", last (after Show more, when there is more). A message that was not sent is a row too,
   with Retry; only the browser that holds it knows of it, so no other device or count does.
+- **One change to several bots is one request.** Pending `bot_update` proposals of the same asker
+  that change exactly the same settings and files to the same values are one row, one card and one
+  in every count, in Needs you, on `/workflow-proposals` and in the chat's review card
+  (`bot_update_proposal_groups`; `needs_you.group_key`, `group_count` and `group_ids`). A filer does
+  nothing for it. The card says who asks, why, and what each setting does in the server's own words
+  (`bot_setting_effects`), with the old and new value; the filer's summary is marked as the filer's
+  words. Reasons and summaries that are not the same for all are said bot by bot (`needs_you.reason`
+  is then empty). A file or long text is shown as the lines that change, once the card is opened with
+  **Read**; one too large to show there has no Approve, only its page. Each bot has a tick: **Approve**
+  and **Not now** decide exactly the ticked bots at the revisions shown, a bot left out stays open as
+  its own request, one that came in or changed after the card was opened is not decided with it, and
+  each bot succeeds, fails and is undone alone. A `legacyPrompt` change is **Owner only**, and so is a
+  group with one. In another app's chat the card's Approve is for its one bot, and it says so.
 - **Askers hear the decision** (`internal/workflow/askers.go`), so the owner need not write "Done". A
   goal's answer, a run's input and a sign-off always went to the one that asked. When the owner
   decides a proposal or a permission, or another bot or agent decides a proposal with its session or
@@ -6359,8 +6394,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
   `embedURL`s on read (never stored in Postgres). A card sent again reaches its running app only when
   what it says changed or the app's link has expired, so a panel being filled in is not reloaded. First-party `ui://intelligence/review` apps
-  forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, and undoing a
-  proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
+  forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, deciding one change for
+  the ticked bots of a group, and undoing a proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
   `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
   confirm before opening external links. Living pages open from the header's ▾ menu and
@@ -7532,8 +7567,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
   for the same manifest again, 400 for one that cannot be published (says why), 409 for another
   manifest under a published digest.
-- `POST /api/workflow-proposals/approve-batch` `{"ids": [...]}`: **Approve all** for up to 10
-  pending proposals (browser session only; per-proposal `results`; see Proposed workflow mutations).
+- `POST /api/workflow-proposals/approve-batch` and `/reject-batch` `{"ids": [...]}`: decide up to 10
+  pending proposals, or up to 100 changes to bots, at once (browser session only; per-proposal
+  `results`; see Proposed workflow mutations).
 - `GET /api/devboxes`: the account's pending burst devbox proposals, and its active burst devboxes
   and those from the last 24 hours, newest first, as JSON: `{"configured", "month_spent_usd",
   "month_budget_usd", "proposals": [...], "boxes": [...]}`, each proposal a pending

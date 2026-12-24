@@ -158,6 +158,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 .asker-banner strong { color: var(--fg); font-weight: 600; }
 .asker-badge { display: inline-flex; align-items: center; padding: .05rem .45rem; border-radius: 999px; font-size: 11px; font-weight: 600; margin-left: .35rem; background: var(--orange-bg); color: var(--orange); }
 .asker-reason { margin: .35rem 0 0; color: var(--fg); }
+.asker-reasons { margin: .15rem 0 0; padding-left: 1.1rem; color: var(--fg); }
 .filer-words { margin: .6rem 0 .85rem; padding: .55rem .8rem; border: 1px dashed var(--line-strong); border-radius: var(--radius); background: var(--bg-subtle); font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .filer-words-label { display: block; margin-bottom: .2rem; font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
 .effect-list { list-style: none; margin: .5rem 0 0; padding: 0; display: grid; gap: .6rem; }
@@ -165,6 +166,8 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 .effect-sentence { margin: 0 0 .3rem; font-size: 14px; font-weight: 600; color: var(--fg); line-height: 1.45; }
 .effect-values { margin: 0; font-size: 12.5px; color: var(--fg-2); line-height: 1.45; overflow-wrap: anywhere; }
 .effect-values code { font-size: 12px; }
+.effect-diff { margin-top: .4rem; max-height: 50vh; overflow-y: auto; background: var(--bg); }
+.effect-diff .skipped { color: var(--muted); }
 .group-member-list { list-style: none; margin: .6rem 0 0; padding: 0; display: grid; gap: .45rem; }
 .group-member-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .55rem; padding: .55rem .7rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); }
 .group-member-row label { display: flex; align-items: center; gap: .55rem; flex: 1 1 11rem; min-width: 0; margin: 0; font-weight: 600; font-size: 13.5px; cursor: pointer; }
@@ -232,15 +235,19 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}{{if .OwnerOnly}}<span class="badge">Owner only</span>{{end}}{{if not .IsGroup}}<span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span>{{end}}</div>
 <h1>{{if .IsGroup}}Change {{.GroupCount}} bots{{else}}Review {{.Target}}{{end}}</h1>
 <div class="asker-banner" data-asker-kind="{{.AskerKind}}" data-asker-verified="{{.AskerVerified}}">
-  <div><strong>Asked by:</strong> {{if eq .AskerKind "bot"}}{{.AskerName}}{{else if eq .AskerKind "run"}}Run: <a href="/workflow-runs/{{.AskerRunID}}">{{.AskerName}}</a>{{if not .AskerVerified}}<span class="asker-badge">unverified host</span>{{end}}{{else if eq .AskerKind "agent"}}{{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "claimed"}}{{.AskerClaimed}}<span class="asker-badge">claimed — not verified</span>{{with .AskerHost}} · {{.}}{{end}} · {{at .Created "minute"}}{{else}}The asker did not say who it is{{with .AskerHost}} · from <code>{{.}}</code>{{else}} · from <code>{{.Proposer}}</code>{{end}} · {{at .Created "minute"}}{{end}}</div>
-  {{if .Why}}<p class="asker-reason" data-proposal-reason><strong>Why:</strong> {{.Why}}</p>{{end}}
+  <div><strong>Asked by:</strong> {{if eq .AskerKind "bot"}}{{.AskerName}}{{else if eq .AskerKind "run"}}Run: <a href="/workflow-runs/{{.AskerRunID}}">{{.AskerName}}</a>{{else if eq .AskerKind "agent"}}{{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "claimed"}}{{if .AskerRunID}}<a href="/workflow-runs/{{.AskerRunID}}">{{.AskerClaimed}}</a>{{else}}{{.AskerClaimed}}{{end}}<span class="asker-badge">claimed — not verified</span>{{with .AskerHost}} · {{.}}{{end}} · {{at .Created "minute"}}{{else}}The asker did not say who it is{{with .AskerHost}} · from <code>{{.}}</code>{{else}} · from <code>{{.Proposer}}</code>{{end}} · {{at .Created "minute"}}{{end}}</div>
+  {{if .Whys}}<p class="asker-reason">Why, for each bot:</p>
+  <ul class="asker-reasons" data-proposal-reasons>{{range .Whys}}<li><strong>{{.Bots}}:</strong> {{or .Reason "no reason given"}}</li>{{end}}</ul>
+  {{else if .Why}}<p class="asker-reason" data-proposal-reason><strong>Why:</strong> {{.Why}}</p>{{end}}
 </div>
 {{if and (eq .Operation "bot_update") .BotEffects}}
 <ul class="effect-list" data-bot-effects>
   {{range .BotEffects}}
   <li class="effect-item" data-effect-key="{{.Key}}">
     {{if .Effect}}<p class="effect-sentence">{{.Effect}}</p>{{end}}
-    <p class="effect-values"><strong>{{.Label}}:</strong> <code>{{.Old}}</code> → <code>{{.New}}</code></p>
+    {{if .Long}}<p class="effect-values"><strong>{{.Label}}:</strong></p>
+    <div class="review-diff effect-diff" tabindex="0" role="region" aria-label="{{.Label}}: the lines that change">{{range .Lines}}<div class="review-text {{.Kind}}">{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}</div>{{end}}</div>
+    {{else}}<p class="effect-values"><strong>{{.Label}}:</strong> <code>{{.Old}}</code> → <code>{{.New}}</code></p>{{end}}
   </li>
   {{end}}
 </ul>
@@ -357,7 +364,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <h2><a href="/workflow-proposals/{{.ID}}">{{if .IsGroup}}Change {{.GroupCount}} bots{{if .BotEffects}}: {{(index .BotEffects 0).Effect}}{{end}}{{else if and (eq .Operation "bot_update") .BotEffects}}Change {{.Target}}: {{or (index .BotEffects 0).Effect (index .BotEffects 0).Label}}{{else}}{{.Headline}}{{end}}</a></h2>
 {{if .IsGroup}}<div class="group-bot-strip">{{range .GroupMembers}}<span class="group-bot-pill"><span class="bot-avatar-sm tone-{{.Tone}}" style="width:1.25rem;height:1.25rem;font-size:.7rem" aria-hidden="true">{{.Avatar}}</span>{{.BotName}}</span>{{end}}</div>{{end}}
 {{if and .Pending .AdviceVerdict (not .IsGroup)}}<p class="review-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceSpeaker}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if and .Pending .FromPrimaryBot (not .IsGroup)}}<p class="review-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{end}}
-<p class="proposal-row-meta"><span>{{if eq .AskerKind "bot"}}Asked by {{.AskerName}}{{else if eq .AskerKind "run"}}Asked by run {{.AskerName}}{{else if eq .AskerKind "agent"}}Asked by {{.AskerName}}{{else if eq .AskerKind "claimed"}}Claimed: {{.AskerClaimed}}{{else}}Unknown asker{{with .AskerHost}} ({{.}}){{end}}{{end}}</span>{{if .TokenCreated}}<span>{{.Proposer}} · MCP token created {{at .TokenCreated "minute"}}</span>{{end}}{{if .Why}}<span>Why: {{.Why}}</span>{{end}}<span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}</p>
+<p class="proposal-row-meta"><span>{{if eq .AskerKind "bot"}}Asked by {{.AskerName}}{{else if eq .AskerKind "run"}}Asked by run {{.AskerName}}{{else if eq .AskerKind "agent"}}Asked by {{.AskerName}}{{else if eq .AskerKind "claimed"}}Claimed: {{.AskerClaimed}}{{else}}Unknown asker{{with .AskerHost}} ({{.}}){{end}}{{end}}</span>{{if .TokenCreated}}<span>{{.Proposer}} · MCP token created {{at .TokenCreated "minute"}}</span>{{end}}{{range .Whys}}<span>Why ({{.Bots}}): {{or .Reason "no reason given"}}</span>{{else}}{{with .Why}}<span>Why: {{.}}</span>{{end}}{{end}}<span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}</p>
 {{if or .Dependencies .Dependents}}<p class="proposal-row-meta">{{if .Dependencies}}<span>Waits on: {{range $i, $d := .Dependencies}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}{{if .Dependents}}<span>Blocks: {{range $i, $d := .Dependents}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}</p>{{end}}
 </div></article>{{end}}</div>{{else}}<p class="empty-state">No proposals yet.</p>{{end}}</main></body></html>{{end}}
 
