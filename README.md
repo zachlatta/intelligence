@@ -75,8 +75,8 @@ One binary, with these commands:
 - `intelligence schedule ls|show|create|update|pause|resume|run|delete`: workflow schedules
   (Workflow schedules, below). `create --workflow <id or name> --name <name> --input <text>|@<file>|-`
   with `--cron '<expr>' [--tz <zone>]`, `--every <duration>` or `--at <RFC 3339>`, and optionally
-  `--host`, `--repo`, `--provider/--model/--thinking`, `--overlap`, `--catch-up`, `--max-runs`,
-  `--expires-at` or `--expires-in`. It reaches the server with the host's key: what it makes or
+  `--host`, `--repo`, `--provider/--model/--thinking`, `--overlap`, `--queue-priority`, `--catch-up`,
+  `--max-runs`, `--expires-at` or `--expires-in`. It reaches the server with the host's key: what it makes or
   changes waits for approval in a browser; pause and delete take effect at once.
 - `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
   retired per-session Docker sandboxes still name; it readies the agent's broker login
@@ -3038,7 +3038,7 @@ it, so the agent can stop it when its work is done.
 
 `POST /api/workflow-schedules` with `{"workflowId", "name", "input", "cron", "timezone"}` (or
 `"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"provider"`, `"model"`,
-`"thinking"`, `"overlap"`, `"catchUp"`, `"maxRuns"`, `"expiresAt"`, `"source"`, `"paused"`) makes
+`"thinking"`, `"overlap"`, `"queuePriority"` (`scheduled`, the default, or `normal`: The queue's order, below), `"catchUp"`, `"maxRuns"`, `"expiresAt"`, `"source"`, `"paused"`) makes
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
 names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
 `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
@@ -3958,8 +3958,8 @@ Each save is a new version (`workflow_versions.definition`); a run keeps the ver
 with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`
-   instead (below), and starts once the host has room, oldest first, unless a lighter run
-   behind it fits first.
+   instead (below), and starts once the host has room, in the queue's order (below), unless a
+   lighter run behind it fits first.
 1. **Finds its project.** Before anything runs in a worktree, an agent (the definition's project
    finder, started in the host's home directory, `~`) is told the task and the host's repositories
    (its workspaces' `project_root`s) and answers with `intelligence workflow project --run <id>
@@ -5292,11 +5292,39 @@ records why it was last admitted (it starts with `normal`, `balloon ceiling`, `l
 `started by API key "..."`; `measured light (0.30 cores p95) past default limits on CPU and load`
 comes before the memory reason of a run that started past those limits; memory reasons add the used share and free memory in brackets, also logged
 per run and included in `dequeued` event text), its events say when it was `queued` and
-`dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; immediate runs, then answered runs re-entering at the front by `resume_queued_at`, then the rest by `created_at`; a later run that fits may start before runs that need more room). The
+`dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line;
+the order is below; a later run that fits may start before runs that need more room). The
 runs list and the run page show it queued, where in line (“2nd in line for host-1”) and why, and
 the run page says when it was queued, not started; the run page's **Start now** starts it at once,
 whatever the host's load (`POST /api/workflow-runs/{id}/start`; for a queued retry the button reads
 **Start retry now** and sends the retry), and **Cancel run** cancels it.
+
+**The queue's order.** Each host's queue has six tiers, first to last, and inside a tier the run
+that has waited longest goes first (from `resume_queued_at` for an answered run back in the queue,
+else from `created_at`):
+
+1. `started_by_hand`: runs started by hand (**Start now**).
+2. `immediate`: runs of immediate priority.
+3. `approved_signoff`, `landing` or `watch`: runs whose sign-off was approved, that are landing, or
+   whose change landed.
+4. `scheduled`: runs a schedule started.
+5. `resumed`: runs that began and are back in the queue (answered, a start retry, or home from a
+   devbox).
+6. `normal`: new runs.
+
+Tiers 3 to 6 all start only with room on the host (above). `workflow_run_queue_priority` adds each
+queued run's `queue_tier` and `queue_priority_reason` to `workflow_run_queue`'s columns;
+`workflow_runs.queue_priority_reason` keeps the reason a run last started with, which its page shows.
+A schedule's `queuePriority` (`workflow_schedules.queue_priority`) is `scheduled`, or `normal` to put
+its runs in tier 6, back in line by age, for background work such as an audit.
+
+- **A run holds the queue only for its own tier and those after it.** A large new run that waits for
+  room never holds a scheduled or approved one.
+- **The fairness turn.** Once three scheduled runs have started on a host while a run of tier 5 or 6
+  waited there, with none of those tiers starting in between, the first of those waiting is offered
+  the next turn, ahead of tier 4 (reason `fairness`). It takes it only if it fits now: one that needs
+  more room is passed over, and the scheduled runs go on. `workflow_run_queue` shows the order without
+  the turn.
 
 **Re-placing a long wait.** A run that may have been meant for its host, but is not known to be
 (`host_named` NULL, or one a devbox sent home), queued there for longer than
