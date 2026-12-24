@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -620,4 +621,39 @@ func TestOnlyTheOwnerMovesARunByHandAcrossFolders(t *testing.T) {
 		}
 	}
 	f.in(t, run, "host-1", linuxApp)
+}
+
+// A schedule that existed before overflow is pinned to its workflow's host by the upgrade: its runs
+// wait there. Clearing the host on its page sets it free, as one made later without a host is.
+func TestAPinnedScheduleStaysUntilItsHostIsCleared(t *testing.T) {
+	t.Parallel()
+	f := newCrossFleet(t)
+	f.loads(t, 97, 97, 97)
+	code, status, id := createSchedule(t, f.h, sameOriginFetch, `{"workflowId":"`+f.wf+`","name":"Watering check","input":"Check it.","cron":"0 2 * * *","overlap":"allow"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create schedule = %d %s", code, status)
+	}
+	pin, err := os.ReadFile("../db/migrations/20261224T0502_pin_existing_schedules_host.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerExec(t, f.d, string(pin))
+	pinned := runScheduleNowAPI(t, f.h, id)
+	f.clock.Add(workflow.DefaultLimits().ReplaceAfter + time.Minute)
+	f.loads(t, 97, 5, 97)
+	f.in(t, pinned, "host-1", linuxApp)
+	f.queued(t, pinned, true)
+
+	page := get(t, f.h, "/schedules/"+id, nil).Body.String()
+	if !strings.Contains(page, `<option value="host-1" selected>`) {
+		t.Error("the schedule's page does not show the host it is pinned to")
+	}
+	if rec := call(t, f.h, http.MethodPut, "/api/workflow-schedules/"+id, `{"host":""}`, sameOriginFetch); rec.Code/100 != 2 {
+		t.Fatalf("clear the host = %d %s", rec.Code, rec.Body)
+	}
+	f.loads(t, 97, 97, 97)
+	free := runScheduleNowAPI(t, f.h, id)
+	f.loads(t, 97, 5, 97)
+	f.in(t, free, "host-2", macApp)
+	f.in(t, pinned, "host-1", linuxApp)
 }

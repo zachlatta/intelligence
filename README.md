@@ -3018,6 +3018,11 @@ it, so the agent can stop it when its work is done.
   default; names, ranges, steps and `@daily`-style macros; a slot in a spring-forward gap runs an
   hour later, as 02:30 becomes 03:30, and a slot in a fall-back hour runs once), `every` (at least a minute, counted from
   the schedule's creation), or `at` (once).
+- **Host.** A schedule with a `host` keeps its runs there, however full it is. With none, they start
+  on the workflow's host, or on another with room when it is full (Overflow, below), and never on a
+  laptop by themselves. Schedules made before runs could overflow were pinned to their workflow's
+  host, by name, since many look after that computer; clear the host on `/schedules` to set one
+  free. A pinned schedule stays where it is when its workflow's host changes.
 - **Overlap.** When a slot comes while the schedule's last run is still live: `skip` (default) the
   slot, `queue` a run that waits for it (a run dependency), or `allow` a second run.
 - **Catch-up.** After the server was down, the newest missed slot still runs when it is at most
@@ -3782,11 +3787,13 @@ token or a standing input scoped to a checkout's path covers that path only: it 
 run into another host's folder.
 
 **Overflow.** When nobody named a host (`host_named` false: a task, proposal, bot's run, follow-up or
-schedule that left it out, or `auto`), a run queued because its host has no room moves at the next
+new schedule that left it out, or `auto`), a run queued because its host has no room moves at the next
 pass of the queue (at most 15 seconds) to the first eligible host, as for host auto below, that has
 room by its own admission check, its reserves included. It keeps its place by age. Only a run that
 has done no work moves: not one that has started, was answered back into the queue, or came home from
-a devbox. A schedule's run overflows to permanent hosts only, never to a devbox. A run made by a
+a devbox. A schedule's run overflows to permanent hosts only, never to a devbox, and only when its
+schedule names no host: schedules older than this rule were each given their workflow's host by
+name, so their runs stay there (Workflow schedules, above). A run made by a
 server version before this rule has `host_named` NULL and waits first (Re-placing a long wait, below).
 
 **Nothing goes to a laptop by itself.** A host that comes and goes (`hosts.intermittent`) would drop
