@@ -66,12 +66,19 @@ func AnswerAfterReplies(f BotContainerFinish, recorded map[int64]bool) string {
 	return f.Answer
 }
 
+// ReplySentBack begins what `intelligence bot reply` answers when it sent a reply back as too long, and
+// SentBackID stands for that reply among the ids a transcript shows: it was not posted, so it has none.
+const (
+	ReplySentBack       = "Not posted yet: the owner would see"
+	SentBackID    int64 = 0
+)
+
 // shownID is the line of a reply's id in what `intelligence bot reply` prints, which bots shorten.
 var shownID = regexp.MustCompile(`"id":\s*(\d+)`)
 
 // shownReplyIDs are the ids of bot replies that a transcript's tool_call shows: of each reply of turnID
-// it printed whole, and, when its command has `intelligence bot reply`, each `"id": N`. Whether the
-// command failed says nothing: another command in it may have.
+// it printed whole, and, when its command has `intelligence bot reply`, each `"id": N`, and SentBackID
+// when it says that one was sent back. Whether the command failed says nothing: another command in it may have.
 func shownReplyIDs(item []byte, turnID string) []int64 {
 	var it struct {
 		Detail struct {
@@ -89,9 +96,12 @@ func shownReplyIDs(item []byte, turnID string) []int64 {
 	ids := wholeReplyIDs(output, turnID)
 	if strings.Contains(cmp.Or(it.Detail.Command, it.Input.Command), "intelligence bot reply") {
 		for _, m := range shownID.FindAllStringSubmatch(output, -1) {
-			if id, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			if id, err := strconv.ParseInt(m[1], 10, 64); err == nil && id > 0 {
 				ids = append(ids, id)
 			}
+		}
+		if strings.Contains(output, ReplySentBack) {
+			ids = append(ids, SentBackID)
 		}
 	}
 	return ids

@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // The length of a reply (README, Bots: Length of a reply). A reply to the owner whose part in view has more
 // than Store.ReplyWords words is sent back to the bot once, and kept (bot_turns.held_reply). Its second try
-// is posted whatever its length. With no second try the first is posted: as the turn ends, by a trigger
+// is posted whatever its length, and so is a final text written after it (answerAfterRepliesTx). With no second try the first is posted: as the turn ends, by a trigger
 // (bot_turn_post_held_reply), so that no way to end a turn can lose it, and after replyHeldFor by postHeld.
 
 // ReplyWords is the most words the owner is to see at once, as the shared rules say.
@@ -41,7 +43,7 @@ func (s *Store) tooLongTx(ctx context.Context, tx pgx.Tx, t Turn, text string, n
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET held_reply = $2, reply_held_at = $3 WHERE id = $1`, t.ID, text, now); err != nil {
 		return nil, err
 	}
-	return &Error{Status: 422, Msg: fmt.Sprintf("Not posted yet: the owner would see %d words at once, and at most %d fit. Send it again now with `intelligence bot reply`: "+
+	return &Error{Status: 422, Msg: fmt.Sprintf(hostclient.ReplySentBack+" %d words at once, and at most %d fit. Send it again now with `intelligence bot reply`: "+
 		"the answer in one to three sentences, with any mistake of yours, who can wrongly get in or is locked out, what is unsafe or broken, and your question; then a line with only `Details`; then the rest. "+
 		"If it is a draft to approve or a list they asked for, send it again as it is. The next one is posted whatever its length. If you send none, this one is posted", n, s.ReplyWords)}, nil
 }
