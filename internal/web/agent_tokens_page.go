@@ -376,7 +376,7 @@ func (t agentTokenView) UsesHidden() int { return t.UseTotal - len(t.Uses) }
 func (t agentTokenView) Unasked() []agentTokenPower {
 	var out []string
 	for _, a := range workflow.AgentTokenActions {
-		never := t.Asked.Session && (a == workflow.AgentTokenCreate || a == workflow.AgentTokenBotEdit || a == workflow.AgentTokenBotDelete)
+		never := t.Asked.Session && neverForSessions(a)
 		if !never && !t.Asked.Has(a) {
 			out = append(out, a)
 		}

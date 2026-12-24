@@ -65,7 +65,7 @@ type Engine struct {
 	// is signoff.ContentClassifier.
 	SignoffClassifier signoff.Classifier
 	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
-	// (bot_create, bot_update, bot_delete). Implemented by *bot.Store and wired by the web server.
+	// (bot_create, bot_update, bot_delete, bot_unarchive). Implemented by *bot.Store and wired by the web server.
 	BotProposals BotProposalHandler
 }
 

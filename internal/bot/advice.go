@@ -86,7 +86,7 @@ func resolveAdviceTarget(ctx context.Context, tx pgx.Tx, account int64, primaryB
 		if askerBotID == primaryBotID {
 			return "", false, forbidden("the primary bot cannot advise on its own request")
 		}
-		aboutSelf := (propOp == "bot_update" || propOp == "bot_delete") && targetBotID == primaryBotID
+		aboutSelf := (propOp == "bot_update" || propOp == "bot_delete" || propOp == "bot_unarchive") && targetBotID == primaryBotID
 		return "proposal", aboutSelf, nil
 	case errors.Is(err, pgx.ErrNoRows):
 		var tokStatus string

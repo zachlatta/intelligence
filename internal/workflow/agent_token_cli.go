@@ -26,7 +26,7 @@ time he allows (README, Agent approval tokens).
 
   request --scope all|repo|workflow|workflows|run [--repo <path>|.|origin|<host/owner/name>]
           [--workflow <id>[,<id>...]]... [--run <id>]
-          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,bot_edit,bot_delete
+          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,bot_edit,bot_delete,bot_unarchive
           [--launch-repo <repo>]...
           [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The
@@ -38,7 +38,9 @@ time he allows (README, Agent approval tokens).
                                 repositories. create makes new workflows and non-primary bots.
                                 bot_edit edits any bot (model/model group, runtime, primary, PDW
                                 capabilities, files, routines) and requires --scope all.
-                                bot_delete archives/deletes bots and requires --scope all. All asked
+                                bot_delete archives/deletes bots and requires --scope all.
+                                bot_unarchive brings archived bots back, which bot_delete does not
+                                allow, and requires --scope all. All asked
                                 actions start checked in Zach's review; he may uncheck any. --repo names
                                 exactly one repository: . is this checkout's path (what a V1 run's selected checkout matches), origin its remote
                                 as host/owner/name (what a V2 run's repository URL matches); a bare

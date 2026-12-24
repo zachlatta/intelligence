@@ -15,6 +15,7 @@ const (
 	ActionBotCreate        = "bot_create"
 	ActionBotUpdate        = "bot_update"
 	ActionBotDelete        = "bot_delete"
+	ActionBotUnarchive     = "bot_unarchive"
 	ActionBotFilePut       = "bot_file_put"
 	ActionBotFileDelete    = "bot_file_delete"
 	ActionBotRoutineCreate = "bot_routine_create"
@@ -39,12 +40,14 @@ const (
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
 // a bot takes create; editing a bot, its files or routines (including the primary bot)
-// takes bot_edit; archiving a bot takes bot_delete; talking to it and running its routines takes
+// takes bot_edit; archiving a bot takes bot_delete and
+// bringing one back bot_unarchive, neither of which gives the other; talking to it and running its routines takes
 // launch or input.
 var TokenGrants = map[string][]string{
 	ActionBotCreate:          {"create"},
 	ActionBotUpdate:          {"bot_edit"},
 	ActionBotDelete:          {"bot_delete"},
+	ActionBotUnarchive:       {"bot_unarchive"},
 	ActionBotFilePut:         {"create", "bot_edit"},
 	ActionBotFileDelete:      {"create", "bot_edit"},
 	ActionBotRoutineCreate:   {"create", "bot_edit"},
@@ -144,6 +147,10 @@ func (s *Store) RecordTokenRefusal(ctx context.Context, account int64, actor Act
 	var botRef any
 	if b, lerr := s.Get(ctx, account, ref); lerr == nil {
 		botRef = b.ID
+	} else if uuidRe.MatchString(ref) { // an archived one
+		if b, lerr := loadBotAny(ctx, s.DB, account, ref); lerr == nil {
+			botRef = b.ID
+		}
 	}
 	why := err.Error()
 	if len(why) > 500 {

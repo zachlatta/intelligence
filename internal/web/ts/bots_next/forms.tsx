@@ -4,6 +4,7 @@
 import { cloneElement, useEffect, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
+import { Unarchive } from "./archive";
 import { botPatch, botSpec, slugify, type BotFormValues } from "../bots/logic";
 import { cx, Dialog, IconButton, useApp, useEngine } from "./ui";
 import { GROUPS_QUERY, HOSTS_QUERY, MODELS_QUERY, refresh, settingsQuery, useQuery } from "./workspace_data";
@@ -197,10 +198,12 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
     if (await put(botPatch(formValues(e.currentTarget), browserTz()), "Saved.")) await refresh();
   };
   const archive = async (): Promise<void> => {
-    if (!confirm(`Archive ${bot.name}? Its history stays readable.`)) return;
-    if (await engine.attempt(() => fetchJSON("DELETE", base, undefined, { redirectOnUnauthorized: true }), `${bot.name} is archived.`)) engine.router.go({}, "replace");
+    if (!confirm(`Archive ${bot.name}? Its history stays readable, and you can bring it back.`)) return;
+    await engine.archive(bot);
   };
   return (
+    <>
+    {bot.archived && <Unarchive bot={bot} />}
     <form onSubmit={(e) => void save(e)} className="flex flex-col gap-4" aria-label="Bot settings">
       <div className={FIELDS}>
         <Field label="Name"><input name="name" required defaultValue={now.name} /></Field>
@@ -222,5 +225,6 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
         {!bot.archived && <button className="btn ghost" type="button" onClick={() => void archive()}>Archive</button>}
       </div>
     </form>
+    </>
   );
 }

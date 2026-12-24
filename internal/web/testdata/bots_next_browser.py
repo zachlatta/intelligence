@@ -4097,6 +4097,120 @@ def card_of(app):
     return app.chat.locator("[data-outliner-card]")
 
 
+def archived(browser):
+    """An archived bot comes back with one tap: from Undo, its banner and its settings, on a phone and a desktop."""
+    screens = {"phone": {"viewport": {"width": 412, "height": 915}, "is_mobile": True, "has_touch": True}, "desktop": {}}
+    for name, screen in screens.items():
+        slug, bot = "scout", sql("SELECT id::text FROM bots WHERE slug = 'scout' AND deleted_at IS NULL")[0][0]
+        thread = sql(f"SELECT id::text FROM bot_threads WHERE bot_id = '{bot}' AND is_default")[0][0]
+        app = App(browser, f"{ROOT}/{slug}#settings", **screen)
+        app.page.on("dialog", lambda d: d.accept())
+        other = App(browser, f"{ROOT}/{slug}")  # another device, on the same chat
+        press = lambda el: el.tap() if name == "phone" else el.click()
+        toast, banner = app.page.locator("[data-toast]"), app.chat.locator("[data-unarchive]")
+        button = banner.get_by_role("button", name="Unarchive")
+        state = lambda: sql(f"SELECT slug, status, deleted_at IS NOT NULL FROM bots WHERE id = '{bot}'")[0]
+        routines = lambda: sql(f"SELECT name, status, next_at > now() FROM bot_routines WHERE bot_id = '{bot}' ORDER BY name")
+        if name == "phone":
+            api("POST", f"/api/bots/{slug}/routines", {"name": "Active", "instructions": "Look.", "every": "1h"})
+            api("POST", f"/api/bots/{slug}/routines", {"name": "Paused", "instructions": "Look.", "every": "1h", "status": "paused"})
+        was = routines()
+        check([r[:2] for r in was] == [["Active", "active"], ["Paused", "paused"]], f"routines {was}")
+
+        # archived: Undo is there, and has the keyboard; the other device says so where it is
+        archive = app.page.locator("[data-workspace]").get_by_role("button", name="Archive")
+        archive.scroll_into_view_if_needed()
+        press(archive)
+        undo = toast.get_by_role("button", name="Undo")
+        expect(undo).to_be_visible()
+        expect(undo).to_be_focused()
+        check(undo.evaluate("el => document.getElementById(el.getAttribute('aria-describedby')).textContent") == "Scout is archived.", "Undo says of what")
+        box = undo.bounding_box()
+        check(name != "phone" or box["height"] >= 43.5, f"Undo is {box}")
+        expect(other.chat).to_contain_text("This bot is archived")
+        expect(other.box).to_have_count(0)
+        shoot(app, f"undo-{name}")
+        check(state()[2] is True and all(r[1] == "ended" for r in routines()), f"archived {state()} {routines()}")
+        if name == "phone":
+            undo.dispatch_event("click")  # two taps in a row: the second does no harm
+            toast.wait_for()
+        else:
+            app.page.keyboard.press("Enter")
+        expect(toast).to_have_text("Scout is back.")
+        expect(app.roster(slug).locator(f"a[href='{ROOT}/{slug}']")).to_be_visible()
+        expect(other.box).to_be_visible()
+        check(other.page.url.endswith(f"/{slug}"), f"the other device is at {other.page.url}")
+        check(state() == ["scout", "active", False] and routines() == was, f"back {state()} {routines()}")
+
+        # from the banner, which says that its goal must be given again; then a message is answered
+        api("POST", f"/api/bots/{slug}/goals", {"objective": "Watch the ferry"})
+        api("DELETE", f"/api/bots/{bot}")
+        app.page.goto(f"{base}{ROOT}/{bot}")
+        app.page.evaluate("window.samePage = true")
+        expect(app.chat.locator("[data-archived-note]")).to_have_text("Its goals must be given again.")
+        expect(button).to_be_visible()
+        check(name != "phone" or button.bounding_box()["height"] >= 43.5, "the button is small")
+        shoot(app, f"banner-{name}")
+        button.dblclick() if name == "desktop" else press(button)
+        expect(app.box).to_be_visible()
+        expect(banner).to_have_count(0)
+        expect(toast).to_have_text("Scout is back. Its goals must be given again.")
+        check(int(sql(f"SELECT count(*) FROM bot_turns WHERE bot_id = '{bot}' AND status IN ('queued', 'starting', 'running')")[0][0]) == 0, "an old message woke it")
+        app.box.fill(f"Are you back on the {name}?")
+        press(app.chat.get_by_role("button", name="Send"))
+        expect(app.row(f"Are you back on the {name}?").first).to_have_attribute("data-kind", "message")
+        turn = control("start", thread=thread)
+        control("reply", turn=turn, text=f"Yes, back on the {name}.")
+        control("finish", turn=turn, status="succeeded")
+        expect(app.row(f"Yes, back on the {name}.")).to_be_visible()
+
+        # another bot has its short name now: nothing changes, and another name works
+        api("DELETE", f"/api/bots/{bot}")
+        taker = api("POST", "/api/bots", {"slug": slug, "name": "New Scout", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"})
+        expect(button).to_be_visible()
+        check(app.page.url.endswith(bot), f"the archived bot is at {app.page.url}")
+        press(button)
+        form = banner.get_by_role("form", name="Bring it back under another short name")
+        expect(form.get_by_role("alert")).to_contain_text("“New Scout” has the short name scout now, so nothing was changed.")
+        expect(form.get_by_label("New short name")).to_have_value("scout-2")
+        shoot(app, f"taken-{name}")
+        check(state()[2] is True, "it came back")
+        press(form.get_by_role("button", name="Unarchive"))
+        expect(app.box).to_be_visible()
+        eventually(lambda: app.page.url.endswith("/scout-2"), "its new address")
+        check(state() == ["scout-2", "active", False], f"under another name {state()}")
+        expect(app.row(f"Yes, back on the {name}.")).to_be_visible()
+
+        # its settings have the button too; then as before, for the next screen
+        api("DELETE", f"/api/bots/{taker['id']}")
+        control("sql", q=f"UPDATE bots SET slug = '{slug}' WHERE id = '{bot}'")
+        api("DELETE", f"/api/bots/{bot}")
+        app.page.goto(f"{base}{ROOT}/{bot}#settings")
+        app.page.evaluate("window.samePage = true")
+        press(app.page.locator("[data-workspace]").get_by_role("button", name="Unarchive"))
+        expect(app.page.locator("[data-workspace]").get_by_role("button", name="Archive")).to_be_visible()
+        check(state() == ["scout", "active", False] and routines()[0][:2] == ["Active", "active"], f"from its settings {state()}")
+
+        # an agent asks for it: the card says what comes back and what does not
+        api("POST", f"/api/bots/{slug}/goals", {"objective": "Watch the ferry"})
+        api("DELETE", f"/api/bots/{bot}")
+        control("propose_bot", body=json.dumps({"operation": "bot_unarchive", "botId": bot, "summary": f"Bring Scout back to watch the feeds ({name})", "proposedBy": "agent-1"}))
+        proposal = sql(f"SELECT id::text FROM workflow_proposals WHERE bot_id = '{bot}' ORDER BY created_at DESC LIMIT 1")[0][0]
+        app.page.goto(f"{base}/workflow-proposals/{proposal}")
+        card = app.page.locator("#comeback")
+        expect(card).to_contain_text("2 routines: 1 active, 1 paused")
+        expect(card).to_contain_text("Its goals must be given again.")
+        wide = app.page.evaluate("document.documentElement.scrollWidth - innerWidth")
+        check(wide <= 0, f"the card is {wide}px too wide")
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/proposal-{name}.png")
+        press(app.page.get_by_role("button", name="Approve change"))
+        eventually(lambda: state() == ["scout", "active", False], "the approved bot back")
+        check(not app.errors, f"page errors: {app.errors}")
+        app.ctx.close()
+        other.done()
+
+
 def run(parts):
     """run runs the part asked for, a function of parts, in a browser of its own."""
     with sync_playwright() as p:

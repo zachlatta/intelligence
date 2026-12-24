@@ -1,5 +1,13 @@
 [
   {
+    "id": "unarchive-a-bot",
+    "released": "2026-12-24",
+    "title": "Bring an archived bot back with one tap",
+    "summary": "In Bots (/bots), an archived bot now has an Unarchive button, at the top of its chat and in its Settings, and archiving offers Undo for a few seconds. The bot comes back as it was: its chat, files, settings and the routines that stopped with it, active or paused as before. Goals and access are not given back, and the screen says so if there were any. If another bot took its short name, you can pick a new one. Agents can ask you with intelligence bot propose unarchive.",
+    "media": "unarchive-a-bot.png",
+    "mediaAlt": "The Bots app on a local instance with throwaway data: the archived Garden Helper's chat, with a line saying that it is archived, the note that its goals must be given again, and the Unarchive button above its messages."
+  },
+  {
     "id": "outliner-proposal-cards",
     "released": "2026-12-24",
     "title": "Decide on contract proposals right in a bot's chat",

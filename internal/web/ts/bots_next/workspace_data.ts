@@ -212,6 +212,16 @@ coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model,
 (SELECT b.comms_wakes_enabled FROM bots b WHERE b.id = bot_status.id), allow_emergency_notices FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
 }
 
+/** archivedQuery says of an archived bot whether what it was is kept, and how many goals, access and routines ended with it (internal/bot comebackOf). */
+export function archivedQuery(botId: string): string {
+  return `SELECT EXISTS (SELECT 1 FROM bot_archives a WHERE a.bot_id = b.id AND a.archived_at = b.deleted_at AND a.restored_at IS NULL AND a.status IS NOT NULL),
+(SELECT count(*) FROM bot_goals g WHERE g.bot_id = b.id AND g.status = 'canceled' AND g.pause_reason = 'bot archived' AND g.updated_at >= b.deleted_at),
+(SELECT count(*) FROM agent_approval_token_status t WHERE t.bot_id = b.id AND (t.revoke_reason = 'bot archived' AND t.revoked_at = b.deleted_at AND t.expires_at > t.revoked_at
+  OR t.status = 'denied' AND t.decision_note = 'bot archived' AND t.decided_at = b.deleted_at AND t.request_expires_at > t.decided_at)),
+(SELECT count(*) FROM bot_routines r WHERE r.bot_id = b.id AND r.status = 'ended' AND r.status_reason = 'bot deleted')
+FROM bots b WHERE b.id = ${sqlLiteral(botId)}::uuid AND b.deleted_at IS NOT NULL`;
+}
+
 // What the bot forms offer.
 export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY token = 'frontier_models_model' DESC, lower(name), token`;
 export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDER BY name`;

@@ -60,13 +60,16 @@ const (
 	AgentTokenBotEdit = "bot_edit"
 	// AgentTokenBotDelete archives/deletes any bot. Requires scope all.
 	AgentTokenBotDelete = "bot_delete"
+	// AgentTokenBotUnarchive brings any archived bot back. Requires scope all; bot_delete does not
+	// give it.
+	AgentTokenBotUnarchive = "bot_unarchive"
 )
 
 // AgentTokenActions are the actions a token can carry, in display order.
 var AgentTokenActions = []string{
 	AgentTokenApprove, AgentTokenDeny, AgentTokenInput, AgentTokenLaunch, AgentTokenCreate,
 	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
-	AgentTokenProposalApprovePrivileged, AgentTokenBotEdit, AgentTokenBotDelete,
+	AgentTokenProposalApprovePrivileged, AgentTokenBotEdit, AgentTokenBotDelete, AgentTokenBotUnarchive,
 }
 
 // AgentTokenRunActions are the actions that decide on an existing run.
@@ -299,6 +302,12 @@ type agentTokenShape struct {
 	launchRepos  []string
 }
 
+// managesBots reports whether action changes bots directly: such a token needs scope all, and no
+// bot's own session has it.
+func managesBots(action string) bool {
+	return action == AgentTokenBotEdit || action == AgentTokenBotDelete || action == AgentTokenBotUnarchive
+}
+
 // normalizeAgentTokenShape checks a scope (with its value or workflow selection), actions and
 // launch repositories together for account: every selected workflow is the account's and not
 // deleted; launch needs explicit workflows (a workflow or workflows scope), and launch
@@ -326,8 +335,8 @@ func normalizeAgentTokenShape(ctx context.Context, q pgx.Tx, account int64, scop
 	if launch && out.scope != AgentTokenScopeWorkflow && out.scope != AgentTokenScopeWorkflows {
 		return out, bad("launch needs the exact workflows it may start: a workflow or workflows scope, not %s", out.scope)
 	}
-	if (slices.Contains(out.actions, AgentTokenBotEdit) || slices.Contains(out.actions, AgentTokenBotDelete)) && out.scope != AgentTokenScopeAll {
-		return out, bad("bot_edit and bot_delete need scope all, not %s", out.scope)
+	if out.scope != AgentTokenScopeAll && slices.ContainsFunc(out.actions, managesBots) {
+		return out, bad("bot_edit, bot_delete and bot_unarchive need scope all, not %s", out.scope)
 	}
 	if len(launchRepos) > 0 && !launch {
 		return out, bad("launch repositories need the launch action")

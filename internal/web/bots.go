@@ -34,6 +34,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots", a.botCaller(bot.ActionBotCreate, a.createBot))
 	mux.HandleFunc("PUT /api/bots/{id}", a.botCaller(bot.ActionBotUpdate, a.updateBot))
 	mux.HandleFunc("DELETE /api/bots/{id}", a.botCaller(bot.ActionBotDelete, a.deleteBot))
+	mux.HandleFunc("POST /api/bots/{id}/unarchive", a.botCaller(bot.ActionBotUnarchive, a.unarchiveBot))
 	mux.HandleFunc("POST /api/bots/{id}/threads", a.botCaller(bot.ActionBotThread, a.createBotThread))
 	mux.HandleFunc("POST /api/bots/{id}/messages", a.botCaller(bot.ActionBotMessage, a.postBotMessage))
 	mux.HandleFunc("PUT /api/bots/{id}/files", a.botCaller(bot.ActionBotFilePut, a.putBotFile))
@@ -71,6 +72,12 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnBound(a.botTurnFail)))
 	a.botAgentSessionRoutes(mux)
 	a.commsRoutes(mux)
+}
+
+// botUnarchiveRequest is POST /api/bots/{id}/unarchive: slug is a new short name for the bot, for when
+// a live bot has its own; empty keeps it.
+type botUnarchiveRequest struct {
+	Slug string `json:"slug,omitempty"`
 }
 
 // botThreadRequest is POST /api/bots/{id}/threads.
@@ -288,6 +295,26 @@ func (a *app) deleteBot(account int64, actor bot.Actor) http.HandlerFunc {
 			_ = a.wf.RefreshBotWaitingRuns(r.Context(), account, r.PathValue("id"))
 		}
 		botJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	}
+}
+
+// unarchiveBot: POST /api/bots/{id}/unarchive {"slug"?}: 200 bot.Unarchived. {id} is the archived bot's
+// id, or its slug when only one had it. A bot that is live already is answered as it is.
+func (a *app) unarchiveBot(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req botUnarchiveRequest
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		out, err := a.bots.Unarchive(r.Context(), account, actor, r.PathValue("id"), req.Slug)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		if a.wf != nil && !out.Already {
+			_ = a.wf.RefreshBotWaitingRuns(r.Context(), account, out.Bot.ID)
+		}
+		botJSON(w, http.StatusOK, out)
 	}
 }
 

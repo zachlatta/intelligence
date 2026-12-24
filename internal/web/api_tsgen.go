@@ -85,6 +85,8 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "BotRoutine", goType: reflect.TypeFor[bot.Routine]()},
 	{tsName: "BotThreadRequest", goType: reflect.TypeFor[botThreadRequest]()},
 	{tsName: "BotMessageRequest", goType: reflect.TypeFor[botMessageRequest]()},
+	{tsName: "BotUnarchiveRequest", goType: reflect.TypeFor[botUnarchiveRequest]()},
+	{tsName: "BotUnarchived", goType: reflect.TypeFor[bot.Unarchived]()},
 	{tsName: "BotFileRequest", goType: reflect.TypeFor[botFileRequest]()},
 	{tsName: "BotOwnerRules", goType: reflect.TypeFor[bot.OwnerRules]()},
 	{tsName: "BotOwnerRulesRequest", goType: reflect.TypeFor[botOwnerRulesRequest]()},

@@ -168,6 +168,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bots":                                         {Trail: "audit_events"},
 	"PUT /api/bots/{id}":                                     {Trail: "audit_events"},
 	"DELETE /api/bots/{id}":                                  {Trail: "audit_events"},
+	"POST /api/bots/{id}/unarchive":                          {Trail: "audit_events"},
 	"PUT /api/bots/{id}/files":                               {Trail: "bot_file_revisions"},
 	"DELETE /api/bots/{id}/files":                            {Trail: "bot_file_revisions"},
 	"POST /api/bots/{id}/routines":                           {Trail: "audit_events"},

@@ -315,6 +315,7 @@ The hierarchy is hosts > workspaces > agents:
   `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
+  `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
@@ -2721,16 +2722,17 @@ trigger. Read the current `workflows` and `workflow_versions` rows first and pre
 do not intend to change. Proposals cannot choose a default workflow; an update preserves that
 choice while its trigger remains `task`.
 
-To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`), use the same route
-(or MCP `propose_mutation`, or `intelligence bot propose create|update|delete`):
+To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`), use the
+same route (or MCP `propose_mutation`, or `intelligence bot propose create|update|delete|unarchive`):
 
 ```json
 {"operation":"bot_create","summary":"Create Scout bot","bot":{"slug":"scout","name":"Scout","modelGroup":"frontier_model","runtime":"paseo","files":{"NOTES.md":"Initial notes.\n"}}}
 {"operation":"bot_update","botSlug":"scout","baseUpdatedAt":"2024-01-02T03:04:05Z","summary":"Move Scout to container runtime and update NOTES.md","bot":{"runtime":"container","primary":true,"files":{"NOTES.md":"Updated notes.\n"},"deleteFiles":["OLD.md"]}}
 {"operation":"bot_delete","botSlug":"scout","baseUpdatedAt":"2024-01-02T03:05:00Z","summary":"Archive Scout bot"}
+{"operation":"bot_unarchive","botSlug":"scout","summary":"Bring Scout back"}
 ```
 
-`bot_update` and `bot_delete` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
+`bot_update`, `bot_delete` and `bot_unarchive` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
 role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
 repoUrl, notifyPolicy, quietHours, maxTurns, plus optional `files` upserts and `deleteFiles`).
@@ -2738,9 +2740,11 @@ Review pages and inline MCP App review cards show field-by-field diffs. Approvin
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
 previously demoted primary bot (if it is still live and no other bot has since become primary),
 undoing a `bot_update` restores previous bot fields and touched files, undoing a `bot_create`
-archives the bot, and undoing a `bot_delete` un-archives the bot and reactivates routines ended by
-the deletion (recomputing `next_at`), while bot agent sessions/tokens revoked by the deletion stay
-revoked.
+or a `bot_unarchive` archives the bot, and undoing a `bot_delete` brings the bot back as Unarchive does
+(Bots, Archive and Unarchive): it is primary again only if no other bot is now, and its goals and
+access stay ended. A `bot_unarchive` proposal names an archived bot, by its slug only when one archived
+bot had it; its card says what comes back and what does not, it goes stale once the bot changed, and
+`"bot": {"slug": "scout-2"}` brings the bot back under another slug when a live bot has its own.
 
 The response is `201 {"id", "approvalURL"}`. `POST /api/workflow-proposals/{id}/withdraw` with
 `{"reason":"Why this is no longer needed"}` and the same host's bearer key withdraws a pending
@@ -4841,7 +4845,7 @@ he allows, and only for as long as he allows (`internal/workflow/agent_tokens.go
 actions, granted like the others when the agent asks for them (the review starts with them checked,
 and approving as asked grants them; Zach unchecks any to leave it out), let a token start runs
 of the workflows he selected (`launch`), make new workflows and non-primary bots (`create`),
-edit any bot (`bot_edit`), or archive bots (`bot_delete`)
+edit any bot (`bot_edit`), archive bots (`bot_delete`), or bring archived ones back (`bot_unarchive`)
 (`internal/workflow/agent_token_grants.go`, `internal/bot/tokens.go`).
 
 **What a token covers.** These decisions on workflow runs and proposals: approving a sign-off step,
@@ -4850,6 +4854,7 @@ denying what a waiting run asked, replying to an ask, and sending a live run mor
 and non-primary bots (plus non-primary bot files and routines); with `bot_edit`,
 editing any bot's settings, model/model group, runtime, primary flag, files and
 routines (including primary bots); with `bot_delete`, archiving/deleting bots;
+with `bot_unarchive`, bringing archived bots back;
 and with `proposal-approve`, `proposal-reject`, `proposal-edit`, `proposal-withdraw`, and
 `proposal-approve-privileged`, handling the full proposal lifecycle within the token's scope
 (`all`, `repo`, `workflow`, or `workflows`, matched on the proposal's `workflow_id` and `repo`;
@@ -4860,7 +4865,7 @@ edited itself, never approves a run proposal that declares secret slots (Zach ap
 may fill them, in Intelligence), never approves proposals that create or change a workflow,
 bot, schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
-bot proposal (`bot_create`, `bot_update`, `bot_delete`) at all. It never issues secrets or approves tokens, never answers a run
+bot proposal (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`) at all. It never issues secrets or approves tokens, never answers a run
 waiting on secrets, never retries or moves a run, and never cancels another's or Zach's own runs:
 those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
 runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
@@ -4900,24 +4905,25 @@ token's selection. `workflows.created_by_agent_token_id` records the token. Crea
 are independent grants: a token with both still launches only the workflows Zach selected, so
 launching a workflow an agent created always takes a grant that names it.
 
-**Bot management (`bot_edit`, `bot_delete`).** Both require `scope=all` (asked for or approved
+**Bot management (`bot_edit`, `bot_delete`, `bot_unarchive`).** All require `scope=all` (asked for or approved
 with a narrower scope such as `repo`, `workflow`, `workflows` or `run`, they are refused, 400;
 existing workflow-scoped tokens remain strictly blocked from touching bots). With `bot_edit`, a
 token may call `PUT /api/bots/{id}` (changing model/model group, runtime, primary,
 role, status, notify policy, quiet hours), `PUT`/`DELETE /api/bots/{id}/files`, and
 `POST`/`PUT`/`DELETE /api/bots/{id}/routines` — including on primary bots
-(whereas a token with only `create` is refused, 403, on primary bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot. A bot's own
-agent session refuses `create`, `bot_edit` and `bot_delete`. Every allowed and refused bot call is
-audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`,
+(whereas a token with only `create` is refused, 403, on primary bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot; with
+`bot_unarchive`, `POST /api/bots/{id}/unarchive` to bring one back, which `bot_delete` does not give. A bot's own
+agent session refuses `create`, `bot_edit`, `bot_delete` and `bot_unarchive`. Every allowed and refused bot call is
+audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`, `bot_unarchive`,
 `bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, etc.).
 
 **A bot's own.** A bot asks from one of its turns for an agent session: a token of this kind that
 belongs to the bot, is live from Zach's approval with nothing to claim, and only the bot's own
 turns use (Bots, Agent sessions, below).
 
-**Upgrades never widen.** Tokens and requests from before `launch`, `create`, `bot_edit` and
-`bot_delete` keep exactly the scope and actions they had; approving a request as asked grants only
-the actions it asked for (and narrowing a request's scope off `all` refuses `bot_edit`/`bot_delete`).
+**Upgrades never widen.** Tokens and requests from before `launch`, `create`, `bot_edit`,
+`bot_delete` and `bot_unarchive` keep exactly the scope and actions they had; approving a request as asked grants only
+the actions it asked for (and narrowing a request's scope off `all` refuses `bot_edit`/`bot_delete`/`bot_unarchive`).
 
 **One repository means one.** A repo scope names exactly one repository, kept in one of two
 canonical forms: the absolute path of a checkout (`/srv/app`), or `host/owner/name` in lower case
@@ -4933,7 +4939,7 @@ selected its repository yet is covered by no repo scope.
 
 1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|workflows|run
    [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>[,<id>...]]... [--run <id>]
-   --actions approve,deny,input,launch,create,bot_edit,bot_delete [--launch-repo <repo>]... [--ttl 1h]
+   --actions approve,deny,input,launch,create,bot_edit,bot_delete,bot_unarchive [--launch-repo <repo>]... [--ttl 1h]
    [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key, JSON
    `{"scope", "scopeValue", "workflows", "actions", "launchRepos", "ttl", "reason"}`). The
    scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out; several
@@ -6560,6 +6566,24 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   and `discard`, which removes the container without reading it; nothing the agent left in
   `/work/bot` is synced back. Its credential was revoked when it was canceled.
 
+**Archive and Unarchive** (`bot_archives`; `internal/bot/archive.go`). Archiving a bot cancels its
+turns and goals, ends its routines (`status_reason` `bot deleted`) and its agent session, and keeps
+what it was in a row of `bot_archives`: its status, whether it was primary, and each routine it ended
+with the status it had. Unarchive brings the same bot back: its chat, files, settings, status and those
+routines, each active or paused as it was, with its next run after now; no run missed meanwhile starts
+late. It is one tap in its chat and its Settings, an Undo right after archiving, `intelligence bot
+unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all one function, `restoreBot`.
+
+- A one-time routine whose time has passed stays ended, as does any routine that ended before the archive.
+- It is primary again only if no other bot is: it never takes the title.
+- If a live bot has its slug now, nothing changes and the answer names that bot; Unarchive takes another slug.
+- Canceled turns and goals stay canceled, and its agent sessions stay revoked or denied: goals and access
+  are given again, and the screen says so when there were any.
+- A row counts while its `archived_at` is `bots.deleted_at` and `restored_at` is null. A bot with none (archived
+  before the table) comes back active and not primary, with the routines that ended with it paused.
+- Whoever may archive bots may not thereby bring them back: `bot_unarchive` is a permission of its own, and a
+  bot can only propose it.
+
 **Who may change what.**
 
 - The owner's browser session: every route below.
@@ -6569,21 +6593,21 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   routine with it); with `bot_edit`, `PUT /api/bots/{id}` (model/model group, runtime, primary,
   role, status, notify policy), `PUT`/`DELETE /api/bots/{id}/files` (including on
   primary bots) and `PUT`/`DELETE /api/bots/{id}/routines/{rid}`; with `bot_delete`,
-  `DELETE /api/bots/{id}`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
+  `DELETE /api/bots/{id}`; with `bot_unarchive`, `POST /api/bots/{id}/unarchive`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
   `.../routines/{rid}/run`, `.../routines/{rid}/test-gate`, `.../turns/{tid}/cancel` and `.../turns/{tid}/retry`. Every bot action needs a token with scope
   `all`: a token scoped to a repository, a workflow, selected workflows or a run is refused (403),
   so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary
   bot, and cannot change the files or add routines of the primary bot (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
-  `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`,
+  `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
   `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`,
   `bot_gate_test` or `bot_gate_test_command`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - Any agent (through MCP `propose_mutation` or host-key `POST /api/workflow-proposals` /
-  `intelligence bot propose create|update|delete`) can propose creating, updating (including model
-  group, runtime, primary and files) or archiving a bot (`bot_create`,
-  `bot_update`, `bot_delete`) for human review on `/workflow-proposals/{id}` or inline in an MCP App
+  `intelligence bot propose create|update|delete|unarchive`) can propose creating, updating (including model
+  group, runtime, primary and files), archiving or bringing back a bot (`bot_create`,
+  `bot_update`, `bot_delete`, `bot_unarchive`) for human review on `/workflow-proposals/{id}` or inline in an MCP App
   review card, with optimistic concurrency (`baseUpdatedAt`) and Undo.
 - A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
   bot: the server finds the bot from the turn and never takes one from the caller. Another host's
@@ -6600,6 +6624,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
+| `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
 | `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
 | `PUT /api/bots/owner-rules` `{"content", "expectSha256"?}` | owner only | 200 the rules saved, with a revision; 409 when they are not the ones `expectSha256` names (`new`: never set), 413 past 16 KiB, 403 for any agent token or host key |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
