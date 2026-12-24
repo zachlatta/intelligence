@@ -30,6 +30,15 @@ type runEnvironmentJSON struct {
 	NoRoom string `json:"no_room,omitempty"`
 }
 
+// withoutEnvironment reports whether whoever started the run chose to start it without its
+// repository's environment: its host then pins none, and looks for no file.
+func withoutEnvironment(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, runID string) (without bool, err error) {
+	err = q.QueryRow(ctx, `SELECT without_environment FROM workflow_runs WHERE id = $1`, runID).Scan(&without)
+	return without, err
+}
+
 const selectRunEnvironment = `SELECT true, found, commit_sha, source FROM run_environments WHERE run_id = $1`
 
 func (e *runEnvironmentJSON) scan(row pgx.Row) error {
@@ -38,7 +47,7 @@ func (e *runEnvironmentJSON) scan(row pgx.Row) error {
 
 // pinnedRunEnvironment is POST /api/v2/runs/{id}/environment/pinned {"container_id"} with the
 // container's run credential: {"pinned", "found", "commit", "source"}, pinned false for a run that
-// has settled on none yet.
+// has settled on none yet. A run started without its environment is settled on none.
 func (a *app) pinnedRunEnvironment(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -49,6 +58,15 @@ func (a *app) pinnedRunEnvironment(_ accounts.Account, host string) http.Handler
 		}
 		runID := r.PathValue("id")
 		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		without, err := withoutEnvironment(r.Context(), a.cfg.DB, runID)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		if without {
+			writeJSON(w, runEnvironmentJSON{Pinned: true})
 			return
 		}
 		var out runEnvironmentJSON
@@ -108,6 +126,10 @@ func (a *app) pinRunEnvironment(acct accounts.Account, host string) http.Handler
 		var out runEnvironmentJSON
 		err = pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
+				return err
+			}
+			if without, err := withoutEnvironment(r.Context(), tx, runID); err != nil || without {
+				out = runEnvironmentJSON{Pinned: true}
 				return err
 			}
 			made, err := tx.Exec(r.Context(), `INSERT INTO run_environments (run_id, account_id, found, commit_sha, source, definition, not_applied, services_mem, pinned_at)

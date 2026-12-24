@@ -204,8 +204,9 @@ func (a *app) deleteWorkflow(v viewer) http.HandlerFunc {
 }
 
 // startRun: POST /api/workflow-runs {"workflowId", "input", "summary", "host", "repo", "dependsOn", "dependencyCondition", "secrets",
-// "acceptNoLogins"}: on host, one of the account's, or with none, on the host the workflow names. A
+// "acceptNoLogins", "withoutEnvironment"}: on host, one of the account's, or with none, on the host the workflow names. A
 // burst devbox named as host answers 409 with a warning until acceptNoLogins says it was read.
+// withoutEnvironment starts a V2 run without its repository's environment.
 func (a *app) startRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -219,6 +220,7 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 			DependencyCondition string                            `json:"dependencyCondition,omitempty"`
 			Secrets             []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
 			AcceptNoLogins      bool                              `json:"acceptNoLogins,omitempty"`
+			WithoutEnvironment  bool                              `json:"withoutEnvironment,omitempty"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
@@ -231,6 +233,9 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 		ctx := workflow.WithInitialSummary(r.Context(), summary)
 		if req.AcceptNoLogins {
 			ctx = workflow.WithDevboxAccepted(ctx)
+		}
+		if req.WithoutEnvironment {
+			ctx = workflow.WithoutEnvironment(ctx)
 		}
 		id, err := a.wf.StartRunWithSecrets(ctx, v.acct.ID, v.acct.Username, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition), req.Secrets)
 		if err != nil {
@@ -1781,12 +1786,17 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		// A V2 (container) run's page has the Access panel (workflows_run/access.ts): the
 		// approvals it waits on and its SSH grants, read through /api/sql and changed through the
 		// owner's existing routes. A V1 run, and an embedded page, have none.
-		var v2 bool
-		if err = v.pool.QueryRow(ctx, `SELECT runtime = 'container' FROM workflow_runs WHERE id = $1::uuid`, id).Scan(&v2); err != nil {
+		var v2, without bool
+		if err = v.pool.QueryRow(ctx, `SELECT runtime = 'container', without_environment FROM workflow_runs WHERE id = $1::uuid`, id).Scan(&v2, &without); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		environment, err := readRunEnvironment(ctx, v.pool, id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		tries, err := readEnvironmentTries(ctx, v.pool, id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -1804,7 +1814,8 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			waitTarget = workflow.RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}
 		}
 		slices.Reverse(emails) // oldest first, as a thread reads
-		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "Environment": environment, "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "WaitTarget": waitTarget, "Steps": stepViews(run, events, visits, cfg.Now()),
+		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "Environment": environment, "EnvironmentTries": tries, "WithoutEnvironment": without,
+			"EnvironmentFailed": v2 && workflow.EnvironmentFailedStart(run.Error), "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "WaitTarget": waitTarget, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
 			"DevboxTeardownAt": devboxTeardownAt, "DevboxTeardownIn": devboxTeardownIn,
@@ -1951,6 +1962,8 @@ func (e runEvent) Line() string {
 		return "Queued: " + e.Text
 	case "dequeued":
 		return "Started: " + e.Text
+	case "without_environment":
+		return e.Text
 	case "project":
 		if e.Text == "none" {
 			return "Project: none (the home directory)"
@@ -2144,15 +2157,22 @@ func (a *app) resumeRun(v viewer) http.HandlerFunc {
 	}
 }
 
-// retryRun: POST /api/workflow-runs/{id}/retry {}: starts a new run of the failed run's workflow
-// (on its latest version) with the same input.
+// retryRun: POST /api/workflow-runs/{id}/retry {"withoutEnvironment"}: starts a new run of the failed
+// run's workflow (on its latest version) with the same input; a V2 one without its repository's
+// environment when asked. A plain retry never is, whatever the failed run was.
 func (a *app) retryRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct{}
+		var req struct {
+			WithoutEnvironment bool `json:"withoutEnvironment,omitempty"`
+		}
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		id, err := a.wf.RetryRun(r.Context(), v.acct.ID, r.PathValue("id"))
+		ctx := r.Context()
+		if req.WithoutEnvironment {
+			ctx = workflow.WithoutEnvironment(ctx)
+		}
+		id, err := a.wf.RetryRun(ctx, v.acct.ID, r.PathValue("id"))
 		if err != nil {
 			workflowError(w, err)
 			return

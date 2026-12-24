@@ -22,10 +22,11 @@ import (
 // scheduler, which books their memory from then on, places the run again.
 const NoServiceRoom = "no room for the run's services: "
 
-// environmentRecovery ends the error of a start that the repository's environment failed: a V2 run
-// cannot land the fix for a file that keeps V2 runs from starting.
-const environmentRecovery = "\nIf " + EnvironmentFile + " on the base branch is what is wrong, no V2 run of the repository can start: " +
-	"fix or remove the file with a V1 run or a direct commit, then retry this run."
+// environmentRecovery ends the error of a start that the repository's environment failed, with the way
+// back from a bad file on the base branch.
+const environmentRecovery = "\nIf " + EnvironmentFile + " on the base branch is what is wrong, every new V2 run of the repository fails like this: " +
+	"start one without its environment (Retry without its environment on this run's page, or withoutEnvironment in the API) to fix the file, " +
+	"prove it there with `intelligence environment try`, and land it."
 
 // pullAllowance is how much longer a start may take for its services' images.
 const pullAllowance = 10 * time.Minute
@@ -73,6 +74,9 @@ func (m *Manager) setEnvironment(r *run, pin PinnedEnvironment) error {
 // pinFound pins the environment the runner found on origin, once it has said so. It reports how
 // much longer the start may take for it.
 func (m *Manager) pinFound(ctx context.Context, r *run) (time.Duration, error) {
+	if r.try != nil {
+		return m.pinTried(r)
+	}
 	b, err := readIO(r, EnvFoundName)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -184,6 +188,9 @@ func (m *Manager) restoreLogins(ctx context.Context, r *run) error {
 	}
 	if done, err := readIO(r, EnvDoneName); err != nil || r.env.proof == "" || done != r.env.proof {
 		return environmentError(errors.New("the container said its setup was over while it was still running"))
+	}
+	if r.try != nil {
+		return nil // a try has no logins to give back
 	}
 	r.st.Isolated = false
 	if err := m.renewGateway(ctx, r); err != nil {

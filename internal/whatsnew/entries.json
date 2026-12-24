@@ -1,5 +1,13 @@
 [
   {
+    "id": "try-a-repository-environment",
+    "released": "2026-12-24",
+    "title": "Agents try a repository's environment for real before it lands",
+    "summary": "An agent in a V2 run can now prove the .intelligence/environment.yaml it wrote. intelligence environment try starts its commit in an empty container beside the run, with its services, setup and check, prints how long each part took, and says which command failed and why. A V2 run lands a changed file only after a try of that commit passed. The tries are on the run's page (/workflow-runs) under Environment tries. If a bad file on the main branch stops every run, press Retry without its environment on a failed run, or tick Start without the repository's environment when you run a V2 workflow: that run can fix the file.",
+    "media": "try-a-repository-environment.png",
+    "mediaAlt": "A workflow run's page on a local instance with throwaway data. A banner says Runs without its environment, so that it can repair .intelligence/environment.yaml. In the side column an Environment tries card lists two commits: one passed in 1m 5s, with the time of its container, cloning, services, setup and check, and an earlier one failed, with the setup command, exit 3 and the message that the relation plants does not exist."
+  },
+  {
     "id": "devbox-max-at-once",
     "released": "2026-12-24",
     "title": "Choose how many devboxes may run at once",

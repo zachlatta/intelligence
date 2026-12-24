@@ -46,8 +46,12 @@ function bind(): void {
     };
   }
 
-  const retryBtn = $<HTMLButtonElement>("#retry");
-  if (retryBtn) {
+  for (const [id, body] of [
+    ["#retry", {}],
+    ["#retry-without-environment", { withoutEnvironment: true }],
+  ] as const) {
+    const retryBtn = $<HTMLButtonElement>(id);
+    if (!retryBtn) continue;
     retryBtn.onclick = async (event) => {
       const button = event.currentTarget as HTMLButtonElement;
       if (button.disabled) return;
@@ -57,7 +61,7 @@ function bind(): void {
         const res = await fetch(`/api/workflow-runs/${run}/retry`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: "{}",
+          body: JSON.stringify(body),
         });
         if (!res.ok) throw new Error(await res.text());
         const data = (await res.json()) as { id: string };

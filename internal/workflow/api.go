@@ -184,6 +184,8 @@ type APIRunRequest struct {
 	Input          string          `json:"input"`
 	Attachments    []APIAttachment `json:"attachments,omitempty"`
 	IdempotencyKey string          `json:"idempotencyKey,omitempty"`
+	// WithoutEnvironment starts a V2 run without its repository's environment (WithoutEnvironment).
+	WithoutEnvironment bool `json:"withoutEnvironment,omitempty"`
 }
 
 // MaxTaskSummaryLen is the maximum length (in Unicode runes) of workflow_runs.task_summary.
@@ -367,6 +369,9 @@ func AppendAttachments(ctx context.Context, tx pgx.Tx, account int64, text strin
 // that the workflow's apiTrigger setting is enabled, stores optional attachments in the
 // same transaction, records api_key_id, and supports idempotent retries via idempotencyKey.
 func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, keyID string, req APIRunRequest) (APIRunResult, error) {
+	if req.WithoutEnvironment {
+		ctx = WithoutEnvironment(ctx)
+	}
 	title, err := cleanAPITitle(req.Title)
 	if err != nil {
 		return APIRunResult{}, err
@@ -407,6 +412,9 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 	reqHash := ""
 	if idemKey != "" {
 		reqHash = apiRequestHash(title, summary, req.Input, req.Attachments)
+		if req.WithoutEnvironment {
+			reqHash += " without_environment"
+		}
 		var existingID, existingHash string
 		if qerr := e.p.QueryRow(ctx, `SELECT id::text, idempotency_hash FROM workflow_runs
 			WHERE workflow_id = $1 AND idempotency_key = $2`, workflowID, idemKey).Scan(&existingID, &existingHash); qerr == nil {

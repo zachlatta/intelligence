@@ -381,6 +381,10 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sockMessage(w, http.StatusForbidden, "the run's agent socket serves only its git-credential and workflow-run routes")
 		return
 	}
+	if p.r.st.BotID == "" && r.URL.Path == TryRoute {
+		p.serveTry(w, r)
+		return
+	}
 	// RunID and Container never change for a run; the credential may be renewed at any time.
 	runID, container, root := p.r.st.RunID, p.r.st.Container, p.r.currentRoot()
 	var target string

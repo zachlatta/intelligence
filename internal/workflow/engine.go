@@ -584,6 +584,7 @@ type run struct {
 	StartedByHand                                bool  // Start now: it bypasses its host's queue until it has started
 	HostChosen                                   bool  // started on a host other than its workflow's: its retries stay there
 	HostAuto                                     bool  // host "auto": the queue places it on any eligible host with room
+	WithoutEnvironment                           bool  // a V2 run started without its repository's environment
 	HostNamed                                    *bool // whether someone named Host (host_named); nil when unknown
 	AnswerExpected                               bool
 	Name                                         string
@@ -620,7 +621,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.without_environment
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -630,7 +631,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ovProvider, &ovModel, &ovThinking, &r.HostNamed)
+		&ovProvider, &ovModel, &ovThinking, &r.HostNamed, &r.WithoutEnvironment)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -951,6 +952,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if runtime == RuntimeContainer {
 			id, err = e.startContainerRunTx(ctx, tx, account, workflowID, version, d, input, chosen, explicitRepo, requestedAt, deps, launch)
 			return err
+		}
+		if withoutEnvironmentFrom(ctx) {
+			return bad("withoutEnvironment is for V2 runs: only those start with a repository's environment")
 		}
 		host = d.Host
 		auto := chosen == HostAuto
@@ -1353,6 +1357,7 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		v.LaunchSecrets = sec
 	}
 	v.StartStep = start
+	v.WithoutEnvironment = r.WithoutEnvironment
 	if r.Runtime != RuntimeContainer {
 		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
 			return nil, err

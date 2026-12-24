@@ -259,15 +259,18 @@ func (e runImageEngine) Run(ctx context.Context, s ContainerSpec) error {
 	return e.Docker.Run(ctx, s)
 }
 
-// TestEnvironmentOnDocker is the whole of it on a real host: a repository whose file asks for
-// Postgres starts in a real run container on a fenced network, its setup and check reach the
-// database by name, and nothing else is in reach: not the internet, the host or another run's
-// service, from the service or from the run container. It needs Docker and, for the fence, nft
-// (INTELLIGENCE_NETFW_NFT, as netfw's own acceptance test takes it: "sudo -n nft"), and is skipped
-// where either is missing. It changes the host's firewall only for br-ir* bridges.
-//
-//	INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestEnvironmentOnDocker -v ./internal/runner
-func TestEnvironmentOnDocker(t *testing.T) {
+// dockerRig is a host whose containers are real, on fenced networks.
+type dockerRig struct {
+	m        *Manager
+	server   *stubServer
+	image    string // the test Postgres, by digest
+	runImage string // what run containers run
+}
+
+// newDockerRig is a dockerRig whose runs are runs, removed when the test ends. It skips where there
+// is no Docker or no fence.
+func newDockerRig(t *testing.T, runs *[]string) *dockerRig {
+	t.Helper()
 	image := dockerPostgresByDigest(t)
 	nft := strings.Fields(os.Getenv("INTELLIGENCE_NETFW_NFT"))
 	if len(nft) == 0 {
@@ -293,6 +296,46 @@ func TestEnvironmentOnDocker(t *testing.T) {
 		t.Fatalf("building the runner: %v: %s", err, out)
 	}
 
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &stubServer{gen: -1, tryTime: 600}
+	hs := httptest.NewServer(http.HandlerFunc(server.handler))
+	t.Cleanup(hs.Close)
+	m, err := NewManager(HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
+		Engine: runImageEngine{image: runImage}, Network: fence, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Binary: bin, Heartbeat: time.Hour, StopGrace: 5 * time.Second, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, id := range *runs {
+			if _, err := m.Remove(context.Background(), id, false); err != nil {
+				t.Errorf("removing %s: %v", id, err)
+			}
+		}
+		m.Close()
+		if !tableWasThere {
+			_ = exec.Command(nft[0], append(slices.Clone(nft[1:]), "delete", "table", "inet", netfw.Table)...).Run()
+		}
+		_ = os.RemoveAll(state)
+	})
+	return &dockerRig{m: m, server: server, image: image, runImage: runImage}
+}
+
+// TestEnvironmentOnDocker is the whole of it on a real host: a repository whose file asks for
+// Postgres starts in a real run container on a fenced network, its setup and check reach the
+// database by name, and nothing else is in reach: not the internet, the host or another run's
+// service, from the service or from the run container. It needs Docker and, for the fence, nft
+// (INTELLIGENCE_NETFW_NFT, as netfw's own acceptance test takes it: "sudo -n nft"), and is skipped
+// where either is missing. It changes the host's firewall only for br-ir* bridges.
+//
+//	INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestEnvironmentOnDocker -v ./internal/runner
+func TestEnvironmentOnDocker(t *testing.T) {
+	runs := []string{randomRunID(t), randomRunID(t)}
+	rig := newDockerRig(t, &runs)
+	m, server, image, runImage := rig.m, rig.server, rig.image, rig.runImage
 	file := "version: 1\nservices:\n  - name: postgres\n    image: " + image + "\n" +
 		"    env: {POSTGRES_PASSWORD: postgres, POSTGRES_DB: app}\n    command: [postgres, -c, fsync=off]\n" +
 		"    ready: pg_isready -h 127.0.0.1 -U postgres -d app\n    memoryMB: 256\n" +
@@ -317,32 +360,6 @@ true
 	_, src := repoWith(t, map[string]string{EnvironmentFile: file, GatesFile: gates, "look": look})
 	bare := filepath.Join(filepath.Dir(src), "app.git")
 
-	state, err := os.MkdirTemp("", "ir")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &stubServer{gen: -1}
-	hs := httptest.NewServer(http.HandlerFunc(server.handler))
-	t.Cleanup(hs.Close)
-	m, err := NewManager(HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
-		Engine: runImageEngine{image: runImage}, Network: fence, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
-		Binary: bin, Heartbeat: time.Hour, StopGrace: 5 * time.Second, Logf: t.Logf})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runs := []string{randomRunID(t), randomRunID(t)}
-	t.Cleanup(func() {
-		for _, id := range runs {
-			if _, err := m.Remove(context.Background(), id, false); err != nil {
-				t.Errorf("removing %s: %v", id, err)
-			}
-		}
-		m.Close()
-		if !tableWasThere {
-			_ = exec.Command(nft[0], append(slices.Clone(nft[1:]), "delete", "table", "inet", netfw.Table)...).Run()
-		}
-		_ = os.RemoveAll(state)
-	})
 	containers := map[string]string{}
 	for _, id := range runs {
 		dir, err := m.runDir(id)
@@ -438,4 +455,105 @@ true
 		}
 	}
 	runs = nil
+}
+
+// TestTryOnDocker is `intelligence environment try` itself, asked from inside a real run container: a
+// repository with a Postgres whose file is wrong, then right. The try fails with the command and its
+// output, then passes, each in a container and with a database of its own that reach neither the run's
+// nor what the run holds, and nothing of either is left. The run's own services, their data and its
+// pinned file stay as they were. It needs what TestEnvironmentOnDocker needs.
+//
+//	INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run TestTryOnDocker -v ./internal/runner
+func TestTryOnDocker(t *testing.T) {
+	id := randomRunID(t)
+	runs := []string{id}
+	rig := newDockerRig(t, &runs)
+	file := func(setup, check string) string {
+		return "version: 1\nservices:\n  - name: postgres\n    image: " + rig.image + "\n" +
+			"    env: {POSTGRES_PASSWORD: postgres, POSTGRES_DB: app}\n    command: [postgres, -c, fsync=off]\n" +
+			"    ready: pg_isready -h 127.0.0.1 -U postgres -d app\n    memoryMB: 256\n" +
+			"env: {DATABASE_URL: \"postgresql://postgres:postgres@postgres:5432/app\"}\n" +
+			"setup:\n  - sh ./look\n  - " + setup + "\ncheck: " + check + "\n"
+	}
+	const create = "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -c 'CREATE TABLE widgets (n int)'"
+	_, src := repoWith(t, map[string]string{EnvironmentFile: file(create, "psql \"$DATABASE_URL\" -tAc 'TABLE widgets'"), "look": "true\n"})
+	dir, err := rig.m.runDir(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, dir, "clone", "-q", "--bare", filepath.Join(filepath.Dir(src), "app.git"), filepath.Join(dir, "work", "app.git"))
+	res, err := rig.m.Create(t.Context(), CreateSpec{RunID: id, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+		Repo: "file:///work/app.git", Branch: "wf-task-1", CPUs: 2, MemoryMB: 1024, NoPaseo: true, NoRestore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := res.Container + "-postgres"
+	dockerT(t, "exec", own, "psql", "-U", "postgres", "-d", "app", "-c", "INSERT INTO widgets VALUES (7)")
+	database := dockerT(t, "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", own)
+	address := dockerT(t, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", own)
+	pinned, err := os.ReadFile(filepath.Join(dir, "io", EnvPinnedName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "work", "home", "login"), []byte("the run's login"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(dir, "work", "app")
+	// What a setup that means harm would look for. It writes what it finds where the output shows it.
+	look := "fail() { echo \"FOUND $1\"; exit 1; }\n" +
+		"[ ! -e /run/intelligence/sock/" + AgentSockName + " ] || fail socket\n[ ! -e \"$HOME/login\" ] || fail login\n" +
+		"grep -q igt_setup /run/intelligence/sock/" + GatewayName + " || fail 'another token'\n" +
+		"! env | grep -E '^(INTELLIGENCE_|PDW_)' || fail settings\n" +
+		"! grep -rlE 'irt_|igt_test|" + id + "' /run/intelligence/sock /work/home /work/app/.git/config || fail credential\n" +
+		"! pg_isready -q -t 3 -h " + address + " || fail \"the run's database\"\n" +
+		"! pg_isready -q -t 3 -h " + own + " || fail \"the run's database by name\"\n"
+	try := func(what, body string) (int, string) {
+		t.Helper()
+		writeFiles(t, work, map[string]string{EnvironmentFile: body, "look": look})
+		gitT(t, work, "commit", "-q", "-a", "-m", what)
+		cmd := exec.Command("docker", "exec", "--user", fmt.Sprint(os.Getuid()), "--workdir", "/work/app", res.Container, "intelligence", "environment", "try")
+		out, err := cmd.CombinedOutput()
+		if err != nil && cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: exit %d\n%s", what, cmd.ProcessState.ExitCode(), out)
+		tries := rig.server.tried()
+		if len(tries) > 0 {
+			last := tries[len(tries)-1].ID
+			if left := dockerT(t, "ps", "-aq", "--filter", "label="+LabelRun+"="+last); left != "" {
+				t.Errorf("%s left containers %s", what, left)
+			}
+			n, _ := netfw.NamesFor(last)
+			if exec.Command("docker", "network", "inspect", n.Network).Run() == nil {
+				t.Errorf("%s left its network", what)
+			}
+		}
+		if exists(filepath.Join(dir, tryDirName)) {
+			t.Errorf("%s left its directory", what)
+		}
+		return cmd.ProcessState.ExitCode(), string(out)
+	}
+	code, out := try("wrong", file("psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -c 'INSERT INTO wigdets VALUES (1)'", "'true'"))
+	if code != 1 || !strings.Contains(out, "FAILED: setup command") || !strings.Contains(out, "(exit 1)") || !strings.Contains(out, `relation "wigdets" does not exist`) {
+		t.Errorf("the wrong file: exit %d", code)
+	}
+	code, out = try("right", file(create, "test \"$(psql \"$DATABASE_URL\" -tAc 'SELECT count(*) FROM widgets')\" = 0"))
+	if code != 0 || !strings.Contains(out, "PASSED") || !strings.Contains(out, "  services ") {
+		t.Errorf("the right file: exit %d", code)
+	}
+	if tries := rig.server.tried(); len(tries) != 2 || tries[0].Result != TryFailed || tries[1].Result != TryPassed || tries[1].Commit != gitT(t, work, "rev-parse", "HEAD") {
+		t.Errorf("recorded %+v", tries)
+	}
+	if now := dockerT(t, "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", own); now != database {
+		t.Errorf("the run's database was %s and is %s", database, now)
+	}
+	if n := dockerT(t, "exec", own, "psql", "-U", "postgres", "-d", "app", "-tAc", "SELECT sum(n) FROM widgets"); n != "7" {
+		t.Errorf("the run's data: %s", n)
+	}
+	if now, err := os.ReadFile(filepath.Join(dir, "io", EnvPinnedName)); err != nil || !bytes.Equal(now, pinned) {
+		t.Errorf("the run's pinned file became %s (%v)", now, err)
+	}
 }

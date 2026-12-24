@@ -1376,16 +1376,22 @@ func (a *app) apiAddRunInput(c apiCaller) http.HandlerFunc {
 	}
 }
 
-// apiRetryRun: POST /api/workflow-api/runs/{id}/retry {}.
+// apiRetryRun: POST /api/workflow-api/runs/{id}/retry {"withoutEnvironment"}.
 func (a *app) apiRetryRun(c apiCaller) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !c.auth.APITriggerEnabled {
 			apiError(w, http.StatusForbidden, "API trigger is disabled for this workflow")
 			return
 		}
-		var body struct{}
+		var body struct {
+			WithoutEnvironment bool `json:"withoutEnvironment,omitempty"`
+		}
 		if !decodeAPIBody(w, r, 1024, &body) {
 			return
+		}
+		ctx := c.actorCtx(r.Context())
+		if body.WithoutEnvironment {
+			ctx = workflow.WithoutEnvironment(ctx)
 		}
 		id := r.PathValue("id")
 		ok, err := verifyScopedRun(r.Context(), c.pool, c.auth.WorkflowID, id)
@@ -1397,7 +1403,7 @@ func (a *app) apiRetryRun(c apiCaller) http.HandlerFunc {
 			apiError(w, http.StatusNotFound, "no such run in this workflow")
 			return
 		}
-		newID, err := a.wf.RetryRun(c.actorCtx(r.Context()), c.auth.Account.ID, id)
+		newID, err := a.wf.RetryRun(ctx, c.auth.Account.ID, id)
 		if err != nil {
 			apiWorkflowError(w, err)
 			return

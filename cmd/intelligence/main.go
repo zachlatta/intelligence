@@ -143,8 +143,8 @@ func main() {
 	case "commit-check":
 		os.Exit(runCommitCheck(ctx, os.Args[2:], os.Getenv, os.Hostname, os.Stderr))
 	case "environment":
-		// checks a repository's .intelligence/environment.yaml, offline
-		os.Exit(runEnvironment(os.Args[2:], os.Stdout, os.Stderr))
+		// checks a repository's .intelligence/environment.yaml offline, or tries it beside a V2 run
+		os.Exit(runEnvironment(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "vapid-keys":
 		err = runVAPIDKeys(os.Args[2:], os.Stdout)
 	case "version":

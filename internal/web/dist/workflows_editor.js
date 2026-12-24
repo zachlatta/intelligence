@@ -1478,6 +1478,12 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
       const dlg = $("#start");
       if (dlg) {
         dlg.returnValue = "";
+        const box = $("#s-environment");
+        if (box)
+          box.hidden = !isV2(saved.definition);
+        const without = $("#s-without-environment");
+        if (without)
+          without.checked = false;
         dlg.showModal();
       }
     };
@@ -1621,6 +1627,8 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
         payload.summary = sSummary;
       if (secrets.length > 0)
         payload.secrets = secrets;
+      if ($("#s-without-environment")?.checked)
+        payload.withoutEnvironment = true;
       const res = await fetch("/api/workflow-runs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

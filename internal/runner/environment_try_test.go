@@ -1,0 +1,539 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// tryRig is a V2 run of a repository without an environment file, ready, on a host whose containers
+// run the real runner.
+type tryRig struct {
+	*startRig
+	eng    *serviceEngine
+	work   string
+	bare   string
+	socket string
+}
+
+func newTryRig(t *testing.T, files map[string]string) *tryRig {
+	t.Helper()
+	rig, eng := newServiceRig(t)
+	files["README.md"] = "hello\n"
+	repo, src := repoWith(t, files)
+	if _, err := rig.m.Create(t.Context(), envSpec(repo, 0)); err != nil {
+		t.Fatal(err)
+	}
+	return &tryRig{startRig: rig, eng: eng, work: filepath.Join(rig.dir, "work", "app"), bare: filepath.Join(filepath.Dir(src), "app.git"),
+		socket: filepath.Join(rig.dir, "io", AgentSockName)}
+}
+
+func (g *tryRig) commit(t *testing.T, files map[string]string) string {
+	t.Helper()
+	writeFiles(t, g.work, files)
+	gitT(t, g.work, "add", "-A")
+	gitT(t, g.work, "commit", "-q", "--allow-empty", "-m", "a change")
+	return gitT(t, g.work, "rev-parse", "HEAD")
+}
+
+// ask is `intelligence environment try`'s request, until ctx ends: the status, and the answer so far.
+func (g *tryRig) ask(ctx context.Context, commit string) (code int, said string, res *TryResult) {
+	c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", g.socket)
+	}}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://run"+TryRoute, strings.NewReader(`{"commit":"`+commit+`"}`))
+	if err != nil {
+		return 0, err.Error(), nil
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, err.Error(), nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		var out struct{ Message string }
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out.Message, nil
+	}
+	for dec := json.NewDecoder(resp.Body); ; {
+		var u TryUpdate
+		if dec.Decode(&u) != nil {
+			return resp.StatusCode, said, nil
+		}
+		if u.Result != nil {
+			return resp.StatusCode, said, u.Result
+		}
+		said += u.Line + "\n"
+	}
+}
+
+func (g *tryRig) try(t *testing.T, commit string) (string, TryResult) {
+	t.Helper()
+	code, said, res := g.ask(t.Context(), commit)
+	if res == nil {
+		t.Fatalf("trying %s: %d %s", commit, code, said)
+	}
+	return said, *res
+}
+
+// tryContainers are the containers left that are not the run's own.
+func (g *tryRig) tryContainers() []string {
+	return slices.DeleteFunc(g.eng.left(), func(c string) bool {
+		return strings.HasPrefix(c, containerOf(0)) || strings.HasPrefix(c, containerOf(1))
+	})
+}
+
+func (g *tryRig) assertGone(t *testing.T) {
+	t.Helper()
+	if left := g.tryContainers(); len(left) != 0 {
+		t.Errorf("the try left %v", left)
+	}
+	for _, id := range g.nw.left() {
+		if id != startRun {
+			t.Errorf("the try left network %s", id)
+		}
+	}
+	if exists(filepath.Join(g.dir, tryDirName)) {
+		t.Error("the try left its directory")
+	}
+}
+
+var tryService = "services:\n  - name: postgres\n    image: " + pgImage + "\n    ready: pg_isready -h 127.0.0.1\n    memoryMB: 700\n"
+
+// A commit whose file is wrong fails its try with the command, exit code and output; the next one
+// passes. Each has its services, network and directories to itself, gone when it ends, and the host
+// tells the server how it went. The run's own container, pinned environment and logins stay as they are.
+func TestTryProvesACommitsEnvironment(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	pinned, _ := os.ReadFile(filepath.Join(g.dir, "io", EnvPinnedName))
+	record, _ := os.ReadFile(filepath.Join(g.dir, "run.json"))
+	bad := g.commit(t, map[string]string{EnvironmentFile: "version: 1\n" + tryService + "setup: [\"echo token=hunter2; echo no such table; exit 7\"]\n"})
+	svc := func(n int) string { return []string{"ir-feed00000000-g0-postgres", "ir-feed00010000-g0-postgres"}[n] }
+	g.eng.mu.Lock()
+	g.eng.ready[svc(0)], g.eng.ready[svc(1)] = 2, 2
+	g.eng.mu.Unlock()
+	_, res := g.try(t, bad)
+	if res.Result != TryFailed || res.Commit != bad || !strings.Contains(res.Error, "exit 7") || !strings.Contains(res.Error, "no such table") || strings.Contains(res.Error, "hunter2") {
+		t.Fatalf("a bad setup: %+v", res)
+	}
+	g.assertGone(t)
+
+	good := g.commit(t, map[string]string{EnvironmentFile: "version: 1\n" + tryService +
+		"setup:\n  - git log --format=%s > made; git rev-parse HEAD origin/main >> made; git rev-parse --abbrev-ref HEAD >> made\n  - ls -a \"$TEST_IO\" > saw; cat \"$TEST_IO/" + GatewayName + "\" >> saw; env >> saw; ls -a \"$HOME\" >> saw\n" +
+		"  - cp made saw " + filepath.Join(filepath.Dir(g.bare), "") + "/\ncheck: test -s made\n"})
+	said, res := g.try(t, good)
+	if res.Result != TryPassed || res.Error != "" {
+		t.Fatalf("the fixed file: %+v\n%s", res, said)
+	}
+	var phases []string
+	for _, p := range res.Phases {
+		phases = append(phases, p.Phase)
+		if !strings.Contains(said, "  "+p.Phase) {
+			t.Errorf("it did not print %s:\n%s", p.Phase, said)
+		}
+	}
+	if want := []string{PhaseServices, PhaseSetup, PhaseCheck}; !slices.Equal(phases[len(phases)-3:], want) {
+		t.Errorf("phases %v", phases)
+	}
+	g.assertGone(t)
+	made, _ := os.ReadFile(filepath.Join(filepath.Dir(g.bare), "made"))
+	if want := "a change\na change\nfirst\n" + good + "\n" + good + "\nwf-task-1\n"; string(made) != want {
+		t.Errorf("the checkout it was set up in:\n%s\nwant:\n%s", made, want)
+	}
+	saw, _ := os.ReadFile(filepath.Join(filepath.Dir(g.bare), "saw"))
+	for _, no := range []string{AgentSockName, "igt_test", "irt_", EnvProofName + "\n", "PDW_", "CLAUDE.md"} {
+		if strings.Contains(string(saw), no) {
+			t.Errorf("the try's setup saw %q:\n%s", no, saw)
+		}
+	}
+	if !strings.Contains(string(saw), "igt_setup") {
+		t.Errorf("the try's setup has no way out:\n%s", saw)
+	}
+
+	tried := g.srv.tried()
+	if len(tried) != 2 || tried[0].Result != TryFailed || tried[0].Commit != bad || tried[1].Result != TryPassed || tried[1].Commit != good {
+		t.Errorf("the server was told %+v", tried)
+	}
+	// The run is as it was.
+	if now, _ := os.ReadFile(filepath.Join(g.dir, "io", EnvPinnedName)); string(now) != string(pinned) {
+		t.Errorf("the run's pinned environment became %s", now)
+	}
+	if now, _ := os.ReadFile(filepath.Join(g.dir, "run.json")); string(now) != string(record) {
+		t.Errorf("the run's record became %s", now)
+	}
+	if g.srv.pins != 1 || g.gatewayToken(t) != "igt_test" || g.sockAnswer(t) != http.StatusOK {
+		t.Errorf("the run after its tries: %d pins, token %s", g.srv.pins, g.gatewayToken(t))
+	}
+	if n := len(g.srv.phases()); g.srv.phases()[n-1] != PhaseReady {
+		t.Errorf("the run's phases %v", g.srv.phases())
+	}
+	entries, _ := os.ReadDir(filepath.Join(g.dir, "io"))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "try-") {
+			t.Errorf("the run's io directory keeps %s", e.Name())
+		}
+	}
+}
+
+// What a try's container is given holds nothing of the run's: its mounts are the try's own (and the
+// host's binary and tools, which every container has, read-only), and its environment has no agent
+// socket, PDW, token or id of the run's. Its network and its services' are its own.
+func TestATryHasNothingToSteal(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	if err := os.WriteFile(filepath.Join(g.dir, "work", "home", "login"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\n" + strings.Replace(tryService, "    ready: pg_isready -h 127.0.0.1\n", "", 1)})
+	if _, res := g.try(t, commit); res.Result != TryPassed {
+		t.Fatalf("%+v", res)
+	}
+	g.eng.mu.Lock()
+	defer g.eng.mu.Unlock()
+	if len(g.eng.started) != 2 || len(g.eng.specs) != 1 {
+		t.Fatalf("%d containers and %d services", len(g.eng.started), len(g.eng.specs))
+	}
+	s, svc := g.eng.started[1], g.eng.specs[0]
+	id := g.srv.tried()[0].ID
+	for _, m := range s.Mounts {
+		if !m.ReadOnly && !strings.HasPrefix(m.Source, filepath.Join(g.dir, tryDirName)+"/") {
+			t.Errorf("it can write %s", m.Source)
+		}
+		if m.ReadOnly && m.Target != RunnerBinary && m.Target != ToolsDir {
+			t.Errorf("it can read %s", m.Source)
+		}
+	}
+	want := []string{"GOTMPDIR", "HOME", EnvRepo, EnvBranch, EnvEnvironment, EnvIO, EnvPaseo, EnvRunID, EnvSecretDir, EnvTry, EnvWork}
+	slices.Sort(want)
+	if got := sortedKeys(s.Env); !slices.Equal(got, want) {
+		t.Errorf("its environment names %v, want %v", got, want)
+	}
+	for k, v := range s.Env {
+		if strings.Contains(v, startRun) || strings.Contains(v, "irt_") || strings.Contains(v, "igt_") {
+			t.Errorf("%s=%s", k, v)
+		}
+	}
+	if s.Env[EnvRunID] != id || s.Labels[LabelRun] != id || svc.RunID != id {
+		t.Errorf("the try is not itself: %+v %+v", s, svc)
+	}
+	for _, n := range [][]string{s.Network, svc.Network} {
+		if line := strings.Join(n, " "); !strings.Contains(line, "--network ir-feed00000000 ") || strings.Contains(line, "0123abcd") {
+			t.Errorf("its network: %s", line)
+		}
+	}
+	if s.MemoryMB != 4096 || s.CPUs != 2 || svc.Service.MemoryMB != 700 || s.Image != g.eng.started[0].Image {
+		t.Errorf("its size: %+v", s)
+	}
+}
+
+// Only the host's proof makes a pass: a setup that writes the container's status, or hands back a proof
+// of its own, fails.
+func TestATrysSetupCannotPassItself(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	for name, forge := range map[string]string{
+		"status": "",
+		"proof":  "echo mine > \"$TEST_IO/" + EnvDoneName + "\"; ",
+	} {
+		commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [sh ./forge]\ncheck: exit 1\n",
+			"forge": forge + "echo '{\"phase\":\"ready\"}' > \"$TEST_IO/" + StatusName + "\"; sleep 3\n"})
+		if _, res := g.try(t, commit); res.Result != TryFailed || !strings.Contains(res.Error, "still running") {
+			t.Errorf("%s: %+v", name, res)
+		}
+	}
+	for _, s := range g.srv.tried() {
+		if s.Result != TryFailed {
+			t.Errorf("recorded %+v", s)
+		}
+	}
+}
+
+// An agent asks for a try and can do nothing else about one: its socket has no route to the server's
+// record of them.
+func TestAnAgentCannotRecordATry(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", g.socket)
+	}}}
+	for _, p := range []string{"/api/v2/runs/" + startRun + "/environment/tries", "/api/v2/runs/" + startRun + "/environment/tries/x/finish",
+		"/api/workflow-runs/" + startRun + "/environment/tries", TryRoute + "/finish"} {
+		resp, err := c.Post("http://run"+p, "application/json", strings.NewReader(`{"container_id":"`+containerOf(0)+`","result":"passed"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s answered %d", p, resp.StatusCode)
+		}
+	}
+	if n := len(g.srv.tried()); n != 0 {
+		t.Errorf("%d tries", n)
+	}
+}
+
+var slowEnvironment = "version: 1\n" + "services: [{name: postgres, image: " + pgImage + "}]\nsetup: [\"touch $HOME/began; sleep 60\"]\n"
+
+// begin starts a try that stays in its setup.
+func (g *tryRig) begin(t *testing.T) (commit string, end <-chan *TryResult) {
+	t.Helper()
+	commit = g.commit(t, map[string]string{EnvironmentFile: slowEnvironment})
+	out := make(chan *TryResult, 1)
+	go func() {
+		_, _, res := g.ask(context.Background(), commit)
+		out <- res
+	}()
+	waitFor(t, "setup of the try", func() bool { return exists(filepath.Join(g.dir, tryDirName, "work", "home", "began")) })
+	if len(g.tryContainers()) != 2 || len(g.nw.left()) != 2 {
+		t.Fatalf("a running try has %v on %v", g.tryContainers(), g.nw.left())
+	}
+	return commit, out
+}
+
+// Whatever ends the run, or the time a try has, removes the try's container, services, network and
+// files, and none of it is taken for a pass.
+func TestATryIsRemovedOnEveryPath(t *testing.T) {
+	t.Parallel()
+	gen := 0
+	for name, c := range map[string]struct {
+		end    func(t *testing.T, g *tryRig)
+		result string
+	}{
+		"the run's end": {func(t *testing.T, g *tryRig) {
+			if _, err := g.m.Remove(t.Context(), startRun, false); err != nil {
+				t.Fatal(err)
+			}
+		}, TryInterrupted},
+		"a lost host's cleanup": {func(t *testing.T, g *tryRig) {
+			if _, err := g.m.RemoveCommand(t.Context(), RemoveRequest{RunID: startRun, ContainerID: containerOf(0), Generation: &gen, Abandoned: true,
+				CommandID: landCmd}); err != nil {
+				t.Fatal(err)
+			}
+		}, TryInterrupted},
+		"a new container": {func(t *testing.T, g *tryRig) {
+			spec := envSpec("file://"+g.bare, 1)
+			if _, err := g.m.Create(t.Context(), spec); err != nil {
+				t.Fatal(err)
+			}
+		}, TryInterrupted},
+		"the host client stopping": {func(_ *testing.T, g *tryRig) { g.m.Close() }, TryInterrupted},
+		"its limit": {func(t *testing.T, g *tryRig) {
+			waitFor(t, "end at the limit", func() bool { return g.srv.tried()[0].Result != "" })
+		}, TryFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newTryRig(t, map[string]string{})
+			if c.result == TryFailed {
+				g.srv.mu.Lock()
+				g.srv.tryTime = 4
+				g.srv.mu.Unlock()
+			}
+			g.begin(t)
+			c.end(t, g)
+			g.assertGone(t)
+			if got := g.srv.tried()[0]; got.Result != c.result || (c.result == TryFailed && !strings.Contains(got.Error, "limit, 4s")) {
+				t.Errorf("recorded %+v", got)
+			}
+		})
+	}
+}
+
+// A host client that died mid-try leaves it running; the next one removes it when it starts, and says
+// it was interrupted. A removal of the run by a host client that never saw the try does too.
+func TestADeadHostClientsTryIsRemoved(t *testing.T) {
+	t.Parallel()
+	for name, next := range map[string]func(ctx context.Context, m *Manager) error{
+		"it starts":          func(ctx context.Context, m *Manager) error { return m.Resume(ctx) },
+		"it removes the run": func(ctx context.Context, m *Manager) error { _, err := m.Remove(ctx, startRun, false); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newTryRig(t, map[string]string{})
+			g.begin(t)
+			m, err := NewManager(g.cfg) // the first is left as it is, as a killed process's containers are
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(m.Close)
+			if err := next(t.Context(), m); err != nil {
+				t.Fatal(err)
+			}
+			g.assertGone(t)
+			if got := g.srv.tried()[0].Result; name == "it starts" && got != TryInterrupted {
+				t.Errorf("recorded %q", got)
+			}
+		})
+	}
+}
+
+// What a try could not remove is tried again: by the next heartbeat, and before the next try.
+func TestATryThatCouldNotBeRemovedIsRemovedLater(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	g.begin(t)
+	r := g.m.get(startRun)
+	// The network cannot be removed: the record of the try stays.
+	g.nw.mu.Lock()
+	g.nw.removeErr = os.ErrPermission
+	g.nw.mu.Unlock()
+	if err := g.m.dropTry(t.Context(), g.dir); err == nil || readTryRecord(g.dir).ID == "" {
+		t.Fatalf("a failed removal: %v", err)
+	}
+	if err := g.m.dropIdleTry(t.Context(), r); err != nil {
+		t.Fatalf("a running try is not idle: %v", err)
+	}
+	g.nw.mu.Lock()
+	g.nw.removeErr = nil
+	g.nw.mu.Unlock()
+	r.tries.stop()
+	g.assertGone(t)
+}
+
+// A run has one try at a time. A caller that went away finds the same try again, or how it ended.
+func TestOneTryAtATime(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	other := g.commit(t, map[string]string{EnvironmentFile: "version: 1\n"})
+	go4 := filepath.Join(filepath.Dir(g.bare), "go")
+	commit := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nsetup: [\"while [ ! -e " + go4 + " ]; do sleep 0.05; done\"]\n"})
+	ctx, cancel := context.WithCancel(t.Context())
+	gone := make(chan struct{})
+	go func() { defer close(gone); g.ask(ctx, commit) }()
+	waitFor(t, "try", func() bool { return len(g.srv.tried()) == 1 })
+	if code, msg, _ := g.ask(t.Context(), other); code != http.StatusConflict || !strings.Contains(msg, "one at a time") {
+		t.Errorf("a second try: %d %s", code, msg)
+	}
+	cancel()
+	<-gone
+	if err := os.WriteFile(go4, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "end", func() bool { return g.srv.tried()[0].Result == TryPassed })
+	if said, res := g.try(t, commit); res.Result != TryPassed || !strings.Contains(said, "Trying "+commit[:12]) || len(g.srv.tried()) != 1 {
+		t.Errorf("asked again: %+v, %d tries\n%s", res, len(g.srv.tried()), said)
+	}
+	// Its end was heard: now it is a new one.
+	if _, res := g.try(t, commit); res.Result != TryPassed || len(g.srv.tried()) != 2 {
+		t.Errorf("tried again: %+v, %d tries", res, len(g.srv.tried()))
+	}
+}
+
+// A try that cannot start says why, and starts nothing.
+func TestTriesThatDoNotStart(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	none := gitT(t, g.work, "rev-parse", "HEAD")
+	broken := g.commit(t, map[string]string{EnvironmentFile: "version: 1\nservcies: []\n"})
+	good := g.commit(t, map[string]string{EnvironmentFile: "version: 1\n"})
+	if err := os.Remove(filepath.Join(g.work, EnvironmentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../README.md", filepath.Join(g.work, EnvironmentFile)); err != nil {
+		t.Fatal(err)
+	}
+	link := g.commit(t, nil)
+	for what, c := range map[string]struct{ commit, result, want string }{
+		"no file":      {none, TryRefused, "nothing to try"},
+		"a bad file":   {broken, TryFailed, `unknown key "servcies"`},
+		"a symlink":    {link, TryRefused, "not a regular file"},
+		"no such":      {strings.Repeat("a", 40), TryRefused, "is not in the run's checkout"},
+		"not a commit": {gitT(t, g.work, "rev-parse", "HEAD:README.md"), TryRefused, "is not in the run's checkout"},
+	} {
+		if _, res := g.try(t, c.commit); res.Result != c.result || !strings.Contains(res.Error, c.want) {
+			t.Errorf("%s: %+v", what, res)
+		}
+	}
+	g.srv.mu.Lock()
+	g.srv.noTry = "a try needs 5.0 GiB memory"
+	g.srv.mu.Unlock()
+	if _, res := g.try(t, good); res.Result != TryRefused || !strings.Contains(res.Error, "no room now, try again later: a try needs 5.0 GiB memory") {
+		t.Errorf("no room: %+v", res)
+	}
+	if code, _, _ := g.ask(t.Context(), "HEAD"); code != http.StatusBadRequest {
+		t.Errorf("a name for a commit: %d", code)
+	}
+	if n := len(g.srv.tried()); n != 0 || len(g.eng.started) != 1 {
+		t.Errorf("%d tries booked, %d containers", n, len(g.eng.started))
+	}
+}
+
+// The commit in a try is a checkout of it as a clone would have it once landed: its history and tags,
+// executable files, and no other commit's files. Packs that are not the commit's are refused.
+func TestATrysCloneIsTheCommit(t *testing.T) {
+	t.Parallel()
+	repo, src := repoWith(t, map[string]string{"old.txt": "old\n", "run.sh*": "#!/bin/sh\necho ran\n", EnvironmentFile: "version: 1\n"})
+	gitT(t, src, "tag", "-a", "v1.0", "-m", "one")
+	gitT(t, src, "rm", "-q", "old.txt")
+	gitT(t, src, "commit", "-q", "-m", "second")
+	sha := gitT(t, src, "rev-parse", "HEAD")
+	gitT(t, src, "commit", "-q", "--allow-empty", "-m", "later")
+	gitT(t, src, "tag", "later")
+	// A replacement ref shows another commit in its place, here, and changes nothing of what is tried.
+	gitT(t, src, "replace", sha, gitT(t, src, "rev-parse", sha+"~1"))
+	c := testConfig(t, repo)
+	c.Try, c.Environment = true, true
+	packed := filepath.Join(c.IO, TryCommitDir)
+	if _, err := writeTryCommit(t.Context(), gateEnv(t), src, "main", sha, packed); err != nil {
+		t.Fatal(err)
+	}
+	env, err := c.cleanGitEnv(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(c.Work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	to := filepath.Join(c.Work, "app")
+	if err := c.cloneTryCommit(t.Context(), env, repo, to); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, to, "checkout", "-q", "-B", "work", "origin/main")
+	if got := gitT(t, to, "rev-parse", "HEAD"); got != sha {
+		t.Errorf("HEAD is %s", got)
+	}
+	if got := gitT(t, to, "describe"); !strings.HasPrefix(got, "v1.0-1-g") {
+		t.Errorf("described as %s", got)
+	}
+	if tags := gitT(t, to, "tag"); tags != "v1.0" {
+		t.Errorf("tags %q", tags)
+	}
+	if fi, err := os.Stat(filepath.Join(to, "run.sh")); err != nil || fi.Mode()&0o100 == 0 || exists(filepath.Join(to, "old.txt")) {
+		t.Errorf("its files: %v", err)
+	}
+	if s := gitT(t, to, "status", "--porcelain"); s != "" {
+		t.Errorf("not clean: %s", s)
+	}
+
+	b, _ := os.ReadFile(filepath.Join(packed, tryCommitName))
+	if err := os.WriteFile(filepath.Join(packed, tryCommitName), []byte(strings.Replace(string(b), sha, strings.Repeat("b", 40), 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cloneTryCommit(t.Context(), env, "file:///nowhere/app", filepath.Join(c.Work, "forged")); err == nil || !strings.Contains(err.Error(), "are not commit") {
+		t.Errorf("a pack of another commit: %v", err)
+	}
+}
+
+// A run's credential renewed during a try ends the token the try had: it gets another.
+func TestATrySurvivesARenewedCredential(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	g.begin(t)
+	name := filepath.Join(g.dir, tryDirName, "io", GatewayName)
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	g.m.get(startRun).setRoot(rootCredential{Token: "irt_renewed", HardExpiresAt: time.Now().Add(time.Hour)})
+	waitFor(t, "new token", func() bool { return exists(name) })
+	if tok, err := readGateway(filepath.Dir(name)); err != nil || tok.Token != "igt_setup" {
+		t.Errorf("%+v %v", tok, err)
+	}
+}

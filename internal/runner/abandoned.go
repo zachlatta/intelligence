@@ -188,6 +188,11 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 			dir, derr := m.runDir(req.RunID)
 			dirExists := derr == nil
 			if dirExists {
+				if err := m.dropTry(ctx, dir); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if dirExists {
 				if _, serr := os.Stat(dir); serr != nil {
 					dirExists = false
 				}
@@ -260,6 +265,9 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 	if !replaced {
 		if err := m.cfg.Network.Remove(ctx, req.RunID); err != nil {
 			errs = append(errs, fmt.Errorf("removing its network: %w", err))
+		}
+		if err := m.dropTry(ctx, cur.dir); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if stopped {

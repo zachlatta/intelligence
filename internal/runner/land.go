@@ -50,7 +50,8 @@ const (
 	LandReviewNeeded = "review_needed"
 	// LandPatchChanged: the rebased commit is not the change the sign-off approved. Nothing was pushed.
 	LandPatchChanged = "patch_changed"
-	// LandNotRun: the land stopped before any push: nothing was pushed.
+	// LandNotRun: the land stopped before any push: nothing was pushed. A change of the environment
+	// file that no try passed stops there (untriedEnvironment).
 	LandNotRun = "not_run"
 )
 
@@ -116,9 +117,11 @@ type LandOptions struct {
 	Branch   string        // the base branch, like main
 	PushURL  string        // where to fetch from and push to; "" is origin
 	PushEnv  []string
-	Scratch  string // a directory for the scratch worktree, outside the checkout
-	Tries    int    // zero: DefaultLandTries
-	Sleep    func(time.Duration)
+	// Environment is the fingerprint of the environment file that passed a try at Sha (LandEnvironmentEnv).
+	Environment string
+	Scratch     string // a directory for the scratch worktree, outside the checkout
+	Tries       int    // zero: DefaultLandTries
+	Sleep       func(time.Duration)
 
 	beforePush func(attempt int, landed string) // tests: main moving just before a push
 	afterPush  func()                           // tests: git reads failing once the push returned
@@ -266,6 +269,14 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 			res.Outcome, res.Detail = LandPatchChanged, why
 			return false, nil
 		}
+	}
+	untried, err := untriedEnvironment(ctx, env, repo, base, landed, o.Sha, o.Environment)
+	if err != nil {
+		return false, fmt.Errorf("reading %s of %s, before any push: %w", EnvironmentFile, short(landed), err)
+	}
+	if untried != "" {
+		res.Outcome, res.Detail = LandNotRun, untried
+		return false, nil
 	}
 	cfg, _, err := gatesConfigAt(ctx, env, repo, landed)
 	if err != nil {
@@ -611,11 +622,13 @@ func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (
 	}
 	defer unlock()
 	env := c.gitEnv()
+	tried := envOf(env, LandEnvironmentEnv)
+	env = withoutEnv(env, LandEnvironmentEnv)
 	if c.GitName != "" && c.GitEmail != "" {
 		env = withEnv(env, "GIT_COMMITTER_NAME="+c.GitName, "GIT_COMMITTER_EMAIL="+c.GitEmail)
 	}
 	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Approval: approval, Branch: landBranch(ctx, c, dir),
-		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, filepath.Base(out))})
+		Environment: tried, PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, filepath.Base(out))})
 	if err != nil {
 		return res, false, err // before any push: RunLand never fails after one
 	}
