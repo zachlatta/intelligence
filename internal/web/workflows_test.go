@@ -1076,7 +1076,7 @@ func TestFinishedWorkflowRetainsAgentsTranscriptsAndDiffAfterArchiveReport(t *te
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Preserved workflow result") {
 		t.Fatalf("transcript lost: %d", page.Code)
 	}
-	if strings.Contains(page.Body.String(), `id="archive"`) || strings.Contains(page.Body.String(), `id="chat"`) || strings.Contains(page.Body.String(), `src="/attachments.js"`) || !strings.Contains(page.Body.String(), "archived with its workflow run") {
+	if strings.Contains(page.Body.String(), `id="archive"`) || strings.Contains(page.Body.String(), `id="chat"`) || strings.Contains(page.Body.String(), `src="/attachments.js"`) || !strings.Contains(page.Body.String(), "This agent was archived.") {
 		t.Error("history transcript is not read-only")
 	}
 	for _, kind := range []string{"archive_agent", "cancel_agent", "rename_agent", "send_message"} {

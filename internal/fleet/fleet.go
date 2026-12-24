@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -151,9 +153,6 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, "DELETE FROM workspaces WHERE host = $1", rep.Name); err != nil { // and their agents
-			return err
-		}
 		listed := map[string]bool{}
 		var wrows [][]any
 		for _, w := range ps.Workspaces {
@@ -178,6 +177,12 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			arows = append(arows, []any{rep.Name, a.ID, a.WorkspaceID, a.ParentID, a.Title, a.Provider, a.Model, a.Thinking,
 				a.Status, a.Cwd, a.RequiresAttention, a.AttentionReason, nullTime(a.CreatedAt), nullTime(a.UpdatedAt),
 				nullTime(a.LastUserMessageAt)})
+		}
+		if err := keepBotAgents(ctx, tx, rep.Name, slices.Collect(maps.Keys(seen)), at); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM workspaces WHERE host = $1", rep.Name); err != nil { // and their agents
+			return err
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"workspaces"}, []string{"host", "id", "listed", "name", "kind", "status",
 			"directory", "project", "branch", "dirty", "additions", "deletions", "created_at", "activity_at",
@@ -210,6 +215,9 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
             WHERE a.host=$1 AND h.host=a.host AND h.agent_id=a.id AND h.archived`, rep.Name); err != nil {
 			return err
 		}
+		if err := confirmBotAgents(ctx, tx, rep.Name); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM workspace_diffs d WHERE d.host = $1
 			AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.host = d.host AND w.id = d.workspace_id AND w.listed)
             AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = d.host AND h.workspace_id = d.workspace_id)`, rep.Name); err != nil {
@@ -227,8 +235,12 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 // host that has left its account (its stream outlives its key a moment) keeps them: nobody's log
 // could say they went.
 func removeArchivedChats(ctx context.Context, tx pgx.Tx, host string, at time.Time) error {
+	// A transcript stays with its agent while Paseo has it, and for good with a run's or a bot turn's.
+	// This reads the tables, not recorded_agents, which rebuilds every kept agent to say so.
 	const gone = `FROM transcripts t WHERE t.host = $1
-		AND NOT EXISTS (SELECT 1 FROM recorded_agents a WHERE a.host = t.host AND a.id = t.agent_id)`
+		AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.host = t.host AND a.id = t.agent_id)
+		AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = t.host AND h.agent_id = t.agent_id)
+		AND NOT EXISTS (SELECT 1 FROM bot_turns b WHERE b.host = t.host AND b.agent_id = t.agent_id AND b.agent_id <> '')`
 	var some bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 `+gone+`)`, host).Scan(&some); err != nil || !some {
 		return err
@@ -255,7 +267,7 @@ func (r *Registry) List(ctx context.Context) ([]Host, error) {
 	return r.list(ctx, false, listScope{})
 }
 
-// AgentWorkspace finds agent agentID on host, including a run's archived agents, for transcript
+// AgentWorkspace finds agent agentID on host, including a run's or a bot's archived agents, for transcript
 // navigation (List, the live fleet, leaves them out, so they do not appear active or offer
 // workspaces to reuse): the agent, its workspace (with all its agents, in List's order) and the
 // workspace's other agents. It reads that one workspace, not the fleet. A host or agent it does not know is nil, nil.

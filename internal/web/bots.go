@@ -335,12 +335,21 @@ func (a *app) createBotThread(account int64, actor bot.Actor) http.HandlerFunc {
 }
 
 // postBotMessage: POST /api/bots/{id}/messages {"text", "threadId"?, "goalId"? or "notAnswer"?, "timeZone"?}: 201 the message, with
-// the turn queued to answer it.
+// the turn queued to answer it. An agent's token comes with its host's key and turn, when it has one
+// (workflow.HostKeyHeader), for the answer to come back to; "answerNote" says why none will.
 func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req botMessageRequest
 		if !decodeBot(w, r, &req) {
 			return
+		}
+		if actor.TokenID != "" {
+			host, err := a.sendingHost(r, account)
+			if err != nil {
+				botAnswer(w, err)
+				return
+			}
+			actor.Host, actor.SendingTurn = host, strings.TrimSpace(r.Header.Get(workflow.BotTurnHeader))
 		}
 		m, created, err := a.bots.Post(r.Context(), account, actor, r.PathValue("id"), bot.NewMessage{
 			ThreadID: req.ThreadID, Text: req.Text, ClientID: req.ClientMessageID, GoalID: req.GoalID, NotAnswer: req.NotAnswer, TimeZone: req.TimeZone,
@@ -357,6 +366,15 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 		a.botEngine.Kick() // start its turn now, not at the next tick
 		botJSON(w, http.StatusCreated, m)
 	}
+}
+
+// sendingHost is the account's host whose key came with an agent's token, "" for none.
+func (a *app) sendingHost(r *http.Request, account int64) (string, error) {
+	host, acct, err := a.store.HostIdentity(r.Context(), r.Header.Get(workflow.HostKeyHeader))
+	if err != nil || acct.ID != account {
+		return "", err
+	}
+	return host, nil
 }
 
 // putBotFile: PUT /api/bots/{id}/files {"path", "content", "expectSha256"?}: 200 the file

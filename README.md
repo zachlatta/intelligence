@@ -173,6 +173,8 @@ The hierarchy is hosts > workspaces > agents:
   receipt (made before the daemon kept them, or opened rather than created) has no tag.
 - `agents`: every unarchived agent, in its workspace (`host`, `workspace_id`), with its model,
   thinking level, status, attention, parent (for sub-agents) and times.
+- `bot_turn_agents`: the last a host reported of each agent that ran a bot's turn and has since left
+  `agents` (Transcripts, below). `recorded_agents` shows live agents, these and those of runs.
 - `transcripts` and `transcript_entries`: each agent's transcript, its projected Paseo timeline.
   An entry keeps the daemon's item whole (`item`, jsonb); `kind` (user_message, assistant_message,
   reasoning, tool_call, ...), `tool`, `status` and `text` are generated from it. `text` is empty for a
@@ -5221,7 +5223,8 @@ existing workspace command.
 A run keeps the last reported metadata for its orchestrator, project finder and sub-agents,
 including descendants in other workspaces and agents archived before the last step. Host reports
 save these snapshots in `workflow_run_agents`. `recorded_agents`, `recorded_workspaces` and
-`recorded_workspace_status` combine live rows with history. Each account can read only its own runs.
+`recorded_workspace_status` combine live rows with history (archived bot agents too: Transcripts, below).
+Each account can read only its own runs.
 The run page still lists these agents after archiving, and their transcript links still work.
 Their synced transcripts and last workspace diffs remain in `transcripts`, `transcript_entries`
 and `workspace_diffs`; late transcript batches are accepted too. History preserves what the host
@@ -6137,6 +6140,17 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   chain of requests and answers has at most 5 requests, whoever began it (`mayHandOnTx`); the sixth is refused, and
   the bot tells the owner or stops. `--no-answer` on `bot delegate` and `bot message` asks for none; `--urgent` puts the
   message before the bot's other background work.
+  A message sent with an agent approval token (`intelligence bot message`) carries the turn it was sent from
+  (`bot_messages.from_turn_id`) when the server is shown it: with the token the command sends the host's key and
+  the turn (`--turn`, else as for `intelligence bot reply`), and the server takes the turn only when that host
+  runs it now on the agent that sends, and the token was not asked for by an agent of another bot
+  (`askingTurnTx`). So a token goes on working when the bot's agent changes, each of a bot's turns hears its own
+  answers, and a bot's token names no other bot's turn. A token that no bot's agent is known to have asked for has
+  only the host's key, the turn and the agent id its sender gives to go by, and the bots of a host share its key.
+  What a bot sends back itself in the turn that has the question is its answer. The message gets no more trust:
+  it stays `external_untrusted`, and only carries along what the owner asked, as a delegated one does. When it
+  wants an answer and none can come back (no turn shown, one that has ended, an agent of no bot, a bot with the
+  switch off), it is sent all the same, and the command says so with why and how to read the answer (`answerNote`).
 - *Each side knows of the other.* The main chat's turn is given every post there that its session
   did not write, and at most 10 lines on what the background did since its last turn, with the query
   that reads more. A background turn is given the owner's messages in the main chat since its last
@@ -6635,7 +6649,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
 | `PUT /api/bots/owner-rules` `{"content", "expectSha256"?}` | owner only | 200 the rules saved, with a revision; 409 when they are not the ones `expectSha256` names (`new`: never set), 413 past 16 KiB, 403 for any agent token or host key |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); with a token, the headers `X-Intelligence-Host-Key` and `X-Intelligence-Bot-Turn` show the turn it is sent from, and `answerNote` in the answer says why nothing will come back; `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
@@ -7317,7 +7331,15 @@ timeline) replaces the copy.
 agent, which starts a closed agent again. An agent's transcript is copied while it is loaded and
 kept after Paseo closes it; one closed before syncing reached it has none until it is opened again.
 A transcript goes when its agent is gone from a connected host's report (archived), unless a
-workflow run retains that agent; a host that loses its daemon keeps its transcripts.
+workflow run retains that agent or it ran a bot's turn; a host that loses its daemon keeps its transcripts.
+
+**A bot's agent stays readable once archived.** As an agent a bot turn names (`bot_turns.host`,
+`agent_id`) leaves the host's reports, its last row and its workspace's are kept in `bot_turn_agents`
+(`internal/fleet/bot_history.go`), one row for each agent, for as long as its host and bot are there.
+`recorded_agents`, `recorded_workspaces` and `archived_workflow_agents` read them, so its page opens as an
+archived run agent's does: closed and read-only. An outage keeps the rows of all of them, and only a
+connected daemon's report marks one `archived`. It is not in `agents`, so nothing counts it as live; back in
+Paseo, its live row is the only one again.
 
 ### Talking to Paseo
 

@@ -127,7 +127,7 @@ func TestAnAccountScanReadsTheAccountOnce(t *testing.T) {
 }
 
 // A lookup of one host's agent or workspace in the recorded views (live plus archived) reaches
-// workflow_run_agents as a condition on its own leakproof columns (so it works under the account
+// workflow_run_agents and bot_turn_agents as a condition on their own leakproof columns (so it works under the account
 // RLS role as well as owner), reading only that host's and agent's or workspace's captures.
 func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 	t.Parallel()
@@ -140,34 +140,39 @@ func TestRecordedViewsFilterArchivedAgentsOnTheirOwnColumns(t *testing.T) {
 		"EXPLAIN SELECT count(*) FROM recorded_agents WHERE host = 'h' AND workspace_id = 'w'": {"agent_workspace_id = 'w'", "host = 'h'"},
 	} {
 		plan := strings.Join(strings1(t, d.Owner, q), "\n")
-		var scans []string
 		lines := strings.Split(plan, "\n")
-		for i, l := range lines {
-			if !strings.Contains(l, "on workflow_run_agents") {
-				continue
-			}
-			// Skip the anti-join lookup for newer captures of the matched (host, agent_id);
-			// it is already driven by each outer matched row's (host, agent_id).
-			if strings.Contains(l, "newer") {
-				continue
-			}
-			scan := l
-			for _, next := range lines[i+1:] {
-				if !strings.Contains(next, "Cond:") && !strings.Contains(next, "Filter:") {
-					break
+		for _, table := range []string{"workflow_run_agents", "bot_turn_agents"} {
+			var scans []string
+			for i, l := range lines {
+				if !strings.Contains(l, "on "+table) {
+					continue
 				}
-				scan += "\n" + next
+				// Skip the anti-join lookup for newer captures of the matched (host, agent_id);
+				// it is already driven by each outer matched row's (host, agent_id).
+				if strings.Contains(l, "newer") {
+					continue
+				}
+				scan := l
+				for _, next := range lines[i+1:] {
+					if !strings.Contains(next, "Cond:") && !strings.Contains(next, "Filter:") {
+						break
+					}
+					scan += "\n" + next
+				}
+				scans = append(scans, scan)
 			}
-			scans = append(scans, scan)
-		}
-		if len(scans) == 0 {
-			t.Errorf("%s reads no workflow_run_agents:\n%s", q, plan)
-			continue
-		}
-		for _, scan := range scans {
-			for _, w := range want {
-				if !strings.Contains(scan, w) {
-					t.Errorf("%s: a scan of workflow_run_agents lacks %q, so it reads every capture:\n%s", q, w, plan)
+			if len(scans) == 0 {
+				t.Errorf("%s reads no %s:\n%s", q, table, plan)
+				continue
+			}
+			for _, scan := range scans {
+				for _, w := range want {
+					if table == "bot_turn_agents" { // its agent's workspace is its workspace
+						w = strings.ReplaceAll(w, "agent_workspace_id", "workspace_id")
+					}
+					if !strings.Contains(scan, w) {
+						t.Errorf("%s: a scan of %s lacks %q, so it reads every capture:\n%s", q, table, w, plan)
+					}
 				}
 			}
 		}

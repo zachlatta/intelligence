@@ -144,6 +144,10 @@ type Actor struct {
 	TokenID string // the agent approval token, for an agent
 	AgentID string // the agent's PASEO_AGENT_ID, when it sent one
 	TurnID  string // the turn, for a bot's own writes
+
+	// Where an agent with a token says it sends from (askingTurnTx): the host whose key came with the token
+	// ("": none), and the turn it says it runs there.
+	Host, SendingTurn string
 }
 
 // Owner's content is the account's own words (origin owner).
@@ -920,6 +924,8 @@ type Message struct {
 	TurnID    string    `json:"turnId,omitempty"`
 	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (Post)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
+	// AnswerNote tells an agent that sent it with a token, and wants an answer, why none will come back (Post).
+	AnswerNote string `json:"answerNote,omitempty"`
 
 	// How it is bound to others (bot_messages has each, and its comments say what it is; 0, "" and false
 	// for none). reports: it has a turn of its own, whose answer goes on to the owner (bot_turns.reports).
@@ -1152,6 +1158,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 		}
 		m := Message{ThreadID: thread, Origin: actor.Origin, Author: actor.Name, Body: text}
 		var answers *ownerPost
+		var lost string
 		if actor.Origin == OriginOwner {
 			if in.PostID != "" {
 				if answers, err = answeredPostTx(ctx, tx, b, thread, in.PostID); err != nil {
@@ -1160,7 +1167,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 			}
 		} else {
 			m.noAnswer, m.urgent = in.NoAnswer, in.Urgent
-			if m.fromTurn, m.askedID, err = askingTurnTx(ctx, tx, account, actor); err != nil {
+			if m.fromTurn, m.askedID, lost, err = askingTurnTx(ctx, tx, account, actor, b.ID); err != nil {
 				return err
 			}
 		}
@@ -1171,6 +1178,9 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 		}
 		if err != nil {
 			return err
+		}
+		if lost != "" && !in.NoAnswer {
+			out.AnswerNote = lostAnswerNote(out.ID, lost)
 		}
 		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
 			return err

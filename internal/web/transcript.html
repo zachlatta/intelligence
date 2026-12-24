@@ -268,7 +268,7 @@
   {{end}}
   </main>
 </div>
-{{if .Agent.Archived}}<div class="wrap"><p class="banner note">This agent was archived with its workflow run. This transcript is read-only.</p></div>{{else}}
+{{if .Agent.Archived}}<div class="wrap"><p class="banner note">This agent was archived. This transcript is read-only.</p></div>{{else}}
 <form id="chat" class="chat" data-commands="{{.Chat.Commands}}" data-agent="{{.Agent.ID}}" data-host="{{.Host}}"
   data-pending-sql="{{.Chat.PendingSQL}}" data-queue-ttl="{{.Chat.QueueTTL}}" data-status="{{.Agent.Status}}"{{if .Chat.Dictation}} data-dictation="{{.Chat.Dictation}}"{{end}}><div class="wrap">
   <ul id="pending" class="pending" aria-label="Messages not yet delivered" hidden></ul>
