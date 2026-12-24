@@ -72,10 +72,12 @@ describe("secret refusal", () => {
   });
   test("tokens and labelled passwords", () => {
     expect(looksSecret("ghp_" + "A1b2C3d4".repeat(4))).toBe(true);
+    expect(looksSecret("ibak_" + "a".repeat(40))).toBe(true);
     expect(looksSecret("igt_" + "a".repeat(40))).toBe(true);
     expect(looksSecret("password=hunter2hunter2")).toBe(true);
     expect(looksSecretKeyLines(KEY + " passphrase: example")).toBe(true);
     expect(looksSecretKeyLines(KEY + " github_pat_" + "x".repeat(20))).toBe(true);
+    expect(looksSecretKeyLines(KEY + " ibak_" + "a".repeat(40))).toBe(true);
     // a credential on its own line, or in a line's first two fields, is not exempt
     expect(looksSecretKeyLines(KEY + "\nghp_" + "A1b2C3d4".repeat(4))).toBe(true);
     expect(looksSecretKeyLines("ssh-ed25519 ghp_" + "A1b2C3d4".repeat(4))).toBe(true);

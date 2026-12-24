@@ -131,7 +131,7 @@
 
   // internal/web/ts/lib/sshtargets.ts
   var PRIVATE_KEY_RE = /PRIVATE KEY|Proc-Type:\s*4,ENCRYPTED|PuTTY-User-Key-File|BEGIN SSH2 ENCRYPTED/i;
-  var TOKEN_RE = /\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|sk_live_|rk_live_|pdw_|ibk_|imcp_|iwfk_|irt_|igt_)[A-Za-z0-9_-]{8,}|\bAKIA[0-9A-Z]{16}\b|\b(password|passphrase|passwd|secret|token|api[_-]?key)\s*[:=]/i;
+  var TOKEN_RE = /\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|sk_live_|rk_live_|pdw_|ibk_|ibak_|imcp_|iwfk_|irt_|igt_)[A-Za-z0-9_-]{8,}|\bAKIA[0-9A-Z]{16}\b|\b(password|passphrase|passwd|secret|token|api[_-]?key)\s*[:=]/i;
   function looksSecret(value) {
     return PRIVATE_KEY_RE.test(value) || TOKEN_RE.test(value);
   }
