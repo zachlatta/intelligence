@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -17,9 +16,10 @@ import (
 
 // EvacuateFromDevbox moves a started V1 (paseo) run off a devbox that is expiring, or lacks a login
 // the run needs (devbox_return.go), back to its home host (resolveHomeHost): re-queued there with
-// its step and worktree branch, which the caller has had the box save (SaveDevboxWork). Returns a
-// *Refusal if no non-ephemeral host of the account's has its project, and an error if that work is
-// not stored or the run is not a V1 run, so the caller can fall back to stopping the run.
+// its step, its sign-off approval (moved_approval.go) and its worktree branch, which the caller has
+// had the box save (SaveDevboxWork). Returns a *Refusal if no non-ephemeral host of the account's has
+// its project, and an error if that work is not stored or the run is not a V1 run, so the caller can
+// fall back to stopping the run.
 func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
@@ -128,7 +128,7 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 
 		// A run whose step needs the answer to an ask ahead, or that waits on an ask for a secret or one
 		// that is Zach's alone to answer, waits for it at home without an agent, its ask still on show,
-		// and starts with the answer (answerForHome).
+		// and starts with the answer (answerForHome). An approval with a hold is that answer.
 		status, note := Queued, ""
 		ahead, err := openAheadAsk(ctx, tx, r.ID)
 		if err != nil {
@@ -141,11 +141,15 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			if err != nil {
 				return err
 			}
+			held, err := waitingHold(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
 			secrets, err := pendingSecretNames(ctx, tx, r.ID)
 			if err != nil {
 				return err
 			}
-			if by != "" || len(secrets) > 0 {
+			if (by != "" && held == "") || len(secrets) > 0 {
 				status = Waiting
 			}
 		}
@@ -276,8 +280,8 @@ func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repos []repoRef) (ho
 }
 
 // loadRescheduledResumeContext builds the handoff section included in OrchestratorPrompt when a
-// rescheduled V1 run restarts on its home host: the move reason, resumed step, worktree branch,
-// and any undelivered human reply or latest reply/ask context.
+// rescheduled V1 run restarts on its home host: the move reason, resumed step, worktree branch, its
+// sign-off approval (moved_approval.go), what was not delivered before the move, and the latest reply.
 func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Definition) (string, error) {
 	var fromHost, moveReason string
 	err := tx.QueryRow(ctx, `SELECT from_host, reason
@@ -332,22 +336,32 @@ func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Defin
 		fmt.Fprintf(&b, "\nWhat the agent there said it was missing (try it again here before you ask anyone):\n\n%s\n", missing)
 	}
 
-	if strings.TrimSpace(r.ResumePrompt) != "" {
-		fmt.Fprintf(&b, "\nUndelivered human reply from before the move:\n\n%s\n", strings.TrimSpace(r.ResumePrompt))
-	} else {
-		// Check whether a reply event arrived after the latest ask event (e.g. human answered
-		// right before teardown), and surface it so the new orchestrator has the answer.
-		var latestReply string
-		var replyAt time.Time
-		err := tx.QueryRow(ctx, `SELECT text, at FROM workflow_run_events
-			WHERE run_id = $1 AND kind = 'reply'
-			ORDER BY id DESC LIMIT 1`, r.ID).Scan(&latestReply, &replyAt)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return "", err
-		}
-		if strings.TrimSpace(latestReply) != "" {
-			fmt.Fprintf(&b, "\nLatest human reply recorded before the move:\n\n%s\n", strings.TrimSpace(latestReply))
-		}
+	approval, err := approvalAfterMove(ctx, tx, r)
+	if err != nil {
+		return "", err
+	}
+	if approval != nil {
+		fmt.Fprintf(&b, "\n%s\n", approval.tell(r.ID))
+	}
+
+	undelivered := strings.TrimSpace(r.ResumePrompt)
+	if undelivered != "" {
+		fmt.Fprintf(&b, "\nNot delivered before the move (a reply, or notices that came while the run waited):\n\n%s\n", undelivered)
+	}
+	// The latest reply too, unless it is in what was not delivered or an approval came after it: a
+	// notice waiting beside it must not hide a human's answer from the new orchestrator.
+	var latestReply string
+	var replyEvent int64
+	err = tx.QueryRow(ctx, `SELECT text, id FROM workflow_run_events
+		WHERE run_id = $1 AND kind = 'reply'
+		ORDER BY id DESC LIMIT 1`, r.ID).Scan(&latestReply, &replyEvent)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	latestReply = strings.TrimSpace(latestReply)
+	carried := strings.Contains(undelivered, latestReply) || (undelivered != "" && r.ResumeEventID != nil && *r.ResumeEventID == replyEvent)
+	if latestReply != "" && !carried && (approval == nil || replyEvent > approval.event) {
+		fmt.Fprintf(&b, "\nLatest human reply recorded before the move:\n\n%s\n", latestReply)
 	}
 	return b.String(), nil
 }

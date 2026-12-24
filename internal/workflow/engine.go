@@ -1854,14 +1854,38 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		if (rescheduled || lost) && r.Step >= 0 && r.Step < len(r.Def.Steps) {
 			nextStep = r.Step
 		}
+		// A run approved before its move is still approved at the same commit, and waits again on
+		// what its approval is held for (moved_approval.go).
+		status := Running
+		if rescheduled && !lost {
+			approval, err := approvalAfterMove(ctx, tx, r)
+			if err != nil {
+				return err
+			}
+			switch {
+			case approval == nil:
+			case approval.ended != "":
+				if err := e.endMovedApproval(ctx, tx, r, *approval); err != nil {
+					return err
+				}
+			case approval.waits:
+				status = Waiting
+			}
+		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, step = $3, workspace_id = $4, orchestrator_id = $5,
 			pending_command = NULL, resume_prompt = '', resume_event_id = NULL, error='', start_retry_at=NULL, start_retry_queued=false, updated_at = $6 WHERE id = $1`,
-			r.ID, Running, nextStep, res.WorkspaceID, res.AgentID, at)
+			r.ID, status, nextStep, res.WorkspaceID, res.AgentID, at)
 		if err != nil {
 			return err
 		}
-		r.Status, r.Step, r.WorkspaceID, r.Orchestrator = Running, nextStep, res.WorkspaceID, res.AgentID
-		return e.deliverQueuedInputs(ctx, tx, r, nil)
+		r.Status, r.Step, r.WorkspaceID, r.Orchestrator = status, nextStep, res.WorkspaceID, res.AgentID
+		if err := e.deliverQueuedInputs(ctx, tx, r, nil); err != nil || status != Waiting {
+			return err
+		}
+		if err := e.refreshActivity(ctx, tx, r); err != nil {
+			return err
+		}
+		return e.parkRun(ctx, tx, r) // once its first turn, which only reads this, is over
 	})
 	if err == nil {
 		flushEnded()
@@ -3697,7 +3721,7 @@ func stepRequiresHumanSignoff(r run) bool {
 // explicit typed approval event (kind='signoff_approved', api_key_id IS NULL), from Zach's browser
 // or an agent approval token he granted the approve action, strictly after the latest ask on this
 // visit. Plain replies, rejections, email replies, API-key calls, and approvals from earlier
-// visits or before a re-ask never satisfy this check.
+// visits, before a re-ask or ended by a move (moved_approval.go) never satisfy this check.
 func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step int) (bool, error) {
 	var visitStart int64
 	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events
@@ -3715,7 +3739,8 @@ func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step 
 	var approved bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_events
 		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND mcp_token_id IS NULL AND actor_host IS NULL AND id > $3
-		AND NOT EXISTS (SELECT 1 FROM signoff_changes c WHERE c.run_id = $1 AND c.approved_event_id = workflow_run_events.id AND c.hold_state NOT IN ('', 'released')))`,
+		AND NOT EXISTS (SELECT 1 FROM signoff_changes c WHERE c.run_id = $1 AND c.approved_event_id = workflow_run_events.id AND c.hold_state NOT IN ('', 'released'))
+		AND NOT EXISTS (SELECT 1 FROM workflow_run_events x WHERE x.run_id = $1 AND x.kind = '`+approvalEnded+`' AND x.id > workflow_run_events.id))`,
 		runID, step, askID).Scan(&approved); err != nil {
 		return false, err
 	}

@@ -278,11 +278,12 @@ func waitingHold(ctx context.Context, tx pgx.Tx, runID string) (string, error) {
 }
 
 // ReconcileHolds ends the holds that are over: each run goes on with its approval, or asks again
-// when the run it was held for will not land.
+// when the run it was held for will not land. A run on its way to another host keeps its hold as it is
+// until it is there (moved_approval.go).
 func (e *Engine) ReconcileHolds(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT c.account_id, c.run_id::text FROM signoff_changes c
 		JOIN workflow_runs r ON r.id = c.run_id LEFT JOIN workflow_runs o ON o.id = c.hold_run_id
-		WHERE c.hold_state = 'waiting' AND (r.status NOT IN ('waiting', 'parked_signoff') OR o.id IS NULL OR o.status IN ('succeeded', 'failed', 'canceled')
+		WHERE c.hold_state = 'waiting' AND NOT `+holdMoving+` AND (r.status NOT IN ('waiting', 'parked_signoff') OR o.id IS NULL OR o.status IN ('succeeded', 'failed', 'canceled')
 			OR (c.hold_kind = 'lands' AND `+ranLand+`))
 		ORDER BY c.id LIMIT 200`)
 	if err != nil {
@@ -327,14 +328,19 @@ func (e *Engine) settleHold(ctx context.Context, tx pgx.Tx, account int64, runID
 	var id int64
 	var step int
 	var kind, prompt string
+	var moving bool
 	var o holdRun
-	err = tx.QueryRow(ctx, `SELECT c.id, c.step, c.hold_kind, c.hold_prompt FROM signoff_changes c WHERE c.run_id = $1 AND c.hold_state = 'waiting'`,
-		r.ID).Scan(&id, &step, &kind, &prompt)
+	err = tx.QueryRow(ctx, `SELECT c.id, c.step, c.hold_kind, c.hold_prompt, `+holdMoving+`
+		FROM signoff_changes c JOIN workflow_runs r ON r.id = c.run_id WHERE c.run_id = $1 AND c.hold_state = 'waiting'`,
+		r.ID).Scan(&id, &step, &kind, &prompt, &moving)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // settled meanwhile
 	}
 	if err != nil {
 		return err
+	}
+	if moving {
+		return nil // settled once the run is there
 	}
 	if (r.Status != Waiting && r.Status != ParkedSignoff) || r.Step != step {
 		return e.withdrawHold(ctx, tx, r.ID, "the run moved on or ended")

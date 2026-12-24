@@ -1530,7 +1530,7 @@ guessed from a task's text.
   saved is kept for that agent too.
 - **An ask that waits.** A run that leaves its box while it waits on an ask only the owner may answer, or
   for a secret, waits at home the same way. The agent that starts with the answer is told the question
-  too. A run on any other ask goes on at home without the answer.
+  too. A run on any other ask, or whose ask was approved with a hold, goes on at home at once.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`, or another host's folder for a
@@ -3049,6 +3049,18 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   did not happen, so the approval no longer stands and the run asks again, with the reason above its
   note. It neither waits forever nor lands unseen. A run that succeeds with no land reported releases
   both kinds.
+- **A move off a burst devbox keeps the approval and its hold** when the run comes home at the same step
+  and the same commit (`internal/workflow/moved_approval.go`). While the run is `queued` or `starting`
+  on its way, the hold only waits: it is neither withdrawn nor released, whatever the other run does,
+  and `land_approvals` has no row for it. Once home, the run waits again and asks nobody: its new
+  orchestrator is told that the sign-off is approved, at which commit and what it is held for, beside
+  anything not delivered before the move. A pass of the checks is recorded in one checkout, so one from
+  the devbox stays there: where the repository declares tests `land` asks for `checks` at home first,
+  and the approval stands meanwhile. If the other run landed meanwhile the run goes on; if it failed or
+  was canceled, the run asks again, as above. At another commit (work that was not committed before the
+  move counts as one), or when the ask recorded no commit, the approval ends (an `approval_ended` event
+  says why) and the new orchestrator asks again. A run that moves on, goes back or ends loses its hold
+  as before. This is for V1 runs; a V2 run placed again after its host was lost keeps no hold.
 - **Never a send-back only to rebase.** The bot prompt and every sign-off step's text tell whoever
   signs off to approve, with a hold if another run must land first.
 

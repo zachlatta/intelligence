@@ -189,7 +189,7 @@ func (e *Engine) answerForHome(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false,
-		escalated_reason = '', resume_prompt = $3, resume_event_id = CASE WHEN $2 = 'queued' THEN $5::bigint ELSE resume_event_id END, updated_at = $4 WHERE id = $1`, r.ID, status, prompt, e.Now(), event); err != nil {
+		escalated_reason = '', resume_prompt = $3, resume_event_id = $5, updated_at = $4 WHERE id = $1`, r.ID, status, prompt, e.Now(), event); err != nil {
 		return false, err
 	}
 	r.Status = status
