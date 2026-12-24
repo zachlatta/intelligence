@@ -77,8 +77,11 @@ var promptsBeforeChannels = map[string]string{
 	"owner_main, main":            "6f653757e8e8d40021286c46503128a9ac15d21fcdc3d624f6cc4c8b782977d5",
 }
 
+// finalNote is what a message turn is told of its final answer, but to a bot with LegacyPrompt.
+const finalNote = " It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + "."
+
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the
-// prompt it got before Channels, but for ackPrompt, and its sessions carry on (the same rules hash).
+// prompt it got before Channels, but for ackPrompt and finalNote, and its sessions carry on (the same rules hash).
 func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 	t.Parallel()
 	for name, in := range promptCases() {
@@ -90,7 +93,10 @@ func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 		if n := strings.Count(turn, ackPrompt); n != asked {
 			t.Errorf("%s: told of acks %d times, want %d", name, n, asked)
 		}
-		turn = strings.Replace(turn, ackPrompt, "", 1)
+		if n := strings.Count(turn, finalNote); n != asked {
+			t.Errorf("%s: told %d times that its final answer is posted after a reply too, want %d", name, n, asked)
+		}
+		turn = strings.Replace(strings.Replace(turn, ackPrompt, "", 1), finalNote, "", 1)
 		sum := sha256.Sum256([]byte(system + "\x00" + turn + "\x00" + SharedRulesHash(in.Bot)))
 		if got := hex.EncodeToString(sum[:]); got != promptsBeforeChannels[name] {
 			t.Errorf("%s: %q: %q,", name, name, got)
