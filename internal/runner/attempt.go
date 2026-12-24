@@ -655,6 +655,9 @@ func (m *Manager) launchAttempt(ctx context.Context, r *run, kind, cmdID string,
 		return err
 	}
 	if res.ExitCode != 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("starting %s in the container failed (exit %d): %s", kind, res.ExitCode, lastLines(Redact(res.Output), 20))
 	}
 	return nil

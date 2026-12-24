@@ -189,6 +189,7 @@ sleep 60
 				errCh <- err
 			}()
 			waitForFile(t, started, 5*time.Second)
+			waitForFile(t, filepath.Join(h.ioDir, "gate-"+attemptTestCmd1, attemptPIDFile), 5*time.Second)
 			cancel1()
 			if err := <-errCh; !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancel cmd1: %v", err)
@@ -735,7 +736,9 @@ func TestAttemptAliveScriptFailsClosedOnToolFailure(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 
 	// Start a real session/process-group leader with the exact attempt marker in /proc/<pid>/cmdline.
-	launch := fmt.Sprintf(`setsid sh -c 'printf "%%s\n" "$$" > "$1"; sleep 60' %q %q </dev/null >/dev/null 2>&1 &`, marker, pidFile)
+	// Write the PID file atomically so waitForFile never sees an empty file, and follow sleep with
+	// ":" so shells like Alpine's ash do not exec-replace themselves with sleep (dropping the marker).
+	launch := fmt.Sprintf(`setsid sh -c 'printf "%%s\n" "$$" > "$1.tmp" && mv -f "$1.tmp" "$1"; sleep 60; :' %q %q </dev/null >/dev/null 2>&1 &`, marker, pidFile)
 	if out, err := exec.Command("sh", "-c", launch).CombinedOutput(); err != nil {
 		t.Fatalf("launch tracked proc: %v: %s", err, out)
 	}
