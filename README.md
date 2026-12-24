@@ -417,7 +417,7 @@ The hierarchy is hosts > workspaces > agents:
   host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation),
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
   an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
-  its end and idle timeout, syncs, why and when it was revoked here and in PDW, and the token only
+  its end and idle timeout, syncs, last use, why and when it was revoked here and in PDW, and the token only
   as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
@@ -611,22 +611,31 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   `intelligence broker wipe` on the devbox. A lease past its end expires (`revoke_reason =
   'expired'`) and wipes the same way. A devbox lost at teardown holds no refresh token: at most
   access tokens that end within an hour (Antigravity), 8 hours (Claude) or 10 days (Codex).
-- **PDW access** (`internal/pdwtokens`). With `DEVBOXES_PDW_ADMIN_TOKEN`, each host the broker
-  leases to with `broker_lease_hosts.pdw` on (every devbox, from when it turns ready; a long-lived
-  host only when set with `"pdw": true` on `POST /api/broker/hosts`, below) gets its own PDW token in its lease sync, like a
-  Tailscale ephemeral key: agent scope (PDW's tools API only, what the `pdw` CLI calls), a hard end
-  (`DEVBOXES_PDW_TOKEN_TTL`, default 24 hours) and an idle timeout (`DEVBOXES_PDW_IDLE_TIMEOUT`,
-  default 4 hours), named after the host in PDW's token list. The host writes it RAM-only as the
-  `pdw` CLI's config (`pdw-config.json` in its leased-credentials directory) and links
-  `~/.config/pdw/config.json` to it unless the host has its own `pdw` login there, so every agent's
-  `pdw` is signed in and no token reaches a disk. The server replaces the token before half its idle
-  timeout (or TTL) has passed, so it never idles out under an agent, and revokes the old one in PDW
-  five minutes later; when PDW cannot mint, the host keeps the one it holds. Teardown (with the
-  leases) or leaving the broker revokes it here at once and in PDW within a minute; a box that dies
-  without a teardown holds a token that ends on its own. Each devbox's agents reach PDW directly,
-  not through the agent proxy (Ephemeral devboxes, below). This token cannot sign session uploads:
-  with `DEVBOXES_PDW_INGEST_SECRET`, burst devboxes, and no other host, also get an upload-only key
-  in the same sync, as `pdw-ingest.env` (`deploy/devbox/README.md`, Session uploads).
+- **PDW access** (`internal/pdwtokens`, `internal/web/host_pdw.go`). With
+  `DEVBOXES_PDW_ISSUER_TOKEN`, each host the broker leases to with `broker_lease_hosts.pdw` on (every
+  devbox, from when it turns ready; a long-lived host only when set with `"pdw": true` on `POST
+  /api/broker/hosts`, below) can read PDW, and only read it. The setting is a PDW delegated issuer
+  (`pdw token create --scope issuer`, PDW's `docs/agents/access-tokens.md`), which can only mint, list
+  and revoke its own short-lived agent tokens; PDW's master secret is refused, and so is the
+  `DEVBOXES_PDW_ADMIN_TOKEN` this replaced. Use one of its own, not the secret broker's, so revoking
+  either leaves the other working. The server mints one PDW token per host (agent scope, a hard end
+  of `DEVBOXES_PDW_TOKEN_TTL`, default and at most 24 hours, an idle timeout of
+  `DEVBOXES_PDW_IDLE_TIMEOUT`, 5 minutes to the default 1 hour, and PDW's own limits on top), named
+  `intelligence-run-<host>` in PDW's token list with the labels `run_id` `host-<host>` and
+  `workflow_id` `host-read-access`. PDW cannot make such a token read-only, so the server keeps it,
+  and the host's lease sync carries a key of the host's own (`ihp_...`) to
+  `/api/host-pdw/api/tools`, which passes on PDW's read tools (the secret broker's list,
+  `secretbroker.PDWAllows`) and answers 403 to every other. The host writes the key RAM-only as the
+  `pdw` CLI's config (`pdw-config.json` in its leased-credentials directory), with the address it
+  reaches this server at, and links `~/.config/pdw/config.json` to it unless the host has its own
+  `pdw` login there, so every agent's `pdw` works. The server replaces the token and its key before
+  half its idle timeout (or TTL) has passed and revokes the old one in PDW five minutes later; when
+  PDW cannot mint, the host keeps the one it holds, and one PDW refuses is replaced on the next sync.
+  Teardown (with the leases) or leaving the broker ends the key at once, a just-replaced one too, and
+  the token in PDW within a minute. `host_pdw_tokens` has each token's id, end, last use and revoke.
+  This key cannot sign session uploads: with `DEVBOXES_PDW_INGEST_SECRET`, burst devboxes, and no
+  other host, also get an upload-only key in the same sync, as `pdw-ingest.env`
+  (`deploy/devbox/README.md`, Session uploads), and those uploads go to PDW directly.
 
 ### Run credentials (V2)
 
@@ -4345,7 +4354,8 @@ queue for a run on host auto or one nobody named a host for, `replace` after a l
 `workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
 
 **Burst devboxes and logins.** A burst devbox (`hosts.ephemeral`) has no PDW login, vault agent or
-other login of the account's. So the system puts a run on one only when its workflow is listed in
+other login of the account's; at most it reads PDW through this server (Subscription broker, PDW
+access), which placement does not count on. So the system puts a run on one only when its workflow is listed in
 `devbox_allowed_work` for the GitHub repository of every directory it works in, matched by the origin
 the account's hosts report. A scheduled run never qualifies, nor does one that retries or continues a
 scheduled run, or one whose project is not chosen yet; whatever is not listed waits for its own
@@ -4378,7 +4388,9 @@ guessed from a task's text.
   with `--blocked-by credential`, neither waits for a person nor fails: its branch is pushed, and it is
   queued on its own host at the same step (a `devbox_return` event). Its new orchestrator is told that part of
   the step may be done already, and to check before repeating anything outside the repository (a
-  message, an order). Any ask that would get a password field counts, on a sign-off step too. Any other ask
+  message, an order). Any ask that would get a password field counts, on a sign-off step too. An agent
+  on a box that reads PDW is told so when it starts, and that a PDW write, the vault, SSH to another
+  computer, or landing or deploying a project that takes one of those is a missing login too. Any other ask
   there must say what it is about with `--blocked-by`, or it is refused before anyone is asked, so a
   login asked for in other words is named first; a sign-off needs that only when its note mentions
   logins. After that it never goes to a box again, and asks as usual. An account with no
@@ -8845,7 +8857,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/broker/hosts` with `{"host", "providers", "leaseHours", "pdw"}`: signed-in session
   only (the Credentials page's **Lease**). The broker leases the host those providers' logins on
   its own and renews each lease before it ends (`broker_lease_hosts`); with `"pdw": true` the host
-  also gets an ephemeral PDW token (Subscription broker's PDW access, above). A new host defaults
+  also gets read-only PDW (Subscription broker's PDW access, above). A new host defaults
   to `["claude", "codex"]`, 24-hour leases and no PDW access; on a host already there, an omitted
   `providers` or `pdw` keeps what it has, so turning PDW access on is `{"host", "pdw": true}` and
   editing providers leaves PDW access as it is. Answers the host's settings (`host`, `kind`,
@@ -8858,11 +8870,17 @@ origin (another site's request is refused with 403), and those with a body must 
   "accessExpiresAt", "loginExpiresAt", "file"}]}` (`file` is base64 of the access-token-only
   credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. An
   active devbox also gets `"git"` (its GitHub credentials), and a host with PDW access `"pdw"`:
-  `{"baseUrl", "clientName", "token", "tokenId", "expiresAt"}`, its ephemeral PDW token (PDW
-  access, above; a PDW failure leaves it out and is logged, never failing the sync). With
+  `{"basePath", "clientName", "token", "tokenId", "expiresAt"}`, its key to the read-only PDW route at
+  that path of this server (next; `tokenId` is PDW's id for the token behind it; a PDW failure leaves it out and is logged, never failing the sync). With
   `DEVBOXES_PDW_INGEST_SECRET`, an active devbox also gets `"pdwIngest"`: `{"baseUrl", "secret",
   "account"}`, its upload-only key, and may send `{"sessionUploader": {"running", "lastPassAt"}}`
   instead of `{}`, kept on its `devbox_instances` row. 503 without `INTELLIGENCE_SECRETS_KEY`.
+- `GET /api/host-pdw/api/tools` and `POST /api/host-pdw/api/tools/{tool}`, with `Authorization: Bearer
+  <client>:<the key of the host's lease sync>`: PDW's tools API for that host, read tools only (PDW
+  access, above). The answer is PDW's. Its own refusals are `{"error": {"code", "message"}}`: 401
+  `unauthorized` for a key that has ended, 403 `read_only` for any other tool, 413 over 4 MiB, 502
+  when PDW cannot be reached, and 503 when no issuer is set or PDW refused the token (try again in a
+  minute).
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
@@ -9402,9 +9420,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   proxy on the tailnet, on a US network) its agents reach Claude, OpenAI and Google through it
   (`HOST_AGENT_PROXY`, above), so the plans see one US network rather than a European datacenter;
   `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly, as does PDW's host
-  (`DEVBOXES_PDW_URL`, else `PDW_URL`) on its own. With `DEVBOXES_PDW_ADMIN_TOKEN` (a PDW secret
-  that may mint and revoke tokens; it needs `INTELLIGENCE_SECRETS_KEY`) each box's `pdw` is signed
-  in with its own ephemeral token (Subscription broker's PDW access, above). With
+  (`DEVBOXES_PDW_URL`, else `PDW_URL`) on its own. With `DEVBOXES_PDW_ISSUER_TOKEN` (a PDW
+  delegated issuer; it needs `INTELLIGENCE_SECRETS_KEY`) each box's `pdw` reads PDW through this
+  server (Subscription broker's PDW access, above). With
   `DEVBOXES_PDW_INGEST_SECRET` and `DEVBOXES_PDW_INGEST_ACCOUNT` each box sends its agent sessions to
   PDW while it lives, and the last of them before its disk is wiped. Every box of an account also presents
   one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,

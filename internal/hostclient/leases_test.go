@@ -306,7 +306,7 @@ func TestFetchLeaseBundleReadsPDW(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"leases": []any{},
-			"pdw": map[string]any{"baseUrl": "https://pdw.example.com", "clientName": "box", "token": "pdw_t_s", "tokenId": "t", "expiresAt": "2026-12-05T01:00:00Z"}})
+			"pdw": map[string]any{"basePath": "/api/host-pdw", "clientName": "box", "token": "pdw_t_s", "tokenId": "t", "expiresAt": "2026-12-05T01:00:00Z"}})
 	}))
 	defer srv.Close()
 	keyFile := filepath.Join(t.TempDir(), "host.key")
@@ -316,6 +316,9 @@ func TestFetchLeaseBundleReadsPDW(t *testing.T) {
 	b, err := FetchLeaseBundle(srv.Client(), srv.URL, &Keys{File: keyFile, Server: srv.URL, Host: "devbox-1"}, nil)(t.Context())
 	if err != nil || b.PDW == nil || b.PDW.Token != "pdw_t_s" || b.PDW.ClientName != "box" || b.PDW.ExpiresAt.IsZero() {
 		t.Fatalf("bundle %+v %v", b.PDW, err)
+	}
+	if b.PDW.BaseURL != srv.URL+"/api/host-pdw" {
+		t.Fatalf("PDW goes to %s, want the server this host syncs with", b.PDW.BaseURL)
 	}
 }
 

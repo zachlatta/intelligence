@@ -33,7 +33,7 @@ func TestParseIngest(t *testing.T) {
 		"http":                 {"PDW_URL": "http://pdw.example.com"},
 		"no account":           {"DEVBOXES_PDW_INGEST_ACCOUNT": ""},
 		"account with a space": {"DEVBOXES_PDW_INGEST_ACCOUNT": "person@example.com x"},
-		"the admin token":      {"DEVBOXES_PDW_ADMIN_TOKEN": key},
+		"the issuer token":     {"DEVBOXES_PDW_ISSUER_TOKEN": key},
 		"the voice memo key":   {"PDW_API_KEY": key},
 		"the notify key":       {"PDW_NOTIFY_KEY": key},
 		"the master token":     {"PDW_SECRET_TOKEN": key},

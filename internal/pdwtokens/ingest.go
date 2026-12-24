@@ -36,7 +36,7 @@ func ParseIngest(getenv func(string) string) (*devboxsecrets.PDWIngest, error) {
 	if !ingestSecretRe.MatchString(secret) {
 		return nil, errors.New("DEVBOXES_PDW_INGEST_SECRET must be letters, digits and . _ ~ + / = - only")
 	}
-	for _, name := range []string{"DEVBOXES_PDW_ADMIN_TOKEN", "PDW_SECRET_TOKEN", "PDW_API_KEY", "PDW_NOTIFY_KEY"} {
+	for _, name := range []string{"DEVBOXES_PDW_ISSUER_TOKEN", "PDW_SECRET_TOKEN", "PDW_API_KEY", "PDW_NOTIFY_KEY"} {
 		// a PDW token may be written with its client's name, and several in one variable
 		held := strings.FieldsFunc(getenv(name), func(r rune) bool { return strings.ContainsRune(":, \t\r\n", r) })
 		if slices.Contains(held, secret) {

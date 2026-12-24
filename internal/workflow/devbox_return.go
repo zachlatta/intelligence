@@ -25,13 +25,36 @@ import (
 // devboxPushTTL is how long a returning run's box has to push its branch before it goes home anyway.
 const devboxPushTTL = 10 * time.Minute
 
-// DevboxRule tells an agent on a burst devbox what it lacks and how to say that it matters.
-const DevboxRule = "This run is on a burst devbox, a temporary computer with no PDW login, no vault and none of the account's other logins. " +
-	"If a step needs one of them, never ask anyone for a login, and never paste, copy or set one up here. Commit your work, then run:\n\n" +
-	"  intelligence workflow fail --run {{run}} --blocked-by credential --why '<which login is missing, and what outside this repository you already did>'\n\n" +
-	"This does not fail the run: Intelligence pushes its branch and starts it again at this step on its own computer, where the logins are. It works once. " +
-	"An ask about anything else says what it is about, with --blocked-by (other needs --why '<one line>'); an ordinary sign-off needs none. " +
-	"Pass this rule to every worker."
+// What an agent on a burst devbox is told the box lacks, without and with read-only PDW.
+const (
+	devboxLacks = "This run is on a burst devbox, a temporary computer with no PDW login, no vault and none of the account's other logins. " +
+		"If a step needs one of them, never ask"
+	devboxLacksButReadsPDW = "This run is on a burst devbox, a temporary computer with no vault, no SSH to the account's other computers and none of its other logins. " +
+		"It has read-only PDW: the pdw command reads (sql, search, context, run, skills), and refuses anything that writes, sends or proposes. " +
+		"If a step needs anything the box lacks (a PDW write, the vault, another computer, or landing or deploying a project that takes one of those), never ask"
+)
+
+// devboxRule tells an agent of run on a burst devbox what it lacks and how to say that it matters.
+// pdw says the box holds read-only PDW access.
+func devboxRule(run string, pdw bool) string {
+	lacks := devboxLacks
+	if pdw {
+		lacks = devboxLacksButReadsPDW
+	}
+	return lacks + " anyone for a login, and never paste, copy or set one up here. Commit your work, then run:\n\n" +
+		"  intelligence workflow fail --run " + run + " --blocked-by credential --why '<which login is missing, and what outside this repository you already did>'\n\n" +
+		"This does not fail the run: Intelligence pushes its branch and starts it again at this step on its own computer, where the logins are. It works once. " +
+		"An ask about anything else says what it is about, with --blocked-by (other needs --why '<one line>'); an ordinary sign-off needs none. " +
+		"Pass this rule to every worker."
+}
+
+// hostReadsPDW says whether host holds live read-only PDW access (internal/pdwtokens).
+func hostReadsPDW(ctx context.Context, tx pgx.Tx, host string, now time.Time) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_pdw_tokens
+		WHERE host = $1 AND access_hash IS NOT NULL AND revoked_at IS NULL AND expires_at > $2)`, host, now).Scan(&ok)
+	return ok, err
+}
 
 // returnFromDevbox handles move m when it says that r, on a burst devbox, misses a login: r will go
 // home, nobody is asked, and it does not fail. handled is false for any other move or run.

@@ -242,8 +242,8 @@ type serverSettings struct {
 	DevboxGitUserName   string
 	DevboxGitUserEmail  string
 	DevboxTailnetDomain string
-	// DEVBOXES_PDW_ADMIN_TOKEN (with PDW_URL or DEVBOXES_PDW_URL, and INTELLIGENCE_SECRETS_KEY)
-	// gives each host the broker leases to with PDW access an ephemeral PDW token (pdwtokens).
+	// DEVBOXES_PDW_ISSUER_TOKEN (with PDW_URL or DEVBOXES_PDW_URL, and INTELLIGENCE_SECRETS_KEY)
+	// gives each host the broker leases to with PDW access read-only PDW (pdwtokens).
 	DevboxPDW *pdwtokens.Config
 	// DEVBOXES_PDW_INGEST_SECRET and DEVBOXES_PDW_INGEST_ACCOUNT (with PDW_URL or DEVBOXES_PDW_URL)
 	// let each burst devbox upload its agent sessions to PDW, and nothing else (pdwtokens.ParseIngest).
@@ -436,7 +436,7 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		return c, err
 	}
 	if c.DevboxPDW != nil && c.SecretBox == nil {
-		return c, errors.New("DEVBOXES_PDW_ADMIN_TOKEN needs INTELLIGENCE_SECRETS_KEY to seal the tokens it mints")
+		return c, errors.New("DEVBOXES_PDW_ISSUER_TOKEN needs INTELLIGENCE_SECRETS_KEY to seal the tokens it mints")
 	}
 	if c.DevboxPDWIngest, err = pdwtokens.ParseIngest(getenv); err != nil {
 		return c, err

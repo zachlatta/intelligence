@@ -11,7 +11,8 @@ import (
 )
 
 // A burst devbox has none of the account's logins: no PDW, no vault agent, nothing the account's
-// own computers were signed in to by hand. So the system puts a run on one only when its workflow
+// own computers were signed in to by hand. At most it reads PDW, through this server
+// (internal/pdwtokens), which placement does not count on. So the system puts a run on one only when its workflow
 // and repository are recorded as working without them (devbox_allowed_work), and never a scheduled
 // one. The rule itself is the SQL function devbox_allows, which every placement path asks (through
 // eligibleHosts, newRunHost and offDevbox here, and in internal/devbox's detector), so a run no one
@@ -298,7 +299,7 @@ func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string, preApproved
 	if home, _, err := resolveHomeHost(ctx, tx, r, r.repoRefs()); err != nil || home == "" {
 		return err
 	}
-	const login = "This run is on a burst devbox, which has no PDW, vault or other login, and nobody is asked for one here. " +
+	const login = "This run is on a burst devbox, which has no vault or other login and at most reads PDW, and nobody is asked for one here. " +
 		"If a login, password, token or access is missing in any way, ask again with --blocked-by credential: the run then goes back to its own computer, which may have it, and carries on there."
 	if preApproved {
 		return bad("%s\n\n%s", preApprovalRefusal(), login)

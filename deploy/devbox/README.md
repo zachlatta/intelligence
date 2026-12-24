@@ -52,8 +52,10 @@ What is in it, matching the primary agent host:
   repository at the build's commit; `DEVBOX_MIRRORS="org/repo[@ref] ..."` adds more, cloned with
   the build host's git access. Each origin is plain `https://github.com/<org>/<repo>.git` with no
   credentials; the build fails if a checkout's git config carries any.
-- UFW: deny all incoming, allow everything in on `tailscale0`, nothing else. OpenSSH listens but
-  only Tailscale reaches it (keys only, no root login).
+- UFW: deny all incoming, allow everything in on `tailscale0` and from containers on Docker's default
+  bridge (`docker0`: test suites reach the host through `host.docker.internal`), nothing else.
+  Networks Docker makes besides that one, V2 run containers' among them, do not reach the host this
+  way. OpenSSH listens but only those reach it (keys only, no root login).
 - Docker CE with the `local` log driver. Two layers keep containers off the public network:
   `daemon.json` sets `"ip": "127.0.0.1"`, so a plain `-p 8080:80` binds loopback only; and since
   an explicit `-p 0.0.0.0:5432:5432` would still publish (Docker's DNAT and FORWARD rules run ahead
@@ -71,7 +73,7 @@ What is in it, matching the primary agent host:
   agent-sessions --watch 300s`). Its env file, `/run/devbox-secrets/pdw-ingest.env`, comes with the
   box's first lease sync when the server has an upload key; until then the unit is skipped, and its
   `.path` unit starts it when the file appears (Session uploads, below).
-- Tailscale, Go, Node, Bun, uv, gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
+- Tailscale, Go, Node, Bun, uv, a JDK (21), gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
   `codex` and `paseo` (npm), all at the primary agent host's versions. `agy` and `pdw` have no public pinned
   download, so the build copies them from its own `PATH` (or `DEVBOX_AGY`/`DEVBOX_PDW`) and
   records their sha256. Both update themselves.
@@ -266,7 +268,7 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   `~zrl/.config/intelligence/host.env` (`HOST_SERVER`, `HOST_NAME`, `HOST_DEVBOX_WIPE=on`) and
   `host.key` (0600, `zrl`), which start the `intelligence-host` user unit;
   `/etc/intelligence/probe.env`, which starts the probe; and the Tailscale join. The server and the
-  box's SSH are reachable only on the tailnet (UFW allows only `tailscale0`), so the auth key goes in
+  box's SSH are reachable only on the tailnet (UFW allows in only `tailscale0` and the box's own containers), so the auth key goes in
   `/etc/intelligence/tailscale-authkey` (0600, root), and a `tailscaled` drop-in
   (`tailscaled.service.d/devbox-join.conf`) runs `tailscale up --auth-key=file:... --hostname=<host>`
   when `tailscaled` starts and deletes the key file once the box has joined. The key must be a
@@ -315,12 +317,13 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   not added to the box's `repos`, so one that fails does not make it unready. Only work listed in
   `devbox_allowed_work` goes to a box by itself, and never a run whose project is still to be found
   (the README's Burst devboxes and logins).
-- **PDW.** With `DEVBOXES_PDW_ADMIN_TOKEN` set on the server, each box gets its own agent-scope,
-  idle-expiring PDW token in its lease sync, written RAM-only and linked from
-  `~/.config/pdw/config.json`, rotated by the server and revoked at teardown (`internal/pdwtokens`;
-  the README's Subscription broker). Its agents reach PDW (`DEVBOXES_PDW_URL`, else `PDW_URL`)
-  directly: the agent proxy refuses any host that is not a provider's. Placement does not count on
-  this token: work that needs PDW still stays off boxes.
+- **PDW.** With `DEVBOXES_PDW_ISSUER_TOKEN` (a PDW delegated issuer) set on the server, each box's
+  `pdw` reads PDW through the server, which holds the box's PDW token and refuses every tool that
+  writes. The box gets only a key of its own in its lease sync, written RAM-only and linked from
+  `~/.config/pdw/config.json`, replaced often and ended at teardown (`internal/pdwtokens`; the
+  README's Subscription broker). Its session uploader reaches PDW (`DEVBOXES_PDW_URL`, else
+  `PDW_URL`) directly. Placement does not count on this access: which work may use a box is still
+  `devbox_allowed_work`.
 - **Session uploads.** With `DEVBOXES_PDW_INGEST_SECRET` (PDW's upload-only signing key) and
   `DEVBOXES_PDW_INGEST_ACCOUNT` (the account the uploads are filed under; `pdw ingest
   agent-sessions` refuses to run without one) set on the server, each box sends its agents' Claude
@@ -328,7 +331,7 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   written. The lease sync gives the key to active burst devboxes only, never to a long-lived host,
   and the host client writes it RAM-only as `pdw-ingest.env` (`PDW_API_URL`, `PDW_INGEST_SECRET` and
   `AGENT_SESSIONS_ACCOUNT`), which starts the uploader unit. The server refuses to start on a key
-  shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ADMIN_TOKEN`,
+  shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ISSUER_TOKEN`,
   `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes upload nothing.
   The teardown of a box that was ever ready, for whatever reason, sends the last sessions before
   anything is revoked: once its runs have ended or been evacuated and their agents stopped, the

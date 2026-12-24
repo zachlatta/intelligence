@@ -215,6 +215,9 @@ func FetchLeaseBundle(client *http.Client, server string, keys *Keys, uploader f
 		if err := json.Unmarshal(body, &out); err != nil || out.Leases == nil {
 			return LeaseBundle{}, fmt.Errorf("lease sync: unreadable answer")
 		}
+		if out.PDW != nil && out.PDW.BasePath != "" {
+			out.PDW.BaseURL = strings.TrimRight(server, "/") + out.PDW.BasePath
+		}
 		return LeaseBundle{Leases: *out.Leases, Git: out.Git, PDW: out.PDW, PDWIngest: out.Ingest}, nil
 	}
 }

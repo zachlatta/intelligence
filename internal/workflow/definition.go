@@ -483,6 +483,7 @@ type Vars struct {
 	ReplyThread              *ReplyThread // where the run's last step replies, if it came from a proposal another run answered
 	StartStep                int          // step index to resume at (0 for new runs, preserved step for rescheduled runs)
 	OnDevbox                 bool         // the run is on a burst devbox, which has none of the account's logins
+	DevboxPDW                bool         // that box holds read-only PDW access (internal/pdwtokens)
 	ResumeContext            string       // optional handoff context when resuming a run moved off a devbox
 	PDWAccess                string       // a V2 run's PDW access as its container was admitted (none, read or write); "" when not recorded
 	PDWAwaiting              bool         // the owner has yet to approve PDW for the run: PDWAccess is what it has once they do
@@ -587,7 +588,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		b.WriteString(strings.TrimSpace(v.ResumeContext) + "\n\n")
 	}
 	if v.OnDevbox {
-		b.WriteString(strings.ReplaceAll(DevboxRule, "{{run}}", v.Run) + "\n\n")
+		b.WriteString(devboxRule(v.Run, v.DevboxPDW) + "\n\n")
 	}
 	if strings.TrimSpace(v.Dependencies) != "" {
 		b.WriteString(strings.TrimSpace(v.Dependencies) + "\n\n")

@@ -130,8 +130,8 @@ type Config struct {
 	DevboxGitUserName   string
 	DevboxGitUserEmail  string
 	DevboxTailnetDomain string
-	// DevboxPDW mints each host the broker leases to with PDW access (broker_lease_hosts.pdw) an
-	// ephemeral, idle-expiring PDW token, synced RAM-only through POST /api/broker/leases/sync
+	// DevboxPDW gives each host the broker leases to with PDW access (broker_lease_hosts.pdw)
+	// read-only PDW: a key to hostPDW, synced RAM-only through POST /api/broker/leases/sync
 	// and revoked at teardown (internal/pdwtokens). Needs SecretBox. Nil: off.
 	DevboxPDW *pdwtokens.Config
 	// DevboxPDWIngest is the upload-only PDW key each active ephemeral devbox gets RAM-only in its
@@ -592,6 +592,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.botContainerRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
+	mux.HandleFunc("GET /api/host-pdw/api/tools", a.hostPDW)
+	mux.HandleFunc("POST /api/host-pdw/api/tools/{tool}", a.hostPDW)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))
 	mux.HandleFunc("POST /api/broker/leases/revoke", a.write(a.revokeBrokerLeases))
 	mux.HandleFunc("POST /api/broker/enroll/file", a.write(a.enrollBrokerFile))

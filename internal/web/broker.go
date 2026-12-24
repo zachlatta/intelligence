@@ -63,9 +63,9 @@ func (a *app) enrollBrokerLogin(acct accounts.Account, host string) http.Handler
 // syncBrokerLeases: POST /api/broker/leases/sync {}, with a host's key: {"leases": [...]}, each
 // live lease of that host with its credential file (access token, no refresh token); "git", an
 // active devbox's GitHub credentials; "pdwIngest", the upload-only PDW key of an active devbox's
-// agent-sessions uploader; and "pdw", its ephemeral PDW token when the broker gives it PDW access
+// agent-sessions uploader; and "pdw", its key to the read-only PDW route (host_pdw.go) when the broker gives it PDW access
 // (internal/pdwtokens). A PDW failure is logged and leaves "pdw" out, never failing the sync: the
-// host keeps the token it holds until that ends. A devbox may say how its uploader is doing:
+// host keeps the key it holds until that ends. A devbox may say how its uploader is doing:
 // {"sessionUploader": {"running", "lastPassAt"}}, kept on its devbox_instances row.
 func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")

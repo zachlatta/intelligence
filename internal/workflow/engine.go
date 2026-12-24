@@ -1396,6 +1396,11 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
 			return nil, err
 		}
+		if v.OnDevbox {
+			if v.DevboxPDW, err = hostReadsPDW(ctx, tx, r.Host, e.Now()); err != nil {
+				return nil, err
+			}
+		}
 	} else if v.PDWAccess, v.PDWAwaiting, err = admittedPDW(ctx, tx, r.ID); err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -25,15 +26,17 @@ func TestMain(m *testing.M) {
 	os.Exit(dbtest.RunWithTemplate(m))
 }
 
-const adminSecret = "admin-secret-value"
+const issuerToken = "pdw_issuer01_made-up-issuer-secret-for-tests"
 
-// fakePDW is PDW's token API (/api/auth/tokens): it mints agent-scope tokens and revokes them,
-// and refuses any caller without the admin bearer.
+// fakePDW is PDW's delegated-issuer API (/api/tokens/children), checking what PDW checks: the
+// issuer's bearer, a body with no unknown field, the name's prefix and length, agent scope, the TTL
+// and idle limits, and exactly the three labels. Every other path is refused, as PDW refuses an
+// issuer there.
 type fakePDW struct {
 	srv     *httptest.Server
 	mu      sync.Mutex
 	n       int
-	minted  []map[string]any // each mint request's body
+	minted  []childRequest // each accepted mint request's body
 	revoked []string
 	live    map[string]bool
 	failing bool
@@ -43,8 +46,8 @@ func newFakePDW(t *testing.T) *fakePDW {
 	t.Helper()
 	f := &fakePDW{live: map[string]bool{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer intelligence:"+adminSecret {
-			http.Error(w, "this endpoint requires the master secret", http.StatusForbidden)
+		if r.Header.Get("Authorization") != "Bearer intelligence:"+issuerToken {
+			http.Error(w, "invalid bearer token", http.StatusUnauthorized)
 			return
 		}
 		f.mu.Lock()
@@ -54,34 +57,43 @@ func newFakePDW(t *testing.T) *fakePDW {
 			return
 		}
 		switch {
-		case r.URL.Path == "/api/auth/tokens" && r.Method == http.MethodPost:
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		case r.URL.Path == "/api/tokens/children" && r.Method == http.MethodPost:
+			var body childRequest
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
 				http.Error(w, "invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			ttl, err1 := time.ParseDuration(body.TTL)
+			idle, err2 := time.ParseDuration(body.IdleTimeout)
+			if !strings.HasPrefix(body.Name, "intelligence-run-") || len(body.Name) > 64 || body.Scope != "agent" ||
+				err1 != nil || ttl <= 0 || ttl > 24*time.Hour || err2 != nil || idle < 5*time.Minute || idle > time.Hour ||
+				len(body.Labels) != 3 || body.Labels["run_id"] == "" || body.Labels["workflow_id"] == "" || body.Labels["host"] == "" {
+				http.Error(w, "outside a child's limits", http.StatusBadRequest)
 				return
 			}
 			f.minted = append(f.minted, body)
 			f.n++
 			id := fmt.Sprintf("tok%d", f.n)
 			f.live[id] = true
-			ttl, _ := time.ParseDuration(body["ttl"].(string))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"token": "pdw_" + id + "_secret" + fmt.Sprint(f.n),
-				"info":  map[string]any{"id": id, "scope": body["scope"], "expires_at": time.Now().Add(ttl).UTC()},
+				"info":  map[string]any{"id": id, "scope": body.Scope, "expires_at": time.Now().Add(ttl).UTC()},
 			})
-		case strings.HasPrefix(r.URL.Path, "/api/auth/tokens/") && r.Method == http.MethodDelete:
-			id := strings.TrimPrefix(r.URL.Path, "/api/auth/tokens/")
+		case strings.HasPrefix(r.URL.Path, "/api/tokens/children/") && r.Method == http.MethodDelete:
+			id := strings.TrimPrefix(r.URL.Path, "/api/tokens/children/")
 			if !f.live[id] {
-				http.Error(w, "no token "+id, http.StatusNotFound)
+				http.Error(w, "this issuer has no child "+id, http.StatusNotFound)
 				return
 			}
 			delete(f.live, id)
 			f.revoked = append(f.revoked, id)
 			_ = json.NewEncoder(w).Encode(map[string]any{"revoked": id})
 		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			http.Error(w, "an issuer reaches only /api/tokens/children", http.StatusForbidden)
 		}
 	}))
 	t.Cleanup(f.srv.Close)
@@ -119,28 +131,36 @@ func newBox(t *testing.T) *secretbox.Box {
 func TestClientMintAndRevoke(t *testing.T) {
 	t.Parallel()
 	pdw := newFakePDW(t)
-	c := &Client{BaseURL: pdw.srv.URL, AdminToken: adminSecret}
-	m, err := c.Mint(t.Context(), Request{ClientName: "devbox-1", Label: "Intelligence devbox devbox-1", TTL: 24 * time.Hour, IdleTimeout: 4 * time.Hour})
+	c := &Client{BaseURL: pdw.srv.URL, IssuerToken: issuerToken}
+	m, err := c.Mint(t.Context(), Request{Host: "devbox-1", TTL: 24 * time.Hour, IdleTimeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ID != "tok1" || !strings.HasPrefix(m.Secret, "pdw_tok1_") || m.ExpiresAt.IsZero() {
-		t.Fatalf("minted %+v", m)
+	if m.ID != "tok1" || !strings.HasPrefix(m.Secret, "pdw_tok1_") || m.ClientName != "intelligence-run-devbox-1" || m.ExpiresAt.IsZero() {
+		t.Fatalf("minted id %s as %s until %s", m.ID, m.ClientName, m.ExpiresAt)
 	}
-	body := pdw.minted[0]
-	if body["scope"] != "agent" || body["client_name"] != "devbox-1" || body["ttl"] != "24h0m0s" || body["idle_timeout"] != "4h0m0s" {
-		t.Fatalf("mint request %v", body)
+	if body := pdw.minted[0]; body.Name != m.ClientName || body.TTL != "24h0m0s" || body.IdleTimeout != "1h0m0s" || body.Labels["host"] != "devbox-1" {
+		t.Fatalf("mint request %+v", body)
+	}
+	// the longest host name (a DNS label) still fits PDW's 64 characters, and stays distinct
+	long := strings.Repeat("a", 62)
+	one, err := c.Mint(t.Context(), Request{Host: long + "1", TTL: time.Hour, IdleTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if two, err := c.Mint(t.Context(), Request{Host: long + "2", TTL: time.Hour, IdleTimeout: time.Hour}); err != nil || one.ClientName == two.ClientName {
+		t.Fatalf("two long host names share %q (%v)", one.ClientName, err)
 	}
 	if err := c.Revoke(t.Context(), m.ID); err != nil {
 		t.Fatal(err)
 	}
-	// already gone in PDW: still revoked
+	// already gone in PDW, or minted by an earlier issuer: still revoked
 	if err := c.Revoke(t.Context(), m.ID); err != nil {
 		t.Fatalf("revoking a token PDW no longer has: %v", err)
 	}
-	bad := &Client{BaseURL: pdw.srv.URL, AdminToken: "wrong-" + adminSecret}
-	_, err = bad.Mint(t.Context(), Request{ClientName: "devbox-1", TTL: time.Hour, IdleTimeout: time.Hour})
-	if err == nil || strings.Contains(err.Error(), adminSecret) {
+	bad := &Client{BaseURL: pdw.srv.URL, IssuerToken: "wrong-" + issuerToken}
+	_, err = bad.Mint(t.Context(), Request{Host: "devbox-1", TTL: time.Hour, IdleTimeout: time.Hour})
+	if err == nil || strings.Contains(err.Error(), issuerToken) {
 		t.Fatalf("a refused mint: %v", err)
 	}
 }
@@ -152,28 +172,32 @@ func TestParseConfig(t *testing.T) {
 	if err != nil || c != nil {
 		t.Fatalf("unset: %v %v", c, err)
 	}
-	c, err = ParseConfig(env(map[string]string{"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ADMIN_TOKEN": adminSecret}))
+	c, err = ParseConfig(env(map[string]string{"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": issuerToken}))
 	if err != nil || c == nil {
 		t.Fatalf("set: %v", err)
 	}
 	if c.BaseURL != "https://pdw.example.com" || c.TTL != DefaultTTL || c.IdleTimeout != DefaultIdleTimeout {
-		t.Fatalf("defaults %+v", c)
+		t.Fatalf("defaults: %s %s %s", c.BaseURL, c.TTL, c.IdleTimeout)
 	}
 	c, err = ParseConfig(env(map[string]string{"DEVBOXES_PDW_URL": "https://other.example.com/", "PDW_URL": "https://pdw.example.com",
-		"DEVBOXES_PDW_ADMIN_TOKEN": adminSecret, "DEVBOXES_PDW_TOKEN_TTL": "8h", "DEVBOXES_PDW_IDLE_TIMEOUT": "2h"}))
-	if err != nil || c.BaseURL != "https://other.example.com" || c.TTL != 8*time.Hour || c.IdleTimeout != 2*time.Hour {
-		t.Fatalf("override %+v %v", c, err)
+		"DEVBOXES_PDW_ISSUER_TOKEN": issuerToken, "DEVBOXES_PDW_TOKEN_TTL": "8h", "DEVBOXES_PDW_IDLE_TIMEOUT": "30m"}))
+	if err != nil || c.BaseURL != "https://other.example.com" || c.TTL != 8*time.Hour || c.IdleTimeout != 30*time.Minute {
+		t.Fatalf("override: %v", err)
 	}
+	const master = "a-bare-secret-like-the-master-one"
 	for name, m := range map[string]map[string]string{
-		"no url":     {"DEVBOXES_PDW_ADMIN_TOKEN": adminSecret},
-		"http":       {"PDW_URL": "http://pdw.example.com", "DEVBOXES_PDW_ADMIN_TOKEN": adminSecret},
-		"short idle": {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ADMIN_TOKEN": adminSecret, "DEVBOXES_PDW_IDLE_TIMEOUT": "30m"},
-		"long ttl":   {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ADMIN_TOKEN": adminSecret, "DEVBOXES_PDW_TOKEN_TTL": "200d"},
-		"colon":      {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ADMIN_TOKEN": "who:" + adminSecret},
+		"no url":                {"DEVBOXES_PDW_ISSUER_TOKEN": issuerToken},
+		"http":                  {"PDW_URL": "http://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": issuerToken},
+		"short idle":            {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": issuerToken, "DEVBOXES_PDW_IDLE_TIMEOUT": "4m"},
+		"long idle":             {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": issuerToken, "DEVBOXES_PDW_IDLE_TIMEOUT": "2h"},
+		"long ttl":              {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": issuerToken, "DEVBOXES_PDW_TOKEN_TTL": "25h"},
+		"a client":              {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": "who:" + issuerToken},
+		"the master":            {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ISSUER_TOKEN": master},
+		"the old admin setting": {"PDW_URL": "https://pdw.example.com", "DEVBOXES_PDW_ADMIN_TOKEN": master},
 	} {
 		if _, err := ParseConfig(env(m)); err == nil {
 			t.Errorf("%s: no error", name)
-		} else if strings.Contains(err.Error(), adminSecret) {
+		} else if strings.Contains(err.Error(), issuerToken) || strings.Contains(err.Error(), master) {
 			t.Errorf("%s: the error carries the secret: %v", name, err)
 		}
 	}
@@ -197,8 +221,8 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.is = &Issuer{DB: d.Owner, Box: newBox(t), Now: f.clock.Now, Logf: t.Logf,
-		Client: &Client{BaseURL: f.pdw.srv.URL, AdminToken: adminSecret},
-		TTL:    24 * time.Hour, IdleTimeout: 4 * time.Hour}
+		Client: &Client{BaseURL: f.pdw.srv.URL, IssuerToken: issuerToken},
+		TTL:    24 * time.Hour, IdleTimeout: time.Hour}
 	return f
 }
 
@@ -240,8 +264,12 @@ func TestDeliverMintsOnceAndSeals(t *testing.T) {
 	if err != nil || d == nil {
 		t.Fatalf("deliver: %+v %v", d, err)
 	}
-	if d.BaseURL != f.pdw.srv.URL || d.ClientName != "devbox-1" || d.TokenID != "tok1" || !strings.HasPrefix(d.Token, "pdw_tok1_") {
-		t.Fatalf("delivery %+v", d)
+	if d.BasePath != RoutePrefix || d.ClientName != "devbox-1" || d.TokenID != "tok1" || !strings.HasPrefix(d.Token, KeyPrefix) {
+		t.Fatalf("delivery %s as %s, PDW's %s", d.BasePath, d.ClientName, d.TokenID)
+	}
+	// PDW cannot make its child read-only, so the host never holds it: only a key to the server
+	if b, err := json.Marshal(d); err != nil || bytes.Contains(b, []byte("secret1")) {
+		t.Fatalf("the delivery carries PDW's own token (%v)", err)
 	}
 	again, err := f.is.Deliver(ctx, f.acct, "devbox-1")
 	if err != nil || again == nil || again.Token != d.Token {
@@ -279,7 +307,7 @@ func TestDeliverRotates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.clock.add(2*time.Hour + time.Minute) // half the 4h idle limit
+	f.clock.add(31 * time.Minute) // half the 1h idle limit
 	second, err := f.is.Deliver(ctx, f.acct, "devbox-1")
 	if err != nil || second == nil || second.Token == first.Token {
 		t.Fatalf("rotation: %+v %v", second, err)
@@ -330,7 +358,7 @@ func TestTeardownRevokes(t *testing.T) {
 		t.Fatal("a failed revoke was not reported")
 	}
 	var remoteErr string
-	if err := f.reader.QueryRow(ctx, `SELECT remote_error FROM host_pdw_tokens`).Scan(&remoteErr); err != nil || remoteErr == "" || strings.Contains(remoteErr, adminSecret) {
+	if err := f.reader.QueryRow(ctx, `SELECT remote_error FROM host_pdw_tokens`).Scan(&remoteErr); err != nil || remoteErr == "" || strings.Contains(remoteErr, issuerToken) {
 		t.Fatalf("remote_error %q %v", remoteErr, err)
 	}
 	f.pdw.mu.Lock()
@@ -393,7 +421,7 @@ func TestDeliverKeepsTheHeldTokenWhenRotationFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.clock.add(3 * time.Hour)
+	f.clock.add(45 * time.Minute)
 	f.pdw.mu.Lock()
 	f.pdw.failing = true
 	f.pdw.mu.Unlock()
@@ -403,5 +431,132 @@ func TestDeliverKeepsTheHeldTokenWhenRotationFails(t *testing.T) {
 	}
 	if got := f.rows(t); strings.Join(got, ",") != "tok1  false" {
 		t.Fatalf("rows %v", got)
+	}
+}
+
+// access is whether key opens host's PDW access, and as which of PDW's tokens.
+func (f *fixture) access(t *testing.T, key string) string {
+	t.Helper()
+	a, err := f.is.Access(t.Context(), key)
+	if errors.Is(err, ErrNoAccess) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Host != "devbox-1" || a.Account != f.acct || !strings.HasPrefix(a.Authorization(), "Bearer intelligence-run-devbox-1:pdw_"+a.TokenID+"_") {
+		t.Fatalf("access for %s, account %d, token %s", a.Host, a.Account, a.TokenID)
+	}
+	return a.TokenID
+}
+
+// A host's key opens its PDW access while its token is live, and for the grace period after a
+// rotation; teardown and losing access end it at once, before PDW hears of it.
+func TestAccessFollowsTheToken(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.leaseHost(t, "devbox-1", "devbox", true)
+	first, err := f.is.Deliver(ctx, f.acct, "devbox-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "nope", KeyPrefix, first.Token + "x", "pdw_tok1_secret1"} {
+		if got := f.access(t, bad); got != "" {
+			t.Errorf("a wrong key opened %s", got)
+		}
+	}
+	if got := f.access(t, first.Token); got != "tok1" {
+		t.Fatalf("the live key opened %q", got)
+	}
+	var used bool
+	if err := f.reader.QueryRow(ctx, `SELECT last_used_at = $1 FROM host_pdw_tokens`, f.clock.Now()).Scan(&used); err != nil || !used {
+		t.Fatalf("its use was not recorded (%v)", err)
+	}
+	f.clock.add(31 * time.Minute)
+	second, err := f.is.Deliver(ctx, f.acct, "devbox-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := f.access(t, first.Token), f.access(t, second.Token); a != "tok1" || b != "tok2" {
+		t.Fatalf("just after a rotation: %q %q", a, b)
+	}
+	f.clock.add(RotateGrace + time.Second)
+	if a, b := f.access(t, first.Token), f.access(t, second.Token); a != "" || b != "tok2" {
+		t.Fatalf("after the grace period: %q %q", a, b)
+	}
+	f.leaseHost(t, "devbox-1", "devbox", false)
+	if got := f.access(t, second.Token); got != "" {
+		t.Fatalf("a host without PDW access opened %q", got)
+	}
+	f.leaseHost(t, "devbox-1", "devbox", true)
+	if err := pgx.BeginFunc(ctx, f.owner, func(tx pgx.Tx) error {
+		_, err := RevokeHostTx(ctx, tx, "devbox-1", ReasonTeardown, f.clock.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.access(t, second.Token); got != "" {
+		t.Fatalf("a torn-down host opened %q", got)
+	}
+}
+
+// A teardown right after a rotation ends the replaced key too, not only the live one.
+func TestTeardownEndsARotatedKeyInItsGrace(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.leaseHost(t, "devbox-1", "devbox", true)
+	first, err := f.is.Deliver(ctx, f.acct, "devbox-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.add(31 * time.Minute)
+	if _, err := f.is.Deliver(ctx, f.acct, "devbox-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pgx.BeginFunc(ctx, f.owner, func(tx pgx.Tx) error {
+		_, err := RevokeHostTx(ctx, tx, "devbox-1", ReasonTeardown, f.clock.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.access(t, first.Token); got != "" {
+		t.Fatalf("the replaced key still opens %q", got)
+	}
+	if _, err := f.is.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.rows(t); strings.Join(got, ",") != "tok1 teardown true,tok2 teardown true" {
+		t.Fatalf("rows %v", got)
+	}
+}
+
+// A token PDW refuses (its issuer was revoked, or it idled out) is replaced on the next sync.
+func TestARefusedTokenIsReplaced(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.leaseHost(t, "devbox-1", "devbox", true)
+	first, err := f.is.Deliver(ctx, f.acct, "devbox-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := f.is.Access(ctx, first.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.is.Refused(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.is.Deliver(ctx, f.acct, "devbox-1")
+	if err != nil || second == nil || second.TokenID != "tok2" {
+		t.Fatalf("after a refusal: %v", err)
+	}
+	if err := f.is.Refused(ctx, a); err != nil { // a late answer about the old one
+		t.Fatal(err)
+	}
+	if again, err := f.is.Deliver(ctx, f.acct, "devbox-1"); err != nil || again.TokenID != "tok2" {
+		t.Fatalf("the new token was dropped for the old one's refusal (%v)", err)
 	}
 }

@@ -54,10 +54,12 @@ type GitCredentials struct {
 	UserEmail string `json:"userEmail,omitempty"`
 }
 
-// PDWCredentials is a host's ephemeral PDW token as the server sends it (pdwtokens.Delivery):
-// agent scope, idle-expiring, revoked at teardown.
+// PDWCredentials is a host's PDW access as the server sends it (pdwtokens.Delivery): a key to the
+// server's read-only PDW route at BasePath, replaced often and ended at teardown. BaseURL is that
+// route's whole address, which the host client fills in (hostclient.FetchLeaseBundle).
 type PDWCredentials struct {
-	BaseURL    string    `json:"baseUrl"`
+	BasePath   string    `json:"basePath,omitempty"`
+	BaseURL    string    `json:"baseUrl,omitempty"`
 	ClientName string    `json:"clientName"`
 	Token      string    `json:"token"`
 	TokenID    string    `json:"tokenId,omitempty"`

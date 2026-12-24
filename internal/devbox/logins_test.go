@@ -863,6 +863,44 @@ func TestAPreApprovedRunOnABoxDecidesForItselfButGoesHomeForALogin(t *testing.T)
 	}
 }
 
+// An agent on a box that holds read-only PDW is told to use it, and still to go home for the rest.
+func TestAnAgentOnABoxWithPDWIsToldItMayRead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, revoked string
+		ends          time.Duration
+		pdw           bool
+	}{
+		{"none", "", 0, false}, {"live", "", time.Hour, true}, {"ended", "", -time.Minute, false}, {"revoked", "policy", time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			f.allow("example/app")
+			if tc.ends != 0 {
+				f.exec(`INSERT INTO host_pdw_tokens (account_id, host, token_id, client_name, sealed, access_hash, issued_at, expires_at, idle_timeout_s, revoked_at, revoke_reason)
+					VALUES ($1, $2, 'tok1', $2, '\x00', '\x01', $3::timestamptz - interval '1 hour', $4, 3600, CASE WHEN $5 <> '' THEN $3::timestamptz END, $5)`,
+					f.accountID, loginsBox, f.now, f.now.Add(tc.ends), tc.revoked)
+			}
+			run := f.queued(loginsBox, "/w/app")
+			f.pass()
+			prompt := f.text(`SELECT c.args->'agent'->>'prompt' FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)
+			if got := strings.Contains(prompt, "read-only PDW"); got != tc.pdw {
+				t.Errorf("told of read-only PDW = %v, want %v", got, tc.pdw)
+			}
+			if got := strings.Contains(prompt, "no PDW login"); got == tc.pdw {
+				t.Errorf("told there is no PDW login = %v", got)
+			}
+			if !strings.Contains(prompt, "fail --run "+run+" --blocked-by credential") {
+				t.Error("not told the way home")
+			}
+			if tc.pdw && !strings.Contains(prompt, "landing or deploying") {
+				t.Error("not told that landing and deploying with a missing login goes home")
+			}
+		})
+	}
+}
+
 // An agent that starts on a box is told what the box lacks and how to say so; elsewhere it is not.
 func TestAnAgentOnABoxIsToldItHasNoLogins(t *testing.T) {
 	t.Parallel()

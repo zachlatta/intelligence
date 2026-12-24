@@ -803,9 +803,9 @@ func TestServerConfigReadsDevboxPDW(t *testing.T) {
 	if err != nil || c.DevboxPDW != nil {
 		t.Fatalf("unset: %+v %v", c.DevboxPDW, err)
 	}
-	base["DEVBOXES_PDW_ADMIN_TOKEN"] = "pdw-admin-secret"
+	base["DEVBOXES_PDW_ISSUER_TOKEN"] = "pdw_issuer01_made-up"
 	base["DEVBOXES_PDW_URL"] = "https://pdw.example.com"
-	if _, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "INTELLIGENCE_SECRETS_KEY") || strings.Contains(err.Error(), "pdw-admin-secret") {
+	if _, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "INTELLIGENCE_SECRETS_KEY") || strings.Contains(err.Error(), "pdw_issuer01_made-up") {
 		t.Fatalf("without a secrets key: %v", err)
 	}
 	base["INTELLIGENCE_SECRETS_KEY"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -984,8 +984,8 @@ func TestServerConfigReadsDevboxPDWIngest(t *testing.T) {
 		t.Fatalf("set: %v %v", c.DevboxPDWIngest, err)
 	}
 	for name, set := range map[string][2]string{
-		"short":           {"DEVBOXES_PDW_INGEST_SECRET", "short"},
-		"the admin token": {"DEVBOXES_PDW_ADMIN_TOKEN", key},
+		"short":            {"DEVBOXES_PDW_INGEST_SECRET", "short"},
+		"the issuer token": {"DEVBOXES_PDW_ISSUER_TOKEN", key},
 	} {
 		m := maps.Clone(base)
 		m[set[0]] = set[1]

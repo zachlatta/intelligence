@@ -153,6 +153,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	// --- Subscription broker & lease hosts ---
 	"POST /api/broker/logins":              {Trail: "audit_events"},
 	"POST /api/broker/leases/sync":         {ExemptReason: "high-frequency per-minute host credential sync poll (~1600/day)"},
+	"POST /api/host-pdw/api/tools/{tool}":  {ExemptReason: "a host's PDW reads, passed on by the read-only route; it changes nothing here or in PDW, which logs them"},
 	"POST /api/broker/leases":              {Trail: "audit_events"},
 	"POST /api/broker/leases/revoke":       {Trail: "audit_events"},
 	"POST /api/broker/enroll/file":         {Trail: "audit_events"},
