@@ -15,11 +15,14 @@ const PROFILE = "/api/bots/profile";
 const signedIn = { redirectOnUnauthorized: true };
 const problemOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** Draft is an edit begun: the text, and the SHA-256 of the one it was made from ("new": there was none). */
+/** Draft is an edit begun: the text, and the one it was made from, with its SHA-256 ("new": there was none). */
 interface Draft {
   text: string;
+  was: string;
   from: string;
 }
+
+const draftOf = (now: BotOwnerRules): Draft => ({ text: now.content, was: now.content, from: now.revision ? now.sha256 : "new" });
 
 let kept: Draft | null = null; // an edit left without saving goes on when About you is opened again
 let shownHTML: string | null = null; // shown at once when opened again, then brought up to date
@@ -73,7 +76,7 @@ export function AboutYou(): ReactNode {
   const begin = async (): Promise<void> => {
     try {
       const now = await fetchJSON<BotOwnerRules>("GET", PROFILE, undefined, signedIn);
-      edit({ text: now.content, from: now.revision ? now.sha256 : "new" });
+      edit(draftOf(now));
     } catch (err) {
       engine.say(problemOf(err), true);
     }
@@ -147,7 +150,6 @@ function Editor({ draft, change, done }: { draft: Draft; change: (d: Draft | nul
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState("");
   const [newer, setNewer] = useState(false);
-  const first = useRef(draft.text);
   const tooLong = new TextEncoder().encode(draft.text).length > MAX_BYTES;
   const long = [...draft.text].length > PROMPT_CHARS;
   const save = async (): Promise<void> => {
@@ -170,8 +172,7 @@ function Editor({ draft, change, done }: { draft: Draft; change: (d: Draft | nul
     if (!confirm("Replace what you wrote with the latest version?")) return;
     try {
       const now = await fetchJSON<BotOwnerRules>("GET", PROFILE, undefined, signedIn);
-      first.current = now.content;
-      change({ text: now.content, from: now.revision ? now.sha256 : "new" });
+      change(draftOf(now));
       setNewer(false);
       setProblem("");
     } catch (err) {
@@ -179,7 +180,7 @@ function Editor({ draft, change, done }: { draft: Draft; change: (d: Draft | nul
     }
   };
   const cancel = (): void => {
-    if (draft.text === first.current || confirm("Leave without saving your changes?")) change(null);
+    if (draft.text === draft.was || confirm("Leave without saving your changes?")) change(null);
   };
   return (
     <form data-about-editor className="flex flex-col gap-3" onSubmit={(e) => {
@@ -221,7 +222,7 @@ function Entry({ update: u, before, done }: { update: Update; before: string; do
   const engine = useEngine();
   const [busy, setBusy] = useState(false);
   const [whole, setWhole] = useState(false);
-  const [stuck, setStuck] = useState(false); // later updates changed the same lines
+  const [stuck, setStuck] = useState(false); // it was changed or undone since
   const changed = changes(before, u.content);
   const lines = whole ? changed : changed.slice(0, LINES_SHOWN);
   const revert = async (andLater: boolean): Promise<void> => {
@@ -265,7 +266,7 @@ function Entry({ update: u, before, done }: { update: Update; before: string; do
       )}
       {changed.length > lines.length && <button type="button" className="tap self-start text-[13.5px] text-link hover:underline" onClick={() => setWhole(true)}>Show all {changed.length} lines</button>}
       {stuck && (
-        <div role="alert" className="flex flex-wrap items-center gap-2 text-[13.5px] text-orange"><span>Later updates changed the same lines, so this one cannot be taken out alone.</span>
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-[13.5px] text-orange"><span>This was changed or undone since, so it cannot be taken out alone.</span>
           <button type="button" className="btn sm" disabled={busy} onClick={() => void revert(true)}>Go back to before it</button></div>
       )}
     </li>

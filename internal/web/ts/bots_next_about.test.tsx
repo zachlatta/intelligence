@@ -33,7 +33,7 @@ describe("changes", () => {
 
 test("rows of SQL are read as they are shown", () => {
   expect(aboutRow(["Chief", '["Old", "Ops"]', '[[3, "Likes tea", "Ops"]]'])).toEqual({ steward: "Chief", untold: ["Old", "Ops"], waiting: [{ id: 3, text: "Likes tea", bot: "Ops" }] });
-  const long = updateRow([2, "2026-12-24T00:00:00Z", "x", "sum", "Why", false, "Chief", "😀".repeat(241), "ops", "Ops", "", 12]);
+  const long = updateRow([2, "2026-12-24T00:00:00Z", "x", "Why", false, "Chief", "😀".repeat(241), "ops", "Ops", "", 12]);
   expect([long.said.endsWith("😀…"), [...long.said].length, long.mine, long.by, long.saidTo.message]).toEqual([true, 241, false, "Chief", 12]);
   expect(updatesQuery(20)).toContain("LIMIT 21");
 });
@@ -89,8 +89,8 @@ describe("About you", () => {
     profile = { content: "- Metric units.\n- Likes tea.", revision: 2 };
     info = ["Chief", "[]", "[]"];
     updates = [
-      [2, "2026-12-24T10:00:00Z", "- Metric units.\n- Likes tea.", "s2", "Told Ops", false, "Chief", "Tea for me, always.", "ops", "Ops", "", 12],
-      [1, "2026-12-23T10:00:00Z", "- Metric units.", "s1", "", true, "ann", "", "", "", "", 0],
+      [2, "2026-12-24T10:00:00Z", "- Metric units.\n- Likes tea.", "Told Ops", false, "Chief", "Tea for me, always.", "ops", "Ops", "", 12],
+      [1, "2026-12-23T10:00:00Z", "- Metric units.", "", true, "ann", "", "", "", "", 0],
     ];
     globalThis.fetch = (async (url: string, init?: RequestInit) => {
       if (String(url) === "/api/sql") {
@@ -136,7 +136,7 @@ describe("About you", () => {
     expect(sent).toEqual([{ method: "POST", url: "/api/bots/profile/revert", body: { revision: 2, andLater: false } }]);
     refuse = 409;
     await click("Revert: your edit");
-    expect(text('[data-update="1"] [role=alert]')).toContain("Later updates changed the same lines");
+    expect(text('[data-update="1"] [role=alert]')).toContain("changed or undone since");
     refuse = 0;
     await click("Go back to before it");
     expect(sent.at(-1)?.body).toEqual({ revision: 1, andLater: true });
@@ -156,6 +156,16 @@ describe("About you", () => {
     flushSync(() => root.unmount());
     await open();
     expect(host.querySelector("textarea")?.value).toBe("- Mine.");
+    // still not saved, so Cancel asks first
+    const realConfirm = globalThis.confirm;
+    let asked = 0;
+    globalThis.confirm = () => {
+      asked++;
+      return false;
+    };
+    await click("Cancel");
+    globalThis.confirm = realConfirm;
+    expect([asked, host.querySelector("textarea")?.value]).toEqual([1, "- Mine."]);
     type("é".repeat(MAX_BYTES / 2 + 1));
     expect(host.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(true);
     type("- Mine again.");

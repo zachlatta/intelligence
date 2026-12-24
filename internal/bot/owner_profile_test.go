@@ -583,16 +583,17 @@ func TestUndoLines(t *testing.T) {
 		before, after, now, want string
 		ok                       bool
 	}{
-		"the last change":               {"a", "a\nb", "a\nb", "a", true},
-		"the first text":                {"", "a", "a", "", true},
-		"one with later lines":          {"a", "a\nb", "a\nb\nc", "a\nc", true},
-		"a line it took out":            {"a\nb\nc", "a\nc", "a\nc\nd", "a\nb\nc\nd", true},
-		"a line it took out at the top": {"a\nb", "b", "b", "a\nb", true},
-		"a line it changed":             {"a\nb\nc", "a\nB\nc", "a\nB\nc\nd", "a\nb\nc\nd", true},
-		"everything cleared":            {"a\nb", "", "", "a\nb", true},
-		"a line changed again since":    {"a", "a\nb", "a\nb!", "", false},
-		"a line taken out since":        {"a", "a\nb", "a", "", false},
-		"a last newline is kept":        {"a\n", "a\nb\n", "a\nb\nc\n", "a\nc\n", true},
+		"the last change":                {"a", "a\nb", "a\nb", "a", true},
+		"the first text":                 {"", "a", "a", "", true},
+		"one with later lines":           {"a", "a\nb", "a\nb\nc", "a\nc", true},
+		"a line it took out":             {"a\nb\nc", "a\nc", "a\nc\nd", "a\nb\nc\nd", true},
+		"a line it took out at the top":  {"a\nb", "b", "b", "a\nb", true},
+		"a line it changed":              {"a\nb\nc", "a\nB\nc", "a\nB\nc\nd", "a\nb\nc\nd", true},
+		"everything cleared":             {"a\nb", "", "", "a\nb", true},
+		"a line changed again since":     {"a", "a\nb", "a\nb!", "", false},
+		"a line taken out since":         {"a", "a\nb", "a", "", false},
+		"a line it took out, back since": {"a\nb", "a", "a\nb\nc", "a\nb\nc", true},
+		"a last newline is kept":         {"a\n", "a\nb\n", "a\nb\nc\n", "a\nc\n", true},
 	} {
 		if got, ok := undoLines(c.before, c.after, c.now); got != c.want || ok != c.ok {
 			t.Errorf("%s: %q, %v, want %q, %v", name, got, ok, c.want, c.ok)

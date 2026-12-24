@@ -173,7 +173,7 @@ func (s *Store) RevertOwnerRules(ctx context.Context, account int64, actor Actor
 			if !andLater {
 				var ok bool
 				if back, ok = undoLines(before, after, now); !ok {
-					return "", conflict("later updates changed the same lines")
+					return "", conflict("that update was changed or undone since, so it cannot be taken out alone")
 				}
 			}
 			if back == now {
@@ -185,8 +185,9 @@ func (s *Store) RevertOwnerRules(ctx context.Context, account int64, actor Actor
 }
 
 // undoLines is now without the change that made after of before, line by line: the lines it added
-// go, and those it took out come back where they were. false: a line it added is no longer there as it
-// was, or the texts are too different to tell.
+// go, and those it took out come back where they were, unless they are back already. false: a line it
+// added is no longer there as it was, or the texts are too different to tell.
+// (mergeLines, for a turn's own files, would lose a line reworded since.)
 func undoLines(before, after, now string) (string, bool) {
 	lines := func(s string) []string {
 		if s = strings.TrimRight(s, "\n"); s == "" {
@@ -214,9 +215,20 @@ func undoLines(before, after, now string) (string, bool) {
 			return "", false
 		}
 	}
+	since := map[string]int{} // how many of each line came after after
+	for _, l := range n {
+		since[l]++
+	}
+	for i, l := range a {
+		if still[i] >= 0 {
+			since[l]--
+		}
+	}
 	back, at := map[int][]string{}, -1 // the lines that come back after each line of now
 	for i, l := range b {
 		switch {
+		case kept[i] < 0 && since[l] > 0:
+			since[l]--
 		case kept[i] < 0:
 			back[at] = append(back[at], l)
 		case still[kept[i]] >= 0:

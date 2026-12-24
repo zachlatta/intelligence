@@ -664,7 +664,7 @@ func skillRules(bt Bot, tr Turn) string {
 	if tr.ID != "" {
 		turnRef = tr.ID
 	}
-	return "- **Shared skills** (fleet-wide: tools, hosts, all-agent rules): " +
+	return "- **Shared skills** (fleet-wide: tools, APIs/hosts/repos, all-agent rules): " +
 		"PDW (`skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write`, `skills__skill_delete`), " +
 		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`.\n" +
 		"- **Individual skills** & files (yours alone): procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
@@ -688,8 +688,8 @@ func profileRule(bt Bot, noSteward bool) string {
 
 // goalRules and legacyGoalRules (kept for bots with LegacyPrompt, byte for byte) say when to make a goal.
 const (
-	goalRules = "For an open-ended, multi-step objective (the owner's or a routine's) you may, without approval, create a goal with\n" +
-		"verifiable finish criteria."
+	goalRules = "For open-ended, multi-step objectives (owner's or routine's), not quick questions, you may create a goal with verifiable\n" +
+		"finish criteria without approval."
 	legacyGoalRules = "When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may\n" +
 		"create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one."
 )

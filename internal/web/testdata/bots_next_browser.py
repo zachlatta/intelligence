@@ -3548,7 +3548,7 @@ def about(browser):
         # the update whose lines a later one took: it goes with all after it
         first = history.locator("[data-update]").filter(has_text="Lives by the sea.").last
         first.get_by_role("button", name="Revert").click()
-        expect(first.get_by_role("alert")).to_contain_text("Later updates changed the same lines")
+        expect(first.get_by_role("alert")).to_contain_text("changed or undone since")
         if OUT:
             app.page.screenshot(path=f"{OUT}/about-stuck-{shot}.png")
         first.get_by_role("button", name="Go back to before it").click()
