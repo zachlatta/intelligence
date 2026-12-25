@@ -18,6 +18,8 @@ import type {
   BotThreadRequest,
   BotUnarchived,
   BotUnarchiveRequest,
+  BotWaitingEditRequest,
+  BotWaitingRefusal,
   DecideProposalRequest,
   NeedsYou,
   RejectProposalsBatchRequest,
@@ -28,7 +30,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, quickReplies, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { Ahead } from "./ahead";
 import { completeBoot } from "./boot";
@@ -37,7 +39,7 @@ import { needKey, type Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue, type ScrollPlace } from "./memory";
 import { fromServer, OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
 import { Openings, tapTime } from "./openings";
-import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
+import { Outbox, splitFiles, type OutboxFileStore, type SendFile } from "./outbox";
 import { indexedDBFileStore } from "./outbox_files";
 import { BASE, parseRoute, Router, type Route } from "./router";
 import { Store } from "./store";
@@ -81,6 +83,13 @@ export interface Jump {
   failed: boolean;
 }
 
+/** Editing is a message that waits while the reader changes it: text is what they have typed so far, was what it said when they began. */
+export interface Editing {
+  text: string;
+  was: string;
+  changed?: boolean; // it says something else by now (was): saving takes the place of that
+}
+
 export interface AppState {
   route: Route;
   roster: BotRosterRow[];
@@ -95,6 +104,7 @@ export interface AppState {
   outbox: readonly OutMessage[];
   answering: Record<string, GoalRef>; // the goal picked for each thread's box to answer (answerTo)
   declined: Record<string, string>; // by thread, what was asked there (asks) when the reader chose not to answer
+  editing: Record<number, Editing>; // by message
   runAnswerDrafts: Record<string, { text: string; askEventId: number }>; // typed inline answers for waiting runs, surviving temporary row unmounts
   offline: boolean; // the connection has been gone long enough to say so
   offlineUpdated: string; // non-empty ISO time when viewing cached offline data (nothing looks live)
@@ -124,7 +134,7 @@ const OLDER_MS = 20_000;
 /** A message gone to whose answer was cut off is asked for once more after this: a phone that changes networks drops what it was asking. */
 const AGAIN_MS = 500;
 
-const CHAT_EVENTS = ["bot", "turns", "starts", "history", "kept", "message", "cards", "activity", "ready"] as const;
+const CHAT_EVENTS = ["bot", "turns", "starts", "history", "kept", "message", "edited", "removed", "stops", "cards", "activity", "ready"] as const;
 
 export interface EngineDeps {
   boot: BotsNextBoot;
@@ -277,6 +287,7 @@ export class Engine {
       outbox: this.outbox.all(),
       answering: {},
       declined: {},
+      editing: {},
       runAnswerDrafts: {},
       offline: Boolean(deps.offlineSnapshot) && !deps.online,
       offlineUpdated: deps.online ? "" : (deps.offlineSnapshot?.savedAt ?? ""),
@@ -651,8 +662,9 @@ export class Engine {
       next = this.opened(chat, next, true);
     }
     this.publish(threadId, next);
-    if (next.ready && !next.windowed && (name === "ready" || name === "message")) this.save(botId, threadId, next);
+    if (next.ready && !next.windowed && (name === "ready" || name === "message" || name === "edited" || name === "removed" || name === "stops")) this.save(botId, threadId, next);
     if (name === "ready") this.markRead();
+    if (name === "removed") this.wasRemoved(threadId, data as BotSSEEventMap["removed"]);
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
       if (m.clientMessageId && !chat.opening) this.outbox.arrived(m.clientMessageId); // else once it shows (publish)
@@ -1194,6 +1206,119 @@ export class Engine {
     const { [threadId]: _, ...answering } = s.answering;
     this.store.set({ answering });
     return this.outbox.send(botId, threadId, text, files, goal?.post ? { postId: goal.id } : goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {}, opts);
+  }
+
+  /**
+   * choose sends one of the answers that message id offers, as the reader's own ordinary message: to the post it is, if it is
+   * one, else to the goal whose question it is, else to none. Only while that is the thread's open question, so never twice.
+   */
+  choose(botId: string, threadId: string, id: number, text: string): boolean {
+    const s = this.store.get();
+    const t = s.threads[threadId];
+    const open = quickReplies(t, s.outbox);
+    const first = open?.choices[0];
+    if (open?.message.id !== id || first === undefined || !open.choices.includes(text)) return false;
+    const waits = waitingHere(t, threadId);
+    const goal = waits.find((g) => g.question.includes(first));
+    const post = open.message.post;
+    this.outbox.send(botId, threadId, text, [], post ? { postId: post.id } : goal ? { goalId: goal.id } : waits.length ? { notAnswer: true } : {}).catch(() => {}); // the message itself says so
+    return true;
+  }
+
+  // --- a message that waits
+
+  /** wasRemoved lets go of a removed message; what the reader was changing it to goes to the box, so no words are lost. */
+  private wasRemoved(threadId: string, { id, clientMessageId }: BotSSEEventMap["removed"]): void {
+    if (clientMessageId) this.outbox.arrived(clientMessageId);
+    const e = this.store.get().editing[id];
+    if (!e) return;
+    this.edit(id, null);
+    this.toBox(threadId, e.text);
+    this.say("That message was removed somewhere else. Your words are in the box.");
+  }
+
+  private toBox(threadId: string, text: string): void {
+    window.dispatchEvent(new CustomEvent("bots-next:edit", { detail: { threadId, text } }));
+  }
+
+  /** edit keeps what the reader makes of message id, which waits; null: they are done. */
+  edit(id: number, e: Editing | null): void {
+    const { [id]: _, ...rest } = this.store.get().editing;
+    this.store.set({ editing: e ? { ...rest, [id]: e } : rest });
+  }
+
+  private messagePath(botId: string, id: number): string {
+    return `/api/bots/${encodeURIComponent(botId)}/messages/${id}`;
+  }
+
+  /** changed shows a message as the server says it is now, before the stream does. */
+  private changed(m: BotStreamMessage | null | undefined): void {
+    if (m?.id) this.publish(m.threadId, applyEvent(this.threadOf(m.threadId), m.threadId, "edited", m));
+  }
+
+  /** refused takes in why a message that waits was not changed; undefined for any other failure, which it says. */
+  private refused(err: unknown): BotWaitingRefusal["reason"] | undefined {
+    const r = err instanceof APIError && err.status === 409 ? (err.body as Partial<BotWaitingRefusal>) : null;
+    this.changed(r?.current);
+    if (!r?.reason) this.say(err instanceof Error ? err.message : String(err), true);
+    return r?.reason;
+  }
+
+  /** saveEdit gives a message that waits its new words; its files stay. Whatever stops that, what was typed stays too. */
+  async saveEdit(botId: string, m: BotStreamMessage): Promise<void> {
+    const e = this.store.get().editing[m.id];
+    if (!e) return;
+    const { files } = splitFiles(e.was);
+    const text = [e.text.trim(), files].filter(Boolean).join("\n\n");
+    if (!text) return;
+    try {
+      if (text !== e.was) {
+        this.changed(await fetchJSON<BotStreamMessage, BotWaitingEditRequest>("PUT", this.messagePath(botId, m.id), { text, expectText: e.was }, { redirectOnUnauthorized: true }));
+      }
+      this.edit(m.id, null);
+    } catch (err) {
+      if (err instanceof APIError && err.status === 404) {
+        this.publish(m.threadId, applyEvent(this.threadOf(m.threadId), m.threadId, "removed", { id: m.id }));
+        this.wasRemoved(m.threadId, { id: m.id });
+        return;
+      }
+      const typed = this.store.get().editing[m.id];
+      const now = err instanceof APIError ? (err.body as Partial<BotWaitingRefusal> | null)?.current?.body : undefined;
+      if (this.refused(err) === "changed" && typed && now) this.edit(m.id, { ...typed, was: now, changed: true });
+    }
+  }
+
+  /** sendEdit sends what was typed as a new message, for one that the bot has already. */
+  sendEdit(botId: string, m: BotStreamMessage): void {
+    const text = this.store.get().editing[m.id]?.text.trim();
+    this.edit(m.id, null);
+    if (text) this.send(botId, m.threadId, text, []).catch(() => {}); // the message itself says so
+  }
+
+  /** removeWaiting takes back a message that waits, and offers its words for the box. */
+  async removeWaiting(botId: string, m: BotStreamMessage): Promise<void> {
+    try {
+      await fetchJSON("DELETE", this.messagePath(botId, m.id), undefined, { redirectOnUnauthorized: true });
+    } catch (err) {
+      if (!(err instanceof APIError && err.status === 404)) { // else it is gone already
+        if (this.refused(err)) this.say(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+    this.publish(m.threadId, applyEvent(this.threadOf(m.threadId), m.threadId, "removed", { id: m.id }));
+    this.haptics.play("tick");
+    this.say("Message removed.", false, { label: "Put it in the box", run: () => { this.toBox(m.threadId, m.body); this.say(""); } });
+  }
+
+  /** sendNow puts a message that waits into the reply under way, or says why that cannot take it. */
+  async sendNow(botId: string, m: BotStreamMessage): Promise<void> {
+    try {
+      this.changed(await fetchJSON<BotStreamMessage>("POST", `${this.messagePath(botId, m.id)}/send-now`, {}, { redirectOnUnauthorized: true }));
+      this.haptics.play("confirm");
+      this.say("Sent into the reply under way.");
+    } catch (err) {
+      if (this.refused(err)) this.say(err instanceof Error ? err.message : String(err));
+    }
   }
 
   /** answer opens the thread of a waiting goal, or of a post, whose box then answers it. */

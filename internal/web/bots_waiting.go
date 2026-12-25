@@ -231,7 +231,7 @@ var botChoiceRe = regexp.MustCompile(`^ {0,3}([1-9])[.)][ \t]+(\S.*)$`)
 // sees at once ends with a line that asks something, and under it a list numbered from 1, of 2 to 9 short
 // answers of a line each. Anything else is prose, and stays prose.
 func botChoices(body string) []string {
-	var lines []string
+	lines := []string{}
 	for line := range strings.Lines(bot.InView(body)) {
 		if line = strings.TrimRight(line, " \t\r\n"); line != "" {
 			lines = append(lines, line)
