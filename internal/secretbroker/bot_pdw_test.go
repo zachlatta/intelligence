@@ -293,6 +293,11 @@ func TestSweepRetiresAPDWChildRecordedAfterItsTurnEnded(t *testing.T) {
 func TestRunPDWBeforeTheBotTurnGrant(t *testing.T) {
 	t.Parallel()
 	f := setupPDW(t, "")
+	t.Cleanup(func() { // the next test to get this database needs the grant
+		if _, err := f.d.Owner.Exec(ctx, `GRANT INSERT (bot_turn_id) ON derived_credentials TO intelligence_secret_broker`); err != nil {
+			t.Error(err)
+		}
+	})
 	if _, err := f.d.Owner.Exec(ctx, `REVOKE INSERT (bot_turn_id) ON derived_credentials FROM intelligence_secret_broker`); err != nil {
 		t.Fatal(err)
 	}
