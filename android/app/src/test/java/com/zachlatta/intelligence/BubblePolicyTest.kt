@@ -940,7 +940,7 @@ class BubblePolicyTest {
         )
 
         // 4. A person opening the bubble calls onBubbleVisible -> clears pending notices via cancelKeepingOpenBubble.
-        coord.onBubbleVisible(emergency.conversationId, openedAt = Instant.MAX)
+        coord.onBubbleVisible(emergency.conversationId, openedAt = Long.MAX_VALUE)
         assertTrue(store.allPending().isEmpty())
         assertTrue(keptOpenBubbleCancels.contains(ConversationNotifier.notificationIdFor(emergency.conversationId, AlertLevel.EMERGENCY)))
     }

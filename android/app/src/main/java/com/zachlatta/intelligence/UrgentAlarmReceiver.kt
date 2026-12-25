@@ -3,6 +3,7 @@ package com.zachlatta.intelligence
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -13,6 +14,7 @@ class UrgentAlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        val at = SystemClock.uptimeMillis() // before it waits for anything
         val coordinator = AlertRuntime.coordinator(context)
         when (action) {
             ACTION_MORNING_WAKE -> morningWake(
@@ -30,7 +32,7 @@ class UrgentAlarmReceiver : BroadcastReceiver() {
                 val convId = intent.getStringExtra(EXTRA_CONVERSATION_ID)
                 val notifId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
                 val eventIds = intent.getLongArrayExtra(EXTRA_EVENT_IDS)?.toSet().orEmpty()
-                coordinator.onNotificationSwiped(convId, notifId, eventIds)
+                coordinator.onNotificationSwiped(convId, notifId, eventIds, at)
             }
         }
     }

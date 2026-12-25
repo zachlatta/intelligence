@@ -3,7 +3,7 @@
     <string name="app_name">Intelligence</string>
     <string name="settings_title">Intelligence Settings</string>
     <string name="server_url_label">Intelligence Server URL</string>
-    <string name="server_url_hint">https://intelligence.example.com</string>
+    <string name="server_url_example">For example https://intelligence.example.com</string>
     <string name="suppress_web_push_label">Suppress Android browser Web Push while connected (avoids duplicate notifications)</string>
     <string name="save_and_open">Save &amp; Open</string>
     <string name="reconnect_stream">Reconnect Stream</string>

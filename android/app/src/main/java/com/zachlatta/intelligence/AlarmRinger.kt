@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -15,18 +16,27 @@ import android.os.VibratorManager
  * Which notices are sounding. There is one alarm for all of them: it starts with the first and stops
  * when the last is opened, swiped away or timed out.
  */
-class RingingNotices(private val start: () -> Unit, private val stop: () -> Unit) {
-    private val ids = mutableSetOf<Int>()
+class RingingNotices(
+    private val start: () -> Unit,
+    private val stop: () -> Unit,
+    private val uptimeMs: () -> Long = SystemClock::uptimeMillis,
+) {
+    private val sinceMs = mutableMapOf<Int, Long>()
 
     @Synchronized
     fun add(notificationId: Int) {
-        if (ids.add(notificationId) && ids.size == 1) start()
+        if (sinceMs.isEmpty()) start()
+        sinceMs[notificationId] = uptimeMs() // once it can be heard
     }
 
     @Synchronized
     fun remove(notificationId: Int) {
-        if (ids.remove(notificationId) && ids.isEmpty()) stop()
+        if (sinceMs.remove(notificationId) != null && sinceMs.isEmpty()) stop()
     }
+
+    /** Since when [notificationId] sounds (its latest notice), by the phone's uptime, or null when it does not. */
+    @Synchronized
+    fun since(notificationId: Int): Long? = sinceMs[notificationId]
 }
 
 /**
@@ -51,6 +61,8 @@ object AlarmRinger {
     }
 
     fun stop(notificationId: Int) = ringing.remove(notificationId)
+
+    fun soundingSince(notificationId: Int): Long? = ringing.since(notificationId)
 
     private fun play() {
         val context = appContext ?: return

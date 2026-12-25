@@ -262,7 +262,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
 
     fun buildServiceNotification(statusText: String): Notification {
         ensureChannels()
-        val openIntent = Intent(context, MainActivity::class.java).apply {
+        val openIntent = Intent().setClassName(context, MainActivity.NOTICE_OPEN).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val pi = PendingIntent.getActivity(
@@ -447,6 +447,21 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setPriority(NotificationCompat.PRIORITY_MAX)
         show(notificationId, builder)
         ring(notificationId, safeChannel)
+    }
+
+    override fun soundingSince(notificationId: Int): Long? = AlarmRinger.soundingSince(notificationId)
+
+    /**
+     * The notices of [conversationIds] whose bubble a person has opened since the notice came, each as its
+     * id and event: Android sets that flag when it opens the bubble, and the app never does.
+     */
+    fun openedBubbles(conversationIds: Set<String>): Set<Pair<Int, Long>> {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return emptySet()
+        return nm.activeNotifications
+            .filter { it.notification.bubbleMetadata?.isNotificationSuppressed == true }
+            .filter { it.notification.extras?.getString(EXTRA_NOTIF_CONVERSATION_ID) in conversationIds }
+            .map { it.id to (it.notification.extras?.getLong(EXTRA_NOTIF_EVENT_ID) ?: 0L) }
+            .toSet()
     }
 
     override fun silenceAlarm(notificationId: Int) {
@@ -729,7 +744,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .build()
 
         // 1. Publish or refresh the bot's long-lived conversation shortcut (required by Android Bubbles).
-        val shortcutIntent = Intent(context, MainActivity::class.java).apply {
+        val shortcutIntent = Intent().setClassName(context, MainActivity.NOTICE_OPEN).apply {
             action = Intent.ACTION_VIEW
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_TARGET_URL, fullUrl)
@@ -968,7 +983,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
     @SuppressLint("MissingPermission") // every caller has checked canPostNotifications
     private fun show(notificationId: Int, builder: NotificationCompat.Builder) {
         val nm = NotificationManagerCompat.from(context)
-        val open = Intent(context, MainActivity::class.java).apply {
+        val open = Intent().setClassName(context, MainActivity.NOTICE_OPEN).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val summary = NotificationCompat.Builder(context, CHANNEL_CONVERSATIONS)
@@ -1015,7 +1030,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         notificationId: Int,
         eventIds: LongArray,
     ): PendingIntent {
-        val openIntent = Intent(context, MainActivity::class.java).apply {
+        val openIntent = Intent().setClassName(context, MainActivity.NOTICE_OPEN).apply {
             action = Intent.ACTION_VIEW
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_TARGET_URL, UrlNormalizer.resolveTargetUrl(serverUrl, url))
@@ -1079,7 +1094,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         notificationId: Int,
         index: Int,
     ): NotificationCompat.Action {
-        val actionIntent = Intent(context, MainActivity::class.java).apply {
+        val actionIntent = Intent().setClassName(context, MainActivity.NOTICE_OPEN).apply {
             this.action = MainActivity.ACTION_NOTIFICATION_BUTTON
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_TARGET_URL, UrlNormalizer.resolveTargetUrl(serverUrl, targetUrl))

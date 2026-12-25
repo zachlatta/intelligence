@@ -29,7 +29,6 @@ object AlertRuntime {
         synchronized(this) {
             instance?.let { return it }
             val appCtx = context.applicationContext
-            ScreenWake.of(appCtx) // it follows the screen from the start
             val prefs = AppPrefs(appCtx)
             val kv = SharedPrefsKeyValueStore(appCtx)
             val store = PendingNoticeStore(kv)

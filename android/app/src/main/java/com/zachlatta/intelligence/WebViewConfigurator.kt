@@ -10,7 +10,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
@@ -26,6 +28,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.util.concurrent.Executors
@@ -50,6 +53,10 @@ class WebViewConfigurator(
     /** Each address the page goes to, those it goes to without loading (one bot to another) included. */
     private val onAddress: (String) -> Unit = {},
     private val onRenderProcessDied: () -> Unit = {},
+    /** A person's own move to another page: a click or key in the page. */
+    private val onSelection: (PageSelection) -> Unit = {},
+    /** A finger went down on the page. */
+    private val onTouch: () -> Unit = {},
 ) {
     private var pendingAudioRequest: PermissionRequest? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -57,6 +64,7 @@ class WebViewConfigurator(
 
     /** The origin each registered page message listener accepts, by listener name. */
     private val listenerOrigins = mutableMapOf<String, String>()
+    private var selectionScript: ScriptHandler? = null
 
     private val fileChooserLauncher = activity.registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -71,13 +79,18 @@ class WebViewConfigurator(
         private val saveExecutor = Executors.newSingleThreadExecutor()
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility") // the touch is only noted
     fun configure(webView: WebView) {
         this.webView = webView
         webView.setBackgroundColor(ContextCompat.getColor(activity, R.color.intelligence_surface))
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, false)
+
+        webView.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) onTouch()
+            false
+        }
 
         with(webView.settings) {
             javaScriptEnabled = true
@@ -163,6 +176,7 @@ class WebViewConfigurator(
         }
         syncDownloadListener()
         syncHapticsListener()
+        syncSelections()
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -298,6 +312,7 @@ class WebViewConfigurator(
     fun loadUrl(url: String) {
         syncDownloadListener()
         syncHapticsListener()
+        syncSelections()
         webView?.loadUrl(url)
     }
 
@@ -329,6 +344,22 @@ class WebViewConfigurator(
         syncListener(Haptics.LISTENER_NAME) { data, sourceOrigin, isMainFrame ->
             Haptics.handleMessage(serverUrlProvider(), sourceOrigin, isMainFrame, data, player)
         }
+    }
+
+    /** Learns what a person chooses in the page; see [PageSelections]. */
+    private fun syncSelections() {
+        val view = webView ?: return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        val before = listenerOrigins[PageSelections.LISTENER_NAME]
+        syncListener(PageSelections.LISTENER_NAME, ::receiveSelection)
+        val origin = listenerOrigins[PageSelections.LISTENER_NAME]
+        if (origin == before) return
+        selectionScript?.remove()
+        selectionScript = origin?.let { WebViewCompat.addDocumentStartJavaScript(view, PageSelections.SCRIPT, setOf(it)) }
+    }
+
+    internal fun receiveSelection(data: String?, sourceOrigin: String, isMainFrame: Boolean) {
+        PageSelections.parse(serverUrlProvider(), sourceOrigin, isMainFrame, data, SystemClock.uptimeMillis())?.let(onSelection)
     }
 
     /**
@@ -384,6 +415,7 @@ class WebViewConfigurator(
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
         listenerOrigins.clear()
+        selectionScript = null
         webView = null
     }
 }

@@ -36,6 +36,12 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
+        <!-- MainActivity as the app's own notices and shortcuts open it. Not exported, so no other app can. -->
+        <activity-alias
+            android:name=".NoticeOpen"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
+
         <activity
             android:name=".BubbleActivity"
             android:allowEmbedded="true"

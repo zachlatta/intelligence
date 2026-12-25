@@ -6,94 +6,107 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.time.Instant
 
-/**
- * What counts as a person bringing a bot's chat to the front, and what does not. The order of calls is
- * what Android 16 sends (`adb logcat -b events`, wm_on_*).
- */
+/** What counts as a person bringing a bot's chat to the front, and what does not. */
 class ChatOpeningTest {
-    private var at = Instant.parse("2026-12-24T10:00:00Z")
-    private var uptime = 1_000_000L
-    private val wake = ScreenWake { uptime }
-    private fun window(isBubble: Boolean = false) = ChatOpening(isBubble, { at }, wake::explainsNow)
-
-    private fun passes(ms: Long) {
-        at = at.plusMillis(ms)
-        uptime += ms
-    }
+    private var at = 1_000_000L
 
     /** A window that has shown [chat] for a minute. */
-    private fun openOn(chat: String?, isBubble: Boolean = false): ChatOpening = window(isBubble).apply {
-        created(recreated = false)
+    private fun openOn(chat: String?) = ChatOpening { at }.apply {
+        created(byPerson = true)
         resumed()
         shown(chat)
-        passes(60_000)
+        at += 60_000
     }
 
     private fun ChatOpening.leave(byPerson: Boolean) {
         if (byPerson) leaving()
         paused()
-        stopped()
-        passes(10_000)
+        stopped(toRebuild = false)
+        at += 10_000
     }
 
     @Test
-    fun aReloadARedirectAndARebuiltPageAreNotAnOpening() {
+    fun aPageThatMovesByItselfIsNotAnOpening() {
         val w = openOn("bot-scout")
-        assertNull("reload", w.shown("bot-scout"))
-        assertNull("sent to the sign-in page", w.shown(null))
-        assertNull("and back", w.shown("bot-scout"))
-        assertNull("a script goes to another bot", w.shown("bot-maple"))
-        assertNull("and back", w.shown("bot-scout"))
+        for (page in listOf("bot-scout", null, "bot-scout", "bot-maple", "bot-scout")) assertNull(w.shown(page))
+        assertNull("a touch in a chat that was there already", w.confirmed())
     }
 
     @Test
-    fun aReloadRightAfterATouchInTheSameChatIsNotAnOpening() {
-        val w = openOn("bot-scout")
-        assertNull(w.touched())
-        assertNull(w.shown("bot-scout"))
-    }
-
-    @Test
-    fun goingToTheChatByATapInThePageIsAnOpeningAtTheTap() {
-        for (from in listOf(null, "bot-maple")) {
-            val w = openOn(from)
-            w.touched()
-            val tapped = at
-            passes(800)
-            assertEquals(tapped, w.shown("bot-scout"))
-            assertNull("one tap opens one chat", w.shown("bot-maple"))
+    fun aChoiceInThePageOpensItsOwnDestinationHoweverLateItComes() {
+        for (waitMs in listOf(0L, 5_200L, 60_000L)) {
+            val w = openOn(null)
+            val chosen = at
+            assertNull("not there yet", w.selected(null, "bot-scout", chosen))
+            at += waitMs
+            assertEquals(chosen, w.shown("bot-scout"))
+            assertNull("once", w.shown("bot-scout"))
         }
     }
 
     @Test
-    fun aPageThatMovesLongAfterATouchIsNotAnOpening() {
+    fun aChoiceToldOfAfterThePageMovedOpensIt() {
         val w = openOn("bot-maple")
-        w.touched()
-        passes(10_000)
+        val chosen = at
+        assertNull(w.shown("bot-scout"))
+        assertEquals(chosen, w.selected("bot-maple", "bot-scout", chosen))
+    }
+
+    @Test
+    fun aChoiceOfAnotherPageDoesNotOpenWhereARedirectGoes() {
+        val w = openOn(null)
+        w.selected(null, "bot-maple", at)
+        assertNull("sent elsewhere", w.shown("bot-scout"))
+        assertNull("the choice is over", w.shown("bot-maple"))
+
+        w.selected("bot-maple", "bot-scout", at)
+        w.selected("bot-maple", null, at) // the last choice counts
         assertNull(w.shown("bot-scout"))
     }
 
     @Test
-    fun startingTheAppOpensTheChatItsFirstPageShowsAndNoLaterOne() {
-        val w = window()
-        w.created(recreated = false)
+    fun movingWithinTheSameChatIsNotAnOpening() {
+        assertNull(openOn("bot-scout").selected("bot-scout", "bot-scout", at))
+    }
+
+    @Test
+    fun aNewWindowAPersonMadeOpensTheChatItsFirstPageShows() {
+        val w = ChatOpening { at }
+        w.created(byPerson = true)
         w.resumed()
         val started = at
-        passes(3_000)
+        at += 3_000
         assertEquals(started, w.shown("bot-scout"))
         assertNull(w.shown("bot-scout"))
-
-        val list = window()
-        list.created(recreated = false)
-        list.resumed()
-        assertNull(list.shown(null))
-        assertNull("the list then moves to a chat by itself", list.shown("bot-scout"))
     }
 
     @Test
-    fun comingBackFromAnotherAppIsAnOpening() {
+    fun aNewWindowAnyAppCanMakeWaitsForATouch() {
+        val w = ChatOpening { at }
+        w.created(byPerson = false)
+        w.resumed()
+        val started = at
+        at += 3_000
+        assertNull(w.shown("bot-scout"))
+        assertTrue(w.isUnclear)
+        assertEquals("as of when it came to the front", started, w.confirmed())
+        assertNull(w.confirmed())
+    }
+
+    @Test
+    fun aTouchConfirmsOnlyTheChatTheWindowCameBackTo() {
+        val w = openOn(null)
+        w.leave(byPerson = false)
+        w.resumed()
+        assertNull(w.shown(null))
+        assertNull(w.confirmed())
+        assertNull("the page then moves by itself", w.shown("bot-scout"))
+        assertNull(w.confirmed())
+    }
+
+    @Test
+    fun comingBackAfterLeavingIsAnOpening() {
         val w = openOn("bot-scout")
         w.leave(byPerson = true)
         w.resumed()
@@ -102,167 +115,110 @@ class ChatOpeningTest {
     }
 
     @Test
-    fun comingBackBeforeAndroidStoppedTheWindowIsAnOpening() {
+    fun anotherAppThatStartsThisOneIsNoPersonComingBack() {
         val w = openOn("bot-scout")
-        w.leaving()
-        w.paused()
-        passes(900)
-        w.newIntent()
+        w.leave(byPerson = true)
+        w.newIntent(byPerson = false)
         w.resumed()
-        assertNotNull(w.shown("bot-scout"))
+        assertNull(w.shown("bot-scout"))
+        assertNotNull("a touch in the chat is", w.confirmed())
     }
 
     @Test
-    fun aBubbleTappedOpenIsAnOpeningAlsoRightAfterItWasClosed() {
-        val w = openOn("bot-scout", isBubble = true)
-        w.topLost()
-        w.paused()
-        w.stopped() // closing a bubble is no "user leaving" for Android
-        passes(1_000)
-        w.resumed()
-        assertNotNull(w.shown("bot-scout"))
-    }
-
-    @Test
-    fun aBubbleTappedOpenAfterTheUnlockIsAnOpening() {
-        val w = openOn("bot-scout", isBubble = true)
-        w.leave(byPerson = false)
-        wake.wentOff()
-        passes(60_000)
-        wake.cameOn(isLocked = true)
-        passes(5_000)
-        wake.unlocked()
-        passes(2_000)
-        w.resumed()
-        assertNotNull(w.shown("bot-scout"))
-    }
-
-    @Test
-    fun comingBackThroughTheRecentAppsIsAnOpening() {
+    fun aNoticeOrShortcutIsAnOpeningAlsoWithoutLeaving() {
         val w = openOn("bot-scout")
-        w.topLost()
-        passes(2_000)
-        w.topRegained()
+        w.paused()
+        w.newIntent(byPerson = true)
+        w.resumed()
         assertEquals(at, w.shown("bot-scout"))
     }
 
+    /** The screen went off and on, a call ended, or a bubble was covered or closed: Android tells them apart in nothing. */
     @Test
-    fun aWindowThatOnlyPausedIsNotAnOpening() {
+    fun aWindowThatWasStoppedWithoutLeavingWaitsForATouch() {
+        val w = openOn("bot-scout")
+        w.leave(byPerson = false)
+        w.resumed()
+        assertNull(w.shown("bot-scout"))
+        assertEquals(at, w.confirmed())
+    }
+
+    @Test
+    fun anAndroidDialogIsNotAnOpening() {
+        val w = openOn("bot-scout")
+        w.leaving()
+        w.paused()
+        w.resumed()
+        assertNull(w.shown("bot-scout"))
+        assertNotNull(w.confirmed())
+    }
+
+    @Test
+    fun comingBackThroughTheRecentAppsIsAnOpeningUnlessTheWindowPaused() {
         val w = openOn("bot-scout")
         w.topLost()
+        assertTrue(w.topRegained())
+        assertEquals(at, w.shown("bot-scout"))
+        w.topLost()
         w.paused()
-        passes(1_000)
         w.resumed()
-        w.topRegained()
+        assertFalse(w.topRegained())
         assertNull(w.shown("bot-scout"))
     }
 
-    /** With no lock screen Android shows the window before it says that the screen is on. */
     @Test
-    fun theScreenTurningOnIsNotAnOpeningWithoutALockScreen() {
+    fun aWindowBuiltAnewOpensOnlyWhenAPersonHadLeftIt() {
+        fun anew(inPlace: Boolean, left: Boolean) = ChatOpening { at }.apply {
+            recreated(rebuiltInPlace = inPlace, leftByPerson = left)
+            resumed()
+        }
+        assertNotNull(anew(inPlace = false, left = true).shown("bot-scout"))
+        anew(inPlace = false, left = false).let {
+            assertNull(it.shown("bot-scout"))
+            assertNotNull(it.confirmed())
+        }
+        anew(inPlace = true, left = false).let {
+            assertNull("the chat was in front all along", it.shown("bot-scout"))
+            assertNull(it.confirmed())
+        }
+    }
+
+    @Test
+    fun whatIsKeptForAWindowThatIsBuiltAnew() {
         val w = openOn("bot-scout")
-        w.leave(byPerson = false)
-        wake.wentOff()
-        passes(60_000)
-        w.resumed()
-        w.topRegained()
-        assertNull(w.shown("bot-scout"))
-        wake.cameOn(isLocked = false)
-        passes(100)
-        assertNull(w.shown("bot-scout"))
-    }
-
-    @Test
-    fun theScreenTurningOnIsNotAnOpeningWhenAndroidSaysSoFirst() {
-        val w = openOn("bot-scout")
-        w.leave(byPerson = false)
-        wake.wentOff()
-        passes(60_000)
-        wake.cameOn(isLocked = false)
-        passes(300)
-        w.resumed()
-        assertNull(w.shown("bot-scout"))
-    }
-
-    @Test
-    fun unlockingKeepsItSoundingUntilTheChatIsTouched() {
-        val w = openOn("bot-scout")
-        w.leave(byPerson = false)
-        wake.wentOff()
-        passes(60_000)
-        wake.cameOn(isLocked = true)
-        passes(8_000)
-        w.resumed() // the lock screen goes; Android says so a moment later
-        val shownAt = at
-        assertNull(w.shown("bot-scout"))
-        wake.unlocked()
-        assertNull(w.shown("bot-scout"))
-        passes(2_000)
-        assertEquals("the first touch opens it, as of when it came to the front", shownAt, w.touched())
-        assertNull(w.touched())
-    }
-
-    @Test
-    fun aWindowBuiltAnewInPlaceIsNotAnOpening() {
-        val w = window()
-        w.created(recreated = true, byConfiguration = true)
-        w.resumed()
-        assertNull("the theme or text size changed", w.shown("bot-scout"))
-        assertNull(w.touched())
-    }
-
-    @Test
-    fun aWindowAndroidHadDroppedIsAnOpeningOnlyWhenAPersonComesBack() {
-        val back = window()
-        back.created(recreated = true, leftByPerson = true)
-        back.resumed()
-        assertNotNull(back.shown("bot-scout"))
-
-        wake.wentOff()
-        val woke = window()
-        woke.created(recreated = true)
-        woke.resumed()
-        assertNull(woke.shown("bot-scout"))
-        assertNotNull(woke.touched())
-    }
-
-    @Test
-    fun whetherAPersonLeftIsKeptForAWindowAndroidDrops() {
-        val w = openOn("bot-scout")
-        assertFalse(w.leftByPerson)
-        w.leaving()
-        w.paused()
-        w.stopped()
+        w.leave(byPerson = true)
         assertTrue(w.leftByPerson)
+        assertFalse(w.isRebuilt)
         w.resumed()
         assertFalse(w.leftByPerson)
+        w.stopped(toRebuild = true)
+        assertTrue(w.isRebuilt)
     }
 
-    /** A phone call covers the app and ends by itself: Android then calls it no leaving. */
-    @Test
-    fun aWindowThatWasCoveredWaitsForATouch() {
-        val w = openOn("bot-scout")
-        w.leave(byPerson = false)
-        w.resumed()
-        assertNull(w.shown("bot-scout"))
-        assertEquals(at, w.touched())
-    }
+    // What the page tells.
+
+    private fun parse(raw: String?, origin: String = "https://example.com", mainFrame: Boolean = true) =
+        PageSelections.parse("https://example.com", origin, mainFrame, raw, nowUptimeMs = 10_000)
 
     @Test
-    fun aDialogOfAndroidThatClosesByItselfIsNotAnOpening() {
-        val w = openOn("bot-scout")
-        w.leaving()
-        w.paused()
-        w.resumed()
-        assertNull(w.shown("bot-scout"))
-        assertNotNull("but a touch after it is", w.touched())
+    fun onlyTheServersOwnPageTellsOfAChoice() {
+        val raw = """{"from":"https://example.com/bots","to":"https://example.com/bots/scout","ageMs":120.5}"""
+        assertEquals(PageSelection("https://example.com/bots", "https://example.com/bots/scout", 9_880), parse(raw))
+        assertNull(parse(raw, origin = "https://other.example"))
+        assertNull(parse(raw, mainFrame = false))
+        assertNull(parse(raw.replace("https://example.com/bots/scout", "https://other.example/bots/scout")))
+        for (bad in listOf(null, "", "tick", "{}", """{"from":"a","to":"b"}""")) assertNull(bad, parse(bad))
+        assertEquals("never in the future", 10_000L, parse(raw.replace("120.5", "-5"))?.atUptimeMs)
     }
 
     @Test
-    fun aRedirectAwayAndBackRightAfterATouchIsNotAnOpening() {
-        val w = openOn("bot-scout")
-        w.touched()
-        assertNull(w.shown(null))
-        assertNull(w.shown("bot-scout"))
+    fun aBotsDocumentIsNotItsChat() {
+        val s = "https://example.com"
+        for (chat in listOf("/bots/scout", "/bots/scout/", "/bots/scout?thread=t1", "/bots/scout#pages", "/bots/scout/pages")) {
+            assertEquals(chat, "bot-scout", UrlNormalizer.chatFromUrl(s + chat))
+        }
+        assertEquals("workflow-r1", UrlNormalizer.chatFromUrl("$s/workflow-runs/r1"))
+        for (page in listOf("/bots/scout/pages/example", "/bots", "/login", "")) assertNull(page, UrlNormalizer.chatFromUrl(s + page))
+        assertEquals("the bot is still the same", "bot-scout", UrlNormalizer.conversationIdFromUrl("$s/bots/scout/pages/example"))
     }
 }

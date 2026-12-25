@@ -165,6 +165,17 @@ object UrlNormalizer {
             null
         }
     }
+
+    /**
+     * The conversation whose chat [url] shows, or null where it shows something else of it: a bot's
+     * document (/bots/<slug>/pages/<name>) is read in place of its chat.
+     */
+    fun chatFromUrl(url: String?): String? {
+        val id = conversationIdFromUrl(url) ?: return null
+        val parts = URI(url!!.trim()).path.split('/').filter { it.isNotEmpty() }
+        val isDocument = parts[0] == "bots" && parts.size >= 4 && parts[2] == "pages"
+        return id.takeUnless { isDocument }
+    }
 }
 
 class AppPrefs(context: Context) {

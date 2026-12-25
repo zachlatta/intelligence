@@ -10,6 +10,9 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /**
  * Controlled-clock tests covering every scenario in proof item (b):
@@ -40,7 +43,14 @@ class AlertCoordinatorTest {
         val silent: Boolean,
     )
 
-    private class FakeSink : NotificationSink {
+    private class FakeSink(private val uptimeMs: () -> Long) : NotificationSink {
+        val sounding = mutableMapOf<Int, Long>()
+
+        /** Runs while an alarm is posted, before it can be heard. */
+        var whilePosting: () -> Unit = {}
+
+        override fun soundingSince(notificationId: Int): Long? = sounding[notificationId]
+
         val posts = mutableListOf<Posted>()
         val silenced = mutableListOf<Int>()
         val cancelled = mutableListOf<Int>()
@@ -58,6 +68,8 @@ class AlertCoordinatorTest {
         override fun postAlarm(notificationId: Int, channelId: String, event: NotificationEvent, sentTimeLabel: String) {
             val body = if (sentTimeLabel.isNotBlank()) "Sent $sentTimeLabel — ${event.body}" else event.body
             posts.add(Posted("alarm", notificationId, channelId, event.title, body, false))
+            whilePosting()
+            sounding[notificationId] = uptimeMs()
         }
 
         override fun postSummaryAlarm(
@@ -72,14 +84,17 @@ class AlertCoordinatorTest {
 
         override fun silenceAlarm(notificationId: Int) {
             silenced.add(notificationId)
+            sounding.remove(notificationId)
         }
 
         override fun cancel(notificationId: Int) {
             cancelled.add(notificationId)
+            sounding.remove(notificationId)
         }
 
         override fun dismissed(notificationId: Int) {
             swipedAway.add(notificationId)
+            sounding.remove(notificationId)
         }
 
         fun alarmPosts(): List<Posted> = posts.filter { it.kind == "alarm" || it.kind == "summary_alarm" }
@@ -121,7 +136,7 @@ class AlertCoordinatorTest {
     ) {
         val kv = InMemoryKV()
         val store = PendingNoticeStore(kv)
-        val sink = FakeSink()
+        val sink = FakeSink { now.toEpochMilli() }
         val scheduler = FakeScheduler()
         var zone: ZoneId = initialZone
         var now: Instant = ZonedDateTime.of(initialLocal, initialZone).toInstant()
@@ -643,7 +658,7 @@ class AlertCoordinatorTest {
     private val emergencyId = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.EMERGENCY)
 
     /** Shows [bot]'s chat in the app and in a bubble, by its URL id and by its server id. */
-    private fun Harness.shows(bot: String, openedAt: Instant? = null) {
+    private fun Harness.shows(bot: String, openedAt: Long? = null) {
         for (id in listOf("bot-$bot", "bot-id-of-$bot")) {
             coordinator.onConversationVisible(id, openedAt)
             coordinator.onBubbleVisible(id, openedAt)
@@ -678,7 +693,7 @@ class AlertCoordinatorTest {
             val h = night()
             h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
             h.now = h.now.plusSeconds(5)
-            if (bubble) h.coordinator.onBubbleVisible("bot-scout", h.now) else h.coordinator.onConversationVisible("bot-scout", h.now)
+            if (bubble) h.coordinator.onBubbleVisible("bot-scout", h.now.toEpochMilli()) else h.coordinator.onConversationVisible("bot-scout", h.now.toEpochMilli())
             assertTrue(emergencyId in h.sink.cancelled)
             assertNull(h.scheduler.silenceTimers[emergencyId])
             assertTrue(h.store.allPending().isEmpty())
@@ -688,7 +703,7 @@ class AlertCoordinatorTest {
     @Test
     fun anEmergencyThatStartsAfterTheChatWasOpenedSoundsOnWhenThePageFinishes() {
         val h = night()
-        val tapped = h.now
+        val tapped = h.now.toEpochMilli()
         h.now = h.now.plusSeconds(2)
         h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
         h.now = h.now.plusSeconds(2)
@@ -702,7 +717,7 @@ class AlertCoordinatorTest {
         h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
         h.coordinator.onNotificationEvent(h.serverEvent(2, "maple", level = "emergency"))
         h.now = h.now.plusSeconds(3)
-        h.shows("maple", openedAt = h.now)
+        h.shows("maple", openedAt = h.now.toEpochMilli())
         val maple = ConversationNotifier.notificationIdFor("bot-id-of-maple", AlertLevel.EMERGENCY)
         assertTrue(maple in h.sink.cancelled)
         h.coordinator.onNotificationOpened("bot-id-of-maple", maple, setOf(2))
@@ -751,6 +766,44 @@ class AlertCoordinatorTest {
         h.assertSounds("more notices")
         h.coordinator.onConversationReadElsewhere("bot-id-of-scout", setOf(1, 2, 3))
         h.assertSounds("read elsewhere")
+    }
+
+    /** The stream's thread posts the notice while a person opens the chat: what they did waits for its lock. */
+    @Test
+    fun whatAPersonDidBeforeAnEmergencyCouldBeHeardDoesNotStopIt() {
+        val ways = mapOf<String, (Harness, Long) -> Unit>(
+            "chat" to { h, at -> h.coordinator.onConversationVisible("bot-scout", at) },
+            "bubble" to { h, at -> h.coordinator.onBubbleVisible("bot-scout", at) },
+            "an older notice" to { h, at ->
+                h.coordinator.onNotificationOpened("bot-id-of-scout", ConversationNotifier.notificationIdFor("bot-id-of-scout"), setOf(1), at)
+            },
+            "an older emergency's notice" to { h, at -> h.coordinator.onNotificationOpened("bot-id-of-scout", emergencyId, setOf(1), at) },
+            "an older emergency's swipe" to { h, at -> h.coordinator.onNotificationSwiped("bot-id-of-scout", emergencyId, setOf(1), at) },
+        )
+        for ((way, act) in ways) {
+            val h = night()
+            val posting = CountDownLatch(1)
+            val published = CountDownLatch(1)
+            h.sink.whilePosting = {
+                posting.countDown()
+                assertTrue(published.await(5, TimeUnit.SECONDS))
+            }
+            val stream = thread { h.coordinator.onNotificationEvent(h.serverEvent(2, "scout", level = "emergency")) }
+            assertTrue(posting.await(5, TimeUnit.SECONDS))
+            val touchedAt = h.now.toEpochMilli()
+            val person = thread { act(h, touchedAt) }
+            while (person.state != Thread.State.BLOCKED) Thread.sleep(1)
+            h.now = h.now.plusMillis(400) // the post takes this long, and only then it sounds
+            published.countDown()
+            stream.join()
+            person.join()
+            h.assertSounds("$way, before it could be heard")
+            assertEquals(h.now.plusMillis(QuietWindow.ALARM_DURATION_MS - 400), h.scheduler.silenceTimers[emergencyId])
+
+            h.now = h.now.plusMillis(1)
+            act(h, h.now.toEpochMilli())
+            assertNull("$way, after", h.sink.sounding[emergencyId])
+        }
     }
 
     // An ordinary notice makes no sound at night, and does not wait for the morning.
@@ -832,6 +885,20 @@ class AlertCoordinatorTest {
         assertEquals(listOf("start", "stop"), log)
         r.add(3)
         assertEquals(listOf("start", "stop", "start"), log)
+    }
+
+    @Test
+    fun aNoticeSoundsSinceItCanBeHeard() {
+        var now = 100L
+        val r = RingingNotices({ now += 50 }, {}, { now }) // the tone takes a moment to start
+        assertNull(r.since(1))
+        r.add(1)
+        assertEquals(150L, r.since(1))
+        now = 1_000
+        r.add(1) // the bot's next emergency
+        assertEquals(1_000L, r.since(1))
+        r.remove(1)
+        assertNull(r.since(1))
     }
 
     @Test

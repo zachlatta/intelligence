@@ -54,6 +54,9 @@ class ScreensTest {
             RuntimeEnvironment.setFontScale(fontScale)
             fun checked(name: String, root: View) = check("$name at ${(fontScale * 100).toInt()}%", root)
 
+            AppPrefs(app).serverUrl = ""
+            checked("settings, first run", Robolectric.buildActivity(SettingsActivity::class.java).setup().get().findViewById(android.R.id.content))
+            AppPrefs(app).serverUrl = "https://example.com"
             val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
             checked("settings", settings.findViewById(android.R.id.content))
 
@@ -67,7 +70,7 @@ class ScreensTest {
             urgentNotice(1)
             main.findViewById<View>(R.id.quiet_end).performClick()
             idle()
-            ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.let { checked("ended", it.window!!.decorView) }
+            checked("ended", shownDialog())
             ShadowDialog.reset()
         }
     }
@@ -132,6 +135,11 @@ class ScreensTest {
         val wrong = mutableListOf<String>()
         eachScreen { screen, root ->
             for (v in views(root)) {
+                if (v is EditText && !v.hint.isNullOrEmpty()) {
+                    val room = v.width - v.compoundPaddingLeft - v.compoundPaddingRight
+                    val needs = v.paint.measureText(v.hint.toString())
+                    if (needs > room) wrong += "$screen: the hint of ${name(v)} needs ${needs.toInt()}px, has $room"
+                }
                 if (v is TextView && v.text.isNotEmpty()) {
                     val layout = v.layout ?: continue
                     val room = v.height - v.compoundPaddingTop - v.compoundPaddingBottom
@@ -173,8 +181,30 @@ class ScreensTest {
             for (id in 1L..came) urgentNotice(came * 10 + id)
             mainWithBar().findViewById<View>(R.id.quiet_end).performClick()
             idle()
-            assertEquals(words, saidInDialog() ?: ShadowToast.getTextOfLatestToast())
+            if (came == 0) {
+                assertEquals(words, ShadowToast.getTextOfLatestToast())
+            } else {
+                assertEquals("in a dialog, which is not cut", words, saidInDialog())
+            }
         }
+    }
+
+    @Test
+    fun endingQuietTimeEarlyAtNightSaysWhenTheUnreadNoticesSound() {
+        val hour = java.time.LocalTime.now().hour // a night around now, at any hour of the day
+        AppPrefs(app).apply {
+            quietStartMinutes = (hour + 23) % 24 * 60
+            quietEndMinutes = (hour + 2) % 24 * 60
+        }
+        AlertRuntime.coordinator(app).startQuietFor(1)
+        urgentNotice(1)
+        val at = "%d:00 %s".format(((hour + 2) % 24).let { if (it % 12 == 0) 12 else it % 12 }, if ((hour + 2) % 24 < 12) "AM" else "PM")
+        mainWithBar().findViewById<View>(R.id.quiet_end).performClick()
+        idle()
+        assertEquals(
+            "Quiet time ended, but it is night: 1 unread urgent notice sounds at $at.",
+            saidInDialog()?.replace('\u202f', ' '),
+        )
     }
 
     private fun saidInDialog(): String? = ShadowDialog.getLatestDialog()?.window?.decorView
