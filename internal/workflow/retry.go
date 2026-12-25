@@ -505,7 +505,7 @@ func (e *Engine) RunStartRetries(ctx context.Context) {
 // sign-off reviews whose change was read unheard (ReconcileSignoffReviews), alerts Zach of asks
 // that the agent which started the run left unanswered (SendAgentAskAlerts), tells whoever asked for
 // a proposal or permission of its decision (TellAskers), ends sign-off holds that are over
-// (ReconcileHolds) and pushes sign-off digests (SendSignoffDigests), then gives free land leases to waiting land requests and follows
+// (ReconcileHolds) and pushes sign-off digests (SendSignoffDigests) and the morning list of ended runs (SendEndedRunDigests), then gives free land leases to waiting land requests and follows
 // lands that finished unheard (ReconcileLand), and records agent stops no host answered
 // (ReconcileAgentStops).
 func (e *Engine) RunStallWatchdog(ctx context.Context) {
@@ -513,7 +513,7 @@ func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	defer tick.Stop()
 	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
 		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx), e.ReconcileContainerWaits(ctx),
-			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.ReconcileLand(ctx),
+			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellAskers(ctx), e.WakePrimaryBotForAdvice(ctx), e.ReconcileHolds(ctx), e.SendSignoffDigests(ctx), e.SendEndedRunDigests(ctx), e.ReconcileLand(ctx),
 			e.ReconcileAgentStops(ctx))
 	})
 }

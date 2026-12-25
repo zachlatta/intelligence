@@ -277,6 +277,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Version = cfg.Version
+	a.wf.HomeZone = cfg.NotifyLocation
 	a.wf.Changes = changes
 	if cfg.VAPID != nil {
 		a.push = &webpush.Store{
@@ -657,6 +658,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /workflows/voice-memos", a.page(func(v viewer) http.HandlerFunc { return voiceMemosPage(cfg, v) }))
 	mux.HandleFunc("GET /workflows/email", a.page(func(v viewer) http.HandlerFunc { return emailPage(cfg, a, v) }))
 	mux.HandleFunc("GET /workflows/{id}", a.page(func(v viewer) http.HandlerFunc { return workflowPage(cfg, a, v) }))
+	mux.HandleFunc("GET /ended-runs/{day}", a.page(func(v viewer) http.HandlerFunc { return endedRunsPage(cfg, v) }))
 	mux.HandleFunc("GET /workflow-runs/{id}", a.page(func(v viewer) http.HandlerFunc { return runPage(cfg, v) }))
 	mux.HandleFunc("POST /api/login-incidents/{id}/resolve", a.write(a.resolveLoginIncident))
 	mux.HandleFunc("GET /logins.js", loginsScript)

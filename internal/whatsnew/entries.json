@@ -1,5 +1,13 @@
 [
   {
+    "id": "ended-runs-digest",
+    "released": "2026-12-25",
+    "title": "One morning notice for runs that ended without finishing",
+    "summary": "Canceled runs, and failed runs of a bot that it did not pass on to you, used to end without a word. Now one notice a day, between 8 AM and noon where you are, lists every run that ended failed or canceled without a notice of its own. Tap it, in the phone app too, for a page with each run's title, why it ended, who canceled it, what replaced it or how to run it again, and its link. With nothing to list there is no notice.",
+    "media": "ended-runs-digest.png",
+    "mediaAlt": "The page Runs that ended without finishing on a local instance with throwaway data: three runs, each with its title as a link, why it ended or who canceled it, and what replaced it or how to run it again."
+  },
+  {
     "id": "bots-line-up-runs",
     "released": "2026-12-25",
     "title": "Bots can line up jobs that start one after another",

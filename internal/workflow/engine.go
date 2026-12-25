@@ -33,6 +33,8 @@ type Engine struct {
 	p   *pgxpool.Pool
 	reg *fleet.Registry
 	Now func() time.Time
+	// HomeZone is the zone of a morning notice to an owner whose own zone is not known; nil is UTC.
+	HomeZone *time.Location
 	// Changes wakes synchronous host reads (such as Git outline verification for project.mode="map").
 	Changes *fleet.Changes
 	// Limits are when a host is too busy to start another run: a new run queues (queue.go).
@@ -705,6 +707,10 @@ func (e *Engine) eventID(ctx context.Context, tx pgx.Tx, r run, kind string, ste
 	host := hostActorFrom(ctx)
 	var id int64
 	tok := agentTokenActorFrom(ctx)
+	if kind == "cancel" && actor.KeyID == "" && host.Host == "" && tok.TokenID == "" && audit.Caller(ctx) == nil {
+		// Every cancel says who did it: with nobody named, the server did.
+		ctx = audit.WithActor(ctx, audit.Actor{Kind: audit.ActorServer})
+	}
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id, caller)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(tok.TokenID), audit.Caller(ctx)).Scan(&id); err != nil {
 		return 0, err

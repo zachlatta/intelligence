@@ -5318,7 +5318,8 @@ selected its repository yet is covered by no repo scope.
    words, numbers, dates or hex (`docs/plan-2026.md`).
    `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
-   `canceled`, its `cancel` event says who and why, no notice is sent and its branch stays.
+   `canceled`, its `cancel` event says who and why, no notice is sent at once (the morning list of ended
+   runs has it) and its branch stays.
    The orchestrator reads each as an agent's, sent with Zach's token on his behalf, never as Zach's
    own words; the run page names the agent and the token. That holds for input queued before the
    orchestrator starts, and when a message that carried a reply or input fails and it goes again
@@ -8438,6 +8439,26 @@ is unknown (no cswap meter or CLI status), the button says Copy first step and c
 --claudeai`, and How to fix says to use a throwaway config directory if cswap manages the host.
 Signing in still happens on the host (an OAuth link to open and a code to paste).
 
+### Runs that ended without finishing
+
+A failed run of the owner's sends its own notice as it ends. A canceled run does not, and nor does a
+bot's failed run that the bot did not escalate. Those come in one notice a day
+(`SendEndedRunDigests`, in the stall watchdog's pass): in the owner's morning, 8 AM to noon in the zone they last
+reported (`owner_time_zones`, else the server's zone for notices), so never at night. It lists every
+run that ended `failed` or `canceled`, has no `workflow_failed` notice of its own and was in no
+earlier list. With nothing to list there is no notice, and a morning the server missed is made up
+the next day. The first list goes back to a day before the migration that made its tables.
+
+`ended_run_digests` has one row an account and local day, written before anything is sent, so two
+servers or a restarted one send one notice; `ended_run_digest_runs` has each run listed, once. The
+notice is a `workflow_failed` event, a kind the phone app shows, and opens `/ended-runs/<day>`.
+There a run that another took over from says "Replaced by" and that run's title: a retry, a follow-up
+(also one that started fresh, which only its events say), or the run a cancel reason names ("Merged
+into run <id>", "Continued by", "Superseded by"; the first digits of an id do). Any other run id in a
+reason, an error or a title is shown as that run's title, or as "another run" (`run_refs.go`).
+Every `cancel` event says who canceled: an API key, an agent token, a host's key, or in `caller` the
+signed-in browser, or `server` for what the server cancels by itself.
+
 ### Silent hosts
 
 When a host stops reporting, Intelligence says so, once.
@@ -9050,6 +9071,8 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `GET /account`: the account's hosts (online, archived, when each joined and last used its key,
   with Archive or Unarchive and Remove), how to
   install one, the form that adds a host by its code, and the password form.
+- `GET /ended-runs/{day}` (`2006-01-02`): the runs that day's morning notice listed (Runs that ended
+  without finishing), each with why it ended, what replaced it or how to run it again, and its link.
 - `GET /audit`: the audit log in plain words, newest first, 100 a page (linked from Account). Filters:
   `?object=` (an id, or part of an id or name), `?actor=` (a kind, or `kind:id`) and `?steps=1` (every step
   of workflow runs too); `?before=` is the event the page before ended with.

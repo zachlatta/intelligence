@@ -142,6 +142,7 @@ func TestPagesAreFramedOnlyByThisSite(t *testing.T) {
 		"/workflow-runs/{id}":                        "/workflow-runs/" + run,
 		"/credentials":                               "/credentials",
 		"/ssh-targets":                               "/ssh-targets",
+		"/ended-runs/{day}":                          "/ended-runs/2026-12-25",
 		"/usage":                                     "/usage",
 		"/resources":                                 "/resources",
 		"/bots":                                      "/bots",

@@ -1,0 +1,30 @@
+{{define "endedruns"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runs that ended · Intelligence</title>
+{{template "css"}}
+<style>
+  .ended-runs { list-style: none; margin: 0; padding: 0; }
+  .ended-runs > li { padding: .85rem 1.1rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .ended-runs > li:first-child { border-top: 0; }
+  .ended-runs p { margin: .2rem 0 0; font-size: 14px; }
+  .ended-runs p.next { color: var(--fg-2); }
+</style>
+</head>
+<body>
+{{template "top" "/workflows"}}
+<main class="container page mid" data-page="ended-runs">
+<div class="page-head">
+  <div><h1>Runs that ended without finishing</h1>
+  <p class="sub">Failed or canceled runs you had not been told about, as of {{.Day}}.</p></div>
+</div>
+{{if .Runs}}<div class="card"><ol class="ended-runs" id="ended-runs">{{range .Runs}}
+  <li><a href="/workflow-runs/{{.ID}}">{{.Title}}</a>
+    <p>{{.Why}}</p>
+    <p class="next">{{if .ReplacedBy}}Replaced by <a href="/workflow-runs/{{.ReplacedBy}}">{{.ReplacedByTitle}}</a>.{{else}}{{.Again}}{{end}}</p></li>{{end}}
+</ol></div>{{else}}<p class="card empty">No runs were listed that day.</p>{{end}}
+</main>
+</body>
+</html>{{end}}
