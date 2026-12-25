@@ -2671,8 +2671,10 @@ to send a follow-up to its orchestrator (inputs sent before the orchestrator sta
 delivered in order once it starts). Sending a follow-up to a stalled run resumes it at its current step.
 A waiting run shows the reply box. The note and delivery status appear under **What happened**.
 `workflow_run_input_deliveries` links each `reply`, `message` or `input` event to every message that
-carried it (`original`, `redelivery`, or `ask`). The view `workflow_run_inputs` shows whether each
-was delivered, is pending, or has been retried. An input whose every carrier failed or expired goes
+carried it (`original`, `redelivery`, or `ask`). Messages kept while a run waits go out in the one
+prompt that wakes it, linked to one event for all of it: the reply's, or else a message's. The view
+`workflow_run_inputs` shows whether each was delivered, is pending, or has been retried. An input
+whose every carrier failed or expired goes
 again verbatim at the head of the next message to the orchestrator: a continuation, Resume, or
 more input. A reply is marked as the answer to the open ask. An `ask` made while a reply is
 undelivered does not reach Zach: the move answers with the reply instead, and the run keeps running.

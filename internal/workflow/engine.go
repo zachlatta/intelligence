@@ -3104,12 +3104,15 @@ func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID,
 		return e.event(ctx, tx, r, "message", nil, nil, what)
 	case FindingProject, Queued, WaitingDependency, DependencyBlocked:
 		if r.ResumeQueuedAt != nil {
-			addition := "\n\n" + what + ":\n\n" + text
-			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET resume_prompt = resume_prompt || $2, updated_at = $3 WHERE id = $1",
-				r.ID, addition, e.Now()); err != nil {
+			event, err := e.eventID(ctx, tx, r, "message", nil, nil, what)
+			if err != nil {
 				return err
 			}
-			return e.event(ctx, tx, r, "message", nil, nil, what)
+			// The wake-up is recorded as the delivery of the event the prompt already has, or of this one.
+			_, err = tx.Exec(ctx, `UPDATE workflow_runs SET resume_prompt = resume_prompt || $2,
+				resume_event_id = coalesce(resume_event_id, $4), updated_at = $3 WHERE id = $1`,
+				r.ID, "\n\n"+what+":\n\n"+text, e.Now(), event)
+			return err
 		}
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET input = input || $2, updated_at = $3 WHERE id = $1",
 			r.ID, "\n\n"+what+":\n\n"+text, e.Now()); err != nil {

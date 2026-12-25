@@ -208,6 +208,19 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	return e.carried(ctx, tx, r, ins, "original", &c.ID)
 }
 
+// bufferedMessage is the newest message buffered in r's resume prompt (MessageTx), nil without one.
+// The command that carries the prompt is its original delivery, as a queued reply's is
+// (resume_event_id). One event stands for all the prompt has: redelivery sends the command's text.
+func bufferedMessage(ctx context.Context, tx pgx.Tx, r run) (*int64, error) {
+	if r.ResumePrompt == "" {
+		return nil, nil
+	}
+	var event *int64
+	err := tx.QueryRow(ctx, `SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id=$1 AND e.kind='message'
+ AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id)`, r.ID).Scan(&event)
+	return event, err
+}
+
 func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string, step *int, eventText, commandID string) error {
 	var event int64
 	actor := apiActorFrom(ctx)

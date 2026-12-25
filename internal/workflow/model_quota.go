@@ -402,6 +402,10 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if r.ResumePrompt != "" {
 				text += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 			}
+			buffered, err := bufferedMessage(ctx, tx, r)
+			if err != nil {
+				return err
+			}
 			rk, err := resumeQueueRank(ctx, tx, r, false)
 			if err != nil {
 				return err
@@ -434,9 +438,9 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				}
 				if _, err := tx.Exec(ctx, `UPDATE workflow_runs
 					SET status = $2, note = '', queue_reason = $3, queue_priority_reason = $6,
-					    resume_queued_at = $4, resume_prompt = $5, resume_event_id = NULL,
+					    resume_queued_at = $4, resume_prompt = $5, resume_event_id = $7,
 					    updated_at = $4
-					WHERE id = $1`, r.ID, Queued, why, now, text, rk.Reason); err != nil {
+					WHERE id = $1`, r.ID, Queued, why, now, text, rk.Reason, buffered); err != nil {
 					return err
 				}
 				r.Status = Queued
@@ -463,6 +467,11 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 			if err != nil {
 				return err
+			}
+			if buffered != nil {
+				if err := e.carried(ctx, tx, r, []input{{Event: *buffered}}, "original", &c.ID); err != nil {
+					return err
+				}
 			}
 			if err := closeWait(&c.ID); err != nil {
 				return err

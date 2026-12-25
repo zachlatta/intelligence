@@ -542,3 +542,104 @@ func TestAParkedOrchestratorIsLeftAloneUnlessItsWakeUpFailed(t *testing.T) {
 		}
 	})
 }
+
+// Messages that arrive while a run is parked on a model-availability ask, or queued after it, go
+// with its wake-up when a model returns. When that wake-up fails they go first in the retry, once;
+// once a message carried them they are not sent again.
+func TestMessagesBufferedForAModelWakeUpAreRedeliveredOnce(t *testing.T) {
+	t.Parallel()
+	const first, second = "Use the green one", "And two coats"
+	for name, tc := range map[string]struct {
+		queued     bool // the host has no room when the model returns
+		whenQueued bool // the messages come only then
+		fails      bool
+	}{
+		"direct":             {fails: true},
+		"queued":             {queued: true, fails: true},
+		"sent while queued":  {queued: true, whenQueued: true, fails: true},
+		"direct, it arrives": {},
+		"queued, it arrives": {queued: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, d, clock, e, b, wf, token := setupModelQuotaFixture(t)
+			run := startRun(t, h, wf, "paint the shed")
+			succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+			exec := func(sql string, args ...any) {
+				t.Helper()
+				if _, err := d.Owner.Exec(t.Context(), sql, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			message := func(text string) {
+				t.Helper()
+				if err := pgx.BeginFunc(t.Context(), d.Owner, func(tx pgx.Tx) error {
+					return e.MessageTx(t.Context(), tx, h.acct.ID, run, "A new email", text)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`DELETE FROM workflow_model_waits WHERE run_id=$1`, run)
+			exec(`UPDATE workflow_runs SET status='waiting', note=$2 WHERE id=$1`, run, "The garden gnome has run out of "+token+" paint. May it wear a hat instead?")
+			if !tc.whenQueued {
+				message(first)
+				message(second)
+			}
+			if tc.queued {
+				hostMinute(t, b, clock.Now().Truncate(time.Minute), 95, 0.3)
+			}
+			exec(`UPDATE usage_readings SET used_pct=10, last_observed=now() WHERE provider='claude' AND account='one'`)
+			if err := e.ReconcileModelWaits(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.queued {
+				if got := runField(t, h, run, "status"); got != workflow.Queued {
+					t.Fatalf("status = %v, want queued", got)
+				}
+				if tc.whenQueued {
+					message(first)
+					message(second)
+				}
+				clock.Add(time.Minute)
+				hostMinute(t, b, clock.Now().Truncate(time.Minute), 20, 0.2)
+				if err := e.StartQueued(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			once := func(c hostclient.Command) string {
+				t.Helper()
+				text := commandText(t, c)
+				if c.Kind != hostclient.SendMessageKind || strings.Count(text, first) != 1 || strings.Count(text, second) != 1 {
+					t.Fatalf("command does not carry each message once: %+v", c)
+				}
+				return text
+			}
+			carrier := b.command()
+			once(carrier)
+			if tc.fails {
+				failCommand(t, b, carrier, "not connected to the Paseo daemon")
+				rep := wfReport()
+				rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "claude", Available: true,
+					Models: []hostclient.Model{{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Thinking: []string{"high"}}}}})
+				for range 3 {
+					clock.Add(time.Minute)
+					if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+						t.Fatal(ack.Error)
+					}
+					if err := e.ReconcileStalls(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				carrier = b.command()
+				if text := once(carrier); strings.Index(text, second) > strings.Index(text, "Continue this workflow") {
+					t.Fatalf("the messages do not come first:\n%s", text)
+				}
+			}
+			succeed(t, b, carrier, `{}`)
+			message("One more thing")
+			if text := commandText(t, b.command()); !strings.Contains(text, "One more thing") || strings.Contains(text, first) || strings.Contains(text, second) {
+				t.Fatalf("messages that arrived were sent again:\n%s", text)
+			}
+		})
+	}
+}
