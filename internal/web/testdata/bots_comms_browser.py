@@ -47,7 +47,7 @@ def open_app(browser, path=CHANNELS, **ctx):
 
 def shot(app, name):
     if OUT:
-        app.page.wait_for_timeout(200)
+        app.still()
         app.page.screenshot(path=f"{OUT}/{name}.png")
 
 
@@ -319,7 +319,7 @@ def needs(browser):
     expect(row).to_be_visible()
     check(page.url.endswith("/bots?needs=1"), page.url)
     shot(app, "desktop-needs")
-    page.wait_for_timeout(600)  # a tap just after the rows moved is not taken (needsyou.tsx MOVED_MS)
+    app.rested()
     row.get_by_role("link", name="Open: ").click()
     thread = page.locator("[data-thread]")
     expect(thread.locator("h2")).to_have_text("Restart the feed")

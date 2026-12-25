@@ -27,6 +27,9 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
+sys.dont_write_bytecode = True
+from browser_help import drawn, eventually, frame_fits, pictured, still  # noqa: E402
+
 base_url, username, password, tok_id, prop_id, sched_id, run_id, long_prop_id, dep_prop_id = sys.argv[1:10]
 shot_dir = Path(sys.argv[10]) if len(sys.argv) > 10 and sys.argv[10] else None
 if shot_dir:
@@ -49,8 +52,7 @@ def cached_chromium():
 
 def check(cond, msg):
     if not cond:
-        print("FAIL:", msg)
-        sys.exit(1)
+        raise AssertionError(msg)
 
 
 def login_cookie(origin):
@@ -98,7 +100,7 @@ def check_pending_card(page, idx, label, viewport_name):
     not_now_btn = inner.get_by_role("button", name="Not now")
     approve_btn.wait_for(timeout=15000)
     not_now_btn.wait_for(timeout=15000)
-    page.wait_for_timeout(350)
+    frame_fits(frame, card)
 
     box = frame.bounding_box()
     check(box is not None and box["height"] <= 400, f"{viewport_name} {label} height = {box} (> 400px)")
@@ -118,13 +120,14 @@ def check_pending_card(page, idx, label, viewport_name):
     return box["height"]
 
 
-with sync_playwright() as p:
+with sync_playwright() as p, pictured("approval cards") as browsers:
     exe = cached_chromium()
     try:
         browser = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
     except Exception as exc:
         print(f"SKIP: chromium unavailable: {exc}")
         sys.exit(77)
+    browsers.append(browser)
 
     cname, cval = login_cookie(base_url)
 
@@ -149,13 +152,13 @@ with sync_playwright() as p:
 
     if shot_dir:
         page.locator("iframe.mcp-app-frame").nth(0).scroll_into_view_if_needed()
-        page.wait_for_timeout(200)
+        still(page)
         page.screenshot(path=str(shot_dir / "after-proposal-phone-pending.png"))
         page.locator("iframe.mcp-app-frame").nth(1).scroll_into_view_if_needed()
-        page.wait_for_timeout(200)
+        still(page)
         page.screenshot(path=str(shot_dir / "after-schedule-phone-pending.png"))
         page.locator("iframe.mcp-app-frame").nth(2).scroll_into_view_if_needed()
-        page.wait_for_timeout(200)
+        still(page)
         page.screenshot(path=str(shot_dir / "after-signoff-phone-pending.png"))
 
     # Details toggle on proposal
@@ -175,7 +178,7 @@ with sync_playwright() as p:
     signoff_inner.locator("#approve-password").fill(password)
     signoff_inner.get_by_role("button", name="Approve").click()
     signoff_card.locator(".decided-line").wait_for(timeout=10000)
-    page.wait_for_timeout(300)
+    frame_fits(signoff_frame, signoff_card)
     check("Signed off: Deploy release" in signoff_card.locator(".decided-line").inner_text(), f"M2/M10 signoff decided text: {signoff_card.locator('.decided-line').inner_text()}")
     check(signoff_frame.bounding_box()["height"] <= 64, f"signoff decided height too tall: {signoff_frame.bounding_box()}")
 
@@ -188,7 +191,7 @@ with sync_playwright() as p:
     sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=10000)
     sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").click()
     sched_card.locator(".decided-line").get_by_text("Approved").wait_for(timeout=10000)
-    page.wait_for_timeout(300)
+    frame_fits(sched_frame, sched_card)
     check(sched_frame.bounding_box()["height"] <= 64, f"schedule decided height too tall: {sched_frame.bounding_box()}")
 
     # Proposal: Approve folds to one line
@@ -203,7 +206,7 @@ with sync_playwright() as p:
         except Exception as e:
             print("DIAG prop err read failed:", e)
         raise
-    page.wait_for_timeout(300)
+    frame_fits(prop_frame, prop_card)
     check(prop_frame.bounding_box()["height"] <= 64, f"proposal decided height too tall: {prop_frame.bounding_box()}")
 
     # Agent token: decided elsewhere via API folds within 5s, and in-place Revoke? Yes/No works
@@ -222,7 +225,7 @@ with sync_playwright() as p:
     fold_sec = time.monotonic() - t0
     check(fold_sec <= 5.0, f"live fold took {fold_sec:.2f}s (> 5s)")
     print(f"live fold elsewhere: {fold_sec:.2f}s")
-    page.wait_for_timeout(300)
+    frame_fits(tok_frame, tok_card)
     check(tok_frame.bounding_box()["height"] <= 64, f"token decided height too tall: {tok_frame.bounding_box()}")
     tok_card.get_by_role("button", name="Revoke").click()
     tok_card.get_by_text("Revoke?").wait_for(timeout=5000)
@@ -254,20 +257,27 @@ with sync_playwright() as p:
         check(not UUID_RE.search(whole_text), f"M8: phone {label} leaked UUID: {whole_text}")
         cd.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=15000)
         check(cd.get_by_role("button", name="Read", exact=True).count() == 0, f"phone {label} still has Read")
+        frame_fits(fr, cd)
         if label == "long_prompt":
             # M4: the text's box is a third of the 915px screen (~302px)
             wt_box = cd.locator("[data-whole-text]").bounding_box()
             check(wt_box is not None and 290 <= wt_box["height"] <= 315, f"M4: text box height = {wt_box} (want ~302px on 915px phone)")
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "after-long-prompt-phone.png"))
-            # M3: scroll inside [data-whole-text] and verify scrollTop survives two 3s poll cycles
+            # M3: each poll ends with the proposal's prefill query. Count it once, after the status query.
+            polls = []
+            page.on("requestfinished", lambda r: polls.append(r.url) if long_prop_id in (r.post_data or "") and "mcp-app:proposal-prefill" in r.post_data else None)
             cd.locator("[data-whole-text]").evaluate("el => { el.scrollTop = 80; }")
-            page.wait_for_timeout(6500)
+            polls.clear()
+            eventually(lambda: len(polls) >= 2, "the card asked twice more how its request stands", page=page)
+            drawn(page)
             st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
             check(st >= 70, f"M3: scrollTop jumped back during polling: got {st}")
             # ... and a redraw of the card, which opening Details makes
             cd.locator("details.card-details > summary").click()
-            page.wait_for_timeout(3500)
+            polls.clear()
+            eventually(lambda: len(polls) >= 1, "the card checked its request again after opening Details", page=page)
+            frame_fits(fr, cd)
             st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
             check(st >= 70, f"M3: scrollTop jumped back when the card was drawn again: got {st}")
             cd.locator("details.card-details > summary").click()
@@ -324,11 +334,11 @@ with sync_playwright() as p:
     with urllib.request.urlopen(rej_req) as resp:
         check(resp.status == 200, f"reject dep proposal = {resp.status}")
     cd_slow.locator(".decided-line").get_by_text("Declined: Dependent run").wait_for(timeout=6000)
-    page_slow.wait_for_timeout(300)
+    frame_fits(fr_slow, cd_slow)
     shrunk_h = fr_slow.bounding_box()["height"]
     check(shrunk_h <= 64, f"M4: frame stuck after decided while loading: height={shrunk_h}px")
     cd_slow.get_by_role("button", name="Details").click()
-    page_slow.wait_for_timeout(300)
+    frame_fits(fr_slow, cd_slow)
     grown_h = fr_slow.bounding_box()["height"]
     check(grown_h > 120, f"M4: frame failed to grow when Details opened after decided-while-loading: height={grown_h}px")
     print(f"M4 decided-while-loading: shrunk={int(shrunk_h)}px, details={int(grown_h)}px ok")

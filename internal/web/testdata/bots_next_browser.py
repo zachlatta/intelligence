@@ -23,6 +23,9 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
+sys.dont_write_bytecode = True
+from browser_help import DRAWN, drawn, eventually, pictures, still  # noqa: E402
+
 base, cookie_name, cookie_value, part = sys.argv[1:5]
 PIXELS = b"".join(b"\0" + bytes([40, 120, 200]) * 24 for _ in range(16))
 PNG = b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in [
@@ -75,14 +78,29 @@ def main_thread(slug):
     return sql(f"SELECT th.id::text FROM bot_threads th JOIN bots b ON b.id = th.bot_id WHERE b.slug = '{slug}' AND th.is_default")[0][0]
 
 
-def eventually(fn, what, seconds=10):
-    end = time.time() + seconds
-    while True:
-        got = fn()
-        if got:
-            return got
-        check(time.time() < end, f"never: {what}")
-        time.sleep(0.05)
+# The page's own report of how long a chat took to open: it goes out once the page has nothing better to do, so at any time.
+TIMING = "/api/bot-chat-openings"
+
+
+def posts(app, *but):
+    """The POSTs the app makes to its server from now on, as they are made, but for its timing report and those to an address that is, whole, one of but."""
+    made, own = [], re.compile("|".join([re.escape(TIMING), *but]))
+    app.page.on("request", lambda r: made.append(f"{r.method} {r.url}") if r.method == "POST" and r.url.startswith(base + "/") and not own.fullmatch(r.url[len(base):]) else None)
+    return made
+
+
+READS = ("/api/sql", "/api/bots/[^/]+/read")
+
+
+RESTED = """() => new Promise(done => {
+    let was, since = 0;
+    const look = () => {
+        const now = [...document.querySelectorAll('[data-need-id], [data-whole-text]')].map(e => e.dataset.needId ?? e.textContent).join('|'), at = performance.now();
+        if (now !== was) [was, since] = [now, at];
+        at - since > 550 ? done() : requestAnimationFrame(look);
+    };
+    look();
+})"""
 
 
 class App:
@@ -146,15 +164,44 @@ class App:
         eventually(lambda: inner.evaluate(given) == panel.locator("html").evaluate(needs)
                    and outer.evaluate(given) == card.locator("html").evaluate(needs), "the card has its height")
 
+    def drawn(self):
+        """Waits until what was just done here has been drawn."""
+        drawn(self.page)
+
+    def still(self):
+        """Waits until nothing here moves any more."""
+        still(self.page)
+
+    def until(self, fn, what):
+        """Waits for fn, which looks at what the page asked for."""
+        return eventually(fn, what, page=self.page)
+
+    def live(self):
+        """Waits until the live chat is here, not its saved copy, and stands still."""
+        expect(self.chat.locator("[data-updating], [data-saved-card]")).to_have_count(0)
+        self.still()
+
+    def wheel(self, by):
+        """Turns the mouse wheel over the chat, and waits until that has scrolled it."""
+        was = self.scroller("b => b.scrollTop")
+        self.page.mouse.wheel(0, by)
+        eventually(lambda: self.scroller("b => b.scrollTop") != was, f"the wheel scrolled by {by}")
+        self.still()
+
+    def rested(self):
+        """Waits until the rows of Needs you have been as they are for longer than a tap must wait after they moved (needsyou.tsx, MOVED_MS), by the page's own clock."""
+        self.page.evaluate(RESTED)
+
     def styled(self):
         """Waits until the page has its style sheets: the rules of one that did not come cannot be read."""
         self.page.wait_for_function("""() => [...document.querySelectorAll('link[rel=stylesheet]')].every(l => { try { return l.sheet.cssRules.length; } catch { return false; } })""")
 
     def measure(self):
-        """What MEASURE sees, once nothing fades or slides in any more (what goes on for ever, as .breathe does, is let be)."""
+        """What MEASURE sees, once nothing fades or slides in any more (what goes on for ever, as .breathe does, is let be, and so is the level of the microphone)."""
         self.styled()
-        self.page.wait_for_timeout(200)
-        return self.page.wait_for_function(f"""() => !document.getAnimations().some(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity)
+        self.page.wait_for_function("() => !document.body.innerText.includes('Loading…')")
+        self.drawn()
+        return self.page.wait_for_function(f"""() => !document.getAnimations().some(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity && !a.effect.target?.closest('.dmeter'))
             && ({MEASURE})()""").json_value()
 
     def done(self):
@@ -496,7 +543,7 @@ def scrolling(browser):
     app.chat.locator("[data-chat]").hover()
     app.page.mouse.wheel(0, -120)
     eventually(lambda: app.scroller(left) > 60, "scrolled up")
-    app.page.wait_for_timeout(150)
+    app.still()
     app.page.evaluate("""() => {
         const b = document.querySelector('section[data-shown] [data-chat]'), top = b.getBoundingClientRect().top;
         const el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > top + 1);
@@ -516,15 +563,15 @@ def scrolling(browser):
     control("say", thread=chief, text="And another message")
     expect(app.row("And another message")).to_have_count(1)
     app.page.set_viewport_size({"width": 1280, "height": 700})
-    app.page.wait_for_timeout(200)
+    app.page.wait_for_function("innerHeight === 700")
+    app.still()
     moved = app.page.evaluate("window.moved")
     check(moved <= 1, f"what was being read moved {moved} px")
     button = app.page.locator("section[data-shown] [data-to-end]")
     expect(button).to_have_text("New messages")
 
     # the place is kept: over another chat, and over a reload
-    app.page.mouse.wheel(0, -1500)
-    app.page.wait_for_timeout(200)
+    app.wheel(-1500)
     place = """b => { const top = b.getBoundingClientRect().top;
         const el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > top + 1);
         return [el.textContent.slice(0, 30), Math.round(el.getBoundingClientRect().top - top)]; }"""
@@ -532,7 +579,8 @@ def scrolling(browser):
     app.open("scout")
     expect(app.row("Please review")).to_be_visible()
     app.open("chief")
-    app.page.wait_for_timeout(400)
+    expect(app.chat).to_have_attribute("data-pane", chief)
+    app.live()
     now = app.scroller(place)
     check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"after another chat: {was} became {now}")
     app.open("scout")
@@ -546,7 +594,7 @@ def scrolling(browser):
     app.page.reload()
     app.page.evaluate("window.samePage = true")
     expect(app.row("Said while away")).to_have_count(1)
-    app.page.wait_for_timeout(200)
+    app.live()
     now = app.scroller(place)
     check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"after a reload: {was} became {now}")
 
@@ -567,7 +615,7 @@ def scrolling(browser):
     for n in range(4):
         app.page.keyboard.type(f"line {n}")
         app.page.keyboard.press("Shift+Enter")
-        app.page.wait_for_timeout(60)
+        app.drawn()
         check(app.scroller(left) <= 1, f"line {n} of a draft left the chat {app.scroller(left)} px from its end")
     expect(button).to_have_count(0)
     control("say", thread=chief, text="Said over a long draft")
@@ -575,19 +623,18 @@ def scrolling(browser):
     eventually(lambda: app.scroller(left) <= 1, "following over a long draft")
     # and scrolled up, typing does not move what is read
     app.chat.locator("[data-chat]").hover()
-    app.page.mouse.wheel(0, -700)
-    app.page.wait_for_timeout(200)
+    app.wheel(-700)
     was = app.scroller(place)
     app.box.focus()
     for key in ["a", "Shift+Enter", "b", "Backspace", "Backspace"]:
         app.page.keyboard.press(key)
-        app.page.wait_for_timeout(60)
+        app.drawn()
     now = app.scroller(place)
     check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"typing moved {was} to {now}")
 
     # after 2 minutes without a move, the next message goes to the end; live activity does not
     app.page.evaluate("() => { const real = Date.now; Date.now = () => real() + 125000; }")
-    app.page.wait_for_timeout(200)
+    app.page.wait_for_timeout(200)  # nothing may happen: with no new message the chat stays
     check(app.scroller(left) > 100, "it moved with no new message")
     control("say", thread=chief, text="Said after two minutes")
     expect(app.row("Said after two minutes")).to_be_visible()
@@ -595,15 +642,13 @@ def scrolling(browser):
     app.box.fill("")
     # a move counts: the next one leaves the reader alone
     app.chat.locator("[data-chat]").hover()
-    app.page.mouse.wheel(0, -900)
-    app.page.wait_for_timeout(200)
+    app.wheel(-900)
     control("say", thread=chief, text="Said to an active reader")
     expect(app.row("Said to an active reader")).to_have_count(1)
     check(app.scroller(left) > 100, "an active reader was moved")
 
     # sending goes to the end from anywhere
-    app.page.mouse.wheel(0, -900)
-    app.page.wait_for_timeout(200)
+    app.wheel(-900)
     eventually(lambda: app.scroller(left) > 100, "scrolled up again")
     app.send("From up here")
     eventually(lambda: app.scroller(left) <= 1, "a sent message is in view")
@@ -718,7 +763,9 @@ def phone(browser):
     drawer = app.page.locator("[data-workspace]")
     for tab in ["Goals", "Pages", "Memory", "Skills", "Routines", "Settings"]:
         drawer.get_by_role("tab", name=tab).tap()
-        app.page.wait_for_timeout(250)
+        expect(drawer.get_by_role("tab", name=tab)).to_have_attribute("aria-selected", "true")
+        expect(drawer.get_by_role("tabpanel")).not_to_contain_text("Loading…")
+        app.still()
         check(not app.page.evaluate(SMALL), f"small targets in {tab}: {app.page.evaluate(SMALL)}")
         wide = drawer.get_by_role("tabpanel").evaluate("e => e.scrollWidth - e.clientWidth")
         check(wide <= 0, f"{tab} is {wide} px too wide")
@@ -1018,8 +1065,8 @@ def details(browser):
     app = App(browser, f"{ROOT}/scout")
     fold = app.chat.locator("[data-fold]")
     expect(fold).to_contain_text("An agent and Another bot")
-    at = []  # the app above it moves it while it loads
-    eventually(lambda: at.append(fold.bounding_box()["y"]) or app.page.wait_for_timeout(100) or len(at) > 8 and len(set(at[-8:])) == 1, "the chat to stand still")
+    app.card_settled()  # the app above it moves it while it loads
+    app.still()
     fold.locator("button").click()
     for text, who in [("From an agent", "An agent"), ("From the chief", "Another bot"), ("From a routine", "Routine")]:
         expect(app.chat.locator("article[data-message-id]").filter(has_text=text)).to_contain_text(who)
@@ -1076,7 +1123,7 @@ def details(browser):
     app.box.fill("Being composed")
     app.box.evaluate("""e => { for (const o of [{ isComposing: true }, { repeat: true }])
         e.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...o })); }""")
-    app.page.wait_for_timeout(100)
+    app.drawn()  # a message sent is drawn at once
     check(app.box.input_value() == "Being composed" and app.row("Being composed").count() == 0, "an Enter that is not one sent the message")
     # files alone
     app.box.fill("")
@@ -1104,7 +1151,7 @@ def reading(browser):
     # a living page's address, opened directly: its bot's chat is not on the screen, so not read
     app = App(browser, f"{ROOT}/scout/pages/notes")
     expect(app.page.locator("[data-reader=notes]")).to_contain_text("Notes")
-    app.page.wait_for_timeout(600)
+    app.page.wait_for_timeout(600)  # nothing may happen: what the page reads it says at once
     check(unread() == before, f"opening a page marked {before - unread()} messages read")
     app.page.get_by_role("button", name="Back to Scout").click()
     expect(app.row("Not seen yet")).to_be_visible()
@@ -1116,7 +1163,7 @@ def reading(browser):
     expect(app.page.locator("[data-reader=notes]")).to_be_visible()
     control("say", thread=scout, text="Said behind the page")
     expect(app.roster("scout").locator("[data-unread]")).to_have_text("1")
-    app.page.wait_for_timeout(600)
+    app.page.wait_for_timeout(600)  # nothing may happen, as above
     check(unread() == 1, "a message behind a page was marked read")
     app.page.get_by_role("button", name="Back to Scout").click()
     expect(app.row("Said behind the page")).to_be_visible()
@@ -1163,7 +1210,7 @@ def tabs(browser):
     a.send("Slowly from tab A")
     expect(a.row("Slowly from tab A").locator("[data-out=sending]")).to_be_visible()
     c = second(f"{ROOT}/chief")
-    c.page.wait_for_timeout(400)
+    c.page.wait_for_timeout(400)  # nothing may happen: it looks at what is unsent as it opens
     check(c.page.get_by_text("Not sent").count() == 0, "a new tab says another tab's message was not sent")
     for app in (a, c):
         expect(app.row("Slowly from tab A")).to_have_attribute("data-kind", "message")
@@ -1190,7 +1237,7 @@ def reconnecting(browser):
     chief, scout = main_thread("chief"), main_thread("scout")
     expect(app.row("Two things")).to_have_count(1)
     shown = "() => [...document.querySelectorAll('section[data-shown] article')].map(a => a.dataset.messageId)"
-    app.page.wait_for_timeout(500)
+    app.live()
     app.mark(app.row("Two things"))
     turns = []
     for round in (1, 2):
@@ -1308,7 +1355,7 @@ def questions(browser):
             control("wake", thread=side)
             q = strip(first).locator("[data-question]")
             expect(q).to_have_text(re.sub(r"\s+", " ", text))
-            app.page.wait_for_timeout(100)
+            app.still()
             check(answer(first).evaluate(see), f"{size} characters: Answer is not in view")
             whole = "e => e.scrollHeight <= e.clientHeight + 1"
             more = strip(first).get_by_role("button", name="Show the whole question")
@@ -1337,7 +1384,7 @@ def questions(browser):
         second, other = add_goal("scout", f"Order cake {n}", "needs_input", words[:600])
         control("wake", thread=side)
         expect(strip(second)).to_have_count(1)
-        app.page.wait_for_timeout(100)
+        app.still()
         for goal in [first, second]:
             check(answer(goal).evaluate(see), "two goals wait: an Answer is not in view")
             expect(strip(goal).get_by_text("Show all")).to_be_visible()
@@ -1407,7 +1454,7 @@ def unread(browser):
 
         def opens(text, how):
             expect(app.row(text)).to_have_count(1)
-            app.page.wait_for_timeout(300)
+            app.live()
             got = app.page.evaluate(START, text)
             check(got["line"] and 0 <= got["at"] <= 1 / 3, f"{how}: {got}")
         # nothing unread: at the end, with no line
@@ -1434,7 +1481,7 @@ def unread(browser):
         place = app.scroller("b => b.scrollTop")
         control("say", thread=chief, text="Third. " + LONG[7:])
         expect(app.row("Third. ")).to_have_count(1)
-        app.page.wait_for_timeout(300)
+        app.still()
         check(app.scroller("b => b.scrollTop") == place, "a new message moved a chat being read")
         eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'chief'")[0][0] == 0, "read")
 
@@ -1455,7 +1502,7 @@ def unread(browser):
         app.page.evaluate(show, "visible")
         opens("Fifth. ", "back from sleep")
         app.scroller("b => { b.scrollTop -= 900 }")
-        app.page.wait_for_timeout(200)
+        app.still()
         app.page.evaluate(show, "hidden")
         control("say", thread=chief, text="Sixth. " + LONG[7:])
         expect(app.row("Sixth. ")).to_have_count(1)
@@ -1527,6 +1574,14 @@ WATCH = """() => { const b = document.querySelector('section[data-shown] [data-c
     look(); }"""
 
 
+def scroll_up(app):
+    """The reader scrolls up most of a screen; at the top, where older messages load by themselves, it waits for them, or to hear that they did not come."""
+    app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); const was = b.scrollTop; b.scrollTop = Math.max(0, was - 700); window.scrolling = b.scrollTop !== was; }")
+    app.drawn()
+    app.page.wait_for_function("""() => { const c = document.querySelector('section[data-shown]'), older = c.querySelector('[data-older]');
+        return !older || older.dataset.older === 'failed' || c.querySelector('[data-chat]').scrollTop > 0; }""", timeout=10000)
+
+
 def folds(browser):
     """Talk between bots is one line that opens in place; what is linked or unread in it shows, and scrolling back past many holds still."""
     chief = main_thread("chief")
@@ -1552,7 +1607,7 @@ def folds(browser):
         expect(fold.locator("[data-fold-count]")).to_have_text("10 messages")
         expect(app.row("Reply 125.")).to_have_count(0)
         check(app.page.evaluate(FITS), "a fold is wider than the screen")
-        app.page.wait_for_timeout(300)
+        app.live()
 
         # it opens and closes in place
         y = lambda: fold.bounding_box()["y"]
@@ -1566,7 +1621,7 @@ def folds(browser):
 
         # back to the first message, opening folds on the way: what is read stays where it is
         app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop = b.scrollHeight; }")
-        app.page.wait_for_timeout(200)
+        app.still()
         app.page.evaluate(WATCH)
         opened = 0
         for _ in range(300):
@@ -1577,8 +1632,7 @@ def folds(browser):
                     const f = [...document.querySelectorAll('section[data-shown] [data-fold=closed] button')].find(e => { const r = e.getBoundingClientRect(); return r.top > b.top + 80 && r.bottom < b.bottom; });
                     if (!f) return 0;
                     const was = f.getBoundingClientRect().top; f.click(); return new Promise(d => requestAnimationFrame(() => requestAnimationFrame(() => d(Math.abs(f.getBoundingClientRect().top - was) <= 1 ? 1 : 100)))); }""")
-            app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); const was = b.scrollTop; b.scrollTop = Math.max(0, was - 700); window.scrolling = b.scrollTop !== was; }")
-            app.page.wait_for_timeout(50)
+            scroll_up(app)
         check(opened == 4, f"opened {opened} folds: more than 4 is one that moved")
         expect(app.row("Ask 10.")).to_have_count(1)
         moved = app.page.evaluate("window.moved")
@@ -1642,7 +1696,7 @@ def thousand(browser):
         waits = app.chat.locator("[data-older=waits]")
         expect(waits).to_be_visible()
         took = time.time() - began
-        app.page.wait_for_timeout(1000)
+        app.page.wait_for_timeout(1000)  # nothing may happen: it asks for no more by itself
         check(len(asked) == 3, f"opening took {len(asked)} requests: {asked}")
         expect(fold.locator("[data-fold-count]")).to_have_text("200 messages")
         check(waits.bounding_box()["height"] == 44, "the row for older messages changed height")
@@ -1655,13 +1709,13 @@ def thousand(browser):
             app.chat.locator("[data-chat]").hover()
             app.page.mouse.wheel(0, -300)
             expect(fold.locator("[data-fold-count]")).to_have_text("400 messages")
-        app.page.wait_for_timeout(300)
+        app.still()
 
         # open, and read in its middle: what bots write meanwhile moves nothing and closes nothing
         fold.locator("button").click()
         expect(app.row("Reply 500.")).to_have_count(1)
         app.scroller("b => { b.scrollTop = b.scrollHeight / 2; }")
-        app.page.wait_for_timeout(300)
+        app.still()
         rows = app.rows.count()
         app.page.evaluate(WATCH)
         for n in (more, more + 1):
@@ -1670,7 +1724,7 @@ def thousand(browser):
             control("wake", thread=chief)
             expect(app.row(f"Reply {n}.")).to_have_count(1)
         more += 2
-        app.page.wait_for_timeout(300)
+        app.still()
         moved = app.page.evaluate("window.moved")
         check(moved <= 1, f"what was read moved {moved} px as more came into an open fold")
         expect(app.chat.locator("[data-fold=open]")).to_have_count(1)
@@ -1720,7 +1774,7 @@ def following(browser):
         control("reply", turn=turn, text=f"First answer {n}")
         control("finish", turn=turn, status="succeeded")
         expect(live).to_have_attribute("data-kind", "message")
-        app.page.wait_for_timeout(300)
+        app.still()
         app.mark(second)
         gap = "a => a.getBoundingClientRect().top - a.previousElementSibling.getBoundingClientRect().bottom"
         was = second.evaluate(gap)
@@ -1768,7 +1822,8 @@ def older(browser):
     for screen in [TALL, {}]:
         app = App(browser, f"{ROOT}/chief", **screen)
         expect(app.row("Entry 250.")).to_be_visible()
-        app.page.wait_for_timeout(300)
+        app.live()
+        app.page.wait_for_timeout(300)  # nothing may happen: it loads no more by itself
         check(len(app.page.evaluate(shown)) == 100, "opening loaded more than it shows")
         expect(app.chat.locator("[data-backup]")).to_have_count(0)
         app.page.evaluate(WATCH)
@@ -1777,8 +1832,7 @@ def older(browser):
             for _ in range(200):
                 if until():
                     return
-                app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); const was = b.scrollTop; b.scrollTop = Math.max(0, was - 700); window.scrolling = b.scrollTop !== was; }")
-                app.page.wait_for_timeout(50)
+                scroll_up(app)
             check(False, "scrolling up never got there")
         up(lambda: len(app.page.evaluate(shown)) > 100)
 
@@ -1799,14 +1853,14 @@ def older(browser):
 
         # opened again at an old message, it has what is around it, and goes on from there
         app.page.evaluate("() => { window.scrolling = true; document.querySelector('section[data-shown] [data-chat]').scrollTop = 9000; }")
-        app.page.wait_for_timeout(200)
+        app.still()
         place = """b => { const top = b.getBoundingClientRect().top, el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > top + 1);
             return [el.dataset.messageId, Math.round(el.getBoundingClientRect().top - top)]; }"""
         was = app.scroller(place)
         app.page.reload()
         app.page.evaluate("window.samePage = true")
         expect(app.chat.locator(f"[data-message-id='{was[0]}']")).to_have_count(1)
-        app.page.wait_for_timeout(300)
+        app.live()
         now = app.scroller(place)
         check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"after a reload {was} became {now}")
         up(lambda: app.page.evaluate(shown)[0] == ids[0])
@@ -1884,7 +1938,7 @@ def starts(browser):
 
         # a routine's is a notice at its time, and moves nothing a reader who has scrolled up sees
         app.scroller("b => { b.scrollTop = b.scrollHeight - b.clientHeight - 60; }")
-        app.page.wait_for_timeout(200)
+        app.still()
         place = "b => { const top = b.getBoundingClientRect().top; const el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > top + 1); return [el.dataset.key, Math.round(el.getBoundingClientRect().top - top)]; }"
         was = app.scroller(place)
         control("sql", q=f"""INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, routine_id, status, outcome, finished_at, start_failed, start_failures, error, created_at)
@@ -2099,7 +2153,7 @@ def reply_details(browser):
         expect(live).to_contain_text("Shall I leave it on tonight?")
         check(live.evaluate("el => [...el.querySelectorAll('.prose')].map(p => p.innerText).join().includes('Details')") is False, "the line is there twice")
         expect(more.get_by_role("button", name="Copy code", include_hidden=True)).to_have_count(1)
-        app.page.wait_for_timeout(300)
+        app.still()
 
         # it opens where it is, also at the chat's end, and closes the same
         y = lambda: line.bounding_box()["y"]
@@ -2108,7 +2162,7 @@ def reply_details(browser):
         for state in [True, False, True, False]:
             line.click()
             check(more.evaluate("d => d.open") is state, "the line does not open and close it")
-            app.page.wait_for_timeout(150)
+            app.still()
             check(abs(y() - was) <= 1 or not state, f"opening the details moved their line from {was} to {y()}")
             was = y()
         check(app.page.evaluate(FITS), "the page is wider than the screen")
@@ -2139,7 +2193,7 @@ def reply_details(browser):
             hit.click()
             target = app.chat.locator(f"article[data-message-id='{id}']")
             expect(target).to_have_attribute("data-highlighted", "true")
-            page.wait_for_timeout(200)
+            app.live()
             check(target.locator("details[data-reply-details]").evaluate("d => d.open") is opens, f"a hit for {words!r}: open is not {opens}")
         if not screen:  # the list is beside the chat
             target.locator("details[data-reply-details] > summary").click()
@@ -2187,13 +2241,13 @@ def reply_details(browser):
             expect(more.locator("em")).to_be_hidden()
             more.locator("summary").tap()
             expect(more.locator("em")).to_be_visible()
-        eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+        app.until(lambda: held, "the stream was asked for")
         slow[0] = False
         for route in held:
             route.continue_()
         expect(app.chat.locator("[data-updating]")).to_have_count(0)
         expect(more).to_have_count(1)
-        app.page.wait_for_timeout(200)
+        app.still()
         check(more.evaluate("d => d.open") is not older, f"with the live chat, open is {older}")
         app.done()
 
@@ -2264,6 +2318,7 @@ def contrast(browser):
                 check("Copy code" in got, f"{where}: Copy was not measured: {got}")
                 copy = got["Copy code"]
                 app.page.locator(".nav-sw-btn").click()
+                expect(app.page.locator("#nav-menu")).to_be_visible()
                 look("the page switcher")
                 app.page.keyboard.press("Escape")
             app.chat.get_by_role("button", name="Dictate").click()
@@ -2273,6 +2328,7 @@ def contrast(browser):
             print(where, {k: got[k] for k in ["Cancel dictation", "Edit"]}, {} if screen else {"Copy code": copy})
             app.chat.get_by_role("button", name="Cancel dictation").click()
             app.chat.get_by_role("button", name="Scout: threads").click()
+            expect(app.page.locator("[data-thread-menu]")).to_be_visible()
             look("the thread menu")
             app.page.keyboard.press("Escape")
             app.page.goto(f"{base}{ROOT}/chief")
@@ -2283,6 +2339,7 @@ def contrast(browser):
             drawer = app.page.locator("[data-workspace]")
             for tab in ["Goals", "Pages", "Memory", "Skills", "Routines", "Settings"]:
                 drawer.get_by_role("tab", name=tab).click()
+                expect(drawer.get_by_role("tab", name=tab)).to_have_attribute("aria-selected", "true")
                 if tab == "Routines":
                     drawer.get_by_text("Firing log").click()
                 look(tab)
@@ -2303,6 +2360,7 @@ def contrast(browser):
             print(where, f"search ring {low:.2f}")
             look("the search box")
             app.page.get_by_role("button", name="New bot").first.click()
+            expect(app.page.get_by_role("dialog", name="New bot")).to_be_visible()
             look("New bot")
             app.done()
     # the notice of a broken login, which is above every page
@@ -2317,7 +2375,7 @@ def contrast(browser):
         expect(notice).to_contain_text("sam@example.com")
         app.styled()
         check(len(lost) == 1, f"lost {lost}")
-        app.page.wait_for_timeout(300)
+        app.still()
         a, b, c = (app.page.locator(x).bounding_box() for x in [".login-alerts", ".nav-sw-btn", "[data-roster] input"])
         check(a["y"] + a["height"] <= b["y"] and abs((b["y"] + b["height"] / 2) - (c["y"] + c["height"] / 2)) < 2, f"the notice {a}, the page switcher {b} and the search box {c} are out of place")
         got = app.measure()
@@ -2458,7 +2516,7 @@ def needs_fold(browser):
     asks = page.locator("[data-needs] li[data-need]")
     need = lambda i: page.locator(f"li[data-need-id='{i}']")
     more = page.locator("[data-needs-more]")
-    press = lambda button: (page.wait_for_timeout(550), button.tap())
+    press = lambda button: (app.rested(), button.tap())
     expect(page.locator("[data-needs-count]")).to_have_text("7")
     expect(asks).to_have_count(3)
     expect(more).to_have_text("Show 4 more")
@@ -2511,8 +2569,7 @@ def needs_fold(browser):
     held = []
     page.route("**/api/workflow-proposals/*/approve", lambda route: held.append(route))
     press(need(newer[1]).get_by_role("button", name="Approve"))
-    # wait_for_timeout, not only eventually's sleep: route handlers run only inside a Playwright call
-    eventually(lambda: page.wait_for_timeout(20) or len(held) == 1, "the approval was sent")
+    app.until(lambda: len(held) == 1, "the approval was sent")
     for i in range(4, 8):
         propose_run(f"Fold the garden signs {i}")
     expect(page.locator("[data-needs-count]")).to_have_text("17", timeout=5000)
@@ -2555,8 +2612,7 @@ def needs_cut(browser):
     expect(page.locator("[data-needs] li[data-need]")).to_have_count(4)
 
     def assert_portrait(label):
-        # Allow any post-swap ResizeObserver ticks to settle before asserting.
-        page.wait_for_timeout(150)
+        app.still()
         for pid in (long_plain, long_advised):
             row = need(pid)
             expect(row.locator("[data-look]")).to_be_visible()
@@ -2606,7 +2662,7 @@ def needs(browser):
         page = app.page
         asks = page.locator("[data-needs] li[data-need]")
         need = lambda i: page.locator(f"li[data-need-id='{i}']")
-        press = lambda button: (page.wait_for_timeout(550), button.tap() if screen else button.click())  # a tap just after the rows moved is not taken
+        press = lambda button: (app.rested(), button.tap() if screen else button.click())  # a tap just after the rows moved is not taken
         expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
         expect(asks).to_have_count(0)
 
@@ -2954,7 +3010,7 @@ SMALL_PHONE = {"viewport": {"width": 390, "height": 844}, "has_touch": True, "is
 
 def shoot(app, name):
     if OUT:
-        app.page.wait_for_timeout(300)
+        app.still()
         app.page.screenshot(path=f"{OUT}/{name}.png")
 
 
@@ -2996,7 +3052,7 @@ def instant(browser):
         })""")
 
     def release():
-        eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+        app.until(lambda: held, "the stream was asked for")
         slow[0] = False
         for route in held:
             route.continue_()
@@ -3016,7 +3072,7 @@ def instant(browser):
     expect(app.row("Sent before it caught up")).to_have_count(1)
     eventually(lambda: int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Sent before it caught up'")[0][0]) == 1, "sent")
     app.page.evaluate("window.dispatchEvent(new Event('focus'))")
-    app.page.wait_for_timeout(4000)  # past ECHO_MS
+    app.page.wait_for_timeout(4000)  # nothing may happen: past the 3 s after which the app looks for what it sent (engine.ts, ECHO_MS)
     expect(status()).to_have_text("Updating…")
     check(len(held) == 1, f"the stream was asked for {len(held)} times")
     check(not reads and unread() == 1, f"read from a saved copy: {reads}, {unread()} unread")
@@ -3030,13 +3086,13 @@ def instant(browser):
 
     # a reader who scrolled up in the copy is not moved
     visit(lambda: control("say", thread=chief, text="Said while scrolled"))
-    app.page.wait_for_timeout(200)
+    app.still()
     app.scroller("b => { b.scrollTop -= 900 }")
-    app.page.wait_for_timeout(200)
+    app.still()
     was = app.page.evaluate(AT)
     release()
     expect(app.row("Said while scrolled")).to_have_count(1)
-    app.page.wait_for_timeout(300)
+    app.live()
     now = app.page.evaluate(AT)
     check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"catching up moved {was} to {now}")
 
@@ -3090,8 +3146,7 @@ def saved_cards(browser):
         check(cards.nth(n).evaluate("f => !f.closest('[inert]')"), "a live card cannot be used")
     expect(app.chat.locator("[data-live-status]")).to_be_visible()
 
-    asked, held, slow = [], [], [False]
-    app.page.on("request", lambda r: asked.append(f"{r.method} {r.url}") if r.method == "POST" and not re.search(r"/api/(sql|bots/[^/]+/read)$", r.url) else None)
+    asked, held, slow = posts(app, *READS), [], [False]
     app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
     app.page.goto(base + ROOT)
     app.page.evaluate("window.samePage = true")
@@ -3111,10 +3166,12 @@ def saved_cards(browser):
     for n in order:
         frame = cards.nth(n)
         frame.evaluate("f => f.scrollIntoView({ block: 'center' })")
-        inside(n).locator("#app").wait_for()
-        app.page.wait_for_timeout(800)  # what the card asks for is here
         if n == here:
             expect(approve(n)).to_be_visible()  # it is drawn, and does nothing
+        else:
+            expect(inside(n).locator(".decided-line")).to_be_visible()
+        app.still()
+        if n == here:
             shoot(app, "saved-cards-held")
         check(frame.evaluate("f => Boolean(f.closest('[inert]'))"), "a card of a saved copy can be used")
         # each place in it, by finger and by mouse, and by keyboard
@@ -3133,7 +3190,7 @@ def saved_cards(browser):
     app.box.fill("Written meanwhile")
     expect(app.chat.get_by_role("button", name="Send")).to_be_enabled()
     app.box.fill("")
-    app.page.wait_for_timeout(300)
+    app.page.wait_for_timeout(300)  # nothing may happen: a tap that worked would have asked by now
     expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
     check(not asked, f"asked from a saved copy: {asked}")
     check(token("Open request")[1] == "pending" and token("Request answered meanwhile")[1] == "denied" and turn_status() == "running", "something was decided or stopped from a saved copy")
@@ -3141,7 +3198,7 @@ def saved_cards(browser):
     # live: the open one and Stop work, and the answered one says so with nothing to approve
     for n in order:
         app.mark(cards.nth(n), "copy")
-    eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+    app.until(lambda: held, "the stream was asked for")
     slow[0] = False
     for route in held:
         route.continue_()
@@ -3151,7 +3208,7 @@ def saved_cards(browser):
         check(not app.marked(cards.nth(n), "copy") and cards.nth(n).evaluate("f => !f.closest('[inert]')"), "the saved copy's card is still here, or cannot be used")
     cards.nth(gone).evaluate("f => f.scrollIntoView({ block: 'center' })")
     expect(inside(gone).locator(".decided-line")).to_contain_text("Denied")
-    app.page.wait_for_timeout(500)
+    app.page.wait_for_timeout(500)  # nothing may happen: no buttons come after it says so
     check(inside(gone).locator("iframe.embed-frame").count() == 0 and approve(gone).count() == 0 and inside(gone).get_by_role("button", name=re.compile("Approve|Not now")).count() == 0, "an answered card can be answered again")
     expect(app.chat.locator("[data-live-status]")).to_be_visible()
     app.chat.locator("[data-live-status]").tap()
@@ -3220,9 +3277,9 @@ def openings(browser):
 
     def one(app, what, want):
         """The next row, which is want and the only new one, and when it was seen. Its times are the page's own: not before the frame that has the rows, nor past the moment after it (both clocks round, so within 1 ms)."""
-        eventually(lambda: app.page.wait_for_timeout(50) or len(rows()) > seen[0], f"a row for {what}")
+        app.until(lambda: len(rows()) > seen[0], f"a row for {what}")
         came = time.monotonic()
-        app.page.wait_for_timeout(300)
+        app.page.wait_for_timeout(300)  # nothing may happen: there is no second row
         new = rows()[seen[0]:]
         check(len(new) == 1 and new[0][:3] == want, f"{what}: {new}, want one {want}")
         seen[0] += 1
@@ -3291,10 +3348,10 @@ def openings(browser):
         """Open Chief, whose stream comes 1.5 s late, and not before a saved copy shows; when it was let through, from the tap."""
         how[0] = "hold"
         tap(app, "chief")
-        app.page.wait_for_timeout(1500)
+        app.page.wait_for_timeout(1500)  # the time that is tested: how late the stream is
         if copy:
             app.page.wait_for_function("window.look.shownBy")
-        eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+        app.until(lambda: held, "the stream was asked for")
         how[0] = ""
         at = app.page.evaluate("performance.now() - window.look.tap")
         for route in held:
@@ -3317,7 +3374,7 @@ def openings(browser):
     how[0] = "hold"
     began = time.monotonic()
     tap(app, "scout")
-    app.page.wait_for_timeout(700)
+    app.page.wait_for_timeout(700)  # the time that is tested: how long they waited
     back(app)
     by = time.monotonic()
     got, _ = one(app, "one left after 0.7 s", ["switch", "stream", "left"])
@@ -3325,7 +3382,7 @@ def openings(browser):
     # the page is hidden before they do: another app, say
     began = time.monotonic()
     tap(app, "scout")
-    app.page.wait_for_timeout(400)
+    app.page.wait_for_timeout(400)  # as above
     app.page.evaluate("""() => {
         Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
         document.dispatchEvent(new Event('visibilitychange'));
@@ -3339,7 +3396,7 @@ def openings(browser):
     # another page of Intelligence is opened before they do
     began = time.monotonic()
     tap(app, "scout")
-    app.page.wait_for_timeout(300)
+    app.page.wait_for_timeout(300)  # as above
     app.page.goto(base + "/account")
     by = time.monotonic()
     visit(app, ROOT)  # the next Bots page reports it
@@ -3358,7 +3415,7 @@ def openings(browser):
     before = len(unsent)
     began = time.monotonic()
     tap(app, "scout")
-    eventually(lambda: app.page.wait_for_timeout(20) or len(unsent) > before, "a report that the server away did not get")
+    app.until(lambda: len(unsent) > before, "a report that the server away did not get")
     by = time.monotonic()
     control("up")
     got, _ = one(app, "one that failed with the server away, reported after", ["switch", "stream", "failed"])
@@ -3444,7 +3501,7 @@ def typed_card(browser):
             leave(app, f"Sent by {what}")
             expect(app.chat.locator(f"article[data-message-id='{was}']")).to_have_count(1)
             expect(app.chat.locator("[data-updating]")).to_have_count(0)
-            app.page.wait_for_timeout(500)  # a frame drawn again would have loaded by now
+            app.page.wait_for_timeout(500)  # nothing may happen: a frame drawn again would have loaded by now
             expect(frame).to_have_count(1)
             same = app.marked(frame) and not loads
             note = card.get_by_label("Note").input_value(timeout=5000) if same else None
@@ -3469,12 +3526,12 @@ def saved_posts(browser):
     expect(decision.get_by_role("button", name="Dismiss")).to_be_enabled()
     expect(line).to_have_count(1)
 
-    asked, held, slow = [], [], [True]
+    held, slow = [], [True]
     app.page.goto(base + ROOT)
     app.page.evaluate("window.samePage = true")
     expect(app.roster("scout")).to_be_visible()
     app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
-    app.page.on("request", lambda r: asked.append(f"{r.method} {r.url}") if r.method == "POST" and not re.search(r"/api/sql$", r.url) else None)
+    asked = posts(app, "/api/sql")
     app.roster("scout").locator("a").tap()
     expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
     expect(line).to_have_count(0)
@@ -3490,7 +3547,7 @@ def saved_posts(browser):
     req = urllib.request.Request(f"{base}/api/bots/scout/posts/{post}/dismiss", data=b"{}", method="POST", headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin", "Cookie": f"{cookie_name}={cookie_value}"})
     with urllib.request.urlopen(req) as resp:
         check(resp.status == 204, f"dismiss answered {resp.status}")
-    app.page.wait_for_timeout(300)
+    app.page.wait_for_timeout(300)  # nothing may happen: a tap that worked would have asked by now
     expect(app.chat.locator("[data-answering]")).to_have_count(0)
     check(not asked, f"asked from a saved copy: {asked}")
 
@@ -3527,7 +3584,7 @@ def live(browser):
         control("tool", turn=turn, text=text, status="completed")
     expect(status).to_have_text("Running tests")
     app.scroller("b => { b.scrollTop = 0 }")
-    app.page.wait_for_timeout(200)
+    app.still()
     place = app.scroller("b => b.scrollTop")
     button.tap()
     expect(button).to_have_attribute("aria-expanded", "true")
@@ -3684,7 +3741,7 @@ def search(browser):
         # Both older and newer messages load around target_id as user scrolls
         expect(app.chat.locator("[data-older]")).to_have_count(1)
         expect(app.chat.locator("[data-newer]")).to_have_count(1)
-        page.wait_for_timeout(200)
+        app.live()
         before_ids = page.evaluate("() => [...document.querySelectorAll('section[data-shown] article[data-message-id]')].map(a => Number(a.dataset.messageId))")
         first_before, last_before = min(before_ids), max(before_ids)
         # Scroll up -> loads older messages
@@ -3729,7 +3786,7 @@ def search(browser):
             more_btn.click()
             expect(hits).to_have_count(100)
             page.evaluate("() => { document.querySelector('[data-roster] nav').scrollTop = 260; }")
-            page.wait_for_timeout(100)
+            app.drawn()
             hits.nth(10).locator("a").click()
             expect(app.chat).to_be_visible()
             app.chat.get_by_role("button", name="Back to Bots").click()
@@ -3754,7 +3811,7 @@ def search(browser):
             expect(app.chat.locator(f"article[data-message-id='{target_id}']")).to_be_in_viewport()
             # Scroll partway down (loads newer page, still far from bottom): button stays "Latest" (M3) and unread stays 3 (M1)
             page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop += 600; }")
-            page.wait_for_timeout(300)
+            app.live()
             expect(app.chat.locator("[data-to-end]")).to_have_text("Latest")
             app.chat.get_by_role("button", name="Back to Bots").click()
             box.fill("")
@@ -3785,7 +3842,7 @@ def search(browser):
             expect(app.chat.locator("[data-to-end]")).to_be_visible()
             app.ctx.set_offline(True)
             app.chat.locator("[data-to-end]").click()
-            page.wait_for_timeout(200)
+            app.still()
             check(app.chat.locator("article[data-message-id]").count() > 0, f"{label}: offline Latest emptied the chat")
             dist_off = page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); return b.scrollHeight - b.clientHeight - b.scrollTop; }")
             check(dist_off <= 5, f"{label}: offline Latest did not scroll to the end (dist={dist_off})")
@@ -3808,7 +3865,6 @@ ANSWERED = """() => {
         constructor(url) { super(url); this.addEventListener("ready", () => answered.push(this.url)); }
     };
 }"""
-DRAWN = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
 
 
 def jumps(browser):
@@ -3851,7 +3907,7 @@ def jumps(browser):
                 page.evaluate(DRAWN)
 
         def asked():
-            eventually(lambda: held or page.wait_for_timeout(20), "the request that is held")
+            app.until(lambda: held, "the request that is held")
 
         def tap(word):
             if screen and app.chat.count():
@@ -3966,16 +4022,17 @@ def stored(browser):
             else:
                 expect(app.rows).not_to_have_count(0)
                 expect(app.chat.locator("iframe.mcp-app-frame")).not_to_have_count(0)
-                app.page.wait_for_timeout(500)
+                app.live()
                 app.scroller("b => b.scrollBy(0, -900)")
-            app.page.wait_for_timeout(500)
+            app.still()
             at = app.page.evaluate(AT)
         app.page.goto(base + "/workflows")
         app.errors.clear()
         app.page.go_back()
         check("needs" not in app.page.evaluate(BOOT), f"{path}: the page is not the stored one")
         app.page.evaluate("window.samePage = true")
-        app.page.wait_for_timeout(300)
+        expect(app.page.locator("#bots-next > *").first).to_be_attached()
+        app.still()
         shown = app.page.locator("#bots-next").evaluate("el => el.childElementCount")
         check(shown and not app.errors, f"{path}: after going back the app shows {shown} elements, and failed with {app.errors}")
         if path == ROOT:
@@ -4330,15 +4387,11 @@ def broken(browser):
     })()""")
     line = app.page.locator("[data-broken]")
 
-    def reported(n):
-        app.page.wait_for_timeout(50)  # hears of requests
-        return len(reports) >= n
-
     # it passes: drawn again by itself, on the same page
     app.page.evaluate("sessionStorage.setItem('broken', '300')")
     app.page.goto(base + "/bots/chief")
     app.page.evaluate("window.samePage = true")
-    eventually(lambda: reported(1), "a report")
+    app.until(lambda: len(reports) >= 1, "a report")
     expect(app.rows).not_to_have_count(0)
     expect(line).to_have_count(0)
     check(app.page.evaluate("window.samePage === true"), "it was loaded again")
@@ -4350,8 +4403,8 @@ def broken(browser):
     app.page.evaluate("sessionStorage.setItem('broken', '1e9')")
     app.page.goto(base + "/bots/chief")
     expect(line).to_be_visible()
-    eventually(lambda: reported(2), "a report of each try")
-    app.page.wait_for_timeout(2500)
+    app.until(lambda: len(reports) >= 2, "a report of each try")
+    app.page.wait_for_timeout(2500)  # nothing may happen: past two more of its tries, a second apart (guard.tsx, RETRY_MS)
     check(len(reports) == 2, f"it did not stop trying: {len(reports)}")
     expect(line).to_contain_text("Bots could not be shown")
     check("example secret" not in json.dumps(reports), f"the report has what was drawn: {reports}")
@@ -4547,14 +4600,14 @@ def owner_main(browser):
         expect(app.chat.locator("[data-answering]")).to_have_count(0)  # until Answer is tapped
         check(app.page.evaluate(FITS), "the page is wider than the screen")
         if OUT:
-            app.page.wait_for_timeout(400)
+            app.still()
             app.page.screenshot(path=f"{OUT}/main-chat-{name}.png")
             app.chat.locator("[data-chat]").evaluate("e => e.scrollTo(0, e.scrollHeight)")
-            app.page.wait_for_timeout(400)
+            app.still()
             app.page.screenshot(path=f"{OUT}/main-chat-end-{name}.png")
             posts.nth(0).scroll_into_view_if_needed()
             app.chat.locator("[data-chat]").evaluate("e => e.scrollTo(0, 0)")
-            app.page.wait_for_timeout(400)
+            app.still()
             app.page.screenshot(path=f"{OUT}/main-chat-top-{name}.png")
 
         # the message it is about, where it is; and back
@@ -4566,7 +4619,8 @@ def owner_main(browser):
         expect(app.chat.locator("[data-answering]")).to_have_count(0)
         check(app.page.evaluate(FITS), "the page is wider than the screen")
         if OUT:
-            app.page.wait_for_timeout(2800)
+            expect(app.row("Book the picnic place")).not_to_have_attribute("data-highlighted", "true")
+            app.still()
             app.page.screenshot(path=f"{OUT}/background-{name}.png")
         app.chat.get_by_role("link", name="Main chat").click()
         expect(app.chat).to_have_attribute("data-pane", scout)
@@ -4612,7 +4666,7 @@ def owner_main(browser):
     expect(answering).to_contain_text("Which place for the picnic?")
     expect(app.box).to_be_focused()
     if OUT:
-        app.page.wait_for_timeout(400)
+        app.still()
         app.page.screenshot(path=f"{OUT}/answering-phone.png")
     app.box.fill("The boathouse, please.")
     app.chat.get_by_role("button", name="Send").click()
@@ -4626,7 +4680,7 @@ def owner_main(browser):
     control("pass")
     expect(app.row("Which music?")).to_be_visible()  # the next decision
     if OUT:
-        app.page.wait_for_timeout(400)
+        app.still()
         app.page.screenshot(path=f"{OUT}/answered-phone.png")
     app.chat.locator("[data-background-line]").click()
     copy = app.row("The boathouse, please.")
@@ -4652,7 +4706,7 @@ def owner_main(browser):
     need = app.page.locator("[data-need=decision]")
     expect(need).to_contain_text("Which music?")
     expect(need.locator("[data-more-waiting]")).to_have_count(0)
-    app.page.wait_for_timeout(600)  # a tap just after the rows moved does nothing
+    app.rested()
     need.get_by_role("button", name="Dismiss").click()
     expect(app.chat.locator("[data-post=decision]").last).to_have_attribute("data-post-status", "dismissed")
     expect(need).to_have_count(0)
@@ -4676,8 +4730,8 @@ def requests(browser):
     for screen, size in [("phone", TALL), ("desktop", {})]:
         app = App(browser, **size)
         page = app.page
-        press = lambda button: (page.wait_for_timeout(550), button.tap() if size else button.click())  # a tap just after the rows moved is not taken
-        shot = lambda name: OUT and (page.wait_for_timeout(500), page.screenshot(path=f"{OUT}/{screen}-{name}.png"))
+        press = lambda button: (app.rested(), button.tap() if size else button.click())  # a tap just after the rows moved is not taken
+        shot = lambda name: OUT and (app.still(), page.screenshot(path=f"{OUT}/{screen}-{name}.png"))
         asks = page.locator("[data-needs] li[data-need]")
 
         def ask(title, body, request=""):
@@ -4836,7 +4890,7 @@ def outliner(browser):
     above = app.chat.locator("[data-outliner-above]")
     expect(above).to_have_count(1)
     app.page.evaluate("document.querySelector('section[data-shown] [data-chat]').scrollTop = 0")
-    app.page.wait_for_timeout(200)
+    app.still()
     app.page.evaluate("history.pushState(null, '', '/bots/scout'); dispatchEvent(new PopStateEvent('popstate'))")
     expect(app.row("Please review this example token request.")).to_be_visible()
     app.page.go_back()
@@ -4849,8 +4903,7 @@ def outliner(browser):
 
     # a decision loads the list again, which nobody used, and says nothing to the server or the bot
     before = sql("SELECT (SELECT count(*) FROM bot_messages), (SELECT count(*) FROM bot_turns)")
-    asked = []
-    app.page.on("request", lambda r: asked.append(r.url) if r.method == "POST" and r.url.startswith(base) and not re.search(r"/api/(sql|bots/[^/]+/read)$", r.url) else None)
+    asked = posts(app, *READS)
     listed = card.nth(1).locator("iframe").element_handle().content_frame()
     listed.evaluate("window.same = true")
     inside.get_by_role("button", name="Approve").click()
@@ -4904,36 +4957,77 @@ def outliner_password(browser):
         secret = f"example-secret-{name}"
         # The first visit reads what is new, the second finds where things are. The third has only raw input
         # between its start and its end: a browser takes Playwright's locators and evaluate for the reader's
-        # own acts, which hides what the page does with the focus.
+        # own acts, which hides what the page does with the focus. So it is waited for what the page and the
+        # card tell by themselves (TELLS).
         for visit in ["read", "look", "type"]:
-            app = App(browser, start, **screen)
+            told = []
+            app = App(browser, "/account", wait=False, **screen)
+            app.page.on("console", lambda m: told.append(m.text[6:]) if m.text.startswith("tells ") else None)
+            app.page.add_init_script(TELLS)
+            app.page.goto(base + start)
+            app.page.evaluate("window.samePage = true")
             card = card_of(app).first
             field = card.locator("iframe").content_frame.get_by_label("Password")
             press = app.page.touchscreen.tap if screen else app.page.mouse.click
+
+            def tells(what, since=0):
+                app.until(lambda: what in told[since:], f"{name}: {what}, only {told[since:]}")
             if visit != "type":
                 row = middle(app.page.locator("[data-roster] a[href='/bots/chief']:visible").first)  # a phone has it above the list
                 press(*row)
                 if visit == "read":
                     card.scroll_into_view_if_needed()
                 expect(field).to_be_visible()
-                app.page.wait_for_timeout(1500)  # the chat is where it stays, and what is new is read
+                eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'chief'")[0][0] == 0, "what is new is read")
+                app.live()
                 password, box = middle(field), middle(app.box)
                 app.ctx.close()
                 continue
-            app.page.wait_for_timeout(5500)  # nothing of the harness counts as the reader's any more
+            app.page.wait_for_timeout(5500)  # nothing of the harness may count as the reader's any more, which a browser holds for 5 s
             press(*row)
-            app.page.wait_for_timeout(1700)  # the card has loaded and asks for the password
+            tells("the card asks")
+            asks = told.index("the card asks")
+            app.until(lambda: told[max([asks] + [i for i, what in enumerate(told) if what == "moves"]):].count("still") >= 2, "the chat with the card stands still")
+            n = len(told)
             press(*box)
             app.page.keyboard.type("hi ")
+            tells("typed in the box: hi ", n)
             press(*password)
-            app.page.wait_for_timeout(100)
+            tells("the password has the focus", n)
             app.page.keyboard.type(secret)
             app.page.keyboard.press("Enter")
-            app.page.wait_for_timeout(500)
+            tells("Enter", n)
+            app.page.wait_for_timeout(500)  # nothing may happen: a message sent by it would be there by now
             got = {"message box": app.box.input_value(), "password field": field.input_value(),
                    "messages": sql(f"SELECT body FROM bot_messages WHERE body LIKE '%{secret}%' OR body LIKE 'hi%'")}
             check(got == {"message box": "hi ", "password field": secret, "messages": []}, f"{name}: the password went astray: {got}")
             app.done()
+
+
+# What the page and the card in it say by themselves, on the console: nothing has to be asked of them.
+TELLS = """(() => {
+    const tell = what => console.log('tells ' + what);
+    addEventListener('keydown', e => { if (e.key === 'Enter') tell('Enter'); }, true);
+    if (window !== top) {
+        const has = () => { if (document.activeElement?.type === 'password' && document.hasFocus()) tell('the password has the focus'); };
+        addEventListener('focusin', has);
+        addEventListener('focus', has);
+        document.addEventListener('DOMContentLoaded', () => { const ask = document.getElementById('ask');
+            if (ask) new MutationObserver(() => ask.hidden || tell('the card asks')).observe(ask, { attributes: true }); });
+        return;
+    }
+    addEventListener('input', e => tell('typed in the box: ' + e.target.value), true);
+    let was = '', same = 0;
+    const look = () => {
+        const now = [...document.querySelectorAll('section[data-shown], section[data-shown] iframe, section[data-shown] textarea')].map(e => JSON.stringify(e.getBoundingClientRect())).join();
+        same = now === was ? same + 1 : 0;
+        if (same && same % 12 === 0) tell('still');
+        if (!same && was) tell('moves');
+        was = now;
+        requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+})()"""
 
 
 def card_of(app):
@@ -5068,9 +5162,7 @@ def run(parts):
         try:
             parts[part](chromium)
         except Exception:
-            for ctx in chromium.contexts:
-                for page in ctx.pages:
-                    print("AT", page.url, page.evaluate("[...document.querySelectorAll('main section, dialog[open], [data-toast]')].map(e => e.innerText).join(' | ').slice(-300).replace(/\\n+/g, ' / ')"))
+            pictures(part, chromium.contexts)
             raise
         print(f"ok {part} in {time.time() - began:.1f}s")
         chromium.close()

@@ -22,6 +22,9 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
+sys.dont_write_bytecode = True
+from browser_help import frame_fits, pictured  # noqa: E402
+
 base, username, password, secret_token, secret_pem, shots = sys.argv[1:7]
 shot_dir = Path(shots) if shots else None
 if shot_dir:
@@ -38,8 +41,7 @@ def cached_chromium():
 
 def check(cond, msg):
     if not cond:
-        print("FAIL:", msg)
-        sys.exit(1)
+        raise AssertionError(msg)
 
 
 def login_cookie():
@@ -94,7 +96,7 @@ def looks(page, scheme, width):
             document.body.append(e); const c = getComputedStyle(e).color; e.remove(); return c; }""", name))
     for tool in CARDS:
         frame, card, inner = panel_of(page, tool)
-        page.wait_for_timeout(200)
+        frame_fits(frame, card)
         where = f"{scheme} {width}px {tool}"
         check(style(card.locator("article.card"), "backgroundColor") == colour["panel"], f"{where}: card background")
         for what, at in (("card", card), ("panel", inner)):
@@ -115,13 +117,14 @@ def looks(page, scheme, width):
             print(f"{where}: height={int(frame.bounding_box()['height'])}px")
 
 
-with sync_playwright() as p:
+with sync_playwright() as p, pictured("secret signoff") as browsers:
     exe = cached_chromium()
     try:
         browser = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
     except Exception as exc:
         print(f"SKIP: chromium unavailable: {exc}")
         sys.exit(77)
+    browsers.append(browser)
     cookie = login_cookie()
     for scheme in ("light", "dark"):
         for width, height in ((1100, 800), (390, 844)):
@@ -160,12 +163,12 @@ with sync_playwright() as p:
     page.on("request", lambda r: urls.append(r.url))
     inner.locator(".slots input").fill(secret_token)
     inner.locator(".slots textarea").fill(secret_pem)
-    page.wait_for_timeout(3500)  # a poll later the panel is still the one being filled in
+    page.wait_for_timeout(3500)  # nothing may happen: a poll, each 3 s, does not load the panel again
     check(inner.locator(".slots input").input_value() == secret_token, "the panel was loaded again while in use")
     inner.locator("#approve-password").fill(password)
     inner.get_by_role("button", name="Approve").click()
     card.locator(".decided-line").get_by_text("Signed off").wait_for(timeout=10000)
-    page.wait_for_timeout(300)
+    frame_fits(frame, card)
     check(frame.bounding_box()["height"] <= 64, f"decided card height {frame.bounding_box()}")
     kept = card.locator("#app").inner_text() + page.content() + " ".join(urls) + page.evaluate("JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
     for value in (secret_token, "NEVER_LEAK_PEM", password):
