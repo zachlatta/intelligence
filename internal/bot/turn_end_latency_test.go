@@ -6,9 +6,7 @@ import (
 )
 
 // What a normal answer costs on a quiet host, from its agent's idle to its post, on the test's clock and the engine's
-// own wakes. It uses nothing newer than turn_end_test.go, so the same file measures an older commit:
-//
-//	go test -run TestIdleToPostOnAQuietHost -v ./internal/bot
+// own wakes.
 func TestIdleToPostOnAQuietHost(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -34,13 +32,7 @@ func TestIdleToPostOnAQuietHost(t *testing.T) {
 			f.silence(0)
 			f.clock.Add(tc.wordIn)
 			f.entry("agent-1", 2, began, said(whole))
-			var has bool
-			if err := f.d.Owner.QueryRow(f.ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'transcripts' AND column_name = 'whole_at')`).Scan(&has); err != nil {
-				t.Fatal(err)
-			}
-			if has {
-				f.exec(`UPDATE transcripts SET whole_at = $1 WHERE agent_id = 'agent-1'`, idle)
-			}
+			f.synced("agent-1")
 			f.silence(0) // a batch wakes the engine
 			for range 100 {
 				if turn, _ := f.turn(f.turnID); turn.Status != TurnRunning {

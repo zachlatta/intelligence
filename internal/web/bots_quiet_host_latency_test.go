@@ -1,7 +1,6 @@
 package web
 
 import (
-	"slices"
 	"testing"
 	"time"
 
@@ -9,23 +8,18 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
-// How long a normal answer takes on a quiet host, on the real clock and over the whole path: a fake Paseo daemon, a
-// real host client (its report, then its transcript sync) on a real stream to a test HTTP server, and the engine as it
-// runs in production, with its one second of settling. The time is from just before the agent goes idle to when
-// its answer is in the chat. It uses nothing newer than newLaneRigVia, so the same file measures an older commit:
-//
-//	go test -run TestIdleToPostOnAQuietHostOnTheRealClock -count=1 -v ./internal/web
-//
-// The commit before transcripts.whole_at measures a median of two seconds here (the host's report and the one second
-// of settling), and an answer may come at most a second later than that.
+// A normal answer does not wait for the 30 seconds a turn gives a host that never says its transcript is whole, over the
+// whole path: a fake Paseo daemon, a real host client (its report, then its transcript sync) on a real stream to a test
+// HTTP server, and the engine with its one second of settling. The time is from just before the agent goes idle to when its
+// answer is in the chat: about two seconds. The limit is far from that, as a busy machine is slow;
+// TestIdleToPostOnAQuietHost in internal/bot has the exact times, on the test's clock.
 func TestIdleToPostOnAQuietHostOnTheRealClock(t *testing.T) {
+	t.Parallel()
 	const (
-		turns  = 9
-		settle = time.Second
-		before = 2 * time.Second
-		most   = before + time.Second
+		turns = 3 // the first on a new agent, the others on it again
+		most  = 15 * time.Second
 	)
-	r := newLaneRigVia(t, func(url string) string { return url }, settle)
+	r := newLaneRigVia(t, func(url string) string { return url }, time.Second)
 	agentOf := func(turn string) string { return r.str(`SELECT agent_id FROM bot_turns WHERE id = $1`, turn) }
 	back := func(turn string) {
 		t.Helper()
@@ -57,7 +51,6 @@ func TestIdleToPostOnAQuietHostOnTheRealClock(t *testing.T) {
 	r.daemon.MoveAgent(agentOf(round), "idle")
 	back(round)
 
-	var took []time.Duration
 	seen := map[string]bool{}
 	for range turns {
 		var m bot.Message
@@ -75,14 +68,11 @@ func TestIdleToPostOnAQuietHostOnTheRealClock(t *testing.T) {
 		r.wait("the answer", func() bool {
 			return r.str(`SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID) == "Two reviews today."
 		})
-		took = append(took, time.Since(idle))
+		took := time.Since(idle)
+		t.Logf("idle to post: %s", took.Round(time.Millisecond))
+		if took > most {
+			t.Errorf("idle to post took %s, want at most %s", took, most)
+		}
 		back(m.TurnID)
-	}
-	slices.Sort(took)
-	median := took[len(took)/2]
-	t.Logf("idle to post, %d turns: least %s, median %s, most %s", turns,
-		took[0].Round(time.Millisecond), median.Round(time.Millisecond), took[len(took)-1].Round(time.Millisecond))
-	if median > most {
-		t.Errorf("the median from idle to post is %s, want at most %s", median, most)
 	}
 }

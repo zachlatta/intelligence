@@ -325,7 +325,7 @@ The hierarchy is hosts > workspaces > agents:
   delete), `bot_owner_rules` (About you: what every bot of the account knows about its owner),
   `bot_owner_rule_revisions` (each version of it: who wrote it, why, in which turn and on which of the
   owner's messages) and `bot_owner_profile_notes` (what other bots passed on for the primary bot to add): Bots, About
-  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot, or `whole-` and its id on a bot's answer that was put right; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),

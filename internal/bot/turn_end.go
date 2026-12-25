@@ -54,7 +54,7 @@ func runningTurns(ctx context.Context, q interface {
 					AND u.item->>'clientMessageId' = sent.id::text)),
 			tr.whole_at, h.disconnected_since
 		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
-			LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
+		LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
 		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at,
 				bool_or(e.kind = 'assistant_message' AND e.text <> '') AS answered
 			FROM transcript_entries e WHERE e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq) x ON true
