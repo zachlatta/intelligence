@@ -167,12 +167,14 @@ type WorkflowState struct {
 	Deleted     bool       `json:"deleted"`
 }
 
+// workflowState locks the workflow no more strongly than lockQueue allows: a save waits for the
+// queues of the runs it retries.
 func workflowState(ctx context.Context, tx pgx.Tx, account int64, id string) (*WorkflowState, error) {
 	var s WorkflowState
 	var def []byte
 	err := tx.QueryRow(ctx, `SELECT w.name,w.description,w.version,w.is_default,w.deleted_at IS NOT NULL,v.definition
  FROM workflows w JOIN workflow_versions v ON v.workflow_id=w.id AND v.version=w.version
- WHERE w.id=$1 AND w.account_id=$2 FOR UPDATE OF w`, id, account).Scan(&s.Name, &s.Description, &s.Version, &s.IsDefault, &s.Deleted, &def)
+ WHERE w.id=$1 AND w.account_id=$2 FOR NO KEY UPDATE OF w`, id, account).Scan(&s.Name, &s.Description, &s.Version, &s.IsDefault, &s.Deleted, &def)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
