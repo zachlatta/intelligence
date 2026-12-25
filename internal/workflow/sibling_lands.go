@@ -346,8 +346,9 @@ const openAskNotice = "\n\nThis run was waiting on your open ask at its land ste
 // land, and wakes it with the notice (resumeWaiting) so it can go on or ask again rather than
 // wait on Zach for something the land may have resolved. A run that moved meanwhile gets the
 // notice as any other run does, and so does one whose ask a land cannot resolve: an ask for a
-// secret (waking would dismiss its fields while Zach may be filling them in) or an ask made ahead
-// (--for-step), which stays open to Zach until he answers it. Their notice waits for his reply.
+// secret (waking would dismiss its fields while Zach may be filling them in), one that is Zach's
+// alone to answer (ownerOnlyAsk) or one made ahead (--for-step), which stays open to Zach until he
+// answers it. Their notice waits for his reply.
 func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runID, what, text string) error {
 	if err := agenttext.Validate(what + "\n" + text); err != nil {
 		return bad("%s", err)
@@ -367,7 +368,11 @@ func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runI
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred)`, r.ID).Scan(&secrets); err != nil {
 		return err
 	}
-	if ahead.Open || secrets {
+	by, err := ownerOnlyAsk(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if ahead.Open || secrets || by != "" {
 		return e.MessageTx(ctx, tx, account, runID, what, text)
 	}
 	text += openAskNotice

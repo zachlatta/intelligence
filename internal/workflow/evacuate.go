@@ -97,8 +97,9 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			return err
 		}
 
-		// A run whose step needs the answer to an ask ahead waits for it at home without an agent,
-		// its ask still on show, and starts with the answer (answerForHome).
+		// A run whose step needs the answer to an ask ahead, or that waits on an ask for a secret or one
+		// that is Zach's alone to answer, waits for it at home without an agent, its ask still on show,
+		// and starts with the answer (answerForHome).
 		status, note := Queued, ""
 		ahead, err := openAheadAsk(ctx, tx, r.ID)
 		if err != nil {
@@ -106,6 +107,18 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		}
 		if ahead.Open && r.Step >= ahead.Step {
 			status, note = Waiting, ahead.Note
+		} else if r.Status == Waiting {
+			by, err := ownerOnlyAsk(ctx, tx, r)
+			if err != nil {
+				return err
+			}
+			secrets, err := pendingSecretNames(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
+			if by != "" || len(secrets) > 0 {
+				status = Waiting
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs
 			SET host = $2,

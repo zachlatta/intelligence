@@ -149,7 +149,7 @@ func goingHome(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
 
 // answerForHome keeps prompt, the answer to r's ask, for the agent that starts r at home, when no
 // agent may be sent it: r is still going home from its box, or got there with the ask open and waits
-// without one. kept is false for any other run.
+// without one. That agent did not ask, so it is told the question too. kept is false for any other run.
 func (e *Engine) answerForHome(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool) (kept bool, _ error) {
 	status := Queued // it starts with the answer (loadRescheduledResumeContext)
 	if r.Orchestrator != "" {
@@ -158,6 +158,13 @@ func (e *Engine) answerForHome(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 			return false, err
 		}
 		status = Running // until ReconcileDevboxReturns takes it home
+	}
+	var note string
+	if err := tx.QueryRow(ctx, `SELECT note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&note); err != nil {
+		return false, err
+	}
+	if note != "" {
+		prompt = "This run had asked:\n\n" + note + "\n\n---\n\n" + prompt
 	}
 	if _, err := e.eventID(ctx, tx, r, kind, ptr(r.Step), nil, recorded); err != nil {
 		return false, err

@@ -4674,6 +4674,9 @@ guessed from a task's text.
   can take lands from its box. With an ask made ahead for that step (`--for-step`) still unanswered, the
   run waits at home, its ask still on show, with no agent; the answer starts the step there, and goes to
   its agent. An answer given while the branch is still being pushed is kept for that agent too.
+- **An ask that waits.** A run that leaves its box while it waits on an ask only the owner may answer, or
+  for a secret, waits at home the same way. The agent that starts with the answer is told the question
+  too. A run on any other ask goes on at home without the answer.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`, or another host's folder for a
@@ -5819,8 +5822,9 @@ before sending it back only to rebase.
   asked. Its parked orchestrator wakes with the notice (a `message` event; the run is running
   again and the ask no longer shows to Zach), which says to check whether the ask is still needed
   and, if the landed commits resolve it, go on, or else ask again with what is still open. An ask
-  a land cannot resolve is not woken: one with pending secret fields, or one asked ahead
-  (`--for-step`); its notice waits for Zach's reply, as for any waiting run. On
+  a land cannot resolve is not woken: one with pending secret fields, one only the owner may answer
+  (blocked by money, destructive, security or credential), or one asked ahead (`--for-step`); it
+  stays open as it is, and its notice waits for Zach's reply, as for any waiting run. On
   2026-12-08 a run at its land step asked Zach whether to fix a failing image build; a sibling fixed
   and landed it eight minutes later, and the ask sat 2 h 29 min more until Zach answered.
 - **The gates.** The gates before the one that rebases on main or lands (Meets the request and Fits
