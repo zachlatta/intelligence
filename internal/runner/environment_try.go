@@ -181,12 +181,12 @@ func (m *Manager) dropIdleTry(ctx context.Context, r *run) error {
 type envTry struct {
 	commit string
 	cancel context.CancelFunc
-	done   chan struct{} // closed once it is over and removed
+	done   chan struct{} // closed once it is over and removed, before its result is given
 
 	mu      sync.Mutex
 	updates []TryUpdate
 	more    chan struct{} // closed, and replaced, at each update
-	heard   bool          // someone was given its result
+	heard   int           // how many were given its result, or are being given it
 
 	// Of the try itself, on its own goroutine.
 	source string // the file the server booked it for
@@ -226,7 +226,14 @@ func (t *envTry) from(n int) ([]TryUpdate, <-chan struct{}) {
 func (t *envTry) wasHeard() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.heard
+	return t.heard > 0
+}
+
+// hear counts n more who were given its result: -1 for one who could not be.
+func (t *envTry) hear(n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.heard += n
 }
 
 // began ends the phase before phase ("" for the end), saying how long it took.
@@ -266,8 +273,9 @@ func (m *Manager) startTry(r *run, commit string) (*envTry, error) {
 		defer cancel()
 		res := m.runTry(ctx, r, t)
 		res.Commit = commit
-		t.add(TryUpdate{Result: &res})
+		// It is removed and recorded: over before anyone reads how, for they may ask for another at once.
 		close(t.done)
+		t.add(TryUpdate{Result: &res})
 	}()
 	return t, nil
 }
@@ -562,14 +570,17 @@ func (p agentProxy) serveTry(w http.ResponseWriter, req *http.Request) {
 	for n := 0; ; {
 		updates, more := t.from(n)
 		for _, u := range updates {
+			if u.Result != nil {
+				t.hear(1) // first: once it is read, the same commit is a new try
+			}
 			if enc.Encode(u) != nil || flush.Flush() != nil {
+				if u.Result != nil {
+					t.hear(-1)
+				}
 				return
 			}
 			n++
 			if u.Result != nil {
-				t.mu.Lock()
-				t.heard = true
-				t.mu.Unlock()
 				return
 			}
 		}

@@ -448,6 +448,111 @@ func TestOneTryAtATime(t *testing.T) {
 	}
 }
 
+// A try is over by the time its result can be read: a caller that asks for another commit at that
+// moment is not told that one is running.
+func TestAnotherTryTheMomentOneEnds(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	r := g.m.get(startRun)
+	first, second := gitT(t, g.work, "rev-parse", "HEAD"), g.commit(t, nil) // neither has a file: both are refused
+	one, err := g.m.startTry(r, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Holding its updates holds its result back at the last step before anyone can read it.
+	one.mu.Lock()
+	early := len(one.updates)
+	for deadline := time.Now().Add(5 * time.Second); !one.ended() && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	two, err := g.m.startTry(r, second)
+	one.mu.Unlock()
+	if early != 0 {
+		t.Fatal("the try ended before the test could hold its result")
+	}
+	if err != nil {
+		t.Fatalf("another commit, as the result is handed out: %v", err)
+	}
+	// The one that was replaced still tells its caller how it ended.
+	for _, c := range []*envTry{one, two} {
+		if res := resultOf(t, c); res.Result != TryRefused || res.Commit != c.commit {
+			t.Errorf("%s: %+v", c.commit, res)
+		}
+	}
+	// And as a caller meets it: another commit, as soon as each result is read.
+	for i := range 10 {
+		next, err := g.m.startTry(r, []string{first, second}[i%2])
+		if err != nil {
+			t.Fatalf("try %d: %v", i, err)
+		}
+		resultOf(t, next)
+	}
+}
+
+// resultWriter is a caller of serveTry that does something the moment it is given the result.
+type resultWriter struct {
+	*httptest.ResponseRecorder
+	onResult func() error
+}
+
+func (w resultWriter) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), `"result":{`) {
+		if err := w.onResult(); err != nil {
+			return 0, err
+		}
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+// The same commit, asked for the moment its result is read, is a new try, not the old result again.
+// A result that could not be given is found again.
+func TestTheSameTryTheMomentOneEnds(t *testing.T) {
+	t.Parallel()
+	g := newTryRig(t, map[string]string{})
+	r := g.m.get(startRun)
+	commit := gitT(t, g.work, "rev-parse", "HEAD")
+	try := func() *envTry {
+		t.Helper()
+		found, err := g.m.startTry(r, commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	serve := func(onResult func() error) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, TryRoute, strings.NewReader(`{"commit":"`+commit+`"}`))
+		agentProxy{m: g.m, r: r}.serveTry(resultWriter{httptest.NewRecorder(), onResult}, req)
+	}
+	one := try()
+	serve(func() error { return os.ErrClosed })
+	if try() != one {
+		t.Fatal("a result nobody was given is lost")
+	}
+	var two *envTry
+	serve(func() error { two = try(); return nil })
+	if two == nil || two == one {
+		t.Fatal("asked again as its result was read, it is the old try")
+	}
+	resultOf(t, two)
+}
+
+// resultOf waits for a try's result, and returns the moment it can be read.
+func resultOf(t *testing.T, try *envTry) TryResult {
+	t.Helper()
+	timeout := time.After(20 * time.Second)
+	for {
+		updates, more := try.from(0)
+		if n := len(updates); n > 0 && updates[n-1].Result != nil {
+			return *updates[n-1].Result
+		}
+		select {
+		case <-more:
+		case <-timeout:
+			t.Fatal("no result")
+		}
+	}
+}
+
 // A try that cannot start says why, and starts nothing.
 func TestTriesThatDoNotStart(t *testing.T) {
 	t.Parallel()
