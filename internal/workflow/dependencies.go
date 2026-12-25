@@ -500,6 +500,7 @@ func (e *Engine) markRunDependencyBlockedTx(ctx context.Context, tx pgx.Tx, r ru
 // tellBotBlockedTx tells the bot that owns r, in the thread of the turn that launched it, that r is
 // blocked and what it can do, so it need not watch the runs it lined up. A run is blocked only once,
 // and this is in the transaction that blocks it, so the bot is told once.
+// It says what becomes of the runs lined up after r too: they wait on, and tell the bot nothing.
 func (e *Engine) tellBotBlockedTx(ctx context.Context, tx pgx.Tx, r run, reason string) error {
 	if e.BotProposals == nil {
 		return nil // a server without bots
@@ -523,7 +524,8 @@ func botBlockedText(r run, reason string) string {
 	return fmt.Sprintf("Your run %[1]s (“%[2]s”) is blocked: what it waited for did not succeed. It will not start by itself any more, "+
 		"also not when the run before it is retried.\n\n%[3]s\n\n"+
 		"Look at why. Then, if the work still makes sense, launch it anew with `intelligence bot runs launch`: with `--after` the run that does the failed work again, "+
-		"or with no `--after` if it does not need that work. Cancel this one with `intelligence bot runs cancel --run %[1]s --why <why>`; runs lined up after it are then blocked too, and you are told of each. "+
+		"or with no `--after` if it does not need that work. Cancel this one with `intelligence bot runs cancel --run %[1]s --why <why>`. "+
+		"Runs lined up after it keep waiting until it is started or canceled; once it is canceled, those that need its success are blocked too, and you are told of each. "+
 		"Only Zach can start it as it is, with Start anyway on its page. This message is from Intelligence, and it comes once.",
 		r.ID, clipRunes(oneLine(runLabel(r)), 200), oneLine(reason))
 }

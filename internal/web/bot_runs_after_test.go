@@ -2,6 +2,8 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,8 +11,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -412,5 +417,173 @@ func TestLaunchAfterKeepsToTheLaunchRepositories(t *testing.T) {
 		if rec.Code != c.code {
 			t.Errorf("repo %q, input %q = %d %s, want %d", c.repo, c.input, rec.Code, rec.Body, c.code)
 		}
+	}
+}
+
+// put adds a run of the account with id, of workflow wf, in status, owned by the bot or by no bot.
+func (l *lineUp) put(id, wf, status string, bots bool) {
+	l.t.Helper()
+	if _, err := l.d.Owner.Exec(l.t.Context(), `INSERT INTO workflow_runs (id, account_id, workflow_id, version, host, title, input, status, created_at, updated_at, owner_bot_id)
+		SELECT $1::uuid, w.account_id, w.id, 1, 'host-1', 'Title of ' || $1, 'x', $3, now(), now(), CASE WHEN $4 THEN $5::uuid END FROM workflows w WHERE w.id = $2`,
+		id, wf, status, bots, l.bot); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// TestContainerBotWaitsOnlyForRunsItMayKnow: a container bot cannot read the account's runs, so --after
+// takes only runs it owns or its session covers. Any other answers as one that does not exist, by id
+// or prefix, and never makes a prefix ambiguous. A paseo bot reads them all, so it may name them all.
+func TestContainerBotWaitsOnlyForRunsItMayKnow(t *testing.T) {
+	t.Parallel()
+	l := newLineUp(t)
+	outside := agentTokenSignoffWorkflow(t, l.h, "/w/app")
+	const (
+		owned    = "a1b2c3d1-0000-4000-8000-000000000001" // the bot's, of a workflow its session does not cover
+		covered  = "a1b2c3d2-0000-4000-8000-000000000002" // the owner's, of the session's workflow
+		hidden   = "a1b2c3d1-ffff-4000-8000-000000000003" // the owner's, of another workflow
+		alone    = "d4e5f6a1-0000-4000-8000-000000000004" // hidden as well, and the one run with its prefix
+		alone2   = "d4e5f6a2-0000-4000-8000-000000000005"
+		unknown  = "e7f8a9b0-0000-4000-8000-000000000006"
+		inBox    = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		waitJSON = `{"input":"Next","dependsOn":["`
+	)
+	l.put(owned, outside, "running", true)
+	l.put(covered, l.wf, "running", false)
+	for _, id := range []string{hidden, alone, alone2} {
+		l.put(id, outside, "failed", false)
+	}
+
+	// While the turn is on its host (paseo), every run of the account will do.
+	n := 0
+	launch := func(headers map[string]string, ref string) (int, string) {
+		t.Helper()
+		n++
+		rec := call(t, anon(l.h), http.MethodPost, l.turnRunsPath, waitJSON+ref+`"],"dependencyCondition":"on_any_finish"}`, keyed(headers, fmt.Sprint("job-", n)))
+		return rec.Code, rec.Body.String()
+	}
+	for ref, id := range map[string]string{alone: alone, "d4e5f6a1": alone, hidden[:10]: hidden} {
+		if code, body := launch(hostJSON(l.key), ref); code != http.StatusCreated || !strings.Contains(body, id) {
+			t.Errorf("paseo bot, --after %s = %d %s, want run %s", ref, code, body, id)
+		}
+	}
+	if code, body := launch(hostJSON(l.key), "d4e5f6a"); code != http.StatusBadRequest || !strings.Contains(body, "more than one run") {
+		t.Errorf("paseo bot, ambiguous prefix = %d %s", code, body)
+	}
+
+	// The same turn in a container, with its container's run token, as the agent socket sends it.
+	if _, err := l.d.Owner.Exec(t.Context(), `UPDATE bot_turns SET runtime = 'container', container_id = $2 WHERE id = $1`, l.turn, inBox); err != nil {
+		t.Fatal(err)
+	}
+	ts := l.h.(*testServer)
+	tok, _, err := ts.srv.runCreds.Mint(t.Context(), runcreds.MintRequest{AccountID: ts.acct.ID, Host: "host-1", Owner: runcreds.Owner{BotTurnID: l.turn}, ContainerID: inBox})
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := hostJSON(l.key)
+	box[runTokenHeader], box[runner.ContainerHeader] = tok.Reveal(), inBox
+
+	for ref, id := range map[string]string{owned: owned, covered: covered, "a1b2c3d2": covered,
+		"a1b2c3d1": owned, // hidden has this prefix too, which must not show
+	} {
+		if code, body := launch(box, ref); code != http.StatusCreated || !strings.Contains(body, id) || strings.Contains(body, hidden) {
+			t.Errorf("container bot, --after %s = %d %s, want run %s", ref, code, body, id)
+		}
+	}
+	if code, body := launch(box, "a1b2c3d"); code != http.StatusBadRequest || !strings.Contains(body, "more than one run") {
+		t.Errorf("container bot, prefix of two runs it may know = %d %s, want 400", code, body)
+	}
+	// d4e5f6a is the prefix of two hidden runs, d4e5f6a1 and a1b2c3d1-f of one.
+	for ref, like := range map[string]string{hidden: unknown, alone: unknown, "d4e5f6a1": "e7f8a9b0", "a1b2c3d1-f": "e7f8a9b0-0", "d4e5f6a": "e7f8a9b"} {
+		code, body := launch(box, ref)
+		wantCode, want := launch(box, like)
+		if code != wantCode || code != http.StatusNotFound || strings.ReplaceAll(body, ref, "<run>") != strings.ReplaceAll(want, like, "<run>") {
+			t.Errorf("container bot, --after %s = %d %s, want as the unknown %s: %d %s", ref, code, body, like, wantCode, want)
+		}
+	}
+}
+
+// TestLaunchAfterABlockedRunIsRefused: a run that is itself blocked ends only when someone starts or
+// cancels it, so none is launched to wait for it, on either condition. A launch made before that is
+// still found again by its key.
+func TestLaunchAfterABlockedRunIsRefused(t *testing.T) {
+	t.Parallel()
+	l := newLineUp(t)
+	a, _ := l.launch("--input", "Job A")
+	b, _ := l.launch("--input", "Job B", "--after", a)
+	c, _ := l.launch("--input", "Job C", "--after", b, "--idempotency-key", "job-c")
+	l.end(a, "fail", "Broke")
+	if l.status(b) != "dependency_blocked" || l.status(c) != "waiting_dependency" {
+		t.Fatalf("B %s, C %s; want B blocked and C waiting", l.status(b), l.status(c))
+	}
+	told := l.told(b)
+	if len(told) != 1 {
+		t.Fatalf("the bot was told of B %d times, want once", len(told))
+	}
+	wantAll(t, "the notice of B", told[0], "Runs lined up after it keep waiting until it is started or canceled")
+
+	runs := l.scalar(`SELECT count(*)::text FROM workflow_runs`)
+	for _, cond := range []string{"on_success", "on_any_finish"} {
+		code, out, errOut := l.cli("--input", "Job D", "--after", b, "--after-condition", cond)
+		if code != 1 || out != "" {
+			t.Errorf("after a blocked run, %s: exit %d %s, want a refusal", cond, code, out)
+		}
+		wantAll(t, "the refusal, "+cond, errOut, "409", b[:8], "no run was started", "itself blocked", "will not start by itself", "replaces it", "without it")
+	}
+	// Beside a run that is fine to wait for, too.
+	if code, _, _ := l.cli("--input", "Job D", "--after", c, "--after", b); code != 1 {
+		t.Errorf("after C and the blocked B: exit %d, want a refusal", code)
+	}
+	if got := l.scalar(`SELECT count(*)::text FROM workflow_runs`); got != runs {
+		t.Errorf("the refused launches left runs: %s, had %s", got, runs)
+	}
+
+	code, out, errOut := l.cli("--input", "Job C", "--after", b, "--idempotency-key", "job-c")
+	if code != 0 {
+		t.Fatalf("the launch of C again: exit %d %s", code, errOut)
+	}
+	wantAll(t, "the launch of C again", out, "already started run "+c, "is itself blocked")
+	if strings.Contains(out, "starts by itself") {
+		t.Errorf("the launch of C again promises a start that does not come by itself:\n%s", out)
+	}
+	if code, _, errOut := l.cli("--input", "Job C", "--after", a, "--idempotency-key", "job-c"); code != 1 || !strings.Contains(errOut, "already used for a different launch") {
+		t.Errorf("C's key with another dependency: exit %d %s", code, errOut)
+	}
+}
+
+// TestLaunchAfterTakesTheAccountBeforeTheWorkflow: saving a workflow locks the account, then the
+// workflow. A launch with dependencies locks both too, in that order, or the two could deadlock.
+func TestLaunchAfterTakesTheAccountBeforeTheWorkflow(t *testing.T) {
+	t.Parallel()
+	l := newLineUp(t)
+	a, _ := l.launch("--input", "Job A")
+	ctx := t.Context()
+	save, err := l.d.Owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = save.Rollback(context.WithoutCancel(ctx)) }()
+	var pid int
+	if err := save.QueryRow(ctx, `SELECT pg_backend_pid() FROM accounts WHERE id = $1 FOR NO KEY UPDATE`, l.h.(*testServer).acct.ID).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	launched := make(chan string, 1)
+	go func() {
+		rec := call(t, anon(l.h), http.MethodPost, l.turnRunsPath, `{"input":"Job B","dependsOn":["`+a+`"]}`, keyed(hostJSON(l.key), "job-b"))
+		launched <- fmt.Sprint(rec.Code, " ", rec.Body)
+	}()
+	for deadline := time.Now().Add(20 * time.Second); l.scalar(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))::text`, pid) != "true"; {
+		if time.Now().After(deadline) {
+			t.Fatal("the launch never waited for the account's lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := save.Exec(ctx, `SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE`, l.wf); err != nil {
+		t.Errorf("saving the workflow while a launch waits for the account: %v", err)
+	}
+	if err := save.Rollback(ctx); err != nil {
+		t.Error(err)
+	}
+	if got := <-launched; !strings.HasPrefix(got, "201 ") {
+		t.Errorf("the launch = %s, want 201", got)
 	}
 }

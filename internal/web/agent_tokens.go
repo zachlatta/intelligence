@@ -312,10 +312,19 @@ const maxLaunchDependencies = 50
 
 // resolveLaunchDependencies has req name the runs it waits for by their full ids, each given as an id
 // or a prefix of one. It answers what it refuses, and says whether there was nothing to refuse: a
-// run of another account reads as one that does not exist.
-func (a *app) resolveLaunchDependencies(w http.ResponseWriter, r *http.Request, account int64, req *workflow.AgentTokenLaunchRequest) bool {
+// run of another account reads as one that does not exist, and so does, to a bot in a container, any
+// that it does not know of (workflow.KnownRuns), which makes no prefix ambiguous either.
+func (a *app) resolveLaunchDependencies(w http.ResponseWriter, r *http.Request, t workflow.AgentToken, req *workflow.AgentTokenLaunchRequest) bool {
 	if len(req.DependsOn) > maxLaunchDependencies {
 		workflowMessage(w, http.StatusBadRequest, fmt.Sprintf("a run waits for at most %d runs", maxLaunchDependencies))
+		return false
+	}
+	if len(req.DependsOn) == 0 {
+		return true
+	}
+	only, err := a.wf.OnlyKnownRuns(r.Context())
+	if err != nil {
+		workflowResult(w, "", err)
 		return false
 	}
 	for i, ref := range req.DependsOn {
@@ -324,7 +333,7 @@ func (a *app) resolveLaunchDependencies(w http.ResponseWriter, r *http.Request, 
 			workflowMessage(w, http.StatusNotFound, "no such run to wait for: want a workflow run id or a prefix of one")
 			return false
 		}
-		id, err := a.resolveRunRef(r.Context(), account, ref)
+		id, err := a.resolveLaunchRun(r.Context(), t, only, ref)
 		switch {
 		case errors.Is(err, errNoRunMatch):
 			workflowMessage(w, http.StatusNotFound, err.Error())
@@ -339,6 +348,18 @@ func (a *app) resolveLaunchDependencies(w http.ResponseWriter, r *http.Request, 
 		req.DependsOn[i] = id
 	}
 	return true
+}
+
+// resolveLaunchRun is the run of t's account that ref names: with only, of those t's bot knows of.
+func (a *app) resolveLaunchRun(ctx context.Context, t workflow.AgentToken, only bool, ref string) (string, error) {
+	if !only {
+		return a.resolveRunRef(ctx, t.Account, ref)
+	}
+	ids, err := a.wf.KnownRuns(ctx, t, ref)
+	if err != nil {
+		return "", err
+	}
+	return oneRunOf(ids, ref)
 }
 
 // launchWait is a run that a launched one waits for, as a launch answers it.
@@ -373,7 +394,9 @@ func launchWaitText(status string, waits []launchWait, told bool) string {
 		title := strings.Join(strings.Fields(d.Title), " ")
 		fmt.Fprintf(&b, "\n- run %s (%q, %s) %s (%s)", d.RunID, title, d.Status, ends, d.Condition)
 	}
-	if status == workflow.WaitingDependency {
+	if i := slices.IndexFunc(waits, func(d launchWait) bool { return d.Status == workflow.DependencyBlocked }); i >= 0 && status == workflow.WaitingDependency {
+		b.WriteString("\nRun " + waits[i].RunID + " is itself blocked, so this one waits until someone starts or cancels that one.")
+	} else if status == workflow.WaitingDependency {
 		b.WriteString("\nIt takes no room on a host until then, and starts by itself: do not wait for that in your turn, or wake up to start it.")
 		if told {
 			b.WriteString(" If it is blocked, since a run it needs did not succeed, you are told in this thread.")
@@ -406,7 +429,7 @@ func (a *app) agentTokenLaunch(t workflow.AgentToken) http.HandlerFunc {
 		if !decodeWorkflowJSON(w, r, &req) {
 			return
 		}
-		if !a.resolveLaunchDependencies(w, r, t.Account, &req) {
+		if !a.resolveLaunchDependencies(w, r, t, &req) {
 			return
 		}
 		out, err := a.wf.LaunchWithAgentToken(r.Context(), t, r.PathValue("id"), req, r.Header.Get("Idempotency-Key"), r.Header.Get(workflow.AgentHeader))

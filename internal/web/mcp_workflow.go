@@ -156,6 +156,11 @@ func (a *app) resolveRunRef(ctx context.Context, account int64, ref string) (str
 	if err != nil {
 		return "", err
 	}
+	return oneRunOf(ids, ref)
+}
+
+// oneRunOf is the one run of ids, those that ref is the id or a prefix of, the id itself first.
+func oneRunOf(ids []string, ref string) (string, error) {
 	switch {
 	case len(ids) == 0:
 		return "", fmt.Errorf("%w %q in this account", errNoRunMatch, ref)

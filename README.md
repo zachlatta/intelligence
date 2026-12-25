@@ -7711,13 +7711,16 @@ grants, across turns, with no token to keep:
   `title`, `status`, `condition` and `state`, and `message`, which the command prints) says what the run
   waits for, as its page does. The session must cover the run it launches, and all its checks are made at
   launch, its launch repositories included; a run that waits then starts as a queued one does, also
-  when the session has ended since. It may wait for any run of the bot's own account, which the bot may
-  read, and for at most 50. A run elsewhere answers as one that does not exist (404). A launch
-  after a run that already failed or was canceled is refused under `on_success` (409), and so is an
-  idempotency key used again with other dependencies. A new run cannot make a cycle: nothing waits for it yet.
+  when the session has ended since. It waits for at most 50 runs of the bot's own
+  account: a V1 (`paseo`) bot, which can read them all (Reading runs, below), may name any; a V2 (`container`) bot,
+  which cannot, only runs it owns or its live session's scope covers (`KnownRuns`). Any other run answers as one
+  that does not exist (404), and counts for no prefix. Refused with 409, and no run made: a launch
+  after a run that already failed or was canceled, under `on_success`; one after a run that is itself
+  `dependency_blocked`, under either condition, since that one ends only when someone starts or cancels it; and an
+  idempotency key used again with other dependencies (the same launch again still answers its run). A new run cannot make a cycle: nothing waits for it yet.
   When the run before it does not succeed, the run is `dependency_blocked` for good, and its bot is
-  told once, in the thread that launched it (`tellBotBlockedTx`, in the transaction that blocks it), why, and
-  that it can launch the work anew or cancel the run; the owner is alerted as for any blocked run.
+  told once, in the thread that launched it (`tellBotBlockedTx`, in the transaction that blocks it), why, that it can launch the work anew or cancel the run, and
+  that runs lined up after it keep waiting until it is started or canceled; the owner is alerted as for any blocked run.
 - **Reading runs.** Reads stay SQL, with no read endpoint for bots, so how a bot finds runs
   depends on its runtime, and its prompt says which (`readingRuns` in `internal/bot/prompt.go`).
   A V1 (`paseo`) bot's turn runs on its host and reads runs with `intelligence sql` (for example

@@ -202,6 +202,38 @@ func isIdempotencyRace(err error) bool {
 	return errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == "agent_approval_token_uses_idempotency"
 }
 
+// OnlyKnownRuns reports whether the bot turn ctx acts for (WithBotTurn) may name only the runs that
+// KnownRuns gives: one in a container, which has no way to read the account's runs. A turn on its host
+// reads them all with the host's key (README, Bots: Reading runs).
+func (e *Engine) OnlyKnownRuns(ctx context.Context) (bool, error) {
+	turn := botTurnOf(ctx)
+	if turn == nil {
+		return false, nil
+	}
+	var only bool
+	err := e.p.QueryRow(ctx, `SELECT runtime = 'container' FROM bot_turns WHERE id = $1`, turn).Scan(&only)
+	return only, err
+}
+
+// KnownRuns are the runs of t's account whose id starts with prefix that a bot with session t knows
+// of: those it owns and those the session covers.
+func (e *Engine) KnownRuns(ctx context.Context, t AgentToken, prefix string) ([]string, error) {
+	rows, err := e.p.Query(ctx, `SELECT id::text, workflow_id::text, coalesce(repo, ''), coalesce(repo_url, ''), coalesce(owner_bot_id::text, '')
+		FROM workflow_runs WHERE account_id = $1 AND starts_with(id::text, $2)`, t.Account, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var known []string
+	var id, workflowID, repo, repoURL, owner string
+	_, err = pgx.ForEachRow(rows, []any{&id, &workflowID, &repo, &repoURL, &owner}, func() error {
+		if t.BotID != "" && owner == t.BotID || agentTokenScopeMatches(t, id, workflowID, repo, repoURL) {
+			known = append(known, id)
+		}
+		return nil
+	})
+	return known, err
+}
+
 // LaunchWithAgentToken is an agent (agentID) using token t to start a run of workflowID with req,
 // once per idempotency key idem (required): a retry with the same key and request returns the
 // first run. It checks under the token's row lock that the token is live, carries launch and
@@ -293,6 +325,11 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			out = prev
 			return err
 		}
+		if len(req.DependsOn) > 0 { // before the workflow's row, as every save of a workflow locks them
+			if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
+				return err
+			}
+		}
 		var live bool
 		err = tx.QueryRow(ctx, `SELECT deleted_at IS NULL FROM workflows WHERE id = $1 AND account_id = $2 FOR SHARE`, workflowID, cur.Account).Scan(&live)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
@@ -305,14 +342,9 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if err != nil {
 			return err
 		}
-		var deps []resolvedDep
-		if len(req.DependsOn) > 0 {
-			if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
-				return err
-			}
-			if deps, err = resolveDependencies(ctx, tx, cur.Account, req.DependsOn, condition); err != nil {
-				return err
-			}
+		deps, err := resolveDependencies(ctx, tx, cur.Account, req.DependsOn, condition)
+		if err != nil {
+			return err
 		}
 		runID, err := e.startRunWithDepsAndSecretsTx(withOwnerBot(ctx, ownerBotID, ownerBotSlug), tx, cur.Account, workflowID, input, "", repo, time.Time{}, deps, nil)
 		if err != nil {
@@ -322,6 +354,12 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			ev, err := evaluateRunDependenciesTx(ctx, tx, runID)
 			if err != nil {
 				return err
+			}
+			for _, d := range ev.waiting {
+				if d.TargetStatus == DependencyBlocked { // it ends only when someone starts or cancels it
+					return conflict("no run was started: run %s (%q) is itself blocked on what it waits for, and will not start by itself, so neither would this one. "+
+						"Launch it after the run that replaces it, or without it", d.ID, oneLine(d.TargetTitle))
+				}
 			}
 			if len(ev.blocked) > 0 {
 				return conflict("no run was started: it would wait for the success of a run that is already over. %s. "+
