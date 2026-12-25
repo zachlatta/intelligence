@@ -406,9 +406,10 @@ The hierarchy is hosts > workspaces > agents:
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
   browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
   notifications while desktop and iPhone Web Push keep working.
-- `whats_new` (the release notes, synced from `internal/whatsnew/entries.json` when the server
-  starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
-  entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
+- `whats_new` (the release notes, synced from `internal/whatsnew/entries/` and
+  `internal/whatsnew/entries.json` when the server starts; the same for every account, as they hold
+  no account's state), `whats_new_seen` (which entries the account has seen) and the view
+  `whats_new_unseen` (those it has not): What's New, below.
 - `workflow_prefill_entries` (MCP clients' suggested edits to pending run proposals and drafted
   replies to waiting asks, plus the primary bot's one-line advice on open proposals and permission
   requests via `intelligence bot advise` / `POST /api/bot-turns/{id}/advise`, pinned to revision;
@@ -7964,25 +7965,36 @@ entries it has not seen, the tab shows how many on every page (a number, also in
 accessible name: "What's New, 3 unseen") and a note under the top bar names the newest, with See
 what's new and Dismiss.
 
-- The entries are written in `internal/whatsnew/entries.json` (newest first), their demos in
-  `internal/whatsnew/media/`, both built into the binary. When the server starts, after migrating,
-  it syncs them into `whats_new` (`whatsnew.Sync`): new entries are added, edited ones changed,
-  removed ones (and who had seen them) deleted. An entry's `id` keys who has seen it, so it never
-  changes once released.
+- Each entry is a file of its own, `internal/whatsnew/entries/<id>.json`, so two branches that each
+  add one never conflict. The older entries are together in `internal/whatsnew/entries.json`, which
+  stays as it is and still takes entries from branches that already add to it. Their demos are in
+  `internal/whatsnew/media/`, and all of it is built into the binary. When the server starts,
+  after migrating, it syncs them into `whats_new` (`whatsnew.Sync`): new entries are added, edited
+  ones changed, removed ones (and who had seen them) deleted. An entry's `id` keys who has seen it,
+  so it never changes once released.
+- The order (`notes.Load`, in `internal/whatsnew/notes`): newest first by `released`; on the same
+  date, entries with a file of their own first, by `id` from A to Z, then those in `entries.json`,
+  in that file's order. `entries.json` itself must go newest first, so its entries always keep their
+  order among themselves.
+- Loading refuses, and names the file of: an `id` that repeats (in either form or across the two), a
+  file not named after its `id`, an unknown field or anything after the JSON, a `released` that is
+  no real `YYYY-MM-DD` date, a missing title, summary or alt text, a summary that is too long, and
+  anything in `entries/` but entries and its README (hidden files that are not `.json` are ignored).
 - Seen state is per account, in `whats_new_seen`. `whatsnew.js` (every page loads it) reads
   `whats_new_unseen` through `/api/sql` for the count and the note. The page itself writes nothing:
   it marks the entries it shows unseen (`data-unseen`, with a New badge), and the script then sends
   `POST /api/whats-new/seen` with their ids. Dismissing the note sends the same.
-- **Every change that ships a feature people can see adds an entry** to `entries.json` in the same
-  change: a lowercase-slug `id`, `released` (the day it lands, `YYYY-MM-DD`), a `title`, a `summary`
-  of a few plain sentences (what it is and where to find it, at most 600 bytes), and a `media` demo
-  in `media/` with `mediaAlt` text. **Every entry has a demo**: a GIF of the feature in use, or,
-  for one with nothing that moves, a screenshot of where it shows (a feature with no page of its
-  own still shows somewhere: a badge, a column, a log line). Keep each under 1.5 MiB (about 800
-  pixels wide, 3 frames a second, 64 colours is plenty). Capture demos from a local instance with
-  throwaway data: the repository is public, so a demo shows no real hosts, names, paths, addresses
-  or credentials (blur a token even when it is throwaway). `internal/whatsnew` tests check every
-  entry (ids, dates newest first, a demo present, small enough and used).
+- **Every change that ships a feature people can see adds an entry**, `entries/<id>.json`, in the
+  same change. It is one JSON object: a lowercase-slug `id`, `released` (the day it lands,
+  `YYYY-MM-DD`), a `title`, a `summary` of a few plain sentences (what it is and where to find it,
+  at most 600 bytes), and a `media` demo in `media/` with `mediaAlt` text.
+  **Every entry has a demo**: a GIF of the feature in use, or, for one with nothing that moves,
+  a screenshot of where it shows (a feature with no page of its own still shows somewhere: a badge,
+  a column, a log line). Keep each under 1.5 MiB (about 800 pixels wide, 3 frames a second, 64
+  colours is plenty). Capture demos from a local instance with throwaway data: the repository is
+  public, so a demo shows no real hosts, names, paths, addresses or credentials (blur a token even
+  when it is throwaway). `internal/whatsnew` tests check every entry (it loads, and its demo is
+  present, small enough and used).
 - `make whatsnew-shot PAGE=/path OUT=internal/whatsnew/media/<id>.png` captures a screenshot
   demo that way (`TestWhatsNewShot` in `internal/web`): the server on its own test database,
   signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
@@ -7990,8 +8002,9 @@ what's new and Dismiss.
   the page opens on a click, and saves as a PNG, cropped to `SELECTOR` if given, failing over
   1.5 MiB; `SCHEME=dark` shows it in the dark theme (light by default), `TOUCH=1` as a touch phone.
 - `make preflight` fails when the branch changes a page template, style sheet, browser script or
-  image under `internal/web` without a new entry or a `What's-New: none (<why>)` commit trailer,
-  and when a new entry's demo is missing or over 1.5 MiB.
+  image under `internal/web` without a new entry (in either form) or a `What's-New: none (<why>)`
+  commit trailer, when a file in `entries/` is not a good entry, and when a new entry's demo is
+  missing or over 1.5 MiB. It warns when the branch removes an entry, since who had seen it goes too.
 
 ### Settings
 
@@ -8658,9 +8671,10 @@ that ref. The commit hooks never fetch.
   A line that a later commit removes is still published by the push, so the fix is to rewrite the
   commit.
 - **whats-new**: a change to a page template, style sheet, browser script or the manifest under
-  `internal/web/` (not tests, fixtures, type declarations or `dist/`) adds a new entry to
-  `internal/whatsnew/entries.json`. A fix, refactor or internal change says so with a
-  `What's-New: none` line in a commit message.
+  `internal/web/` (not tests, fixtures, type declarations or `dist/`) adds a new entry,
+  `internal/whatsnew/entries/<id>.json` (one added to the older `entries.json` counts too), and
+  every file in that folder is a good entry (What's New, above). A fix, refactor or internal
+  change says so with a `What's-New: none` line in a commit message.
 - **migrations**: each new migration in `internal/db/migrations/` has a well-formed timestamped
   name and sorts after the newest one on `origin/main`, which production has already applied. The
   branch renames or deletes no migration that is on `origin/main` (one main added since the branch

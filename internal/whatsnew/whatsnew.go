@@ -1,16 +1,15 @@
 // Package whatsnew holds Intelligence's release notes: what each user-visible feature is, when it
-// shipped and a demo of it. They are written in entries.json (newest first) with their demos in
-// media/, both built into the binary, and the server syncs them into the whats_new table when it
-// starts, so they read with SQL like all other state. Each account's seen entries are in
-// whats_new_seen, written through POST /api/whats-new/seen.
+// shipped and a demo of it. Each is a file of its own, entries/<id>.json (the older ones are together
+// in entries.json), with its demo in media/, all built into the binary, and the server syncs them
+// into the whats_new table when it starts, so they read with SQL like all other state. Each
+// account's seen entries are in whats_new_seen, written through POST /api/whats-new/seen.
 //
-// Every change that ships a feature people can see adds an entry to entries.json.
+// Every change that ships a feature people can see adds an entries/<id>.json.
 package whatsnew
 
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"fmt"
 	"path"
 	"strings"
@@ -18,19 +17,17 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/whatsnew/notes"
 )
 
-type Entry struct {
-	ID       string `json:"id"`       // a lowercase slug, never changed once released: seen state keys on it
-	Released string `json:"released"` // YYYY-MM-DD
-	Title    string `json:"title"`
-	Summary  string `json:"summary"`            // a few plain sentences: what it is and where to find it
-	Media    string `json:"media,omitempty"`    // a file in media/: a GIF, image or short MP4 demo
-	MediaAlt string `json:"mediaAlt,omitempty"` // what the demo shows, for those who cannot see it
-}
+type Entry = notes.Entry
 
-//go:embed entries.json
-var entriesJSON []byte
+// all: also takes in a file whose name starts with a dot or underscore, so a misnamed note is
+// refused, not left out unseen.
+//
+//go:embed entries.json all:entries
+var entriesFS embed.FS
 
 // Media holds each entry's demo, under media/.
 //
@@ -39,15 +36,8 @@ var Media embed.FS
 
 const MediaURL = "/whats-new/media/"
 
-func Entries() ([]Entry, error) {
-	var es []Entry
-	dec := json.NewDecoder(strings.NewReader(string(entriesJSON)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&es); err != nil {
-		return nil, fmt.Errorf("entries.json: %w", err)
-	}
-	return es, nil
-}
+// Entries is every release note this build ships, in the order they are listed (notes.Load).
+func Entries() ([]Entry, error) { return notes.Load(entriesFS) }
 
 // MediaType is the content type of a demo file, or "" for a kind a page cannot show.
 func MediaType(name string) string {

@@ -4,72 +4,47 @@ import (
 	"context"
 	"io/fs"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
-	"time"
+	"testing/fstest"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/whatsnew/notes"
 )
 
-// Every release that ships something people can see adds an entry to entries.json: this keeps the
-// file one a page can show.
+// Every release that ships something people can see adds a note in entries/ (an older one is in
+// entries.json): notes.Load refuses a bad one, and this keeps each one's demo a page can show.
 func TestEntriesAreValid(t *testing.T) {
 	t.Parallel()
 	entries, err := Entries()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) == 0 {
-		t.Fatal("no entries")
-	}
-	slug := regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	seen := map[string]bool{}
-	var last time.Time
-	for i, e := range entries {
-		if !slug.MatchString(e.ID) {
-			t.Errorf("entry %d: id %q is not a lowercase slug", i, e.ID)
+	hasWhatsNew := false
+	for _, e := range entries {
+		hasWhatsNew = hasWhatsNew || e.ID == "whats-new"
+		file := notes.Dir + "/" + e.ID + ".json"
+		if _, err := fs.Stat(entriesFS, file); err != nil {
+			file = notes.ListFile
 		}
-		if seen[e.ID] {
-			t.Errorf("entry %d: id %q repeats", i, e.ID)
-		}
-		seen[e.ID] = true
-		if strings.TrimSpace(e.Title) == "" || strings.TrimSpace(e.Summary) == "" {
-			t.Errorf("entry %s: needs a title and a summary", e.ID)
-		}
-		if len(e.Summary) > 600 {
-			t.Errorf("entry %s: summary is %d bytes; keep it short (600 at most)", e.ID, len(e.Summary))
-		}
-		d, err := time.Parse(time.DateOnly, e.Released)
-		if err != nil {
-			t.Errorf("entry %s: released %q is not YYYY-MM-DD", e.ID, e.Released)
-			continue
-		}
-		if i > 0 && d.After(last) {
-			t.Errorf("entry %s: entries go newest first, but it is newer than the one before it", e.ID)
-		}
-		last = d
 		// every entry shows the feature: a GIF of it in use, or a screenshot of where it shows
 		if e.Media == "" {
-			t.Errorf("entry %s: has no demo: add a GIF (or a screenshot) to media/ and name it in media", e.ID)
+			t.Errorf("%s: entry %s has no demo: add a GIF (or a screenshot) to media/ and name it in media", file, e.ID)
 			continue
 		}
 		info, err := fs.Stat(Media, "media/"+e.Media)
 		if err != nil {
-			t.Errorf("entry %s: media %q is not in media/: %v", e.ID, e.Media, err)
+			t.Errorf("%s: entry %s: media %q is not in media/: %v", file, e.ID, e.Media, err)
 		} else if info.Size() > maxMedia {
-			t.Errorf("entry %s: media %q is %d bytes; keep a demo under %d (fewer frames, smaller, fewer colours)", e.ID, e.Media, info.Size(), maxMedia)
+			t.Errorf("%s: entry %s: media %q is %d bytes; keep a demo under %d (fewer frames, smaller, fewer colours)", file, e.ID, e.Media, info.Size(), maxMedia)
 		}
 		if MediaType(e.Media) == "" {
-			t.Errorf("entry %s: media %q is not a .gif, .png, .jpg, .webp or .mp4", e.ID, e.Media)
-		}
-		if strings.TrimSpace(e.MediaAlt) == "" {
-			t.Errorf("entry %s: media needs alt text", e.ID)
+			t.Errorf("%s: entry %s: media %q is not a .gif, .png, .jpg, .webp or .mp4", file, e.ID, e.Media)
 		}
 	}
-	if !seen["whats-new"] {
+	if !hasWhatsNew {
 		t.Error("the What's New feature itself has no entry")
 	}
 }
@@ -128,6 +103,63 @@ func TestSync(t *testing.T) {
 	}
 	if err := Sync(ctx, d.Owner, []Entry{{ID: "x", Released: "nope", Title: "X", Summary: "x"}}); err == nil {
 		t.Fatal("a bad date synced")
+	}
+}
+
+// Notes with a file each join those in entries.json without losing who had seen what: the older ones
+// keep their rows, and so their whats_new_seen rows, which Sync deletes only with a note that is gone.
+func TestSyncKeepsWhatWasSeen(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := context.Background()
+	note := func(id, released string) string {
+		return `{"id":"` + id + `","released":"` + released + `","title":"T","summary":"S"}`
+	}
+	files := fstest.MapFS{"entries.json": {Data: []byte("[" + note("b", "2026-01-02") + "," + note("a", "2026-01-02") + "," + note("c", "2026-01-01") + "]")}}
+	sync := func() {
+		t.Helper()
+		entries, err := notes.Load(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Sync(ctx, d.Owner, entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(query string) string {
+		t.Helper()
+		var s string
+		if err := d.Owner.QueryRow(ctx, query).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const (
+		order = "SELECT string_agg(id, ' ' ORDER BY released_on DESC, position) FROM whats_new"
+		seen  = "SELECT string_agg(s::text, ' ' ORDER BY account_id, entry_id) FROM whats_new_seen s"
+	)
+	sync()
+	if got := list(order); got != "b a c" {
+		t.Fatalf("before: %q", got)
+	}
+	if _, err := d.Owner.Exec(ctx, "INSERT INTO accounts (username, password_hash, role_name) VALUES ('ann', 'x', 'ann_role'), ('dan', 'x', 'dan_role')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, "INSERT INTO whats_new_seen (account_id, entry_id) SELECT a.id, w.id FROM accounts a, whats_new w"); err != nil {
+		t.Fatal(err)
+	}
+	before := list(seen)
+	if n := list("SELECT count(*)::text FROM whats_new_seen"); n != "6" {
+		t.Fatalf("%s seen rows, want 6: three notes for each of two accounts", n)
+	}
+	files["entries/new.json"] = &fstest.MapFile{Data: []byte(note("new", "2026-01-02"))}
+	files["entries/late.json"] = &fstest.MapFile{Data: []byte(note("late", "2025-12-31"))}
+	sync()
+	if got := list(order); got != "new b a c late" {
+		t.Errorf("after: %q", got)
+	}
+	if after := list(seen); after != before {
+		t.Errorf("seen rows changed:\n before %s\n after  %s", before, after)
 	}
 }
 

@@ -266,8 +266,8 @@ func TestWhatsNewFlagsVisibleChangeWithoutEntry(t *testing.T) {
 	r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
 	r.commit("add a button")
 	p := wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/web/index.html", "no new What's New entry")
-	if !strings.Contains(p.Fix, "entries.json") || !strings.Contains(p.Fix, "What's-New: none") {
-		t.Errorf("fix %q should name entries.json and the opt-out trailer", p.Fix)
+	if !strings.Contains(p.Fix, "internal/whatsnew/entries/<id>.json") || !strings.Contains(p.Fix, "What's-New: none") {
+		t.Errorf("fix %q should ask for a file of its own and name the opt-out trailer", p.Fix)
 	}
 }
 
@@ -344,6 +344,143 @@ func TestWhatsNewFlagsNewEntryWithoutItsDemo(t *testing.T) {
 		r.commit("add a button")
 		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "over 1.5 MiB")
 	})
+}
+
+// noteJSON is a valid release note for id, whose demo is <id>.png.
+func noteJSON(id string) string {
+	return `{"id":"` + id + `","released":"2026-01-02","title":"Title","summary":"Summary.","media":"` + id + `.png","mediaAlt":"Alt"}` + "\n"
+}
+
+// A release note in a file of its own counts as one in entries.json does.
+func TestWhatsNewTakesANoteInItsOwnFile(t *testing.T) {
+	button := func(r *repo) { r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n") }
+	t.Run("new note", func(t *testing.T) {
+		r := newRepo(t)
+		button(r)
+		r.write("internal/whatsnew/entries/README.md", "# Notes\n")
+		r.write("internal/whatsnew/entries/new-button.json", noteJSON("new-button"))
+		r.write("internal/whatsnew/media/new-button.png", "x")
+		r.commit("add a button")
+		res := run(t, r.opts())
+		wantOK(t, res, CheckWhatsNew)
+		if c := check(t, res, CheckWhatsNew); c.Note != "adds entry new-button" {
+			t.Errorf("note %q", c.Note)
+		}
+	})
+	t.Run("one in each form", func(t *testing.T) {
+		r := newRepo(t)
+		button(r)
+		r.write("internal/whatsnew/entries.json", `[{"id":"old-way","media":"old-way.png"},{"id":"first"}]`+"\n")
+		r.write("internal/whatsnew/media/old-way.png", "x")
+		r.write("internal/whatsnew/entries/new-way.json", noteJSON("new-way"))
+		r.write("internal/whatsnew/media/new-way.png", "x")
+		r.commit("add two features")
+		res := run(t, r.opts())
+		wantOK(t, res, CheckWhatsNew)
+		if c := check(t, res, CheckWhatsNew); c.Note != "adds entry old-way, new-way" {
+			t.Errorf("note %q", c.Note)
+		}
+	})
+	t.Run("a released note, edited or moved to a file of its own, is not a new one", func(t *testing.T) {
+		r := newRepo(t)
+		r.git("checkout", "-q", "main")
+		r.write("internal/whatsnew/entries/landed.json", noteJSON("landed"))
+		r.write("internal/whatsnew/media/landed.png", "x")
+		r.commit("a landed note")
+		r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+		r.git("checkout", "-q", "-B", "feature")
+		button(r)
+		r.write("internal/whatsnew/entries/landed.json", strings.Replace(noteJSON("landed"), "Title", "Better title", 1))
+		r.write("internal/whatsnew/entries.json", "[]\n")
+		r.write("internal/whatsnew/entries/first.json", noteJSON("first"))
+		r.write("internal/whatsnew/media/first.png", "x")
+		r.commit("edit one note and move another")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/web/index.html", "no new What's New entry")
+	})
+}
+
+// A bad note in a file of its own is named, with what is wrong, before the suite finds it.
+func TestWhatsNewFlagsABadNoteFile(t *testing.T) {
+	const file = "internal/whatsnew/entries/new-button.json"
+	good := noteJSON("new-button")
+	for _, tc := range []struct{ name, file, body, reason string }{
+		{"broken JSON", file, `{"id":`, "not a release note"},
+		{"unknown field", file, strings.Replace(good, `"title"`, `"extra":1,"title"`, 1), `"extra"`},
+		{"bad date", file, strings.Replace(good, "2026-01-02", "2026-02-30", 1), "YYYY-MM-DD"},
+		{"name is not the id", "internal/whatsnew/entries/other.json", good, "want new-button.json"},
+		{"id also in entries.json", "internal/whatsnew/entries/first.json", noteJSON("first"), "also in entries.json"},
+		{"stray file", "internal/whatsnew/entries/new-button.txt", good, "belong in"},
+		{"no media named", file, strings.Replace(good, `"new-button.png"`, `""`, 1), "no demo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRepo(t)
+			r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
+			r.write(tc.file, tc.body)
+			r.write("internal/whatsnew/media/new-button.png", "x")
+			r.write("internal/whatsnew/media/first.png", "x")
+			r.commit("add a button")
+			res := run(t, r.opts())
+			wantProblem(t, res, CheckWhatsNew, tc.file, tc.reason)
+			if n := len(check(t, res, CheckWhatsNew).Problems); n != 1 {
+				t.Errorf("%d problems for one bad file: %+v", n, check(t, res, CheckWhatsNew).Problems)
+			}
+		})
+	}
+	t.Run("id in two files", func(t *testing.T) {
+		r := newRepo(t)
+		r.write(file, good)
+		r.write("internal/whatsnew/entries/other.json", good)
+		r.write("internal/whatsnew/media/new-button.png", "x")
+		r.commit("add a button")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/whatsnew/entries/other.json", "also in entries/new-button.json")
+	})
+	t.Run("demo missing", func(t *testing.T) {
+		r := newRepo(t)
+		r.write(file, good)
+		r.commit("add a button")
+		p := wantProblem(t, run(t, r.opts()), CheckWhatsNew, file, "not in internal/whatsnew/media")
+		if !strings.Contains(p.Fix, "make whatsnew-shot") {
+			t.Errorf("fix %q should name make whatsnew-shot", p.Fix)
+		}
+	})
+	t.Run("demo too large", func(t *testing.T) {
+		r := newRepo(t)
+		r.write(file, good)
+		r.write("internal/whatsnew/media/new-button.png", strings.Repeat("x", 1536<<10+1))
+		r.commit("add a button")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, file, "over 1.5 MiB")
+	})
+	t.Run("a landed note's edit names a missing demo", func(t *testing.T) {
+		r := newRepo(t)
+		r.git("checkout", "-q", "main")
+		r.write(file, good)
+		r.write("internal/whatsnew/media/new-button.png", "x")
+		r.commit("a landed note")
+		r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+		r.git("checkout", "-q", "-B", "feature")
+		r.write(file, strings.Replace(good, "new-button.png", "better.png", 1))
+		r.commit("a better demo")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, file, "better.png is not in")
+	})
+}
+
+// A note that is gone takes who had seen it along at the next deploy: that is allowed (a feature is
+// taken out), but said, whichever form the note had.
+func TestWhatsNewWarnsOfARemovedNote(t *testing.T) {
+	r := newRepo(t)
+	r.git("checkout", "-q", "main")
+	r.write("internal/whatsnew/entries/landed.json", noteJSON("landed"))
+	r.write("internal/whatsnew/media/landed.png", "x")
+	r.commit("a landed note")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	r.git("checkout", "-q", "-B", "feature")
+	r.git("rm", "-q", "internal/whatsnew/entries/landed.json")
+	r.write("internal/whatsnew/entries.json", "[]\n")
+	r.commit("take two features out")
+	c := check(t, run(t, r.opts()), CheckWhatsNew)
+	if c.Status != Warn || !strings.Contains(c.Note, "first, landed") || !strings.Contains(c.Note, "who had seen") {
+		t.Errorf("got %s %q, want a warning that names both notes", c.Status, c.Note)
+	}
 }
 
 func TestMigrationsFlagsOneOrderedBeforeMain(t *testing.T) {

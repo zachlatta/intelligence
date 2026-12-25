@@ -72,9 +72,11 @@ All app state is readable with a read-only SQL query (`/api/sql`). So:
 
 ## What's New
 
-Every change that ships a feature people can see in Intelligence adds an entry to
-`internal/whatsnew/entries.json` in the same change (newest first): a new page, tab, button,
-workflow ability, integration or visible behaviour. Fixes, refactors and internal changes do not.
+Every change that ships a feature people can see in Intelligence adds an entry in the same change,
+as a file of its own, `internal/whatsnew/entries/<id>.json`: a new page, tab, button, workflow
+ability, integration or visible behaviour. Fixes, refactors and internal changes do not.
+`internal/whatsnew/entries.json` holds the older entries: add nothing new there (a branch that
+already did still works) and never remove, move or rename an entry in it.
 Give it a short plain summary of what the feature is and where to find it, and a demo in
 `internal/whatsnew/media/`: every entry has one (the tests fail without it). Make it a GIF of the
 feature in use, or a screenshot of where it shows if nothing moves, captured from a local instance
@@ -82,9 +84,10 @@ with throwaway data, under 1.5 MiB. Never change a released entry's `id`. README
 section has the format.
 
 - `make preflight` checks it: when the branch changes a page template, style sheet, browser
-  script or image under `internal/web` and adds no entry, it fails, and a new entry without its
-  demo (or one over 1.5 MiB) fails too. For a fix, refactor or internal change, add a
-  `What's-New: none (<why>)` line to a commit message: that is all it needs.
+  script or image under `internal/web` and adds no entry, it fails, and a malformed entry file or a
+  new entry without its demo (or one over 1.5 MiB) fails too. For a fix, refactor
+  or internal change, add a `What's-New: none (<why>)` line to a commit message: that is all it
+  needs.
 - Capture a real screenshot, never a mock-up, with
   `make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png`. It starts a local
   instance on a throwaway database (signed in, `host-1` reporting a few agents), loads the page in
