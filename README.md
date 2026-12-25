@@ -8868,7 +8868,11 @@ origin (another site's request is refused with 403), and those with a body must 
   "truncated"}`, or 400 with `{"error"}`. At most 10000 rows; 5 seconds per query. It takes a
   signed-in session or a host's key (`Authorization: Bearer`, as `intelligence sql` sends it),
   which reads as the key's account through the same role; a request with a key is never read as a
-  session, and a bad key is 401.
+  session, and a bad key is 401. A session reads only from this site's own pages: a request a browser
+  marks as another origin's (`Sec-Fetch-Site`, or `Origin` without it) or as a navigation
+  (`Sec-Fetch-Mode: navigate`, an address opened as a page) is 403 and runs nothing. A client that
+  sends no such header reads as before, and a key or an SQL token reads whatever they say. No answer
+  is kept by a browser (`Cache-Control: no-store`).
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
 - `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new

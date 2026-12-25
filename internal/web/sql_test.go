@@ -152,3 +152,70 @@ func TestSQLWalksHostsWorkspacesAndAgents(t *testing.T) {
 		t.Fatalf("status %d rows %+v error %q", code, r.Rows, r.Error)
 	}
 }
+
+// A session reads SQL only for this site's own pages: not for another origin's request, nor for one
+// that opens as a page. A request with no fetch headers (no browser sent it) and any bearer still read.
+func TestSQLSessionReadsAreThisSitesOwnFetches(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ts := h.(*testServer)
+	key := joinHost(t, ts.store, ts.acct, "host-2")
+	token, err := ts.store.CreateSQLReadToken(t.Context(), ts.acct, "reader", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same wrapper as the routes, over a handler that counts the queries it is let run.
+	ran := 0
+	counted := ts.srv.readSQL(func(viewer) http.HandlerFunc {
+		return func(http.ResponseWriter, *http.Request) { ran++ }
+	})
+	for name, c := range map[string]struct {
+		headers map[string]string
+		session int // the answer to a session; a bearer always reads
+	}{
+		"cross-site":                 {map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"}, http.StatusForbidden},
+		"same-site":                  {map[string]string{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "cors"}, http.StatusForbidden},
+		"another origin":             {map[string]string{"Origin": "https://other.example.com"}, http.StatusForbidden},
+		"cross-site navigation":      {map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}, http.StatusForbidden},
+		"same-origin navigation":     {map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"}, http.StatusForbidden},
+		"typed address":              {map[string]string{"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"}, http.StatusForbidden},
+		"navigation, no site header": {map[string]string{"Sec-Fetch-Mode": "navigate"}, http.StatusForbidden},
+		"same-origin fetch":          {map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"}, http.StatusOK},
+		"no fetch headers":           {nil, http.StatusOK},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			path, body := "/api/sql?q="+url.QueryEscape("SELECT 1 + 1 AS two"), ""
+			if method == http.MethodPost {
+				path, body = "/api/sql", q("SELECT 1 + 1 AS two")
+			}
+			for who, bearer := range map[string]string{"session": "", "SQL token": token.Token, "host key": key} {
+				want, headers := http.StatusOK, map[string]string{}
+				for k, v := range c.headers {
+					headers[k] = v
+				}
+				if bearer == "" {
+					want = c.session
+				} else {
+					headers["Authorization"] = "Bearer " + bearer
+				}
+				rec := call(t, h, method, path, body, headers)
+				if rec.Code != want || strings.Contains(rec.Body.String(), "[[2]]") != (want == http.StatusOK) {
+					t.Errorf("%s, %s, %s: %d %s, want %d", name, method, who, rec.Code, rec.Body, want)
+				}
+				if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+					t.Errorf("%s, %s, %s: Cache-Control = %q, want no-store", name, method, who, cc)
+				}
+			}
+			before := ran
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			for k, v := range c.headers {
+				req.Header.Set(k, v)
+			}
+			signedIn(h, req)
+			counted(httptest.NewRecorder(), req)
+			if got := ran - before; got != map[bool]int{true: 1}[c.session == http.StatusOK] {
+				t.Errorf("%s, %s: a session's request ran %d queries", name, method, got)
+			}
+		}
+	}
+}

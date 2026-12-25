@@ -158,12 +158,18 @@ func (a *app) read(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 
 // readSQL is readOrHost, also accepting a narrow read-only SQL token (isql_) on /api/sql only.
 // The token runs queries through the account's own read-only Postgres role (RLS enforced, writes
-// refused) and is never accepted by any other route.
+// refused) and is never accepted by any other route. A session reads only for this site's own pages
+// (sameOrigin), and never as a navigation: an answer is data for a script, not a page to open.
 func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	session := a.read(h)
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		tok, ok := bearerOf(r)
 		if !ok {
+			if !sameOrigin(r) || strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate") {
+				sqlError(w, http.StatusForbidden, "a signed-in session reads SQL only from this site's own pages")
+				return
+			}
 			session(w, r)
 			return
 		}
