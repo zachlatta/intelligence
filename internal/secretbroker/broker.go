@@ -405,7 +405,7 @@ func (b *Broker) runApproval(ctx context.Context, q querier, account int64, o Ow
 
 // root is a live run credential, as the broker reads it (it cannot change one).
 type root struct {
-	ID            string
+	ID            string // "": a Paseo bot turn, which has a gateway token and no run credential
 	AccountID     int64
 	Owner         Owner
 	Host          string
@@ -567,26 +567,41 @@ func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host
 	return rt, routes, err
 }
 
-// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's gateway token: for PDW only.
+// key names what one PDW child belongs to: a run credential, or a Paseo bot turn.
+func (r root) key() string {
+	if r.ID == "" {
+		return "turn:" + r.Owner.BotTurnID
+	}
+	return r.ID
+}
+
+// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's gateway token: for PDW only. A
+// Paseo bot turn's token has no run credential behind it: its root is the turn itself, for as long
+// as the token lasts.
 func (b *Broker) gatewayAnyRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
 	var (
 		rootID    *string
+		turnID    *string
+		account   int64
 		tokenHost string
 		routes    []string
 		expires   *time.Time
 		revoked   bool
 	)
-	err := q.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
+	err := q.QueryRow(ctx, `SELECT run_credential_id::text, bot_turn_id::text, account_id, host, routes, expires_at, revoked_at IS NOT NULL
 		FROM derived_credentials WHERE token_hash = $1 AND kind = 'gateway'`, hash).
-		Scan(&rootID, &tokenHost, &routes, &expires, &revoked)
+		Scan(&rootID, &turnID, &account, &tokenHost, &routes, &expires, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return root{}, nil, ErrUnauthorized
 	}
 	if err != nil {
 		return root{}, nil, err
 	}
-	if rootID == nil || revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
+	if rootID == nil && (turnID == nil || expires == nil) || revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
 		return root{}, nil, ErrUnauthorized
+	}
+	if rootID == nil {
+		return root{AccountID: account, Owner: Owner{BotTurnID: *turnID}, Host: host, HardExpiresAt: *expires}, routes, nil
 	}
 	rt, err := b.liveAnyRootIn(ctx, q, `id = $1::uuid`, *rootID)
 	if err != nil {

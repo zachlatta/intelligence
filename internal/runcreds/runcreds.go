@@ -52,6 +52,8 @@ var (
 	ErrWrongRun        = errors.New("run credential belongs to another run")
 	ErrNotFound        = errors.New("no such run for this account")
 	ErrNotPlaced       = errors.New("the run is not placed on this host")
+	ErrAgentUnknown    = errors.New("the bot turn's agent is not known yet")
+	ErrWrongAgent      = errors.New("the bot turn is another agent's")
 	ErrEnded           = errors.New("the run has ended")
 	ErrNotContainer    = errors.New("the run does not run in a container")
 	ErrStaleGeneration = errors.New("a newer container generation holds this run's credential")
@@ -148,6 +150,8 @@ type GatewaySpec struct {
 	BudgetUSD *float64
 	CapTokens int64
 	TTL       time.Duration
+	// AgentID is, for a Paseo bot turn's token with the pdw route, the agent the host saw asking.
+	AgentID string
 }
 
 // Gateway is a gateway token's record, never its token.
@@ -477,7 +481,7 @@ func (s *Store) Sweep(ctx context.Context) (int64, error) {
 	n := tag.RowsAffected()
 	// Host-scoped gateway tokens have no root to cascade from: they end at their own expiry.
 	if _, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $1, revoke_result = 'already_expired'
-		WHERE run_credential_id IS NULL AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
+		WHERE run_credential_id IS NULL AND kind = 'gateway' AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
 		return n, err
 	}
 	return n, nil
@@ -587,6 +591,10 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 // finished turns, never one of a turn running beside it; failed and canceled turns revoke
 // immediately, while succeeded turns stay live until another turn mints a token or TTL expires so
 // post-done LLM calls succeed and stay attributed.
+//
+// A token with the pdw route stands for the bot itself in PDW (secretbroker, bot:<slug>), so it is
+// PDW's alone and goes only to the turn's own agent: spec.AgentID, the agent the host saw asking,
+// must be the one the turn was given to.
 func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, turnID string, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -598,9 +606,9 @@ func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, t
 	if !isUUID(turnID) {
 		return Secret{}, Gateway{}, ErrNotFound
 	}
-	var botID, turnHost, status, runtime string
-	err = s.DB.QueryRow(ctx, `SELECT bot_id::text, host, status, runtime FROM bot_turns WHERE id = $1::uuid AND account_id = $2`,
-		turnID, accountID).Scan(&botID, &turnHost, &status, &runtime)
+	var botID, turnHost, status, runtime, agent string
+	err = s.DB.QueryRow(ctx, `SELECT bot_id::text, host, status, runtime, agent_id FROM bot_turns WHERE id = $1::uuid AND account_id = $2`,
+		turnID, accountID).Scan(&botID, &turnHost, &status, &runtime, &agent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Secret{}, Gateway{}, ErrNotFound
 	}
@@ -616,6 +624,17 @@ func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, t
 	if status == "succeeded" || status == "failed" || status == "canceled" {
 		return Secret{}, Gateway{}, ErrEnded
 	}
+	if slices.Contains(spec.Routes, "pdw") {
+		// PDW takes what this token does as the bot's own act: only the turn's agent gets one.
+		switch {
+		case spec.AgentID == "" || len(spec.Providers) > 0 || len(spec.Routes) != 1:
+			return Secret{}, Gateway{}, ErrBadRequest
+		case agent == "":
+			return Secret{}, Gateway{}, ErrAgentUnknown
+		case agent != spec.AgentID:
+			return Secret{}, Gateway{}, ErrWrongAgent
+		}
+	}
 	ttl := spec.TTL
 	if ttl == 0 || ttl > DefaultHostTTL {
 		ttl = DefaultHostTTL
@@ -625,7 +644,7 @@ func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, t
 	if _, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
 		WHERE bot_turn_id IN (SELECT id FROM bot_turns WHERE bot_id = $1::uuid AND id <> $2::uuid
 		    AND status NOT IN ('starting', 'running'))
-		  AND revoked_at IS NULL`, botID, turnID, now); err != nil {
+		  AND kind = 'gateway' AND revoked_at IS NULL`, botID, turnID, now); err != nil {
 		return Secret{}, Gateway{}, err
 	}
 	g := Gateway{AccountID: accountID, Host: host, Providers: spec.Providers, Routes: spec.Routes,

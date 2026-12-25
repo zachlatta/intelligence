@@ -177,3 +177,37 @@ func TestBotTurnGatewayTokensOfTurnsRunningAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// A Paseo turn's PDW token goes only to the turn's own agent, is PDW's alone, and waits until the
+// host has said which agent that is.
+func TestBotTurnPDWGatewayTokenIsTheTurnsAgents(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	_, turn := botTurn(t, f.d, 1, "alpha-bot", "host-a", "running", "paseo")
+	mint := func(spec GatewaySpec) error {
+		_, _, err := f.s.MintBotTurnGateway(ctx, 1, "host-a", turn, spec)
+		return err
+	}
+	pdw := []string{"pdw"}
+	if err := mint(GatewaySpec{Routes: pdw, AgentID: "agent-a"}); !errors.Is(err, ErrAgentUnknown) {
+		t.Errorf("before the turn's agent is known: %v", err)
+	}
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET agent_id = 'agent-a' WHERE id = $1`, turn); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		spec GatewaySpec
+		want error
+	}{
+		"the turn's agent":    {GatewaySpec{Routes: pdw, AgentID: "agent-a"}, nil},
+		"another agent":       {GatewaySpec{Routes: pdw, AgentID: "agent-b"}, ErrWrongAgent},
+		"no agent":            {GatewaySpec{Routes: pdw}, ErrBadRequest},
+		"with a provider":     {GatewaySpec{Routes: pdw, Providers: []string{"claude"}, AgentID: "agent-a"}, ErrBadRequest},
+		"with another route":  {GatewaySpec{Routes: []string{"pdw", "secrets"}, AgentID: "agent-a"}, ErrBadRequest},
+		"a model token as is": {GatewaySpec{Providers: []string{"claude"}}, nil},
+	} {
+		if err := mint(c.spec); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", name, err, c.want)
+		}
+	}
+}

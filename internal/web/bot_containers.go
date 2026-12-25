@@ -27,16 +27,23 @@ func (a *app) botContainerRoutes(mux *http.ServeMux) {
 }
 
 // mintBotTurnGatewayToken is POST /api/v2/bot-turns/{id}/gateway-tokens {"providers", "routes",
-// "budget_usd", "cap_tokens", "ttl_seconds"} -> an igt_ bound to a live Paseo bot turn placed on
+// "budget_usd", "cap_tokens", "ttl_seconds", "agent_id"} -> an igt_ bound to a live Paseo bot turn placed on
 // the calling host, so its gateway requests record bot_id, bot_turn_id and routine_id through the
-// same verified token path as container turns.
+// same verified token path as container turns. One with the route pdw is only that, and only for
+// agent_id, the agent the host saw asking, when the turn is that agent's: 403 for another's, 425
+// while the host has not yet reported the turn's agent.
 func (a *app) mintBotTurnGatewayToken(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var in gatewaySpecJSON
+		var in struct {
+			gatewaySpecJSON
+			AgentID string `json:"agent_id"`
+		}
 		if !decodeJSON(w, r, &in) {
 			return
 		}
-		sec, g, err := a.runCreds.MintBotTurnGateway(r.Context(), acct.ID, host, r.PathValue("id"), in.spec())
+		spec := in.spec()
+		spec.AgentID = in.AgentID
+		sec, g, err := a.runCreds.MintBotTurnGateway(r.Context(), acct.ID, host, r.PathValue("id"), spec)
 		if err != nil {
 			runCredentialError(w, err)
 			return

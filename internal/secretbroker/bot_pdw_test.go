@@ -83,14 +83,14 @@ func TestBotTurnPDWGrantsFullWriteAccess(t *testing.T) {
 			t.Fatalf("%s %s allowed: %v", bad[0], bad[1], err)
 		}
 	}
-	// Today's PDW refuses the bot:<id> spelling (400): the child is a plain agent token, its
-	// proposals reviewed, named and labelled for the bot's turn.
+	// The issuer may not assert this bot (403): the child is a plain agent token, its proposals
+	// reviewed, still named and labelled for the bot's turn.
 	if f.pdw.mintCount() != 1 {
 		t.Fatalf("%d mints", f.pdw.mintCount())
 	}
 	m := f.pdw.lastMint()
-	if m.ParentPrincipal != "" || m.Name != "intelligence-run-bot-"+f.turn+"-0" || m.Labels["run_id"] != "bot-"+f.turn ||
-		m.Labels["workflow_id"] != "bot-"+f.bot || m.Labels["host"] != "host-a" {
+	if m.ParentPrincipal != "" || m.Name != "intelligence-bot-"+f.turn || m.Labels["turn_id"] != f.turn ||
+		m.Labels["bot_id"] != "helper" || m.Labels["host"] != "host-a" {
 		t.Fatalf("mint %+v", m)
 	}
 	// A bot turn's credential reaches nothing but PDW: no catalog secret.
@@ -99,24 +99,24 @@ func TestBotTurnPDWGrantsFullWriteAccess(t *testing.T) {
 	}
 }
 
-// A PDW that knows bot principals gets bot:<id>, so a mutation policy grant can name the bot.
+// PDW gets the principal bot:<slug>, so a mutation policy grant or approval token can name the bot.
 func TestBotTurnPDWAssertsTheBotPrincipal(t *testing.T) {
 	t.Parallel()
 	f := setupBotTurn(t)
-	f.pdw.set(func(p *fakePDW) { p.botPrincipals, p.allowed = true, append(p.allowed, "bot:"+f.bot) })
+	f.pdw.set(func(p *fakePDW) { p.allowed = append(p.allowed, "bot:helper") })
 	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "propose_mutation")); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.pdw.lastMint(); m.ParentPrincipal != "bot:"+f.bot {
+	if m := f.pdw.lastMint(); m.ParentPrincipal != "bot:helper" {
 		t.Fatalf("principal %q", m.ParentPrincipal)
 	}
 	// Another bot the issuer may not assert gets a plain child (403, then no principal).
-	other, turn := f.botTurn(t, "other")
+	_, turn := f.botTurn(t, "other")
 	_, gw := f.botGateway(t, turn, "ib-2-g0")
 	if _, err := f.b.PDWToken(ctx, toolCall(gw, "sql")); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.pdw.lastMint(); m.ParentPrincipal != "" || m.Labels["workflow_id"] != "bot-"+other {
+	if m := f.pdw.lastMint(); m.ParentPrincipal != "" || m.Labels["bot_id"] != "other" {
 		t.Fatalf("other bot's mint %+v", m)
 	}
 }
@@ -143,5 +143,125 @@ func TestBotTurnPDWRefusesEndedTurnAndArchivedBot(t *testing.T) {
 	}
 	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "sql")); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("after the turn: %v", err)
+	}
+}
+
+// A PDW from before bot children refuses their shape (400): the turn gets a plain run-shaped child.
+func TestBotTurnPDWBeforeBotChildren(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	f.pdw.set(func(p *fakePDW) { p.beforeBots, p.allowed = true, append(p.allowed, "bot:helper") })
+	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "sql")); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.pdw.lastMint(); m.ParentPrincipal != "" || m.Name != "intelligence-run-bot-"+f.turn || m.Labels["workflow_id"] != "bot-helper" {
+		t.Fatalf("mint %+v", m)
+	}
+}
+
+// paseoTurn is a running turn of a new Paseo bot on host-a, given to agent, and its PDW-only gateway token.
+func (f botTurnFixture) paseoTurn(t *testing.T, slug, agent string) (turn, gw string) {
+	t.Helper()
+	bot, turn := f.botTurn(t, slug)
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bots SET runtime = 'paseo' WHERE id = $1`, bot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET runtime = 'paseo', agent_id = $2 WHERE id = $1`, turn, agent); err != nil {
+		t.Fatal(err)
+	}
+	sec, _, err := f.creds.MintBotTurnGateway(ctx, 1, "host-a", turn, runcreds.GatewaySpec{Routes: []string{"pdw"}, AgentID: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return turn, sec.Reveal()
+}
+
+// Two Paseo bots on one host each get a PDW child of their own, asserting their own principal, and
+// a token of one never yields the other's.
+func TestPaseoBotTurnsHavePrincipalsOfTheirOwn(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	f.pdw.set(func(p *fakePDW) { p.allowed = append(p.allowed, "bot:alpha-bot", "bot:beta-bot") })
+	alphaTurn, alpha := f.paseoTurn(t, "alpha-bot", "agent-a")
+	betaTurn, beta := f.paseoTurn(t, "beta-bot", "agent-b")
+	seen := map[string]string{}
+	for _, c := range []struct{ gw, slug, turn string }{{alpha, "alpha-bot", alphaTurn}, {beta, "beta-bot", betaTurn}, {alpha, "alpha-bot", alphaTurn}} {
+		tok, err := f.b.PDWToken(ctx, toolCall(c.gw, "propose_mutation"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok.Access != "write" || tok.ClientName != "intelligence-bot-"+c.turn {
+			t.Fatalf("%s: %+v", c.slug, tok)
+		}
+		f.pdw.set(func(p *fakePDW) { seen[c.slug] = p.children[tok.TokenID].principal })
+	}
+	if seen["alpha-bot"] != "bot:alpha-bot" || seen["beta-bot"] != "bot:beta-bot" || f.pdw.mintCount() != 2 {
+		t.Fatalf("principals %v from %d mints", seen, f.pdw.mintCount())
+	}
+	if _, err := f.b.PDWToken(ctx, PDWRequest{GatewayToken: alpha, Host: "host-b", Method: http.MethodPost, Path: "/api/tools/sql"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("from another host: %v", err)
+	}
+	var denied *DeniedError
+	if _, err := f.b.Proxy(ctx, ProxyRequest{GatewayToken: alpha, Host: "host-a", Name: "api"}); !errors.As(err, &denied) {
+		t.Fatalf("a catalog secret: %v", err)
+	}
+}
+
+// A Paseo turn's child is revoked in PDW as soon as the turn ends, however it ends: PDW lets an
+// issuer have few live children, and a host runs many turns a day.
+func TestPaseoBotTurnPDWEndsWithTheTurn(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	for i, status := range []string{"succeeded", "failed", "canceled"} {
+		turn, gw := f.paseoTurn(t, "bot-"+status, "agent-"+status)
+		tok, err := f.b.PDWToken(ctx, toolCall(gw, "sql"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := f.b.Sweep(ctx); err != nil || n != 0 {
+			t.Fatalf("sweep while running: %d %v", n, err)
+		}
+		if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = $2, finished_at = now() WHERE id = $1`, turn, status); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := f.b.Sweep(ctx); err != nil || n != 1 || !f.pdw.revoked(tok.TokenID) {
+			t.Fatalf("%s: swept %d, revoked %v, %v", status, n, f.pdw.revoked(tok.TokenID), err)
+		}
+		if _, err := f.b.PDWToken(ctx, toolCall(gw, "sql")); err == nil {
+			t.Fatalf("%s: a token after the end", status)
+		}
+		if got := f.pdw.mintCount(); got != i+1 {
+			t.Fatalf("%s: %d mints", status, got)
+		}
+	}
+}
+
+// A bot may ask for an approval token, take its request back and claim it as itself, so the grant
+// is bound to its principal. A workflow run may not, and a bot reaches nothing beside that.
+func TestBotTurnPDWApprovalTokenRequests(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	for _, c := range []struct {
+		method, path string
+		want         bool
+	}{
+		{"POST", "/api/approval-token-requests", true},
+		{"GET", "/api/approval-token-requests/abcdefghij234567", true},
+		{"POST", "/api/approval-token-requests/abcdefghij234567/claim", true},
+		{"POST", "/api/approval-token-requests/abcdefghij234567/withdraw", true},
+		{"POST", "/api/approval-token-requests/abcdefghij234567/approve", false},
+		{"DELETE", "/api/approval-token-requests/abcdefghij234567", false},
+		{"POST", "/api/approval-token-requests/../auth/tokens", false},
+		{"GET", "/api/mutations/approval-tokens", false},
+		{"POST", "/api/mutations/policies", false},
+	} {
+		_, err := f.b.PDWToken(ctx, PDWRequest{GatewayToken: f.gw, Host: "host-a", Method: c.method, Path: c.path})
+		var denied *DeniedError
+		if c.want && err != nil || !c.want && !errors.As(err, &denied) {
+			t.Errorf("%s %s: %v, want allowed %v", c.method, c.path, err, c.want)
+		}
+	}
+	if err := PDWAllows("write", "POST", "/api/approval-token-requests"); err == nil {
+		t.Error("a workflow run may ask for approval tokens")
 	}
 }
