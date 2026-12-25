@@ -624,12 +624,22 @@ func TestAScheduleMayNotUseABurstDevbox(t *testing.T) {
 	}
 }
 
-// waitForLockWaiters returns once n of the test database's backends wait on a lock.
-func (f *fixture) waitForLockWaiters(n int) {
+// waitForLockWaiters returns once n of the test database's backends wait on a lock. Each of calls has
+// the result of a call that is to wait on one: a call that ends instead fails the test at once, with
+// its error. However slow the machine is, the test's own deadline is the only limit.
+func (f *fixture) waitForLockWaiters(n int, calls ...<-chan error) {
 	f.t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline, limited := f.t.Deadline()
+	deadline = deadline.Add(-10 * time.Second) // to say so before the test binary is stopped
 	for f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) < n {
-		if time.Now().After(deadline) {
+		for i, call := range calls {
+			select {
+			case err := <-call:
+				f.t.Fatalf("call %d of %d ended before %d backends waited on a lock: %v", i+1, len(calls), n, err)
+			default:
+			}
+		}
+		if limited && time.Now().After(deadline) {
 			f.t.Fatalf("fewer than %d backends wait on a lock", n)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -667,7 +677,7 @@ func TestScheduledStartAndQueuePassDoNotDeadlock(t *testing.T) {
 			}
 			passed := make(chan error, 1)
 			go func() { passed <- f.svc.Engine.StartQueued(f.ctx) }()
-			f.waitForLockWaiters(1) // the pass has the queue lock and waits for the run
+			f.waitForLockWaiters(1, passed) // the pass has the queue lock and waits for the run
 			started := make(chan error, 1)
 			if how == "slot" {
 				f.clock.Set(f.clock.Now().Add(time.Hour))
@@ -678,7 +688,7 @@ func TestScheduledStartAndQueuePassDoNotDeadlock(t *testing.T) {
 					started <- err
 				}()
 			}
-			f.waitForLockWaiters(2) // the start has the schedule and waits for the queue lock
+			f.waitForLockWaiters(2, passed, started) // the start has the schedule and waits for the queue lock
 			if err := hold.Rollback(f.ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -735,7 +745,7 @@ func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
 	f.clock.Set(f.clock.Now().Add(time.Hour))
 	ticked := make(chan error, 1)
 	go func() { ticked <- f.svc.Tick(f.ctx) }()
-	f.waitForLockWaiters(1)
+	f.waitForLockWaiters(1, ticked)
 	if err := save.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}
