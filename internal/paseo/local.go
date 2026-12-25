@@ -70,6 +70,22 @@ func LocalEndpoint(home string) (Endpoint, error) {
 	return Endpoint{Addr: net.JoinHostPort(host, port), Token: strings.TrimSpace(string(tok))}, nil
 }
 
+// DaemonPID is the process of the daemon running from home: its supervisor, which the daemon and
+// every agent descend from.
+func DaemonPID(home string) (int, error) {
+	b, err := os.ReadFile(filepath.Join(home, "paseo.pid"))
+	if err != nil {
+		return 0, fmt.Errorf("no running Paseo daemon found (reading paseo.pid): %w", err)
+	}
+	var lock struct {
+		PID int `json:"pid"`
+	}
+	if err := json.Unmarshal(b, &lock); err != nil || lock.PID <= 1 {
+		return 0, errors.New("paseo.pid names no process")
+	}
+	return lock.PID, nil
+}
+
 // workerOwnerEndpoint is the owner socket a Paseo 0.22 worker published in
 // worker-owner-endpoint.json, or "". An in-place upgrade from 0.21 keeps the old supervisor
 // running, and it leaves ownerEndpoint out of paseo.pid; Paseo itself trusts the record only for

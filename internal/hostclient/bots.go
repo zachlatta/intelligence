@@ -523,6 +523,7 @@ func (w *Watcher) botTurnEnv(a BotTurnStartArgs, lane botLane, dir string) map[s
 			env[sandbox.BotRouteEnv] = lane.key()
 		}
 	}
+	maps.Copy(env, w.BotPDW.Env(w.GatewayRelayAddr, lane))
 	return env
 }
 
@@ -562,6 +563,7 @@ func (w *Watcher) startBotTurnSteps(ctx context.Context, cmd Command, a BotTurnS
 	if w.BotGateway != nil {
 		w.BotGateway.SetTurn(lane.key(), a.TurnID)
 	}
+	w.BotPDW.SetTurn(lane, a.TurnID)
 	c := w.waitClient(ctx, cmd)
 	clock.lap(&clock.times.ConnectMs)
 	if c == nil {

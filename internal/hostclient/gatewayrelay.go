@@ -201,43 +201,53 @@ func GatewayAgentEnv(addr, serverURL string, extra []string) (map[string]string,
 // MintBotTurnGatewayToken mints a gateway token bound to a live Paseo bot turn placed on this
 // host (POST /api/v2/bot-turns/{id}/gateway-tokens with the host key).
 func MintBotTurnGatewayToken(client *http.Client, server string, keys *Keys) func(context.Context, string, GatewayTokenSpec) (string, time.Time, error) {
+	mint := botTurnTokenMinter(client, server, keys)
+	return func(ctx context.Context, turnID string, spec GatewayTokenSpec) (string, time.Time, error) {
+		tok, exp, _, err := mint(ctx, turnID, spec)
+		return tok, exp, err
+	}
+}
+
+// botTurnTokenMinter posts spec to a bot turn's gateway-tokens route. status is the server's
+// answer, 0 when there was none.
+func botTurnTokenMinter(client *http.Client, server string, keys *Keys) func(ctx context.Context, turnID string, spec any) (tok string, exp time.Time, status int, err error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
-	return func(ctx context.Context, turnID string, spec GatewayTokenSpec) (string, time.Time, error) {
+	return func(ctx context.Context, turnID string, spec any) (string, time.Time, int, error) {
 		key, err := keys.Key(ctx)
 		if err != nil {
-			return "", time.Time{}, err
+			return "", time.Time{}, 0, err
 		}
 		body, err := json.Marshal(spec)
 		if err != nil {
-			return "", time.Time{}, err
+			return "", time.Time{}, 0, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 			strings.TrimRight(server, "/")+"/api/v2/bot-turns/"+turnID+"/gateway-tokens", bytes.NewReader(body))
 		if err != nil {
-			return "", time.Time{}, err
+			return "", time.Time{}, 0, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+key)
 		res, err := client.Do(req)
 		if err != nil {
-			return "", time.Time{}, err
+			return "", time.Time{}, 0, err
 		}
 		defer func() { _ = res.Body.Close() }()
 		data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		if res.StatusCode != http.StatusCreated {
-			return "", time.Time{}, fmt.Errorf("bot turn gateway token: %s", res.Status)
+			return "", time.Time{}, res.StatusCode, fmt.Errorf("bot turn gateway token: %s", res.Status)
 		}
 		var out struct {
 			Token     string    `json:"token"`
 			ExpiresAt time.Time `json:"expires_at"`
 		}
 		if err := json.Unmarshal(data, &out); err != nil {
-			return "", time.Time{}, errors.New("bot turn gateway token: unreadable answer")
+			return "", time.Time{}, res.StatusCode, errors.New("bot turn gateway token: unreadable answer")
 		}
-		return out.Token, out.ExpiresAt, nil
+		return out.Token, out.ExpiresAt, res.StatusCode, nil
 	}
 }
 

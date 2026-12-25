@@ -41,12 +41,14 @@ type fakePDWUpstream struct {
 	mu       sync.Mutex
 	n        int
 	children map[string]string // bearer credential "<name>:<token>" → the child's name (intelligence-run-<run>-<generation>)
+	proposed []string          // the principal of each propose_mutation, as PDW records requested_by_principal
+	who      map[string]string // child's name → its principal
 	calls    []string          // "<tool> <child name>" for each tools call PDW answered ("list" for the tool list)
 }
 
 func newFakePDWUpstream(t *testing.T) *fakePDWUpstream {
 	t.Helper()
-	p := &fakePDWUpstream{children: map[string]string{}}
+	p := &fakePDWUpstream{children: map[string]string{}, who: map[string]string{}}
 	p.srv = httptest.NewServer(http.HandlerFunc(p.serve))
 	t.Cleanup(p.srv.Close)
 	return p
@@ -64,9 +66,16 @@ func (p *fakePDWUpstream) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var in struct {
-			Name string `json:"name"`
+			Name      string            `json:"name"`
+			Principal string            `json:"parent_principal"`
+			Labels    map[string]string `json:"labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		if bot, ok := strings.CutPrefix(in.Principal, "bot:"); ok && (!strings.HasPrefix(in.Name, "intelligence-bot-") || in.Labels["bot_id"] != bot) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		p.who[in.Name] = in.Principal
 		p.n++
 		id, tok := fmt.Sprintf("child-%d", p.n), fmt.Sprintf("pdw-child-secret-%d", p.n)
 		p.children[in.Name+":"+tok] = in.Name
@@ -90,6 +99,9 @@ func (p *fakePDWUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		tool := strings.TrimPrefix(r.URL.Path, "/api/tools/")
 		p.calls = append(p.calls, tool+" "+child)
+		if tool == "propose_mutation" {
+			p.proposed = append(p.proposed, p.who[child])
+		}
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		if tool == "skills__skill_read" && in["name"] == "start-here" {
