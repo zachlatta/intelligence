@@ -57,7 +57,7 @@ func (f *engineFixture) wantGoals(slug, want, when string) {
 	}
 }
 
-// roundsOf are the turns of goal g, oldest first.
+// turnsWhere are the turns where cond, oldest first.
 func (f *engineFixture) turnsWhere(cond string, args ...any) []string {
 	f.t.Helper()
 	rows, err := f.d.Owner.Query(f.ctx, `SELECT id::text FROM bot_turns WHERE `+cond+` ORDER BY created_at, id`, args...)
@@ -333,7 +333,17 @@ func (f *engineFixture) spin(d, round time.Duration, each func(at time.Duration)
 					f.t.Fatal(err)
 				}
 			}
-			f.end(id, nil)
+			if _, err := f.s.Done(f.ctx, f.ann, "host-1", id, "done"); err != nil {
+				f.t.Fatal(err)
+			}
+			now := f.clock.Now()
+			f.report("agent-"+id[:8], "closed", &now)
+			f.synced("agent-" + id[:8]) // as it was before it closed
+			f.clock.Add(2 * time.Second)
+			f.pass()
+			f.clock.Add(goalRoundGap + time.Second) // the host is slow to send the files back
+			f.collect(id, nil)
+			f.pass() // as the server makes one when a host command ends
 		}
 		f.clock.Add(5 * time.Second)
 	}
@@ -744,6 +754,7 @@ func TestATurnThatMadeTwoGoalsSettlesBoth(t *testing.T) {
 	f.run(chat, "agent-chat")
 	var ids []string
 	for _, title := range []string{"A", "B"} {
+		f.clock.Add(time.Second)
 		g, err := f.s.HostCreateGoal(f.ctx, f.ann, "host-1", chat, CreateGoalInput{Title: title, Objective: title})
 		if err != nil {
 			t.Fatal(err)

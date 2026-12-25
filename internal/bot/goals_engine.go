@@ -128,9 +128,10 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 
 // goalWaitsTurn reports whether goal g's next round stays unmade while the bot's other goals take their turns.
 // Goals at work share the places the bot has for them (goalPlaces): a round is queued only once one is free.
-// When there are more goals than places, a round also waits goalRoundGap after another goal's, as after one of
-// its own: without that pause a goal's round would always be next, and what runs only while no work of the bot's
-// is due (a topic in Channels, a reflection) would wait until the goals are done.
+// When there are more goals than places, a round also waits goalRoundGap after the end of any goal's, its own too,
+// counted from when that round's files are back: without that pause a goal's round would always be next, and what
+// runs only while no work of the bot's is due (a topic in Channels, a reflection) would wait until the goals are
+// done. As all wait equally long, the one whose last round is oldest is next (advanceGoals).
 func (e *Engine) goalWaitsTurn(ctx context.Context, tx pgx.Tx, b Bot, g Goal, now time.Time) (bool, error) {
 	var running, busy int
 	var last *time.Time
@@ -140,7 +141,7 @@ func (e *Engine) goalWaitsTurn(ctx context.Context, tx pgx.Tx, b Bot, g Goal, no
 	}
 	if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM bot_goals r WHERE r.bot_id = $1 AND r.status IN ('active', 'auditing')),
 			count(*) FILTER (WHERE a.status = 'queued' AND (a.start_retry_at IS NULL OR a.start_retry_at <= $3) OR `+held+`),
-			max(greatest(a.finished_at, a.settled_at))
+			(SELECT max(greatest(l.finished_at, l.settled_at, l.collected_at)) FROM bot_turns l WHERE l.bot_id = $1 AND l.goal_id IS NOT NULL AND l.finished_at > $3::timestamptz - interval '1 day')
 		FROM bot_turns a WHERE a.bot_id = $1 AND a.goal_id <> $2::uuid`, b.ID, g.ID, now).Scan(&running, &busy, &last); err != nil {
 		return false, err
 	}

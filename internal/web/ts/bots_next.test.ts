@@ -121,7 +121,7 @@ describe("a thread's state", () => {
     // one that waits for an answer is first, and the main chat has every one of them
     const asking = applyEvent(t, "th-1", "bot", state([{ id: "g1", threadId: "th-1", status: "active" }, { id: "g2", threadId: "th-2", status: "needs_input" }, { id: "g3", threadId: "th-1", status: "needs_input" }, { id: "g4", threadId: "th-2", status: "active" }]));
     expect(threadGoals(asking, "th-1").map((g) => g.id)).toEqual(["g3", "g1"]);
-    expect(threadGoals(asking, "th-1", true).map((g) => g.id)).toEqual(["g2", "g3", "g1"]);
+    expect(threadGoals(asking, "th-1", true).map((g) => g.id)).toEqual(["g2", "g3", "g1", "g4"]);
     const posted = { ...asking, bot: { ...asking.bot, goals: (asking.bot?.goals ?? []).map((g) => ({ ...g, posted: true })) } } as ThreadState;
     expect(threadGoals(posted, "th-1", true).map((g) => g.id)).toEqual(["g3", "g1"]); // its question is a post there
     const p = { id: "p", reason: "decision", status: "posted" } as unknown as BotStreamPost;
