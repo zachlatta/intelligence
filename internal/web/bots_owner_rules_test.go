@@ -181,10 +181,11 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		return res.Rows[0][0]
 	}
 	approver := botToken(t, h, acct, workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged)
+	knownApprover(t, d)
 	approve := func(proposal string) {
 		t.Helper()
 		as := hostJSON(hostKey)
-		as[workflow.AgentHeader] = "agent-filer" // not the one that approves it
+		as[workflow.AgentHeader] = knownFiler // not the one that approves it
 		rec := call(t, h, http.MethodPost, "/api/workflow-proposals", proposal, as)
 		if rec.Code/100 != 2 {
 			t.Fatalf("propose = %d %s", rec.Code, rec.Body)

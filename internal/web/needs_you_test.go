@@ -399,9 +399,11 @@ func TestAskersAreToldOfAnotherAgentsDecision(t *testing.T) {
 		}
 		return needsValue[[]string](t, d, `SELECT coalesce(array_agg(body), '{}') FROM bot_messages WHERE bot_id = $1 AND origin_class = 'system' AND body LIKE '%' || $2 || '%'`, fern.ID, id)
 	}
+	knownTurn(t, d, fernTurn, knownFiler)
+	knownTurn(t, d, mapleTurn, "agent-of-maple")
 	propose := func(summary string) string {
 		t.Helper()
-		return proposeRunForTest(t, h, key, wf, summary, "Do it", "bot:fern", "")
+		return proposeRunAs(t, h, key, wf, summary, "Do it", knownFiler, "bot:fern", "")
 	}
 	by := func(turn, id, op, body string) {
 		t.Helper()

@@ -291,3 +291,66 @@ func TestApprovalTextStoredAsASecretIsSaid(t *testing.T) {
 		}
 	})
 }
+
+// TestAgentsKeepToBothRules: what one bot session, and one agent token, may do of a run's asks and of
+// proposals. An owner-only ask and a proposal with no filer on record are the owner's; an ordinary ask and
+// another recorded agent's proposal are theirs too.
+func TestAgentsKeepToBothRules(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	g := &askRig{t: t, h: h, d: d, host: sendReport(t, h, wfReport()), key: keyOf(t, h, "host-1")}
+	g.wf = agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, g.turn, _ = setupBotWithSession(t, h, g.key, "ask-bot", "Ask Bot", g.wf, []string{"approve", "deny", "input", "launch", "proposal-approve"}, "7d")
+	knownTurn(t, d, g.turn, "agent-bot-ask-bot")
+	_, g.tk = issueAgentToken(t, h, g.key, `{"scope":"all","actions":["approve","deny","input","proposal-approve"],"ttl":"1h","reason":"asks"}`)
+	knownApprover(t, d)
+	g.run = g.launch("ask")
+	propose := func(filer string) string {
+		return proposeRunAs(t, h, g.key, g.wf, "Print the signs", "Do it", filer, "", "")
+	}
+	approvers := map[string]func(string) (int, string){
+		"bot session": func(id string) (int, string) { return approveWithSession(t, h, g.key, g.turn, id) },
+		"agent token": func(id string) (int, string) {
+			rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(g.tk))
+			return rec.Code, rec.Body.String()
+		},
+	}
+	owner := func(path, body string, want int) {
+		t.Helper()
+		if rec := call(t, h, http.MethodPost, path, body, sameOriginFetch); rec.Code != want {
+			t.Errorf("the owner's %s = %d %s, want %d", path, rec.Code, rec.Body, want)
+		}
+	}
+
+	g.move(workflow.Move{Move: "ask", Note: "May I buy the plan?", BlockedBy: "money"})
+	g.refusesAgents("money", workflow.Waiting)
+	unfiled := propose("")
+	for who, approve := range approvers {
+		if code, body := approve(unfiled); code != http.StatusForbidden || !strings.Contains(body, "no record of which agent filed") {
+			t.Errorf("%s, a proposal with no filer on record = %d %s, want 403", who, code, body)
+		}
+	}
+	owner("/api/workflow-runs/"+g.run+"/reply", `{"text":"Yes, buy it."}`, http.StatusNoContent)
+
+	for who, reply := range map[string]struct {
+		path string
+		hdr  map[string]string
+	}{
+		"bot session": {"/api/bot-turns/" + g.turn + "/runs/" + g.run + "/reply", hostJSON(g.key)},
+		"agent token": {"/api/agent-token/runs/" + g.run + "/reply", tokenJSON(g.tk)},
+	} {
+		g.move(workflow.Move{Move: "ask", Note: "Which name?"})
+		if rec := call(t, anon(h), http.MethodPost, reply.path, `{"text":"Take the first."}`, reply.hdr); rec.Code != http.StatusOK {
+			t.Errorf("%s, an ordinary ask = %d %s", who, rec.Code, rec.Body)
+		}
+	}
+	for who, approve := range approvers {
+		if code, body := approve(propose(knownFiler)); code != http.StatusOK {
+			t.Errorf("%s, another recorded agent's proposal = %d %s", who, code, body)
+		}
+	}
+	g.move(workflow.Move{Move: "ask", Note: "Which color?"})
+	owner("/api/workflow-runs/"+g.run+"/reply", `{"text":"Blue."}`, http.StatusNoContent)
+	owner("/api/workflow-proposals/"+unfiled+"/approve", `{}`, http.StatusOK)
+	owner("/api/workflow-proposals/"+propose(knownFiler)+"/approve", `{}`, http.StatusOK)
+}

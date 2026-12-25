@@ -11,10 +11,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
+// knownFiler is an agent host-1 reports (sampleReport): a filer the server knows.
+const knownFiler = "a2000000-0000-4000-8000-000000000002"
+
+// proposeRunForTest files a run proposal with host-1's key, naming no agent but in proposedBy.
 func proposeRunForTest(t *testing.T, h http.Handler, key, wfID, summary, input, proposedBy, repo string) string {
+	t.Helper()
+	return proposeRunAs(t, h, key, wfID, summary, input, "", proposedBy, repo)
+}
+
+// proposeRunAs is proposeRunForTest by agent, as the intelligence CLI in its session names it.
+func proposeRunAs(t *testing.T, h http.Handler, key, wfID, summary, input, agent, proposedBy, repo string) string {
 	t.Helper()
 	body := map[string]any{
 		"operation":  "run",
@@ -30,8 +43,9 @@ func proposeRunForTest(t *testing.T, h http.Handler, key, wfID, summary, input, 
 	}
 	raw, _ := json.Marshal(body)
 	r := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(raw), map[string]string{
-		"Authorization": "Bearer " + key,
-		"Content-Type":  "application/json",
+		"Authorization":      "Bearer " + key,
+		"Content-Type":       "application/json",
+		workflow.AgentHeader: agent,
 	})
 	if r.Code != http.StatusCreated {
 		t.Fatalf("propose run = %d %s", r.Code, r.Body)
@@ -49,8 +63,9 @@ func proposeWorkflowUpdateForTest(t *testing.T, h http.Handler, key, wfID, summa
 	t.Helper()
 	raw := `{"operation":"update","summary":` + jsonQuote(summary) + `,"workflowId":"` + wfID + `","baseVersion":1,"workflow":` + wfBody(t, "Updated Workflow", d) + `}`
 	r := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", raw, map[string]string{
-		"Authorization": "Bearer " + key,
-		"Content-Type":  "application/json",
+		"Authorization":      "Bearer " + key,
+		"Content-Type":       "application/json",
+		workflow.AgentHeader: knownFiler,
 	})
 	if r.Code != http.StatusCreated {
 		t.Fatalf("propose update = %d %s", r.Code, r.Body)
@@ -138,11 +153,12 @@ func TestBotSessionProposalRejectAndScope(t *testing.T) {
 // 4. A session can't approve its own bot's proposal, nor a proposal it edited itself.
 func TestProposalSelfApprovalAndSelfEditRefused(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
+	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
 	_, turn := startedBotTurn(t, h, "reviewer-bot")
+	knownTurn(t, d, turn, "agent-1")
 	turnURL := "/api/bot-turns/" + turn
 
 	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve","proposal-edit"],"ttl":"1d","reason":"Review and edit proposals"}`)
@@ -154,7 +170,7 @@ func TestProposalSelfApprovalAndSelfEditRefused(t *testing.T) {
 	}
 
 	// Someone else's proposal edited by the bot cannot then be approved by the bot.
-	otherProposal := proposeRunForTest(t, h, key, wf, "Other agent task", "Original input", "agent-other", "")
+	otherProposal := proposeRunAs(t, h, key, wf, "Other agent task", "Original input", knownFiler, "", "")
 	if rec := call(t, anon(h), http.MethodPost, turnURL+"/proposals/"+otherProposal+"/edit", `{"summary":"Edited summary"}`, hostJSON(key)); rec.Code != http.StatusOK {
 		t.Fatalf("edit other proposal = %d %s", rec.Code, rec.Body)
 	}
@@ -163,7 +179,7 @@ func TestProposalSelfApprovalAndSelfEditRefused(t *testing.T) {
 	}
 
 	// An unedited proposal by another agent CAN be approved by the bot.
-	cleanProposal := proposeRunForTest(t, h, key, wf, "Clean task", "Clean input", "agent-other", "")
+	cleanProposal := proposeRunAs(t, h, key, wf, "Clean task", "Clean input", knownFiler, "", "")
 	if rec := call(t, anon(h), http.MethodPost, turnURL+"/proposals/"+cleanProposal+"/approve", `{}`, hostJSON(key)); rec.Code != http.StatusOK {
 		t.Fatalf("approve clean run proposal = %d %s", rec.Code, rec.Body)
 	}
@@ -174,18 +190,21 @@ func TestProposalSelfApprovalAndSelfEditRefused(t *testing.T) {
 // leaves it to be approved on its own), and the refusal is recorded.
 func TestProposalApproveRefusesSecretSlots(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
+	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
 	_, turn := startedBotTurn(t, h, "slots-bot")
+	knownTurn(t, d, turn, "agent-1")
 	sessID := grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Approve run proposals"}`)
 
 	body, _ := json.Marshal(map[string]any{
 		"operation": "run", "workflowId": wf, "summary": "Sync billing", "input": "Run billing sync", "proposedBy": "agent-other",
 		"secretSlots": []map[string]any{{"name": "Stripe API key", "purpose": "Read invoices"}},
 	})
-	r := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hostJSON(key))
+	filer := hostJSON(key)
+	filer[workflow.AgentHeader] = knownFiler
+	r := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), filer)
 	if r.Code != http.StatusCreated {
 		t.Fatalf("propose with slots = %d %s", r.Code, r.Body)
 	}
@@ -213,17 +232,18 @@ func TestProposalApproveRefusesSecretSlots(t *testing.T) {
 //     (proposal-approve-privileged) and allowed when it is granted.
 func TestProposalPrivilegedApprovalPermission(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
+	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
 	_, turn := startedBotTurn(t, h, "ops-bot")
+	knownTurn(t, d, turn, "agent-1")
 	turnURL := "/api/bot-turns/" + turn
 
 	// Grant proposal-approve ONLY (no proposal-approve-privileged).
 	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Approve run proposals"}`)
 
-	d := workflow.Definition{
+	def := workflow.Definition{
 		Host:    "host-1",
 		Trigger: workflow.TriggerManual,
 		Project: workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"},
@@ -234,7 +254,7 @@ func TestProposalPrivilegedApprovalPermission(t *testing.T) {
 			{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build {{input}}."},
 		},
 	}
-	wfChangeProp := proposeWorkflowUpdateForTest(t, h, key, wf, "Update workflow instructions", d)
+	wfChangeProp := proposeWorkflowUpdateForTest(t, h, key, wf, "Update workflow instructions", def)
 
 	// Refused without proposal-approve-privileged.
 	if rec := call(t, anon(h), http.MethodPost, turnURL+"/proposals/"+wfChangeProp+"/approve", `{}`, hostJSON(key)); rec.Code != http.StatusForbidden {
@@ -407,7 +427,7 @@ func TestAgentTokenReviewPageProposalPermissions(t *testing.T) {
 // TestAgentTokenAndBotProposalCLI exercises the CLI subcommands for both agent-token and bot.
 func TestAgentTokenAndBotProposalCLI(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
+	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
@@ -461,9 +481,10 @@ func TestAgentTokenAndBotProposalCLI(t *testing.T) {
 
 	// Bot CLI: proposals reject and approve.
 	_, turn := startedBotTurn(t, h, "cli-bot")
+	knownTurn(t, d, turn, "agent-1")
 	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-reject","proposal-approve"],"ttl":"1d","reason":"Bot CLI test"}`)
 	p3 := proposeRunForTest(t, h, key, wf, "Bot CLI reject", "Input 3", "agent-other", "")
-	p4 := proposeRunForTest(t, h, key, wf, "Bot CLI approve", "Input 4", "agent-other", "")
+	p4 := proposeRunAs(t, h, key, wf, "Bot CLI approve", "Input 4", knownFiler, "", "")
 
 	botEnv := func(k string) string {
 		switch k {
@@ -662,5 +683,435 @@ func TestHumanRunProposalEditRecordsRevision(t *testing.T) {
 	code, res = sqlPost(t, h, q(`SELECT string_agg(concat_ws('|', kind, revision, actor = `+sqlString(owner)+`, on_behalf_of), E'\n' ORDER BY id) FROM workflow_proposal_events WHERE proposal_id = `+sqlString(p)))
 	if want := "edited|2|t|f\nedited|3|f|t"; code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != want {
 		t.Fatalf("events = %d %+v, want %q", code, res.Rows, want)
+	}
+}
+
+// knownApprover makes every agent token one that an agent host-1 reports (sampleReport) asked for, other than
+// knownFiler: an approver the server knows.
+func knownApprover(t *testing.T, d dbtest.DB) {
+	t.Helper()
+	needsExec(t, d, `UPDATE agent_approval_tokens SET requested_host = 'host-1', requested_agent_id = 'a1000000-0000-4000-8000-000000000001' WHERE bot_id IS NULL`)
+}
+
+// knownTurn has host-1 report agent, and the bot's turn run on it: a bot session the server knows.
+func knownTurn(t *testing.T, d dbtest.DB, turn, agent string) {
+	t.Helper()
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, created_at) VALUES ('host-1', $1, 'w-app', now() - interval '1 hour') ON CONFLICT DO NOTHING`, agent)
+	needsExec(t, d, `UPDATE bot_turns SET agent_id = $2 WHERE id = $1`, turn, agent)
+}
+
+func approveWithSession(t *testing.T, h http.Handler, key, turn, proposal string) (int, string) {
+	t.Helper()
+	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+proposal+"/approve", `{}`, hostJSON(key))
+	return rec.Code, rec.Body.String()
+}
+
+// Whatever a proposal calls its filer, a bot's session does not approve one that names that bot. Every
+// proposal here is also filed by an agent the server knows, so the name alone decides.
+func TestProposalApprovalReadsEverySpellingOfABot(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	b, turn := startedBotTurn(t, h, "fern-garden")
+	needsExec(t, d, `UPDATE bots SET name = 'Fern of the Garden' WHERE id = $1`, b.ID)
+	_, otherTurn := startedBotTurn(t, h, "fern")
+	knownTurn(t, d, turn, "agent-1")
+	knownTurn(t, d, otherTurn, "agent-of-fern")
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Approve proposals"}`)
+	for name, want := range map[string]int{
+		"bot:fern-garden": 403, "bot/fern-garden": 403, "Bot/Fern-Garden": 403, " bot/fern-garden ": 403, "bot: fern-garden": 403,
+		"bot:fern-garden (turn " + turn + ")": 403, "bot/fern-garden (turn " + turn + ")": 403, "bot/fern-garden turn " + turn: 403,
+		"bot/fern-garden (turn " + turn + "): the signs are due": 403, "bot:fern-garden:turn:" + turn: 403,
+		"fern-garden": 403, "Fern of the Garden": 403, "fern-garden (turn " + turn + ")": 403, "bot:" + b.ID: 403,
+		"bot/an-older-slug (turn " + turn + ")": 403, // renamed since, but the turn is the bot's
+
+		"": 200, "bot/fern": 200, "bot:fern": 200, "bot/fern (turn " + otherTurn + ")": 200, // its slug starts this bot's
+		"bot/fern-garden-two": 200, "bot:fern-garden-two (turn " + otherTurn + ")": 200, // this bot's slug starts its
+		"an agent": 200,
+	} {
+		p := proposeRunAs(t, h, key, wf, "Print the signs", "Do it", knownFiler, name, "")
+		if code, body := approveWithSession(t, h, key, turn, p); code != want {
+			t.Errorf("proposedBy %q: %d %s, want %d", name, code, body, want)
+		} else if want == 403 && !strings.Contains(body, "Zach must approve it") {
+			t.Errorf("proposedBy %q: %s does not say who can approve it", name, body)
+		}
+	}
+}
+
+// Only a filer the server itself recorded lets an agent approve: a name in the proposal does not.
+func TestProposalApprovalNeedsARecordedFiler(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn := startedBotTurn(t, h, "reviewer-bot")
+	knownTurn(t, d, turn, "agent-1")
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Approve proposals"}`)
+	_, token := issueAgentTokenGranting(t, h, key, `{"scope":"all","actions":["proposal-approve"],"ttl":"1h","reason":"Approve proposals"}`, `{}`)
+	knownApprover(t, d)
+	_, mcp := mintMCP(t, h)
+	throughMCP := func(proposedBy, agent string) string {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "propose_mutation",
+			"arguments": map[string]any{"operation": "run", "workflowId": wf, "summary": "Through MCP", "input": "Do it", "proposedBy": proposedBy}}})
+		rec := call(t, anon(h), http.MethodPost, "/mcp", string(body), map[string]string{"Authorization": "Bearer " + mcp, "Content-Type": "application/json",
+			"Accept": "application/json, text/event-stream", workflow.AgentHeader: agent})
+		id := needsValue[string](t, d, `SELECT coalesce((SELECT id::text FROM workflow_proposals WHERE proposer LIKE 'mcp:%' AND status = 'pending' ORDER BY created_at DESC, id LIMIT 1), '')`)
+		if id == "" {
+			t.Fatalf("propose through MCP = %d %s", rec.Code, rec.Body)
+		}
+		return id
+	}
+	hostAs := func(agent, proposedBy string) string {
+		return proposeRunAs(t, h, key, wf, "With the host key", "Do it", agent, proposedBy, "")
+	}
+	for name, tc := range map[string]struct {
+		file func() string
+		want int
+	}{
+		"host key, no name at all":             {func() string { return hostAs("", "") }, 403},
+		"host key, another bot only claimed":   {func() string { return hostAs("", "bot/fern") }, 403},
+		"host key, an agent it never reported": {func() string { return hostAs("agent-nobody-reported", "") }, 403},
+		"host key, a reported agent":           {func() string { return hostAs(knownFiler, "") }, 200},
+		"MCP token":                            {func() string { return throughMCP("", "") }, 403},
+		"MCP token, a name claimed":            {func() string { return throughMCP("bot/fern", "") }, 403},
+		"MCP token, a reported agent claimed":  {func() string { return throughMCP("", knownFiler) }, 403},
+	} {
+		for who, approve := range map[string]func(string) (int, string){
+			"session": func(id string) (int, string) { return approveWithSession(t, h, key, turn, id) },
+			"token": func(id string) (int, string) {
+				rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(token))
+				return rec.Code, rec.Body.String()
+			},
+		} {
+			id := tc.file()
+			code, body := approve(id)
+			if code != tc.want {
+				t.Errorf("%s, by %s: %d %s, want %d", name, who, code, body, tc.want)
+			}
+			if tc.want != 403 {
+				continue
+			}
+			if !strings.Contains(body, "Zach must approve it") || !strings.Contains(body, "intelligence CLI") {
+				t.Errorf("%s, by %s: %s does not say what to do", name, who, body)
+			}
+			if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+				t.Errorf("%s: the owner's own approval = %d %s", name, rec.Code, rec.Body)
+			}
+		}
+	}
+}
+
+// A bot is its session, its turns' agents, those they start and the tokens they ask for: what one of
+// them filed or edited, no other approves.
+func TestProposalApprovalKnowsABotsAgents(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn := startedBotTurn(t, h, "reviewer-bot")
+	knownTurn(t, d, turn, "agent-1")
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, parent_id) VALUES ('host-1', 'agent-child', 'w-app', 'agent-1')`)
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve","proposal-edit"],"ttl":"1d","reason":"Review proposals"}`)
+	token := func(agent string) string {
+		t.Helper()
+		_, tok := issueAgentTokenGranting(t, h, key, `{"scope":"all","actions":["proposal-approve","proposal-edit"],"ttl":"1h","reason":"Review proposals"}`, `{}`)
+		needsExec(t, d, `UPDATE agent_approval_tokens SET requested_agent_id = $1 WHERE id = (SELECT id FROM agent_approval_tokens WHERE bot_id IS NULL ORDER BY created_at DESC LIMIT 1)`, agent)
+		return tok
+	}
+	botsToken := token("agent-1")
+	act := func(id, action, body, tok string) int {
+		t.Helper()
+		headers := map[string]string{"Authorization": "Bearer " + tok, "Content-Type": "application/json", workflow.AgentHeader: "someone-else"}
+		return call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/"+action, body, headers).Code
+	}
+	file := func(agent string) string {
+		return proposeRunAs(t, h, key, wf, "Print the signs", "Do it", agent, "", "")
+	}
+
+	for _, agent := range []string{"agent-1", "agent-child"} {
+		id := file(agent)
+		if code, body := approveWithSession(t, h, key, turn, id); code != 403 || !strings.Contains(body, "its own agent or bot filed") {
+			t.Errorf("filed by %s, approved by its bot's session: %d %s", agent, code, body)
+		}
+		if code := act(id, "approve", `{}`, botsToken); code != 403 {
+			t.Errorf("filed by %s, approved with the token its bot's agent asked for: %d", agent, code)
+		}
+	}
+	id := file(knownFiler)
+	if code := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+id+"/edit", `{"summary":"Edited"}`, hostJSON(key)).Code; code != 200 {
+		t.Fatalf("edit = %d", code)
+	}
+	if code := act(id, "approve", `{}`, botsToken); code != 403 {
+		t.Errorf("edited by the session, approved with the token its bot's agent asked for: %d", code)
+	}
+	id = file(knownFiler)
+	if code := act(id, "edit", `{"summary":"Edited"}`, botsToken); code != 200 {
+		t.Fatalf("edit = %d", code)
+	}
+	if code, _ := approveWithSession(t, h, key, turn, id); code != 403 {
+		t.Errorf("edited with a token its bot's agent asked for, approved by the session: %d", code)
+	}
+	if code, body := approveWithSession(t, h, key, turn, file(knownFiler)); code != 200 {
+		t.Errorf("another agent's proposal: %d %s", code, body)
+	}
+}
+
+// A token approves, and an editor counts as known, only by the agent its host reported when the token was
+// asked for. What a request calls itself when it uses the token can refuse, never permit.
+func TestProposalApprovalNeedsARecordedApproverAndEditor(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn := startedBotTurn(t, h, "reviewer-bot")
+	knownTurn(t, d, turn, "agent-1")
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, parent_id) VALUES
+		('host-1', 'agent-top', 'w-app', ''), ('host-1', 'agent-middle', 'w-app', 'agent-top'), ('host-1', 'agent-child', 'w-app', 'agent-middle')`)
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Review proposals"}`)
+	const other = "a1000000-0000-4000-8000-000000000001" // host-1 reports it too
+	token := func(host, agent string) string {
+		t.Helper()
+		_, tok := issueAgentTokenGranting(t, h, key, `{"scope":"all","actions":["proposal-approve","proposal-edit"],"ttl":"1h","reason":"Review proposals"}`, `{}`)
+		needsExec(t, d, `UPDATE agent_approval_tokens SET requested_agent_id = $1, requested_host = $2 WHERE id = (SELECT id FROM agent_approval_tokens WHERE bot_id IS NULL ORDER BY created_at DESC LIMIT 1)`, agent, host)
+		return tok
+	}
+	act := func(id, action, body, tok, agent string) (int, string) {
+		t.Helper()
+		rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/"+action, body,
+			map[string]string{"Authorization": "Bearer " + tok, "Content-Type": "application/json", workflow.AgentHeader: agent})
+		return rec.Code, rec.Body.String()
+	}
+	file := func(agent string) string {
+		return proposeRunAs(t, h, key, wf, "Print the signs", "Do it", agent, "", "")
+	}
+	approve := func(what, id, tok, agent string, want int) {
+		t.Helper()
+		if code, body := act(id, "approve", `{}`, tok, agent); code != want {
+			t.Errorf("%s: %d %s, want %d", what, code, body, want)
+		}
+	}
+	nameless, unreported, elsewhere := token("host-1", ""), token("host-1", "agent-nobody-reported"), token("host-2", other)
+	reported, childs, tops := token("host-1", other), token("host-1", "agent-child"), token("host-1", "agent-top")
+
+	for _, agent := range []string{"", "a-name", other} {
+		approve("token that names no agent, used as "+agent, file(knownFiler), nameless, agent, 403)
+		approve("token of an agent never reported, used as "+agent, file(knownFiler), unreported, agent, 403)
+		approve("token of an agent another host reported, used as "+agent, file(knownFiler), elsewhere, agent, 403)
+		approve("token of a reported agent, used as "+agent, file(knownFiler), reported, agent, 200)
+	}
+	approve("token of a reported agent, used as the filer", file(knownFiler), reported, knownFiler, 403)
+
+	for what, tok := range map[string]string{"names no agent": nameless, "is of an agent never reported": unreported, "is of an agent another host reported": elsewhere} {
+		id := file(knownFiler)
+		if code, body := act(id, "edit", `{"summary":"Edited"}`, tok, "a-name"); code != 200 {
+			t.Fatalf("edit = %d %s", code, body)
+		}
+		if code, body := approveWithSession(t, h, key, turn, id); code != 403 || !strings.Contains(body, "no record of an agent that edited") {
+			t.Errorf("edited with a token that %s: %d %s", what, code, body)
+		}
+	}
+	id := file(knownFiler)
+	if code, body := act(id, "edit", `{"summary":"Edited"}`, reported, "a-name"); code != 200 {
+		t.Fatalf("edit = %d %s", code, body)
+	}
+	if code, body := approveWithSession(t, h, key, turn, id); code != 200 {
+		t.Errorf("edited with a token of a reported agent: %d %s", code, body)
+	}
+
+	// an agent and those it started stay one, also once a record of one of them is gone
+	edited := func() string {
+		t.Helper()
+		id := file(knownFiler)
+		if code, body := act(id, "edit", `{"summary":"Edited"}`, childs, ""); code != 200 {
+			t.Fatalf("edit = %d %s", code, body)
+		}
+		return id
+	}
+	family := func(when string) {
+		t.Helper()
+		approve(when+": the child's token, its starter's proposal", file("agent-top"), childs, "", 403)
+		approve(when+": the starter's token, its child's proposal", file("agent-child"), tops, "", 403)
+		approve(when+": the starter's token, what its child edited", edited(), tops, "", 403)
+	}
+	family("all on record")
+	approve("a child's token, another agent's proposal", file(knownFiler), childs, "", 200)
+	needsExec(t, d, `DELETE FROM agents WHERE id = 'agent-middle'`)
+	family("the agent between them gone")
+	needsExec(t, d, `DELETE FROM agents WHERE id = 'agent-child'`)
+	family("the child gone")
+	needsExec(t, d, `DELETE FROM agents WHERE id = 'agent-top'`)
+	family("all gone")
+}
+
+// A bot's session approves a proposal only by a turn whose agent the server has on record, and only one that
+// another agent filed. Each state a turn can be in has its answer here.
+func TestProposalApprovalNeedsTheTurnsAgentOnRecord(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	b, turn := startedBotTurn(t, h, "reviewer-bot")
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Review proposals"}`)
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, parent_id, created_at) VALUES ('host-1', 'agent-1', 'w-app', '', now()),
+		('host-1', 'agent-new', 'w-app', '', now()), ('host-1', 'agent-child', 'w-app', 'agent-1', now()), ('host-1', 'agent-orphan', 'w-app', 'agent-gone', now())`)
+	set := func(cols string) {
+		t.Helper()
+		needsExec(t, d, `UPDATE bot_turns SET `+cols+` WHERE id = '`+turn+`'`)
+	}
+	file := func(agent string) string {
+		return proposeRunAs(t, h, key, wf, "Print the signs", "Do it", agent, "", "")
+	}
+	approveAs := func(caller, id string) (int, string) {
+		t.Helper()
+		hdr := hostJSON(key)
+		hdr[workflow.AgentHeader] = caller
+		rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+id+"/approve", `{}`, hdr)
+		return rec.Code, rec.Body.String()
+	}
+	check := func(what, caller, filer string, want int, says string) {
+		t.Helper()
+		if code, body := approveAs(caller, file(filer)); code != want || !strings.Contains(body, says) {
+			t.Errorf("%s: %d %s, want %d saying %q", what, code, body, want, says)
+		}
+	}
+	const ownWords, earlyWords = "its own agent or bot filed", "try again in a minute"
+
+	for _, status := range []string{"starting", "running"} {
+		set("agent_id = '', status = '" + status + "'")
+		check(status+", no agent yet, another agent's", "agent-new", knownFiler, 403, earlyWords)
+		check(status+", no agent yet, the caller's own", "agent-new", "agent-new", 403, ownWords)
+		check(status+", no agent yet, the caller's own, unnamed", "", "agent-new", 403, earlyWords)
+		set("agent_id = 'agent-1', status = '" + status + "'")
+		check(status+", another agent's", "agent-1", knownFiler, 200, "")
+		check(status+", its agent's own", "agent-1", "agent-1", 403, ownWords)
+		check(status+", its agent's child's", "", "agent-child", 403, ownWords)
+		check(status+", used by another agent, which filed it", "agent-new", "agent-new", 403, ownWords)
+		check(status+", used by the child of the filer", "agent-child", "agent-1", 403, ownWords)
+		set("agent_id = 'agent-nobody-reported', status = '" + status + "'")
+		check(status+", an agent its host has not reported", "", knownFiler, 403, earlyWords)
+		set("agent_id = 'agent-orphan', status = '" + status + "'")
+		check(status+", an agent whose starter is not on record", "", knownFiler, 403, earlyWords)
+	}
+	set("agent_id = 'agent-1', status = 'running'")
+	id := file(knownFiler)
+	for _, status := range []string{"queued", "succeeded", "failed", "canceled"} {
+		set("status = '" + status + "', finished_at = CASE WHEN '" + status + "' <> 'queued' THEN now() END")
+		if code, body := approveAs("agent-1", id); code != 409 {
+			t.Errorf("a %s turn: %d %s, want 409", status, code, body)
+		}
+	}
+	set("status = 'running', finished_at = NULL, kind = 'reflect'")
+	if code, body := approveAs("agent-1", id); code < 400 {
+		t.Errorf("a reflection: %d %s", code, body)
+	}
+	set("kind = 'message'")
+
+	// The agents of the bot's other starts are its own: one that was replaced or came late, whether its
+	// answer has come or not.
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, created_at) VALUES ('host-1', 'agent-late', 'w-app', now()), ('host-1', 'agent-before', 'w-app', now() - interval '1 hour')`)
+	start := func(bot, status, result string, sent bool) string {
+		t.Helper()
+		return needsValue[string](t, d, `INSERT INTO commands (host, kind, args, status, result, attempts, created_at, expires_at, sent_at)
+			VALUES ('host-1', 'bot_turn_start', jsonb_build_object('botId', $1::text), $2, nullif($3, '')::jsonb, 1, now() - interval '1 minute', now() + interval '9 minutes', CASE WHEN $4 THEN now() END) RETURNING id::text`,
+			bot, status, result, sent)
+	}
+	check("another agent, no start open", "agent-1", "agent-late", 200, "")
+	for what, c := range map[string]struct {
+		status, result string
+		sent           bool
+		want           int
+	}{
+		"answered with that agent":    {"succeeded", `{"agentId":"agent-late"}`, true, 403},
+		"answered with another agent": {"succeeded", `{"agentId":"agent-1"}`, true, 200},
+		"sent, no answer yet":         {"sent", "", true, 403},
+		"running on the host":         {"running", "", true, 403},
+		"failed, and nobody can say":  {"failed", `{}`, true, 403},
+		"failed, nothing started":     {"failed", `{"notStarted":true}`, true, 200},
+		"never sent":                  {"expired", "", false, 200},
+	} {
+		cmd := start(b.ID, c.status, c.result, c.sent)
+		says := ""
+		if c.want == 403 {
+			says = ownWords
+		}
+		check("a start "+what, "agent-1", "agent-late", c.want, says)
+		check("a start "+what+", an agent made before it", "agent-1", "agent-before", 200, "")
+		needsExec(t, d, `DELETE FROM commands WHERE id = $1::uuid`, cmd)
+	}
+	other, otherTurn := startedBotTurn(t, h, "fern")
+	knownTurn(t, d, otherTurn, "agent-of-fern")
+	start(b.ID, "sent", "", true)
+	needsExec(t, d, `UPDATE agents SET created_at = now() WHERE id = 'agent-of-fern'`)
+	check("a start open, the agent of another bot", "agent-1", "agent-of-fern", 200, "")
+	start(other.ID, "succeeded", `{"agentId":"agent-late"}`, true)
+	check("a start open, an agent another bot's start made", "agent-1", "agent-late", 200, "")
+
+	// So a token that such an agent asked for acts as the bot.
+	_, token := issueAgentTokenGranting(t, h, key, `{"scope":"all","actions":["proposal-approve"],"ttl":"1h","reason":"Review proposals"}`, `{}`)
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, created_at) VALUES ('host-1', 'agent-stray', 'w-app', now())`)
+	needsExec(t, d, `UPDATE agent_approval_tokens SET requested_host = 'host-1', requested_agent_id = 'agent-stray' WHERE bot_id IS NULL`)
+	for filer, want := range map[string]int{"agent-1": 403, knownFiler: 200} {
+		if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+file(filer)+"/approve", `{}`, tokenJSON(token)); rec.Code != want {
+			t.Errorf("token of an agent that may be the bot's, proposal of %s: %d %s, want %d", filer, rec.Code, rec.Body, want)
+		}
+	}
+}
+
+// A container turn has no agent that a host reports: its own container's run token says whose it is.
+func TestProposalApprovalFromAContainerTurn(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	b, turn := startedBotTurn(t, h, "reviewer-bot")
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Review proposals"}`)
+	container := "ir-" + strings.ReplaceAll(turn, "-", "")[:12] + "-g0"
+	needsExec(t, d, `UPDATE bot_turns SET runtime = 'container', agent_id = '', container_id = $2 WHERE id = $1`, turn, container)
+	ts := h.(*testServer)
+	tok, _, err := ts.srv.runCreds.Mint(t.Context(), runcreds.MintRequest{AccountID: ts.acct.ID, Host: "host-1", Owner: runcreds.Owner{BotTurnID: turn}, ContainerID: container})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve := func(id, container, token string) (int, string) {
+		t.Helper()
+		hdr := hostJSON(key)
+		hdr[runner.ContainerHeader], hdr[runTokenHeader] = container, token
+		rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+id+"/approve", `{}`, hdr)
+		return rec.Code, rec.Body.String()
+	}
+	file := func(agent, by string) string {
+		return proposeRunAs(t, h, key, wf, "Print the signs", "Do it", agent, by, "")
+	}
+
+	id := file(knownFiler, "")
+	if code, body := approve(id, container, ""); code < 400 {
+		t.Errorf("no run token: %d %s", code, body)
+	}
+	if code, body := approve(id, "ir-000000000000-g0", tok.Reveal()); code != 403 {
+		t.Errorf("another container: %d %s", code, body)
+	}
+	for _, by := range []string{"bot/reviewer-bot", "bot/reviewer-bot (turn " + turn + ")", "turn " + turn} {
+		if code, body := approve(file(knownFiler, by), container, tok.Reveal()); code != 403 || !strings.Contains(body, "its own agent or bot filed") {
+			t.Errorf("filed as %q: %d %s", by, code, body)
+		}
+	}
+	if code, body := approve(file("", ""), container, tok.Reveal()); code != 403 || !strings.Contains(body, "no record of which agent filed") {
+		t.Errorf("filed with no agent named: %d %s", code, body)
+	}
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, created_at) VALUES ('host-1', 'agent-earlier', 'w-app', now())`)
+	needsExec(t, d, `INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind, status, host, agent_id, finished_at) SELECT account_id, bot_id, thread_id, lane_id, 'message', 'succeeded', 'host-1', 'agent-earlier', now() FROM bot_turns WHERE id = $1`, turn)
+	if code, body := approve(file("agent-earlier", ""), container, tok.Reveal()); code != 403 || !strings.Contains(body, "its own agent or bot filed") {
+		t.Errorf("filed by the agent of another turn of bot %s: %d %s", b.ID, code, body)
+	}
+	if code, body := approve(id, container, tok.Reveal()); code != 200 {
+		t.Errorf("another agent's proposal: %d %s", code, body)
 	}
 }

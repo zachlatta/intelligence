@@ -2835,7 +2835,8 @@ eligible host fails atomically and leaves the draft intact. Discussion never app
 }
 ```
 
-To propose a run, use the same route (or MCP `propose_mutation`) with:
+To propose a run, use the same route (or MCP `propose_mutation`, whose proposals only Zach approves, never an
+agent token or bot session: Who filed a proposal, below) with:
 
 ```json
 {"operation":"run","workflowId":"<workflow UUID>","input":"The full task to perform","summary":"Why this run is needed"}
@@ -2859,7 +2860,8 @@ do not intend to change. Proposals cannot choose a default workflow; an update p
 choice while its trigger remains `task`.
 
 To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`), use the
-same route (or MCP `propose_mutation`, or `intelligence bot propose create|update|delete|unarchive`):
+same route (or `intelligence bot propose create|update|delete|unarchive`, or MCP `propose_mutation`, whose
+proposals only Zach approves):
 
 ```json
 {"operation":"bot_create","summary":"Create Scout bot","bot":{"slug":"scout","name":"Scout","modelGroup":"frontier_model","runtime":"paseo","files":{"NOTES.md":"Initial notes.\n"}}}
@@ -2943,7 +2945,8 @@ email-trigger overlap and default conflicts. Existing runs retain their original
 The account-token MCP endpoint (below) also exposes `propose_mutation`, `withdraw_mutation`,
 and `propose_mutation_help` alongside its existing SQL and transcript tools. MCP proposals record
 `mcp:<token id>` as the authenticated proposer. A token can withdraw or replace only its own
-pending proposals. Neither MCP tokens nor host keys can approve, reject or undo.
+pending proposals. Neither MCP tokens nor host keys can approve, reject or undo by themselves; the links in review
+cards can (Threat model, below). An agent token or bot session approves no proposal filed through MCP.
 Configure `PUBLIC_URL` to the browser-facing origin so approval links use the correct external URL.
 
 On an enrolled host, the CLI reads the same host configuration as run moves:
@@ -3284,7 +3287,7 @@ session tokens and host keys are not accepted at `/mcp`. MCP tokens work only th
 sign in to a browser or authorize a write API. Each reads through its account's own Postgres login
 role and the same read-only transaction, timeout and row limits as `/api/sql`. The proposal
 write tools may create/withdraw proposal rows or post discussion comments through the engine; only a browser-session approval
-can apply them. MCP tokens never authorize approval, rejection, undo or direct write APIs. Cross-origin requests are refused, with no CORS support. Set `PUBLIC_URL` to the
+can apply them. MCP tokens never authorize approval, rejection, undo or direct write APIs; a review card's presigned link is separate (Threat model, above). Cross-origin requests are refused, with no CORS support. Set `PUBLIC_URL` to the
 external HTTPS origin when a proxy terminates TLS, so an Origin header can be checked against it;
 server-to-server clients normally send no Origin.
 
@@ -5059,6 +5062,33 @@ runs it started or its bot owns, with a reason). Every proposal edit records a n
 resets any prior approval; every proposal action records which token or session acted, on Zach's
 behalf, in `workflow_proposal_events` and `agent_approval_token_uses`.
 
+**Who filed a proposal.** An agent token or bot session approves a proposal only when the server's own record says
+who filed it, who edited it and who approves it, and that they are not the same (`internal/workflow/proposal_filer.go`).
+Every other one is refused (403) and waits for Zach. This is about tokens and sessions: Zach's own approvals, in
+the browser or through a review card's link (Threat model, above), are not checked this way.
+
+- *The filer* is on record when a host's key filed the proposal and named an agent that host has reported
+  (`filed_by_agent_id`, from the `X-Paseo-Agent-Id` header the `intelligence` CLI sends in an agent's
+  session). A proposal through an MCP token never has one, so none that comes through PDW: its callers share the token.
+- *The approver*, with a token, is the agent that asked for it (`requested_agent_id`), on record when the host it asked
+  from has reported that agent. An agent that edited with a token is known the same way, and a bot by its session.
+- *A bot's session* approves only from a live turn whose agent is on record: `bot_turns.agent_id`, reported by
+  the turn's host. In the first moments of a turn the server may not have it yet; the refusal says to try again
+  in a minute or two. A container turn has no agent that a host reports, so the run token of the turn's own
+  container stands for it.
+- What an agent calls itself when it approves can refuse, never permit.
+- An agent whose record is gone, or that was started by one whose record is gone, is not on record.
+- *How far that goes.* V1 host keys are shared by all the agents on a host, so the key proves the host, not the
+  agent.
+- *Its own.* A bot is its session, the agents of its turns and of all their starts (also one that was replaced or
+  came late), the agents those started and the tokens any of them asked for. While a start that was sent may have
+  made an agent and names none, an agent made on its host from 10 minutes before the start was asked for to an hour
+  after it expires counts as the bot's too, unless it is known to be another bot's. An agent that is no bot's
+  counts as one with those that started it, those it started, and those the same agent started. What one of them
+  filed or edited, none of them approves.
+- *What the filer wrote.* When `proposed_by` names the approving bot (`bot:<slug>`, `bot/<slug>`, either with its
+  turn, the bare slug or name, or one of its turns), that refuses the approval; no name in it ever allows one.
+
 **A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by
 UUID; none deleted, none another account's: each is refused, 400, naming it, when asked for and
 when approved). It covers every run of those workflows: runs already in progress, including one
@@ -6384,7 +6414,7 @@ thread nor a routine holds up the main chat. The rules:
   goal rounds and routines never take the last. It holds from the next turn on, with no restart.
 - *Raising it for one bot*. The owner: `PUT /api/bots/{id} {"maxTurns": 3}`, or with an agent token
   that has `bot_edit`, `intelligence bot update <bot> --max-turns 3`. An agent proposes it for the
-  owner to approve, with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":
+  owner to approve (nobody else can, when it comes through MCP), with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":
   "<bot>", "summary": "Chat while it works", "bot": {"maxTurns": 3}}`, or with the command line,
   `intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"`; both
   answer the `approvalURL`, whose page shows **Turns at once**. The same with `1` (or `0`, the
@@ -7097,7 +7127,7 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`, `bot_reflect`,
   `bot_gate_test` or `bot_gate_test_command`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
-- Any agent (through MCP `propose_mutation` or host-key `POST /api/workflow-proposals` /
+- Any agent (through MCP `propose_mutation`, whose proposals only Zach approves, or host-key `POST /api/workflow-proposals` /
   `intelligence bot propose create|update|delete|unarchive`) can propose creating, updating (including model
   group, runtime, primary and files), archiving or bringing back a bot (`bot_create`,
   `bot_update`, `bot_delete`, `bot_unarchive`) for human review on `/workflow-proposals/{id}` or inline in an MCP App

@@ -245,7 +245,7 @@ func agentTokenText(action, scope string, session bool) string {
 		if of == "" {
 			of = "a run of " + proposals
 		}
-		return "Approves a waiting proposal to start " + of + ", and the run starts. Never a proposal it filed or edited itself, or one that asks you for secrets."
+		return "Approves a waiting proposal to start " + of + ", and the run starts. Never a proposal it filed or edited itself, one that Intelligence cannot say who filed, or one that asks you for secrets."
 	case workflow.AgentTokenProposalApprovePrivileged:
 		never := " Never one it filed or edited itself."
 		switch {
