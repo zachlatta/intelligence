@@ -47,7 +47,8 @@ const channelsPrompt = `
 type TopicPrompt struct {
 	View   TopicView
 	Told   []silentMention
-	Untold int // of those, how many more there are
+	Untold int             // of those, how many more there are
+	Direct []directMessage // messages to the bot that ask for the same (one_request.go)
 }
 
 type silentMention struct {
@@ -79,6 +80,7 @@ func (p TopicPrompt) write(b *strings.Builder, bot Bot) {
 	for _, m := range msgs {
 		writeTopicMessage(b, m, bot.Slug)
 	}
+	writeDirectMessages(b, p.Direct)
 	if len(p.Told) > 0 {
 		b.WriteString("\nYou were also mentioned in passing (`@_" + bot.Slug + "`), for information only. Do not answer these unless it matters:\n")
 		for _, s := range p.Told {
@@ -232,6 +234,11 @@ func joinTopicTurnsTx(ctx context.Context, tx pgx.Tx, t Turn, now time.Time) err
 		UPDATE bot_turns SET created_by = coalesce((SELECT created_by FROM joined WHERE created_by NOT LIKE 'bot:%' AND bot_turns.created_by LIKE 'bot:%' LIMIT 1), created_by),
 			asked_message_id = coalesce(asked_message_id, (SELECT max(asked_message_id) FROM joined)), reports = reports OR (SELECT bool_or(reports) FROM joined)
 		WHERE id = $1 AND EXISTS (SELECT 1 FROM joined)`, t.ID, t.BotID, *t.TopicID, now)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_messages m SET turn_id = $1 FROM bot_turns j WHERE m.turn_id = j.id AND m.role = 'user'
+		AND j.bot_id = $2 AND j.topic_id = $3::uuid AND j.canceled_by = 'topic:joined' AND j.finished_at = $4`, t.ID, t.BotID, *t.TopicID, now)
 	return err
 }
 

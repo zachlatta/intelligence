@@ -1019,7 +1019,8 @@ type Message struct {
 	TurnID    string    `json:"turnId,omitempty"`
 	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (Post)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
-	// AnswerNote tells an agent that sent it with a token, and wants an answer, why none will come back (Post).
+	// AnswerNote tells an agent that sent it with a token, and wants an answer, why none will come back (Post),
+	// and a bot that it joined the turn its post in a topic woke (joinTopicWakeTx).
 	AnswerNote string `json:"answerNote,omitempty"`
 
 	// How it is bound to others (bot_messages has each, and its comments say what it is; 0, "" and false
@@ -1300,7 +1301,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 			return err
 		}
 		if lost != "" && !in.NoAnswer {
-			out.AnswerNote = lostAnswerNote(out.ID, lost)
+			out.AnswerNote = strings.TrimSpace(out.AnswerNote + "\n" + lostAnswerNote(out.ID, lost))
 		}
 		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
 			return err
@@ -1374,9 +1375,17 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out M
 			return Message{}, err
 		}
 	}
-	turn, steer, err := steerTx(ctx, tx, account, b, thread, out, ids, false, now)
-	if err != nil {
-		return Message{}, err
+	var turn, steer string
+	var err error
+	if goalID == "" && len(ids) == 0 {
+		if turn, out.AnswerNote, err = joinTopicWakeTx(ctx, tx, b, out, now); err != nil {
+			return Message{}, err
+		}
+	}
+	if turn == "" {
+		if turn, steer, err = steerTx(ctx, tx, account, b, thread, out, ids, false, now); err != nil {
+			return Message{}, err
+		}
 	}
 	if turn == "" {
 		if turn, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, out.Author, ids, out.reports, out.aside, now); err != nil {

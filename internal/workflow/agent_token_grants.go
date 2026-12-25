@@ -31,6 +31,8 @@ type AgentTokenLaunchRequest struct {
 	Repo                string   `json:"repo,omitempty"`
 	DependsOn           []string `json:"dependsOn,omitempty"`
 	DependencyCondition string   `json:"dependencyCondition,omitempty"`
+	// SeparateJob: a bot's turn launches though another turn of the bot is on the same request (oneJobTx).
+	SeparateJob bool `json:"separateJob,omitempty"`
 }
 
 // requestHash is what an idempotency key stands for: the launch, what it waits for included, in
@@ -58,6 +60,7 @@ type AgentTokenResult struct {
 	RunID      string `json:"runId,omitempty"`
 	WorkflowID string `json:"workflowId"`
 	Replayed   bool   `json:"replayed"`
+	Note       string `json:"note,omitempty"` // what a bot that launched is told of its other work (oneJobTx)
 }
 
 // AgentTokenWorkflow is one workflow a token names, as agent_approval_token_workflows lists it.
@@ -346,6 +349,10 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if err != nil {
 			return err
 		}
+		note, err := oneJobTx(ctx, tx, cur.Account, req.SeparateJob, e.Now())
+		if err != nil {
+			return err
+		}
 		deps, err := resolveDependencies(ctx, tx, cur.Account, req.DependsOn, condition)
 		if err != nil {
 			return err
@@ -396,7 +403,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10)`, cur.ID, cur.Account, runID, workflowID, AgentTokenLaunch, agentID, e.Now(), idem, hash, botTurnOf(ctx)); err != nil {
 			return err
 		}
-		out = AgentTokenResult{RunID: runID, WorkflowID: workflowID}
+		out = AgentTokenResult{RunID: runID, WorkflowID: workflowID, Note: note}
 		return nil
 	})
 	if isIdempotencyRace(err) {

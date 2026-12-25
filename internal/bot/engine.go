@@ -830,6 +830,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			if err := joinTopicTurnsTx(ctx, tx, t, now); err != nil {
 				return nil, err
 			}
+			if topic.Direct, err = directMessagesTx(ctx, tx, b, t.ID); err != nil {
+				return nil, err
+			}
 		}
 		in := PromptInput{Bot: b, Turn: t, Topic: topic, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone, AwayHost: away}
 		if in.OwnerZone, err = ownerZone(ctx, tx, account); err != nil {
@@ -1310,6 +1313,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21, idle_topic_ids = $22::uuid[]
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
 			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != "", in.IdleTopics.ids()); err != nil {
+			return nil, err
+		}
+		if err := heardAtStartTx(ctx, tx, t.ID, now); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
@@ -2488,6 +2494,10 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		}
 		out = append(out, goalPushes...)
 		kick = kick || goalKick
+		apart, err := unheardJoinedTx(ctx, tx, t, now) // before its answer goes to those who wrote to it
+		if err != nil {
+			return nil, err
+		}
 		returned, err := returnAnswersTx(ctx, tx, b, t, now)
 		if err != nil {
 			return nil, err
@@ -2497,7 +2507,7 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			return nil, err
 		}
 		out = addPending(out, post)
-		kick = kick || returned || passed
+		kick = kick || returned || passed || apart
 		if post != nil {
 			goalNotified = true
 		}

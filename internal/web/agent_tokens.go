@@ -456,6 +456,9 @@ func (a *app) agentTokenLaunch(t workflow.AgentToken) http.HandlerFunc {
 			}
 			msg += launchWaitText(status, waits, t.BotID != "")
 		}
+		if out.Note != "" {
+			msg += "\n" + out.Note
+		}
 		answer["message"] = msg
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)

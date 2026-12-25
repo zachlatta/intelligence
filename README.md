@@ -8279,7 +8279,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `PUT /api/bots/profile` `{"content", "expectSha256"?}` | owner only | 200 About you as saved, with a revision unless it says the same; 409 when it is not the one `expectSha256` names (`new`: never written), 413 past 16 KiB, 403 for any token or host key |
 | `POST /api/bots/profile/revert` `{"revision", "andLater"?}` | owner only | 200 About you without that update (`andLater`: nor any after it), as a new revision; 409 when later ones changed the same lines or nothing of it is left, 403 for any token or host key |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); with a token, the headers `X-Intelligence-Host-Key` and `X-Intelligence-Bot-Turn` show the turn it is sent from, and `answerNote` in the answer says why nothing will come back; `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); with a token, the headers `X-Intelligence-Host-Key` and `X-Intelligence-Bot-Turn` show the turn it is sent from, and `answerNote` in the answer says why nothing will come back, or that it joined the turn of a topic (Channels, below); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/messages/{mid}` `{"text", "expectText"}` | owner | 200 the message, which still waits, with its new words; 409 `{"message", "reason", "current"}` when the bot has it or it was changed (Changing a message that waits, above) |
 | `DELETE /api/bots/{id}/messages/{mid}` | owner | 200 `{"removed": true}`: the message, which still waited, is gone; 409 as above |
 | `POST /api/bots/{id}/messages/{mid}/send-now` `{}` | owner | 200 the message, now in the reply under way; 409 as above, also when that reply cannot take it (`not_now`) |
@@ -8319,7 +8319,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/comms/{op}` | the turn's host, for a bot let into Channels (403 otherwise) | `channels` `{}`, `topics` `{"channel"?, "status"?}`, `read` `{"topic"}`, `post` `{"channel"?, "topic", "text", "refs"?, "escalate"?, "owner"?}` (201 with `wakes`, and a `warning` when it wakes a bot that its own words only tell something), `react` `{"message", "emoji", "remove"?}`, `resolve` `{"topic", "decision"?}`, `withdraw` `{"topic", "why", "question"?}` (403 but for the bot that asked), `settle` `{"topic", "ref", "question"?}`, `turns` `{"topic"}` (the primary bot; 403 for others) |
 | `GET /api/bot-turns/{id}/peer-page` (`?bot=&path=`), `POST` `{"bot", "path"}` | the turn's host, for a bot let into Channels (403 otherwise) | 200 a `pages/*.md` of another bot of the account; 403 for any other file of it |
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
-| `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry), or line it up after other runs (`dependsOn`, ids or prefixes: Agent sessions, below) |
+| `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?, "separateJob"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry; 409 when another turn of the bot has the same request, unless `separateJob`: Agent sessions, below), or line it up after other runs (`dependsOn`, ids or prefixes: Agent sessions, below) |
 
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
 `ts/bots_next.css`): one React app at every address below, read through the account's read-only
@@ -8787,6 +8787,14 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   A bot's `comms post` that mentions one aloud in a sentence which itself says that no answer is needed, or FYI, is posted and wakes as
   any other, and its answer has a `warning` that `@_slug` tells without waking (`comms_loud.go`). Quoted text, code, and a
   sentence that also asks something, sets a condition or tells another bot silently get none.
+- *One request, one job* (`internal/bot/one_request.go`). A bot that asks another for the same thing in a message and in a
+  topic, in one turn and at most 2 minutes apart, wakes it once: the second joins the turn that the first woke, with a link.
+  A message joins the topic's turn, which reads both, and whose answer goes to the topic and back to the bot that asked; a
+  post joins the message's turn, and the topic says so, with a link to the message (`wakes` has `joined`, with the reason).
+  The two are one request when the message names the topic (its title, of two words or more, or its id), or when the
+  shorter has at least 4 telling words, 80% of them in the other and no number of its own; anything else is two requests and two turns.
+  A turn that is starting or at work is told as soon as its agent can be; what never reached it (it ended first, or its
+  topic was settled) gets a turn of its own, so nothing said is lost. A message sent `--urgent` always wakes its bot as before.
 - *Limits, checked as the message is written.* A topic takes 12 turns started by bots' posts
   (`bot_turns_used` of `max_bot_turns`); past the last one it says so and whom it did not wake. That is no
   question: the account's primary bot is told, once (`turns_out_message_id`, `turns_out_told_at`; the scheduler,
@@ -8885,7 +8893,7 @@ grants, across turns, with no token to keep:
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
   approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why ...]` and `intelligence bot runs launch
-  --workflow <id> --input ... [--repo <r>] [--after <run>]...`, plus `intelligence bot proposals
+  --workflow <id> --input ... [--repo <r>] [--after <run>]... [--separate-job]`, plus `intelligence bot proposals
   approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
   and privileged-proposal guards, rate limits, `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
@@ -8911,6 +8919,13 @@ grants, across turns, with no token to keep:
   When the run before it does not succeed, the run is `dependency_blocked` for good, and its bot is
   told once, in the thread that launched it (`tellBotBlockedTx`, in the transaction that blocks it), why, that it can launch the work anew or cancel the run, and
   that runs lined up after it keep waiting until it is started or canceled; the owner is alerted as for any blocked run.
+- **One job for one request** (`internal/workflow/one_job.go`). A launch answers with what the bot launched and gave
+  input to in the last 30 minutes and which other turns of it are at work. When another turn of the bot launched, gave input or
+  is at work on the same request (the same turn of another bot sent both, or both work for or were shown the same message), it is a 409
+  that names it, and no run starts, unless the launch says `--separate-job` (`"separateJob": true`). A turn launches as many
+  runs as it likes: its own earlier ones are only told. An
+  `Idempotency-Key` that was used is answered with its run before any of that, and a turn that nobody asked for, such as a
+  routine's, is never held back.
 - **Reading runs.** Reads stay SQL, with no read endpoint for bots, so how a bot finds runs
   depends on its runtime, and its prompt says which (`readingRuns` in `internal/bot/prompt.go`).
   A V1 (`paseo`) bot's turn runs on its host and reads runs with `intelligence sql` (for example

@@ -135,6 +135,8 @@ func returnAnswersTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Tim
 		WHERE m.turn_id = $1 AND `+answerGoesBack+`
 		  AND NOT EXISTS (SELECT 1 FROM bot_messages r WHERE r.answer_to_message_id = m.id)
 		  AND NOT EXISTS (SELECT 1 FROM bot_messages r WHERE r.from_turn_id = $1 AND r.bot_id = s.bot_id)
+		  AND NOT EXISTS (SELECT 1 FROM bot_turns k JOIN comms_messages c ON c.turn_id = $1 AND c.topic_id = k.topic_id AND c.mentions @> ARRAY[k.bot_id]
+			WHERE k.kind = 'comms' AND k.bot_id = s.bot_id AND k.created_by LIKE 'bot:%:turn:' || $1::text) -- its answer in a topic woke that bot there
 		ORDER BY s.bot_id, s.thread_id, coalesce(m.asked_message_id, 0), m.id DESC`, t.ID)
 	if err != nil {
 		return false, err

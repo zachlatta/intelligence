@@ -201,10 +201,13 @@ approval link, and once they approve it every later turn of this bot manages run
       approve [--hold 'land after run <id> lands' or "land after run <id>'s watch ends"]: the run waits for that run, then
       lands. A hold is never a time. An approval stays good when main moves: never send a run back only to rebase.
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
-      [--after <run id or prefix>]... [--after-condition on_success|on_any_finish] [--idempotency-key <key>]
+      [--after <run id or prefix>]... [--after-condition on_success|on_any_finish] [--idempotency-key <key>] [--separate-job]
       --after lines it up: it starts by itself once each run named has succeeded (on_any_finish: has ended, however),
       and takes no room on a host until then. So launch a whole chain in one turn and end it: never wait, or set a
       wake-up, to start the next. When a run it needs fails, you are told once that it is blocked, and what you can do.
+      It says what you launched and gave input to in the last 30 minutes, and which other turns of yours are at work.
+      When another turn of yours did so, or is at work, for the same request (one turn of a bot sent both, or both come
+      from one message), no run starts (exit 1) unless you say with --separate-job that this is another job.
   intelligence bot queue remove|undo --turn <id> --run <id or prefix> [--why <text>|@<file>|-]
       Takes the change of a run of this bot's own out of its repository's merge queue, or puts it back (/queue).
   intelligence bot queue first --turn <id> --run <id or prefix>          put a change first
@@ -371,6 +374,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	asGoal := fs.Bool("as-goal", false, "")
 	ack := fs.Bool("ack", false, "")
 	preempt := fs.Bool("preempt", false, "")
+	separateJob := fs.Bool("separate-job", false, "")
 	jsonOut := fs.Bool("json", false, "")
 	sessionFile := str("session-file")
 	evidenceMessage, ownerMessage := fs.Int64("evidence-message", 0, ""), fs.Int64("owner-message", 0, "")
@@ -1089,7 +1093,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if len(after) == 0 && visited["after-condition"] {
 				return usage(errors.New("--after-condition goes with --after <run id or prefix>"))
 			}
-			return c.print(c.retrying(p, "", key, AgentTokenLaunchRequest{Input: in, Repo: *repo, DependsOn: after, DependencyCondition: *afterCondition}))
+			return c.print(c.retrying(p, "", key, AgentTokenLaunchRequest{Input: in, Repo: *repo, DependsOn: after, DependencyCondition: *afterCondition, SeparateJob: *separateJob}))
 		}
 		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel or launch", sub))
 	case "queue":

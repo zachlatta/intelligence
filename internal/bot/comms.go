@@ -44,7 +44,7 @@ const (
 // What became of a wake.
 const (
 	WakeQueued  = "queued"
-	WakeJoined  = "joined" // a turn of the bot in the topic was waiting already: it reads this message too
+	WakeJoined  = "joined" // a turn of the bot has it: one that waited in the topic, or its sender's message's (one_request.go)
 	WakeRefused = "refused"
 )
 
@@ -152,8 +152,8 @@ type TopicView struct {
 // Wake is what became of asking a bot to answer.
 type Wake struct {
 	Bot    string `json:"bot"`
-	Status string `json:"status"` // queued, joined or refused
-	Reason string `json:"reason,omitempty"`
+	Status string `json:"status"`           // queued, joined or refused
+	Reason string `json:"reason,omitempty"` // why it was refused, or which message of the sender's it is one job with
 	TurnID string `json:"turnId,omitempty"`
 }
 
@@ -168,7 +168,8 @@ type CommsPost struct {
 	Owner    string `json:"owner,omitempty"`    // the slug of the bot that carries the topic
 }
 
-// CommsPosted is what a post did. Notice is what the topic was told when a wake was refused.
+// CommsPosted is what a post did. Notice is what the topic was told of it, when there is something: a wake that
+// was refused, or that joined a message's turn.
 type CommsPosted struct {
 	Topic     Topic        `json:"topic"`
 	Message   TopicMessage `json:"message"`
@@ -553,6 +554,7 @@ type commsSender struct {
 	// chat: it alone is woken, and brings them the outcome.
 	carrier string
 	asked   int64
+	text    string // what the post says, once it is checked
 }
 
 func (f commsSender) isBot() bool { return f.turn != nil }
@@ -763,6 +765,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		}
 		t.ownerBot = b.id
 	}
+	from.text = text
 	msg := commsRow{sender: SenderOwner, body: text, mentions: targetIDs(wake), silent: targetIDs(silent), refs: refs}
 	if from.isBot() {
 		msg.sender, msg.bot, msg.turn = SenderBot, from.bot.ID, from.turn.ID
@@ -817,7 +820,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		}
 	}
 	var note int64
-	if out.Notice = refusalNote(out.Wakes, t, full, toPrimary); out.Notice != "" {
+	if out.Notice = notes(refusalNote(out.Wakes, t, full, toPrimary), joinedNote(out.Wakes)); out.Notice != "" {
 		if note, err = insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem, turn: turnOf(from), body: out.Notice}, now); err != nil {
 			return out, err
 		}
@@ -1016,6 +1019,9 @@ func queueWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		return err
 	}
 	if from.isBot() {
+		if joined, err := joinMessageWakeTx(ctx, tx, account, from, *t, b, w, now); err != nil || joined {
+			return err
+		}
 		if t.used >= t.limit {
 			w.Reason, *full = fmt.Sprintf("the topic has used its %d bot turns", t.limit), true
 			return nil
@@ -1051,6 +1057,11 @@ func queueWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		t.used++
 	}
 	return publish(ctx, tx, account, b.id)
+}
+
+// notes is those of list that say something, as one.
+func notes(list ...string) string {
+	return strings.Join(slices.DeleteFunc(list, func(s string) bool { return s == "" }), " ")
 }
 
 // refusalNote is what the topic is told of the wakes that were refused, "" when none was: a refused

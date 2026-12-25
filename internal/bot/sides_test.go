@@ -1213,10 +1213,10 @@ func TestAPostThatCameMidTurnIsToldWithTheOwnersNextWords(t *testing.T) {
 	has(t, "the next prompt", next.TurnPrompt, "The bus is full", "Hm")
 }
 
-func (f *engineFixture) count1(sql string) string {
+func (f *engineFixture) count1(sql string, args ...any) string {
 	f.t.Helper()
 	var s string
-	if err := f.d.Owner.QueryRow(f.ctx, sql).Scan(&s); err != nil {
+	if err := f.d.Owner.QueryRow(f.ctx, sql, args...).Scan(&s); err != nil {
 		f.t.Fatal(err)
 	}
 	return s

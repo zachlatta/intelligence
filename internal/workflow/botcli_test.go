@@ -264,10 +264,12 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"runs", "input", "--turn", testTurn, "--run", "0123abcd", "--text", "-"}, "Also fix the README.", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/input", "Bearer test-host-key", map[string]any{"text": "Also fix the README."}},
 		{[]string{"runs", "cancel", "--turn", testTurn, "--run", "0123abcd", "--why", "Superseded."}, "", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/cancel", "Bearer test-host-key", map[string]any{"text": "Superseded."}},
 		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--repo", "/w/app", "--idempotency-key", "docs-1"},
-			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key", map[string]any{"input": "Fix the docs", "repo": "/w/app"}},
+			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key", map[string]any{"input": "Fix the docs", "repo": "/w/app", "separateJob": nil}},
 		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--after", "0123ABCD", "--after", testWorkflow, "--after-condition", "on_any_finish"},
 			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key",
 			map[string]any{"dependsOn": []any{"0123abcd", testWorkflow}, "dependencyCondition": "on_any_finish"}},
+		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--separate-job"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key", map[string]any{"input": "Fix the docs", "separateJob": true}},
 	}
 	for _, c := range cases {
 		before := len(calls())

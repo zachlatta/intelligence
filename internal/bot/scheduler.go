@@ -167,6 +167,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.stopElsewhere(ctx),
 		e.dispatch(ctx),
 		e.tellRunning(ctx),
+		e.tellJoined(ctx),
 		e.postHeld(ctx),
 		e.reconcile(ctx),
 		e.settleFinished(ctx),
