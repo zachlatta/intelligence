@@ -2649,7 +2649,18 @@ reconciliation until they clear. No gate is skipped and no replacement agent sta
 a full snapshot every 30 seconds; the watchdog requires a heartbeat and a report received within
 the last minute. Older host clients must update before their idle runs can be recovered.
 Provider-error, closed or missing orchestrators require inspection of the agent/provider;
-automatic recovery only handles idle orchestrators and does not restart or replace them.
+automatic recovery handles idle orchestrators, and parked ones whose wake-up failed (next), and
+does not restart or replace them.
+
+An ask parks the orchestrator: its host archives it, so it is missing from the host's reports. If
+the message that wakes it (a reply, leaving the queue, more input, a model available again) fails or
+expires, the watchdog sends the wake-up once more after two minutes, any lost input first, as a
+continuation that also unparks the sub-agents parked with it. If that fails too, the run becomes
+**Stalled** two minutes later. It sends nothing when a later message arrived, when the agent's
+transcript or its host shows it got the message all the same, when the run has moved since, when
+the host is a burst devbox being torn down (it wakes no idle orchestrator there either), or in any
+of the cases above that prevent recovery. Messages that wait for the failed one are failed with
+it, so that what they carry goes along with the retry.
 
 `workflow_runs.idle_since`, `idle_observation`, `stall_checked_at`, status and error, and
 `workflow_run_continuations` (event, attempt, command and creation time) expose recovery through SQL.
@@ -2691,9 +2702,10 @@ can carry on and clear the run's marker with their next valid move; they do not 
 unlock. A running run's label edits and messages still do not reset its recovery budget.
 
 **Resume** on the runs list or run page calls `POST /api/workflow-runs/{id}/resume` with `{}`.
-It starts a new recovery generation on the same idle orchestrator at the same step, only on a
+It starts a new recovery generation on the same idle orchestrator (or the parked one whose wake-up
+failed, which it wakes again) at the same step, only on a
 fresh online host without active or permission-blocked workers or pending commands. It returns
-204 on success, 409 when unsafe or not stalled, and 404 outside the account. Missing, closed or
+204 on success, 409 when unsafe or not stalled, and 404 outside the account. Other missing, closed or
 permission-blocked agents need inspection; Resume never replaces them or approves tools.
 
 **Retry** on a failed run's page calls `POST /api/workflow-runs/{id}/retry` with `{}`. It starts a

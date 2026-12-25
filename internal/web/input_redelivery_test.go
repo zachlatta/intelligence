@@ -220,3 +220,325 @@ func TestInputDeliveryMigrationLinksEarlierInputs(t *testing.T) {
 		t.Fatalf("expired sends: %d %+v, want no pending and two undelivered inputs", code, r)
 	}
 }
+
+// parkedWake is a run whose orchestrator is parked (archived, so its host no longer reports it) and
+// whose wake-up, Zach's reply, the host has been sent.
+type parkedWake struct {
+	b      *rawHost
+	engine *workflow.Engine
+	run    string
+	rep    hostclient.Report
+	wake   hostclient.Command
+	f      *stallFixture
+}
+
+const parkedReply = "Yes, use the blue one"
+
+// newParkedWake asks, parks and answers a run. With queued, the host has no room when the answer
+// comes, more input follows, and the run is woken when it leaves the queue.
+func newParkedWake(t *testing.T, f *stallFixture, queued bool) *parkedWake {
+	t.Helper()
+	p := &parkedWake{b: f.reset(t), engine: workflow.NewEngine(f.d.Owner, f.clock.Now), rep: wfReport(), f: f}
+	h := f.h
+	p.run = startRun(t, h, fixedWorkflow(t, h), "paint the shed")
+	succeed(t, p.b, p.b.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	// Reported once while it worked, so it is the run's: its transcript stays when it is archived.
+	p.rep.Paseo.Workspaces = append(p.rep.Paseo.Workspaces, hostclient.Workspace{ID: "w-run", Name: "paint", Directory: "/w/paint", ProjectRoot: "/w/app"})
+	p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "running"}}
+	p.tick(t, 0)
+	if code, msg := move(t, h, keyOf(t, h, "host-1"), p.run, map[string]string{"move": "ask", "note": "Which color?"}); code != 200 {
+		t.Fatalf("ask: %d %s", code, msg)
+	}
+	park := p.b.command()
+	if park.Kind != hostclient.ParkAgentsKind {
+		t.Fatalf("command = %s, want park_agents", park.Kind)
+	}
+	succeed(t, p.b, park, `{"workspaceId":"w-run","agentId":"orch-1","archivedAgents":2,"parkedAgents":["orch-1","helper-1"]}`)
+	p.rep.Paseo.Agents = nil
+	if queued {
+		hostMinute(t, p.b, f.clock.Now().Truncate(time.Minute), 95, 0.3)
+	}
+	if r := call(t, h, http.MethodPost, "/api/workflow-runs/"+p.run+"/reply", `{"text":"`+parkedReply+`"}`, sameOriginFetch); r.Code != 204 {
+		t.Fatalf("reply: %d %s", r.Code, r.Body)
+	}
+	if queued {
+		if got := runField(t, h, p.run, "status"); got != workflow.Queued {
+			t.Fatalf("status = %v, want queued", got)
+		}
+		if r := call(t, h, http.MethodPost, "/api/workflow-runs/"+p.run+"/input", `{"text":"And two coats"}`, sameOriginFetch); r.Code != 204 {
+			t.Fatalf("input: %d %s", r.Code, r.Body)
+		}
+		f.clock.Add(time.Minute)
+		hostMinute(t, p.b, f.clock.Now().Truncate(time.Minute), 20, 0.2)
+		if err := p.engine.StartQueued(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := runField(t, h, p.run, "status"); got != workflow.Running {
+		t.Fatalf("status = %v, want running", got)
+	}
+	p.wake = p.b.command()
+	if p.wake.Kind != hostclient.SendMessageKind || !strings.Contains(commandText(t, p.wake), parkedReply) {
+		t.Fatalf("wake-up = %+v, want the reply", p.wake)
+	}
+	return p
+}
+
+// tick reports the host after d, then runs the watchdog of a server that has just started.
+func (p *parkedWake) tick(t *testing.T, d time.Duration) {
+	t.Helper()
+	p.f.clock.Add(d)
+	if ack := p.b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &p.rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	if err := workflow.NewEngine(p.f.d.Owner, p.f.clock.Now).ReconcileStalls(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *parkedWake) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := p.f.d.Owner.Exec(t.Context(), sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *parkedWake) continuations(t *testing.T) (n int) {
+	t.Helper()
+	if err := p.f.d.Owner.QueryRow(t.Context(), "SELECT count(*) FROM workflow_run_continuations WHERE run_id=$1", p.run).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// wantRetry is the one retry of the failed wake-up, taken from the host's commands.
+func (p *parkedWake) wantRetry(t *testing.T, inputs ...string) hostclient.Command {
+	t.Helper()
+	c := p.b.command()
+	var a hostclient.AgentArgs
+	if err := json.Unmarshal(c.Args, &a); err != nil {
+		t.Fatal(err)
+	}
+	if c.Kind != hostclient.SendMessageKind || a.AgentID != "orch-1" || !slices.Equal(a.UnparkAgents, []string{"helper-1"}) {
+		t.Fatalf("retry = %+v, want a message to the orchestrator that unparks its sub-agent too", c)
+	}
+	last := -1
+	for _, want := range append(inputs, "Continue this workflow") {
+		at := strings.Index(a.Text, want)
+		if at <= last || strings.Count(a.Text, want) != 1 {
+			t.Fatalf("retry does not have %q once, in order:\n%s", want, a.Text)
+		}
+		last = at
+	}
+	return c
+}
+
+// A parked orchestrator whose wake-up fails is woken once more, the lost input first; when that
+// arrives the run goes on.
+func TestAFailedWakeUpOfAParkedOrchestratorIsRetriedOnce(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	for _, queued := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reply", true: "after the queue"}[queued], func(t *testing.T) {
+			p := newParkedWake(t, f, queued)
+			failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
+			p.tick(t, 0)
+			p.tick(t, time.Minute)
+			if n := p.continuations(t); n != 0 {
+				t.Fatalf("retried within the grace period (%d)", n)
+			}
+			p.tick(t, time.Minute)
+			inputs := []string{parkedReply}
+			if queued {
+				inputs = append(inputs, "And two coats")
+			}
+			retry := p.wantRetry(t, inputs...)
+			p.tick(t, 30*time.Second)
+			if n := p.continuations(t); n != 1 {
+				t.Fatalf("continuations = %d while the retry is on its way, want 1", n)
+			}
+			succeed(t, p.b, retry, `{}`)
+			for range 20 { // it arrived: a report that does not show the agent yet is no failure
+				p.tick(t, time.Minute)
+			}
+			if n, status := p.continuations(t), runField(t, f.h, p.run, "status"); n != 1 || status != workflow.Running {
+				t.Fatalf("after the retry arrived: %d continuations, %v; want 1, running", n, status)
+			}
+		})
+	}
+}
+
+// A wake-up that expired with no word from the host counts as failed, swept or not.
+func TestAnExpiredWakeUpOfAParkedOrchestratorIsRetried(t *testing.T) {
+	t.Parallel()
+	p := newParkedWake(t, newStallFixture(t), false)
+	p.tick(t, 23*time.Hour)
+	if n := p.continuations(t); n != 0 {
+		t.Fatalf("retried a wake-up that may still arrive (%d)", n)
+	}
+	p.tick(t, 2*time.Hour)
+	p.tick(t, 2*time.Minute)
+	p.wantRetry(t, parkedReply)
+}
+
+// When the retry fails too the run is stalled, not left running; Resume then wakes the parked
+// orchestrator again.
+func TestAParkedOrchestratorWhoseRetryFailsStallsAndResumes(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	p := newParkedWake(t, f, false)
+	resume := func(want int) {
+		t.Helper()
+		if r := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+p.run+"/resume", `{}`, sameOriginFetch); r.Code != want {
+			t.Fatalf("resume: %d %s, want %d", r.Code, r.Body, want)
+		}
+	}
+	stalls := func() {
+		t.Helper()
+		p.tick(t, 0)
+		p.tick(t, 2*time.Minute)
+		if r := readRun(t, f.h, p.run); r["status"] != workflow.Stalled || !strings.Contains(r["error"].(string), "parked") {
+			t.Fatalf("run = %v %v, want stalled for its parked orchestrator", r["status"], r["error"])
+		}
+	}
+	failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
+	p.tick(t, 0)
+	p.tick(t, 2*time.Minute)
+	failCommand(t, p.b, p.wantRetry(t, parkedReply), "not connected to the Paseo daemon")
+	stalls()
+	p.tick(t, time.Hour)
+	if n := p.continuations(t); n != 1 {
+		t.Fatalf("continuations = %d, want the one retry", n)
+	}
+
+	resume(204)
+	failCommand(t, p.b, p.wantRetry(t, parkedReply), "not connected to the Paseo daemon")
+	stalls()
+	resume(204)
+	succeed(t, p.b, p.wantRetry(t, parkedReply), `{}`)
+	p.tick(t, 0)
+	if got := runField(t, f.h, p.run, "status"); got != workflow.Running {
+		t.Fatalf("status = %v, want running", got)
+	}
+}
+
+// On a burst devbox being torn down the watchdog wakes nobody, parked or idle: what an agent commits
+// after its branch was pushed is lost with the box. On any other host it does.
+func TestTheWatchdogWakesNobodyOnABoxBeingTornDown(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	for _, idle := range []bool{false, true} {
+		t.Run(map[bool]string{false: "parked", true: "idle"}[idle], func(t *testing.T) {
+			p := newParkedWake(t, f, false)
+			if idle {
+				succeed(t, p.b, p.wake, `{}`)
+				p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "idle"}}
+			} else {
+				failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
+			}
+			p.exec(t, `UPDATE hosts SET ephemeral=true, draining=true WHERE name='host-1'`)
+			for range 15 {
+				p.tick(t, time.Minute)
+			}
+			if n, status := p.continuations(t), runField(t, f.h, p.run, "status"); n != 0 || status != workflow.Running {
+				t.Fatalf("on a draining box: %d continuations, %v; want 0, running", n, status)
+			}
+			p.exec(t, `UPDATE hosts SET ephemeral=false WHERE name='host-1'`)
+			for range 3 {
+				p.tick(t, time.Minute)
+			}
+			if n := p.continuations(t); n != 1 {
+				t.Fatalf("on another draining host: %d continuations, want 1", n)
+			}
+		})
+	}
+}
+
+// Only a failed wake-up with nothing since is retried: a parked orchestrator that is parked for a
+// reason, or that the message did reach, gets no message and its run is not marked stalled.
+func TestAParkedOrchestratorIsLeftAloneUnlessItsWakeUpFailed(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	for name, tc := range map[string]struct {
+		arrived bool // the wake-up succeeds
+		set     func(t *testing.T, p *parkedWake)
+	}{
+		"woken": {arrived: true, set: func(*testing.T, *parkedWake) {}},
+		"later wake-up worked": {set: func(t *testing.T, p *parkedWake) {
+			f.clock.Add(time.Second)
+			p.exec(t, `INSERT INTO commands (host, kind, args, status, created_at, expires_at)
+				VALUES ('host-1', 'send_message', '{"agentId":"orch-1","text":"go on"}', 'succeeded', $1, $2)`, f.clock.Now(), f.clock.Now().Add(time.Hour))
+		}},
+		"moved since": {set: func(t *testing.T, p *parkedWake) {
+			p.exec(t, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step) SELECT id, account_id, $2, 'next', step FROM workflow_runs WHERE id=$1`,
+				p.run, f.clock.Now().Add(time.Second))
+		}},
+		"reached it all the same": {set: func(t *testing.T, p *parkedWake) {
+			p.exec(t, `INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', 'orch-1', 'e', $1)`, f.clock.Now())
+			p.exec(t, `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, at, item)
+				VALUES ('host-1', 'orch-1', 1, 1, $1, '{"type":"user_message","text":"woken"}')`, f.clock.Now().Add(time.Second))
+		}},
+		"closed after it arrived": {set: func(_ *testing.T, p *parkedWake) {
+			p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "closed", LastUserMessageAt: f.clock.Now().Add(time.Second)}}
+		}},
+		"pending command": {set: func(t *testing.T, p *parkedWake) {
+			p.exec(t, `INSERT INTO commands (host, kind, args, status, created_at, expires_at)
+				VALUES ('host-1', 'send_message', '{"agentId":"orch-1","text":"go on"}', 'queued', $1, $2)`, f.clock.Now(), f.clock.Now().Add(24*time.Hour))
+		}},
+		"waiting on a live run": {set: func(t *testing.T, p *parkedWake) {
+			other := startRun(t, f.h, fixedWorkflow(t, f.h), "hold the claim")
+			p.exec(t, `UPDATE workflow_runs SET activity_waiting_on=$2 WHERE id=$1`, p.run, other)
+		}},
+		"model wait": {set: func(t *testing.T, p *parkedWake) {
+			p.exec(t, `WITH g AS (INSERT INTO model_groups (account_id, name, token) SELECT account_id, 'Everyday', 'everyday_model' FROM workflow_runs WHERE id=$1 RETURNING id)
+				INSERT INTO workflow_model_waits (account_id, run_id, host, step, group_id, token, since, last_checked_at)
+				SELECT r.account_id, r.id, r.host, r.step, g.id, 'everyday_model', $2, $2 FROM workflow_runs r, g WHERE r.id=$1`, p.run, f.clock.Now())
+		}},
+		"waiting on Zach": {set: func(t *testing.T, p *parkedWake) {
+			p.exec(t, `UPDATE workflow_runs SET status='waiting' WHERE id=$1`, p.run)
+		}},
+		"working child": {set: func(_ *testing.T, p *parkedWake) {
+			p.rep.Paseo.Agents = []hostclient.Agent{{ID: "helper-1", ParentID: "orch-1", WorkspaceID: "elsewhere", Status: "running"}}
+		}},
+		"daemon down": {set: func(_ *testing.T, p *parkedWake) {
+			p.rep.Paseo.Connected, p.rep.Paseo.Error = false, "no daemon"
+		}},
+		"another agent's": {arrived: true, set: func(t *testing.T, p *parkedWake) {
+			p.exec(t, `INSERT INTO commands (host, kind, args, status, error, created_at, expires_at)
+				VALUES ('host-1', 'send_message', '{"agentId":"orch-2","text":"go on"}', 'failed', 'x', $1, $1)`, f.clock.Now().Add(time.Second))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newParkedWake(t, f, false)
+			if tc.arrived {
+				succeed(t, p.b, p.wake, `{}`)
+			} else {
+				failCommand(t, p.b, p.wake, "the daemon stopped answering")
+			}
+			tc.set(t, p)
+			before := runField(t, f.h, p.run, "status")
+			for range 20 {
+				p.tick(t, time.Minute)
+			}
+			if n, status := p.continuations(t), runField(t, f.h, p.run, "status"); n != 0 || status != before {
+				t.Fatalf("%d continuations, %v; want 0, %v", n, status, before)
+			}
+		})
+	}
+
+	t.Run("offline host", func(t *testing.T) {
+		p := newParkedWake(t, f, false)
+		failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
+		p.tick(t, 0)
+		p.exec(t, `UPDATE hosts SET stream_id=NULL WHERE name='host-1'`)
+		for range 5 {
+			f.clock.Add(time.Minute)
+			if err := p.engine.ReconcileStalls(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, status := p.continuations(t), runField(t, f.h, p.run, "status"); n != 0 || status != workflow.Running {
+			t.Fatalf("%d continuations, %v; want 0, running", n, status)
+		}
+	})
+}

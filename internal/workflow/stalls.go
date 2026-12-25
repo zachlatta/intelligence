@@ -25,9 +25,11 @@ const notWaitingOnLiveRun = `NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.a
 // Startup retries and admission own their states. Recheck this predicate under
 // the row lock so another reconciler cannot change eligibility between the scan and delivery.
 // The watchdog reads Paseo agents, so it watches only paseo runs, and leaves alone a run waiting
-// on another live run (notWaitingOnLiveRun).
+// on another live run (notWaitingOnLiveRun). It wakes nobody on a burst devbox being torn down: what an
+// agent commits there once its branch is pushed is lost with the box, and the run goes home.
 const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.name=r.host AND h.ephemeral AND h.draining)
  AND ` + notWaitingOnLiveRun
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
@@ -69,8 +71,9 @@ func (e *Engine) ReconcileStalls(ctx context.Context) error {
 // (rather than UNION ALL) makes malformed parent cycles finite. An agent of the tree waiting for a
 // working login (agent_interruptions) counts as pending: a nudge would fail on the same dead login
 // and spend the run's continuations, and login recovery resumes it once a login works.
+// The children of an orchestrator the host does not report (archived: parkedWake) count too.
 const idleSnapshot = `WITH RECURSIVE tree AS (
- SELECT a.* FROM agents a WHERE a.host=$1 AND a.id=$2
+ SELECT a.* FROM agents a WHERE a.host=$1 AND (a.id=$2 OR (a.parent_id=$2 AND $2<>''))
  UNION
  SELECT a.* FROM agents a JOIN tree p ON a.host=p.host AND a.parent_id=p.id
  ) SELECT
@@ -82,10 +85,69 @@ const idleSnapshot = `WITH RECURSIVE tree AS (
  OR EXISTS(SELECT 1 FROM permission_resolutions p JOIN tree t ON p.host=t.host AND p.agent_id=t.id
    WHERE p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL),
  EXISTS(SELECT 1 FROM commands c WHERE c.host=$1 AND c.status IN ('queued','sent','running')
-  AND c.expires_at>$3 AND (c.args->>'agentId' IN (SELECT id FROM tree)
+  AND c.expires_at>$3 AND (c.args->>'agentId' IN (SELECT id FROM tree) OR c.args->>'agentId'=$2
     OR c.args->>'workspaceId'=$4))
  OR EXISTS(SELECT 1 FROM agent_interruptions i JOIN tree t ON i.host=t.host AND i.agent_id=t.id WHERE i.status='waiting'),
  coalesce((SELECT jsonb_agg(jsonb_build_array(id,status,attention_reason='permission',updated_at,last_user_message_at) ORDER BY id)::text FROM tree),'')`
+
+// failedWake is a wake-up of a parked orchestrator that did not arrive.
+type failedWake struct {
+	Command string   // the newest message that failed
+	Retried bool     // the watchdog (or Resume) already sent it again since the run's last transition
+	Unpark  []string // the sub-agents parked with it, which the failed messages were to unpark
+}
+
+// parkedWakeSQL finds a failed wake-up of run $3's orchestrator $2 on host $1, at $4. An ask parks the
+// orchestrator: its host archives it and stops reporting it (or reports it closed). Whatever then
+// has the run go on (a reply, leaving the queue, a model available again, more input, a watchdog's
+// continuation) is a send_message that wakes it. It counts as failed when every message
+// since the last that arrived failed or expired, and nothing shows that the newest arrived all the
+// same: the agent is not back, wrote down no message since, and made no move since.
+const parkedWakeSQL = `WITH sends AS MATERIALIZED (
+ SELECT c.id, c.kind, c.args, c.created_at, c.status='succeeded' AS arrived,
+  c.status IN ('failed','expired') OR (c.status<>'succeeded' AND c.expires_at<=$4) AS failed
+ FROM commands c JOIN workflow_runs r ON r.id=$3::uuid
+ WHERE c.host=$1 AND c.args->>'agentId'=$2 AND c.kind IN ('send_message','continue_email') AND c.created_at>=r.created_at
+), lost AS (
+ SELECT * FROM sends WHERE failed AND kind='send_message'
+  AND created_at > coalesce((SELECT max(created_at) FROM sends WHERE arrived), '-infinity')
+), newest AS (
+ SELECT id, created_at FROM lost ORDER BY created_at DESC, id DESC LIMIT 1
+) SELECT n.id::text,
+ EXISTS(SELECT 1 FROM workflow_run_continuations k JOIN lost l ON l.id=k.command_id
+  WHERE k.run_id=$3::uuid AND k.event_id=(SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$3::uuid)),
+ coalesce((SELECT array_agg(DISTINCT u.id ORDER BY u.id) FROM lost l, jsonb_array_elements_text(l.args->'unparkAgents') u(id)), '{}')
+ FROM newest n
+ WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.host=$1 AND a.id=$2
+   AND (a.status<>'closed' OR a.last_user_message_at>=n.created_at))
+ AND NOT EXISTS (SELECT 1 FROM transcript_entries t WHERE t.host=$1 AND t.agent_id=$2
+   AND t.kind='user_message' AND coalesce(t.at, t.received_at)>=n.created_at)
+ AND NOT EXISTS (SELECT 1 FROM workflow_run_events v WHERE v.run_id=$3::uuid
+   AND v.kind IN ('next','skip','back') AND v.at>n.created_at)`
+
+// parkedWake is the failed wake-up r's parked orchestrator waits on, or nil.
+func parkedWake(ctx context.Context, tx pgx.Tx, r run, now time.Time) (*failedWake, error) {
+	var w failedWake
+	err := tx.QueryRow(ctx, parkedWakeSQL, r.Host, r.Orchestrator, r.ID, now).Scan(&w.Command, &w.Retried, &w.Unpark)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// dropStrandedSends fails the messages to r's orchestrator that wait for one that failed: the host
+// is never sent them (fleet.Claim), so they would count as pending until they expire, and the inputs
+// they carry as on their way. One that expired may still report that it arrived, for a while.
+func dropStrandedSends(ctx context.Context, tx pgx.Tx, r run, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE commands c SET status='failed', error='Canceled: the message it waited for failed', finished_at=$3
+ FROM commands prior WHERE c.host=$1 AND c.kind='send_message' AND c.status='queued' AND c.args->>'agentId'=$2
+ AND prior.id::text=c.args->>'afterCommand' AND prior.host=c.host AND prior.kind='send_message'
+ AND (prior.status='failed' OR (prior.status='expired' AND prior.finished_at<=$3::timestamptz-interval '2 minutes'))`, r.Host, r.Orchestrator, now)
+	return err
+}
 
 type stallAction uint8
 
@@ -116,9 +178,24 @@ func decideStallAction(hasEpoch, eligible bool, count int, elapsed time.Duration
 	return stallContinue, count + 1
 }
 
+// decideParkedAction is decideStallAction for a parked orchestrator whose wake-up failed: after two
+// minutes' grace it is woken once more, and when that failed too the run is stalled.
+func decideParkedAction(retried bool, count int, elapsed time.Duration) (stallAction, int) {
+	switch {
+	case elapsed < 2*time.Minute:
+		return stallWait, 0
+	case retried || count >= 2:
+		return stallMarkStalled, 0
+	}
+	return stallContinue, count + 1
+}
+
 func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	now := e.Now()
 	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET stall_checked_at=$2 WHERE id=$1", r.ID, now); err != nil {
+		return err
+	}
+	if err := dropStrandedSends(ctx, tx, r, now); err != nil {
 		return err
 	}
 	var fresh, idle, blocked, pending bool
@@ -144,12 +221,21 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	if modelWait {
 		return nil
 	}
-	eligible := fresh && idle && !blocked && !starting
+	var wake *failedWake
+	if fresh && !idle && !blocked && !starting {
+		if wake, err = parkedWake(ctx, tx, r, now); err != nil {
+			return err
+		}
+	}
+	eligible := fresh && (idle || wake != nil) && !blocked && !starting
 	if event == nil || !eligible {
 		_, err := tx.Exec(ctx, "UPDATE workflow_runs SET idle_since=NULL,idle_observation='' WHERE id=$1", r.ID)
 		return err
 	}
 	observation += ":" + strconv.FormatInt(*event, 10)
+	if wake != nil {
+		observation += ":" + wake.Command // each failure gets its own grace: a late result may still come
+	}
 	if since == nil || observation != previous {
 		_, err := tx.Exec(ctx, "UPDATE workflow_runs SET idle_since=$2,idle_observation=$3 WHERE id=$1", r.ID, now, observation)
 		return err
@@ -158,24 +244,30 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	if err := tx.QueryRow(ctx, "SELECT count(*) FROM workflow_run_continuations WHERE run_id=$1 AND event_id=$2", r.ID, *event).Scan(&count); err != nil {
 		return err
 	}
+	reason := "Stalled: orchestrator remained idle without progress after two continuation attempts. Inspect worker outcomes before continuing."
 	action, attempt := decideStallAction(true, true, count, now.Sub(*since))
+	if wake != nil {
+		reason = "Stalled: the message to wake the parked orchestrator failed, and so did the one sent again. Check the host's Paseo daemon, then Resume wakes it again."
+		action, attempt = decideParkedAction(wake.Retried, count, now.Sub(*since))
+	}
 	switch action {
 	case stallWait, stallClearIdle:
 		return nil
 	case stallMarkStalled:
-		reason := "Stalled: orchestrator remained idle without progress after two continuation attempts. Inspect worker outcomes before continuing."
 		if err := e.event(ctx, tx, r, "stalled", ptr(r.Step), nil, reason); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='stalled',error=$2,updated_at=$3 WHERE id=$1`, r.ID, reason, now)
 		return err
 	case stallContinue:
-		return e.continueRun(ctx, tx, r, *event, attempt)
+		return e.continueRun(ctx, tx, r, *event, attempt, wake)
 	}
 	return nil
 }
 
-func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64, attempt int) error {
+// continueRun asks r's orchestrator to continue the current step: an idle one, or with wake a parked
+// one whose wake-up failed.
+func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64, attempt int, wake *failedWake) error {
 	d, err := e.fillModels(ctx, tx, r, r.Step)
 	if err != nil {
 		return err
@@ -195,7 +287,13 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 		return err
 	}
 	text := withRedelivery(lost, "Continue this workflow in the same turn. Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"+step+sameTurnReminder)
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: "queue"})
+	note := fmt.Sprintf("Continuation %d of 2: asked the existing orchestrator to continue the current step.", attempt)
+	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: "queue"}
+	if wake != nil {
+		note = "Woke the parked orchestrator again: the message meant to wake it had failed."
+		msg.UnparkAgents = wake.Unpark
+	}
+	args, _ := json.Marshal(msg)
 	if err := goesOn(ctx, tx, r.ID); err != nil {
 		return err
 	}
@@ -211,7 +309,7 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	if err != nil {
 		return err
 	}
-	if err := e.event(ctx, tx, r, "continuation", ptr(r.Step), nil, fmt.Sprintf("Continuation %d of 2: asked the existing orchestrator to continue the current step.", attempt)); err != nil {
+	if err := e.event(ctx, tx, r, "continuation", ptr(r.Step), nil, note); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET updated_at=$2 WHERE id=$1", r.ID, e.Now())
@@ -243,8 +341,14 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, e.Now(), r.WorkspaceID).Scan(&fresh, &idle, &blocked, &pending, &observation); err != nil {
 			return err
 		}
-		if !fresh || !idle || blocked || pending {
-			return conflict("Resume needs a fresh online host, an idle orchestrator, no active or permission-blocked worker, no pending command and no agent waiting for a working login. Inspect the existing agents first.")
+		var wake *failedWake
+		if fresh && !idle && !blocked && !pending {
+			if wake, err = parkedWake(ctx, tx, r, e.Now()); err != nil {
+				return err
+			}
+		}
+		if !fresh || (!idle && wake == nil) || blocked || pending {
+			return conflict("Resume needs a fresh online host, an idle orchestrator (or a parked one whose wake-up failed), no active or permission-blocked worker, no pending command and no agent waiting for a working login. Inspect the existing agents first.")
 		}
 		resumeText := "Resumed the existing orchestrator."
 		if actor := apiActorFrom(ctx); actor.KeyID != "" {
@@ -257,7 +361,7 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if err := tx.QueryRow(ctx, "SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1", r.ID).Scan(&event); err != nil {
 			return err
 		}
-		if err := e.continueRun(ctx, tx, r, event, 1); err != nil {
+		if err := e.continueRun(ctx, tx, r, event, 1, wake); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status='running',error='',updated_at=$2,idle_since=NULL,idle_observation='' WHERE id=$1`, r.ID, e.Now())

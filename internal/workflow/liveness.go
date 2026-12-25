@@ -166,7 +166,7 @@ func (e *Engine) reconcileContainerStall(ctx context.Context, tx pgx.Tx, r run) 
 		if event == nil {
 			return nil
 		}
-		return e.continueRun(ctx, tx, r, *event, sent+1)
+		return e.continueRun(ctx, tx, r, *event, sent+1, nil)
 	case containerClearIdle:
 		if since == nil && previous == "" {
 			return nil
@@ -232,7 +232,7 @@ func (e *Engine) resumeContainer(ctx context.Context, tx pgx.Tx, r run) error {
 		if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, "Resumed"+who+": asked the orchestrator in the run's container to continue."); err != nil {
 			return err
 		}
-		if err := e.continueRun(ctx, tx, r, event, 1); err != nil {
+		if err := e.continueRun(ctx, tx, r, event, 1, nil); err != nil {
 			return err
 		}
 	case "streaming", "calling", "working_silently":
