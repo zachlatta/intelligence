@@ -322,7 +322,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: About you, below), whether and how often it reflects by itself (`reflect_enabled`, `reflect_every_hours`, `last_reflected_at`: Bots, Reflection, below), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: About you, below), whether and how often it reflects by itself (`reflect_enabled`, `reflect_every_hours`, `last_reflected_at`: Bots, Reflection, below), how long its turns may run (`turn_limit_minutes`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (About you: what every bot of the account knows about its owner),
@@ -3183,7 +3183,7 @@ proposals only Zach approves):
 `bot_update`, `bot_delete` and `bot_unarchive` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji, avatarShape, avatarColor,
 role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
-repoUrl, notifyPolicy, quietHours, maxTurns, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
+repoUrl, notifyPolicy, quietHours, maxTurns, turnLimitMinutes, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
 previously demoted primary bot (if it is still live and no other bot has since become primary),
@@ -7910,7 +7910,7 @@ turn settling asks for the next as soon as it is due:
   are not changed by this. The phone notice (still one notice for the turn), the bot list preview, Needs you,
   the answer returned to another bot that asked, and MCP cards all use the turn's last reply. It fails
   when its agent errors or stops for 10 minutes without
-  answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
+  answering, or it runs past its limit (its agent is canceled); a routine's failure counts toward its
   pause. A report sent while the host's Paseo daemon is away has no agents, so a missing agent may still
   be at work: only one missing for 5 minutes without a break ends its turn, with the last it said, or as
   failed (`its agent is gone`). Each time it is back the count starts again, as it does when the server
@@ -7938,6 +7938,17 @@ turn settling asks for the next as soon as it is due:
   and routines that are not isolated stay, as their next turn goes on with them. What became of each:
   `SELECT created_at, status, error, result->>'notArchived' AS why FROM commands WHERE kind = 'park_agents' AND args ? 'doneAt'
   ORDER BY created_at DESC`.
+- **How long a turn may run** (`internal/bot/time_limit.go`). A chat's messages wait behind its running
+  turn, so a chat, routine or topic turn is stopped at 20 minutes (`timed_out`), and the owner always gets
+  one `bot_alert` that says so (or its routine's pause, when that is what it led to), after quiet hours
+  when those hold it back. At 10 minutes its agent is told once, by a steer, to hand heavy work to a
+  Factory Task, and to reply now (`wrap_up_at`; one that does not arrive is sent again). A container's
+  agent cannot be steered, so it gets no word before it is stopped. A bot whose turns must be longer has a limit of its
+  own: `bots.turn_limit_minutes`, 15 to 240 (`PUT /api/bots/{id} {"turnLimitMinutes": 60}`, `intelligence bot
+  update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is then told at half of it. The
+  owner alone can give one unfinished turn its own (`POST /api/bots/{id}/turns/{tid}/limit`). A goal's
+  round and a reflection, which are meant to take long, keep 2 hours; workflow runs are no turns and have no such limit.
+  A turn whose agent has ended it by itself is not stopped at its limit: only the end of its transcript is waited for (Reconciling, above), and its answer is posted.
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
   last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;
   `DetectProviderError`, which leaves alone a reply that only talks about one), it is never posted as
@@ -8127,8 +8138,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `turnLimitMinutes` (15 to 240; 20 unless given), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
 | `GET /api/bots/profile` | owner, any token of scope `all`, a host key | 200 About you (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never written). `GET` and `PUT /api/bots/owner-rules` are the same two routes |
@@ -8150,6 +8161,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/reflect` `{}` | owner, token `input` or `bot_edit` | 201 `{"turnId", "queued": true}`: the bot reflects now (Reflection, above); 200 with `queued` false and the turn that waits or runs already; 409 while the bot is paused |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
+| `POST /api/bots/{id}/turns/{tid}/limit` `{"minutes"}` | owner | 200 the turn, which may run so many minutes from when it began (15 to 240; 0: as its bot's turns may); 409 once it ended |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
 | `POST /api/bots/{id}/alert-keys` `{"deviceName", "ttlDays"? or "expiresAt"?}` | owner only | 201 the device alert key, its `key` shown this once (90 days when neither is given, at most 365; Device alert keys, above) |
 | `POST /api/bots/{id}/alert-keys/{keyId}/revoke` `{}` | owner only | 200 `{"id", "revoked"}`; 404 when the bot has no such live key |

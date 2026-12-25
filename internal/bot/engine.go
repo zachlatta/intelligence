@@ -38,7 +38,6 @@ const (
 	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
 	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
 	idlePoll         = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
-	defaultTimeout   = 2 * time.Hour    // a turn running longer fails
 	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long without a break ends (missingFor)
 	silentIdleGrace  = 10 * time.Minute // an idle agent that never answered this long ends its turn
 	maxSentFileBytes = 12 << 20         // the bot files one bot_turn_start carries
@@ -379,7 +378,7 @@ type Engine struct {
 	Container   TurnLauncher   // runtime container (phase 4); nil refuses with ErrContainerV2
 	Models      ModelSuggester // chooses a model group's model for a turn; nil runs only fixed models
 	Settle      time.Duration  // default 1s (gives a trailing transcript entry time to arrive before finalizing)
-	TurnTimeout time.Duration  // default 2h
+	TurnTimeout time.Duration  // of a turn with no limit set for it or its bot; 0: by its kind (time_limit.go)
 	Logf        func(format string, a ...any)
 	// Changes, when set, wakes Run when a host its turns run on reports (an agent went idle), not
 	// only at its tick, and wakes TestGate as its command finishes instead of at its next poll.
@@ -468,13 +467,6 @@ func (e *Engine) settle() time.Duration {
 		return e.Settle
 	}
 	return defaultSettle
-}
-
-func (e *Engine) timeout() time.Duration {
-	if e.TurnTimeout > 0 {
-		return e.TurnTimeout
-	}
-	return defaultTimeout
 }
 
 // pending is a Web Push to send once the change that recorded its notice commits.
@@ -1478,7 +1470,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 // delivered once the turn had ended, it is queued for a turn as any message is. A send_message
 // that steered no message is no concern of the engine.
 func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) error {
-	if err := e.noted(ctx, commandID, c); err != nil {
+	if err := errors.Join(e.noted(ctx, commandID, c), e.toldToWrapUp(ctx, commandID, c)); err != nil {
 		return err
 	}
 	var queued bool
@@ -1645,7 +1637,8 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 }
 
 // reconcile ends running turns whose agents finished (idle, after answering: turn_end.go), errored
-// or went missing, and those running past TurnTimeout.
+// or went missing, and those running past their limit, and
+// warns those that near it (time_limit.go).
 func (e *Engine) reconcile(ctx context.Context) error {
 	list, err := runningTurns(ctx, e.Store.DB, "")
 	if err != nil {
@@ -1658,6 +1651,9 @@ func (e *Engine) reconcile(ctx context.Context) error {
 		if err := e.reconcileOne(ctx, x, now); err != nil {
 			errs = append(errs, fmt.Errorf("reconcile bot turn %s: %w", x.id, err))
 		}
+		if err := e.wrapUp(ctx, x, now); err != nil {
+			errs = append(errs, fmt.Errorf("tell bot turn %s to wrap up: %w", x.id, err))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -1669,7 +1665,13 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 			if err != nil || !ok || !y.sameAgent(x) {
 				return nil, err // it moved since it was read: the next pass sees how
 			}
-			if !y.agentKnown && now.Sub(y.since) <= e.timeout() && e.missingFor(y, now) < agentGoneGrace {
+			late := e.late(y, now)
+			if late {
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET timed_out = true WHERE id = $1`, x.id); err != nil {
+					return nil, err
+				}
+			}
+			if !y.agentKnown && !late && e.missingFor(y, now) < agentGoneGrace {
 				return nil, nil // it was back in between
 			}
 			why, err := diedAwayTx(ctx, tx, x.id, why, now)
@@ -1689,8 +1691,8 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	}
 	missing := e.missingFor(x, now)
 	switch {
-	case now.Sub(x.since) > e.timeout():
-		return fail(fmt.Sprintf("timed out after %s", e.timeout()))
+	case e.late(x, now):
+		return fail(timedOutAfter(e.limit(x)))
 	case x.runtime == RuntimeContainer:
 		// Its agent is in its container's own Paseo daemon, which the host watches and reports on
 		// (finish); the host's agents and transcripts know nothing of it.
@@ -2624,6 +2626,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 			UNION ALL SELECT lane_collect_command_id FROM bot_turns WHERE lane_collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
 			UNION ALL SELECT note_command_id FROM bot_turns WHERE note_command_id IS NOT NULL
+			UNION ALL SELECT wrap_up_command_id FROM bot_turns WHERE wrap_up_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
 		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1 OR c.status = 'queued' AND c.deliver_by <= $1)
 		UNION ALL SELECT c.id::text FROM bot_turn_replaced_starts r JOIN commands c ON c.id = r.command_id

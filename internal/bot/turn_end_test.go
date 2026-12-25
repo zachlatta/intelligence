@@ -571,11 +571,11 @@ func TestAnOldIdleEndsNothingWhileTheHostDoesNotReport(t *testing.T) {
 	f.confirm(false)
 	f.entry("agent-1", 1, f.clock.Now(), asked("first"))
 	f.entry("agent-1", 2, f.clock.Now(), said(progress))
-	for range 10 {
+	for range 3 {
 		f.silence(5 * time.Minute)
 		f.open("with no report")
 	}
-	f.silence(defaultTimeout)
+	f.silence(chatTurnLimit)
 	f.failed("at the turn's limit", "timed out")
 }
 

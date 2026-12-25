@@ -34,6 +34,10 @@ type running struct {
 	reportedAt, receivedAt *time.Time // the server's: when the host's last report, and that entry, came
 	heard                  bool       // every message delivered to the agent for the turn is in its transcript
 	wholeAt                *time.Time // the host's clock: the status its host had read all of the transcript at (transcripts.whole_at)
+	kind                   string
+	ofGoal                 bool
+	limitMinutes           int        // the limit set for the turn, or for its bot; 0: none
+	wrapUpTried, wrapUpAt  *time.Time // when it was last sent word to wrap up, and when that arrived
 	hostAwaySince          *time.Time // since when the host's reports come without its Paseo daemon, and so without agents
 }
 
@@ -43,8 +47,8 @@ func runningTurns(ctx context.Context, q interface {
 }, id string) ([]running, error) {
 	rows, err := q.Query(ctx, `SELECT t.id::text, t.account_id, t.host, t.agent_id, t.runtime, t.outcome, coalesce(a.status, ''), a.id IS NOT NULL,
 			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied OR t.reply_held_at IS NOT NULL, coalesce(x.answered, false),
-			t.note_command_id IS NOT NULL OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
-			greatest(t.noted_at, (SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id)),
+			t.note_command_id IS NOT NULL OR t.wrap_up_command_id IS NOT NULL OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
+			greatest(t.noted_at, t.wrap_up_at, (SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id)),
 			a.updated_at, x.at, h.report_received_at, x.received_at,
 			-- Paseo keeps the id of the command that sent a message as its clientMessageId; a new agent's first has none
 			NOT EXISTS (SELECT 1 FROM (SELECT t.start_command_id AS id WHERE t.reused_agent
@@ -52,8 +56,9 @@ func runningTurns(ctx context.Context, q interface {
 						AND c.status = 'succeeded' AND c.args->>'agentId' = t.agent_id AND c.args->>'behavior' = 'steer') sent
 				WHERE NOT EXISTS (SELECT 1 FROM transcript_entries u WHERE u.host = t.host AND u.agent_id = t.agent_id AND u.kind = 'user_message'
 					AND u.item->>'clientMessageId' = sent.id::text)),
-			tr.whole_at, h.disconnected_since
-		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
+			tr.whole_at, h.disconnected_since,
+			t.kind, t.goal_id IS NOT NULL, coalesce(t.turn_limit_minutes, CASE WHEN t.kind NOT IN ('goal', 'reflect') AND t.goal_id IS NULL THEN b.turn_limit_minutes END, 0), t.wrap_up_tried_at, t.wrap_up_at
+		FROM bot_turns t JOIN bots b ON b.id = t.bot_id LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
 		LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
 		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at,
 				bool_or(e.kind = 'assistant_message' AND e.text <> '') AS answered
@@ -65,7 +70,8 @@ func runningTurns(ctx context.Context, q interface {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
 		var x running
 		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt,
-			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.wholeAt, &x.hostAwaySince)
+			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.wholeAt, &x.hostAwaySince,
+			&x.kind, &x.ofGoal, &x.limitMinutes, &x.wrapUpTried, &x.wrapUpAt)
 	})
 }
 
@@ -122,6 +128,13 @@ func (e *Engine) forgetMissing(list []running) {
 
 // evidence: the turn has answered, replied or kept quiet.
 func (x running) evidence() bool { return x.replied || x.outcome != "" || x.answered }
+
+// ended: x's agent has ended its turn by itself, with an answer or an error. Only the end of its transcript may still be on
+// its way, which is waited for no longer than lateGrace (settleLeft, failAgentError).
+func (x running) ended() bool {
+	return x.runtime == RuntimePaseo && x.agentKnown && !x.stale() &&
+		(x.agentStatus == "error" || x.agentStatus == "idle" && x.evidence() && !x.steerPending)
+}
 
 // sameAgent: x's agent is as it was in y.
 func (x running) sameAgent(y running) bool {

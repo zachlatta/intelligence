@@ -636,6 +636,7 @@ func TestADelayedWakeAlertsDuringAnOutage(t *testing.T) {
 func TestAWakeThatOnlyWaitsIsNotAlerted(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
+	f.e.TurnTimeout = 24 * time.Hour // what works here works long
 	f.bot(f.ann, "test-bot")
 	f.post("test-bot", "Take your time.")
 	f.pass()

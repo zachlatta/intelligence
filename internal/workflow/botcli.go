@@ -40,6 +40,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
       [--reflect=true|false] [--reflect-every <hours>]                               (needs create; primary also needs bot_edit)
+      [--turn-limit <minutes>]
       A bot is drawn as a character with eyes. --shape is one of orb, cloud, squircle, spark, clover, heart, flower,
       drop, pill, tri, house, burst, hex or flake;
       --color one of white, earth, coral, orange, amber, emerald, teal, blue, violet, pink or slate.
@@ -58,10 +59,14 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
+      [--turn-limit <minutes>]
       [--allow-emergency[=false]] [--reflect=true|false] [--reflect-every <hours>] [--keep-host[=false]]
                                                       (needs bot_edit; granting --allow-emergency requires owner approval in settings or via proposal)
       --keep-host has its turns stay on the host of its last one; without, a turn goes to the host with the most room of those that may run
       bots (intelligence hosts bot-turns). Files it keeps outside its bot files stay behind when it moves.
+      --turn-limit is how long one of its chat, routine or topic turns may run before it is stopped (15 to
+      240 minutes; 0 for the default, 20). It is told to wrap up at 10 minutes, or at half a longer limit.
+      Raise it only for a bot whose turns must be long: heavy work belongs in a workflow run.
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. New bots default to 2; 0 resets to the legacy default of 1.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
@@ -299,6 +304,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
 	keepHost := fs.Bool("keep-host", false, "")
 	reflects, reflectEvery := fs.Bool("reflect", false, ""), fs.Int("reflect-every", 0, "")
+	turnLimit := fs.Int("turn-limit", 0, "")
 	setGiven := func(to map[string]any, visited map[string]bool) {
 		for flagName, f := range map[string]struct {
 			key string
@@ -312,6 +318,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		if visited["reflect-every"] {
 			to["reflectEveryHours"] = *reflectEvery
+		}
+		if visited["turn-limit"] {
+			to["turnLimitMinutes"] = *turnLimit
 		}
 	}
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")

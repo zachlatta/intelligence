@@ -834,6 +834,7 @@ func TestATurnBehindOneThatWorksIsNotAlerted(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/failed once %v", name, failed), func(t *testing.T) {
 				t.Parallel()
 				f := newEngineFixture(t)
+				f.e.TurnTimeout = 24 * time.Hour // what works here works long
 				waits, works := setup(f)
 				f.allDay("chief")
 				if failed {
@@ -889,6 +890,7 @@ func TestTwoTurnsThatRecoverAlertNoMore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
+			f.e.TurnTimeout = 24 * time.Hour // what works here works long
 			first, second := setup(f)
 			f.allDay("chief")
 			turns := [2]string{first, second}

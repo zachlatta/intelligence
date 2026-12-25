@@ -291,16 +291,10 @@ func TestR4ProviderErrorAndGateAlertsArePlainTextBotNameFirstWithUrgency(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	var retryTurn Turn
-	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at)
+	retryTurn, err := scanTurn(f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at)
 		VALUES ($1, $2, $3, 'routine', 'background', $4, 'routine', $5) RETURNING `+turnColumns,
-		f.ann, b.ID, b.DefaultThreadID, r.ID, f.clock.Now()).Scan(
-		&retryTurn.ID, &retryTurn.Account, &retryTurn.BotID, &retryTurn.ThreadID, &retryTurn.Kind, &retryTurn.ModelClass,
-		&retryTurn.RoutineID, &retryTurn.GoalID, &retryTurn.GoalRound, &retryTurn.GoalPhase, &retryTurn.Status, &retryTurn.Outcome,
-		&retryTurn.Replied, &retryTurn.NotifyCount, &retryTurn.Host, &retryTurn.Provider, &retryTurn.Model, &retryTurn.AgentID,
-		&retryTurn.Summary, &retryTurn.Error, &retryTurn.CreatedAt, &retryTurn.StartedAt, &retryTurn.FinishedAt,
-		&retryTurn.StartFailures, &retryTurn.StartRetryAt, &retryTurn.StartFailed, &retryTurn.StartUncertain,
-		&retryTurn.RetryOfTurnID, &retryTurn.ExcludeModel, &retryTurn.FromOwner, &retryTurn.AskedMessageID, &retryTurn.Reports, &retryTurn.TopicID, &retryTurn.Held); err != nil {
+		f.ann, b.ID, b.DefaultThreadID, r.ID, f.clock.Now()))
+	if err != nil {
 		t.Fatal(err)
 	}
 

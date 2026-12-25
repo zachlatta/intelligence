@@ -147,6 +147,7 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`repoUrl?, ` +
 	`notifyPolicy?, ` +
 	`maxTurns?, ` +
+	`turnLimitMinutes?, ` +
 	`ownerMain?, ` +
 	`quietHours?, ` +
 	`files?} ` +
@@ -163,6 +164,7 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`(or botIds, to propose the same change for several bots at once, all or none), ` +
 	`optional baseUpdatedAt (RFC 3339 optimistic concurrency check against bots.updated_at), ` +
 	`and bot (partial patch of any bot fields, ` +
+	`turnLimitMinutes (how long one of its chat, routine or topic turns may run before it is stopped, 15 to 240; 0 for the default, 20), ` +
 	`maxTurns (how many of its turns run at once, 1 to 20; new bots default to 2, existing bots with NULL stay at 1, ` +
 	`and 0 resets to the legacy default of 1 on update; e.g. {"maxTurns": 3} lets it chat while a goal and a routine run), ` +
 	`ownerMain (true makes its main chat only the owner and the bot: other bots', agents' and Intelligence's messages, ` +

@@ -49,6 +49,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/reflect", a.botCaller(bot.ActionBotReflect, a.reflectBot))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/retry", a.botCaller(bot.ActionBotTurnRetry, a.retryBotTurn))
+	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/limit", a.write(a.botOwner(a.limitBotTurn)))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/dismiss", a.write(a.botOwner(a.dismissBotTurn)))
 	// a gate test runs a gate once and answers what it said: no firing, turn or failure count
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/test-gate", a.botCaller(bot.ActionBotGateTest, a.testBotGate))
@@ -595,6 +596,25 @@ func (a *app) retryBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
 			_ = a.wf.RefreshBotWaitingRuns(r.Context(), account, t.BotID)
 		}
 		a.botEngine.Kick()
+		botJSON(w, http.StatusOK, t)
+	}
+}
+
+// limitBotTurn: POST /api/bots/{id}/turns/{tid}/limit {"minutes"}: 200 the turn, which may now run so
+// many minutes from when it began (0: as long as its bot's turns may); 409 once it has ended.
+func (a *app) limitBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Minutes int `json:"minutes"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		t, err := a.bots.LimitTurn(r.Context(), account, actor, r.PathValue("id"), r.PathValue("tid"), req.Minutes)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
 		botJSON(w, http.StatusOK, t)
 	}
 }

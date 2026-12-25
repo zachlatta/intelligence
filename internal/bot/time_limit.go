@@ -1,0 +1,159 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+// How long a turn may run. The messages of a chat wait behind its running turn, so one that takes on
+// heavy work itself keeps the owner waiting: at wrapUpAfter it is told to hand the rest on and answer, and
+// at its limit it is stopped and the owner hears of it. A goal's round and a reflection are work meant to
+// take long, with nobody waiting in their chat, and keep goalTurnLimit.
+const (
+	chatTurnLimit = 20 * time.Minute // a chat, routine or topic turn, unless it or its bot has a limit of its own
+	goalTurnLimit = 2 * time.Hour
+	wrapUpAfter   = 10 * time.Minute // or half its limit, when that is longer
+	wrapUpRetry   = 2 * time.Minute  // word to wrap up that did not arrive is sent again after this
+
+	minTurnLimitMinutes = 15
+	maxTurnLimitMinutes = 240
+)
+
+func checkTurnLimit(name string, minutes int) error {
+	if minutes != 0 && (minutes < minTurnLimitMinutes || minutes > maxTurnLimitMinutes) {
+		return bad("%s is %d to %d minutes, or 0 for the default (%d), not %d", name, minTurnLimitMinutes, maxTurnLimitMinutes, int(chatTurnLimit.Minutes()), minutes)
+	}
+	return nil
+}
+
+// long: x is work that is meant to take long, a goal's round or a reflection.
+func (x running) long() bool { return x.ofGoal || x.kind == "goal" || x.kind == KindReflect }
+
+// limit is how long x may run.
+func (e *Engine) limit(x running) time.Duration {
+	switch {
+	case x.limitMinutes > 0:
+		return time.Duration(x.limitMinutes) * time.Minute
+	case e.TurnTimeout > 0:
+		return e.TurnTimeout
+	case x.long():
+		return goalTurnLimit
+	}
+	return chatTurnLimit
+}
+
+// late: x is past its limit and is to be stopped. One whose agent has ended it by itself is not: it ends as any
+// other once its transcript is whole, so an answer given just before the limit is not lost.
+func (e *Engine) late(x running, now time.Time) bool {
+	return now.Sub(x.since) > e.limit(x) && !x.ended()
+}
+
+const timedOutPrefix = "timed out after "
+
+// timedOutAfter is the error of a turn stopped at its limit.
+func timedOutAfter(limit time.Duration) string {
+	return fmt.Sprintf(timedOutPrefix+"%d minutes", int(limit.Minutes()))
+}
+
+// wrapUpDue: x has run long enough to be told to wrap up, and its agent, still at work, was not yet. A
+// container's agent cannot be told: nothing is steered into one.
+func (e *Engine) wrapUpDue(x running, now time.Time) bool {
+	ran, limit := now.Sub(x.since), e.limit(x)
+	return !x.long() && x.runtime == RuntimePaseo && x.agentID != "" && x.agentStatus == "running" && x.outcome == "" &&
+		x.wrapUpAt == nil && !x.steerPending && (x.wrapUpTried == nil || now.Sub(*x.wrapUpTried) >= wrapUpRetry) &&
+		ran >= max(wrapUpAfter, limit/2) && ran < limit
+}
+
+// wrapUp steers word to wrap up into x's agent, once it is due.
+func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
+	if !e.wrapUpDue(x, now) {
+		return nil
+	}
+	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		t, y, ok, err := lockRunning(ctx, tx, x.account, x.id)
+		if err != nil || !ok || !e.wrapUpDue(y, now) {
+			return nil, err // it moved since it was read
+		}
+		b, err := loadBotAny(ctx, tx, x.account, t.BotID)
+		if err != nil {
+			return nil, err
+		}
+		text := wrapUpText(b, t, now.Sub(y.since), e.limit(y))
+		var command *string
+		if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command is tried again later
+			d, err := enqueue(ctx, sp, t.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: t.AgentID, Text: text, Behavior: hostclient.Steer}, steerTTL, now)
+			command = &d.CommandID
+			return err
+		}); err != nil {
+			log.Printf("bot %s: turn %s not told to wrap up: %v", b.ID, t.ID, err)
+			command = nil
+		}
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET wrap_up_command_id = $2::uuid, wrap_up_tried_at = $3 WHERE id = $1`, t.ID, command, now)
+		return nil, err
+	})
+}
+
+func wrapUpText(b Bot, t Turn, ran, limit time.Duration) string {
+	return fmt.Sprintf("--- Time check for your turn %s (bot %s) ---\n\n"+
+		"This turn has run for %d minutes, and other messages may be waiting behind it. It is stopped at %d minutes, and what you have not posted by then is lost. Wrap up now:\n\n"+
+		"- Start nothing new here. Hand what is heavy or slow (a build, a merge, a long browser task) to a Factory Task, with what you found so far; if you cannot start one, leave it undone and say so.\n"+
+		"- Leave nothing half changed.\n"+
+		"- Then reply now: what is done, what is not, and what you handed on. If your whole answer is already sent, or a routine has nothing to tell, answer exactly "+NoReply+".\n\n"+
+		"Your last message of the turn is posted, after a `bot reply` too: give your answer in full.\n",
+		t.ID, b.Slug, int(ran.Minutes()), int(limit.Minutes()))
+}
+
+// toldToWrapUp follows the send_message of wrapUp commandID, if it is one: once delivered, it keeps the
+// turn open a moment, as any follow-up does (reconcile).
+func (e *Engine) toldToWrapUp(ctx context.Context, commandID string, c commandRow) error {
+	_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET wrap_up_command_id = NULL,
+			wrap_up_at = CASE WHEN $2 AND status = 'running' THEN $3 ELSE wrap_up_at END,
+			idle_since = CASE WHEN $2 THEN NULL ELSE idle_since END
+		WHERE wrap_up_command_id = $1`, commandID, c.status == hostclient.CommandSucceeded, e.Store.now())
+	return err
+}
+
+// timedOutNotice is what the owner is told of a turn that was stopped at its limit; unanswered: it leaves
+// a message of theirs without an answer.
+func timedOutNotice(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why string, unanswered bool) (title, body string, err error) {
+	what := "A turn"
+	if t.RoutineID != nil {
+		var name string
+		if err := tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", "", err
+		}
+		if what = "A routine"; name != "" {
+			what = fmt.Sprintf("The routine %q", name)
+		}
+	}
+	body = what + " ran too long and was stopped: it " + why + "."
+	if unanswered {
+		body = "Your message was not answered. " + body
+	}
+	return b.Name + " was stopped after " + strings.TrimPrefix(why, timedOutPrefix), body + " What it had already done stays done.", nil
+}
+
+// LimitTurn gives the account's unfinished turn turnID of the bot ref names minutes to run, counted from
+// when it began to, in place of its bot's limit; 0 takes that back.
+func (s *Store) LimitTurn(ctx context.Context, account int64, actor Actor, ref, turnID string, minutes int) (Turn, error) {
+	if err := checkTurnLimit("minutes", minutes); err != nil {
+		return Turn{}, err
+	}
+	return s.changeBotTurn(ctx, account, actor, "", ref, turnID, func(tx pgx.Tx, _ Bot, t Turn, _ time.Time) error {
+		switch t.Status {
+		case TurnQueued, TurnStarting, TurnRunning:
+		default:
+			return conflict("turn %s already %s", t.ID, t.Status)
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET turn_limit_minutes = nullif($2, 0) WHERE id = $1`, t.ID, minutes)
+		return err
+	})
+}

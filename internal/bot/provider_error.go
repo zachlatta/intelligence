@@ -263,7 +263,14 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	var p *pending
 	var err error
 	if t.Kind == KindComms {
-		return nil, topicTurnFailedTx(ctx, tx, account, t, why, now)
+		if err := topicTurnFailedTx(ctx, tx, account, t, why, now); err != nil || !t.TimedOut {
+			return nil, err
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = NULL WHERE id = $1`, t.ID) // told in its topic, and yet to be told here
+		if err != nil {
+			return nil, err
+		}
+		return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 	}
 	if t.RoutineID != nil {
 		var pausedNow bool
@@ -274,7 +281,7 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		// (sent now or after quiet hours) cover the failure; a manual run of an already
 		// auto_paused routine still alerts on failure.
 		if pausedNow {
-			if t.RetryOfTurnID != nil {
+			if t.RetryOfTurnID != nil || t.TimedOut {
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 					return nil, err
 				}
@@ -293,6 +300,9 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 			}
 		}
 		return p, nil
+	}
+	if t.TimedOut { // whatever else it did, the owner hears that it was stopped
+		return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 	}
 	unansweredOwnerMsg, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 	if err != nil {
@@ -398,7 +408,9 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	if err != nil {
 		return nil, err
 	}
-	if settled {
+	if settled && t.TimedOut {
+		card = "" // its message has its answer, but the owner still hears that it was stopped, in a notice of no question
+	} else if settled {
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at=$2 WHERE id=$1`, t.ID, now)
 		return nil, err
 	}
@@ -457,6 +469,15 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 			body = fmt.Sprintf("A routine failed after retrying: %s", detail)
 		}
 	}
+	if t.TimedOut && t.Kind != "goal" && t.GoalID == nil {
+		unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+		if err != nil {
+			return nil, err
+		}
+		if title, body, err = timedOutNotice(ctx, tx, b, t, detail, unanswered); err != nil {
+			return nil, err
+		}
+	}
 	return noticeMessageTx(ctx, tx, b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID), "bot_alert", title, body, urgency, now)
 }
 
@@ -474,6 +495,7 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 		  AND (settled_at IS NOT NULL OR kind <> 'goal' AND goal_id IS NULL)
 		  AND (
 		    retry_of_turn_id IS NOT NULL
+		    OR timed_out AND kind NOT IN ('goal', 'reflect') AND goal_id IS NULL
 		    OR (NOT start_failed
 		        AND kind IN ('message', 'goal')
 		        AND NOT EXISTS (SELECT 1 FROM bot_turns r WHERE r.retry_of_turn_id = bot_turns.id))
@@ -521,7 +543,7 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 					_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
 					return nil, err
 				}
-			} else if t.RetryOfTurnID == nil {
+			} else if t.RetryOfTurnID == nil && !t.TimedOut {
 				unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 				if err != nil {
 					return nil, err

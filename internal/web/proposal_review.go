@@ -188,6 +188,13 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 		return strconv.Itoa(n)
 	}
 	add("Turns at once", turnsStr(a.MaxTurns), turnsStr(b.MaxTurns))
+	limitStr := func(s *bot.BotSnapshot) string {
+		if s.TurnLimitMinutes == nil || *s.TurnLimitMinutes == 0 {
+			return ""
+		}
+		return strconv.Itoa(*s.TurnLimitMinutes) + " minutes"
+	}
+	add("Longest turn", limitStr(a), limitStr(b))
 	mainStr := func(on bool) string {
 		if on {
 			return "only you and the bot; other work in the background"

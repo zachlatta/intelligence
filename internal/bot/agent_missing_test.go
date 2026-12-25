@@ -51,6 +51,7 @@ func (f *endFixture) passes(d time.Duration, when string) {
 func sixMinutes(t *testing.T, text string) *endFixture {
 	t.Helper()
 	f := newEndFixture(t)
+	f.e.TurnTimeout = 24 * time.Hour // no word to wrap up in between
 	f.ask("What is on this week?")
 	f.confirm(false)
 	f.back("running")

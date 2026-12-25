@@ -291,6 +291,7 @@ func TestALaneThatCannotStartAlertsWhileOthersDo(t *testing.T) {
 func TestATurnWaitingForAPlaceIsNotAlerted(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
+	f.e.TurnTimeout = 24 * time.Hour // what works here works long
 	f.laneHosts()
 	f.bot(f.ann, "chief")
 	f.maxTurns("chief", 2)

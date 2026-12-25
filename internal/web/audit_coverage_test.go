@@ -202,6 +202,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bots/{id}/reflect":                            {ExemptReason: "a reflection asked for is a turn of its own on bot_turns, with who asked in created_by"},
 	"POST /api/bot-alerts":                                   {ExemptReason: "a device's alert is itself the record: bot_alert_deliveries keeps its key, text and time"},
 	"POST /api/bots/{id}/turns/{tid}/retry":                  {Trail: "audit_events", ExemptReason: "a retry that resumes a paused bot or routine is audited; the retry of the turn itself is on bot_turns"},
+	"POST /api/bots/{id}/turns/{tid}/limit":                  {ExemptReason: "bot turn execution control recorded on bot_turns"},
 	"POST /api/bots/{id}/turns/{tid}/dismiss":                {ExemptReason: "ephemeral UI dismissal of a failed turn notice"},
 	"POST /api/bots/{id}/routines/{rid}/test-gate":           {ExemptReason: "stateless dry-run gate command test; mutates no persisted state"},
 	"POST /api/bots/{id}/test-gate":                          {ExemptReason: "stateless dry-run gate command test; mutates no persisted state"},

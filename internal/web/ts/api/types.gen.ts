@@ -251,6 +251,7 @@ export interface BotSpec {
   ownerMain?: boolean | null;
   allowEmergencyNotices: boolean;
   maxTurns?: number;
+  turnLimitMinutes?: number;
   quietHours?: BotQuietHours | null;
   reflectEnabled?: boolean | null;
   reflectEveryHours?: number | null;
@@ -282,6 +283,7 @@ export interface BotPatch {
   repoUrl?: string | null;
   notifyPolicy?: string | null;
   maxTurns?: number | null;
+  turnLimitMinutes?: number | null;
   ownerMain?: boolean | null;
   allowEmergencyNotices?: boolean | null;
   quietHours?: BotQuietHours | null;
@@ -321,6 +323,7 @@ export interface Bot {
   repoUrl: string;
   notifyPolicy: string;
   maxTurns: number;
+  turnLimitMinutes: number;
   ownerMain: boolean;
   allowEmergencyNotices: boolean;
   backgroundThreadId?: string;
