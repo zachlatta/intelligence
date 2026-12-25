@@ -51,8 +51,9 @@ type Daemon struct {
 	created            map[string]map[string]any // what each creation idempotency key made
 	createdRequest     map[string]string         // each creation key's request, to refuse a different one
 	refuseCreateAgent  func(msg map[string]any) string
-	moves              int  // MoveAgent calls
-	live               bool // Live
+	moves              int             // MoveAgent calls
+	live               bool            // Live
+	starting           map[string]bool // live agents that have not begun
 	nextID             int
 
 	schedules   []map[string]any  // schedules.go
@@ -190,6 +191,11 @@ func (f *Daemon) AgentStatus(id string) string {
 func (f *Daemon) MoveAgent(id, status string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.moveLocked(id, status)
+}
+
+func (f *Daemon) moveLocked(id, status string) {
+	f.beginLocked(id)
 	i := f.find(f.agents, id)
 	if i < 0 {
 		return

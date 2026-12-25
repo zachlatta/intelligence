@@ -24,6 +24,7 @@ func (f *Daemon) Rewrite(agent string, item map[string]any) {
 }
 
 func (f *Daemon) writeLocked(agent string, item map[string]any, last bool) {
+	f.beginLocked(agent)
 	if f.timelines == nil {
 		f.timelines = map[string]timeline{}
 	}
@@ -41,12 +42,25 @@ func (f *Daemon) now() string {
 	return time.Now().UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 }
 
-// startLocked has the live daemon's new agent a begin its work on its first message.
+// startLocked has the live daemon's new agent a begin its work on its first message in a moment.
 func (f *Daemon) startLocked(a map[string]any) {
 	id, _ := a["id"].(string)
 	a["status"], a["createdAt"], a["updatedAt"] = "idle", f.now(), f.now()
-	time.AfterFunc(50*time.Millisecond, func() {
-		f.Write(id, map[string]any{"type": "user_message", "text": "first", "clientMessageId": "client-" + id})
-		f.MoveAgent(id, "running")
-	})
+	if f.starting == nil {
+		f.starting = map[string]bool{}
+	}
+	f.starting[id] = true
+	time.AfterFunc(50*time.Millisecond, func() { f.begin(id) })
+}
+
+func (f *Daemon) begin(id string) { f.mu.Lock(); f.beginLocked(id); f.mu.Unlock() }
+
+// beginLocked has a new agent begin, unless it has: when its moment is over, or before the first thing it does.
+func (f *Daemon) beginLocked(id string) {
+	if !f.starting[id] {
+		return
+	}
+	delete(f.starting, id)
+	f.writeLocked(id, map[string]any{"type": "user_message", "text": "first", "clientMessageId": "client-" + id}, false)
+	f.moveLocked(id, "running")
 }
