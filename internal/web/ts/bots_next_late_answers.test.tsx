@@ -19,8 +19,9 @@ describe("while an answer is late", () => {
   let dom: DomEnv;
   let engine: Engine;
   let root: Root;
-  let held: { query: string; answer: (rows: unknown[][]) => Promise<void> }[]; // the SQL not answered yet
+  let held: { query: string; answer: (rows: unknown[][]) => Promise<void>; fail: () => Promise<void> }[]; // the SQL not answered yet
   let holds: RegExp | null;
+  let saved: (() => void) | null; // ends the save under way
   let rows: (query: string) => unknown[][];
 
   const settle = async (): Promise<void> => {
@@ -41,13 +42,15 @@ describe("while an answer is late", () => {
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
     held = [];
     holds = null;
+    saved = null;
     const json = (out: unknown): Response => new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json", "X-Intelligence-App": "1" } });
     globalThis.fetch = ((url: string, init?: RequestInit) => {
       if (String(url).endsWith("/threads")) return Promise.resolve(json({ id: "th-new" }));
+      if (init?.method === "PUT") return new Promise<Response>((done) => { saved = () => done(json({})); });
       if (!String(url).startsWith("/api/sql")) return Promise.resolve(json({}));
       const query = (JSON.parse(String(init?.body)) as { query: string }).query;
       if (!holds?.test(query)) return Promise.resolve(json({ columns: [], rows: rows(query) }));
-      return new Promise<Response>((done) => held.push({ query, answer: async (r) => { done(json({ columns: [], rows: r })); await settle(); } }));
+      return new Promise<Response>((done, fail) => held.push({ query, answer: async (r) => { done(json({ columns: [], rows: r })); await settle(); }, fail: async () => { fail(new Error("the connection was lost")); await settle(); } }));
     }) as unknown as typeof fetch;
   });
   afterEach(async () => {
@@ -76,4 +79,50 @@ describe("while an answer is late", () => {
     await held[0]?.answer([main]);
     expect(chat()).toContain("This thread is not here any more.");
   });
+
+  const settings = (role: string): unknown[] => ["Alpha", "", role, false, "", "", "claude", "example", "", "", "", "", "paseo", "", "important", "", "", "", "", "", false, false, false, false, false, false, "", false, "24", "", "", ""];
+  const role = (): HTMLTextAreaElement => document.querySelector("form[aria-label='Bot settings'] textarea[name=role]") as HTMLTextAreaElement;
+  const write = (words: string): void => {
+    role().value = words;
+    flushSync(() => role().dispatchEvent(new Event("input", { bubbles: true })));
+  };
+  const tab = async (name: string): Promise<void> => {
+    flushSync(() => [...document.querySelectorAll<HTMLElement>("[role=tab]")].find((t) => t.textContent === name)?.click());
+    await settle();
+  };
+  const openSettings = async (): Promise<void> => {
+    rows = (q) => (q.includes("reflect_every_hours") ? [settings("Before")] : []);
+    open("/bots/alpha#settings");
+    await settle();
+    expect(role().value).toBe("Before");
+    holds = /reflect_every_hours/;
+  };
+
+  test("settings opened again have the newest answer, also when it comes after an older one was shown, unless the reader has begun to change them", async () => {
+    await openSettings();
+    await tab("Memory");
+    await tab("Settings");
+    expect(role().value).toBe("Before");
+    await held.shift()?.answer([settings("Since changed")]);
+    expect(role().value).toBe("Since changed");
+
+    await tab("Memory");
+    await tab("Settings");
+    write("Being written");
+    await held.shift()?.answer([settings("Changed again")]);
+    expect(role().value).toBe("Being written");
+  });
+
+  test("a field the reader has gone to keeps the focus, and their place in it, when the newer answer comes", async () => {
+    await openSettings();
+    await tab("Memory");
+    await tab("Settings");
+    role().focus();
+    role().setSelectionRange(2, 4);
+    await held.shift()?.answer([settings("Since changed")]);
+    expect(role().value).toBe("Since changed");
+    expect(document.activeElement === role()).toBe(true);
+    expect([role().selectionStart, role().selectionEnd]).toEqual([2, 4]);
+  });
+
 });

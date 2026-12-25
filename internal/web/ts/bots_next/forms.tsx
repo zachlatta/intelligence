@@ -1,7 +1,7 @@
 // The New bot form and a bot's settings: the same fields, sent as ../bots/logic.ts
 // botSpec and botPatch make them.
 
-import { cloneElement, useEffect, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
+import { cloneElement, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotReflectResponse, BotRosterRow, BotSpec } from "../api/types.gen";
 import { Unarchive } from "./archive";
@@ -181,17 +181,40 @@ const both = (a: unknown, b: unknown): string => (a || b ? `${String(a)}/${Strin
 
 export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
   const { rows, error } = useQuery(settingsQuery(bot.id));
+  const changed = useRef(false); // the reader has begun to change them
+  const drawn = useRef("");
+  const box = useRef<HTMLDivElement>(null);
+  const at = useRef<{ field: number; from: number | null; to: number | null } | null>(null); // where the reader is in a form about to be made anew
+  useLayoutEffect(() => {
+    const was = at.current;
+    at.current = null;
+    if (!was) return;
+    const el = box.current?.querySelector("form")?.elements[was.field];
+    if (!(el instanceof HTMLElement)) return;
+    el.focus({ preventScroll: true });
+    if (was.from !== null && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) el.setSelectionRange(was.from, was.to);
+  });
   const r = rows?.[0];
   if (!r) return <p className={error ? "text-red" : "meta"}>{error || "Loading…"}</p>;
   const s = r.map((x) => (x == null ? "" : String(x)));
-  const at = (i: number): string => s[i] ?? "";
+  const col = (i: number): string => s[i] ?? "";
   const now: Defaults = {
-    name: at(0), emoji: at(1), role: at(2), primary: r[3] === true, modelGroup: at(4), bgModelGroup: at(5), model: both(at(6), at(7)), thinking: at(8),
-    bgModel: both(at(9), at(10)), bgThinking: at(11), runtime: at(12), host: at(13), notifyPolicy: at(14), quietStart: at(15), quietEnd: at(16),
-    quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true, allowEmergencyNotices: r[25] === true, maxTurns: at(26),
-    reflectEnabled: r[27] === true, reflectEveryHours: at(28),
+    name: col(0), emoji: col(1), role: col(2), primary: r[3] === true, modelGroup: col(4), bgModelGroup: col(5), model: both(col(6), col(7)), thinking: col(8),
+    bgModel: both(col(9), col(10)), bgThinking: col(11), runtime: col(12), host: col(13), notifyPolicy: col(14), quietStart: col(15), quietEnd: col(16),
+    quietTz: col(17), repo: col(18), repoUrl: col(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true, allowEmergencyNotices: r[25] === true, maxTurns: col(26),
+    reflectEnabled: r[27] === true, reflectEveryHours: col(28),
   };
-  return <SettingsForm bot={bot} now={now} last={{ at: at(29), status: at(30), summary: at(31) }} />;
+  // It shows the last answer it had until a new one comes, and starts over with that when it says otherwise: saved as they
+  // were, old settings would undo what was changed since. What the reader has begun to change stays, and so does their place.
+  const next = JSON.stringify(now);
+  if (!changed.current && next !== drawn.current) {
+    const el = document.activeElement;
+    const field = [...(box.current?.querySelector("form")?.elements ?? [])].indexOf(el as Element);
+    const text = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
+    at.current = field < 0 ? null : { field, from: text?.selectionStart ?? null, to: text?.selectionEnd ?? null };
+    drawn.current = next;
+  }
+  return <div ref={box} className="flex flex-col gap-5" onInput={() => { changed.current = true; }}><SettingsForm key={drawn.current} bot={bot} now={now} last={{ at: col(29), status: col(30), summary: col(31) }} /></div>;
 }
 
 /** LastReflection is the bot's newest reflection: when the last good one was, and what became of the newest. */
