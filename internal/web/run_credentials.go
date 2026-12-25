@@ -146,6 +146,8 @@ type credentialJSON struct {
 	Generation         int       `json:"generation"`
 	HardExpiresAt      time.Time `json:"hard_expires_at"`
 	IdleTimeoutSeconds int64     `json:"idle_timeout_seconds"`
+	// AccountID is whose run it is: a host's saved copies of repositories are one account's each.
+	AccountID int64 `json:"account_id,omitempty"`
 }
 
 type gatewayTokenJSON struct {
@@ -207,7 +209,7 @@ func (a *app) mintRunCredential(acct accounts.Account, host string) http.Handler
 		a.requestRunSecrets(r.Context(), acct.ID, owner.RunID)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
-			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
+			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second), AccountID: acct.ID})
 	}
 }
 

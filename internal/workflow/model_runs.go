@@ -55,7 +55,8 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 				OR coalesce(login_expires_at <= now(), false) AS broken
 			FROM broker_provider_logins WHERE account_id = $1 AND provider = $3 AND enabled
 			  AND EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = $2 AND g.provider = $3 AND g.account = ''
-				AND g.gateway AND g.ok AND g.received_at > now() - interval '15 minutes')) b ON b.login = p.account`,
+				AND g.gateway AND g.ok AND (g.received_at > now() - interval '15 minutes'
+				  OR broker_provider_logins.status = 'active' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name = g.host AND h.connected)))) b ON b.login = p.account`,
 		account, host, provider, usedUpPct, ofGroup)
 	if err != nil {
 		return "", err

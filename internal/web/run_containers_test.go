@@ -133,11 +133,21 @@ func TestRunContainerRoutes(t *testing.T) {
 	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"creating"}`, hdr(keyB), http.StatusForbidden)
 	post("/api/v2/runs/"+v1+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"creating"}`, hdr(keyA), http.StatusConflict)
 	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"sleeping"}`, hdr(keyA), http.StatusBadRequest)
-	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"ready","head":"`+head1+`"}`, hdr(keyA), http.StatusOK)
+	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"ready","head":"`+head1+`","detail":"checkout from the saved copy in 14.2 s"}`, hdr(keyA), http.StatusOK)
+	// How it made its checkout is in its phases, and on its page.
+	if n := countRows(t, d, `SELECT count(*) FROM run_container_events WHERE run_id = $1::uuid AND phase = 'ready' AND detail LIKE 'checkout from the saved copy in %'`, run); n != 1 {
+		t.Fatalf("%d ready phases say where the checkout is from", n)
+	}
+	if page := call(t, h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String(); !strings.Contains(page, "Repository from the saved copy in 14.2 s") {
+		t.Fatal("the run's page does not say where its checkout is from")
+	}
 
 	var cred credentialJSON
 	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", `{"container_id":"`+c0+`","generation":0,"image_digest":"`+publishTestImageDigest(t, d)+`"}`, hdr(keyA), http.StatusCreated), &cred)
 	root := cred.Token
+	if cred.AccountID == 0 || countRows(t, d, `SELECT count(*) FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`, run, cred.AccountID) != 1 {
+		t.Fatalf("the credential's account is %d, not the run's", cred.AccountID)
+	}
 
 	// No checkpoint yet.
 	post("/api/v2/runs/"+run+"/checkpoints/latest", `{"container_id":"`+c0+`"}`, hdr(keyA, root), http.StatusNotFound)

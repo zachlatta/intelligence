@@ -261,7 +261,9 @@ function modelGroupHost(hosts, candidates) {
         card,
         "reason",
         best
-          ? "Ranked by available quota and time to reset."
+          ? best.reason // a stale-meter fallback, which ranks below every fresh one
+            ? best.reason + ": no login with a fresh meter is eligible, so this goes by its last reading."
+            : "Ranked by available quota and time to reset."
           : held
             ? "The host's active login cannot serve. The next suggestion asks the host to switch every " +
               held.provider +
@@ -291,7 +293,7 @@ function modelGroupHost(hosts, candidates) {
         text(
           row,
           "status",
-          c.eligible ? "Available" : c.reason,
+          c.eligible ? c.reason || "Available" : c.reason,
         );
         alternatives.append(row);
       }

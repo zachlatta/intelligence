@@ -34,6 +34,9 @@ type hostRunner struct {
 	// ToolsDir is HOST_RUNNER_TOOLS_DIR: a directory of tools the runtime image does not bake (pdw,
 	// in its bin/), mounted read-only in every run container; unset mounts none.
 	ToolsDir string
+	// SavedCopies is HOST_RUNNER_SAVED_COPIES: runs start from copies of their repositories the host
+	// keeps; on unless it is off.
+	SavedCopies bool
 }
 
 // hostRunnerConfig reads HOST_RUNNER and its variables: nil when it is off (the default).
@@ -41,7 +44,7 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 	switch v := getenv("HOST_RUNNER"); v {
 	case "", "off":
 		for _, k := range []string{"HOST_RUNNER_STATE_DIR", "HOST_RUNNER_GATEWAY_URL", "HOST_RUNNER_GATEWAY_PROXY", "HOST_RUNNER_GATEWAY_ADDRS",
-			"HOST_RUNNER_NFT", "HOST_RUNNER_BINARY", "HOST_RUNNER_TRANSCRIPTS_DIR", "HOST_RUNNER_TOOLS_DIR"} {
+			"HOST_RUNNER_NFT", "HOST_RUNNER_BINARY", "HOST_RUNNER_TRANSCRIPTS_DIR", "HOST_RUNNER_TOOLS_DIR", "HOST_RUNNER_SAVED_COPIES"} {
 			if getenv(k) != "" {
 				return nil, fmt.Errorf("%s is set but HOST_RUNNER is not on", k)
 			}
@@ -75,6 +78,13 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 	}
 	if r.ToolsDir = strings.TrimSpace(getenv("HOST_RUNNER_TOOLS_DIR")); r.ToolsDir != "" && !filepath.IsAbs(r.ToolsDir) {
 		return nil, fmt.Errorf("HOST_RUNNER_TOOLS_DIR %q: want an absolute path", r.ToolsDir)
+	}
+	switch v := strings.TrimSpace(getenv("HOST_RUNNER_SAVED_COPIES")); v {
+	case "", "on":
+		r.SavedCopies = true
+	case "off":
+	default:
+		return nil, fmt.Errorf("HOST_RUNNER_SAVED_COPIES %q: want on or off", v)
 	}
 	raw := strings.TrimSpace(getenv("HOST_RUNNER_GATEWAY_URL"))
 	u, err := url.Parse(raw)
@@ -177,7 +187,7 @@ func runCheckpointsConfig(getenv func(string) string) (*devbox.ObjectStore, erro
 // runnerManagerConfig is the host's runner.HostConfig, less what needs the running client.
 func (r *hostRunner) managerConfig() runner.HostConfig {
 	return runner.HostConfig{StateDir: r.StateDir, Policy: r.Policy, Binary: r.Binary, GatewayURL: r.GatewayURL,
-		GatewayProxy: r.GatewayProxy, Hosts: r.Hosts, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, ToolsDir: r.ToolsDir, Engine: runner.Docker{},
+		GatewayProxy: r.GatewayProxy, Hosts: r.Hosts, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, ToolsDir: r.ToolsDir, SavedCopies: r.SavedCopies, Engine: runner.Docker{},
 		Network: &netfw.Manager{NFT: r.NFT}}
 }
 

@@ -2024,7 +2024,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   the repository (`--filter=blob:none`) onto the run branch from `origin/<base>` (the default
   branch unless named), and restores the checkpoint in `io/restore` onto a fresh clone: the bundle
   (checked against its sha256 and `git bundle verify`), then the diff. A checkout the work
-  directory already has (a restarted container) is kept as is. With a gateway proxy, git's HTTPS goes
+  directory already has (a restarted container) is kept as is. A workflow run's clone starts from the
+  host's saved copy of the repository when it has one (Saved copies of repositories (V2), below).
+  With a gateway proxy, git's HTTPS goes
   through its CONNECT port with the gateway token. It then starts the run's own Paseo daemon
   through `intelligence-runtime-env` (so its agents get the gateway logins, at its relay) and serves it on
   `io/paseo.sock`, a Unix socket it bridges to the daemon's loopback port, with the daemon's local
@@ -2428,6 +2430,70 @@ the whole of it on fenced networks: a small repository's setup, check and gate r
 name, and neither the service nor the run container reaches the internet, the host or another run's
 service. They skip without Docker, and the second without `nft`.
 `INTELLIGENCE_REGISTRY_TEST=1` has `TestDockerRemovesOnlyAnUnusedImage` pull a small image and remove it.
+
+### Saved copies of repositories (V2)
+
+A host keeps one copy of each repository its V2 workflow runs use, per account, and a new run container
+gets the repository's data from it and only what is new from GitHub. The run starts at the same commit,
+with the same refs, configuration and files, as with a whole download. `HOST_RUNNER_SAVED_COPIES=off`
+turns it off: every start downloads, nothing is asked or said about copies, and those there are go when
+the host client starts. V1 runs, bots' turns and repositories that are not on github.com have no part in
+it. `internal/runner/savedcopy.go` is the store; `repocopy.go` fills it with repositories.
+
+**A start.** Before the container exists, the host asks the server for the run's own login to the
+repository, as the run's `git-credential` does, and has GitHub answer it (`git ls-remote`, the login sent
+with the first request, so GitHub judges it for a public repository too). Only if both accept does the
+host look whether it has a copy. It then copies the copy's files into the run's work directory
+(`/work/.saved-copy`), checking each one's SHA-256 as it goes. The runner makes the checkout's repository
+around those files, fetches every branch and tag from GitHub with the run's login, and checks out. A run
+that may not read the repository gets nothing, and hears what it would hear if there were no copy. A copy
+is under its account's id, which the server gives with the run credential; a server that gives none, no
+copy.
+
+**The copy** is Git's pack files of the default branch (every commit and tree, and the files of the newest
+commit) and a record, `copy.json`, that lists them with their sizes and checksums, in
+`<HOST_RUNNER_STATE_DIR>/saved-copies/<sha256 of kind, account and name>/`. It has no Git configuration,
+hooks, refs or remote, and no login. Only the host writes it: once a run that was let in is ready, the
+host fetches the default branch from GitHub, with that run's login, in a scratch repository with no
+configuration of anyone's. Nothing is taken from a run's checkout.
+
+**A run cannot change it.** No container has the store mounted, and what a run gets are new files of its
+own: not a mount, and not hard links, which would be the same files under a second name. The host puts
+them there when no container of the run exists, in a directory it has just made.
+
+**When something is wrong** the start downloads as it always did, and says why in its phases. A file that
+is missing, cut short or changed does not match the record, and the copy is thrown away. One whose files
+match but that Git cannot use is made anew after the start. The record is replaced last, by a rename, so
+half a refresh is never read: what a host client that stopped left is removed by the next refresh. Starts
+at once each copy for themselves; one refresh runs at a time on a host, and the others then find it done.
+After a force-push to the default branch, or when another branch becomes the default, the copy is made
+anew, without what was taken out; it is made anew too once it has over 240 files (about 30 refreshes).
+
+**Limits**, checked every hour and at each refresh. A copy goes 72 hours after its last refresh; every
+start of its repository refreshes it. The disk is low under 20 GiB free, what the scheduler books for one
+run: then nothing is saved, and the copies refreshed longest ago go until it is not. All copies together
+take at most 20 GiB and one a quarter of that. On a disk under 200 GiB each 20 GiB is a tenth of the disk
+instead. When the disk cannot be read, nothing is saved and no copy goes for its space. A repository over
+the limit for one is remembered as such for 72 hours and downloaded each time.
+A copy is moved out of the way before it is removed, and only while no start is reading any.
+
+**State.** The `ready` phase in `run_container_events` says where the checkout is from and how long it
+took, the host's part (login, copying) included: `checkout from the saved copy in 14.2 s`, or `checkout
+downloaded in 120.0 s: no saved copy yet` with the reason. The run's page says it too. A start with the
+setting off, or that kept a checkout it had, says nothing there.
+
+```sql
+-- starts from the copy beside downloaded ones, by host and repository
+SELECT e.host, r.repo, CASE WHEN e.detail LIKE 'checkout from the saved copy%' THEN 'copy' ELSE 'downloaded' END AS source,
+       count(*) AS starts, percentile_cont(0.5) WITHIN GROUP (ORDER BY s.seconds) AS median_s, max(s.seconds) AS worst_s
+FROM run_container_events e JOIN workflow_runs r ON r.id = e.run_id
+CROSS JOIN LATERAL (SELECT substring(e.detail FROM ' in ([0-9.]+) s')::float8 AS seconds) s
+WHERE e.phase = 'ready' AND e.detail LIKE 'checkout %' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
+
+-- why starts were downloaded
+SELECT split_part(detail, ' s: ', 2) AS why, count(*) FROM run_container_events
+WHERE phase = 'ready' AND detail LIKE 'checkout downloaded%' GROUP BY 1 ORDER BY 2 DESC;
+```
 
 ### Run container liveness (V2)
 
@@ -3826,8 +3892,9 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
 - **Model groups.** A V2 run's agents use the gateway's logins, so its model suggestions never ask
   its host to switch login (`switch_login`): the host's own agents keep theirs. A wait for a model
   group's quota (`workflow_model_waits`) stays open through `waiting_gateway`, `waiting_quota` and
-  `waiting_budget`, and when the group has an eligible model again and the run is `running` with
-  its container `ready`, the orchestrator in that container gets one message to go on. A project
+  `waiting_budget`, and when the group has an eligible model again and the run is `running`,
+  `stalled` or `waiting_quota` with its container `ready`, the orchestrator in that container gets
+  one message to go on and the run is `running`. A project
   finder or orchestrator on a model group is given its model when its container is ready; with none
   eligible the run waits there (`starting` or `finding_project`, with a `model_wait` event) and that
   agent starts within a minute of quota's return.
@@ -4974,7 +5041,8 @@ may fill them, in Intelligence), never approves proposals that create or change 
 bot, schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
 bot proposal (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`) at all. It never issues secrets or approves tokens, never answers a run
-waiting on secrets, never retries or moves a run, and never cancels another's or Zach's own runs:
+waiting on secrets or one whose ask is blocked by credential, money, destructive or security,
+never retries or moves a run, and never cancels another's or Zach's own runs:
 those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
 runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's
@@ -5113,8 +5181,18 @@ selected its repository yet is covered by no repo scope.
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
    token inputs per run per hour, 409). `approve` takes `--hold 'land after run <id> lands'` or
-   `--hold "land after run <id>'s watch ends"` (Approved changes and holds). A run waiting on secrets is
-   answered only by Zach, on its page or in its sign-off card (409).
+   `--hold "land after run <id>'s watch ends"` (Approved changes and holds). A run waiting on secrets, or
+   on an ask with `--blocked-by credential`, `money`, `destructive` or `security` (also one asked ahead,
+   carried by a later ask, or asked again after a hold broke), is answered only by Zach, on its page or
+   in its sign-off card: a token's approve, deny and reply are all refused (409), because each would end
+   the ask before Zach saw it. A bot's session is a token too. `input` stays allowed while such an ask
+   made ahead is open: it answers nothing, and the ask stays open.
+   Text that looks like a secret (`LooksLikeSecretReply`) is stored encrypted as the run's `Credential`
+   and the run gets only how to fetch it. The answer (`{"message", "runId", "status",
+   "storedAsSecret"}`) then has `storedAsSecret` true and a warning in `message`, which the CLIs print,
+   so the sender knows the words did not arrive as text; neither repeats them. A path is no secret: one
+   with two or more slashes, or one folder and a file with a common extension whose names are plain
+   words, numbers, dates or hex (`docs/plan-2026.md`).
    `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
    `canceled`, its `cancel` event says who and why, no notice is sent and its branch stays.
@@ -5655,9 +5733,10 @@ usage and just after work begins. When two recent in-progress readings show the 
 forward before it arrives, the score uses the remaining quota percentage. Each suggestion
 charges the pool 2 points of a 5-hour window, or the same work as a share of a longer window but
 at least half a point (a weekly Claude meter moved about 0.15 points per suggestion under a busy
-fleet). The charge lasts until the pool's next meter reading, at most 60 minutes: by then the
+fleet). The charge lasts until the pool's next meter reading, at most 2 hours: by then the
 reading shows much of the work already spent, and the 5% reserve covers the rest. Fable counts
-from the older of its two weekly readings. Suggestions require fresh meters and a 5%
+from the older of its two weekly readings. Suggestions require fresh meters (read in the last 15
+minutes; the fallback below is the one exception) and a 5%
 reserve, including in shorter windows of the selected pool. Fable must clear both its own weekly
 cap and the shared Claude cap, and its ranking uses the lower of the two remaining percentages.
 Claude's recent suggestions count toward the shared weekly reserve. A login a host is not using
@@ -5677,6 +5756,30 @@ Before another worker, refresh with
 `intelligence workflow suggest --run <id> s_tier_model` (`--exclude provider/model` skips a route).
 Queued runs allocate when they launch; startup retries rebuild the prompt with fresh suggestions.
 Direct edits and proposal approvals validate group tokens before saving a workflow.
+
+**When a meter goes quiet** (no reading for 15 minutes, `usage_current.stale`), its login stays
+eligible for up to 2 hours as a last resort: `reason` is `Stale meter fallback` with `eligible`
+true, and its `score` is 200 lower, so every candidate with a fresh meter ranks first. The
+suggestion says it goes by an old reading, and `last_observed` (the time it and Plans give) is that
+of the oldest limiting window. Every window that limits the model (its own, both of Fable's weeks,
+the pool's shorter ones) must have been read in those 2 hours, not have reached its reset, and have
+had more left than the reserve plus 10 points, and never 15% or less. The login must be in use on
+the host (none is switched to on an old reading, but a fallback does not wait for a better login the
+host holds: it is handed out while the switch to that one is asked for as above) and healthy: no
+open login incident of it, or of an unknown login of its provider, on any of the account's hosts,
+its sign-in not ended, and its broker login, if any, `active` and not cooling at the gateway.
+Otherwise the reason stays what it is for a stale meter: `Meter unknown or stale`, `Fable or shared
+weekly meter unknown or stale` or `Short-window quota unavailable`. Each of those windows, the short
+ones too, is charged for every suggestion made since its own reading that spends it, for any host or
+model, at its own rate (2 points of a 5-hour window, half a point of a week). Once that brings one
+down to the reserve the login is refused (`Quota reserved for recent suggestions`). The charge is an
+estimate: it misses work that asked no group for its model (people's own sessions, a bot's preferred
+model) and work already under way at the reading, and a suggestion can cost more than its charge.
+
+A connected host routed through the gateway keeps the account's enabled, `active` broker logins
+however late its own usage read is: the gateway calls with them and meters them, for the host's own
+agents and its V2 containers alike. A disconnected host, and any other login, needs a usage read
+from the last 15 minutes.
 
 Worker model preferences belong in step instructions, including group tokens; steps have no
 separate model or thinking fields. Migration `0044_remove_step_models` moves earlier step model
@@ -5718,18 +5821,23 @@ run event, opens no model-quota wait and never queues a login switch.
 When no member of a requested model group is eligible, the run enters a model-quota wait state
 (`workflow_model_waits`, `activity_waiting_on = 'model quota'`) instead of asking the account owner
 or stalling. Intelligence checks every minute and resumes the orchestrator automatically with a
-fresh suggestion once an eligible model returns. A report from the run's host does not hold this up,
-however long it takes to store: reports lock the runs they capture `FOR KEY SHARE`, and the
-watchdogs lock a run `FOR NO KEY UPDATE`, which only a transaction changing that run conflicts with
-(whatever ends a run takes `FOR UPDATE`, which waits for the report). A run that such a transaction
-holds is tried again in the same pass, which waits up to 10 seconds in all for running runs and as
-long again for parked ones; if it is still held, the server logs it and checks again 5 seconds
-later. A wait (like each suggestion, in
-`workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model
-never ends it. Runs already parked on a model-only ask resume the
-same way with their ask resolved. If a host stays blocked on model quota for 30 minutes,
-Intelligence opens at most one host-level alert (`model_quota_alerts`, deduplicated per account and
-host) and sends one phone notification listing the waiting runs, through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
+fresh suggestion once an eligible model returns, also when the run has since stalled, paused itself
+or been refused by the gateway (`waiting_quota`): it is `running` again. A V2 run's container must
+be ready. The wait row it resumed gets `resolved_reason` `resumed` and the message's `command_id`. A
+report from the run's host does not hold this up, however long it takes to store: reports lock the
+runs they capture `FOR KEY SHARE`, and the watchdogs lock a run `FOR NO KEY UPDATE`, which only a
+transaction changing that run conflicts with (whatever ends a run takes `FOR UPDATE`, which waits
+for the report). A run that such a transaction holds is tried again in the same pass, which waits up
+to 10 seconds in all for running runs and as long again for parked ones; if it is still held, the
+server logs it and checks again 5 seconds later. A wait (like each suggestion, in
+`workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model never
+ends it. Runs already parked on a model-only ask, V1 or V2, resume the same way with their ask
+resolved (`ask_resolved`). An ask only the owner may answer (blocked by money, destructive, security or
+credential, or with a secret still asked for), or one that carries such an ask, keeps waiting for the
+answer whatever the quota. If a host stays blocked on model quota for 30 minutes, Intelligence opens
+at most one host-level alert (`model_quota_alerts`, deduplicated per account and host) and sends one
+phone notification listing the waiting runs and why each member of their groups could not be used at
+the last check (up to six), through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
 `PDW_INTELLIGENCE_ACCOUNT`'s hosts).
 
 The starting workflow spreads frontier work across the subscribed Claude Opus 5.6 and Codex plans.
@@ -7044,7 +7152,10 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
 `ts/bots_next.css`): one React app at every address below, read through the account's read-only
 role and writing only through the routes above. The server sends one shell with the roster in it,
-and the app moves between its addresses without loading a page. `ts/bots/logic.ts` (request bodies,
+and the app moves between its addresses without loading a page. `bot_status` looks up each bot's newest
+message, so the roster takes as long with 20,000 messages as with none, and the list of what needs you has
+no parameter, so that Postgres plans its large view once for each connection (`needsYouQuery`);
+`TestBotsHomeSpeed` times both. `ts/bots/logic.ts` (request bodies,
 SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
 
 - `/bots` (`?new=1`: with the New bot form), Bots in the page switcher (⌘8): the roster from
@@ -7283,7 +7394,35 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.
-  - `/bots` opens without a connection: `sw.js` serves a static shell, and the app shows the bot
+  - *A chat saved on the device opens from the device*, without waiting for the server. The service
+    worker (`sw.js`) answers its address at once with the static Bots page, the app shows the saved
+    chat, and the live bots, settings (`Engine.hydrateBoot`) and chat are fetched behind it. The worker
+    does so only for `/bots/{slug}` (`?thread=`, and `?message=` when that message is saved too), by the
+    list of saved chats that the app keeps beside the static page (`tellSavedChats`: ids and short names,
+    gone with the copy). Every other address goes to the server. The app says nothing of being offline
+    unless the request fails, or 15 s pass without a word from the server.
+    - *Whose it is*: until the server has said whose page it is, nothing is saved, and no draft or unsent
+      message is dropped or sent (`Engine.mine`): a message written meanwhile goes out right after. Signed
+      out, the chat goes from the page and the device at once and sign-in shows; for another account, the
+      copy is dropped and the server's page loads.
+    - *The static page* is `GET /bots-shell` (`internal/web/bots_shell.go`): what `GET /bots` sends, without
+      anything of an account in it. It names its scripts and style sheets by their content
+      (`/bots_next.js?shell=<hash>`), and the server answers such an address with that content or a 404,
+      so a page kept on a device never runs with files of another version. The worker brings it up to date
+      each time a chat opens from the device, so a deploy shows the next time, and stores the page only
+      after all its files. No signed-in page and no API answer is ever kept.
+    - An opening from the device counts in `page_loads` too, with next to no wait for the server; and
+      since the browser asks the server for the page all the same (navigation preload), it costs the
+      server one page that nobody reads.
+  - *Every active bot's main chat is saved ahead* (`ts/bots_next/ahead.ts`), so that one not opened on this
+    device yet opens from it too. Once the open chat is ready and the page idle, the app reads the chats that
+    are missing, or whose bot has a newer message than when they were saved, one at a time and of each only
+    what is not here (`?have=`). It stops while a chat opens, and does nothing on a hidden page, for a
+    reader who saves data, or before the server has said whose page it is; the same chat is read again after a
+    minute at the soonest. Reading a stream marks nothing as read. The limits are those of the copy (1.5 MB and
+    15 chats): a chat saved ahead has at most a fifteenth of the room, with its newest messages if it has more,
+    takes no other's place, and is the first to go when a chat the reader opens needs it.
+  - `/bots` opens without a connection: `sw.js` serves the static page, and the app shows the bot
     list and the last chats read from the browser's storage (`ts/bots_next/offline_cache.ts`),
     marked Offline with when they were saved and with nothing shown as live. `sw.js` does so when
     the server cannot be reached, when a proxy answers for it (a 404 or 5xx without the app's
@@ -7292,7 +7431,13 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
   - A chat not yet seen this visit shows its saved copy at once, under **Updating…**, and its box
     works, while its stream sends the chat as it is now, which then replaces the copy in one go
-    (`Engine.showCached`). Until then nothing is marked read, no answer is taken from the copy
+    (`Engine.showCached`). The app tells the stream which messages it has and as what (`?have=<id>.<rev>,…`,
+    `haveOf`; `rev` is a hash of all that the server said of a message), and the stream answers which of them are still
+    among the newest and unchanged (`kept`) and sends the others. So one that was edited, came late or was
+    removed is right, as without a copy, and a hundred long messages are not sent again (560 KB, most of the
+    two seconds that a chat with a copy took to be live on a phone). A message with a card or a post is
+    always sent again.
+    Until the live chat has replaced the copy, nothing is marked read, no answer is taken from the copy
     about what waits, its cards (approvals) and posts (**Answer**, **Dismiss**) are drawn dimmed
     and cannot be used, and there is no Stop:
     only the box works. Each card is then drawn anew from the live data, so one answered meanwhile
@@ -7300,6 +7445,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     in the old part of the chat which **Latest** or a sent message leaves is only held: it keeps its
     frame, and what was typed in it (`Engine.jumpToLatest`). A reader who scrolled in the copy is not moved. A copy that an older version
     saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.
+  - The newest rows of a chat are drawn first, and those above them a few at a time after that
+    (`ts/bots_next/rows.ts`).
   - *How long chats take to open* (`ts/bots_next/openings.ts`, `POST /api/bot-chat-openings`,
     `bot_chat_openings`). Each time a chat comes on screen is one row, also when a living page over it
     is closed. `opened` is `load` (a page loaded at the chat, timed from the navigation's start) or
@@ -7347,7 +7494,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   (`fleet.BotsTopic`), `needs` (the Needs you list) first and whenever it changes (looked at every 3
   seconds too, as not every ask or decision has a topic), then `ready`, and a `ping` at each keepalive interval, so a page that slept
   can tell its connection died.
-- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?before_event_id=`, `?around_event_id=`, `?newer_than=`, `?cards=all`: also the cards of
+- `GET /api/bots/{id}/stream` (`?thread=`, `?have=`, `?after_event_id=`, `?before_event_id=`, `?around_event_id=`, `?newer_than=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
   status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every
@@ -7493,7 +7640,8 @@ grants, across turns, with no token to keep:
   list, waiting-on-you counts, and ask or sign-off notifications, though Zach can still view and
   answer it on the run page. Asks with `--blocked-by credential`, `money`, `destructive`, or
   `security`, asks requesting secrets, and asks the bot explicitly escalates (`intelligence bot
-  runs escalate`) still go to Zach. As a safety fallback so no run is ever lost, a bot-owned run
+  runs escalate`) still go to Zach, and the first two kinds refuse the bot's own answer (409).
+  As a safety fallback so no run is ever lost, a bot-owned run
   returns to Zach's Needs you list (saying which bot has not answered) if it has waited more than
   12 hours, or if its bot is deleted, paused, or has no active session that can answer the run.
   The `workflow_run_wait_status` view says for every run who it waits on now (`waiting_on`), whether
@@ -8391,13 +8539,15 @@ goes ahead as before.
 ## Routes
 
 Every page and read route needs a signed-in account and shows only its own hosts: a page sends a
-browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`,
+browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`, `/bots-shell`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),
   `GET /api/bots/{id}/stream` and `GET /api/bots/stream`: the bot pages and their live streams (Bots, Pages, above).
+- `GET /bots-shell`: the static Bots page that the service worker keeps on a device, the same for everyone
+  and open without sign-in; `?shell=<hash>` on a script or style sheet asks for that content of it, else 404 (Bots, Pages, above).
 - `GET /bots/channels`, `/bots/channels/{channel}`, `/bots/channels/{channel}/{topic}`, `GET /api/comms/stream`
   (`?topic=<id>`) and `/api/comms/...`: Channels, its live stream and its writes (Bots, Channels, above).
 - `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
@@ -8913,7 +9063,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/v2/runs/{id}/credentials` with
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
-  "hard_expires_at", "idle_timeout_seconds"}` (`Cache-Control: no-store`); 403 when `image_digest`
+  "hard_expires_at", "idle_timeout_seconds", "account_id"}` (`Cache-Control: no-store`); 403 when `image_digest`
   is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
   before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
@@ -9466,6 +9616,8 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_RUNNER_TOOLS_DIR`: optional; an absolute directory of tools the runtime image does not bake
   (`pdw` in its `bin/`), mounted read-only in every run container at `/opt/intelligence/tools`
   (Run containers (V2), Tools and PDW); unset mounts none.
+- `HOST_RUNNER_SAVED_COPIES`: `off` has every V2 run download its repository; default `on`, and the
+  host keeps a copy of each to start runs from (Saved copies of repositories (V2)).
 - `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
   (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
   host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.

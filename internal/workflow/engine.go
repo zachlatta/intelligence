@@ -2100,7 +2100,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			if status == Canceled {
 				waitStatus = "canceled"
 			}
-			if _, err := e.resolveModelWait(ctx, tx, r.ID, waitStatus, nil); err != nil {
+			if _, err := e.resolveModelWait(ctx, tx, r.ID, waitStatus); err != nil {
 				return err
 			}
 			if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
@@ -2248,7 +2248,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return "", err
 			}
 		}
-		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
+		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved"); err != nil {
 			return "", err
 		}
 		if landsAt(r.Def, r.Step+1) {
@@ -2311,7 +2311,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err := e.event(ctx, tx, r, "back", ptr(r.Step), ptr(to), m.Why); err != nil {
 			return "", err
 		}
-		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
+		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved"); err != nil {
 			return "", err
 		}
 		if landsAt(r.Def, to) {
@@ -2439,6 +2439,8 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			}
 			if OwnerOnlyBlockedBy(prevBlocked) {
 				askBlocked = strings.ToLower(strings.TrimSpace(prevBlocked))
+			} else if reason := ownerOnlyReasonIn(ahead.Note); reason != "" {
+				askBlocked = reason
 			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET ask_blocked_by = $2, escalated_to_owner = false, escalated_reason = '' WHERE id = $1`, r.ID, askBlocked); err != nil {
@@ -2766,7 +2768,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; email replies cannot answer or approve sign-off")
 		}
 	}
-	if recorded == "" && e.SecretBox != nil && LooksLikeSecretReply(text) {
+	if recorded == "" && e.sealsReply(text) {
 		secretMsg, err := e.storePlainReplyAsSecret(ctx, tx, r, actor, strings.TrimSpace(text))
 		if err != nil {
 			return err
@@ -3386,7 +3388,7 @@ func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason strin
 			}
 		}
 	}
-	if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled", nil); err != nil {
+	if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled"); err != nil {
 		return err
 	}
 	if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {

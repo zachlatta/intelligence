@@ -595,6 +595,10 @@ func TestAPreferredModelRunsOnAnyGatewayLogin(t *testing.T) {
 	next("signed in again", opus, "")
 	f.exec(`UPDATE broker_provider_logins SET enabled = false WHERE login = 'two'`)
 	next("and disabled", gpt, opus)
+	// A connected host's late usage read does not hide which logins its gateway has.
+	f.exec(`UPDATE usage_sources SET received_at = now() - interval '3 hours' WHERE host = 'host-1' AND provider = 'claude'`)
+	f.exec(`UPDATE hosts SET connected = true WHERE name = 'host-1'`)
+	next("and the host's usage read is late", gpt, opus)
 }
 
 // What a group keeps back for others is not a kept session's to use up: at the group's reserve the

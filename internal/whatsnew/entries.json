@@ -1,5 +1,21 @@
 [
   {
+    "id": "bot-chats-open-from-device",
+    "released": "2026-12-25",
+    "title": "Bot chats open at once, also on a slow connection",
+    "summary": "A bot's chat on /bots that this phone or browser has saved now opens from the device in well under half a second, even while the server is slow or the connection is waking up. It says Updating… until the live chat has replaced it, and you can write meanwhile. The main chats of your active bots are saved ahead, quietly, so most open this way the first time too. Offline, it still says so. Signing out clears everything saved.",
+    "media": "bot-chats-open-from-device.png",
+    "mediaAlt": "A bot's chat on a phone-sized local instance with throwaway data: Alpha Bot's answer on what is left before the example launch, a request to ask for photos by Friday, and the box to write in."
+  },
+  {
+    "id": "saved-copies-of-repositories",
+    "released": "2026-12-24",
+    "title": "V2 runs of large repositories start much sooner",
+    "summary": "The first V2 run of a repository on a host downloads it, and the host then keeps a copy. The next ones start from that copy and fetch only what is new from GitHub, so a large repository is ready in seconds, not minutes. A run gets the copy only if GitHub accepts its own login at that moment, and can never change it. A run's page (/workflow-runs) says where its repository came from and how long that took, in the Request card. HOST_RUNNER_SAVED_COPIES=off on a host turns it off.",
+    "media": "saved-copies-of-repositories.png",
+    "mediaAlt": "The Request card of a V2 run on a local instance with throwaway data: a request to add a dark theme to a docs site, and under it a line saying Repository from the saved copy in 14.2 s."
+  },
+  {
     "id": "orchestrator-model-groups",
     "released": "2026-12-24",
     "title": "Orchestrators, project finders and schedules can use a model group",

@@ -298,10 +298,11 @@ func applyRecoveryInfo(res *RemoveResult, info recoveryInfo) {
 }
 
 // isRuntimeWorkSkip reports entries under work/ that are agent runtime or clone-staging temp
-// directories rather than user/agent work to preserve. Of names ending in ".clone", only
-// "<repoName>.clone" that is not a git checkout (Prepare's incomplete clone) is skipped.
+// directories, or the saved copy the host gave a start (RepoCopyDir), rather than user/agent work to
+// preserve. Of names ending in ".clone", only "<repoName>.clone" that is not a git checkout
+// (Prepare's incomplete clone) is skipped.
 func isRuntimeWorkSkip(workDir, name, repoName string) bool {
-	if name == "home" || name == GoTmpDir {
+	if name == "home" || name == GoTmpDir || name == RepoCopyDir {
 		return true
 	}
 	if repoName != "" && name == repoName+".clone" && !isCheckout(filepath.Join(workDir, name)) {

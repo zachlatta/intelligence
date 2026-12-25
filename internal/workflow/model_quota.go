@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 )
@@ -83,15 +82,54 @@ func (e *Engine) openModelWaitFor(ctx context.Context, tx pgx.Tx, r run, step in
 	return err
 }
 
-// resolveModelWait closes any open model-quota wait on r. Returns true if an open wait was closed.
-func (e *Engine) resolveModelWait(ctx context.Context, tx pgx.Tx, runID, reason string, commandID *string) (bool, error) {
+// resolveModelWait closes any open model-quota wait on run runID, for a reason other than a resume
+// (closeModelWait). Returns true if an open wait was closed.
+func (e *Engine) resolveModelWait(ctx context.Context, tx pgx.Tx, runID, reason string) (bool, error) {
 	tag, err := tx.Exec(ctx, `UPDATE workflow_model_waits
-		SET resolved_at = $2, resolved_reason = $3, command_id = COALESCE($4::uuid, command_id)
-		WHERE run_id = $1 AND resolved_at IS NULL`, runID, e.Now(), reason, commandID)
+		SET resolved_at = $2, resolved_reason = $3
+		WHERE run_id = $1 AND resolved_at IS NULL`, runID, e.Now(), reason)
 	if err != nil {
 		return false, err
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// modelWait is a run's open wait for a model for its step's workers.
+type modelWait struct {
+	id             int64
+	groupID, token string
+	exclude        []string
+}
+
+// lockModelWait locks run runID's open model wait, so the wait a resume reads is the one it closes
+// (closeModelWait), or returns nil when it has none.
+func lockModelWait(ctx context.Context, tx pgx.Tx, runID string) (*modelWait, error) {
+	var w modelWait
+	err := tx.QueryRow(ctx, `SELECT id, group_id::text, token, exclude FROM workflow_model_waits
+		WHERE run_id = $1 AND role = '' AND resolved_at IS NULL FOR UPDATE`, runID).Scan(&w.id, &w.groupID, &w.token, &w.exclude)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// closeModelWait records on wait id how its run went on: reason, and the command that resumed it, if
+// one did. The suggestion given to the run has already closed the wait as 'suggested'. It fails, so
+// the caller's transaction sends nothing, if another resume closed that wait first.
+func (e *Engine) closeModelWait(ctx context.Context, tx pgx.Tx, id int64, reason string, commandID *string) error {
+	tag, err := tx.Exec(ctx, `UPDATE workflow_model_waits
+		SET resolved_at = COALESCE(resolved_at, $2), resolved_reason = $3, command_id = $4::uuid
+		WHERE id = $1 AND command_id IS NULL AND resolved_reason IN ('', 'suggested')`, id, e.Now(), reason, commandID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("model wait %d was already resolved", id)
+	}
+	return nil
 }
 
 func hasOpenModelWait(ctx context.Context, tx pgx.Tx, runID string) (bool, error) {
@@ -194,15 +232,24 @@ func (e *Engine) ReconcileModelWaits(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+// orchestratorReachable is a run r whose orchestrator a message can reach: a V2 run's is in its
+// container, which must be ready.
+const orchestratorReachable = `r.orchestrator_id <> '' AND (r.runtime = 'paseo' OR (r.runtime = 'container' AND EXISTS (
+	SELECT 1 FROM run_containers rc WHERE rc.run_id = r.id AND rc.host = r.host AND rc.phase = 'ready')))`
+
+// modelWaitResumable are the runs a returned model resumes: at work, stalled with the wait still
+// open, or refused by the gateway for want of a login. Any other status has something else to wait
+// for (a gateway that is down, a budget, a person) or is over.
+const modelWaitResumable = `r.status IN ('` + Running + `', '` + Stalled + `', '` + WaitingQuota + `') AND ` + orchestratorReachable
+
+// resumeModelWaits tells the orchestrator of each run with an open model wait to go on, once its
+// group has a model again, and puts a stalled or waiting_quota run back to running.
 func (e *Engine) resumeModelWaits(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT w.run_id::text
 		FROM workflow_model_waits w
 		JOIN workflow_runs r ON r.id = w.run_id
 		WHERE w.resolved_at IS NULL AND w.role = ''
-		  AND (r.runtime = 'paseo' OR (r.runtime = 'container' AND EXISTS (
-		      SELECT 1 FROM run_containers rc WHERE rc.run_id = r.id AND rc.host = r.host AND rc.phase = 'ready')))
-		  AND r.status = 'running'
-		  AND r.orchestrator_id <> ''
+		  AND `+modelWaitResumable+`
 		  AND EXISTS (
 		      SELECT 1 FROM model_group_candidates c
 		      WHERE c.account_id = w.account_id AND c.group_id = w.group_id AND c.host = w.host AND c.eligible
@@ -219,30 +266,26 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 	}
 	return e.sweepRuns("resume model wait", ids, func(id string, wait time.Duration) error {
 		return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND r.status = 'running' AND r.orchestrator_id <> ''`, id)
+			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND `+modelWaitResumable, id)
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			var groupID, token string
-			var exclude []string
-			err = tx.QueryRow(ctx, `SELECT group_id::text, token, exclude FROM workflow_model_waits WHERE run_id = $1 AND role = '' AND resolved_at IS NULL`, r.ID).Scan(&groupID, &token, &exclude)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			if err != nil {
+			w, err := lockModelWait(ctx, tx, r.ID)
+			if err != nil || w == nil {
 				return err
 			}
+			token := w.token
 			if err := lockModels(ctx, tx, r.Account); err != nil {
 				return err
 			}
-			eligible, err := hasEligibleCandidate(ctx, tx, r.Account, groupID, r.Host, exclude)
+			eligible, err := hasEligibleCandidate(ctx, tx, r.Account, w.groupID, r.Host, w.exclude)
 			if err != nil || !eligible {
 				return err
 			}
-			sug, err := e.suggestModel(ctx, tx, r, r.Step, token, exclude)
+			sug, err := e.suggestModel(ctx, tx, r, r.Step, token, w.exclude)
 			if err != nil || !sug.Eligible {
 				return err
 			}
@@ -258,27 +301,29 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE workflow_model_waits SET command_id = $2::uuid, resolved_reason = 'resumed'
-				WHERE id = (SELECT id FROM workflow_model_waits WHERE run_id = $1 ORDER BY id DESC LIMIT 1)`, r.ID, c.ID); err != nil {
+			if err := e.closeModelWait(ctx, tx, w.id, "resumed", &c.ID); err != nil {
 				return err
 			}
 			if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, fmt.Sprintf("Model quota returned for %s; resumed the orchestrator.", token)); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET idle_since = NULL, idle_observation = '', updated_at = $2 WHERE id = $1`, r.ID, e.Now()); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $3, error = CASE WHEN status = 'stalled' THEN '' ELSE error END,
+				paused_at = NULL, idle_since = NULL, idle_observation = '', updated_at = $2 WHERE id = $1`, r.ID, e.Now(), Running); err != nil {
 				return err
 			}
+			r.Status = Running
 			return e.refreshActivity(ctx, tx, r)
 		})
 	})
 }
 
+// resumeParkedModelAsks answers the asks that are only about a model group having no model, now that
+// it has one, and resumes their runs.
 func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host
 		FROM workflow_runs r
-		WHERE r.runtime = 'paseo'
-		  AND r.status = 'waiting'
-		  AND r.orchestrator_id <> ''
+		WHERE r.status = 'waiting'
+		  AND `+orchestratorReachable+`
 		  AND r.note <> ''
 		  AND EXISTS (
 		      SELECT 1 FROM workflow_model_suggestions s
@@ -304,7 +349,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if err := lockQueue(ctx, tx, hosts[id]); err != nil {
 				return err
 			}
-			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND r.status = 'waiting' AND r.orchestrator_id <> ''`, id)
+			r, err := lockSweptRun(ctx, tx, wait, `WHERE r.id = $1 AND r.status = 'waiting' AND `+orchestratorReachable, id)
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -314,9 +359,27 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind == KindSignoff {
 				return nil
 			}
+			// An ask that is Zach's alone, or carries one, waits for him whatever the quota.
+			if by, err := ownerOnlyAsk(ctx, tx, r); err != nil || by != "" {
+				return err
+			}
+			if secrets, err := pendingSecretNames(ctx, tx, r.ID); err != nil || len(secrets) > 0 {
+				return err
+			}
 			var note string
 			if err := tx.QueryRow(ctx, `SELECT note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&note); err != nil {
 				return err
+			}
+			w, err := lockModelWait(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
+			// A run parked before waits were recorded has none.
+			closeWait := func(commandID *string) error {
+				if w == nil {
+					return nil
+				}
+				return e.closeModelWait(ctx, tx, w.id, "ask_resolved", commandID)
 			}
 			groupID, token, exclude, blocked, err := blockedModelToken(ctx, tx, r)
 			if err != nil || !blocked || !looksLikeModelAsk(note, token) {
@@ -344,7 +407,10 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				return err
 			}
 			var why, admitReason string
-			if r.skipsQueue() {
+			if r.Runtime == RuntimeContainer {
+				// Its container kept its room on the host through the wait, and a host's queue starts no V2 run.
+				admitReason = "its container is running"
+			} else if r.skipsQueue() {
 				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 				if why == "" {
 					admitReason = r.skipReason()
@@ -357,7 +423,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			}
 			now := e.Now()
 			if why != "" {
-				if _, err := e.resolveModelWait(ctx, tx, r.ID, "ask_resolved", nil); err != nil {
+				if err := closeWait(nil); err != nil {
 					return err
 				}
 				if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, fmt.Sprintf("Resolved model-availability ask for %s: an eligible model returned; queued to resume.", token)); err != nil {
@@ -394,11 +460,11 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				return err
 			}
 			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: text, Behavior: hostclient.Queue})
-			c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, now)
+			c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 			if err != nil {
 				return err
 			}
-			if _, err := e.resolveModelWait(ctx, tx, r.ID, "ask_resolved", &c.ID); err != nil {
+			if err := closeWait(&c.ID); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs
@@ -562,14 +628,65 @@ func (e *Engine) quotaAlertNotice(ctx context.Context, tx pgx.Tx, a quotaAlert, 
 	if a.blockedRuns == 1 {
 		runsWord = "1 run"
 	}
-	body := fmt.Sprintf("No eligible model in %s for %s. %s waiting: %s. Runs will resume automatically when quota returns.",
-		strings.Join(a.tokens, ", "), hostwatch.Span(now.Sub(a.since)), runsWord, runList)
+	why, err := waitReasons(ctx, tx, a.runIDs)
+	if err != nil {
+		return hostwatch.Notice{}, err
+	}
+	body := fmt.Sprintf("No eligible model in %s for %s. %s waiting: %s.%s Runs will resume automatically when quota returns.",
+		strings.Join(a.tokens, ", "), hostwatch.Span(now.Sub(a.since)), runsWord, runList, why)
 	return hostwatch.Notice{
 		Title:    hostwatch.Clip("Model quota unavailable on "+a.host, 60),
 		Body:     body,
 		ThreadID: "intelligence-model-quota",
 		Level:    "active",
 	}, nil
+}
+
+// maxNoticeReasons and maxNoticeReason bound a quota notice's reasons: how many, and each one's runes.
+const (
+	maxNoticeReasons = 6
+	maxNoticeReason  = 110
+)
+
+// waitReasons says why each member of the model groups that runs wait for could not be used, from
+// the latest failed suggestion of each run's open wait (one per group), or "" when none is recorded.
+func waitReasons(ctx context.Context, tx pgx.Tx, runs []string) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (w.group_id) s.snapshot->'candidates', s.exclude
+		FROM workflow_model_waits w
+		JOIN LATERAL (SELECT s.id, s.created_at, s.snapshot, s.exclude FROM workflow_model_suggestions s
+			WHERE s.run_id = w.run_id AND s.group_id = w.group_id AND s.step = w.step AND s.role = w.role AND s.provider IS NULL
+			ORDER BY s.created_at DESC, s.id DESC LIMIT 1) s ON true
+		WHERE w.run_id = ANY($1::uuid[]) AND w.resolved_at IS NULL AND jsonb_typeof(s.snapshot->'candidates') = 'array'
+		ORDER BY w.group_id, s.created_at DESC, s.id DESC`, runs)
+	if err != nil {
+		return "", err
+	}
+	var candidates []json.RawMessage
+	var exclude []string
+	var all []string
+	seen := map[string]bool{}
+	if _, err := pgx.ForEachRow(rows, []any{&candidates, &exclude}, func() error {
+		for _, m := range memberReasons(candidates, exclude) {
+			line := hostwatch.Clip(m.route+" ("+m.login+"): "+m.why, maxNoticeReason)
+			if !seen[line] {
+				seen[line] = true
+				all = append(all, line)
+			}
+		}
+		candidates, exclude = nil, nil
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if len(all) == 0 {
+		return "", nil
+	}
+	shown := all[:min(len(all), maxNoticeReasons)]
+	text := " Why, at the last check: " + strings.Join(shown, "; ")
+	if extra := len(all) - len(shown); extra > 0 {
+		text += fmt.Sprintf("; and %d more", extra)
+	}
+	return text + ".", nil
 }
 
 // modelQuotaNextCheck is how long after a pass that ended with err the watcher checks again: a

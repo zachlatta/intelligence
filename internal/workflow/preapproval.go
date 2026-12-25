@@ -27,6 +27,8 @@ import (
 // BlockedByReasons are the reasons an ask may give, under a pre-approval, for still asking.
 var BlockedByReasons = []string{"destructive", "credential", "security", "money", "scope-change", "other"}
 
+// blockedByMeaning is what each reason but other says to Zach. ownerOnlyReasonIn finds the reason of an
+// open ask by this text, so after a rewording it must know the old words too, while such asks are open.
 var blockedByMeaning = map[string]string{
 	"destructive":  "something irreversible or destructive beyond the brief",
 	"credential":   "a missing credential or secret",
@@ -102,7 +104,12 @@ func blockedByLine(by, why string) (string, error) {
 	if !ok {
 		return "", bad("--blocked-by is one of %s.", reasonList())
 	}
-	return fmt.Sprintf("**Blocked by:** %s (%s)", by, meaning), nil
+	return blockedByText(by, meaning), nil
+}
+
+// blockedByText is the line for a reason of blockedByMeaning.
+func blockedByText(by, meaning string) string {
+	return fmt.Sprintf("**Blocked by:** %s (%s)", by, meaning)
 }
 
 func reasonList() string {

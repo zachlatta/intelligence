@@ -561,9 +561,9 @@ func TestAgentTokenInputWordsOnSignoffsMatchTheServer(t *testing.T) {
 func TestAgentTokenWordsOnCredentialsMatchTheServer(t *testing.T) {
 	t.Parallel()
 	words := map[string]string{
-		workflow.AgentTokenApprove: "It cannot approve one that asks you for secrets or a credential.",
-		workflow.AgentTokenDeny:    "It cannot refuse one that asks you for secrets or a credential.",
-		workflow.AgentTokenInput:   "It cannot answer when a run asks you for secrets or a credential.",
+		workflow.AgentTokenApprove: "It cannot approve one that asks you for secrets or a credential, or about money, something destructive or security.",
+		workflow.AgentTokenDeny:    "It cannot refuse one that asks you for secrets or a credential, or about money, something destructive or security.",
+		workflow.AgentTokenInput:   "It cannot answer when a run asks you for secrets or a credential, or about money, something destructive or security.",
 	}
 	for action, want := range words {
 		for _, scope := range agentTokenScopes {

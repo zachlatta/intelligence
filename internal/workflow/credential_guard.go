@@ -83,7 +83,27 @@ var (
 	hexWordRe = regexp.MustCompile(`^[0-9a-fA-F]+$`)
 
 	kebabSlugRe = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+){2,}$`)
+
+	// relativeFilePathRe is a path of one folder and a file (docs/plan-2026.md, internal/foo_v2.go:12):
+	// one slash, a common file extension, and names made only of filePathWord. A random token holds
+	// letters and digits, or upper and lower case, in an order no such word has.
+	relativeFilePathRe = regexp.MustCompile(`^(?:~|` + filePathName + `)?/` + filePathName +
+		`\.(?:md|mdx|txt|log|go|mod|sum|sql|js|mjs|cjs|jsx|ts|tsx|css|scss|html?|json|jsonl|ya?ml|toml|ini|cfg|conf|sh|bash|py|ipynb|rb|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|lua|` +
+		`proto|graphql|csv|tsv|xml|svg|png|jpe?g|gif|webp|pdf|docx|xlsx|pptx|zip|gz|tar|diff|patch|lock|service)` +
+		`(?::[0-9]{1,6}){0,2}$`)
 )
+
+const (
+	// filePathWord is one word of a file's name: plain, UPPER or CamelCase letters with up to four
+	// digits after them (plan, README, OrderQueue, step7, Q3), a number or date, a UTC time stamp, or
+	// lowercase hex (a commit or part of a UUID, which are no secrets outside a path either).
+	filePathWord = `(?:[a-z]{1,30}[0-9]{0,4}|[A-Z][0-9]{0,4}|[A-Z]{2,15}|[A-Z][a-z]{2,}(?:[A-Z][a-z]{2,})*[0-9]{0,4}|[a-z]{2,}(?:[A-Z][a-z]{2,})+[0-9]{0,4}|` +
+		`[0-9]{1,8}|[0-9]{8}T[0-9]{4,6}Z?|[0-9a-f]+)`
+	filePathName = `[._-]*` + filePathWord + `(?:[._-]+` + filePathWord + `)*`
+)
+
+// isRelativeFilePath reports whether w is a path of one folder and a file (relativeFilePathRe).
+func isRelativeFilePath(w string) bool { return relativeFilePathRe.MatchString(w) }
 
 // secretShareHosts are hosts whose URLs are one-time or temporary secret-sharing links.
 var secretShareHosts = []string{
@@ -162,6 +182,11 @@ func LooksLikeSecretReply(text string) bool {
 	return false
 }
 
+// sealsReply reports whether a reply's text is stored as a secret instead of being sent as text.
+func (e *Engine) sealsReply(text string) bool {
+	return e.SecretBox != nil && LooksLikeSecretReply(text)
+}
+
 func isSecretShareURL(raw string) bool {
 	raw = strings.TrimRight(raw, ".,;:!?)>\"'`")
 	u, err := url.Parse(raw)
@@ -219,6 +244,10 @@ func isHighEntropySecretWord(raw string) bool {
 	}
 	// Skip file paths like /w/app/internal/workflow/engine.go or internal/workflow/engine.go.
 	if strings.Count(w, "/") >= 2 {
+		return false
+	}
+	// Skip a shorter one, like docs/plan-2026.md, only when nothing in it looks random.
+	if isRelativeFilePath(w) {
 		return false
 	}
 	// Skip email addresses (e.g. alice@example.com).

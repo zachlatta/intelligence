@@ -75,6 +75,14 @@ export function lastMessageId(t: ThreadState): number {
   return t.messages[t.messages.length - 1]?.id ?? 0;
 }
 
+/**
+ * haveOf is what a saved copy tells its stream it has (?have=), so that only the rest is sent. It leaves out
+ * messages with a card or a post: those are always taken from the server, as are any changed since they were sent.
+ */
+export function haveOf(t: ThreadState): string {
+  return t.messages.flatMap((m) => (m.rev && !m.cards?.length && !m.post ? [`${m.id}.${m.rev}`] : [])).join(",");
+}
+
 /** hasOlder: the thread has messages before the ones here. */
 export function hasOlder(t: ThreadState): boolean {
   const first = t.messages[0]?.id ?? 0;
@@ -124,7 +132,10 @@ export function openEnd(t: ThreadState): ThreadState {
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
   const at = t.messages.findIndex((x) => x.id >= m.id);
-  if (at >= 0 && t.messages[at]?.id === m.id) return t;
+  if (at >= 0 && t.messages[at]?.id === m.id) {
+    if (t.ready || t.messages[at]?.rev === m.rev) return t;
+    return { ...t, messages: t.messages.with(at, m) }; // sent again to a chat that opens: as it is now
+  }
   const messages = t.messages.slice();
   if (at < 0) messages.push(m);
   else messages.splice(at, 0, m);
@@ -151,7 +162,7 @@ function withTurns(messages: BotStreamMessage[], turns: BotStreamTurn[]): BotStr
     const waitedUntil = m.waitedUntil ?? turn.startedAt ?? (ENDED.has(turn.status) ? turn.finishedAt : null) ?? null;
     if (m.turnId === turn.id && waitedUntil === (m.waitedUntil ?? null)) return m;
     changed = true;
-    return { ...m, turnId: turn.id, waitedUntil };
+    return { ...m, turnId: turn.id, waitedUntil, rev: undefined }; // no longer as it was sent
   });
   return changed ? next : messages;
 }
@@ -169,9 +180,17 @@ function without<T>(o: Record<string, T>, key: string): Record<string, T> {
   return rest;
 }
 
-/** applyEvent is t after one event of its stream; t itself when the event changes nothing. */
-export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threadId: string, event: K, data: BotSSEEventMap[K]): ThreadState {
+/** applyEvent is t after one event of its stream; t itself when the event changes nothing. copy is the saved copy that the stream was told of (haveOf). */
+export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threadId: string, event: K, data: BotSSEEventMap[K], copy: readonly BotStreamMessage[] = []): ThreadState {
   switch (event) {
+    case "kept": {
+      const ids = new Set((data as BotSSEEventMap["kept"]).ids);
+      const kept = copy.filter((m) => ids.has(m.id));
+      const lastId = Math.max(t.lastId, kept[kept.length - 1]?.id ?? 0);
+      if (t.windowed) return { ...t, lastId };
+      // of a stream that began before and was cut off, there may be some already
+      return { ...t, messages: [...t.messages.filter((m) => !ids.has(m.id)), ...kept].sort((a, b) => a.id - b.id), lastId };
+    }
     case "bot":
       return { ...t, bot: data as BotSSEEventMap["bot"] };
     case "ready":
@@ -198,7 +217,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "cards": {
       const { messageId, cards } = data as BotSSEEventMap["cards"];
       if (!t.messages.some((m) => m.id === messageId)) return t;
-      return { ...t, messages: t.messages.map((m) => (m.id === messageId ? { ...m, cards: cards ?? [] } : m)) };
+      return { ...t, messages: t.messages.map((m) => (m.id === messageId ? { ...m, cards: cards ?? [], rev: undefined } : m)) };
     }
     case "activity": {
       const a = data as BotSSEEventMap["activity"];

@@ -68,8 +68,12 @@ type HostConfig struct {
 	// RecoveredTTL bounds how long separately preserved abandoned checkouts stay on disk; default 14 days.
 	RecoveredTTL time.Duration
 	PullWaits    []time.Duration // between tries of a service image's pull; nil: defaultPullWaits
-	Logf         func(format string, args ...any)
-	Now          func() time.Time
+	// SavedCopies has the host keep a copy of each repository its workflow runs use and start them from
+	// it (repocopy.go). Off, every start downloads its repository, and what copies there are go.
+	SavedCopies bool
+	gitConfig   [][2]string // tests: more configuration for the git the host itself runs
+	Logf        func(format string, args ...any)
+	Now         func() time.Time
 }
 
 // CreateSpec is one run container to create (the run_container_create command).
@@ -257,6 +261,8 @@ type run struct {
 	closed atomic.Bool
 	// env is the start's own view of the run's environment.
 	env envStart
+	// copy is the start's part in the host's saved copies.
+	copy *startCopy
 	// sessionsSent is the last agent-sessions report the server took (sessionsKey), so an
 	// unchanged one is not sent again every heartbeat.
 	sessionsSent string
@@ -282,6 +288,12 @@ type Manager struct {
 	removedThrough map[string]int
 	// images guards the record of the services' images (publicImages).
 	images sync.Mutex
+	// saved are the host's saved copies; nil when they are off.
+	saved *savedCopies
+	// bg is what the manager does beside its commands, until Close.
+	bg       context.Context
+	bgCancel context.CancelFunc
+	bgDone   sync.WaitGroup
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -324,7 +336,21 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Manager{cfg: cfg, api: api{server: cfg.Server, key: cfg.Key, client: cfg.Client}, runs: map[string]*run{}, started: map[string]int{}}, nil
+	m := &Manager{cfg: cfg, api: api{server: cfg.Server, key: cfg.Key, client: cfg.Client}, runs: map[string]*run{}, started: map[string]int{}}
+	m.bg, m.bgCancel = context.WithCancel(context.Background())
+	if cfg.SavedCopies {
+		m.saved = newSavedCopies(cfg.StateDir, m.now, cfg.Logf)
+	}
+	return m, nil
+}
+
+// background runs f beside the manager's commands, with a context that ends at Close, which waits for it.
+func (m *Manager) background(f func(ctx context.Context)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.bg.Err() == nil {
+		m.bgDone.Go(func() { f(m.bg) })
+	}
 }
 
 func (m *Manager) now() time.Time {
@@ -647,6 +673,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err := m.serveAgentSock(r); err != nil {
 		return fail(err)
 	}
+	if r.env.on && !isCheckout(filepath.Join(work, repoName)) {
+		r.copy = m.giveCopy(ctx, r, root.AccountID, work)
+	}
 	ttl := spec.TTL
 	if ttl <= 0 {
 		ttl = 48 * time.Hour
@@ -672,6 +701,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	if r.env.on {
 		env[EnvEnvironment] = "on"
+	}
+	if r.copy != nil && r.copy.commit != "" {
+		env[EnvSavedCopy] = r.copy.commit
 	}
 	if spec.BotID != "" {
 		env[EnvBotID], env[EnvBotTurnID], env[EnvBotDir] = spec.BotID, spec.RunID, BotWorkDir
@@ -723,7 +755,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		}
 	}
 	m.startRenewal(r)
-	report(PhaseReady, "", status.Head, status.Restored)
+	report(PhaseReady, r.copy.checkoutDetail(status.Checkout), status.Head, status.Restored)
+	m.refreshCopyLater(r, r.copy, status.Checkout)
 	return CreateResult{Container: name, Generation: spec.Generation, Head: status.Head, Restored: status.Restored,
 		Branch: spec.Branch, Base: status.Base}, nil
 }
@@ -753,8 +786,12 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 			case PhaseFailed:
 				return s, fmt.Errorf(containerFailed+"%s", s.Error)
 			default:
+				detail := ""
+				if s.Phase == PhaseCloning {
+					detail = r.copy.cloningDetail()
+				}
 				if rerr := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
-					Phase: s.Phase, Head: s.Head}); rerr != nil {
+					Phase: s.Phase, Detail: detail, Head: s.Head}); rerr != nil {
 					m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, s.Phase, rerr)
 				}
 			}
@@ -1407,9 +1444,10 @@ func hasKeptCheckout(dir, name string) bool {
 	return false
 }
 
-// keepOnlyCheckout removes all of the run directory dir but its work directory, and, for the
-// checkout name ("" unknown), the clone in progress beside it (<name>.clone, Prepare). What stays
-// is the work directory and a note naming its checkout (keptName), with no record or credential.
+// keepOnlyCheckout removes all of the run directory dir but its work directory, and from that the
+// saved copy a start did not get to use (RepoCopyDir) and, for the checkout name ("" unknown), the
+// clone in progress beside it (<name>.clone, Prepare). What stays is the work directory and a note
+// naming its checkout (keptName), with no record or credential.
 func keepOnlyCheckout(dir, name string) error {
 	var errs []error
 	entries, err := os.ReadDir(dir)
@@ -1421,6 +1459,7 @@ func keepOnlyCheckout(dir, name string) error {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
+	errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", RepoCopyDir)))
 	if name != "" {
 		errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", name+".clone")))
 		b, err := json.Marshal(keptCheckout{Checkout: name})
@@ -1503,6 +1542,9 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 	case how == failedStart:
 		if err := os.RemoveAll(filepath.Join(r.dir, "io")); err != nil {
 			errs = append(errs, fmt.Errorf("removing its io directory: %w", err))
+		}
+		if err := os.RemoveAll(filepath.Join(r.dir, "work", RepoCopyDir)); err != nil {
+			errs = append(errs, fmt.Errorf("removing its saved copy: %w", err))
 		}
 		r.st.Failed = true
 		if err := m.save(r); err != nil {
@@ -1787,13 +1829,18 @@ func (m *Manager) Resume(ctx context.Context) error {
 	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), m.removeReceiptTTL(), maxRemoveReceipts, "")
 	pruneRecoveredDirs(m.recoveredRootDir(), m.now().UTC(), m.recoveredTTL(), maxRecoveredDirs, "")
 	m.pruneServiceImages(ctx)
+	if m.saved != nil {
+		m.background(m.saved.sweep)
+	} else if err := newSavedCopies(m.cfg.StateDir, m.now, m.cfg.Logf).clear(ctx); err != nil {
+		m.cfg.Logf("runner: throwing away the saved copies: %v", err)
+	}
 	entries, err := os.ReadDir(m.cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName {
+		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName || e.Name() == savedCopiesDirName {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(m.cfg.StateDir, e.Name(), "run.json"))
@@ -1833,6 +1880,10 @@ func (m *Manager) Close() {
 	for _, id := range m.Runs() {
 		m.detach(id)
 	}
+	m.mu.Lock()
+	m.bgCancel()
+	m.mu.Unlock()
+	m.bgDone.Wait()
 }
 
 // collectTranscripts copies the agents' sessions for r's removal and brings its receipts

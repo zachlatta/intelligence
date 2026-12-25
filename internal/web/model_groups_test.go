@@ -532,7 +532,7 @@ func TestModelGroupRankingAndWorkflowExpansion(t *testing.T) {
 		t.Fatalf("cross-account write: %d %s", rec.Code, rec.Body)
 	}
 	for _, tc := range []struct{ change, reason string }{
-		{`UPDATE usage_readings SET resets_at=now()+interval '1 day',last_observed=now()-interval '16 minutes'`, "Meter unknown or stale"},
+		{`UPDATE usage_readings SET resets_at=now()+interval '1 day',last_observed=now()-interval '121 minutes'`, "Meter unknown or stale"},
 		{`UPDATE usage_readings SET last_observed=now(),used_pct=100`, "Quota reserve"},
 		{`UPDATE model_group_members SET eligible_until=now()-interval '1 minute'`, "Plan ended"},
 		{`UPDATE model_group_members SET enabled=false`, "Disabled"},
@@ -773,6 +773,12 @@ func TestModelGroupSwitchesToAHeldLogin(t *testing.T) {
 	exec(`UPDATE usage_readings SET used_pct=60 WHERE account='two'`)
 	if msg := suggest(); !strings.Contains(msg, "on two") || switches() != 2 {
 		t.Fatalf("far ahead: %s, %v switches", msg, switches())
+	}
+	// When its meter goes quiet it serves as a fallback, while the switch to a fresh login is asked for.
+	exec(`UPDATE commands SET created_at=created_at-interval '16 minutes' WHERE kind='switch_login'`)
+	exec(`UPDATE usage_readings SET used_pct=30, last_observed=now()-interval '20 minutes' WHERE account='two'`)
+	if msg := suggest(); !strings.Contains(msg, "on two") || !strings.Contains(msg, "stale meter fallback") || switches() != 3 {
+		t.Fatalf("quiet active login: %s, %v switches", msg, switches())
 	}
 }
 

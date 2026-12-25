@@ -134,9 +134,10 @@ func (e *Engine) askAhead(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 
 // keepAheadAsk runs after anything that moves or resumes the run without answering it: every move
 // (the orchestrator's, and an automatic sign-off's) and a quota resume. While an ask ahead is open
-// the run keeps its question on show (those paths clear the note), and once the run is running at
-// or past the step it is for, it waits on it like an ordinary ask, and Zach is told: that step does
-// not start without his answer. msg is what the mover is told next; it says so when the run waits.
+// the run keeps its question and an owner-only reason on show (those paths clear them), and once
+// the run is running at or past the step it is for, it waits on it like an ordinary ask, and Zach
+// is told: that step does not start without his answer. msg is what the mover is told next; it
+// says so when the run waits.
 func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string) (string, error) {
 	ahead, err := openAheadAsk(ctx, tx, runID)
 	if err != nil || !ahead.Open {
@@ -148,12 +149,14 @@ func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string)
 	}
 	if r.Status != Running || r.Step < ahead.Step {
 		if AheadAnswerable(r.Status) || r.Status == Queued {
-			_, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2 WHERE id = $1 AND note <> $2`, r.ID, ahead.Note)
+			_, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2, ask_blocked_by = coalesce(nullif($3, ''), ask_blocked_by)
+				WHERE id = $1 AND (note <> $2 OR ($3 <> '' AND ask_blocked_by <> $3))`, r.ID, ahead.Note, ownerOnlyReasonIn(ahead.Note))
 			return msg, err
 		}
 		return msg, nil // waiting on another ask (which carries it), parked for sign-off, or over
 	}
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, note = $3, updated_at = $4 WHERE id = $1`, r.ID, Waiting, ahead.Note, e.Now()); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, note = $3, ask_blocked_by = coalesce(nullif($5, ''), ask_blocked_by), updated_at = $4 WHERE id = $1`,
+		r.ID, Waiting, ahead.Note, e.Now(), ownerOnlyReasonIn(ahead.Note)); err != nil {
 		return msg, err
 	}
 	r.Status = Waiting

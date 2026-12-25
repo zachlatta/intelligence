@@ -1,7 +1,7 @@
 // The app behind the page: what it knows (AppState), the streams that keep it live, and what can be
 // done. Components read the state and call the engine; they never fetch for the chat themselves.
 
-import { APIError, fetchJSON, querySQLRows } from "../api/client";
+import { APIError, fetchJSON, NetworkError, querySQLRows } from "../api/client";
 import type {
   ApproveProposalsBatchRequest,
   ApproveProposalsBatchResponse,
@@ -28,13 +28,14 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
+import { Ahead } from "./ahead";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
 import { needKey, type Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue, type ScrollPlace } from "./memory";
-import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
+import { fromServer, OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
 import { Openings, tapTime } from "./openings";
 import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
 import { indexedDBFileStore } from "./outbox_files";
@@ -105,6 +106,8 @@ export interface AppState {
 /** Chats kept on the page: switching back to one is instant, and its MCP Apps are not loaded again. */
 const PANES = 5;
 const OFFLINE_AFTER_MS = 4000;
+/** A page opened from this device says that it is offline once the server has said nothing at all for this long. */
+const SILENT_MS = 15_000;
 const TOAST_MS = 6000;
 /** One with a button leaves time to reach it; it also waits while it is pointed at or used (holdToast). */
 const TOAST_ACTION_MS = 20_000;
@@ -120,7 +123,7 @@ const OLDER_MS = 20_000;
 /** A message gone to whose answer was cut off is asked for once more after this: a phone that changes networks drops what it was asking. */
 const AGAIN_MS = 500;
 
-const CHAT_EVENTS = ["bot", "turns", "starts", "history", "message", "cards", "activity", "ready"] as const;
+const CHAT_EVENTS = ["bot", "turns", "starts", "history", "kept", "message", "cards", "activity", "ready"] as const;
 
 export interface EngineDeps {
   boot: BotsNextBoot;
@@ -129,6 +132,7 @@ export interface EngineDeps {
   locks?: Locks;
   fileStore?: OutboxFileStore;
   offlineSnapshot?: OfflineSnapshot;
+  online?: boolean; // the snapshot was opened to be quick, not for want of a connection
   stale?: boolean; // the page is of an older version: boot has defaults for what it lacked (boot.ts)
 }
 
@@ -167,6 +171,7 @@ interface Chat {
   shownLink: number; // the message a link names, once the saved copy was opened at it
   moved: boolean; // the reader has scrolled in the saved copy, or sent something
   lacksPlace: boolean; // the saved copy does not go back to where the reader was
+  copy: BotStreamMessage[]; // the saved copy that the stream was told the page has
   goes: number; // counts where the reader asked to go: an answer to an earlier one is dropped
 }
 
@@ -183,10 +188,15 @@ export class Engine {
   private readonly tab: Tab;
   private bots: Set<string>; // the signed-in account's, when the page loaded
   private readonly cache: OfflineCache;
+  private readonly ahead: Ahead;
   private accountId: string;
   private streamDown: boolean;
   private needsBootHydration: boolean;
   private stale: boolean; // its bots are not known to be all, so no words are dropped for want of theirs
+  private confirmed: boolean; // the server has said whose page this is; until then nothing is saved for later
+  private fromDevice: OfflineSnapshot | null; // what the page was opened with from this device, until the server is heard
+  private hydrating: Promise<void> | null = null; // it is asking the server
+  private heard = false; // the roster's stream has sent the bots
   private roster: Live | null = null;
   private chat: Chat | null = null;
   private linkedTo = 0; // the message the address names, once gone to
@@ -214,9 +224,18 @@ export class Engine {
     this.cache = new OfflineCache(local);
     this.accountId = deps.boot.account || deps.offlineSnapshot?.accountId || "";
     this.openings = new Openings(local, this.accountId);
+    this.ahead = new Ahead({
+      cache: this.cache,
+      account: () => (this.confirmed ? this.accountId : ""),
+      bots: () => this.store.get().roster,
+      open: () => this.chat?.threadId ?? "",
+      free: () => this.heard && !this.streamDown && !this.chat?.catching,
+    });
     this.streamDown = Boolean(deps.offlineSnapshot);
-    this.stale = Boolean(deps.stale);
-    this.needsBootHydration = Boolean(deps.offlineSnapshot) || this.stale;
+    this.stale = Boolean(deps.stale) || Boolean(deps.offlineSnapshot);
+    this.confirmed = !deps.offlineSnapshot;
+    this.fromDevice = (deps.online && deps.offlineSnapshot) || null;
+    this.needsBootHydration = this.stale;
     this.drafts = new Drafts(
       this.tab.entries<Draft>("draft"),
       () => this.say("Storage is full — your draft is not saved on this device if you close the app.", true),
@@ -230,6 +249,7 @@ export class Engine {
       started: (m) => this.haptics.once(`send:${m.clientId}`, "tick"),
       failed: (m) => this.haptics.once(`send:${m.clientId}`, "reject"),
       posted: (m) => this.expectEcho(m),
+      mine: () => this.mine(),
       fileStore,
       uploadFile: uploadBlob,
       storageFull: () => this.say("Storage is full — this message is not saved on this device if you close the app.", true),
@@ -256,8 +276,8 @@ export class Engine {
       answering: {},
       declined: {},
       runAnswerDrafts: {},
-      offline: Boolean(deps.offlineSnapshot),
-      offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
+      offline: Boolean(deps.offlineSnapshot) && !deps.online,
+      offlineUpdated: deps.online ? "" : (deps.offlineSnapshot?.savedAt ?? ""),
       bootRev: 0,
       toast: null,
       jump: null,
@@ -271,11 +291,8 @@ export class Engine {
       events: ["roster", "needs", "ready", "ping"],
       on: {
         roster: ({ bots }) => {
-          this.store.set({ roster: bots });
-          if (this.accountId) this.cache.scheduleRoster(this.accountId, bots);
-          this.badge();
-          this.readdress();
-          this.routed(); // the bot shown may be new here
+          this.heard = true;
+          this.listed(bots);
         },
         needs: (needs) => {
           this.store.set({ needs });
@@ -287,7 +304,10 @@ export class Engine {
       failing: () => void this.checkSignedIn(),
       maxWaitMs: () => (document.visibilityState === "visible" && this.outbox.hasWaiting() ? 5000 : 15_000),
     });
-    this.cleanups.push(subscribeOfflineClear(() => this.cache.disable()));
+    this.cleanups.push(subscribeOfflineClear(() => {
+      this.cache.disable();
+      if (!this.confirmed) this.vanish(); // nobody has said yet that these are the reader's
+    }));
     this.listen(document, "visibilitychange", () => this.awake());
     this.listen(window, "focus", () => {
       this.outbox.flush(true, { abortInFlight: true, minAgeMs: 1500 });
@@ -309,15 +329,18 @@ export class Engine {
       this.cache.flush();
       this.tab.hidden();
     });
-    if (!this.store.get().offlineUpdated) {
-      this.cleanups.push(warmOfflineShell());
-    }
+    if (this.confirmed) this.cleanups.push(warmOfflineShell()); // else sw.js has seen to it, or cannot
     if (navigator.serviceWorker) this.listen(navigator.serviceWorker, "message", (e) => this.asked(e as MessageEvent));
     const watch = setInterval(() => this.checkAlive(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
     setTimeout(() => this.openings.send());
-    if (!this.stale) void this.adopt().catch(() => {}); // it stays where it is, for the next tab
+    if (this.fromDevice) {
+      const silent = setTimeout(() => this.unreachable(), SILENT_MS);
+      this.cleanups.push(() => clearTimeout(silent));
+      void this.hydrateBoot();
+    }
+    if (!this.stale || !this.confirmed) void this.adopt().catch(() => {}); // it stays where it is, for the next tab
   }
 
   /** asked goes where sw.js says a tapped notification leads, and answers once there; it cannot to a bot it does not know. */
@@ -357,14 +380,49 @@ export class Engine {
     this.drafts.keepBots(this.bots);
   }
 
-  /** adopt takes over what tabs that are closed had not sent, and the drafts in them. */
+  /** listed: these are the account's bots now. */
+  private listed(roster: BotRosterRow[], needs = this.store.get().needs): void {
+    this.store.set({ roster, needs });
+    if (this.accountId && this.confirmed) this.cache.scheduleRoster(this.accountId, roster);
+    this.badge();
+    this.readdress();
+    this.routed(); // the bot shown may be new here
+    this.ahead.soon();
+  }
+
+  /** save keeps a live chat on this device, to open from next time. */
+  private save(botId: string, threadId: string, t: ThreadState): void {
+    if (this.accountId && this.confirmed) this.cache.scheduleThread(this.accountId, botId, threadId, t, this.store.get().roster.find((b) => b.id === botId)?.lastMessageAt ?? "");
+  }
+
+  /** mine is once the server has said that this page is its reader's: with another account signed in, nothing the first one wrote is sent. */
+  private async mine(): Promise<void> {
+    if (!this.confirmed) await this.hydrating;
+    if (!this.confirmed) throw new NetworkError(); // it waits, and goes out once that is known
+  }
+
+  /** vanish takes all that is shown off the page, which is about to go: it is not this reader's to see. */
+  private vanish(): void {
+    this.openings.stop();
+    document.getElementById("bots-next")?.style.setProperty("visibility", "hidden");
+  }
+
+  /** unreachable: the server the page was opened without waiting for cannot be reached, so it says what it is: a copy. */
+  private unreachable(): void {
+    if (!this.fromDevice) return;
+    this.store.set({ offline: true, offlineUpdated: this.fromDevice.savedAt });
+    this.fromDevice = null;
+  }
+
+  /** adopt takes over what tabs that are closed had not sent, and the drafts in them. What is for a bot that is not known stays there while the bots may not be all. */
   private async adopt(): Promise<void> {
     await this.tab.adopt<OutMessage>("out", (_, m) => {
-      if (this.bots.has(m.botId)) this.outbox.adopt(m);
+      if (!this.bots.has(m.botId)) return !this.stale;
+      this.outbox.adopt(m);
       return true;
     });
     await this.tab.adopt<Draft>("draft", (threadId, d) => {
-      if (!this.bots.has(d.botId)) return true;
+      if (!this.bots.has(d.botId)) return !this.stale;
       const taken = this.drafts.adopt(threadId, d);
       if (taken) window.dispatchEvent(new CustomEvent("bots-next:draft", { detail: { threadId } }));
       return taken;
@@ -373,6 +431,7 @@ export class Engine {
 
   stop(): void {
     this.openings.stop();
+    this.ahead.close();
     for (const fn of this.cleanups.splice(0)) fn();
     clearTimeout(this.offlineTimer);
     clearTimeout(this.toastTimer);
@@ -459,7 +518,11 @@ export class Engine {
     this.jump(null);
     this.resumeFrom = 0;
     this.places.save();
-    if (!threadId) return;
+    this.ahead.hold();
+    if (!threadId) {
+      this.ahead.soon();
+      return;
+    }
     // Opening a chat normally (not via ?message=) or for a message past a stale historical window
     // must leave that window so notifications for new messages open the live chat.
     const prev = this.store.get().threads[threadId];
@@ -467,7 +530,7 @@ export class Engine {
       this.store.set({ threads: { ...this.store.get().threads, [threadId]: emptyThread() } });
     }
     this.unread.add(botId);
-    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false, goes: 0 };
+    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false, copy: [], goes: 0 };
     this.chat = chat;
     this.showCached(chat);
     if (linked && chat.shownLink !== linked) this.jump({ threadId, id: linked, failed: false });
@@ -493,8 +556,9 @@ export class Engine {
   }
 
   /**
-   * showCached shows a chat's saved copy at once, until its stream has sent what there is. The stream
-   * is asked for the chat as if there were no copy, so what replaces it is whole and never out of date;
+   * showCached shows a chat's saved copy at once, until its stream has sent what there is. The stream is
+   * told what is in the copy (haveOf) and sends the rest, and says which of the copy is still so: what
+   * replaces it is as whole, and as new, as if there were no copy;
    * until then nothing counts as read (markRead).
    */
   private showCached(chat: Chat): void {
@@ -530,8 +594,13 @@ export class Engine {
     const last = t.windowed ? Math.max(t.lastId, lastMessageId(t)) : lastMessageId(t);
     const after = this.resumeFrom > 0 ? Math.min(this.resumeFrom, last) : last;
     this.resumeFrom = 0;
-    if (this.chat) this.chat.catching = true;
     const q = new URLSearchParams({ thread: threadId });
+    if (this.chat) {
+      this.chat.catching = true;
+      this.chat.copy = cur?.updating && after <= 0 ? cur.messages : [];
+      const have = cur && this.chat.copy.length ? haveOf(cur) : "";
+      if (have) q.set("have", have);
+    }
     if (after > 0) {
       q.set("after_event_id", String(after));
       q.set("cards", "all"); // cards captured while away
@@ -544,9 +613,10 @@ export class Engine {
     if (!chat) return;
     const replacing = chat.replacingTail;
     const was = replacing ? (chat.opening ?? emptyThread()) : this.threadOf(threadId);
-    let next = applyEvent(was, threadId, name, data);
+    let next = applyEvent(was, threadId, name, data, chat.copy);
     if (name === "ready") {
       chat.catching = false;
+      this.ahead.soon();
       chat.held = false; // what it was held back for may have been left meanwhile
       if (this.store.get().declined[threadId] === "") {
         this.store.set({ declined: { ...this.store.get().declined, [threadId]: asks(next, threadId) } });
@@ -560,7 +630,7 @@ export class Engine {
         const cur = this.store.get().threads[threadId] ?? emptyThread();
         next = { ...next, open: openEnd(cur).open };
         this.publish(threadId, next);
-        if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
+        if (next.ready && !next.windowed) this.save(botId, threadId, next);
         return;
       }
       const reach = this.openingAt(chat, next);
@@ -579,9 +649,7 @@ export class Engine {
       next = this.opened(chat, next, true);
     }
     this.publish(threadId, next);
-    if (this.accountId && next.ready && !next.windowed && (name === "ready" || name === "message")) {
-      this.cache.scheduleThread(this.accountId, botId, threadId, next);
-    }
+    if (next.ready && !next.windowed && (name === "ready" || name === "message")) this.save(botId, threadId, next);
     if (name === "ready") this.markRead();
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
@@ -676,9 +744,7 @@ export class Engine {
         this.pagingNewer.delete(threadId);
         const updated = withNewer(this.threadOf(threadId), after, messages, lastId);
         this.publish(threadId, updated);
-        if (!updated.windowed && this.accountId && updated.ready) {
-          this.cache.scheduleThread(this.accountId, botId, threadId, updated);
-        }
+        if (!updated.windowed && updated.ready) this.save(botId, threadId, updated);
       },
       () => {
         this.pagingNewer.delete(threadId);
@@ -859,6 +925,7 @@ export class Engine {
       this.offlineTimer = undefined;
       const reconnected = this.streamDown;
       this.streamDown = false;
+      this.fromDevice = null;
       const s = this.store.get();
       if (s.offline || s.offlineUpdated) this.store.set({ offline: false, offlineUpdated: "" });
       if (reconnected) {
@@ -869,20 +936,34 @@ export class Engine {
       return;
     }
     this.streamDown = true;
-    this.offlineTimer ??= setTimeout(() => this.store.set({ offline: true }), OFFLINE_AFTER_MS);
+    this.offlineTimer ??= setTimeout(() => {
+      this.offlineTimer = undefined;
+      // a page opened from the device has asked the server for more, which fails at once when it is away: until
+      // then it is only slow, whatever becomes of one stream
+      if (!this.fromDevice) this.store.set({ offline: true });
+    }, OFFLINE_AFTER_MS);
   }
 
-  /** hydrateBoot fetches full boot config (presets, dictation) once an app opened offline, or from an older page, is connected. */
-  private async hydrateBoot(): Promise<void> {
+  /**
+   * hydrateBoot fetches what the server's page says (whose it is, the bots, presets, dictation): for an app
+   * opened from this device behind what it shows, or once connected, and for one of an older page once connected.
+   */
+  private hydrateBoot(): Promise<void> {
     this.needsBootHydration = false;
+    return (this.hydrating = this.hydrate());
+  }
+
+  private async hydrate(): Promise<void> {
     try {
       const res = await fetch("/bots", { credentials: "same-origin", cache: "no-store" });
       if (res.status === 401 || new URL(res.url, location.origin).pathname === "/login") {
-        void clearOfflineData();
-        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+        this.vanish();
+        await clearOfflineData();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
         return;
       }
       if (!res.ok) {
+        if (!res.headers.get("X-Intelligence-App")) this.unreachable(); // a proxy, for a server that is away
         this.needsBootHydration = true;
         return;
       }
@@ -894,6 +975,13 @@ export class Engine {
         return;
       }
       const { boot: next, complete } = completeBoot(JSON.parse(raw));
+      if (next.account && this.accountId && next.account !== this.accountId) {
+        // another account signed in on this device: what is saved, and shown, is not theirs
+        this.vanish();
+        await clearOfflineData();
+        await fromServer();
+        return;
+      }
       this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs, outliner: next.outliner };
       if (this.stale && complete) {
         this.stale = false;
@@ -906,8 +994,17 @@ export class Engine {
         }
         void this.adopt().catch(() => {});
       }
+      if (!this.confirmed) {
+        this.confirmed = true;
+        this.fromDevice = null;
+        if (!this.heard) this.listed(next.roster.bots, next.needs);
+        const t = this.chat && this.store.get().threads[this.chat.threadId];
+        if (this.chat && t?.ready && !t.windowed) this.save(this.chat.botId, this.chat.threadId, t); // it came first
+        this.ahead.soon();
+        this.outbox.flush(true);
+      }
       this.store.set({ bootRev: this.store.get().bootRev + 1 });
-      if (next.dictation && !window.dictation && !document.querySelector('script[src="/dictation.js"]')) {
+      if (next.dictation && !window.dictation && !document.querySelector('script[src^="/dictation.js"]')) {
         const script = document.createElement("script");
         script.src = "/dictation.js";
         script.onload = () => this.store.set({ bootRev: this.store.get().bootRev + 1 });
@@ -915,6 +1012,7 @@ export class Engine {
       }
       this.cleanups.push(warmOfflineShell());
     } catch {
+      this.unreachable();
       this.needsBootHydration = true;
     }
   }
@@ -930,6 +1028,7 @@ export class Engine {
   private awake(): void {
     if (document.visibilityState !== "visible") {
       this.openings.end("hidden");
+      this.ahead.hold();
       this.places.save();
       this.cache.flush();
       if (this.chat && this.awayUntil !== Infinity) this.chat.awayId = 0;
@@ -941,6 +1040,7 @@ export class Engine {
     if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
     if (returning) this.outbox.flush(true, { abortInFlight: true, minAgeMs: 1500 });
     this.markRead();
+    this.ahead.soon();
   }
 
   reconnect(): void {

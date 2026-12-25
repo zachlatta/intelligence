@@ -131,6 +131,8 @@ type Status struct {
 	Restored string    `json:"restored,omitempty"` // the checkpoint head restored, if one was
 	Error    string    `json:"error,omitempty"`
 	At       time.Time `json:"at"`
+	// Checkout is how this container made its checkout; nil when it found one.
+	Checkout *Checkout `json:"checkout,omitempty"`
 }
 
 // Meta describes a checkpoint: the commit it restores to and the files that hold it.
@@ -184,6 +186,10 @@ type Config struct {
 	StopPaseo func(ctx context.Context, home string, env []string) error
 	Stdout    io.Writer
 	Now       func() time.Time
+
+	// SavedCopy is the commit of the repository's saved copy the host left in RepoCopyDir (EnvSavedCopy);
+	// "" for none.
+	SavedCopy string
 
 	// Environment is whether to look for the repository's environment file (EnvEnvironment), and
 	// environment the one the run uses, once Prepare settled it (pinEnvironment); nil for none.
@@ -244,7 +250,7 @@ func CloneURL(raw string) (string, string, error) {
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
 		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", Environment: getenv(EnvEnvironment) == "on", GitName: getenv(EnvGitName),
-		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir)}
+		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir), SavedCopy: getenv(EnvSavedCopy)}
 	if c.SecretDir == "" {
 		c.SecretDir = SecretDir
 	}
@@ -278,6 +284,9 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	}
 	if c.Base != "" && !ValidBranch(c.Base) {
 		return c, fmt.Errorf("%s is not a branch name", EnvBase)
+	}
+	if c.SavedCopy != "" && !shaRE.MatchString(c.SavedCopy) {
+		return c, fmt.Errorf("%s is not a commit", EnvSavedCopy)
 	}
 	return c, nil
 }
@@ -493,8 +502,9 @@ func (c *Config) cleanGitEnv(dir string) ([]string, error) {
 	return withEnv(c.gitEnv(), "HOME="+dir, "XDG_CONFIG_HOME="+dir, "GIT_CONFIG_GLOBAL="+name), nil
 }
 
-// freshCheckout clones the repository on the run's branch into st.Repo, settles the run's
-// environment and restores the checkpoint in IO/restore.
+// freshCheckout makes the repository's checkout on the run's branch in st.Repo, from the saved copy the
+// host gave or by downloading it, settles the run's environment and restores the checkpoint in
+// IO/restore.
 func (c *Config) freshCheckout(ctx context.Context, st Status, cloneURL string) (Status, error) {
 	clean, err := os.MkdirTemp("", "clone-*")
 	if err != nil {
@@ -507,37 +517,34 @@ func (c *Config) freshCheckout(ctx context.Context, st Status, cloneURL string) 
 	}
 	repo := st.Repo
 	c.report(Status{Phase: PhaseCloning, Repo: repo, Branch: c.Branch})
-	tmp := repo + ".clone"
-	if err := os.RemoveAll(tmp); err != nil {
-		return st, err
-	}
-	if _, err := git(ctx, env, c.Work, "clone", "--filter=blob:none", "--no-checkout", "--", cloneURL, tmp); err != nil {
-		return st, err
-	}
-	base := c.Base
-	if base == "" {
-		ref, err := git(ctx, env, tmp, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-		if err != nil {
-			return st, fmt.Errorf("origin has no default branch: %w", err)
-		}
-		base = strings.TrimPrefix(ref, "origin/")
-	}
-	st.Base = base
 	m, restoring, err := readRestore(c.IO)
 	if err != nil {
 		return st, err
 	}
-	// The commit the run starts from: its environment's, and its sign-off reviews' (startBaseKey).
-	start, err := git(ctx, env, tmp, "rev-parse", "--verify", "refs/remotes/origin/"+base+"^{commit}")
+	began := time.Now()
+	made := &Checkout{Copied: c.SavedCopy != ""}
+	tmp := repo + ".clone"
+	tctx, cancel := ctx, func() {}
+	if made.Copied {
+		tctx, cancel = context.WithTimeout(ctx, useCopyTimeout)
+	}
+	base, start, err := c.cloneOnto(tctx, env, cloneURL, tmp, made.Copied, restoring)
+	cancel()
+	if err != nil && made.Copied && ctx.Err() == nil && !IsEnvironmentFailure(err.Error()) {
+		// Whatever is wrong with the copy, or was with GitHub just then, a download decides.
+		c.logf("the saved copy did not serve, downloading: %v", err)
+		made.Copied, made.Fallback = false, Redact(err.Error())
+		base, start, err = c.cloneOnto(ctx, env, cloneURL, tmp, false, restoring)
+	}
+	if c.SavedCopy != "" {
+		_ = os.RemoveAll(filepath.Join(c.Work, RepoCopyDir))
+	}
+	st.Base = base
 	if err != nil {
 		return st, err
 	}
-	if err := c.pinEnvironment(ctx, env, tmp, start, restoring); err != nil {
-		return st, err
-	}
-	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/"+base); err != nil {
-		return st, err
-	}
+	made.Seconds = time.Since(began).Seconds()
+	st.Checkout = made
 	if restoring {
 		c.report(Status{Phase: PhaseRestoring, Repo: repo, Branch: c.Branch, Base: base, Head: m.Head})
 		if err := restore(ctx, env, tmp, filepath.Join(c.IO, RestoreName), m); err != nil {
@@ -560,6 +567,43 @@ func (c *Config) freshCheckout(ctx context.Context, st Status, cloneURL string) 
 	head, err := git(ctx, env, repo, "rev-parse", "HEAD")
 	st.Head = head
 	return st, err
+}
+
+// cloneOnto makes tmp a clone of the repository, from the saved copy or not, settles the run's
+// environment and checks out its branch. It returns the base branch and its commit, which the run starts
+// from: its environment's, and its sign-off reviews' (startBaseKey).
+func (c *Config) cloneOnto(ctx context.Context, env []string, cloneURL, tmp string, copied, restoring bool) (base, start string, err error) {
+	if err := os.RemoveAll(tmp); err != nil {
+		return "", "", err
+	}
+	if copied {
+		err = c.copiedCheckout(ctx, env, cloneURL, tmp)
+	} else {
+		_, err = git(ctx, env, c.Work, "clone", "--filter=blob:none", "--no-checkout", "--", cloneURL, tmp)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if base = c.Base; base == "" {
+		ref, err := git(ctx, env, tmp, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+		if err != nil {
+			return "", "", fmt.Errorf("origin has no default branch: %w", err)
+		}
+		base = strings.TrimPrefix(ref, "origin/")
+	}
+	if start, err = git(ctx, env, tmp, "rev-parse", "--verify", "refs/remotes/origin/"+base+"^{commit}"); err != nil {
+		return base, "", err
+	}
+	if err := c.pinEnvironment(ctx, env, tmp, start, restoring); err != nil {
+		return base, "", err
+	}
+	checkout := []string{"checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/" + base}
+	if copied {
+		// With the data here, writing the files is most of the start: half the time with four at it.
+		checkout = append([]string{"-c", "checkout.workers=4"}, checkout...)
+	}
+	_, err = git(ctx, env, tmp, checkout...)
+	return base, start, err
 }
 
 // makeSecretDir makes the run's private secret directory 0700, or tightens an existing one to 0700;

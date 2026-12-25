@@ -44,6 +44,9 @@ type stubServer struct {
 	env     map[string]any // the run's pinned environment; nil for none
 	pins    int
 	noRoom  string
+	account int64  // the runs' account, as a credential's answer names it
+	login   string // the runs' login to their repository; "" for none
+	logins  int    // times one was asked for
 }
 
 func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +80,14 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 			locked = false
 			hook(gen)
 		}
-		answer(map[string]any{"token": "irt_" + in["container_id"].(string), "generation": gen, "hard_expires_at": time.Now().Add(24 * time.Hour)})
+		answer(map[string]any{"token": "irt_" + in["container_id"].(string), "generation": gen, "hard_expires_at": time.Now().Add(24 * time.Hour), "account_id": s.account})
+	case strings.HasSuffix(p, "/git-credential"):
+		s.logins++
+		if s.login == "" && s.account != 0 {
+			refuse(http.StatusForbidden, "secret refused: this run may not read the repository")
+			return
+		}
+		answer(map[string]any{"token": s.login, "expires_at": time.Now().Add(time.Hour)})
 	case strings.HasSuffix(p, "/gateway-tokens"):
 		for _, tok := range s.revoked {
 			if tok == r.Header.Get(runTokenHeader) {

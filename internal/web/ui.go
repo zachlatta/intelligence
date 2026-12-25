@@ -2,9 +2,7 @@ package web
 
 import (
 	"bytes"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"net/http"
 	"time"
 )
@@ -60,11 +58,14 @@ var (
 // asset serves an embedded file, revalidated on each load (by an ETag of its content) so a deploy's
 // change shows at once.
 func asset(name, contentType string, body []byte) http.HandlerFunc {
-	sum := sha256.Sum256(body)
-	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	hash := assetHash(name, body)
+	etag := `"` + hash + `"`
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-cache")
+		if shellAsset(w, r, hash) {
+			return
+		}
 		w.Header().Set("ETag", etag)
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(body))
 	}

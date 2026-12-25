@@ -87,10 +87,10 @@ docker export -o "$raw" "$cid"
 SCAN_ALLOW_PLACEHOLDERS=1 DEVBOX_USER=runner python3 "$repo/deploy/devbox/image/scan-secrets" "$raw"
 rm -f "$raw"
 
-# The CLIs run, at the pinned versions.
-docker run --rm --network none "$tag" sh -c 'claude --version; codex --version; paseo --version; agy --version' \
+# The CLIs and the browser run, at the pinned versions.
+docker run --rm --network none "$tag" sh -c 'claude --version; codex --version; paseo --version; agy --version; chromium --version' \
   > "$scratch/versions.txt" 2>&1 || { cat "$scratch/versions.txt" >&2; echo "build: a CLI does not run" >&2; exit 1; }
-for want in "$CLAUDE_VERSION" "$CODEX_VERSION" "$PASEO_VERSION"; do
+for want in "$CLAUDE_VERSION" "$CODEX_VERSION" "$PASEO_VERSION" "${CHROME_VERSION%-*}"; do
   grep -qF "$want" "$scratch/versions.txt" || { cat "$scratch/versions.txt" >&2; echo "build: no $want in the CLIs' versions" >&2; exit 1; }
 done
 

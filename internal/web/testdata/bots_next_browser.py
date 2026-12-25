@@ -2168,7 +2168,7 @@ def reply_details(browser):
         if older:
             app.page.goto(base + "/workflows")  # no Bots page is here to save it again
             changed = app.page.evaluate("""() => Object.keys(localStorage).filter(k => k.includes('cache:thread:')).filter(k => {
-                const was = localStorage.getItem(k), now = was.replaceAll('<div data-details><p>Details</p>', '<p>Details</p>');
+                const was = localStorage.getItem(k), now = was.replaceAll('<div data-details><p>Details</p>', '<p>Details</p>').replaceAll(/,"rev":"[^"]*"/g, '');
                 localStorage.setItem(k, now);
                 return was !== now;
             }).length""")
@@ -2820,7 +2820,7 @@ def offline(browser):
     expect(app.row("Question 40").or_(app.row("Answer 40"))).to_have_count(1)
     # Wait for SW registration & install so offline shell assets are cached.
     app.page.evaluate("() => navigator.serviceWorker?.ready")
-    eventually(lambda: app.page.evaluate("() => caches.match('/bots_next.js').then(Boolean)"), "shell assets cached")
+    eventually(lambda: app.page.evaluate("() => caches.match('/bots-shell').then(Boolean)"), "shell assets cached")
 
     # 1. Offline send: two messages show "Will send when you're back online", stay out of Needs you,
     # and auto-send in order, exactly once, within 10s even while viewing another chat.
@@ -2940,7 +2940,7 @@ def offline(browser):
     p3.wait_for_url("**/login**")
     leftover = p3.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('bots-next:cache:'))")
     check(leftover == [], f"cache keys left after sign-out: {leftover}")
-    shell_left = p3.evaluate("() => caches.match('/bots_next.js').then(Boolean)")
+    shell_left = p3.evaluate("() => caches.match('/bots-shell').then(Boolean)")
     check(not shell_left, "bots shell asset left after sign-out")
     app.ctx.set_offline(True)
     p3.goto(base + ROOT, wait_until="domcontentloaded")
@@ -4035,7 +4035,7 @@ def dropped(browser):
     # offline, the app still opens, and a message written there is sent later, also after going back
     app.page.goto(base + "/bots/chief")
     expect(app.rows).not_to_have_count(0)
-    eventually(lambda: app.page.evaluate("() => caches.match('/bots_next.js').then(Boolean)"), "shell assets cached")
+    eventually(lambda: app.page.evaluate("() => caches.match('/bots-shell').then(Boolean)"), "shell assets cached")
     app.ctx.set_offline(True)
     app.box.fill("Written on the lift")
     app.box.press("Control+Enter")
@@ -4046,6 +4046,261 @@ def dropped(browser):
     expect(app.row("Written on the lift").locator("[data-out=waiting]")).to_be_visible()
     app.ctx.set_offline(False)
     eventually(lambda: int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Written on the lift'")[0][0]) == 1, "the offline message is sent once", 20)
+    app.ctx.close()
+
+
+def ask(app, path):
+    """Opens path anew, and answers what showed: ms from the navigation's start until a message was painted, and whether an offline notice ever was."""
+    app.page.goto(base + path, wait_until="commit")
+    app.page.evaluate("window.samePage = true")
+    app.page.wait_for_function("window.look.shownBy")
+    return app.page.evaluate("window.look")
+
+
+def soon(app, path):
+    """The fastest of up to three openings of path, in ms: a busy host can make any one of them late."""
+    took = []
+    while len(took) < 3 and (not took or min(took) >= 500):
+        app.page.goto("about:blank")
+        took.append(ask(app, path)["shownBy"])
+    check(min(took) < 500, f"{path} took {took} ms")
+    return min(took)
+
+
+def device(browser):
+    """A chat saved on the device opens from there at once, whatever the server does, and is live once it answers; it is
+    gone as soon as the server says that nobody, or somebody else, is signed in. What was written stays."""
+    chief = main_thread("chief")
+    api("POST", "/api/bots/chief/read")
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    app.page.add_init_script(f"({LOOK})()")
+    app.page.add_init_script("""addEventListener('DOMContentLoaded', () => new MutationObserver(() => {
+        if (document.querySelector('[data-offline-banner]')) window.saidOffline = true;
+        const says = document.querySelector('section[data-shown] [data-status]')?.textContent, said = window.said ??= [];
+        if (says === 'Reconnecting…') window.saidOffline = true;
+        if (says && says !== said.at(-1)?.[1]) said.push([performance.now(), says]);
+    }).observe(document.body, { childList: true, subtree: true, characterData: true }));""")
+    expect(app.row("Answer 40.")).to_have_count(1)
+    kept_chat(app, "chief")
+    local = lambda: app.page.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('bots-next:'))")
+    drafts = lambda: app.page.evaluate("() => Object.entries(localStorage).filter(([k]) => /^bots-next:(draft|out):/.test(k)).map(([, v]) => v).join()")
+
+    # the server takes 10 s for each answer
+    app.page.goto("about:blank")  # which saves what was read
+    control("say", thread=chief, text="Said meanwhile")
+    control("lag", ms=10000)
+    began = time.monotonic()
+    print(f"shown after {soon(app, f'{ROOT}/chief'):.0f} ms with the server 10 s away")
+    app.box.fill("Written before the server answered")
+    app.chat.get_by_role("button", name="Send").tap()
+    app.box.fill("half a thought")
+    app.page.wait_for_timeout(6000)  # past what a hung server is given on another page
+    said = app.page.evaluate("window.said")
+    check(said[0][1] == "Updating…" and all(at > 9500 for at, _ in said[1:]), f"while the server had not answered, it said {said}")
+    check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
+    expect(app.chat.get_by_role("button", name="Bot settings")).to_be_enabled()
+    expect(app.row("Said meanwhile")).to_have_count(1, timeout=20000)
+    check(time.monotonic() - began > 9, "the server was not slow")
+    control("lag", ms=0)
+    expect(app.row("Written before the server answered")).to_have_attribute("data-kind", "message", timeout=20000)
+    check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
+    check(int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Written before the server answered'")[0][0]) == 1, "sent once")
+    check(app.box.input_value() == "half a thought", "the draft is kept")
+    # what the page of the server has is here too: its menu, dictation, presets, and what needs the reader
+    expect(app.chat.get_by_role("button", name="Dictate")).to_be_visible()
+    control("propose", bot="chief", summary="Tidy the example shelf")
+    app.chat.get_by_role("button", name="Back to Bots").tap()
+    expect(app.page.locator("[data-roster] li[data-need]")).not_to_have_count(0)
+    app.page.locator("#nav-sw-btn").tap()
+    expect(app.page.locator("#nav-menu").get_by_role("link", name="Workflows")).to_be_visible()
+    app.page.keyboard.press("Escape")
+    app.page.get_by_role("button", name="New bot").first.tap()
+    expect(app.page.get_by_role("dialog", name="New bot").get_by_text("Chief of staff").first).to_be_attached()
+
+    # what is not a saved chat comes from the server: its page has the data in it
+    from_server = lambda: app.page.evaluate("Boolean(document.getElementById('bots-next-data'))")
+    named = sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' AND body = 'Question 21'")[0][0]
+    gone = sql(f"SELECT min(id) FROM bot_messages WHERE thread_id = '{main_thread('scout')}'")[0][0]
+    for path, server in [(ROOT, True), (f"{ROOT}?about=1", True), (f"{ROOT}/channels", True), (f"{ROOT}/chief/pages/weekly-plan", True), (f"{ROOT}/helper", True),
+                         (f"{ROOT}/chief?message={gone}", True), (f"{ROOT}/chief?message={named}", False), (f"{ROOT}/chief", False)]:
+        app.page.goto(base + path)
+        check(from_server() is server, f"{path} came from the {'device' if server else 'server'}")
+        if "message=" in path and not server:
+            expect(app.row("Question 21")).to_be_in_viewport()
+
+    # offline, it says so at once, and what is written waits
+    expect(app.chat.locator("[data-updating]")).to_have_count(0)
+    app.page.wait_for_timeout(300)
+    app.ctx.set_offline(True)
+    soon(app, f"{ROOT}/chief")
+    expect(app.chat.locator("[data-offline-banner]")).to_contain_text("Offline. Last updated", timeout=1000)
+    check(app.box.input_value() == "half a thought", "the draft is kept offline")
+    app.box.fill("Written offline")
+    app.chat.get_by_role("button", name="Send").tap()
+    expect(app.row("Written offline").locator("[data-out=waiting]")).to_be_visible()
+    app.box.fill("another thought")
+
+    # the server is away, though the phone has a connection: it says so too
+    control("down")
+    app.ctx.set_offline(False)
+    ask(app, f"{ROOT}/chief")
+    expect(app.chat.locator("[data-offline-banner]")).to_contain_text("Offline. Last updated", timeout=3000)
+    expect(app.row("Written offline").locator("[data-out=waiting]")).to_be_visible()
+
+    # signed out elsewhere: the chat goes, sign-in shows, nothing of the chats stays but the reader's own words
+    control("sql", q="UPDATE sessions SET expires_at = now() - interval '1 day'")
+    control("up")
+    app.page.goto(base + f"{ROOT}/chief", wait_until="commit")
+    app.page.wait_for_url(re.compile(r"/login\?next=%2Fbots%2Fchief$"), timeout=10000)
+    check(not [k for k in local() if ":cache:" in k], f"left behind: {local()}")
+    check(not app.page.evaluate("async () => (await (await caches.open('intelligence-shell-v1')).keys()).some(r => r.url.includes('has_copy'))"), "the chats are still said to be saved")
+    check("Written offline" in drafts() and "another thought" in drafts(), f"the reader's words: {drafts()}")
+    control("sql", q="UPDATE sessions SET expires_at = now() + interval '1 day'")
+    app.page.goto(base + f"{ROOT}/chief")
+    expect(app.row("Written offline")).to_have_attribute("data-kind", "message", timeout=10000)
+    eventually(lambda: app.box.input_value() == "another thought", "the draft is back")
+
+    # another account signs in on the same device: the saved chat goes, and what the server says of the address shows
+    kept_chat(app, "chief")
+    app.box.fill("a third thought")
+    app.page.wait_for_timeout(300)
+    app.page.goto("about:blank")
+    app.ctx.add_cookies([{"name": cookie_name, "value": control("other"), "url": base}])
+    app.page.goto(base + f"{ROOT}/chief", wait_until="commit")
+    expect(app.page.locator("body")).to_contain_text("404 page not found")  # which waits across the loading of the page again
+    check(app.page.locator("article").count() == 0, "a chat of the other account shows")
+    check(not [k for k in local() if ":cache:" in k], f"left behind: {local()}")
+    check("a third thought" in drafts(), "the first reader's draft")
+    check(not app.errors, f"page errors: {app.errors}")
+    app.ctx.close()
+
+
+def kept_chat(app, slug):
+    """Waits until the static page and slug's chat are kept, as the service worker sees it."""
+    eventually(lambda: app.page.evaluate("""async slug => Boolean(await caches.match('/bots-shell'))
+        && ((await (await caches.match('/__offline_has_copy'))?.json())?.chats ?? []).some(c => c.bots.includes(slug))""", slug), f"{slug} is kept")
+
+
+def deployed(browser):
+    """After a deploy a saved chat opens with the version there was, whole, and works; the next time with the new one, whole."""
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    expect(app.row("Answer 40.")).to_have_count(1)
+    kept_chat(app, "chief")
+    app.box.fill("half a thought")
+    app.page.wait_for_timeout(300)
+    version = lambda: app.page.evaluate("""() => [document.documentElement.dataset.js ?? '1', getComputedStyle(document.documentElement).getPropertyValue('--css').trim() || '1']""")
+    loads = []
+    app.page.on("framenavigated", lambda f: loads.append(f.url))
+    control("deploy", version=2)
+    app.page.goto(base + f"{ROOT}/chief")
+    app.page.evaluate("window.samePage = true")
+    check(version() == ["1", "1"], f"opened with {version()}")
+    expect(app.chat.locator("[data-updating]")).to_have_count(0)
+    app.page.wait_for_timeout(500)
+    check(len(loads) == 1 and app.page.evaluate("window.samePage === true"), f"it was loaded again: {loads}")
+    # the old script goes on with the new server
+    control("say", thread=main_thread("chief"), text="News after the deploy")
+    expect(app.row("News after the deploy")).to_have_count(1)
+    check(app.box.input_value() == "half a thought", "the draft")
+    app.ctx.set_offline(True)
+    app.box.fill("Written across versions")
+    app.box.press("Control+Enter")
+    expect(app.row("Written across versions").locator("[data-out=waiting]")).to_be_visible()
+    app.box.fill("another half")
+    app.page.wait_for_timeout(300)
+    app.page.goto("about:blank")
+    app.ctx.set_offline(False)
+    app.page.goto(base + f"{ROOT}/chief")
+    app.page.evaluate("window.samePage = true")
+    check(version() == ["2", "2"], f"the next time, opened with {version()}")
+    expect(app.row("Written across versions")).to_have_attribute("data-kind", "message", timeout=10000)
+    check(app.box.input_value() == "another half", "the draft")
+    # opened right after one another, and closed at once, it is still one version each time, and soon the new one
+    control("deploy", version=3)
+    seen = []
+    for _ in range(6):
+        app.page.goto(base + f"{ROOT}/chief")
+        seen.append(version())
+        app.page.goto("about:blank")
+        app.page.wait_for_timeout(100)
+    check(all(js == css for js, css in seen), f"mixed: {seen}")
+    check(seen[0] == ["2", "2"] and seen[-1] == ["3", "3"], f"versions: {seen}")
+    # one whose files are kept neither here nor there starts over, once, with the server's
+    control("deploy", version=4)
+    app.page.evaluate("1")
+    app.page.goto(base + "/account")
+    app.page.evaluate("""async () => { const c = await caches.open('intelligence-shell-v1');
+        window.kept = await c.match('/bots-shell').then(r => r.text());
+        const html = window.kept.replaceAll(/shell=[0-9a-f]{16}/g, 'shell=0000000000000000');
+        await c.put('/bots-shell', new Response(html, { headers: { 'Content-Type': 'text/html' } }));
+        for (const m of html.matchAll(/"(\\/[\\w.-]+\\?shell=0{16})"/g)) if (!m[1].includes('bots_next.js')) await c.put(m[1], new Response(''));
+        await c.put('/bots_next.js?shell=0000000000000000', new Response("caches.delete('intelligence-shell-v1').then(() => { const s = document.createElement('script'); s.src = '/bots_next.js?shell=0000000000000000'; document.head.append(s); })")); }""")
+    loads.clear()
+    app.page.goto(base + f"{ROOT}/chief")
+    expect(app.rows).not_to_have_count(0)
+    check(version() == ["4", "4"] and len(loads) == 2, f"opened with {version()} after {loads}")
+    check(app.box.input_value() == "another half", "the draft")
+    check(not app.errors, f"page errors: {app.errors}")
+    app.ctx.close()
+
+
+def newest_first(browser):
+    """A chat of 100 long messages draws its newest rows first and the rest after, without moving what is read."""
+    scout = main_thread("scout")
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, 'bot', 'bot', 'seed', 'Report ' || n || E'.\n\n' || repeat(E'- A line of the example report that goes on for a while.\n', 25), now() + n * interval '1 second' - interval '1 hour'
+        FROM bot_threads, generate_series(1, 100) n WHERE id = '{scout}' ORDER BY n""")
+    api("POST", "/api/bots/scout/read")
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    expect(app.row("Answer 40.")).to_have_count(1)
+    for saved in (False, True):
+        app.page.goto(base + ROOT)
+        # what is on screen from the first row on, frame by frame; a third of a second in, the reader scrolls up a little
+        app.page.evaluate("""up => { window.frames = []; const look = () => {
+            const b = document.querySelector('section[data-shown] [data-chat]'), rows = b ? b.querySelectorAll('article') : [];
+            if (rows.length) {
+                const box = b.getBoundingClientRect(), low = [...rows].find(r => r.getBoundingClientRect().bottom > box.top + 200);
+                window.frames.push([rows.length, low.dataset.messageId, Math.round(low.getBoundingClientRect().top - box.top)]);
+                if (window.frames.length === 2) b.scrollTop -= up;
+            }
+            if (window.frames.at(-1)?.[0] !== 100) requestAnimationFrame(look); else setTimeout(() => { window.whole = true; }, 300); };
+            requestAnimationFrame(look); }""", 300 if saved else 0)
+        app.roster("scout").locator("a").tap()
+        app.page.wait_for_function("window.whole")
+        frames = app.page.evaluate("window.frames")
+        check(frames[0][0] < 40, f"drew {frames[0][0]} rows first")
+        where = {tuple(f[1:]) for f in frames[3:]}
+        check(len({m for m, _ in where}) == 1 and max(y for _, y in where) - min(y for _, y in where) <= 1, f"what is read moved while the rest was drawn: {where}")
+        app.page.wait_for_timeout(2700)  # saved
+    app.page.locator("section[data-shown] [data-to-end]").tap()
+    expect(app.row("Report 100.")).to_be_in_viewport()
+    check(not app.errors, f"page errors: {app.errors}")
+    app.ctx.close()
+
+
+def ahead(browser):
+    """The other bots' main chats are saved on the device once the open one is ready, marking nothing read, so each opens from there at once."""
+    control("say", thread=main_thread("scout"), text="Unread in Scout")
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    expect(app.row("Answer 40.")).to_have_count(1)
+    kept_chat(app, "scout")
+    unread = lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0]
+    check(int(unread()) == 2, f"{unread()} unread in Scout")
+    saved = lambda: app.page.evaluate("() => JSON.parse(localStorage.getItem('bots-next:cache:meta')).threads.map(t => t.threadId)")
+    check(main_thread("helper") not in saved(), "a paused bot's chat is saved too")
+    # it stays up to date
+    control("say", thread=main_thread("scout"), text="And another")
+    app.page.evaluate("Date.now = (now => () => now() + 61_000)(Date.now)")
+    control("say", thread=main_thread("scout"), text="And a third")
+    eventually(lambda: "And a third" in app.page.evaluate("() => Object.values(localStorage).join()"), "what was said since is saved", 15)
+    check(int(unread()) == 4, f"{unread()} unread in Scout")
+    # opened for the first time, it shows at once and with no wait for its stream
+    app.page.add_init_script(f"({LOOK})()")
+    soon(app, f"{ROOT}/scout")
+    expect(app.row("And a third")).to_be_visible()
+    eventually(lambda: int(unread()) == 0, "read once it is live")
+    eventually(lambda: sql("SELECT opened, source FROM bot_chat_openings ORDER BY id DESC LIMIT 1") == [["load", "saved"]], "recorded as a load from a saved copy")
+    check(not app.errors, f"page errors: {app.errors}")
     app.ctx.close()
 
 

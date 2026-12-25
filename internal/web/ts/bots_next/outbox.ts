@@ -40,6 +40,8 @@ export interface OutboxDeps {
   failed?: (m: OutMessage) => void;
   /** posted: the server has it; the stream should bring it back soon. */
   posted?: (m: OutMessage) => void;
+  /** mine resolves once it is known that the reader is who wrote what waits here; nothing is sent before. It rejects when that cannot be known now. */
+  mine?: () => Promise<void>;
   post?: (botId: string, body: BotMessageRequest, signal?: AbortSignal) => Promise<Pick<BotMessage, "id">>;
   newId?: () => string;
   now?: () => Date;
@@ -385,6 +387,7 @@ export class Outbox {
     const abortEntry = { ac: new AbortController(), startedAt: Date.now(), abortedForRetry: false };
     this.aborters.set(clientId, abortEntry);
     try {
+      await this.deps.mine?.();
       let body = m.body;
       if (!body && m.files.length > 0) {
         const files = await this.ensureFiles(m);

@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import type { BotRosterRow, BotStreamActivity, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamRef, BotStreamState, BotStreamTurn, NeedsYouRow } from "./api/types.gen.ts";
 import { ChatPane } from "./bots_next/chat.tsx";
-import { emptyThread, liveStatus, threadStatus, type ThreadState } from "./bots_next/chatstate.ts";
+import { applyEvent, emptyThread, haveOf, liveStatus, threadStatus, type ThreadState } from "./bots_next/chatstate.ts";
 import { answerTo, Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
 import { OfflineCache, type OfflineSnapshot } from "./bots_next/offline_cache.ts";
@@ -132,6 +132,46 @@ describe("in a page", () => {
     // from here on it resumes
     engine.reconnect();
     expect(last().url).toContain("after_event_id=7");
+  });
+
+  test("the stream is told what is in the copy, and the chat is what the server keeps of it with what it sends", () => {
+    const rev = (id: number, over: Partial<BotStreamMessage> = {}): BotStreamMessage => msg(id, { rev: `r${id}`, ...over });
+    const carded = rev(5, { cards: [{ id: "c", server: "intelligence", resourceUri: "ui://x", appUrl: "/x" } as BotStreamCard] });
+    save(thread([], { messages: [rev(2), rev(3), rev(4), carded, rev(6, { post: { id: "p", reason: "asked", status: "posted", title: "t" } as BotStreamPost }), msg(7)] }));
+    begin();
+    // not one with a card or a post, nor one that an older version saved
+    const asked = `/api/bots/chief/stream?thread=${TH}&have=${encodeURIComponent("2.r2,3.r3,4.r4")}`;
+    expect(last().url).toBe(asked);
+    const copy = shown().messages;
+    // 2 is no longer among the newest, or removed; 3 was changed; 8 is new
+    const now = [rev(3, { html: "<p>Corrected</p>", rev: "r3b" }), rev(5), rev(6), rev(7), rev(8)];
+    last().emit("history", { firstId: 1, lastId: 8, unreadId: 8 });
+    last().emit("kept", { ids: [4] });
+    last().emit("message", now[0]);
+    expect(ids()).toEqual([2, 3, 4, 5, 6, 7]);
+    // cut off, it starts over and is told the same
+    engine.reconnect();
+    expect(last().url).toBe(asked);
+    last().emit("history", { firstId: 1, lastId: 8, unreadId: 8 });
+    last().emit("kept", { ids: [4] });
+    for (const m of now) last().emit("message", { ...m, ...(m.id === 3 && { html: "<p>Corrected again</p>", rev: "r3c" }) });
+    last().emit("ready", state());
+    expect([ids(), shown().messages[0]?.html, shown().messages[2]?.cards]).toEqual([[3, 4, 5, 6, 7, 8], "<p>Corrected again</p>", undefined]);
+    expect(shown().messages[1]).toBe(copy[2] as BotStreamMessage); // the very one, so its row is not drawn again
+    expect([shown().ready, shown().lastId, shown().open.id]).toEqual([true, 8, 8]);
+    engine.reconnect();
+    expect(last().url).toBe(`/api/bots/chief/stream?thread=${TH}&after_event_id=8&cards=all`);
+  });
+
+  test("a message changed here since it was sent is not said to be had", () => {
+    const sent = { ...msg(3), rev: "r3", turnId: "a" };
+    const t = applyEvent({ ...thread([]), messages: [sent, { ...msg(4), rev: "r4" }] }, TH, "turns", { turns: [{ ...turn("b", "running"), messageIds: [3] }] });
+    expect([t.messages[0]?.turnId, haveOf(t)]).toEqual(["b", "4.r4"]);
+    // nor one that this version cannot show all of
+    save(thread([], { messages: [{ ...msg(5), rev: "r5", post: { id: "p" } as BotStreamPost }, { ...msg(6), rev: "r6" }] }));
+    begin();
+    expect(haveOf(shown())).toBe("6.r6");
+    expect(haveOf(applyEvent(t, TH, "cards", { messageId: 4, cards: [] }))).toBe("");
   });
 
   test("nothing in a saved copy counts as read, whatever the reader does, until the stream is ready", () => {

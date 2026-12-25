@@ -1,53 +1,102 @@
 // Intelligence service worker: enables PWA installability, delivers Web Push notifications, and
-// serves the static unauthenticated Bots shell when offline so cached chats can be read on-device.
-// Never caches authenticated HTML or API responses, and never intercepts online subresource loads.
+// answers for the Bots app with its static page (GET /bots-shell) at once when the chat asked for is
+// saved on this device, and when the server cannot be reached.
+// Never caches authenticated HTML or API responses, and never intercepts the files of a page the server sent.
 
 const SHELL_CACHE = "intelligence-shell-v1";
-const SHELL_ASSETS = [
-  "/ui.css",
-  "/bots_next.css",
-  "/bots_next.js",
-  "/localtime.js",
-];
-// If the server accepts TCP but does not answer within this window, serve the cached Bots shell
+const SHELL_PAGE = "/bots-shell";
+// What the app says is saved on this device (ts/bots_next/offline_cache.ts): {"chats": [{"bots": [the
+// names an address has for its bot], "thread", "main", "messages": [ids]}]}. An older version wrote "1".
+const SAVED_CHATS = "/__offline_has_copy";
+// If the server accepts TCP but does not answer within this window, serve the static Bots page
 // so a hung link opens the saved copy without treating a normal 1–3 s phone load as offline.
 const OFFLINE_NAV_TIMEOUT_MS = 4000;
-
-// Minimal unauthenticated Bots shell used only when the server is unreachable. Its assets use
-// ?offline=1 so this worker only intercepts subresources for the offline shell and adds 0 ms to
-// online page loads. bots_next.js reads the account's device-cached chats from localStorage.
-const OFFLINE_BOTS_SHELL = `<!doctype html>
-<html lang="en" class="bots-next">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#070809" media="(prefers-color-scheme: dark)">
-<title>Bots · Intelligence</title>
-<link rel="stylesheet" href="/ui.css?offline=1">
-<link rel="stylesheet" href="/bots_next.css?offline=1">
-<script src="/localtime.js?offline=1" defer></script>
-<script src="/bots_next.js?offline=1" defer></script>
-</head>
-<body class="bots-next-body" data-quiet-whatsnew>
-<div id="bots-next" data-offline-shell="1"></div>
-</body>
-</html>`;
+// A chat's address waits this long at most to know whether the chat is saved here, once the server has
+// answered: so a saved one opens the same way each time, and storage that hangs holds up nothing.
+const LOOKUP_MS = 300;
 
 function isBotsPath(pathname) {
   return pathname === "/bots" || pathname.startsWith("/bots/");
 }
 
-function offlineAssetPath(url) {
-  try {
-    const u = new URL(url, self.location.origin);
-    if (u.origin === self.location.origin && u.search === "?offline=1" && SHELL_ASSETS.includes(u.pathname)) {
-      return u.pathname;
+// shellFiles are the addresses of the files that the static page html is made with, each with the hash of
+// what is in it: the server answers one with that very content or not at all.
+function shellFiles(html) {
+  return [...html.matchAll(/(?:src|href)="(\/[\w.-]+\?shell=[0-9a-f]+)"/g)].map((m) => m[1]);
+}
+
+function isShellFile(url) {
+  const u = new URL(url);
+  return u.origin === self.location.origin && /^\/[\w.-]+$/.test(u.pathname) && u.searchParams.has("shell");
+}
+
+// keptShell is the static page this device has, with all of its files; "" without one.
+async function keptShell() {
+  const cache = await caches.open(SHELL_CACHE);
+  const [page, keys] = await Promise.all([cache.match(SHELL_PAGE), cache.keys()]);
+  if (!page) return "";
+  const html = await page.text();
+  const have = new Set(keys.map((r) => { const u = new URL(r.url, self.location.origin); return u.pathname + u.search; }));
+  return shellFiles(html).every((f) => have.has(f)) ? html : "";
+}
+
+/** @type {Promise<void> | undefined} */
+let refreshing;
+
+// refreshShell brings the static page up to date, for the next time one is opened. The page is stored last,
+// once all of its files are, so what is kept is always of one version. The files of the page before stay for
+// a tab that is still loading it.
+function refreshShell() {
+  refreshing ??= (async () => {
+    const res = await fetch(SHELL_PAGE, { cache: "no-store", credentials: "omit" });
+    const html = res.ok ? await res.text() : "";
+    const files = shellFiles(html);
+    if (!files.length) return;
+    const cache = await caches.open(SHELL_CACHE);
+    const old = await cache.match(SHELL_PAGE);
+    const before = old ? await old.text() : "";
+    const missing = [];
+    for (const f of files) if (!(await cache.match(f))) missing.push(f);
+    if (before === html && !missing.length) return;
+    const got = await Promise.all(missing.map((f) => fetch(f, { credentials: "omit" })));
+    if (got.some((r) => !r.ok)) return; // another version was deployed meanwhile: the next time
+    await Promise.all(got.map((r, i) => cache.put(missing[i], r)));
+    await cache.put(SHELL_PAGE, new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } }));
+    const keep = new Set([...files, ...shellFiles(before), SHELL_PAGE, SAVED_CHATS]);
+    for (const r of await cache.keys()) {
+      const u = new URL(r.url, self.location.origin);
+      if (!keep.has(u.pathname + u.search)) await cache.delete(r);
     }
-    return "";
-  } catch {
-    return "";
-  }
+  })().catch(() => {}).finally(() => { refreshing = undefined; });
+  return refreshing;
+}
+
+// shellFile answers for a file of the static page. One that is not kept any more comes from the server, if it
+// still has that version; if not, the page starts over with the server's.
+async function shellFile(request) {
+  const hit = await caches.match(request.url);
+  if (hit) return hit;
+  const res = await fetch(request);
+  if (res.status !== 404 || new URL(request.url).pathname !== "/bots_next.js") return res;
+  await caches.delete(SHELL_CACHE);
+  return new Response("location.reload();", { headers: { "Content-Type": "text/javascript; charset=utf-8" } });
+}
+
+async function savedChats() {
+  const kept = await caches.match(SAVED_CHATS);
+  if (!kept) return null;
+  const saved = await kept.json().catch(() => null);
+  return { chats: Array.isArray(saved?.chats) ? saved.chats : [] };
+}
+
+// isSavedChat says whether address url is a chat that saved has, at a message (?message=) only if it has that.
+function isSavedChat(url, saved) {
+  const u = new URL(url);
+  const [, , ref = "", ...rest] = u.pathname.split("/");
+  if (!ref || rest.length || [...u.searchParams.keys()].some((k) => k !== "thread" && k !== "message" && k !== "find")) return false;
+  const thread = (u.searchParams.get("thread") || "").toLowerCase();
+  const message = u.searchParams.get("message");
+  return saved.chats.some((c) => c.bots.includes(ref) && (thread ? c.thread === thread : c.main) && (!message || c.messages.includes(Number(message))));
 }
 
 function isProxyFailure(res) {
@@ -55,13 +104,6 @@ function isProxyFailure(res) {
   const appHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-Intelligence-App") : "";
   if (appHeader) return false;
   return res.status === 404 || res.status >= 500;
-}
-
-function offlineShellResponse() {
-  return new Response(OFFLINE_BOTS_SHELL, {
-    status: 200,
-    headers: { "Content-Type": "text/html; charset=utf-8" },
-  });
 }
 
 function plainOfflineResponse() {
@@ -79,7 +121,15 @@ function isBotsURL(url) {
   }
 }
 
-function navigateBotsWithFallback(event, ev) {
+// shellResponse is the static page. saved: the server may well be there, and the app says nothing of being offline.
+function shellResponse(html, saved) {
+  return new Response(saved ? html.replace('data-offline-shell="1"', 'data-offline-shell="saved"') : html, {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
+function navigateBots(event, ev) {
   const network = Promise.resolve(ev.preloadResponse).then((preloaded) => preloaded || fetch(event.request));
   if (typeof caches === "undefined") {
     return network.catch(plainOfflineResponse);
@@ -94,25 +144,39 @@ function navigateBotsWithFallback(event, ev) {
       if (timer !== undefined) clearTimeout(timer);
       resolve(res);
     };
-    const cacheCheck = Promise.all([caches.match("/bots_next.js"), caches.match("/__offline_has_copy")]).catch(() => [undefined, undefined]);
-    // Only race against the 4 s timeout when a saved offline copy actually exists on device;
-    // without one, a slow (>4 s) working server must finish loading the live app.
-    cacheCheck.then(([shellHit, copyHit]) => {
-      if (!settled && shellHit && copyHit) {
-        timer = setTimeout(() => finish(offlineShellResponse()), OFFLINE_NAV_TIMEOUT_MS);
+    const kept = Promise.all([keptShell(), savedChats()]).catch(() => /** @type {["", null]} */ (["", null]));
+    kept.then(([shell, saved]) => {
+      if (settled || !shell || !saved) return;
+      if (isSavedChat(event.request.url, saved)) {
+        // the app asks for what is new itself, so this answer is not read; the next time it opens with the version of now
+        ev.waitUntil(network.then((res) => res.body?.cancel()).catch(() => {}));
+        ev.waitUntil(refreshShell());
+        finish(shellResponse(shell, true));
+        return;
       }
+      // Only race against the 4 s timeout when a saved offline copy actually exists on device;
+      // without one, a slow (>4 s) working server must finish loading the live app.
+      timer = setTimeout(() => finish(shellResponse(shell, false)), OFFLINE_NAV_TIMEOUT_MS);
     });
-    // Resolve healthy online responses immediately without waiting for CacheStorage reads.
+    // Resolve healthy online responses immediately without waiting for CacheStorage reads, but for a chat's.
     network.then(
       (res) => {
         if (!isProxyFailure(res)) {
-          finish(res);
+          if (new URL(event.request.url).pathname.split("/").length !== 3) {
+            finish(res);
+            return;
+          }
+          const late = setTimeout(() => finish(res), LOOKUP_MS);
+          kept.then(() => {
+            clearTimeout(late);
+            finish(res);
+          });
           return;
         }
-        cacheCheck.then(([shellHit]) => finish(shellHit ? offlineShellResponse() : res));
+        kept.then(([shell]) => finish(shell ? shellResponse(shell, false) : res));
       },
       () => {
-        cacheCheck.then(([shellHit]) => finish(shellHit ? offlineShellResponse() : plainOfflineResponse()));
+        kept.then(([shell]) => finish(shell ? shellResponse(shell, false) : plainOfflineResponse()));
       }
     );
   });
@@ -135,7 +199,17 @@ self.addEventListener("install", (event) => {
         .catch(() => {})
     );
   }
+  // A device with saved chats has the static page before this version of the worker answers for it.
+  if (typeof caches !== "undefined") {
+    ev.waitUntil(savedChats().then((saved) => (saved ? refreshShell() : undefined)).catch(() => {}));
+  }
   self.skipWaiting();
+});
+
+// The app asks for the static page to be kept, once it has nothing better to do.
+self.addEventListener("message", (event) => {
+  const ev = /** @type {any} */ (event);
+  if (ev.data?.type === "shell" && typeof caches !== "undefined") ev.waitUntil(refreshShell());
 });
 
 // Navigation preload: the browser sends a page's request while this worker starts, rather than
@@ -150,7 +224,7 @@ self.addEventListener("fetch", (event) => {
   const ev = /** @type {any} */ (event);
   if (event.request.mode === "navigate") {
     if (isBotsURL(ev.request.url)) {
-      event.respondWith(navigateBotsWithFallback(event, ev));
+      event.respondWith(navigateBots(event, ev));
       return;
     }
     // Fallback for browsers with navigationPreload but without static routing (addRoutes):
@@ -160,11 +234,8 @@ self.addEventListener("fetch", (event) => {
     }
     return;
   }
-  if (ev.request.method === "GET" && typeof caches !== "undefined") {
-    const assetPath = offlineAssetPath(ev.request.url);
-    if (assetPath) {
-      ev.respondWith(caches.match(assetPath).then((hit) => hit || fetch(assetPath)));
-    }
+  if (ev.request.method === "GET" && typeof caches !== "undefined" && isShellFile(ev.request.url)) {
+    ev.respondWith(shellFile(ev.request));
   }
 });
 

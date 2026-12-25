@@ -389,10 +389,17 @@ func (a *app) agentTokenRevokeSelf(t workflow.AgentToken) http.HandlerFunc {
 	}
 }
 
+// storedAsSecretNotice follows the answer to an agent whose words were stored as a secret. The CLI
+// prints the message as it is, so older ones say it too.
+const storedAsSecretNotice = "\nWARNING: your text looked like it holds a secret, so all of it was stored encrypted as a secret (\"" + workflow.DefaultCredentialSecretName +
+	"\") and not sent as text: the run was not told your words, only how to fetch that secret. " +
+	"If it held no secret, tell the run again with the input action, without the word that looks random."
+
 // agentTokenRunAction: POST /api/agent-token/runs/{id}/{action} {"text", "hold"?} with the token: approve
 // (a sign-off, with a hold on another run if it should land after that one), deny (what a waiting run asked), reply (to an ask), input (more input), escalate
 // or cancel (for runs it owns/started, with launch). {id} may be a prefix of the run's id.
-// 200 {"message", "runId", "status"}.
+// 200 {"message", "runId", "status", "storedAsSecret"}: storedAsSecret, and message with it, say that
+// the text looked like a secret, so the run got that secret to fetch and none of the text.
 func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -434,7 +441,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowResult(w, "", err)
 			return
 		}
-		err = a.wf.ActWithAgentToken(workflow.WithSignoffHold(r.Context(), req.Hold), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
+		storedAsSecret, err := a.wf.ActWithAgentToken(workflow.WithSignoffHold(r.Context(), req.Hold), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
 			a.recordRefusal(r, nil, "agent_token.use", "route", r.Method+" "+r.URL.Path, "invalid_token")
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
@@ -450,7 +457,11 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		status := ""
 		_ = a.cfg.DB.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", id, t.Account).Scan(&status)
 		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled"}[action]
-		writeJSON(w, map[string]string{"message": done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf.", "runId": id, "status": status})
+		msg := done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf."
+		if storedAsSecret {
+			msg += storedAsSecretNotice
+		}
+		writeJSON(w, map[string]any{"message": msg, "runId": id, "status": status, "storedAsSecret": storedAsSecret})
 	}
 }
 

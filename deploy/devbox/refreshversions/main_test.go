@@ -81,6 +81,11 @@ func upstream(t *testing.T, broken map[string]bool) *httptest.Server {
 	mux.HandleFunc("/tailscale/dists/resolute/main/binary-amd64/Packages", guard("tailscale", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("Package: tailscale\nVersion: 1.104.7\n\nPackage: tailscale\nVersion: 1.106.3\n"))
 	}))
+	mux.HandleFunc("/chrome/dists/stable/main/binary-amd64/Packages", guard("chrome", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("Package: google-chrome-beta\nVersion: 161.0.8219.4-1\nSHA256: " + sha('4') + "\n\n" +
+			"Package: google-chrome-stable\nVersion: 160.0.8190.50-1\nSHA256: " + sha('5') + "\nSHA1: 0\n\n" +
+			"Package: google-chrome-unstable\nVersion: 162.0.8222.0-1\nSHA256: " + sha('6') + "\n"))
+	}))
 	mux.HandleFunc("/auth/token", guard("base", func(w http.ResponseWriter, r *http.Request) { js(w, map[string]string{"token": "t"}) }))
 	mux.HandleFunc("/registry/v2/library/ubuntu/manifests/26.04", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer t" || !strings.Contains(r.Header.Get("Accept"), "image.index") {
@@ -97,7 +102,7 @@ func upstream(t *testing.T, broken map[string]bool) *httptest.Server {
 func sources(srv *httptest.Server) Sources {
 	u := srv.URL
 	return Sources{NPM: u + "/npm", ClaudeDist: u + "/claude", GoDL: u + "/go", NodeDist: u + "/node",
-		GitHubAPI: u + "/ghapi", GitHubDL: u + "/gh", DockerApt: u + "/docker", TailscaleApt: u + "/tailscale",
+		GitHubAPI: u + "/ghapi", GitHubDL: u + "/gh", DockerApt: u + "/docker", TailscaleApt: u + "/tailscale", ChromeApt: u + "/chrome",
 		RegistryAuth: u + "/auth", Registry: u + "/registry", HTTP: srv.Client()}
 }
 
@@ -125,6 +130,8 @@ func TestRefreshMovesEveryPinPastTheCooldown(t *testing.T) {
 		"UV_SHA256":         sha('3'),
 		"DOCKER_CE_VERSION": "5:29.11.0-1~ubuntu.26.04~resolute",
 		"TAILSCALE_VERSION": "1.106.3",
+		"CHROME_VERSION":    "160.0.8190.50-1", // the stable channel, not beta or unstable
+		"CHROME_SHA256":     sha('5'),
 		"BASE_IMAGE":        "ubuntu:26.04@sha256:" + sha('d'),
 		// kept: bun's latest is inside the cooldown; key hashes are never refreshed
 		"BUN_VERSION":       parseEnv(string(env))["BUN_VERSION"],
@@ -167,17 +174,20 @@ func TestRefreshKeepsPinsWhoseSourceIsDown(t *testing.T) {
 	}
 	cur := parseEnv(string(env))
 	now := time.Date(2024, 3, 10, 2, 0, 0, 0, time.UTC)
-	got, _, warnings := Refresh(context.Background(), string(env), sources(upstream(t, map[string]bool{"paseo": true, "base": true})),
+	got, _, warnings := Refresh(context.Background(), string(env), sources(upstream(t, map[string]bool{"paseo": true, "chrome": true, "base": true})),
 		now.Add(-24*time.Hour), now)
 	m := parseEnv(got)
 	if m["PASEO_VERSION"] != cur["PASEO_VERSION"] || m["BASE_IMAGE"] != cur["BASE_IMAGE"] {
 		t.Errorf("a down source changed its pin: paseo %q, base %q", m["PASEO_VERSION"], m["BASE_IMAGE"])
 	}
+	if m["CHROME_VERSION"] == "" || m["CHROME_VERSION"] != cur["CHROME_VERSION"] || m["CHROME_SHA256"] != cur["CHROME_SHA256"] {
+		t.Errorf("a down source changed Chrome's pin: %q", m["CHROME_VERSION"])
+	}
 	if m["CODEX_VERSION"] != "0.173.0" {
 		t.Errorf("an up source was not refreshed: codex %q", m["CODEX_VERSION"])
 	}
 	joined := strings.Join(warnings, "\n")
-	for _, w := range []string{"paseo", "base image"} {
+	for _, w := range []string{"paseo", "chrome", "base image"} {
 		if !strings.Contains(joined, w) {
 			t.Errorf("warnings %q missing %q", joined, w)
 		}

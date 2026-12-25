@@ -4,7 +4,7 @@
 #   1. refresh every pinned input to releases at least a day old (refreshversions), into a copy
 #      of versions.env under .factory-scratch (the committed file is the baseline, not changed);
 #   2. build the image from this checkout with that copy (image/build);
-#   3. smoke-test the built image: Paseo, Codex and Claude Code run and are the pinned versions,
+#   3. smoke-test the built image: Paseo, Codex, Claude Code and Chrome run and are the pinned versions,
 #      and Paseo is at least the devbox minimum (older ones list flat Antigravity models only);
 #   4. publish it (intelligence devbox-image publish): the server hands out presigned upload URLs,
 #      checks the upload, makes it the active image new boxes install, retires the one before and
@@ -66,10 +66,12 @@ smoke() { # smoke <command...>: run it in the built image, offline
 paseo_got=$(smoke paseo --version | tail -n 1)
 codex_got=$(smoke codex --version | tail -n 1)
 claude_got=$(smoke claude --version | tail -n 1)
-echo "rebuild: smoke: paseo $paseo_got, codex $codex_got, claude $claude_got"
+chrome_got=$(smoke chromium --version | tail -n 1)
+echo "rebuild: smoke: paseo $paseo_got, codex $codex_got, claude $claude_got, chrome $chrome_got"
 case "$paseo_got" in *"$PASEO_VERSION"*) ;; *) die "paseo --version said '$paseo_got', want $PASEO_VERSION" ;; esac
 case "$codex_got" in *"$CODEX_VERSION"*) ;; *) die "codex --version said '$codex_got', want $CODEX_VERSION" ;; esac
 case "$claude_got" in *"$CLAUDE_VERSION"*) ;; *) die "claude --version said '$claude_got', want $CLAUDE_VERSION" ;; esac
+case "$chrome_got" in *"${CHROME_VERSION%-*}"*) ;; *) die "chromium --version said '$chrome_got', want ${CHROME_VERSION%-*}" ;; esac
 min=$(sed -n 's/^const MinDevboxPaseoVersion = "\(.*\)"$/\1/p' "$repo/internal/hostclient/paseoversion.go")
 [ -n "$min" ] || die "no MinDevboxPaseoVersion in internal/hostclient/paseoversion.go"
 lowest=$(printf '%s\n%s\n' "$min" "$PASEO_VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)

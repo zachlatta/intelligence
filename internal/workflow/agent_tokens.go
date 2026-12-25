@@ -847,17 +847,19 @@ func agentTokenWho(a agentTokenActor) string {
 // ActWithAgentToken is an agent (agentID) using token t on account's run runID: approve its
 // sign-off, deny what it asked, reply to its ask, or send it more input. It checks, under the
 // token's row lock, that the token is still live, carries the action and covers the run; every
-// attempt, allowed or refused, is recorded in agent_approval_token_uses.
-func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, action, text, agentID string) error {
+// attempt, allowed or refused, is recorded in agent_approval_token_uses. An ask that is Zach's alone
+// (ownerOnlyAsk) takes no approval, denial or reply from a token: each would end the ask before Zach
+// saw it. storedAsSecret says the text looked like a secret and was stored as one, not sent as text.
+func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, action, text, agentID string) (storedAsSecret bool, _ error) {
 	agentID = strings.TrimSpace(agentID)
 	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
 		agentID = ""
 	}
 	if action == AgentTokenEscalate {
-		return e.escalateWithAgentToken(ctx, t, runID, text, agentID)
+		return false, e.escalateWithAgentToken(ctx, t, runID, text, agentID)
 	}
 	if action == AgentTokenCancel {
-		return e.cancelWithAgentToken(ctx, t, runID, text, agentID)
+		return false, e.cancelWithAgentToken(ctx, t, runID, text, agentID)
 	}
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
@@ -881,8 +883,8 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if err != nil {
 			return err
 		}
-		var repoURL, askBlockedBy string
-		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, ''), ask_blocked_by FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL, &askBlockedBy); err != nil {
+		var repoURL string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL); err != nil {
 			return err
 		}
 		if !agentTokenScopeMatches(cur, r.ID, r.WorkflowID, r.Repo, repoURL) {
@@ -901,13 +903,19 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 			if len(pending) > 0 {
 				return conflict("this run asks for secret(s) %s only Zach can give: answer it on its page", quotedNames(pending))
 			}
-			if strings.EqualFold(strings.TrimSpace(askBlockedBy), "credential") {
+			switch by, err := ownerOnlyAsk(ctx, tx, r); {
+			case err != nil:
+				return err
+			case by == "credential":
 				return conflict("this run asks for a credential only Zach can give: answer it on its page")
+			case by != "":
+				return conflict("this run's ask is blocked by %s (%s), which only Zach can answer, on its page: nothing was sent", by, blockedByMeaning[by])
 			}
 			err = e.replyTxRecording(actx, tx, cur.Account, r.ID, text, "", false, action == AgentTokenApprove)
 			if err != nil {
 				return err
 			}
+			storedAsSecret = e.sealsReply(text)
 		case AgentTokenInput:
 			if err := agenttext.Validate(text); err != nil {
 				return bad("%s", err)
@@ -949,9 +957,9 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 				runRef, wfRef = runID, wf
 			}
 		}
-		return e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
+		return false, e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
 	}
-	return nil
+	return storedAsSecret, nil
 }
 
 // recordAgentTokenRefusal records that t was refused for action (on runRef and wfRef, when they
