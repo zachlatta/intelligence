@@ -1,13 +1,13 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,8 +21,11 @@ type watchedServer struct {
 	logs func() string
 
 	mu    sync.Mutex
-	asked []string
+	asked []*askedRequest
 }
+
+// askedRequest is one request: when, what, and how it ended.
+type askedRequest struct{ what, how string }
 
 // The last lines of each that a failure has.
 const (
@@ -37,30 +40,34 @@ func watchServer(t *testing.T, h http.Handler) *watchedServer {
 
 func (s *watchedServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	began, sw := time.Now(), &statusWriter{ResponseWriter: w}
-	done := false
+	req := &askedRequest{what: fmt.Sprintf("%s %s %.160s", began.Format("15:04:05.000"), r.Method, r.URL.RequestURI()), how: "no end yet"}
+	s.mu.Lock()
+	s.asked = append(s.asked, req)
+	s.asked = s.asked[max(0, len(s.asked)-keptRequests):]
+	s.mu.Unlock()
+	how := "cut off"
 	defer func() {
-		how := fmt.Sprint(sw.status)
-		if !done {
-			how = "cut off"
-		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.asked = append(s.asked, fmt.Sprintf("%s %s %.160s = %s after %d ms", began.Format("15:04:05.000"), r.Method, r.URL.RequestURI(), how, time.Since(began).Milliseconds()))
-		s.asked = s.asked[max(0, len(s.asked)-keptRequests):]
+		req.how = fmt.Sprintf("%s after %d ms", how, time.Since(began).Milliseconds())
 	}()
 	s.Handler.ServeHTTP(sw, r)
-	done = true
+	how = fmt.Sprint(cmp.Or(sw.status, http.StatusOK))
 }
 
-// said is what the server was asked last, by when that began, and what was logged.
+// said is what the server was asked last and how each request ended, and what was logged.
 func (s *watchedServer) said() string {
+	var b strings.Builder
+	b.WriteString("SERVER, its last requests:\n")
 	s.mu.Lock()
-	asked := slices.Sorted(slices.Values(s.asked))
+	for _, r := range s.asked {
+		fmt.Fprintf(&b, "%s = %s\n", r.what, r.how)
+	}
 	s.mu.Unlock()
 	logged := strings.Split(strings.TrimSpace(s.logs()), "\n")
-	logged = logged[max(0, len(logged)-keptLogLines):]
-	return "SERVER, its last requests that ended:\n" + strings.Join(asked, "\n") +
-		"\nSERVER LOG, its last lines (tests that ran at the same time log here too):\n" + strings.Join(logged, "\n")
+	b.WriteString("SERVER LOG, its last lines (tests that ran at the same time log here too):\n")
+	b.WriteString(strings.Join(logged[max(0, len(logged)-keptLogLines):], "\n"))
+	return b.String()
 }
 
 // runWatched is runDriver, whose failure also has what the server said.
