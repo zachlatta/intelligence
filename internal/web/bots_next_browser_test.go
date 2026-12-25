@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,7 +44,9 @@ type botsNextDemo struct {
 	workflow   string // that bots propose runs of
 	outliner   *fakeOutliner
 
-	mu          sync.Mutex // the transcript, and one control call at a time
+	connsMu     sync.Mutex
+	conns       map[net.Conn]struct{} // the open connections to srv
+	mu          sync.Mutex            // the transcript, and one control call at a time
 	hitsMu      sync.Mutex
 	navHits     map[string]int
 	agents      int
@@ -67,6 +70,19 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	// Its address is known from the start, and it serves once the demo is complete.
 	demo.watched = watchServer(t, demo)
 	demo.srv = httptest.NewUnstartedServer(demo.watched)
+	demo.conns = map[net.Conn]struct{}{}
+	demo.srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, demoConn{}, c) }
+	demo.srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		demo.connsMu.Lock()
+		defer demo.connsMu.Unlock()
+		switch state {
+		case http.StateNew:
+			demo.conns[c] = struct{}{}
+		case http.StateClosed, http.StateHijacked:
+			delete(demo.conns, c)
+		case http.StateActive, http.StateIdle:
+		}
+	}
 	t.Cleanup(func() {
 		demo.srv.CloseClientConnections()
 		demo.srv.Close()
@@ -291,6 +307,34 @@ func (demo *botsNextDemo) asHost(ctx context.Context, path string, body any) err
 	return nil
 }
 
+// demoConn is the key of a request's connection in its context.
+type demoConn struct{}
+
+// cut closes every connection but the one of ctx's own request, and answers once what they asked for has ended.
+func (demo *botsNextDemo) cut(ctx context.Context) error {
+	own := ctx.Value(demoConn{})
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	demo.connsMu.Lock()
+	others := slices.DeleteFunc(slices.Collect(maps.Keys(demo.conns)), func(c net.Conn) bool { return c == own })
+	demo.connsMu.Unlock()
+	for _, c := range others {
+		_ = c.Close()
+	}
+	for wait := time.NewTicker(5 * time.Millisecond); ; {
+		held := demo.watched.held()
+		if held == "" {
+			wait.Stop()
+			return nil
+		}
+		select {
+		case <-wait.C:
+		case <-ctx.Done():
+			return fmt.Errorf("still open: %s", held)
+		}
+	}
+}
+
 // control does one thing a bot's host, or the connection, would; turns are named by their id.
 func (demo *botsNextDemo) control(ctx context.Context, action string, v func(string) string) (string, error) {
 	db := demo.d.Owner
@@ -308,8 +352,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	switch action {
 	case "down":
 		demo.down.Store(true)
-		time.AfterFunc(50*time.Millisecond, demo.srv.CloseClientConnections) // after this answer
-		return "", nil
+		return "", demo.cut(ctx)
 	case "up":
 		demo.down.Store(false)
 		return "", nil

@@ -58,8 +58,6 @@ def control(action, **fields):
             out = json.load(resp)["out"]
     except urllib.error.HTTPError as err:
         raise AssertionError(err.read().decode()) from err
-    if action == "down":
-        time.sleep(0.2)  # its connections close just after this answer
     return out
 
 
@@ -82,10 +80,11 @@ def main_thread(slug):
 TIMING = "/api/bot-chat-openings"
 
 
-def posts(app, *but):
-    """The POSTs the app makes to its server from now on, as they are made, but for its timing report and those to an address that is, whole, one of but."""
-    made, own = [], re.compile("|".join([re.escape(TIMING), *but]))
-    app.page.on("request", lambda r: made.append(f"{r.method} {r.url}") if r.method == "POST" and r.url.startswith(base + "/") and not own.fullmatch(r.url[len(base):]) else None)
+def posts(app, *but, to=""):
+    """The POSTs made from now on, wherever they go (or only to addresses that begin with to), as they are made. Left out are the report
+    of how long a chat took to open and those to an address of the app's server that is, whole, one of but."""
+    made, own = [], re.compile(re.escape(base) + "(?:" + "|".join([re.escape(TIMING), *but]) + ")")
+    app.page.on("request", lambda r: made.append(f"{r.method} {r.url}") if r.method == "POST" and r.url.startswith(to) and not own.fullmatch(r.url) else None)
     return made
 
 
@@ -4387,10 +4386,14 @@ def deployed(browser):
     expect(app.row("Written across versions")).to_have_attribute("data-kind", "message", timeout=10000)
     check(app.box.input_value() == "another half", "the draft")
     # opened right after one another, and closed at once, it is still one version each time, and soon the new one
+    second = kept()
     app.page.goto("about:blank")  # as above
     control("deploy", version=3)
-    seen, end = [], time.monotonic() + 10
-    while len(seen) < 6 or seen[-1] != ["3", "3"] and time.monotonic() < end:  # how soon the browser has fetched the new one is up to the machine
+    seen = []
+    for n in range(6):
+        if n == 5:  # by then the browser is to have the new version, however long it took to fetch it
+            app.page.goto(base + "/account")  # a page that asks for nothing of it
+            eventually(lambda: kept() != second, "the newest version is kept")
         app.page.goto(base + f"{ROOT}/chief")
         seen.append(version())
         app.page.goto("about:blank")
@@ -4436,7 +4439,7 @@ def newest_first(browser):
                 window.frames.push([rows.length, low.dataset.messageId, Math.round(low.getBoundingClientRect().top - box.top)]);
                 if (window.frames.length === 2) b.scrollTop -= up;
             }
-            if (window.frames.at(-1)?.[0] !== 100) requestAnimationFrame(look); else setTimeout(() => { window.whole = true; }, 300); };
+            if (window.frames.at(-1)?.[0] !== 100) requestAnimationFrame(look); else window.whole = true; };
             requestAnimationFrame(look); }""", 300 if saved else 0)
         app.roster("scout").locator("a").tap()
         app.page.wait_for_function("window.whole")
@@ -5019,7 +5022,7 @@ def outliner(browser):
 
     # a decision loads the list again, which nobody used, and says nothing to the server or the bot
     before = sql("SELECT (SELECT count(*) FROM bot_messages), (SELECT count(*) FROM bot_turns)")
-    asked = posts(app, *READS)
+    asked = posts(app, *READS, to=base + "/")  # the card asks its own server too
     listed = card.nth(1).locator("iframe").element_handle().content_frame()
     listed.evaluate("window.same = true")
     inside.get_by_role("button", name="Approve").click()

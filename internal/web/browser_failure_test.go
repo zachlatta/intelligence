@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -100,6 +101,8 @@ func (r uvPlaywrightRunner) runWatched(ctx context.Context, s *watchedServer, sc
 func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {
 	t.Parallel()
 	slow, answer := make(chan struct{}), make(chan struct{})
+	var logged bytes.Buffer // its own: what other tests log at the same time would push its line out
+	feed := log.New(&logged, "", 0)
 	s := watchServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/gone" {
 			panic(http.ErrAbortHandler)
@@ -108,9 +111,10 @@ func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {
 			close(slow)
 			<-answer
 		}
-		log.Print("the example feed is late")
+		feed.Print("the example feed is late")
 		http.Error(w, "no", http.StatusTeapot)
 	}))
+	s.logs = logged.String
 	srv := httptest.NewServer(s)
 	defer srv.Close()
 	for _, path := range []string{"/asked?n=1", "/gone"} {
