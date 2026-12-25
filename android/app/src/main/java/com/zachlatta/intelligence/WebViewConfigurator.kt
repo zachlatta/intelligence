@@ -12,7 +12,9 @@ import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
@@ -53,10 +55,10 @@ class WebViewConfigurator(
     /** Each address the page goes to, those it goes to without loading (one bot to another) included. */
     private val onAddress: (String) -> Unit = {},
     private val onRenderProcessDied: () -> Unit = {},
-    /** A person's own move to another page: a click or key in the page. */
-    private val onSelection: (PageSelection) -> Unit = {},
-    /** A finger went down on the page. */
-    private val onTouch: () -> Unit = {},
+    /** A person's own move to another page, by a tap or key in the page at that uptime in ms. */
+    private val onSelection: (PageSelection, Long) -> Unit = { _, _ -> },
+    /** A finger went down on the page, at that uptime in ms. */
+    private val onTouch: (Long) -> Unit = {},
 ) {
     private var pendingAudioRequest: PermissionRequest? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -65,6 +67,7 @@ class WebViewConfigurator(
     /** The origin each registered page message listener accepts, by listener name. */
     private val listenerOrigins = mutableMapOf<String, String>()
     private var selectionScript: ScriptHandler? = null
+    private var inputs: PersonInputs? = null
 
     private val fileChooserLauncher = activity.registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -87,8 +90,10 @@ class WebViewConfigurator(
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, false)
 
+        val inputs = PersonInputs(ViewConfiguration.get(activity).scaledTouchSlop).also { this.inputs = it }
         webView.setOnTouchListener { _, event ->
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) onTouch()
+            inputs.onTouch(event)
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) onTouch(event.eventTime)
             false
         }
 
@@ -179,6 +184,12 @@ class WebViewConfigurator(
         syncSelections()
 
         webView.webViewClient = object : WebViewClient() {
+            // Where a WebView tells of its keys: it does not hand them to a View's key listener.
+            override fun shouldOverrideKeyEvent(view: WebView, event: KeyEvent): Boolean {
+                inputs.onKey(event)
+                return false
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url ?: return false
                 val server = serverUrlProvider()
@@ -359,7 +370,9 @@ class WebViewConfigurator(
     }
 
     internal fun receiveSelection(data: String?, sourceOrigin: String, isMainFrame: Boolean) {
-        PageSelections.parse(serverUrlProvider(), sourceOrigin, isMainFrame, data, SystemClock.uptimeMillis())?.let(onSelection)
+        val selection = PageSelections.parse(serverUrlProvider(), sourceOrigin, isMainFrame, data) ?: return
+        val at = inputs?.take(SystemClock.uptimeMillis()) ?: return
+        onSelection(selection, at)
     }
 
     /**

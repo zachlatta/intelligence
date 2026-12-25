@@ -30,7 +30,7 @@ class ChatOpeningTest {
     fun aPageThatMovesByItselfIsNotAnOpening() {
         val w = openOn("bot-scout")
         for (page in listOf("bot-scout", null, "bot-scout", "bot-maple", "bot-scout")) assertNull(w.shown(page))
-        assertNull("a touch in a chat that was there already", w.confirmed())
+        assertNull("a touch in a chat that was there already", w.touched(at))
     }
 
     @Test
@@ -86,12 +86,10 @@ class ChatOpeningTest {
         val w = ChatOpening { at }
         w.created(byPerson = false)
         w.resumed()
-        val started = at
-        at += 3_000
         assertNull(w.shown("bot-scout"))
-        assertTrue(w.isUnclear)
-        assertEquals("as of when it came to the front", started, w.confirmed())
-        assertNull(w.confirmed())
+        at += 3_000
+        assertEquals("as of the touch", at, w.touched(at))
+        assertNull(w.touched(at))
     }
 
     @Test
@@ -100,9 +98,9 @@ class ChatOpeningTest {
         w.leave(byPerson = false)
         w.resumed()
         assertNull(w.shown(null))
-        assertNull(w.confirmed())
+        assertNull(w.touched(at))
         assertNull("the page then moves by itself", w.shown("bot-scout"))
-        assertNull(w.confirmed())
+        assertNull(w.touched(at))
     }
 
     @Test
@@ -121,7 +119,7 @@ class ChatOpeningTest {
         w.newIntent(byPerson = false)
         w.resumed()
         assertNull(w.shown("bot-scout"))
-        assertNotNull("a touch in the chat is", w.confirmed())
+        assertNotNull("a touch in the chat is", w.touched(at))
     }
 
     @Test
@@ -140,17 +138,22 @@ class ChatOpeningTest {
         w.leave(byPerson = false)
         w.resumed()
         assertNull(w.shown("bot-scout"))
-        assertEquals(at, w.confirmed())
+        assertEquals(at, w.touched(at))
     }
 
     @Test
     fun anAndroidDialogIsNotAnOpening() {
-        val w = openOn("bot-scout")
-        w.leaving()
-        w.paused()
-        w.resumed()
-        assertNull(w.shown("bot-scout"))
-        assertNotNull(w.confirmed())
+        for (leaving in listOf(true, false)) {
+            val w = openOn("bot-scout")
+            if (leaving) w.leaving()
+            w.paused()
+            w.resumed()
+            assertNull(w.shown("bot-scout"))
+            w.paused() // and another one, before any touch
+            w.resumed()
+            assertNull(w.shown("bot-scout"))
+            assertNotNull(w.touched(at))
+        }
     }
 
     @Test
@@ -175,11 +178,11 @@ class ChatOpeningTest {
         assertNotNull(anew(inPlace = false, left = true).shown("bot-scout"))
         anew(inPlace = false, left = false).let {
             assertNull(it.shown("bot-scout"))
-            assertNotNull(it.confirmed())
+            assertNotNull(it.touched(at))
         }
-        anew(inPlace = true, left = false).let {
+        for (left in listOf(false, true)) anew(inPlace = true, left = left).let {
             assertNull("the chat was in front all along", it.shown("bot-scout"))
-            assertNull(it.confirmed())
+            assertNotNull("nor does it lose that no one was seen there yet", it.touched(at))
         }
     }
 
@@ -198,17 +201,16 @@ class ChatOpeningTest {
     // What the page tells.
 
     private fun parse(raw: String?, origin: String = "https://example.com", mainFrame: Boolean = true) =
-        PageSelections.parse("https://example.com", origin, mainFrame, raw, nowUptimeMs = 10_000)
+        PageSelections.parse("https://example.com", origin, mainFrame, raw)
 
     @Test
     fun onlyTheServersOwnPageTellsOfAChoice() {
-        val raw = """{"from":"https://example.com/bots","to":"https://example.com/bots/scout","ageMs":120.5}"""
-        assertEquals(PageSelection("https://example.com/bots", "https://example.com/bots/scout", 9_880), parse(raw))
+        val raw = """{"from":"https://example.com/bots","to":"https://example.com/bots/scout"}"""
+        assertEquals(PageSelection("https://example.com/bots", "https://example.com/bots/scout"), parse(raw))
         assertNull(parse(raw, origin = "https://other.example"))
         assertNull(parse(raw, mainFrame = false))
         assertNull(parse(raw.replace("https://example.com/bots/scout", "https://other.example/bots/scout")))
         for (bad in listOf(null, "", "tick", "{}", """{"from":"a","to":"b"}""")) assertNull(bad, parse(bad))
-        assertEquals("never in the future", 10_000L, parse(raw.replace("120.5", "-5"))?.atUptimeMs)
     }
 
     @Test
@@ -218,7 +220,7 @@ class ChatOpeningTest {
             assertEquals(chat, "bot-scout", UrlNormalizer.chatFromUrl(s + chat))
         }
         assertEquals("workflow-r1", UrlNormalizer.chatFromUrl("$s/workflow-runs/r1"))
-        for (page in listOf("/bots/scout/pages/example", "/bots", "/login", "")) assertNull(page, UrlNormalizer.chatFromUrl(s + page))
+        for (page in listOf("/bots/scout/pages/example", "/bots/channels", "/bots/channels/general/t1", "/bots", "/login", "")) assertNull(page, UrlNormalizer.chatFromUrl(s + page))
         assertEquals("the bot is still the same", "bot-scout", UrlNormalizer.conversationIdFromUrl("$s/bots/scout/pages/example"))
     }
 }

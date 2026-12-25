@@ -102,8 +102,8 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onRenderProcessDied = { recoverFromRendererDeath() },
-            onSelection = { selected(it.from, it.to, it.atUptimeMs) },
-            onTouch = { openedChat(opening.confirmed()) },
+            onSelection = { move, at -> selected(move.from, move.to, at) },
+            onTouch = { at -> openedChat(opening.touched(at)) },
         )
         configurator.configure(webView)
 

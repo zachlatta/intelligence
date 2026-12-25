@@ -363,15 +363,26 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         sentTimeLabel: String,
     ) {
         if (!canPostNotifications()) return
+        showAlarm(notificationId, channelId, event, sentTimeLabel)
+        ring(notificationId, alarmChannel(channelId))
+    }
+
+    override fun showSounding(notificationId: Int, channelId: String, event: NotificationEvent) {
+        if (canPostNotifications()) showAlarm(notificationId, channelId, event, sentTimeLabel = "")
+    }
+
+    private fun alarmChannel(channelId: String): String = when (channelId) {
+        CHANNEL_EMERGENCY_ALARM, CHANNEL_URGENT_ALARM -> channelId
+        else -> CHANNEL_URGENT_ALARM
+    }
+
+    private fun showAlarm(notificationId: Int, channelId: String, event: NotificationEvent, sentTimeLabel: String) {
         ensureChannels()
         val serverUrl = AppPrefs(context).serverUrl
         val eventIds = if (event.id > 0L) longArrayOf(event.id) else longArrayOf()
         val title = titleFor(event)
         val body = formatBodyWithTime(event.body, sentTimeLabel)
-        val safeChannel = when (channelId) {
-            CHANNEL_EMERGENCY_ALARM, CHANNEL_URGENT_ALARM -> channelId
-            else -> CHANNEL_URGENT_ALARM
-        }
+        val safeChannel = alarmChannel(channelId)
         saveAlarmSnapshot(
             notificationId = notificationId,
             event = event,
@@ -390,7 +401,6 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
                 sentTimeLabel = sentTimeLabel,
                 isAlarm = true,
             )
-            ring(notificationId, safeChannel)
             return
         }
 
@@ -407,7 +417,6 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setPriority(NotificationCompat.PRIORITY_MAX)
         addActions(builder, serverUrl, event, eventIds, notificationId)
         show(notificationId, builder)
-        ring(notificationId, safeChannel)
     }
 
     override fun postSummaryAlarm(
@@ -450,19 +459,6 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
     }
 
     override fun soundingSince(notificationId: Int): Long? = AlarmRinger.soundingSince(notificationId)
-
-    /**
-     * The notices of [conversationIds] whose bubble a person has opened since the notice came, each as its
-     * id and event: Android sets that flag when it opens the bubble, and the app never does.
-     */
-    fun openedBubbles(conversationIds: Set<String>): Set<Pair<Int, Long>> {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return emptySet()
-        return nm.activeNotifications
-            .filter { it.notification.bubbleMetadata?.isNotificationSuppressed == true }
-            .filter { it.notification.extras?.getString(EXTRA_NOTIF_CONVERSATION_ID) in conversationIds }
-            .map { it.id to (it.notification.extras?.getLong(EXTRA_NOTIF_EVENT_ID) ?: 0L) }
-            .toSet()
-    }
 
     override fun silenceAlarm(notificationId: Int) {
         AlarmRinger.stop(notificationId)

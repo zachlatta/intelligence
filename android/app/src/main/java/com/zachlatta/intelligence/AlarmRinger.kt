@@ -37,6 +37,8 @@ class RingingNotices(
     /** Since when [notificationId] sounds (its latest notice), by the phone's uptime, or null when it does not. */
     @Synchronized
     fun since(notificationId: Int): Long? = sinceMs[notificationId]
+
+    val isAny: Boolean @Synchronized get() = sinceMs.isNotEmpty()
 }
 
 /**
@@ -63,6 +65,8 @@ object AlarmRinger {
     fun stop(notificationId: Int) = ringing.remove(notificationId)
 
     fun soundingSince(notificationId: Int): Long? = ringing.since(notificationId)
+
+    val isSounding: Boolean get() = ringing.isAny
 
     private fun play() {
         val context = appContext ?: return

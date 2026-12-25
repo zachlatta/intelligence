@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
 import android.os.Vibrator
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.webkit.RenderProcessGoneDetail
@@ -135,19 +136,37 @@ class EmergencyStopTest {
         assertTrue("${on.id} is on screen", on.width > 0 && on.height > 0)
         for ((action, dy) in listOf(MotionEvent.ACTION_DOWN to 0f, MotionEvent.ACTION_MOVE to draggedPx, MotionEvent.ACTION_UP to draggedPx)) {
             val event = MotionEvent.obtain(t, SystemClock.uptimeMillis(), action, x, y - dy, 0)
-            dispatchTouchEvent(event)
+            if (on === web && action != MotionEvent.ACTION_DOWN) {
+                // A real WebView takes the touch, so the window sends it the rest; Robolectric's never does.
+                event.offsetLocation(-at[0].toFloat(), -at[1].toFloat())
+                web.dispatchTouchEvent(event)
+            } else {
+                dispatchTouchEvent(event)
+            }
             event.recycle()
         }
     }
 
-    /** What [PageSelections.SCRIPT] tells of a person's click that goes from one page to another. */
-    private fun Activity.clicks(from: String, to: String, sourceOrigin: String = server) {
+    /** The page's word that a person went from one page to another. Any script in the page can send it. */
+    private fun Activity.pageTells(from: String, to: String, sourceOrigin: String = server) {
         val configurator = javaClass.getDeclaredField("configurator").apply { isAccessible = true }.get(this) as WebViewConfigurator
-        configurator.receiveSelection("""{"from":"$server$from","to":"$server$to","ageMs":0}""", sourceOrigin, isMainFrame = true)
+        configurator.receiveSelection("""{"from":"$server$from","to":"$server$to"}""", sourceOrigin, isMainFrame = true)
     }
 
-    /** Android marks the notice of a bubble that is opened, and nothing else does. */
-    private fun bubbleTapped(bot: String) {
+    /** A person taps a link: the finger, and then the page's word of where it goes. */
+    private fun Activity.clicks(from: String, to: String) {
+        touch()
+        passes(80)
+        pageTells(from, to)
+    }
+
+    private fun Activity.presses(key: Int) {
+        val t = SystemClock.uptimeMillis()
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) shadowOf(web).webViewClient.shouldOverrideKeyEvent(web, KeyEvent(t, t, action, key, 0))
+    }
+
+    /** Android's mark on a notice that its bubble shows it. */
+    private fun markShownInBubble(bot: String) {
         val bubble = requireNotNull(notice(bot)?.bubbleMetadata)
         bubble.javaClass.getMethod("setSuppressNotification", Boolean::class.javaPrimitiveType).invoke(bubble, true)
     }
@@ -179,6 +198,15 @@ class EmergencyStopTest {
     private fun bubbleIntent(bot: String) = Intent(app, BubbleActivity::class.java)
         .putExtra(BubbleActivity.EXTRA_TARGET_URL, server + urlOf(bot))
         .putExtra(BubbleActivity.EXTRA_CONVERSATION_ID, bot)
+
+    /** The app and a bubble, each with [path] in front. */
+    private fun bothOn(path: String, act: (ActivityController<out Activity>, String) -> Unit) {
+        for (open in listOf<() -> ActivityController<out Activity>>({ mainOn(path) }, { bubbleOf(beta).also { it.get().pageGoesTo(path) } })) {
+            val window = open()
+            act(window, window.get().javaClass.simpleName)
+            nextPhone(window)
+        }
+    }
 
     /** Does [act] with alpha's emergency sounding over its open chat, in the app and in its bubble. */
     private fun inBothWindows(act: (ActivityController<out Activity>, String) -> Unit) {
@@ -212,10 +240,13 @@ class EmergencyStopTest {
     }
 
     @Test
-    fun aReloadRightAfterATouchInTheOpenChatDoesNotStopIt() = inBothWindows { w, name ->
-        w.get().touch()
-        w.get().pageGoesTo("/bots/alpha", reload = true)
-        assertSoundsOn(name)
+    fun aReloadRightAfterATouchInTheOpenChatDoesNotStopIt() {
+        val main = mainOn("/bots/alpha")
+        main.get().touch()
+        emergencyFrom(alpha)
+        main.get().touch() // the app was at this chat all along
+        main.get().pageGoesTo("/bots/alpha", reload = true)
+        assertSoundsOn("reload")
     }
 
     @Test
@@ -375,9 +406,10 @@ class EmergencyStopTest {
         emergencyFrom(alpha)
         assertSoundsOn("closed")
         bubble.toFront()
-        bubbleTapped(alpha) // Android says so a moment after it shows the window
-        passes(250)
-        assertStopped("opened again")
+        passes(3_000)
+        assertSoundsOn("shown again, as after a call")
+        bubble.get().touch()
+        assertStopped("touched")
     }
 
     /** A call covers the open bubble and ends by itself, for Android the same as closing and opening it. */
@@ -414,20 +446,70 @@ class EmergencyStopTest {
         }
     }
 
+    /** Android 15 marks the new notice of a bubble that is open but covered as shown, with nobody there. */
     @Test
-    fun openingItsBubbleAfterThePhoneSleptStopsItHoweverSoon() {
+    fun anOpenBubbleThatWasCoveredWaitsForATouchAlsoWhenAndroidMarksItsNewNotice() {
+        for (stops in listOf(true, false)) {
+            val bubble = bubbleOf(alpha)
+            bubble.topActivityResumed(false).pause()
+            emergencyFrom(alpha)
+            markShownInBubble(alpha)
+            if (stops) bubble.stop()
+            emergencyFrom(alpha)
+            markShownInBubble(alpha)
+            passes(1_000)
+            if (stops) bubble.restart().start()
+            bubble.resume().topActivityResumed(true)
+            bubble.get().pageGoesTo("/bots/alpha")
+            passes(3_000)
+            assertSoundsOn("uncovered, stopped=$stops")
+            bubble.get().touch()
+            assertStopped("touched, stopped=$stops")
+            nextPhone(bubble)
+        }
+    }
+
+    /** Closing a bubble leaves Android's mark on its notice, so opening it again changes nothing there. */
+    @Test
+    fun aTouchInABubbleOpenedAgainStopsItAlsoWhenItsNoticeWasMarkedBefore() {
         for (delayMs in listOf(0L, 400L, 3_000L)) {
             val bubble = bubbleOf(alpha)
-            screenOff()
-            bubble.toBack()
+            bubble.topActivityResumed(false).pause()
             emergencyFrom(alpha)
+            markShownInBubble(alpha) // before the bubble is closed; nothing changes there from now on
+            bubble.stop()
+            screenOff()
             screenOn(locked = true)
             unlocked()
             passes(delayMs)
-            assertSoundsOn("bubble closed")
-            bubbleTapped(alpha)
             bubble.toFront()
-            assertStopped("bubble opened $delayMs ms after the unlock")
+            passes(1_000)
+            assertSoundsOn("opened again $delayMs ms after the unlock")
+            bubble.get().touch()
+            assertStopped("touched")
+            nextPhone(bubble)
+        }
+    }
+
+    /** Whatever came between: a new theme, a crash, a dialog, a page elsewhere, an earlier touch. */
+    @Test
+    fun aTouchInItsBubblesChatAlwaysStopsIt() {
+        val before = mapOf<String, (ActivityController<BubbleActivity>) -> Unit>(
+            "nothing" to {},
+            "an earlier touch" to { it.get().touch() },
+            "a new theme" to { it.toBack().toFront().recreate() },
+            "a crash" to { it.get().rendererDies() },
+            "a dialog" to { it.pause().resume() },
+            "a document" to { it.get().pageGoesTo("/bots/alpha/pages/example"); it.toBack().toFront() },
+        )
+        for ((what, happens) in before) {
+            val bubble = bubbleOf(alpha)
+            happens(bubble)
+            emergencyFrom(alpha)
+            bubble.get().pageGoesTo("/bots/alpha")
+            assertSoundsOn(what)
+            bubble.get().touch()
+            assertStopped("$what, then a touch")
             nextPhone(bubble)
         }
     }
@@ -470,15 +552,78 @@ class EmergencyStopTest {
     }
 
     @Test
-    fun aChoiceToldOfJustAfterThePageMovedStopsIt() {
-        val main = mainOn("/bots")
+    fun aChoiceToldOfJustAfterThePageMovedStopsIt() = bothOn("/bots") { w, name ->
         emergencyFrom(alpha)
-        main.get().pageGoesTo("/bots/alpha")
-        assertSoundsOn("moved")
-        main.get().clicks("/bots", "/bots/alpha", sourceOrigin = "https://other.example")
-        assertSoundsOn("another site says so")
-        main.get().clicks("/bots", "/bots/alpha")
-        assertStopped("chosen")
+        w.get().touch()
+        w.get().pageGoesTo("/bots/alpha")
+        assertSoundsOn("$name, moved")
+        w.get().pageTells("/bots", "/bots/alpha", sourceOrigin = "https://other.example")
+        assertSoundsOn("$name, another site says so")
+        w.get().pageTells("/bots", "/bots/alpha")
+        assertStopped("$name, chosen")
+    }
+
+    @Test
+    fun choosingItWithAKeyStopsIt() = bothOn("/bots") { w, name ->
+        emergencyFrom(alpha)
+        for (key in listOf(KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_VOLUME_UP)) {
+            w.get().presses(key)
+        }
+        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageGoesTo("/bots/alpha")
+        assertSoundsOn("$name, keys that choose nothing")
+        w.get().pageGoesTo("/bots")
+        w.get().presses(KeyEvent.KEYCODE_ENTER)
+        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageGoesTo("/bots/alpha")
+        assertStopped("$name, Enter")
+    }
+
+    // The page's word alone is nothing: any script in it can send it.
+
+    @Test
+    fun thePagesWordWithoutATapDoesNotStopIt() {
+        for (from in listOf("/bots", "/bots/beta")) bothOn(from) { w, name ->
+            emergencyFrom(alpha)
+            w.get().pageTells(from, "/bots/alpha")
+            w.get().pageGoesTo("/bots/alpha")
+            assertSoundsOn("$name from $from, told first")
+            w.get().pageTells(from, "/bots/alpha")
+            assertSoundsOn("$name from $from, told after")
+        }
+    }
+
+    @Test
+    fun oneTapStandsForOneWordOfThePage() = bothOn("/bots") { w, name ->
+        emergencyFrom(alpha)
+        w.get().clicks("/bots", "/bots/beta")
+        w.get().pageGoesTo("/bots/beta")
+        w.get().pageTells("/bots/beta", "/bots/alpha")
+        w.get().pageGoesTo("/bots/alpha")
+        assertSoundsOn("$name, a second word")
+    }
+
+    @Test
+    fun aTapLongAgoDoesNotStandForThePagesWord() = bothOn("/bots") { w, name ->
+        emergencyFrom(alpha)
+        w.get().touch()
+        passes(2_100)
+        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageGoesTo("/bots/alpha")
+        assertSoundsOn(name)
+    }
+
+    /** The page's word waits behind other work, and the sound starts meanwhile. */
+    @Test
+    fun aTapBeforeItSoundedDoesNotStopItWhenThePagesWordComesLate() = bothOn("/bots") { w, name ->
+        w.get().touch()
+        passes(300)
+        emergencyFrom(alpha)
+        passes(100)
+        w.get().touch() // on nothing: the page's word is still about the first tap
+        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageGoesTo("/bots/alpha")
+        assertSoundsOn(name)
     }
 
     @Test
@@ -498,14 +643,13 @@ class EmergencyStopTest {
 
     @Test
     fun scrollingAnotherChatDoesNotLetARedirectStopIt() {
-        for (open in listOf<() -> ActivityController<out Activity>>({ mainOn("/bots/beta") }, { bubbleOf(beta) })) {
-            val w = open()
+        for (told in listOf(false, true)) bothOn("/bots/beta") { w, name ->
             emergencyFrom(alpha)
             w.get().touch(draggedPx = 200f)
-            passes(900)
+            passes(300)
+            if (told) w.get().pageTells("/bots/beta", "/bots/alpha")
             w.get().pageGoesTo("/bots/alpha")
-            assertSoundsOn("${w.get().javaClass.simpleName}, redirect after a scroll")
-            nextPhone(w)
+            assertSoundsOn("$name, redirect after a scroll, told=$told")
         }
     }
 
@@ -526,7 +670,8 @@ class EmergencyStopTest {
         val bar = main.get().findViewById<View>(R.id.quiet_text)
         emergencyFrom(alpha)
         main.get().touch(bar)
-        passes(900)
+        passes(300)
+        main.get().pageTells("/bots/beta", "/bots/alpha")
         main.get().pageGoesTo("/bots/alpha")
         assertSoundsOn("the bar, then a redirect")
 
@@ -608,6 +753,31 @@ class EmergencyStopTest {
         emergencyFrom(alpha)
         main.get().pageGoesTo("/bots/alpha")
         assertSoundsOn("no touch")
+    }
+
+    /** Fifty notices that wait for the morning leave no room to keep the emergency's. */
+    @Test
+    fun aFullListOfWaitingNoticesDoesNotLetAPageLoadStopIt() {
+        val hour = java.time.LocalTime.now().hour // a night around now, at any hour of the day
+        AppPrefs(app).apply {
+            quietStartMinutes = (hour + 23) % 24 * 60
+            quietEndMinutes = (hour + 2) % 24 * 60
+        }
+        for (inMain in listOf(true, false)) {
+            for (i in 1..50) AlertRuntime.coordinator(app).onNotificationEvent(event("bot-id-of-other$i").copy(alertLevel = ""))
+            val w: ActivityController<out Activity> = if (inMain) mainOn("/bots/alpha") else bubbleOf(alpha)
+            val name = w.get().javaClass.simpleName
+            emergencyFrom(alpha)
+            assertTrue(PendingNoticeStore(SharedPrefsKeyValueStore(app)).allPending().none { it.conversationId == alpha })
+            w.get().pageGoesTo("/bots/alpha", reload = true)
+            w.toBack()
+            passes(1_000)
+            w.toFront()
+            assertSoundsOn(name)
+            w.get().touch()
+            assertStopped("$name, touched")
+            nextPhone(w)
+        }
     }
 
     @Test

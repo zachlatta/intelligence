@@ -72,6 +72,10 @@ class AlertCoordinatorTest {
             sounding[notificationId] = uptimeMs()
         }
 
+        override fun showSounding(notificationId: Int, channelId: String, event: NotificationEvent) {
+            posts.add(Posted("sounding", notificationId, channelId, event.title, event.body, true))
+        }
+
         override fun postSummaryAlarm(
             notificationId: Int,
             channelId: String,
@@ -777,6 +781,8 @@ class AlertCoordinatorTest {
             "an older notice" to { h, at ->
                 h.coordinator.onNotificationOpened("bot-id-of-scout", ConversationNotifier.notificationIdFor("bot-id-of-scout"), setOf(1), at)
             },
+            "its own notice" to { h, at -> h.coordinator.onNotificationOpened("bot-id-of-scout", emergencyId, setOf(2), at) },
+            "its own notice's swipe" to { h, at -> h.coordinator.onNotificationSwiped("bot-id-of-scout", emergencyId, setOf(2), at) },
             "an older emergency's notice" to { h, at -> h.coordinator.onNotificationOpened("bot-id-of-scout", emergencyId, setOf(1), at) },
             "an older emergency's swipe" to { h, at -> h.coordinator.onNotificationSwiped("bot-id-of-scout", emergencyId, setOf(1), at) },
         )
@@ -798,11 +804,43 @@ class AlertCoordinatorTest {
             stream.join()
             person.join()
             h.assertSounds("$way, before it could be heard")
+            assertEquals("$way: still sounds", h.now.toEpochMilli(), h.sink.sounding[emergencyId])
+            assertFalse("$way: still unread", h.store.isDismissed(2))
+            // Android took a tapped or swiped notice from the shade; what sounds is there to be stopped by.
+            val taken = "emergency" in way || "own" in way
+            assertEquals(way, if (taken) listOf("alarm", "sounding") else listOf("alarm"), h.sink.posts.map { it.kind })
             assertEquals(h.now.plusMillis(QuietWindow.ALARM_DURATION_MS - 400), h.scheduler.silenceTimers[emergencyId])
 
             h.now = h.now.plusMillis(1)
             act(h, h.now.toEpochMilli())
             assertNull("$way, after", h.sink.sounding[emergencyId])
+            assertNull("$way, after: its timer", h.scheduler.silenceTimers[emergencyId])
+            assertTrue("$way, after: read", h.store.isDismissed(2) && h.store.allPending().isEmpty())
+        }
+    }
+
+    @Test
+    fun anEmergencyThatTheFullStoreDroppedIsProtectedAndStopsAsAnyOther() {
+        val stops = mapOf<String, (Harness, Long) -> Unit>(
+            "chat" to { h, at -> h.coordinator.onConversationVisible("bot-scout", at) },
+            "bubble" to { h, at -> h.coordinator.onBubbleVisible("bot-scout", at) },
+            "notice" to { h, at -> h.coordinator.onNotificationOpened("bot-id-of-scout", emergencyId, setOf(51), at) },
+            "swipe" to { h, at -> h.coordinator.onNotificationSwiped("bot-id-of-scout", emergencyId, setOf(51), at) },
+        )
+        for ((way, stop) in stops) {
+            val h = night()
+            for (i in 1L..50L) h.coordinator.onNotificationEvent(h.serverEvent(i, "other$i"))
+            h.coordinator.onNotificationEvent(h.serverEvent(51, "scout", level = "emergency"))
+            assertFalse("no room for it", h.store.containsEventId(51))
+            h.now = h.now.plusSeconds(3)
+            h.shows("scout")
+            assertNotNull("$way: sounds on", h.sink.sounding[emergencyId])
+            assertNotNull("$way: its end stays set", h.scheduler.silenceTimers[emergencyId])
+            stop(h, h.now.toEpochMilli())
+            assertNull("$way: stopped", h.sink.sounding[emergencyId])
+            assertNull(h.scheduler.silenceTimers[emergencyId])
+            assertTrue(h.store.isDismissed(51))
+            assertEquals("the others wait", 50, h.store.awaitingMorningNotices().size)
         }
     }
 

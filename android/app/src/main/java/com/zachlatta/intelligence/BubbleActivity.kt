@@ -22,7 +22,6 @@ class BubbleActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var configurator: WebViewConfigurator
     private val opening = ChatOpening(SystemClock::uptimeMillis)
-    private var openedBefore: Set<Pair<Int, Long>> = emptySet()
     private lateinit var backCallback: OnBackPressedCallback
 
     private val windowKey = "bubble-" + UUID.randomUUID().toString()
@@ -36,10 +35,6 @@ class BubbleActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_TARGET_URL = "target_url"
         const val EXTRA_CONVERSATION_ID = "conversation_id"
-        private const val BUBBLE_LOOKS = 10
-        private const val BUBBLE_LOOK_MS = 200L
-        private const val STATE_LEFT_BY_PERSON = "left_by_person"
-        private const val STATE_REBUILT = "rebuilt"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,15 +44,10 @@ class BubbleActivity : AppCompatActivity() {
         SystemInsets.apply(findViewById(R.id.bubble_root))
 
         prefs = AppPrefs(this)
-        // Only opening the bubble starts this window: no other app can.
-        if (savedInstanceState == null) {
-            opening.created(byPerson = true)
-        } else {
-            opening.recreated(
-                rebuiltInPlace = savedInstanceState.getBoolean(STATE_REBUILT),
-                leftByPerson = savedInstanceState.getBoolean(STATE_LEFT_BY_PERSON),
-            )
-        }
+        // Opening the bubble starts this window: no other app can. Built anew or shown again, it says nothing
+        // of a person, because an open bubble that was only covered comes back as a closed one that is
+        // tapped, and Android's marks on its notice do not tell them apart.
+        if (savedInstanceState == null) opening.created(byPerson = true)
         webView = findViewById(R.id.bubble_webview)
 
         configurator = WebViewConfigurator(
@@ -67,8 +57,8 @@ class BubbleActivity : AppCompatActivity() {
             onAddress = { url -> handleNavigation(url) },
             onUrlChanged = { url -> handleNavigation(url) },
             onRenderProcessDied = { recoverFromRendererDeath() },
-            onSelection = { selected(it.from, it.to, it.atUptimeMs) },
-            onTouch = { openedChat(opening.confirmed()) },
+            onSelection = { move, at -> selected(move.from, move.to, at) },
+            onTouch = ::touched,
         )
         configurator.configure(webView)
 
@@ -89,7 +79,6 @@ class BubbleActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
 
         applyIntent(intent, initialLoad = true)
-        if (savedInstanceState != null) openedBefore = openedBubbles()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -101,7 +90,6 @@ class BubbleActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isWindowResumed = true
-        opening.resumed()
         backCallback.isEnabled = true
         val reload = pendingReloadUrl
         if (!reload.isNullOrBlank()) {
@@ -110,7 +98,6 @@ class BubbleActivity : AppCompatActivity() {
             configurator.loadUrl(reload)
         }
         publishVisibilityAndClearExtraNotices()
-        lookForOpenedBubble(0)
         if (prefs.serverUrl.isNotBlank()) {
             NotificationStreamService.start(this)
         }
@@ -118,44 +105,18 @@ class BubbleActivity : AppCompatActivity() {
 
     override fun onPause() {
         isWindowResumed = false
-        openedBefore = openedBubbles()
-        opening.paused()
         ActiveConversationTracker.clearVisible(windowKey)
         super.onPause()
     }
 
     override fun onStop() {
-        openedBefore = openedBubbles()
         opening.stopped(toRebuild = isChangingConfigurations)
         super.onStop()
     }
 
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        opening.leaving()
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean(STATE_LEFT_BY_PERSON, opening.leftByPerson)
-        outState.putBoolean(STATE_REBUILT, opening.isRebuilt)
-    }
-
-    private fun openedBubbles(): Set<Pair<Int, Long>> =
-        initialConversationId?.let { ConversationNotifier(this).openedBubbles(ActiveConversationTracker.aliasesFor(it)) }.orEmpty()
-
-    /**
-     * An open bubble that was only covered comes back just as a closed one that is tapped. Android marks the
-     * notice of a tapped one, a moment after it shows the window; until then, or if it does not, the
-     * emergency sounds until its chat is touched.
-     */
-    private fun lookForOpenedBubble(look: Int) {
-        if (!isWindowResumed || !opening.isUnclear) return
-        if ((openedBubbles() - openedBefore).isNotEmpty()) {
-            openedChat(opening.confirmed())
-        } else if (look < BUBBLE_LOOKS) {
-            window.decorView.postDelayed({ lookForOpenedBubble(look + 1) }, BUBBLE_LOOK_MS)
-        }
+    /** Whatever brought the bubble here, a person is at its chat now. */
+    private fun touched(at: Long) {
+        if (AlarmRinger.isSounding && UrlNormalizer.chatFromUrl(loadedUrl) != null) openedChat(at)
     }
 
     /** A person went to another page, by a choice in the page or by Back. */

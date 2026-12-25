@@ -207,6 +207,6 @@ class ScreensTest {
         )
     }
 
-    private fun saidInDialog(): String? = ShadowDialog.getLatestDialog()?.window?.decorView
+    private fun saidInDialog(): String? = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView
         ?.findViewById<TextView>(android.R.id.message)?.text?.toString()
 }
