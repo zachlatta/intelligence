@@ -23,8 +23,9 @@
 // password typed into that frame. Once the run no longer waits on that ask it says so and frames
 // nothing: a later ask needs show_signoff again.
 // Inside Intelligence's own bot chat (compactMode: the host names itself intelligence-bot-chat) it
-// draws compactly instead (renderCompact): a sentence and a few facts, Read before Approve when
-// anything is cut or folded, and one line once decided.
+// draws compactly instead (renderCompact): a sentence, then the whole request (a long text scrolls in
+// its own box, which says so) with the panel's buttons under it, and one line once decided. The panel's
+// place is kept from the start and its frame is loaded when the card comes near the screen.
 // It reads through the host's tools/call bridge with the read-only query tool, named as the host
 // knows it: a proxy that lists tools as <prefix>query (PDW's intelligence__query, for one) shows the
 // card its own tool's prefixed name in hostContext.toolInfo, and the card calls <prefix>query.
@@ -38,6 +39,11 @@ const FINISHED_RUN = new Set(["succeeded", "failed", "canceled"]);
 // Live polling backs off and then stops; Refresh always reads again.
 const POLL_STEPS: Array<[number, number]> = [[2 * 60_000, 3_000], [15 * 60_000, 10_000], [60 * 60_000, 30_000]];
 const EMBED_READY_TIMEOUT_MS = 5_000;
+// In a bot's chat: how far from the screen a card's panel is loaded, and how long buttons that just
+// came, or moved, take no tap, so one meant for what was there before decides nothing.
+const NEAR_SCREEN = "600px";
+const SETTLE_MS = 400;
+const SETTLE_CHANGED_MS = 1_500; // when the request itself changed under the reader
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 type Obj = { [k: string]: Json };
@@ -67,8 +73,6 @@ interface State {
   actionBusy: boolean;
   deferred: boolean;
   detailsOpen: boolean;
-  readOpened: boolean;
-  measuredCut: boolean;
   confirmRevoke: boolean;
   changedWhileOpen: boolean;
   checkedAt: Date | null;
@@ -92,8 +96,6 @@ const state: State = {
   actionBusy: false,
   deferred: false,
   detailsOpen: false,
-  readOpened: false,
-  measuredCut: false,
   confirmRevoke: false,
   changedWhileOpen: false,
   checkedAt: null,
@@ -118,9 +120,15 @@ let embedFor = ""; // the proposal id the approval frame was mounted for; it sur
 let embedFrame: HTMLIFrameElement | null = null;
 let embedVersionShown = ""; // the schedule version_us the frame last said it shows
 let embedRevisionShown = 0; // the proposal revision the frame last said it shows
-let embedState: "idle" | "loading" | "ready" | "unavailable" = "idle";
+// waiting: its place is kept, and it loads once the card is near the screen (bot chat only)
+let embedState: "idle" | "waiting" | "loading" | "ready" | "unavailable" = "idle";
+let embedLinkEnded = false; // the panel said its link is no longer good, so loading it again is no use
 let embedTimer: ReturnType<typeof setTimeout> | undefined;
-let holdSizeUntilEmbedHeight = false; // M4: hold size-changed after clicking Read until embed reports its final height
+let embedNear: IntersectionObserver | null = null;
+let embedMismatches = 0; // panels in a row that showed another version than the card had read
+let slotShows = ""; // which buttons of its own the card shows in the panel's place, "" for none
+let settleTimer: ReturnType<typeof setTimeout> | undefined;
+let widthSeen = 0; // the card's width when its text boxes were last sized
 let currentTheme = "";
 let initialized = false; // the host answered ui/initialize; nothing but it is sent before
 let compactMode = false; // true when hosted inside Intelligence Bot Chat
@@ -238,7 +246,11 @@ function applyHostContext(ctx: Obj): void {
       embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
     }
   }
-  if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0) {
+  // A height that changes alone is the phone's keyboard: a card that shrank for it would move its
+  // buttons as the owner types the password.
+  const keyboard = compactMode && widthSeen === window.innerWidth;
+  if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0 && !keyboard) {
+    widthSeen = window.innerWidth;
     const h = Math.max(200, Math.min(480, Math.round(ctx.viewportHeight * 0.4)));
     root.style.setProperty("--whole-max-h", h + "px");
   }
@@ -260,8 +272,6 @@ function onToolResult(result: Obj): void {
   state.actionError = "";
   state.deferred = false;
   state.detailsOpen = false;
-  state.readOpened = false;
-  state.measuredCut = false;
   state.confirmRevoke = false;
   state.changedWhileOpen = false;
   state.unfamiliar = [];
@@ -867,10 +877,7 @@ async function refreshStatus(): Promise<void> {
       state.status = state.status ? { ...state.status, ...row } : row;
       if (t.kind === "agent_token") state.details = row;
       if (changed) {
-        state.changedWhileOpen = true;
-        state.readOpened = false;
-        embedFor = "";
-        clearEmbed(document.querySelector(".embed-slot"), "idle");
+        requestChanged();
         if (t.kind === "proposal") {
           const fullRows = await query(targetSQL(t, true));
           const fullRow = readRow(t, fullRows[0]);
@@ -963,16 +970,57 @@ function teardown(): void {
   tornDown = true;
   clearTimeout(pollTimer);
   clearTimeout(embedTimer);
+  embedNear?.disconnect();
   state.polling = false;
 }
 
-function clearEmbed(slot: Element | null, nextState: "idle" | "loading" | "unavailable"): void {
+function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loading" | "unavailable"): void {
   clearTimeout(embedTimer);
-  if (nextState !== "loading") holdSizeUntilEmbedHeight = false;
+  embedNear?.disconnect();
+  embedNear = null;
   embedFrame = null;
   embedState = nextState;
   if (slot) slot.replaceChildren();
 }
+
+// requestChanged drops the panel of a request that is no longer the one the card shows. The next
+// render frames it again, beside what it asks now.
+function requestChanged(): void {
+  state.changedWhileOpen = true;
+  embedFor = "";
+  lastRender = "";
+  const slot = document.querySelector<HTMLElement>(".embed-slot");
+  clearEmbed(slot, "idle");
+  if (slot && compactMode) settle(slot, SETTLE_CHANGED_MS);
+}
+
+// settle lets no tap reach the panel's place for ms: its buttons just came there, or moved.
+let settledAt = 0;
+function settle(slot: HTMLElement, ms = SETTLE_MS): void {
+  settledAt = Math.max(settledAt, Date.now() + ms);
+  slot.classList.add("settling");
+  clearTimeout(settleTimer);
+  settleTimer = setTimeout(() => slot.classList.remove("settling"), settledAt - Date.now());
+}
+
+// ownButtons puts buttons of the card's own in the panel's place, as kind.
+function ownButtons(slot: HTMLElement, kind: string, ...els: HTMLElement[]): void {
+  slot.replaceChildren(...els);
+  if (kind !== slotShows) settle(slot);
+  slotShows = kind;
+}
+
+// emptySlot leaves nothing under the card: it is decided, put off or could not be read.
+function emptySlot(slot: HTMLElement): void {
+  embedFor = "";
+  clearEmbed(slot, "idle");
+  slot.style.minHeight = "";
+  slotShows = "";
+}
+
+// PANEL_PX is how high each kind's panel is with nothing but its buttons (a sign-off's with the password),
+// so its place is kept before it loads. TestBotChatWaitingCardsBrowser holds these to the panels.
+const PANEL_PX: Record<Target["kind"], number> = { proposal: 60, agent_token: 60, schedule: 40, signoff: 97, ask: 0 };
 
 function notifyDecisionResult(outcome: "confirm" | "reject"): void {
   const t = state.target;
@@ -1007,28 +1055,32 @@ function onEmbedMessage(raw: unknown): void {
       const propMismatch = compactMode && t?.kind === "proposal" && d && typeof raw.revision === "number" && raw.revision > 0 && Number(d.revision) > 0 && raw.revision !== Number(d.revision);
       const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version !== str(d.version_us);
       if (propMismatch || schedMismatch) {
-        state.changedWhileOpen = true;
-        state.readOpened = false;
-        embedFor = "";
-        clearEmbed(document.querySelector(".embed-slot"), "idle");
+        if (++embedMismatches > 3) return embedFailed();
+        requestChanged();
         void loadDetails().then(() => schedulePoll());
         return;
       }
+      embedMismatches = 0;
       embedState = "ready";
       if (typeof raw.version === "string" && raw.version) embedVersionShown = raw.version;
       if (typeof raw.revision === "number" && raw.revision > 0) embedRevisionShown = raw.revision;
-      if (embedFrame) embedFrame.classList.remove("pending");
+      if (embedFrame && !compactMode) embedFrame.classList.remove("pending");
       if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
         embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
       }
       if (footEl) footEl.textContent = footText();
-      if (!holdSizeUntilEmbedHeight) reportSize();
+      reportSize();
       return;
     }
     case "intelligence:embed-height":
       if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
         embedFrame.style.height = Math.min(1200, Math.max(40, Math.ceil(raw.height))) + "px";
-        holdSizeUntilEmbedHeight = false;
+        const slot = embedFrame.parentElement;
+        if (compactMode && embedState === "ready" && slot && embedFrame.classList.contains("pending")) {
+          slot.querySelector(".embed-wait")?.remove();
+          embedFrame.classList.remove("pending");
+          settle(slot);
+        }
         reportSize();
       }
       return;
@@ -1047,24 +1099,40 @@ function onEmbedMessage(raw: unknown): void {
       return;
     case "intelligence:embed-changed":
       notifyDecisionResult("reject");
-      state.changedWhileOpen = true;
-      state.readOpened = false;
-      embedFor = "";
-      clearEmbed(document.querySelector(".embed-slot"), "idle");
+      requestChanged();
       pollStarted = Date.now();
       void loadDetails().then(() => schedulePoll());
       return;
     case "intelligence:embed-unavailable":
-      holdSizeUntilEmbedHeight = false;
-      clearEmbed(document.querySelector(".embed-slot"), "unavailable");
-      if (footEl) footEl.textContent = footText();
-      if (compactMode) render();
-      reportSize();
+      embedLinkEnded = str(raw.reason as Json).startsWith("link-");
+      embedFailed();
       return;
   }
 }
 
-function syncEmbed(slot: Element, t: Target | null, allowEmbed = true): void {
+// embedFailed: the panel cannot be used here. The card says so and offers what is left.
+function embedFailed(): void {
+  clearEmbed(document.querySelector(".embed-slot"), "unavailable");
+  if (footEl) footEl.textContent = footText();
+  if (compactMode) render();
+  reportSize();
+}
+
+// whenNear calls load once slot is within NEAR_SCREEN of what is on the screen, so a long chat does not
+// load every card's panel at once. scrollMargin reaches past the edge of the chat's own scroller.
+function whenNear(slot: Element, load: () => void): void {
+  if (typeof IntersectionObserver === "undefined") return load();
+  const margins: IntersectionObserverInit & { scrollMargin?: string } = { rootMargin: NEAR_SCREEN, scrollMargin: NEAR_SCREEN };
+  embedNear = new IntersectionObserver((seen) => {
+    if (!seen.some((e) => e.isIntersecting)) return;
+    embedNear?.disconnect();
+    embedNear = null;
+    load();
+  }, margins);
+  embedNear.observe(slot);
+}
+
+function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void {
   // A schedule's panel only approves: once it no longer waits for approval there is nothing to frame.
   // An agent token request's panel is framed only once the card has read the request, found it
   // waiting on the owner, and knows everything in it.
@@ -1095,6 +1163,17 @@ function syncEmbed(slot: Element, t: Target | null, allowEmbed = true): void {
   }
   if (wantURL === embedFor) return;
   embedFor = wantURL;
+  embedLinkEnded = false;
+  if (!compactMode || !t) return loadEmbed(slot, t, wantURL);
+  slotShows = "";
+  clearEmbed(slot, "waiting");
+  slot.style.minHeight = PANEL_PX[t.kind] + "px";
+  slot.append(el("p", "embed-wait", "Loading the buttons…"));
+  whenNear(slot, () => loadEmbed(slot, t, wantURL));
+}
+
+function loadEmbed(slot: HTMLElement, t: Target | null, wantURL: string): void {
+  const wait = slot.querySelector(".embed-wait");
   clearEmbed(slot, "loading");
   const u = new URL(wantURL);
   if (currentTheme) u.searchParams.set("theme", currentTheme);
@@ -1103,15 +1182,9 @@ function syncEmbed(slot: Element, t: Target | null, allowEmbed = true): void {
   frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : t?.kind === "agent_token" ? "Intelligence agent token decision" : t?.kind === "signoff" ? "Intelligence sign-off" : "Intelligence proposal approval";
   frame.src = u.toString();
   embedFrame = frame;
-  slot.replaceChildren(frame);
+  slot.replaceChildren(...(wait ? [wait] : []), frame);
   embedTimer = setTimeout(() => {
-    if (embedState === "loading") {
-      holdSizeUntilEmbedHeight = false;
-      clearEmbed(slot, "unavailable");
-      if (footEl) footEl.textContent = footText();
-      if (compactMode) render();
-      reportSize();
-    }
+    if (embedState === "loading") embedFailed();
   }, EMBED_READY_TIMEOUT_MS);
 }
 
@@ -1426,14 +1499,11 @@ function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text:
   return risks;
 }
 
-/** Fact is a line of the card. change is the end of its value that is never cut: a setting's old and new value. */
-type Fact = [label: string, value: string, change?: string];
+type Fact = [label: string, value: string];
 
 interface CompactSummary {
   sentence: string;
   facts: Fact[]; // all facts that matter for the decision
-  closedFacts: Fact[]; // shown when closed (at most 3)
-  hasFoldedSubstance: boolean; // true when anything Approve allows is omitted or folded until Read
   subject: string;
 }
 
@@ -1560,7 +1630,6 @@ function perBot(entries: Array<[string, string]>): HTMLElement {
 function reviewGroupAgain(): void {
   state.groupOutcomes = null;
   state.groupExcluded = {};
-  state.readOpened = false;
   state.actionError = "";
   pollStarted = Date.now();
   void loadDetails().then(() => schedulePoll());
@@ -1624,9 +1693,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       const exp = localShortTime(d.request_expires_at);
       if (exp) facts.push(["Request ends", exp]);
     }
-    const reqWfs = (Array.isArray(d.workflows) ? d.workflows : []).filter((w) => isObj(w) && w.requested === true);
-    const hasFoldedSubstance = facts.length > 3 || reqWfs.length > 0;
-    return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.reason) || what };
+    return { sentence, facts, subject: str(d.reason) || what };
   }
   if (t.kind === "proposal") {
     const op = str(d.operation) || str(state.args.operation);
@@ -1651,8 +1718,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       }
       const prompt = str(d.input) || str(state.args.input);
       if (prompt) facts.push(["Prompt", prompt]);
-      const hasFoldedSubstance = facts.length > 3;
-      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: summary || wf };
+      return { sentence, facts, subject: summary || wf };
     }
     const verb: Record<string, string> = {
       create: "create workflow",
@@ -1665,7 +1731,6 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     };
     const asker = op === "bot_update" ? truthfulProposalAsker(d) : null;
     const members = op === "bot_update" ? parseGroupMembers(d) : [];
-    const effects = op === "bot_update" ? parseBotEffects(d) : [];
     const isGroup = members.length > 1;
     let sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
     if (op === "bot_update" && asker) {
@@ -1680,28 +1745,16 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
         sentence = `${asker.label} wants to ${actionText}.`;
       }
     }
+    // A change to a bot's settings is drawn from its effects instead (renderCompact).
     const facts: Fact[] = [];
-    const whys = groupWhys(members);
-    if (whys) facts.push(["Why", whys.map(([bots, why]) => `${bots}: ${why}`).join(" · ")]);
-    else if (str(d.reason)) facts.push(["Why", str(d.reason)]);
-    if (op === "bot_update" && effects.length) {
-      for (const ef of effects) {
-        const change = longChange(ef)?.size ?? `${ef.old} → ${ef.new}`;
-        facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + change, change]);
-      }
-      if (isGroup) facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
-      const said = botSummaries(members).map((w) => (w.bots ? w.bots + ": " : "") + w.text).join(" · ") || summary;
-      if (said) facts.push(["Filer’s words", said]);
-    } else {
-      if (summary) facts.push(["What", summary]);
-      if (op === "bot_unarchive") facts.push(...comebackFacts(d));
-      const comp = str(d.host) || str(d.workflow_host);
-      if (comp) facts.push(["Computer", compactComputer(comp)]);
-      const exp = localShortTime(d.expires_at);
-      if (exp) facts.push(["Expires", exp]);
-    }
-    // Any workflow or bot change/create/delete has a real diff or definition not shown in the summary.
-    return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance: true, subject: summary || wf };
+    if (str(d.reason)) facts.push(["Why", str(d.reason)]);
+    if (summary) facts.push(["What", summary]);
+    if (op === "bot_unarchive") facts.push(...comebackFacts(d));
+    const comp = str(d.host) || str(d.workflow_host);
+    if (comp) facts.push(["Computer", compactComputer(comp)]);
+    const exp = localShortTime(d.expires_at);
+    if (exp) facts.push(["Expires", exp]);
+    return { sentence, facts, subject: summary || wf };
   }
   if (t.kind === "schedule") {
     const who = str(d.asker_name) || "An agent";
@@ -1714,7 +1767,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     if (asked) {
       const facts: Array<[string, string]> = [["Now", modelText(d.model_now, d.group_names)], ["Asked for", asked], ["Runs", whenText + ", unchanged until you approve"]];
       const by = parseJsonVal(d.pending_model);
-      return { sentence: ((isObj(by) && str(by.by)) || "An agent") + " wants another model for " + (str(d.name) || wf) + ".", facts, closedFacts: facts, hasFoldedSubstance: false, subject: str(d.name) || wf };
+      return { sentence: ((isObj(by) && str(by.by)) || "An agent") + " wants another model for " + (str(d.name) || wf) + ".", facts, subject: str(d.name) || wf };
     }
     const sentence = who + " wants to schedule " + wf + (whenText ? " " + whenText : "") + ".";
     const facts: Array<[string, string]> = [];
@@ -1727,9 +1780,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     if (overlap === "queue") facts.push(["Overlap", "Queue behind running"]);
     else if (overlap === "allow") facts.push(["Overlap", "Run alongside active"]);
     if (str(d.input)) facts.push(["Input", str(d.input)]);
-    // Show short schedule input on the closed card if it fits in 3 facts; otherwise gate behind Read.
-    const hasFoldedSubstance = facts.length > 3;
-    return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.name) || wf };
+    return { sentence, facts, subject: str(d.name) || wf };
   }
   if (t.kind === "signoff") {
     const wf = str(d.workflow_name) || str(d.title) || "A run";
@@ -1742,9 +1793,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     const place = [str(d.repo), str(d.host)].filter(Boolean).join(" · ");
     if (place) facts.push(["Where", place]);
     const review = parseJsonVal(s.review ?? d.review);
-    const files = isObj(review) ? Number(review.files ?? 0) : 0;
-    const hasFoldedSubstance = facts.length > 3 || files > 0;
-    return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.title) || step };
+    return { sentence, facts, subject: str(d.title) || step };
   }
   const wf = str(d.workflow_name) || str(d.title) || "A run";
   const facts: Array<[string, string]> = [
@@ -1754,8 +1803,6 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   return {
     sentence: wf + " has a question for you.",
     facts,
-    closedFacts: facts.slice(0, 3),
-    hasFoldedSubstance: facts.length > 3,
     subject: str(d.title) || wf,
   };
 }
@@ -1809,7 +1856,7 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
     const parts: string[] = [];
     if (str(d.reason)) parts.push("Why: " + str(d.reason));
     if (actions.length) parts.push("What it may do:\n" + agentTokenActionsText(actions));
-    // M8: omit raw workflow UUIDs in the opened Read box (UUIDs stay in Details only).
+    // M8: omit raw workflow UUIDs in the whole request (UUIDs stay in Details only).
     const { text: wfText } = agentTokenWorkflows(d, false, actions.includes("launch"), repos, false);
     if (wfText) parts.push("Workflows:\n" + wfText);
     wholeLabel = "Full request";
@@ -1840,12 +1887,14 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
     const dl = el("dl", "whole-facts");
     for (const [k, v] of dlFacts) {
       if (!v) continue;
-      dl.append(el("dt", "", k), el("dd", "", v));
+      const dd = el("dd");
+      dd.append(el("div", "fact-text", v));
+      dl.append(el("dt", "", k), dd);
     }
     if (dl.childElementCount) box.append(dl);
   }
   if (wholeText) {
-    if (wholeLabel) box.append(el("span", "fact-label", wholeLabel));
+    if (wholeLabel) box.append(el("span", "whole-label", wholeLabel));
     const pre = el("pre", wholeProse ? "whole-text prose" : "whole-text", wholeText);
     pre.dataset.wholeText = "";
     pre.tabIndex = 0;
@@ -1854,13 +1903,34 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
   return { box, tooLarge };
 }
 
-let factsObserver: ResizeObserver | null = null;
-function measureFactsCut(root: Element): boolean {
-  const vals = root.querySelectorAll<HTMLElement>(".card-facts .fact-value");
-  for (const v of vals) {
-    if (v.scrollHeight > v.clientHeight + 1) return true;
+// cueOverflow makes it plain, under each text of the card that is longer than its box, that there is
+// more to read, and again when its end is reached. A redraw keeps where the reader was (places).
+const SCROLL_BOXES = ".whole-text, .fact-text";
+let boxObserver: ResizeObserver | null = null;
+const readPlaces = (card: Element): Map<string, number> =>
+  new Map([...card.querySelectorAll<HTMLElement>(SCROLL_BOXES)].map((box) => [box.textContent ?? "", box.scrollTop]));
+function cueOverflow(card: Element, places: Map<string, number>): void {
+  boxObserver?.disconnect();
+  const syncs = new Map<Element, () => void>();
+  boxObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((sized) => sized.forEach((e) => syncs.get(e.target)?.()));
+  for (const box of card.querySelectorAll<HTMLElement>(SCROLL_BOXES)) {
+    const cue = el("p", "more-cue");
+    cue.setAttribute("aria-hidden", "true"); // the whole text is there for a screen reader
+    const sync = (): void => {
+      const over = box.scrollHeight > box.clientHeight + 1;
+      const more = over && box.scrollTop + box.clientHeight < box.scrollHeight - 2;
+      cue.hidden = !over;
+      cue.textContent = more ? "Scroll for the rest" : "End of the text";
+      box.classList.toggle("more", more);
+      if (over) box.tabIndex = 0;
+    };
+    box.after(cue);
+    box.scrollTop = places.get(box.textContent ?? "") ?? 0;
+    box.addEventListener("scroll", sync, { passive: true });
+    syncs.set(box, sync);
+    sync();
+    boxObserver?.observe(box);
   }
-  return false;
 }
 
 function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: Tone; at: string; canUndo: boolean; canRevoke: boolean } {
@@ -2055,7 +2125,7 @@ function buildAdviceEl(t: Target, d: Row, s: Row): HTMLElement | null {
   return p;
 }
 
-function renderCompact(shell: Element, body: Element, embedSlot: Element, detailsSlot: Element, chatSlot: Element): void {
+function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, detailsSlot: Element, chatSlot: Element): void {
   shell.classList.add("compact");
   const card = el("div", "card-body");
   const t = state.target;
@@ -2065,7 +2135,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   if (state.toolError) {
     card.append(el("p", "error", state.toolError));
     body.replaceWith(card);
-    syncEmbed(embedSlot, null);
+    emptySlot(embedSlot);
     detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
     chatFor = "";
@@ -2076,7 +2146,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   if (!t || (!state.details && !state.readError)) {
     card.append(el("p", "foot", "Loading…"));
     body.replaceWith(card);
-    syncEmbed(embedSlot, null, false);
+    emptySlot(embedSlot);
     detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
     footEl = null;
@@ -2084,9 +2154,8 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     return;
   }
 
-  // M11: Never show Read or Approve when request details failed to load or are missing.
+  // M11: Never show Approve when request details failed to load or are missing.
   if (state.readError || !state.details) {
-    factsObserver?.disconnect();
     card.append(el("p", "error", state.readError || "Could not load this request."));
     const acts = el("div", "actions");
     const retry = el("button", "secondary", "Try again");
@@ -2106,7 +2175,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     }
     card.append(acts);
     body.replaceWith(card);
-    syncEmbed(embedSlot, null, false);
+    emptySlot(embedSlot);
     detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
     chatFor = "";
@@ -2115,7 +2184,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     return;
   }
 
-  const { sentence, facts, closedFacts, hasFoldedSubstance, subject } = compactSummaryAndFacts(t, d, s);
+  const { sentence, facts, subject } = compactSummaryAndFacts(t, d, s);
   const pending = isPendingTarget();
   const op = str(d.operation) || str(state.args.operation);
   const botEffects = t.kind === "proposal" && op === "bot_update" ? parseBotEffects(d) : [];
@@ -2123,7 +2192,6 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   const isBotGroup = groupMembers.length > 1;
 
   if (!pending && !state.groupOutcomes) {
-    factsObserver?.disconnect();
     const info = compactDecidedInfo(t, d, s);
     const line = el("div", "decided-line");
     line.append(el("span", "decided-dot " + info.tone));
@@ -2194,7 +2262,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     if (state.readError) card.append(el("p", "error", state.readError));
     else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
     body.replaceWith(card);
-    syncEmbed(embedSlot, t);
+    emptySlot(embedSlot);
     if (state.detailsOpen) detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
     else detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
@@ -2220,7 +2288,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     line.append(acts);
     card.append(line);
     body.replaceWith(card);
-    syncEmbed(embedSlot, t);
+    emptySlot(embedSlot);
     detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
     footEl = null;
@@ -2245,122 +2313,99 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     if (adviceEl) card.append(adviceEl);
   }
   let tooLargeDiff = false;
-  if (state.readOpened || state.groupOutcomes) {
-    if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
-      const box = el("div", "whole-box");
-      box.dataset.whole = "";
-      const whys = groupWhys(groupMembers);
-      if (whys) {
-        box.append(el("strong", "note", "Why, for each bot"), perBot(whys));
-      } else if (str(d.reason)) {
-        const why = el("p", "note");
-        why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
-        box.append(why);
-      }
-      // What cannot be read here is not approved here, whether for one bot or for a group.
-      tooLargeDiff = botEffects.some((e) => longChange(e)?.tooLarge);
-      box.append(renderBotEffectsEl(botEffects));
-      const said = botSummaries(groupMembers);
-      const sum = said[0]?.text || str(d.summary) || str(state.args.summary);
-      if (sum) {
-        const fn = el("div", "filer-note");
-        fn.append(el("strong", "", "Filer’s words"), said[0]?.bots ? perBot(said.map((w) => [w.bots, w.text])) : document.createTextNode(sum));
-        box.append(fn);
-      }
-      if (isBotGroup) {
-        const ul = el("ul", "group-bots");
-        for (const m of groupMembers) {
-          const li = el("li", "group-bot-row");
-          const top = el("div", "group-bot-top");
-          const outcome = state.groupOutcomes?.[m.proposalId];
-          const ticked = !state.groupExcluded[m.proposalId];
-          const lbl = el("label", "group-bot-label");
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = ticked;
-          cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
-          cb.addEventListener("change", () => {
-            if (cb.checked) delete state.groupExcluded[m.proposalId];
-            else state.groupExcluded[m.proposalId] = true;
-            render();
-          });
-          const av = el("span", "group-bot-avatar", m.botEmoji || (m.botName[0] ?? "?").toUpperCase());
-          lbl.append(cb, av, document.createTextNode(m.botName));
-          top.append(lbl);
-          if (outcome) {
-            const st = el("span", "group-bot-status " + (outcome.status === "approved" ? "ok" : outcome.status === "rejected" || outcome.status === "left_out" || outcome.status === "undone" ? "muted" : "bad"));
-            st.textContent = outcome.status === "approved" ? "Applied"
-              : outcome.status === "rejected" ? "Not now"
-                : outcome.status === "left_out" ? "Left open"
-                  : outcome.status === "undone" ? "Undone"
-                    : "Failed: " + (outcome.message || outcome.status);
-            top.append(st);
-            if (outcome.status === "approved") {
-              const undo = el("button", "secondary", "Undo");
-              undo.type = "button";
-              undo.style.padding = "2px 8px";
-              undo.style.fontSize = "11.5px";
-              undo.disabled = state.actionBusy;
-              undo.addEventListener("click", () => {
-                state.actionBusy = true;
-                render();
-                request("intelligence/undo-proposal", { id: m.proposalId })
-                  .then(() => {
-                    state.actionBusy = false;
-                    if (state.groupOutcomes) state.groupOutcomes[m.proposalId] = { status: "undone" };
-                    render();
-                  })
-                  .catch((e: unknown) => {
-                    state.actionBusy = false;
-                    state.actionError = e instanceof Error ? e.message : String(e);
-                    render();
-                  });
-              });
-              top.append(undo);
-            }
-          } else if (!ticked) {
-            top.append(el("span", "group-bot-status muted", "Stays open"));
+  if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
+    const box = el("div", "whole-box");
+    box.dataset.whole = "";
+    const whys = groupWhys(groupMembers);
+    if (whys) {
+      box.append(el("strong", "note", "Why, for each bot"), perBot(whys));
+    } else if (str(d.reason)) {
+      const why = el("p", "note");
+      why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
+      box.append(why);
+    }
+    // What cannot be read here is not approved here, whether for one bot or for a group.
+    tooLargeDiff = botEffects.some((e) => longChange(e)?.tooLarge);
+    box.append(renderBotEffectsEl(botEffects));
+    const said = botSummaries(groupMembers);
+    const sum = said[0]?.text || str(d.summary) || str(state.args.summary);
+    if (sum) {
+      const fn = el("div", "filer-note");
+      fn.append(el("strong", "", "Filer’s words"), said[0]?.bots ? perBot(said.map((w) => [w.bots, w.text])) : document.createTextNode(sum));
+      box.append(fn);
+    }
+    if (isBotGroup) {
+      const ul = el("ul", "group-bots");
+      for (const m of groupMembers) {
+        const li = el("li", "group-bot-row");
+        const top = el("div", "group-bot-top");
+        const outcome = state.groupOutcomes?.[m.proposalId];
+        const ticked = !state.groupExcluded[m.proposalId];
+        const lbl = el("label", "group-bot-label");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = ticked;
+        cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
+        cb.addEventListener("change", () => {
+          if (cb.checked) delete state.groupExcluded[m.proposalId];
+          else state.groupExcluded[m.proposalId] = true;
+          render();
+        });
+        const av = el("span", "group-bot-avatar", m.botEmoji || (m.botName[0] ?? "?").toUpperCase());
+        lbl.append(cb, av, document.createTextNode(m.botName));
+        top.append(lbl);
+        if (outcome) {
+          const st = el("span", "group-bot-status " + (outcome.status === "approved" ? "ok" : outcome.status === "rejected" || outcome.status === "left_out" || outcome.status === "undone" ? "muted" : "bad"));
+          st.textContent = outcome.status === "approved" ? "Applied"
+            : outcome.status === "rejected" ? "Not now"
+              : outcome.status === "left_out" ? "Left open"
+                : outcome.status === "undone" ? "Undone"
+                  : "Failed: " + (outcome.message || outcome.status);
+          top.append(st);
+          if (outcome.status === "approved") {
+            const undo = el("button", "secondary", "Undo");
+            undo.type = "button";
+            undo.style.padding = "2px 8px";
+            undo.style.fontSize = "11.5px";
+            undo.disabled = state.actionBusy;
+            undo.addEventListener("click", () => {
+              state.actionBusy = true;
+              render();
+              request("intelligence/undo-proposal", { id: m.proposalId })
+                .then(() => {
+                  state.actionBusy = false;
+                  if (state.groupOutcomes) state.groupOutcomes[m.proposalId] = { status: "undone" };
+                  render();
+                })
+                .catch((e: unknown) => {
+                  state.actionBusy = false;
+                  state.actionError = e instanceof Error ? e.message : String(e);
+                  render();
+                });
+            });
+            top.append(undo);
           }
-          li.append(top);
-          if (m.adviceVerdict && m.adviceReason) {
-            const ap = el("p", "card-advice v-" + m.adviceVerdict);
-            const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
-            ap.append(el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
-            li.append(ap);
-          } else if (m.fromPrimaryBot) {
-            li.append(el("p", "card-advice muted", "Own request — no separate advice."));
-          }
-          ul.append(li);
+        } else if (!ticked) {
+          top.append(el("span", "group-bot-status muted", "Stays open"));
         }
-        box.append(ul);
+        li.append(top);
+        if (m.adviceVerdict && m.adviceReason) {
+          const ap = el("p", "card-advice v-" + m.adviceVerdict);
+          const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
+          ap.append(el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
+          li.append(ap);
+        } else if (m.fromPrimaryBot) {
+          li.append(el("p", "card-advice muted", "Own request — no separate advice."));
+        }
+        ul.append(li);
       }
-      card.append(box);
-    } else {
-      const built = buildWholeBox(t, d, s, facts);
-      tooLargeDiff = built.tooLarge;
-      card.append(built.box);
+      box.append(ul);
     }
-  } else if (closedFacts.length) {
-    const list = el("div", "card-facts");
-    for (const [label, value, change] of closedFacts) {
-      if (!value) continue;
-      const row = el("div", "fact");
-      const said = el("span", change ? "fact-value whole" : "fact-value", change ? value.slice(0, -change.length) : value);
-      if (change) said.append(el("span", "fact-change", change));
-      row.append(el("span", "fact-label", label), said);
-      list.append(row);
-    }
-    if (list.childElementCount) card.append(list);
-  }
-  if (isBotGroup && !state.readOpened && !state.groupOutcomes) {
-    for (const m of groupMembers) {
-      if (m.adviceVerdict && m.adviceReason) {
-        const ap = el("p", "card-advice v-" + m.adviceVerdict);
-        const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
-        ap.append(document.createTextNode(m.botName + ": "), el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
-        card.append(ap);
-      }
-    }
+    card.append(box);
+  } else {
+    const built = buildWholeBox(t, d, s, facts);
+    tooLargeDiff = built.tooLarge;
+    card.append(built.box);
   }
   for (const r of compactRisks(t, d, s)) {
     card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
@@ -2368,42 +2413,39 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   if (state.actionError) card.append(el("p", "error", state.actionError));
   if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
 
+  const top = embedSlot.offsetTop;
+  const places = readPlaces(body);
   body.replaceWith(card);
-  factsObserver?.disconnect();
-  let cutNow = false;
-  if (!state.readOpened) {
-    cutNow = measureFactsCut(card);
-    state.measuredCut = cutNow;
-    const factsEl = card.querySelector(".card-facts");
-    if (factsEl && typeof ResizeObserver !== "undefined") {
-      factsObserver = new ResizeObserver(() => {
-        const nextCut = measureFactsCut(card);
-        if (nextCut !== state.measuredCut) {
-          state.measuredCut = nextCut;
-          render();
-        }
-      });
-      factsObserver.observe(factsEl);
-    }
-  }
+  cueOverflow(card, places);
+  if (embedSlot.childElementCount && embedSlot.offsetTop !== top) settle(embedSlot);
 
-  const needsRead = !state.readOpened && !state.groupOutcomes && (hasFoldedSubstance || cutNow);
+  // Buttons of the card's own, where no panel is framed.
+  const actions = (kind: string, cls: string, ...buttons: HTMLElement[]): void => {
+    syncEmbed(embedSlot, null, false);
+    embedSlot.style.minHeight = "";
+    const acts = el("div", cls);
+    acts.append(...buttons);
+    ownButtons(embedSlot, kind, ...(buttons.length ? [acts] : []));
+  };
+  const openButton = (): HTMLElement[] => {
+    if (!t.url) return [];
+    const open = el("button", "primary", "Open in Intelligence");
+    open.type = "button";
+    open.dataset.action = "open";
+    open.addEventListener("click", () => openLink(t.url));
+    return [open];
+  };
   if (state.groupOutcomes) {
-    syncEmbed(embedSlot, null, false);
-    embedSlot.replaceChildren();
-    if (pending && !state.actionBusy) {
-      const again = el("button", "primary", "Review again");
-      again.type = "button";
-      again.dataset.action = "group-again";
-      again.addEventListener("click", reviewGroupAgain);
-      const acts = el("div", "read-actions");
-      acts.append(again);
-      embedSlot.append(acts);
-    }
-  } else if (isBotGroup && state.readOpened && !tooLargeDiff) {
-    syncEmbed(embedSlot, null, false);
+    const again = el("button", "primary", "Review again");
+    again.type = "button";
+    again.dataset.action = "group-again";
+    again.addEventListener("click", reviewGroupAgain);
+    actions("again", "read-actions", ...(pending && !state.actionBusy ? [again] : []));
+  } else if (tooLargeDiff) {
+    // M9: what is too large to show here is not approved here, for one bot or a group.
+    actions("open", "read-actions", ...openButton());
+  } else if (isBotGroup) {
     const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
-    const acts = el("div", "group-actions");
     const noBtn = el("button", "secondary", "Not now");
     noBtn.type = "button";
     noBtn.dataset.action = "group-reject";
@@ -2414,50 +2456,35 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     yesBtn.dataset.action = "group-approve";
     yesBtn.disabled = state.actionBusy || selCount === 0;
     yesBtn.addEventListener("click", () => runGroupDecision("approve", groupMembers));
-    acts.append(noBtn, yesBtn);
-    embedSlot.replaceChildren(acts);
-  } else if (tooLargeDiff) {
-    // M9: diff is too large to display here — never show Approve; offer Open in Intelligence only.
-    syncEmbed(embedSlot, null, false);
-    if (t.url) {
-      const acts = el("div", "read-actions");
-      const open = el("button", "primary", "Open in Intelligence");
-      open.type = "button";
-      open.dataset.action = "open";
-      open.addEventListener("click", () => openLink(t.url));
-      acts.append(open);
-      embedSlot.replaceChildren(acts);
-    } else {
-      embedSlot.replaceChildren();
-    }
-  } else if (needsRead) {
-    syncEmbed(embedSlot, null, false);
-    const acts = el("div", "read-actions");
-    const readBtn = el("button", "primary", "Read");
-    readBtn.type = "button";
-    readBtn.dataset.action = "read";
-    readBtn.addEventListener("click", () => {
-      holdSizeUntilEmbedHeight = true;
-      state.readOpened = true;
-      render();
-    });
-    acts.append(readBtn);
-    embedSlot.replaceChildren(acts);
+    actions("group", "group-actions", noBtn, yesBtn);
   } else {
     syncEmbed(embedSlot, t, true);
-    // M6: when embed is unavailable (blocked, timed out, or expired), always offer Open in Intelligence.
-    if ((!embedFor || embedState === "unavailable") && t.url) {
+    if (!embedFor) {
+      actions("open", "read-actions", ...openButton());
+    } else if (embedState === "unavailable") {
+      // The panel's place stays as high as it was, so what is under it does not move.
+      const said = el("p", "error", embedLinkEnded
+        ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence."
+        : "The buttons did not load.");
+      said.setAttribute("role", "alert");
       const acts = el("div", "read-actions");
-      const open = el("button", "primary", "Open in Intelligence");
-      open.type = "button";
-      open.dataset.action = "open";
-      open.addEventListener("click", () => openLink(t.url));
-      acts.append(open);
-      embedSlot.replaceChildren(acts);
+      if (!embedLinkEnded) {
+        const retry = el("button", "secondary", "Try again");
+        retry.type = "button";
+        retry.dataset.action = "retry-panel";
+        retry.addEventListener("click", () => {
+          embedFor = "";
+          embedState = "idle";
+          embedMismatches = 0;
+          render();
+        });
+        acts.append(retry);
+      }
+      acts.append(...openButton());
+      ownButtons(embedSlot, "failed", said, acts);
     }
   }
 
-  if (embedState !== "loading") holdSizeUntilEmbedHeight = false;
   detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
   chatSlot.replaceChildren();
   chatFor = "";
@@ -2472,7 +2499,7 @@ function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
-  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable", state.groupExcluded, state.groupOutcomes]);
+  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable", state.groupExcluded, state.groupOutcomes]);
   if (sig === lastRender) {
     if (footEl) footEl.textContent = footText();
     return;
@@ -2480,7 +2507,7 @@ function render(): void {
   lastRender = sig;
   let shell = app.querySelector("article.card");
   let body = app.querySelector(".card-body");
-  let embedSlot = app.querySelector(".embed-slot");
+  let embedSlot = app.querySelector<HTMLElement>(".embed-slot");
   let detailsSlot = app.querySelector(".details-slot");
   let chatSlot = app.querySelector(".chat-slot");
   if (!shell || !body || !embedSlot || !detailsSlot || !chatSlot) {
@@ -2810,7 +2837,9 @@ function pill(text: string, tone: Tone): HTMLElement {
 }
 
 function reportSize(): void {
-  if (!initialized || holdSizeUntilEmbedHeight) return;
+  if (!initialized) return;
+  // In a bot's chat the card keeps the place it was given until it has read what it shows.
+  if (compactMode && !state.toolError && !state.readError && !state.details) return;
   const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
   if (height === lastHeight) return;
   lastHeight = height;

@@ -83,10 +83,6 @@ def panel_of(page, tool):
     frame.scroll_into_view_if_needed()
     card = page.frame_locator(f'iframe.mcp-app-frame[title="{tool}"]')
     inner = card.frame_locator("iframe.embed-frame")
-    # What the card had to shorten is read in full before its Approve shows.
-    card.locator("iframe.embed-frame").or_(card.get_by_role("button", name="Read")).first.wait_for(timeout=15000)
-    if card.get_by_role("button", name="Read").count():
-        card.get_by_role("button", name="Read").click()
     inner.get_by_role("button", name="Approve").wait_for(timeout=15000)
     return frame, card, inner
 

@@ -8,6 +8,7 @@ Verifies:
 - Sign-off wrong password shows one plain sentence error and leaves buttons usable; right password folds to one line.
 - Schedule Not now defers locally with Review to reopen; Approve folds to one line.
 - Proposal Approve folds to one line.
+- Long requests are whole at once, keep their place when read, and say when they were edited.
 - Agent token decided elsewhere folds within 5s and 1-tap Revoke works.
 - /workflow-proposals page still loads cleanly.
 Exit 77 skips when Playwright/Chromium is unavailable.
@@ -231,69 +232,47 @@ with sync_playwright() as p:
     tok_card.get_by_role("button", name="Yes").click()
     tok_card.locator(".decided-line").get_by_text("Revoked").wait_for(timeout=10000)
 
-    # 3. Verify all 5 Read-gate cases at phone size (412x915): NO Approve before Read!
-    page.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    # 3. Requests with more than a few facts, at phone size (412x915): whole, with Approve, before any tap.
+    page.goto(f"{base_url}/bots/whole-request-bot", wait_until="domcontentloaded")
     wait_live(page)
-    read_cases = [
+    whole_cases = [
         (0, "long_prompt", "FINAL_PROMPT_LINE_99"),
         (1, "dep_prompt", "DEP_PROMPT_BODY"),
         (2, "bot_change", "UNMENTIONED_ROLE_CHANGE"),
         (3, "many_workflows", "Workflow Four Delta"),
         (4, "long_signoff", "FINAL_SIGNOFF_CLAUSE_88"),
     ]
-    for idx, label, sentinel in read_cases:
+    for idx, label, sentinel in whole_cases:
         fr = page.locator("iframe.mcp-app-frame").nth(idx)
         fr.wait_for(timeout=15000)
         fr.scroll_into_view_if_needed()
         cd = page.frame_locator("iframe.mcp-app-frame").nth(idx)
-        cd.locator(".card-summary").first.wait_for(timeout=15000)
-        read_btn = cd.get_by_role("button", name="Read")
-        read_btn.wait_for(timeout=15000)
-        page.wait_for_timeout(300)
-        box = fr.bounding_box()
-        check(box is not None and box["height"] <= 400, f"phone read-gate {label} closed height = {box} (> 400px)")
-        check(cd.locator("iframe.embed-frame").count() == 0, f"phone read-gate {label} mounted embed before Read")
-        check(cd.get_by_role("button", name="Approve").count() == 0, f"phone read-gate {label} showed Approve before Read")
-        if shot_dir and label == "long_prompt":
-            page.screenshot(path=str(shot_dir / "after-read-gate-closed-phone.png"))
-        if label == "long_prompt":
-            # M4: observe iframe height mutations when Read opens; must settle in at most 1 height change.
-            fr.evaluate("""el => {
-                window.__readHeights = [];
-                const initial = el.style.height;
-                window.__readObs = new MutationObserver(() => {
-                    const h = el.style.height;
-                    if (h && h !== initial && window.__readHeights[window.__readHeights.length - 1] !== h) {
-                        window.__readHeights.push(h);
-                    }
-                });
-                window.__readObs.observe(el, { attributes: true, attributeFilter: ['style'] });
-            }""")
-        read_btn.click()
-        cd.locator("[data-whole]").wait_for(timeout=10000)
+        cd.locator("[data-whole]").wait_for(timeout=15000)
         whole_text = cd.locator("[data-whole]").inner_text()
-        check(sentinel in whole_text, f"phone read-gate {label} missing full content {sentinel!r}: {whole_text}")
-        # M8: no full UUIDs even inside opened Read box
-        check(not UUID_RE.search(whole_text), f"M8: phone read-gate {label} leaked UUID in Read box: {whole_text}")
+        check(sentinel in whole_text, f"phone {label} missing full content {sentinel!r}: {whole_text}")
+        # M8: no full UUIDs in the whole request
+        check(not UUID_RE.search(whole_text), f"M8: phone {label} leaked UUID: {whole_text}")
         cd.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=15000)
+        check(cd.get_by_role("button", name="Read", exact=True).count() == 0, f"phone {label} still has Read")
         if label == "long_prompt":
-            page.wait_for_timeout(350)
-            read_heights = page.evaluate("() => { window.__readObs?.disconnect(); return window.__readHeights || []; }")
-            check(len(read_heights) <= 1, f"M4: iframe jumped multiple times on Read: {read_heights}")
-            print(f"M4 Read height jumps: {len(read_heights)} ({read_heights})")
-            # M4: opened text box should be ~40% of 915px viewport (~320-375px)
+            # M4: the text's box is ~40% of the 915px screen (~320-375px)
             wt_box = cd.locator("[data-whole-text]").bounding_box()
-            check(wt_box is not None and 300 <= wt_box["height"] <= 385, f"M4: opened box height = {wt_box} (want ~320-375px on 915px phone)")
-            print(f"M4 opened long_prompt box height: {int(wt_box['height'])}px")
+            check(wt_box is not None and 300 <= wt_box["height"] <= 385, f"M4: text box height = {wt_box} (want ~320-375px on 915px phone)")
             if shot_dir:
-                page.screenshot(path=str(shot_dir / "after-read-gate-opened-phone.png"))
+                page.screenshot(path=str(shot_dir / "after-long-prompt-phone.png"))
             # M3: scroll inside [data-whole-text] and verify scrollTop survives two 3s poll cycles
             cd.locator("[data-whole-text]").evaluate("el => { el.scrollTop = 80; }")
             page.wait_for_timeout(6500)
             st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
             check(st >= 70, f"M3: scrollTop jumped back during polling: got {st}")
-            print(f"M3 scrollTop preserved after 6.5s: {st}")
-            # M1: edit the run prompt via /api/workflow-proposals/{id}/edit -> card closes Read, shows Edited, and updates content
+            # ... and a redraw of the card, which opening Details makes
+            cd.locator("details.card-details > summary").click()
+            page.wait_for_timeout(3500)
+            st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
+            check(st >= 70, f"M3: scrollTop jumped back when the card was drawn again: got {st}")
+            cd.locator("details.card-details > summary").click()
+            # M1: edit the run prompt via /api/workflow-proposals/{id}/edit -> the card shows the new one, says Edited, and frames its panel again
+            old_panel = cd.locator("iframe.embed-frame").element_handle()
             edit_req = urllib.request.Request(
                 f"{base_url}/api/workflow-proposals/{long_prop_id}/edit",
                 data=json.dumps({"input": "EDITED_PROMPT_CONTENT_V2 " + ("More details here. " * 25)}).encode(),
@@ -302,43 +281,39 @@ with sync_playwright() as p:
             )
             with urllib.request.urlopen(edit_req) as resp:
                 check(resp.status == 204, f"edit proposal = {resp.status}")
-            cd.get_by_role("button", name="Read").wait_for(timeout=6000)
-            check(cd.locator("iframe.embed-frame").count() == 0, "M1: embed stayed mounted after edit")
+            cd.locator("[data-whole]").get_by_text("EDITED_PROMPT_CONTENT_V2").wait_for(timeout=6000)
             check("Edited" in visible_text_outside_details(cd), "M1: missing Edited warning after edit")
-            cd.get_by_role("button", name="Read").click()
-            cd.locator("[data-whole]").get_by_text("EDITED_PROMPT_CONTENT_V2").wait_for(timeout=5000)
-            print("M1: live edit closed Read, showed Edited, and loaded V2 prompt")
-        print(f"phone read-gate {label}: closed={int(box['height'])}px, gated behind Read ok")
+            check(not old_panel.evaluate("el => el.isConnected"), "M1: the panel of the request before the edit stayed")
+            cd.frame_locator("iframe.embed-frame").locator('#embed[data-revision="2"]').get_by_role("button", name="Approve").wait_for(timeout=10000)
+            print("M1: a live edit showed the V2 prompt, said Edited and framed its panel again")
+        print(f"phone {label}: {int(fr.bounding_box()['height'])}px, whole with Approve and no tap ok")
 
     # M6: when /embed/** is blocked/failing, card offers Open in Intelligence fallback
     page_blocked = ctx.new_page()
     page_blocked.route("**/embed/**", lambda route: route.abort())
-    page_blocked.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    page_blocked.goto(f"{base_url}/bots/whole-request-bot", wait_until="domcontentloaded")
     wait_live(page_blocked)
     fr_b = page_blocked.locator("iframe.mcp-app-frame").nth(0)
     fr_b.wait_for(timeout=15000)
     fr_b.scroll_into_view_if_needed()
     cd_b = page_blocked.frame_locator("iframe.mcp-app-frame").nth(0)
-    cd_b.get_by_role("button", name="Read").wait_for(timeout=15000)
-    cd_b.get_by_role("button", name="Read").click()
-    cd_b.get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
-    print("M6: blocked embed fell back to Open in Intelligence")
+    cd_b.locator(".embed-slot").get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
+    cd_b.get_by_role("button", name="Try again").wait_for(timeout=1000)
+    print("M6: blocked embed fell back to Try again and Open in Intelligence")
     page_blocked.close()
 
-    # M4 (decided while embed panel is still loading after clicking Read):
-    # delay /embed/** so it never loads before we reject dep_prop_id elsewhere,
-    # then verify the iframe still shrinks to ~50px (not stuck) and grows when Details opens.
+    # M4 (decided while the panel is still loading): delay /embed/** so it never loads before we reject
+    # dep_prop_id elsewhere, then verify the iframe still shrinks to ~50px (not stuck) and grows when Details opens.
     page_slow = ctx.new_page()
     held_routes = []
     page_slow.route("**/embed/**", lambda route: held_routes.append(route))
-    page_slow.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    page_slow.goto(f"{base_url}/bots/whole-request-bot", wait_until="domcontentloaded")
     wait_live(page_slow)
     fr_slow = page_slow.locator("iframe.mcp-app-frame").nth(1)
     fr_slow.wait_for(timeout=15000)
     fr_slow.scroll_into_view_if_needed()
     cd_slow = page_slow.frame_locator("iframe.mcp-app-frame").nth(1)
-    cd_slow.get_by_role("button", name="Read").wait_for(timeout=15000)
-    cd_slow.get_by_role("button", name="Read").click()
+    cd_slow.locator(".embed-wait").wait_for(timeout=15000)
     # Reject dep_prop_id elsewhere while /embed/** is still hanging
     rej_req = urllib.request.Request(
         f"{base_url}/api/workflow-proposals/{dep_prop_id}/reject",

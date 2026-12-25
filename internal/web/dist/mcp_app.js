@@ -92,6 +92,9 @@
   var FINISHED_RUN = new Set(["succeeded", "failed", "canceled"]);
   var POLL_STEPS = [[2 * 60000, 3000], [15 * 60000, 1e4], [60 * 60000, 30000]];
   var EMBED_READY_TIMEOUT_MS = 5000;
+  var NEAR_SCREEN = "600px";
+  var SETTLE_MS = 400;
+  var SETTLE_CHANGED_MS = 1500;
   var state = {
     args: {},
     toolError: "",
@@ -106,8 +109,6 @@
     actionBusy: false,
     deferred: false,
     detailsOpen: false,
-    readOpened: false,
-    measuredCut: false,
     confirmRevoke: false,
     changedWhileOpen: false,
     checkedAt: null,
@@ -132,8 +133,13 @@
   var embedVersionShown = "";
   var embedRevisionShown = 0;
   var embedState = "idle";
+  var embedLinkEnded = false;
   var embedTimer;
-  var holdSizeUntilEmbedHeight = false;
+  var embedNear = null;
+  var embedMismatches = 0;
+  var slotShows = "";
+  var settleTimer;
+  var widthSeen = 0;
   var currentTheme = "";
   var initialized = false;
   var compactMode = false;
@@ -245,7 +251,9 @@
         embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
       }
     }
-    if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0) {
+    const keyboard = compactMode && widthSeen === window.innerWidth;
+    if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0 && !keyboard) {
+      widthSeen = window.innerWidth;
       const h = Math.max(200, Math.min(480, Math.round(ctx.viewportHeight * 0.4)));
       root.style.setProperty("--whole-max-h", h + "px");
     }
@@ -264,8 +272,6 @@
     state.actionError = "";
     state.deferred = false;
     state.detailsOpen = false;
-    state.readOpened = false;
-    state.measuredCut = false;
     state.confirmRevoke = false;
     state.changedWhileOpen = false;
     state.unfamiliar = [];
@@ -889,10 +895,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         if (t.kind === "agent_token")
           state.details = row;
         if (changed) {
-          state.changedWhileOpen = true;
-          state.readOpened = false;
-          embedFor = "";
-          clearEmbed(document.querySelector(".embed-slot"), "idle");
+          requestChanged();
           if (t.kind === "proposal") {
             const fullRows = await query(targetSQL(t, true));
             const fullRow = readRow(t, fullRows[0]);
@@ -991,17 +994,47 @@ WHERE t.id = '$ID' LIMIT 1`;
     tornDown = true;
     clearTimeout(pollTimer);
     clearTimeout(embedTimer);
+    embedNear?.disconnect();
     state.polling = false;
   }
   function clearEmbed(slot, nextState) {
     clearTimeout(embedTimer);
-    if (nextState !== "loading")
-      holdSizeUntilEmbedHeight = false;
+    embedNear?.disconnect();
+    embedNear = null;
     embedFrame = null;
     embedState = nextState;
     if (slot)
       slot.replaceChildren();
   }
+  function requestChanged() {
+    state.changedWhileOpen = true;
+    embedFor = "";
+    lastRender = "";
+    const slot = document.querySelector(".embed-slot");
+    clearEmbed(slot, "idle");
+    if (slot && compactMode)
+      settle(slot, SETTLE_CHANGED_MS);
+  }
+  var settledAt = 0;
+  function settle(slot, ms = SETTLE_MS) {
+    settledAt = Math.max(settledAt, Date.now() + ms);
+    slot.classList.add("settling");
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => slot.classList.remove("settling"), settledAt - Date.now());
+  }
+  function ownButtons(slot, kind, ...els) {
+    slot.replaceChildren(...els);
+    if (kind !== slotShows)
+      settle(slot);
+    slotShows = kind;
+  }
+  function emptySlot(slot) {
+    embedFor = "";
+    clearEmbed(slot, "idle");
+    slot.style.minHeight = "";
+    slotShows = "";
+  }
+  var PANEL_PX = { proposal: 60, agent_token: 60, schedule: 40, signoff: 97, ask: 0 };
   function notifyDecisionResult(outcome) {
     const t = state.target;
     if (!t)
@@ -1037,33 +1070,37 @@ WHERE t.id = '$ID' LIMIT 1`;
         const propMismatch = compactMode && t?.kind === "proposal" && d && typeof raw.revision === "number" && raw.revision > 0 && Number(d.revision) > 0 && raw.revision !== Number(d.revision);
         const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version !== str(d.version_us);
         if (propMismatch || schedMismatch) {
-          state.changedWhileOpen = true;
-          state.readOpened = false;
-          embedFor = "";
-          clearEmbed(document.querySelector(".embed-slot"), "idle");
+          if (++embedMismatches > 3)
+            return embedFailed();
+          requestChanged();
           loadDetails().then(() => schedulePoll());
           return;
         }
+        embedMismatches = 0;
         embedState = "ready";
         if (typeof raw.version === "string" && raw.version)
           embedVersionShown = raw.version;
         if (typeof raw.revision === "number" && raw.revision > 0)
           embedRevisionShown = raw.revision;
-        if (embedFrame)
+        if (embedFrame && !compactMode)
           embedFrame.classList.remove("pending");
         if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
           embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
         }
         if (footEl)
           footEl.textContent = footText();
-        if (!holdSizeUntilEmbedHeight)
-          reportSize();
+        reportSize();
         return;
       }
       case "intelligence:embed-height":
         if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
           embedFrame.style.height = Math.min(1200, Math.max(40, Math.ceil(raw.height))) + "px";
-          holdSizeUntilEmbedHeight = false;
+          const slot = embedFrame.parentElement;
+          if (compactMode && embedState === "ready" && slot && embedFrame.classList.contains("pending")) {
+            slot.querySelector(".embed-wait")?.remove();
+            embedFrame.classList.remove("pending");
+            settle(slot);
+          }
           reportSize();
         }
         return;
@@ -1082,23 +1119,36 @@ WHERE t.id = '$ID' LIMIT 1`;
         return;
       case "intelligence:embed-changed":
         notifyDecisionResult("reject");
-        state.changedWhileOpen = true;
-        state.readOpened = false;
-        embedFor = "";
-        clearEmbed(document.querySelector(".embed-slot"), "idle");
+        requestChanged();
         pollStarted = Date.now();
         loadDetails().then(() => schedulePoll());
         return;
       case "intelligence:embed-unavailable":
-        holdSizeUntilEmbedHeight = false;
-        clearEmbed(document.querySelector(".embed-slot"), "unavailable");
-        if (footEl)
-          footEl.textContent = footText();
-        if (compactMode)
-          render();
-        reportSize();
+        embedLinkEnded = str(raw.reason).startsWith("link-");
+        embedFailed();
         return;
     }
+  }
+  function embedFailed() {
+    clearEmbed(document.querySelector(".embed-slot"), "unavailable");
+    if (footEl)
+      footEl.textContent = footText();
+    if (compactMode)
+      render();
+    reportSize();
+  }
+  function whenNear(slot, load) {
+    if (typeof IntersectionObserver === "undefined")
+      return load();
+    const margins = { rootMargin: NEAR_SCREEN, scrollMargin: NEAR_SCREEN };
+    embedNear = new IntersectionObserver((seen) => {
+      if (!seen.some((e) => e.isIntersecting))
+        return;
+      embedNear?.disconnect();
+      embedNear = null;
+      load();
+    }, margins);
+    embedNear.observe(slot);
   }
   function syncEmbed(slot, t, allowEmbed = true) {
     let framed = false;
@@ -1124,6 +1174,17 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (wantURL === embedFor)
       return;
     embedFor = wantURL;
+    embedLinkEnded = false;
+    if (!compactMode || !t)
+      return loadEmbed(slot, t, wantURL);
+    slotShows = "";
+    clearEmbed(slot, "waiting");
+    slot.style.minHeight = PANEL_PX[t.kind] + "px";
+    slot.append(el("p", "embed-wait", "Loading the buttons…"));
+    whenNear(slot, () => loadEmbed(slot, t, wantURL));
+  }
+  function loadEmbed(slot, t, wantURL) {
+    const wait = slot.querySelector(".embed-wait");
     clearEmbed(slot, "loading");
     const u = new URL(wantURL);
     if (currentTheme)
@@ -1133,17 +1194,10 @@ WHERE t.id = '$ID' LIMIT 1`;
     frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : t?.kind === "agent_token" ? "Intelligence agent token decision" : t?.kind === "signoff" ? "Intelligence sign-off" : "Intelligence proposal approval";
     frame.src = u.toString();
     embedFrame = frame;
-    slot.replaceChildren(frame);
+    slot.replaceChildren(...wait ? [wait] : [], frame);
     embedTimer = setTimeout(() => {
-      if (embedState === "loading") {
-        holdSizeUntilEmbedHeight = false;
-        clearEmbed(slot, "unavailable");
-        if (footEl)
-          footEl.textContent = footText();
-        if (compactMode)
-          render();
-        reportSize();
-      }
+      if (embedState === "loading")
+        embedFailed();
     }, EMBED_READY_TIMEOUT_MS);
   }
   function statusLabel() {
@@ -1594,7 +1648,6 @@ WHERE t.id = '$ID' LIMIT 1`;
   function reviewGroupAgain() {
     state.groupOutcomes = null;
     state.groupExcluded = {};
-    state.readOpened = false;
     state.actionError = "";
     pollStarted = Date.now();
     loadDetails().then(() => schedulePoll());
@@ -1664,9 +1717,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         if (exp)
           facts.push(["Request ends", exp]);
       }
-      const reqWfs = (Array.isArray(d.workflows) ? d.workflows : []).filter((w) => isObj(w) && w.requested === true);
-      const hasFoldedSubstance = facts.length > 3 || reqWfs.length > 0;
-      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.reason) || what };
+      return { sentence, facts, subject: str(d.reason) || what };
     }
     if (t.kind === "proposal") {
       const op = str(d.operation) || str(state.args.operation);
@@ -1691,8 +1742,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         const prompt = str(d.input) || str(state.args.input);
         if (prompt)
           facts.push(["Prompt", prompt]);
-        const hasFoldedSubstance = facts.length > 3;
-        return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: summary || wf };
+        return { sentence, facts, subject: summary || wf };
       }
       const verb = {
         create: "create workflow",
@@ -1705,7 +1755,6 @@ WHERE t.id = '$ID' LIMIT 1`;
       };
       const asker = op === "bot_update" ? truthfulProposalAsker(d) : null;
       const members = op === "bot_update" ? parseGroupMembers(d) : [];
-      const effects = op === "bot_update" ? parseBotEffects(d) : [];
       const isGroup = members.length > 1;
       let sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
       if (op === "bot_update" && asker) {
@@ -1721,34 +1770,19 @@ WHERE t.id = '$ID' LIMIT 1`;
         }
       }
       const facts = [];
-      const whys = groupWhys(members);
-      if (whys)
-        facts.push(["Why", whys.map(([bots, why]) => `${bots}: ${why}`).join(" · ")]);
-      else if (str(d.reason))
+      if (str(d.reason))
         facts.push(["Why", str(d.reason)]);
-      if (op === "bot_update" && effects.length) {
-        for (const ef of effects) {
-          const change = longChange(ef)?.size ?? `${ef.old} → ${ef.new}`;
-          facts.push([ef.label, (ef.effect ? ef.effect + " " : "") + change, change]);
-        }
-        if (isGroup)
-          facts.push(["Bots", members.map((m) => (m.botEmoji ? m.botEmoji + " " : "") + m.botName).join(", ")]);
-        const said = botSummaries(members).map((w) => (w.bots ? w.bots + ": " : "") + w.text).join(" · ") || summary;
-        if (said)
-          facts.push(["Filer’s words", said]);
-      } else {
-        if (summary)
-          facts.push(["What", summary]);
-        if (op === "bot_unarchive")
-          facts.push(...comebackFacts(d));
-        const comp = str(d.host) || str(d.workflow_host);
-        if (comp)
-          facts.push(["Computer", compactComputer(comp)]);
-        const exp = localShortTime(d.expires_at);
-        if (exp)
-          facts.push(["Expires", exp]);
-      }
-      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance: true, subject: summary || wf };
+      if (summary)
+        facts.push(["What", summary]);
+      if (op === "bot_unarchive")
+        facts.push(...comebackFacts(d));
+      const comp = str(d.host) || str(d.workflow_host);
+      if (comp)
+        facts.push(["Computer", compactComputer(comp)]);
+      const exp = localShortTime(d.expires_at);
+      if (exp)
+        facts.push(["Expires", exp]);
+      return { sentence, facts, subject: summary || wf };
     }
     if (t.kind === "schedule") {
       const who = str(d.asker_name) || "An agent";
@@ -1761,7 +1795,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (asked) {
         const facts = [["Now", modelText(d.model_now, d.group_names)], ["Asked for", asked], ["Runs", whenText + ", unchanged until you approve"]];
         const by = parseJsonVal(d.pending_model);
-        return { sentence: (isObj(by) && str(by.by) || "An agent") + " wants another model for " + (str(d.name) || wf) + ".", facts, closedFacts: facts, hasFoldedSubstance: false, subject: str(d.name) || wf };
+        return { sentence: (isObj(by) && str(by.by) || "An agent") + " wants another model for " + (str(d.name) || wf) + ".", facts, subject: str(d.name) || wf };
       }
       const sentence = who + " wants to schedule " + wf + (whenText ? " " + whenText : "") + ".";
       const facts = [];
@@ -1779,8 +1813,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         facts.push(["Overlap", "Run alongside active"]);
       if (str(d.input))
         facts.push(["Input", str(d.input)]);
-      const hasFoldedSubstance = facts.length > 3;
-      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.name) || wf };
+      return { sentence, facts, subject: str(d.name) || wf };
     }
     if (t.kind === "signoff") {
       const wf = str(d.workflow_name) || str(d.title) || "A run";
@@ -1796,9 +1829,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (place)
         facts.push(["Where", place]);
       const review = parseJsonVal(s.review ?? d.review);
-      const files = isObj(review) ? Number(review.files ?? 0) : 0;
-      const hasFoldedSubstance = facts.length > 3 || files > 0;
-      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.title) || step };
+      return { sentence, facts, subject: str(d.title) || step };
     }
     const wf = str(d.workflow_name) || str(d.title) || "A run";
     const facts = [
@@ -1808,8 +1839,6 @@ WHERE t.id = '$ID' LIMIT 1`;
     return {
       sentence: wf + " has a question for you.",
       facts,
-      closedFacts: facts.slice(0, 3),
-      hasFoldedSubstance: facts.length > 3,
       subject: str(d.title) || wf
     };
   }
@@ -1906,14 +1935,16 @@ WHERE t.id = '$ID' LIMIT 1`;
       for (const [k, v] of dlFacts) {
         if (!v)
           continue;
-        dl.append(el("dt", "", k), el("dd", "", v));
+        const dd = el("dd");
+        dd.append(el("div", "fact-text", v));
+        dl.append(el("dt", "", k), dd);
       }
       if (dl.childElementCount)
         box.append(dl);
     }
     if (wholeText) {
       if (wholeLabel)
-        box.append(el("span", "fact-label", wholeLabel));
+        box.append(el("span", "whole-label", wholeLabel));
       const pre = el("pre", wholeProse ? "whole-text prose" : "whole-text", wholeText);
       pre.dataset.wholeText = "";
       pre.tabIndex = 0;
@@ -1921,14 +1952,32 @@ WHERE t.id = '$ID' LIMIT 1`;
     }
     return { box, tooLarge };
   }
-  var factsObserver = null;
-  function measureFactsCut(root) {
-    const vals = root.querySelectorAll(".card-facts .fact-value");
-    for (const v of vals) {
-      if (v.scrollHeight > v.clientHeight + 1)
-        return true;
+  var SCROLL_BOXES = ".whole-text, .fact-text";
+  var boxObserver = null;
+  var readPlaces = (card) => new Map([...card.querySelectorAll(SCROLL_BOXES)].map((box) => [box.textContent ?? "", box.scrollTop]));
+  function cueOverflow(card, places) {
+    boxObserver?.disconnect();
+    const syncs = new Map;
+    boxObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((sized) => sized.forEach((e) => syncs.get(e.target)?.()));
+    for (const box of card.querySelectorAll(SCROLL_BOXES)) {
+      const cue = el("p", "more-cue");
+      cue.setAttribute("aria-hidden", "true");
+      const sync = () => {
+        const over = box.scrollHeight > box.clientHeight + 1;
+        const more = over && box.scrollTop + box.clientHeight < box.scrollHeight - 2;
+        cue.hidden = !over;
+        cue.textContent = more ? "Scroll for the rest" : "End of the text";
+        box.classList.toggle("more", more);
+        if (over)
+          box.tabIndex = 0;
+      };
+      box.after(cue);
+      box.scrollTop = places.get(box.textContent ?? "") ?? 0;
+      box.addEventListener("scroll", sync, { passive: true });
+      syncs.set(box, sync);
+      sync();
+      boxObserver?.observe(box);
     }
-    return false;
   }
   function compactDecidedInfo(t, d, s) {
     const [rawLabel, tone] = statusLabel();
@@ -2151,7 +2200,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (state.toolError) {
       card.append(el("p", "error", state.toolError));
       body.replaceWith(card);
-      syncEmbed(embedSlot, null);
+      emptySlot(embedSlot);
       detailsSlot.replaceChildren();
       chatSlot.replaceChildren();
       chatFor = "";
@@ -2162,7 +2211,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (!t || !state.details && !state.readError) {
       card.append(el("p", "foot", "Loading…"));
       body.replaceWith(card);
-      syncEmbed(embedSlot, null, false);
+      emptySlot(embedSlot);
       detailsSlot.replaceChildren();
       chatSlot.replaceChildren();
       footEl = null;
@@ -2170,7 +2219,6 @@ WHERE t.id = '$ID' LIMIT 1`;
       return;
     }
     if (state.readError || !state.details) {
-      factsObserver?.disconnect();
       card.append(el("p", "error", state.readError || "Could not load this request."));
       const acts = el("div", "actions");
       const retry = el("button", "secondary", "Try again");
@@ -2190,7 +2238,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       }
       card.append(acts);
       body.replaceWith(card);
-      syncEmbed(embedSlot, null, false);
+      emptySlot(embedSlot);
       detailsSlot.replaceChildren();
       chatSlot.replaceChildren();
       chatFor = "";
@@ -2198,14 +2246,13 @@ WHERE t.id = '$ID' LIMIT 1`;
       reportSize();
       return;
     }
-    const { sentence, facts, closedFacts, hasFoldedSubstance, subject } = compactSummaryAndFacts(t, d, s);
+    const { sentence, facts, subject } = compactSummaryAndFacts(t, d, s);
     const pending = isPendingTarget();
     const op = str(d.operation) || str(state.args.operation);
     const botEffects = t.kind === "proposal" && op === "bot_update" ? parseBotEffects(d) : [];
     const groupMembers = t.kind === "proposal" && op === "bot_update" ? parseGroupMembers(d) : [];
     const isBotGroup = groupMembers.length > 1;
     if (!pending && !state.groupOutcomes) {
-      factsObserver?.disconnect();
       const info = compactDecidedInfo(t, d, s);
       const line = el("div", "decided-line");
       line.append(el("span", "decided-dot " + info.tone));
@@ -2279,7 +2326,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       else if (state.refreshWarning)
         card.append(el("p", "error", state.refreshWarning));
       body.replaceWith(card);
-      syncEmbed(embedSlot, t);
+      emptySlot(embedSlot);
       if (state.detailsOpen)
         detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
       else
@@ -2306,7 +2353,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       line.append(acts);
       card.append(line);
       body.replaceWith(card);
-      syncEmbed(embedSlot, t);
+      emptySlot(embedSlot);
       detailsSlot.replaceChildren();
       chatSlot.replaceChildren();
       footEl = null;
@@ -2331,121 +2378,95 @@ WHERE t.id = '$ID' LIMIT 1`;
         card.append(adviceEl);
     }
     let tooLargeDiff = false;
-    if (state.readOpened || state.groupOutcomes) {
-      if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
-        const box = el("div", "whole-box");
-        box.dataset.whole = "";
-        const whys = groupWhys(groupMembers);
-        if (whys) {
-          box.append(el("strong", "note", "Why, for each bot"), perBot(whys));
-        } else if (str(d.reason)) {
-          const why = el("p", "note");
-          why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
-          box.append(why);
-        }
-        tooLargeDiff = botEffects.some((e) => longChange(e)?.tooLarge);
-        box.append(renderBotEffectsEl(botEffects));
-        const said = botSummaries(groupMembers);
-        const sum = said[0]?.text || str(d.summary) || str(state.args.summary);
-        if (sum) {
-          const fn = el("div", "filer-note");
-          fn.append(el("strong", "", "Filer’s words"), said[0]?.bots ? perBot(said.map((w) => [w.bots, w.text])) : document.createTextNode(sum));
-          box.append(fn);
-        }
-        if (isBotGroup) {
-          const ul = el("ul", "group-bots");
-          for (const m of groupMembers) {
-            const li = el("li", "group-bot-row");
-            const top = el("div", "group-bot-top");
-            const outcome = state.groupOutcomes?.[m.proposalId];
-            const ticked = !state.groupExcluded[m.proposalId];
-            const lbl = el("label", "group-bot-label");
-            const cb = document.createElement("input");
-            cb.type = "checkbox";
-            cb.checked = ticked;
-            cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
-            cb.addEventListener("change", () => {
-              if (cb.checked)
-                delete state.groupExcluded[m.proposalId];
-              else
-                state.groupExcluded[m.proposalId] = true;
-              render();
-            });
-            const av = el("span", "group-bot-avatar", m.botEmoji || (m.botName[0] ?? "?").toUpperCase());
-            lbl.append(cb, av, document.createTextNode(m.botName));
-            top.append(lbl);
-            if (outcome) {
-              const st = el("span", "group-bot-status " + (outcome.status === "approved" ? "ok" : outcome.status === "rejected" || outcome.status === "left_out" || outcome.status === "undone" ? "muted" : "bad"));
-              st.textContent = outcome.status === "approved" ? "Applied" : outcome.status === "rejected" ? "Not now" : outcome.status === "left_out" ? "Left open" : outcome.status === "undone" ? "Undone" : "Failed: " + (outcome.message || outcome.status);
-              top.append(st);
-              if (outcome.status === "approved") {
-                const undo = el("button", "secondary", "Undo");
-                undo.type = "button";
-                undo.style.padding = "2px 8px";
-                undo.style.fontSize = "11.5px";
-                undo.disabled = state.actionBusy;
-                undo.addEventListener("click", () => {
-                  state.actionBusy = true;
+    if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
+      const box = el("div", "whole-box");
+      box.dataset.whole = "";
+      const whys = groupWhys(groupMembers);
+      if (whys) {
+        box.append(el("strong", "note", "Why, for each bot"), perBot(whys));
+      } else if (str(d.reason)) {
+        const why = el("p", "note");
+        why.append(el("strong", "", "Why: "), document.createTextNode(str(d.reason)));
+        box.append(why);
+      }
+      tooLargeDiff = botEffects.some((e) => longChange(e)?.tooLarge);
+      box.append(renderBotEffectsEl(botEffects));
+      const said = botSummaries(groupMembers);
+      const sum = said[0]?.text || str(d.summary) || str(state.args.summary);
+      if (sum) {
+        const fn = el("div", "filer-note");
+        fn.append(el("strong", "", "Filer’s words"), said[0]?.bots ? perBot(said.map((w) => [w.bots, w.text])) : document.createTextNode(sum));
+        box.append(fn);
+      }
+      if (isBotGroup) {
+        const ul = el("ul", "group-bots");
+        for (const m of groupMembers) {
+          const li = el("li", "group-bot-row");
+          const top = el("div", "group-bot-top");
+          const outcome = state.groupOutcomes?.[m.proposalId];
+          const ticked = !state.groupExcluded[m.proposalId];
+          const lbl = el("label", "group-bot-label");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = ticked;
+          cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
+          cb.addEventListener("change", () => {
+            if (cb.checked)
+              delete state.groupExcluded[m.proposalId];
+            else
+              state.groupExcluded[m.proposalId] = true;
+            render();
+          });
+          const av = el("span", "group-bot-avatar", m.botEmoji || (m.botName[0] ?? "?").toUpperCase());
+          lbl.append(cb, av, document.createTextNode(m.botName));
+          top.append(lbl);
+          if (outcome) {
+            const st = el("span", "group-bot-status " + (outcome.status === "approved" ? "ok" : outcome.status === "rejected" || outcome.status === "left_out" || outcome.status === "undone" ? "muted" : "bad"));
+            st.textContent = outcome.status === "approved" ? "Applied" : outcome.status === "rejected" ? "Not now" : outcome.status === "left_out" ? "Left open" : outcome.status === "undone" ? "Undone" : "Failed: " + (outcome.message || outcome.status);
+            top.append(st);
+            if (outcome.status === "approved") {
+              const undo = el("button", "secondary", "Undo");
+              undo.type = "button";
+              undo.style.padding = "2px 8px";
+              undo.style.fontSize = "11.5px";
+              undo.disabled = state.actionBusy;
+              undo.addEventListener("click", () => {
+                state.actionBusy = true;
+                render();
+                request("intelligence/undo-proposal", { id: m.proposalId }).then(() => {
+                  state.actionBusy = false;
+                  if (state.groupOutcomes)
+                    state.groupOutcomes[m.proposalId] = { status: "undone" };
                   render();
-                  request("intelligence/undo-proposal", { id: m.proposalId }).then(() => {
-                    state.actionBusy = false;
-                    if (state.groupOutcomes)
-                      state.groupOutcomes[m.proposalId] = { status: "undone" };
-                    render();
-                  }).catch((e) => {
-                    state.actionBusy = false;
-                    state.actionError = e instanceof Error ? e.message : String(e);
-                    render();
-                  });
+                }).catch((e) => {
+                  state.actionBusy = false;
+                  state.actionError = e instanceof Error ? e.message : String(e);
+                  render();
                 });
-                top.append(undo);
-              }
-            } else if (!ticked) {
-              top.append(el("span", "group-bot-status muted", "Stays open"));
+              });
+              top.append(undo);
             }
-            li.append(top);
-            if (m.adviceVerdict && m.adviceReason) {
-              const ap = el("p", "card-advice v-" + m.adviceVerdict);
-              const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
-              ap.append(el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
-              li.append(ap);
-            } else if (m.fromPrimaryBot) {
-              li.append(el("p", "card-advice muted", "Own request — no separate advice."));
-            }
-            ul.append(li);
+          } else if (!ticked) {
+            top.append(el("span", "group-bot-status muted", "Stays open"));
           }
-          box.append(ul);
+          li.append(top);
+          if (m.adviceVerdict && m.adviceReason) {
+            const ap = el("p", "card-advice v-" + m.adviceVerdict);
+            const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
+            ap.append(el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
+            li.append(ap);
+          } else if (m.fromPrimaryBot) {
+            li.append(el("p", "card-advice muted", "Own request — no separate advice."));
+          }
+          ul.append(li);
         }
-        card.append(box);
-      } else {
-        const built = buildWholeBox(t, d, s, facts);
-        tooLargeDiff = built.tooLarge;
-        card.append(built.box);
+        box.append(ul);
       }
-    } else if (closedFacts.length) {
-      const list = el("div", "card-facts");
-      for (const [label, value, change] of closedFacts) {
-        if (!value)
-          continue;
-        const row = el("div", "fact");
-        const said = el("span", change ? "fact-value whole" : "fact-value", change ? value.slice(0, -change.length) : value);
-        if (change)
-          said.append(el("span", "fact-change", change));
-        row.append(el("span", "fact-label", label), said);
-        list.append(row);
-      }
-      if (list.childElementCount)
-        card.append(list);
-    }
-    if (isBotGroup && !state.readOpened && !state.groupOutcomes) {
-      for (const m of groupMembers) {
-        if (m.adviceVerdict && m.adviceReason) {
-          const ap = el("p", "card-advice v-" + m.adviceVerdict);
-          const sp = (m.adviceBotName || "Primary bot") + (m.adviceAboutSelf ? ", about itself" : "");
-          ap.append(document.createTextNode(m.botName + ": "), el("strong", "", sp + ": " + adviceVerdictLabel(m.adviceVerdict) + "."), document.createTextNode(" " + m.adviceReason));
-          card.append(ap);
-        }
-      }
+      card.append(box);
+    } else {
+      const built = buildWholeBox(t, d, s, facts);
+      tooLargeDiff = built.tooLarge;
+      card.append(built.box);
     }
     for (const r of compactRisks(t, d, s)) {
       card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
@@ -2454,41 +2475,38 @@ WHERE t.id = '$ID' LIMIT 1`;
       card.append(el("p", "error", state.actionError));
     if (state.refreshWarning)
       card.append(el("p", "error", state.refreshWarning));
+    const top = embedSlot.offsetTop;
+    const places = readPlaces(body);
     body.replaceWith(card);
-    factsObserver?.disconnect();
-    let cutNow = false;
-    if (!state.readOpened) {
-      cutNow = measureFactsCut(card);
-      state.measuredCut = cutNow;
-      const factsEl = card.querySelector(".card-facts");
-      if (factsEl && typeof ResizeObserver !== "undefined") {
-        factsObserver = new ResizeObserver(() => {
-          const nextCut = measureFactsCut(card);
-          if (nextCut !== state.measuredCut) {
-            state.measuredCut = nextCut;
-            render();
-          }
-        });
-        factsObserver.observe(factsEl);
-      }
-    }
-    const needsRead = !state.readOpened && !state.groupOutcomes && (hasFoldedSubstance || cutNow);
+    cueOverflow(card, places);
+    if (embedSlot.childElementCount && embedSlot.offsetTop !== top)
+      settle(embedSlot);
+    const actions = (kind, cls, ...buttons) => {
+      syncEmbed(embedSlot, null, false);
+      embedSlot.style.minHeight = "";
+      const acts = el("div", cls);
+      acts.append(...buttons);
+      ownButtons(embedSlot, kind, ...buttons.length ? [acts] : []);
+    };
+    const openButton = () => {
+      if (!t.url)
+        return [];
+      const open = el("button", "primary", "Open in Intelligence");
+      open.type = "button";
+      open.dataset.action = "open";
+      open.addEventListener("click", () => openLink(t.url));
+      return [open];
+    };
     if (state.groupOutcomes) {
-      syncEmbed(embedSlot, null, false);
-      embedSlot.replaceChildren();
-      if (pending && !state.actionBusy) {
-        const again = el("button", "primary", "Review again");
-        again.type = "button";
-        again.dataset.action = "group-again";
-        again.addEventListener("click", reviewGroupAgain);
-        const acts = el("div", "read-actions");
-        acts.append(again);
-        embedSlot.append(acts);
-      }
-    } else if (isBotGroup && state.readOpened && !tooLargeDiff) {
-      syncEmbed(embedSlot, null, false);
+      const again = el("button", "primary", "Review again");
+      again.type = "button";
+      again.dataset.action = "group-again";
+      again.addEventListener("click", reviewGroupAgain);
+      actions("again", "read-actions", ...pending && !state.actionBusy ? [again] : []);
+    } else if (tooLargeDiff) {
+      actions("open", "read-actions", ...openButton());
+    } else if (isBotGroup) {
       const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
-      const acts = el("div", "group-actions");
       const noBtn = el("button", "secondary", "Not now");
       noBtn.type = "button";
       noBtn.dataset.action = "group-reject";
@@ -2499,48 +2517,31 @@ WHERE t.id = '$ID' LIMIT 1`;
       yesBtn.dataset.action = "group-approve";
       yesBtn.disabled = state.actionBusy || selCount === 0;
       yesBtn.addEventListener("click", () => runGroupDecision("approve", groupMembers));
-      acts.append(noBtn, yesBtn);
-      embedSlot.replaceChildren(acts);
-    } else if (tooLargeDiff) {
-      syncEmbed(embedSlot, null, false);
-      if (t.url) {
-        const acts = el("div", "read-actions");
-        const open = el("button", "primary", "Open in Intelligence");
-        open.type = "button";
-        open.dataset.action = "open";
-        open.addEventListener("click", () => openLink(t.url));
-        acts.append(open);
-        embedSlot.replaceChildren(acts);
-      } else {
-        embedSlot.replaceChildren();
-      }
-    } else if (needsRead) {
-      syncEmbed(embedSlot, null, false);
-      const acts = el("div", "read-actions");
-      const readBtn = el("button", "primary", "Read");
-      readBtn.type = "button";
-      readBtn.dataset.action = "read";
-      readBtn.addEventListener("click", () => {
-        holdSizeUntilEmbedHeight = true;
-        state.readOpened = true;
-        render();
-      });
-      acts.append(readBtn);
-      embedSlot.replaceChildren(acts);
+      actions("group", "group-actions", noBtn, yesBtn);
     } else {
       syncEmbed(embedSlot, t, true);
-      if ((!embedFor || embedState === "unavailable") && t.url) {
+      if (!embedFor) {
+        actions("open", "read-actions", ...openButton());
+      } else if (embedState === "unavailable") {
+        const said = el("p", "error", embedLinkEnded ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence." : "The buttons did not load.");
+        said.setAttribute("role", "alert");
         const acts = el("div", "read-actions");
-        const open = el("button", "primary", "Open in Intelligence");
-        open.type = "button";
-        open.dataset.action = "open";
-        open.addEventListener("click", () => openLink(t.url));
-        acts.append(open);
-        embedSlot.replaceChildren(acts);
+        if (!embedLinkEnded) {
+          const retry = el("button", "secondary", "Try again");
+          retry.type = "button";
+          retry.dataset.action = "retry-panel";
+          retry.addEventListener("click", () => {
+            embedFor = "";
+            embedState = "idle";
+            embedMismatches = 0;
+            render();
+          });
+          acts.append(retry);
+        }
+        acts.append(...openButton());
+        ownButtons(embedSlot, "failed", said, acts);
       }
     }
-    if (embedState !== "loading")
-      holdSizeUntilEmbedHeight = false;
     detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
     chatSlot.replaceChildren();
     chatFor = "";
@@ -2551,7 +2552,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     const app = document.getElementById("app");
     if (!app)
       return;
-    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable", state.groupExcluded, state.groupOutcomes]);
+    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable", state.groupExcluded, state.groupOutcomes]);
     if (sig === lastRender) {
       if (footEl)
         footEl.textContent = footText();
@@ -2892,7 +2893,9 @@ WHERE t.id = '$ID' LIMIT 1`;
     return p;
   }
   function reportSize() {
-    if (!initialized || holdSizeUntilEmbedHeight)
+    if (!initialized)
+      return;
+    if (compactMode && !state.toolError && !state.readError && !state.details)
       return;
     const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
     if (height === lastHeight)

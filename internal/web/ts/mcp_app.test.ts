@@ -784,7 +784,7 @@ describe("mcp review app", () => {
       return clone.textContent ?? "";
     }
 
-    test("agent token pending shows one sentence, up to 3 facts, wide-scope warning, compact embed, and no full id or Z time outside Details", async () => {
+    test("agent token pending shows one sentence, its facts, wide-scope warning, compact embed, and no full id or Z time outside Details", async () => {
       const embedURL = `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`;
       const row = {
         request: {
@@ -807,7 +807,7 @@ describe("mcp review app", () => {
       expect(vis).toContain("Wide scope");
       expect(vis).not.toContain(AGENT_TOKEN);
       expect(vis).not.toContain("2026-12-22T18:24:16Z");
-      expect(document.querySelectorAll(".card-facts .fact").length <= 3).toBe(true);
+      expect([...document.querySelectorAll(".whole-facts dt")].map((x) => x.textContent)).toEqual(["Scope", "Request ends"]);
       const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
       expect(frame?.src).toContain("compact=1");
       expect(document.querySelector("details.card-details")).not.toBeNull();
@@ -863,7 +863,7 @@ describe("mcp review app", () => {
       expect(visibleTextOutsideDetails()).toContain("Revoked");
     });
 
-    test("plain run proposal with dependency gates Approve behind Read, uses needs.ts words/order, and filters raw asker ids", async () => {
+    test("plain run proposal with dependency shows its prompt and Approve at once, uses needs.ts words/order, and filters raw asker ids", async () => {
       const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
       const row = {
         id: PROPOSAL, operation: "run", summary: "Fix the billing job", input: "Investigate invoice rounding.",
@@ -886,10 +886,7 @@ describe("mcp review app", () => {
       expect(vis).toContain("Edited");
       expect(vis).toContain("devbox");
       expect(vis).not.toContain(PROPOSAL);
-      // Prompt was omitted from closed facts because Starts took the 3rd slot -> must Read first (no embed iframe yet).
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
-      click("read");
-      await settle();
+      expect(document.querySelector('[data-action="read"]')).toBeNull();
       expect(document.querySelector("[data-whole]")?.textContent).toContain("Investigate invoice rounding.");
       expect((document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null)?.src).toContain("compact=1");
     });
@@ -920,7 +917,7 @@ describe("mcp review app", () => {
       expect(visibleTextOutsideDetails()).toContain("Undone");
     });
 
-    test("M1/M3/M4: embed-ready revision mismatch reloads and closes Read; unchanged poll preserves DOM; viewportHeight sets --whole-max-h", async () => {
+    test("M1/M3/M4: embed-ready revision mismatch reloads the request and its panel; unchanged poll preserves DOM; viewportHeight sets --whole-max-h", async () => {
       const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
       let rev = 1;
       let input = "Original prompt text.";
@@ -936,15 +933,13 @@ describe("mcp review app", () => {
       await settle();
       // M7: Scout 2 preserved verbatim
       expect(visibleTextOutsideDetails()).toContain("Scout 2 wants to run Docs");
-      click("read");
-      await settle();
       const wholeBefore = document.querySelector("[data-whole]");
       expect(wholeBefore).not.toBeNull();
       // M3: unchanged poll must NOT replace [data-whole]
       click("refresh");
       await settle();
       expect(document.querySelector("[data-whole]")).toBe(wholeBefore);
-      // M1: embed-ready with mismatched revision closes Read and reloads updated prompt
+      // M1: embed-ready with mismatched revision reads the request again and frames a new panel
       const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
       rev = 2;
       input = "Updated prompt text.";
@@ -953,10 +948,9 @@ describe("mcp review app", () => {
         data: { type: "intelligence:embed-ready", revision: 2 },
       }) as never);
       await settle();
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).not.toBe(frame);
       expect(visibleTextOutsideDetails()).toContain("Edited");
-      click("read");
-      await settle();
       expect(document.querySelector("[data-whole]")?.textContent).toContain("Updated prompt text.");
     });
 
@@ -984,7 +978,7 @@ describe("mcp review app", () => {
       }
     });
 
-    test("M5/M6/M7/M8/M9/M10/M11: schedule tz+overlap+single end date, embed fallback, bot self-update, no UUIDs in Read, too-large diff, decided subject, readError blocks Read/Approve", async () => {
+    test("M5/M6/M7/M8/M9/M10/M11: schedule tz+overlap+single end date, embed fallback, bot self-update, no UUIDs in the whole request, too-large diff, decided subject, readError blocks Approve", async () => {
       // M5: schedule shows timezone, single end date, runs_may_end, and non-default overlap
       let h = start(() => sqlResult({
         id: SCHEDULE, name: "Morning", workflow_name: "Digest", status: "pending_approval",
@@ -998,8 +992,6 @@ describe("mcp review app", () => {
       const sVis = visibleTextOutsideDetails();
       expect(sVis).toContain("Zoë wants to schedule Digest daily at 08:00 (America/Los_Angeles).");
       expect(sVis.match(/until /g)?.length ?? 0).toBe(1);
-      click("read");
-      await settle();
       const whole = document.querySelector("[data-whole]")?.textContent ?? "";
       expect(whole).toContain("Queue behind running");
       expect(whole).toContain("its V2 runs may end it");
@@ -1037,14 +1029,12 @@ describe("mcp review app", () => {
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
       expect(visibleTextOutsideDetails()).toContain("Scout wants to update bot Scout.");
-      click("read");
-      await settle();
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
       expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
       host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
       await env?.cleanup();
 
-      // M8: many-workflows Read box omits full UUIDs
+      // M8: the whole request of many workflows omits full UUIDs
       h = start(() => sqlResult({
         request: {
           id: AGENT_TOKEN, status: "pending", effective_status: "pending", requested_host: "host-1",
@@ -1057,27 +1047,24 @@ describe("mcp review app", () => {
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: AGENT_TOKEN, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}` } } });
       await settle();
-      click("read");
-      await settle();
       const wholeTok = document.querySelector("[data-whole]")?.textContent ?? "";
       expect(wholeTok).toContain("Deploy Alpha");
       expect(wholeTok).not.toContain(WORKFLOW);
       host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
       await env?.cleanup();
 
-      // M11: readError / missing details shows error + Try again + Open in Intelligence, NEVER Read or Approve
+      // M11: readError / missing details shows error + Try again + Open in Intelligence, NEVER Approve
       h = start(() => ({ isError: true, content: [{ type: "text", text: "database unavailable" }] }), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
-      expect(document.querySelector('[data-action="read"]')).toBeNull();
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
       expect(document.querySelector('[data-action="retry"]')?.textContent).toBe("Try again");
       expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
       host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
       await env?.cleanup();
 
-      // M4: deciding while embed is still loading after clicking Read must release holdSizeUntilEmbedHeight
+      // M4: a request decided while its panel is still loading folds, and the card still reports its size
       let st = "pending";
       let decAt: string | null = null;
       h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
@@ -1087,11 +1074,9 @@ describe("mcp review app", () => {
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
-      click("read");
-      await settle();
       expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
       const sizeBefore = h.sent.filter((m) => m.method === "ui/notifications/size-changed").length;
-      // Decided elsewhere before embed-height arrives: clearEmbed releases hold and reports size
+      // Decided elsewhere before the panel came
       st = "rejected";
       decAt = "2026-12-22T18:30:00Z";
       // Trigger refresh via Details->Refresh or visibilitychange
@@ -1099,11 +1084,131 @@ describe("mcp review app", () => {
       await settle();
       expect(document.querySelector(".decided-line")).not.toBeNull();
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
-      // Force height change so reportSize() is proven unblocked (not suppressed by holdSizeUntilEmbedHeight)
+      // Force height change so reportSize() is proven unblocked
       Object.defineProperty(document.documentElement, "getBoundingClientRect", { configurable: true, value: () => ({ height: 50 }) });
       click("toggle-details");
       await settle();
       expect(h.sent.filter((m) => m.method === "ui/notifications/size-changed").length).toBeGreaterThan(sizeBefore);
+    });
+
+    describe("the panel's place", () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
+      const row = { id: PROPOSAL, operation: "run", summary: "Water the beds", input: "Bed by bed", host: "host-1", repo: "/w/garden", asker_name: "Fern", workflow_name: "Garden", effective_status: "pending", revision: 1 };
+      const slot = (): HTMLElement => document.querySelector(".embed-slot") as HTMLElement;
+      const panel = (): HTMLIFrameElement | null => document.querySelector("iframe.embed-frame");
+      async function show(hostInfo = chatHost, context: Record<string, unknown> = {}): Promise<Host> {
+        const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row)), ORIGIN, context, hostInfo);
+        await settle();
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+        await settle();
+        return h;
+      }
+      const says = (data: Record<string, unknown>): void => {
+        env!.window.dispatchEvent(new MessageEvent("message", { origin: ORIGIN, source: panel()!.contentWindow as unknown as Window, data }) as never);
+      };
+
+      test("is kept while the panel loads, and takes no tap as its buttons come", async () => {
+        await show();
+        expect(slot().style.minHeight).toBe("60px");
+        expect(slot().textContent).toBe("Loading the buttons…");
+        expect(panel()!.classList.contains("pending")).toBe(true);
+        says({ type: "intelligence:embed-ready", revision: 1 });
+        expect(panel()!.classList.contains("pending")).toBe(true); // its height is not known yet
+        says({ type: "intelligence:embed-height", height: 60 });
+        expect(panel()!.classList.contains("pending")).toBe(false);
+        expect(slot().textContent).toBe("");
+        expect(slot().classList.contains("settling")).toBe(true);
+        await new Promise((r) => setTimeout(r, 450));
+        expect(slot().classList.contains("settling")).toBe(false);
+        const css = readFileSync(new URL("../mcpapp/review.html", import.meta.url), "utf8");
+        expect(css).toContain(".embed-slot.settling > * { pointer-events: none; }");
+      });
+
+      test("loads its panel only once the card is near the screen, in a bot's chat alone", async () => {
+        const seen: Array<{ near: (e: Array<{ isIntersecting: boolean }>) => void; opts: Record<string, unknown> }> = [];
+        const real = Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver");
+        Object.defineProperty(globalThis, "IntersectionObserver", { configurable: true, writable: true, value: class {
+          constructor(near: (e: Array<{ isIntersecting: boolean }>) => void, opts: Record<string, unknown>) { seen.push({ near, opts }); }
+          observe(): void {}
+          disconnect(): void {}
+        } });
+        try {
+          await show();
+          expect(seen).toHaveLength(1);
+          expect(seen[0]!.opts).toEqual({ rootMargin: "600px", scrollMargin: "600px" });
+          expect(panel()).toBeNull();
+          expect(slot().style.minHeight).toBe("60px");
+          seen[0]!.near([{ isIntersecting: false }]);
+          expect(panel()).toBeNull();
+          seen[0]!.near([{ isIntersecting: true }]);
+          expect(panel()?.src).toContain("compact=1");
+          host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+          await env?.cleanup();
+          await show({ name: "another-app", version: "1" });
+          expect(seen).toHaveLength(1);
+          expect(panel()).not.toBeNull();
+          expect(slot().style.minHeight).toBe("");
+        } finally {
+          host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+          await env?.cleanup(); // it puts back the globals it found, this one among them
+          env = undefined;
+          host = undefined;
+          if (real) Object.defineProperty(globalThis, "IntersectionObserver", real);
+          else delete (globalThis as Record<string, unknown>).IntersectionObserver;
+        }
+      });
+
+      test("says when the panel did not load, tries again, and does not offer to when its link ended", async () => {
+        await show();
+        says({ type: "intelligence:embed-unavailable", reason: "gone" });
+        expect(panel()).toBeNull();
+        expect(slot().querySelector("[role=alert]")?.textContent).toBe("The buttons did not load.");
+        expect(slot().querySelector('[data-action="open"]')).not.toBeNull();
+        click("retry-panel");
+        expect(slot().textContent).toBe("Loading the buttons…");
+        says({ type: "intelligence:embed-ready", revision: 1 });
+        says({ type: "intelligence:embed-height", height: 60 });
+        expect(panel()!.classList.contains("pending")).toBe(false);
+        says({ type: "intelligence:embed-unavailable", reason: "link-expired" });
+        expect(slot().textContent).toContain("The link for these buttons has ended.");
+        expect(slot().querySelector('[data-action="retry-panel"]')).toBeNull();
+        expect(slot().querySelector('[data-action="open"]')).not.toBeNull();
+      });
+
+      test("a panel that keeps showing another version is given up, not loaded for ever", async () => {
+        await show();
+        for (let i = 0; i < 4; i++) {
+          expect(panel()).not.toBeNull();
+          says({ type: "intelligence:embed-ready", revision: 2 });
+          await settle();
+        }
+        expect(panel()).toBeNull();
+        expect(slot().textContent).toContain("The buttons did not load.");
+      });
+
+      test("the phone's keyboard does not shrink the text above it", async () => {
+        const h = await show(chatHost, { viewportHeight: 915 });
+        const high = (): string => document.documentElement.style.getPropertyValue("--whole-max-h");
+        expect(high()).toBe("366px");
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { viewportHeight: 520 } });
+        expect(high()).toBe("366px");
+        Object.defineProperty(env!.window, "innerWidth", { configurable: true, value: 915 }); // turned on its side
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { viewportHeight: 520 } });
+        expect(high()).toBe("208px");
+      });
+
+      test("a text longer than its box says there is more, until its end", async () => {
+        await show();
+        const box = document.querySelector("[data-whole-text]") as HTMLElement;
+        const cue = box.nextElementSibling as HTMLElement;
+        expect(cue.hidden).toBe(true);
+        Object.defineProperties(box, { scrollHeight: { configurable: true, value: 900 }, clientHeight: { configurable: true, value: 300 } });
+        box.dispatchEvent(new Event("scroll"));
+        expect([cue.hidden, cue.textContent, box.classList.contains("more")]).toEqual([false, "Scroll for the rest", true]);
+        box.scrollTop = 600;
+        box.dispatchEvent(new Event("scroll"));
+        expect([cue.hidden, cue.textContent, box.classList.contains("more")]).toEqual([false, "End of the text", false]);
+      });
     });
 
     test("transient refreshStatus failures keep the approval card and warn only after three failures in a row", async () => {
@@ -1380,9 +1485,6 @@ describe("mcp review app", () => {
         return { result: { results: [{ id: PROPOSAL, status: "approved" }, { id: MAPLE, status: "conflict", message: "proposal is stale; bot changed" }] } };
       });
       expect(card()).toContain("Bot prompt rollout wants to change 3 bots.");
-      expect(document.querySelector('[data-action="group-approve"]')).toBeNull();
-      click("read");
-      await settle();
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
       document.querySelectorAll<HTMLInputElement>(".group-bot-row input")[2]!.click();
       await settle();
@@ -1399,19 +1501,11 @@ describe("mcp review app", () => {
       expect(statuses()[0]).toBe("Fern: Undone");
     });
 
-    test("the closed card never cuts a setting's old and new value", async () => {
+    test("every setting's old and new value is on the card at once", async () => {
       const turns = { key: "maxTurns", label: "Turns at once", effect: "", old: "1 (default)", new: "3", ownerOnly: false };
       await show(() => request({ bot_effects: [legacy, turns] }));
-      const values = [...document.querySelectorAll(".card-facts .fact")].map((f) => [f.querySelector(".fact-label")?.textContent, f.querySelector(".fact-value")]) as Array<[string, HTMLElement]>;
-      expect(values.map(([label, v]) => [label, v.textContent, v.classList.contains("whole"), v.querySelector(".fact-change")?.textContent])).toEqual([
-        ["Why", "Owner asked", false, undefined],
-        ["Legacy prompt", "Uses the new instructions. true → false", true, "true → false"],
-        ["Turns at once", "1 (default) → 3", true, "1 (default) → 3"],
-      ]);
-      // what is not cut has no line limit in the style sheet, which the two-line one would otherwise put back
-      const css = readFileSync(new URL("../mcpapp/review.html", import.meta.url), "utf8");
-      expect(css.indexOf(".fact-value.whole { display: block; overflow: visible; }")).toBeGreaterThan(css.indexOf(".fact-value { "));
-      expect(document.querySelector('[data-action="group-approve"]')).toBeNull(); // still read first
+      expect([...document.querySelectorAll(".bot-effect-item")].map((x) => x.textContent)).toEqual(["Uses the new instructions.Legacy prompt: true → false", "Turns at once: 1 (default) → 3"]);
+      expect(document.querySelector('[data-action="group-approve"]')?.textContent).toBe("Approve (3)");
     });
 
     test("when every bot fails, the card can be read and decided again as it is now", async () => {
@@ -1423,16 +1517,11 @@ describe("mcp review app", () => {
         revisions.push(params.revisions);
         return { result: { results: [PROPOSAL, MAPLE].map((id) => ({ id, status: "error", message: "database unavailable" })) } };
       });
-      click("read");
-      await settle();
       click("group-approve");
       await settle();
       expect(statuses()).toEqual(["Fern: Failed: database unavailable", "Maple: Failed: database unavailable"]);
       revision = 2;
       click("group-again");
-      await settle();
-      expect(document.querySelector('[data-action="group-approve"]')).toBeNull(); // read first, again
-      click("read");
       await settle();
       click("group-approve");
       await settle();
@@ -1441,8 +1530,6 @@ describe("mcp review app", () => {
 
     test("a decision that never arrived leaves the buttons and says why", async () => {
       await show(() => request(), chatHost, (method) => (method === "intelligence/decide-proposal-group" ? { error: { code: -32000, message: "network down" } } : undefined));
-      click("read");
-      await settle();
       click("group-reject");
       await settle();
       expect(card()).toContain("network down");
@@ -1454,9 +1541,6 @@ describe("mcp review app", () => {
         reason: "Request B", summary: "Water Fern less",
         group_members: [member(PROPOSAL, "Fern", { reason: "Request B", summary: "Water Fern less" }), member(MAPLE, "Maple", { reason: "Request A", summary: "Water Maple less" }), member(CLOVER, "Clover", { reason: "", summary: "Water Maple less" })],
       }));
-      expect(card()).toContain("Fern: Request B · Maple: Request A · Clover: no reason given");
-      click("read");
-      await settle();
       const lists = [...document.querySelectorAll("[data-whole] .per-bot")].map((ul) => [...ul.querySelectorAll("li")].map((li) => li.textContent));
       expect(lists).toEqual([
         ["Fern: Request B", "Maple: Request A", "Clover: no reason given"],
@@ -1466,13 +1550,11 @@ describe("mcp review app", () => {
       await env?.cleanup();
 
       await show(() => request());
-      click("read");
-      await settle();
       expect(document.querySelector("[data-whole] .per-bot")).toBeNull();
       expect(document.querySelector("[data-whole]")?.textContent?.split("Owner asked").length).toBe(2);
     });
 
-    test("a file's change is a line diff once read, and one too large to show offers no Approve", async () => {
+    test("a file's change is a line diff, and one too large to show offers no Approve", async () => {
       const lines = (n: number, change: (i: number) => string): string => Array.from({ length: n }, (_, i) => change(i)).join("\n");
       const file = (before: string, after: string) => ({ key: "file:SKILL.md", label: 'File "SKILL.md"', effect: "Changes a file in the bot's own workspace.", old: before, new: after, ownerOnly: false });
       const small = file(lines(60, (i) => `Line ${i}: morning`), lines(60, (i) => (i === 41 ? "Line 41: night" : `Line ${i}: morning`)));
@@ -1480,9 +1562,6 @@ describe("mcp review app", () => {
 
       await show(() => request({ bot_effects: [small] }));
       expect(card()).toContain("1 line added, 1 line removed");
-      expect(card()).not.toContain("Line 41");
-      click("read");
-      await settle();
       expect(document.querySelector("[data-effect-diff]")?.textContent).toBe("  …\n  Line 39: morning\n  Line 40: morning\n- Line 41: morning\n+ Line 41: night\n  Line 42: morning\n  Line 43: morning\n  …");
       expect(document.querySelector('[data-action="group-approve"]')).not.toBeNull();
 
@@ -1490,8 +1569,6 @@ describe("mcp review app", () => {
         host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
         await env?.cleanup();
         await show(() => request({ bot_effects: [legacy, huge], group_members }));
-        click("read");
-        await settle();
         expect(card()).toContain("too large to show here");
         expect(document.querySelector('[data-action="group-approve"]')).toBeNull();
         expect(document.querySelector("iframe.embed-frame")).toBeNull();

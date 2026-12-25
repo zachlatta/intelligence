@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -712,16 +713,16 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		}
 	}
 
-	// Give the plain schedule the same name as its workflow so it has 3 short facts (Computer, Limit, Input) and shows Approve at once.
+	// Give the plain schedule the same name as its workflow so the card has only its few facts (Computer, Limit, Input).
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_schedules SET name = 'Factory Task' WHERE id = $1`, schedID); err != nil {
 		t.Fatal(err)
 	}
-	// Seed read-gate-bot with all 5 required Read-gate test cases at 412x915:
+	// Seed whole-request-bot with the 5 requests with more than a few facts, shown whole at 412x915:
 	// 1) long prompt, 2) prompt with dependency, 3) bot change whose summary omits a change,
 	// 4) permission with many workflows, 5) long sign-off question.
-	rgRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"read-gate-bot","name":"Read Gate Bot","role":"Initial bot role.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	rgRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"whole-request-bot","name":"Whole Request Bot","role":"Initial bot role.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
 	if rgRec.Code != http.StatusCreated {
-		t.Fatalf("create read-gate-bot = %d %s", rgRec.Code, rgRec.Body)
+		t.Fatalf("create whole-request-bot = %d %s", rgRec.Code, rgRec.Body)
 	}
 	var rgBot bot.Bot
 	decodeBotBody(t, rgRec.Body.Bytes(), &rgBot)
@@ -748,7 +749,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	_ = json.Unmarshal(depPropRec.Body.Bytes(), &depPropResp)
 
 	botUpdRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
-		`{"operation":"bot_update","botSlug":"read-gate-bot","summary":"Update bot description","bot":{"name":"Read Gate Bot","role":"UNMENTIONED_ROLE_CHANGE","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}}`, hostJSON(hostKey))
+		`{"operation":"bot_update","botSlug":"whole-request-bot","summary":"Update bot description","bot":{"name":"Whole Request Bot","role":"UNMENTIONED_ROLE_CHANGE","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}}`, hostJSON(hostKey))
 	if botUpdRec.Code != http.StatusCreated {
 		t.Fatalf("create bot_update proposal = %d %s", botUpdRec.Code, botUpdRec.Body)
 	}
@@ -1143,5 +1144,311 @@ func TestBotMCPPDWProxyRequiresNamedPDWAccount(t *testing.T) {
 	}
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("PDW MCP server called %d times, want 0", n)
+	}
+}
+
+// waitingCard is one request seeded in a bot's chat for TestBotChatWaitingCardsBrowser: which kind,
+// with little to read or more than fits its box, and what the browser is to do with it.
+type waitingCard struct {
+	Kind   string   `json:"kind"` // run, dependent_run, workflow_change, bot_change, token, schedule or signoff
+	Size   string   `json:"size"` // short or long
+	ID     string   `json:"id"`
+	Decide string   `json:"decide"` // approve or reject
+	Says   []string `json:"says"`   // words the card shows before any tap
+	Risk   string   `json:"risk"`   // a warning it shows, "" for none
+}
+
+// waitingCardSeeder files requests as agents do and shows them in bots' chats. Every name in it is invented.
+type waitingCardSeeder struct {
+	h                http.Handler
+	d                dbtest.DB
+	accountID        int64
+	baseURL, hostKey string
+	n                int
+}
+
+func (s *waitingCardSeeder) post(t *testing.T, h http.Handler, path string, body any, headers map[string]string) string {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := call(t, h, http.MethodPost, path, string(raw), headers)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST %s = %d %s", path, rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.ID == "" {
+		t.Fatalf("POST %s: no id: %v %s", path, err, rec.Body)
+	}
+	return out.ID
+}
+
+func (s *waitingCardSeeder) propose(t *testing.T, body map[string]any) string {
+	t.Helper()
+	return s.post(t, anon(s.h), "/api/workflow-proposals", body, hostJSON(s.hostKey))
+}
+
+func (s *waitingCardSeeder) bot(t *testing.T, slug, role string) bot.Bot {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"slug": slug, "name": slug, "role": role, "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"})
+	rec := call(t, s.h, http.MethodPost, "/api/bots", string(raw), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot %s = %d %s", slug, rec.Code, rec.Body)
+	}
+	var b bot.Bot
+	decodeBotBody(t, rec.Body.Bytes(), &b)
+	return b
+}
+
+func (s *waitingCardSeeder) state(name, instructions string) map[string]any {
+	return map[string]any{"name": name, "description": "Waters the example garden", "definition": map[string]any{
+		"trigger": "task", "host": "host-1", "project": map[string]any{"mode": "fixed", "directory": "/w/garden"},
+		"orchestrator": map[string]any{"provider": "claude", "model": "claude-opus-5-5", "instructions": instructions},
+		"steps":        []any{map[string]any{"id": "signoff", "title": "Human sign-off", "kind": "signoff", "instructions": "Review and sign off."}},
+	}}
+}
+
+func (s *waitingCardSeeder) workflow(t *testing.T, name string) string {
+	t.Helper()
+	return s.post(t, s.h, "/api/workflows", s.state(name, "Water the beds."), sameOriginFetch)
+}
+
+func (s *waitingCardSeeder) scanID(t *testing.T, sql string, args ...any) string {
+	t.Helper()
+	var id string
+	if err := s.d.Owner.QueryRow(t.Context(), sql, args...).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// longText is more than any card's box holds, with last at its end.
+func longText(last string) string {
+	var b strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&b, "Bed %d: check the soil, then water it if the top is dry.\n", i+1)
+	}
+	return b.String() + last
+}
+
+// card files one request of kind and returns it, not yet in any chat.
+func (s *waitingCardSeeder) card(t *testing.T, kind, size, decide string) waitingCard {
+	t.Helper()
+	s.n++
+	tag := fmt.Sprintf("%s %s %d", strings.ReplaceAll(kind, "_", " "), size, s.n)
+	c := waitingCard{Kind: kind, Size: size, Decide: decide}
+	last := fmt.Sprintf("LAST-LINE-%d", s.n)
+	text := "Water bed " + last
+	if size == "long" {
+		text = longText(last)
+	}
+	c.Says = []string{last}
+	switch kind {
+	case "run", "dependent_run":
+		wf := s.workflow(t, "Garden "+tag)
+		body := map[string]any{"operation": "run", "workflowId": wf, "summary": "Water " + tag, "input": text, "host": "host-1"}
+		c.Says = append(c.Says, "Water "+tag, "/w/garden", "host-1")
+		if kind == "dependent_run" {
+			body["dependsOn"] = []string{s.propose(t, map[string]any{"operation": "run", "workflowId": wf, "summary": "First " + tag, "input": "Dig", "host": "host-1"})}
+			c.Says = append(c.Says, "after another run or request")
+		}
+		c.ID = s.propose(t, body)
+	case "workflow_change":
+		wf := s.workflow(t, "Garden "+tag)
+		c.ID = s.propose(t, map[string]any{"operation": "update", "workflowId": wf, "baseVersion": 1, "summary": "Change " + tag, "reason": "Asked for " + tag, "workflow": s.state("Garden "+tag, text)})
+		c.Says = append(c.Says, "Change "+tag, "Asked for "+tag)
+	case "bot_change":
+		slug := fmt.Sprintf("gardener-%d", s.n)
+		s.bot(t, slug, "Waters the beds.")
+		c.ID = s.propose(t, map[string]any{"operation": "bot_update", "botSlug": slug, "summary": "Change " + tag, "reason": "Asked for " + tag,
+			"bot": map[string]any{"name": slug, "role": "Waters the beds.\n" + text, "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})
+		c.Says = append(c.Says, "Change "+tag, "Asked for "+tag)
+	case "token":
+		names := []string{"Seeds " + last}
+		scope, scopeValue, actions := "all", "", []string{"approve"}
+		var ids []string
+		c.Says = []string{"Approve " + tag, "Every run in your account"}
+		c.Risk = "Wide scope"
+		if size == "long" {
+			names = []string{"Seeds " + tag, "Hedges " + tag, "Pond " + tag, "Compost " + tag, "Paths " + tag, "Greenhouse " + tag, "Tools " + tag, "Orchard " + last}
+			scope, actions, c.Risk = "workflows", []string{"approve", "deny", "input", "launch"}, ""
+			for _, n := range names {
+				ids = append(ids, s.workflow(t, n))
+			}
+			c.Says = append([]string{"Approve " + tag}, names...)
+		}
+		c.ID = s.scanID(t, `INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
+				requested_workflow_ids, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
+			VALUES ($1, 'host-1', 'ag-1', $2, $3, $4, coalesce($5::text[]::uuid[], '{}'), $6, 3600, $7, now() + interval '1 hour', now()) RETURNING id::text`,
+			s.accountID, "Approve "+tag, scope, scopeValue, ids, actions, "claim-"+tag)
+	case "schedule":
+		wf := s.workflow(t, "Garden "+tag)
+		c.ID = s.scanID(t, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, cron, timezone, status, created_by, updated_by, source, created_at, updated_at)
+			VALUES ($1, $2::uuid, $3, $4, '0 8 * * *', 'UTC', 'pending_approval', 'host:host-1', 'host:host-1', 'host', now(), now()) RETURNING id::text`, s.accountID, wf, "Garden "+tag, text)
+		c.Says = append(c.Says, "daily at 08:00 (UTC)", "No end date")
+	case "signoff":
+		wf := s.workflow(t, "Garden "+tag)
+		c.ID = s.scanID(t, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at)
+			VALUES ($1, $2::uuid, 1, 'host-1', $3, $4, 'Water', 0, 'waiting', now(), now()) RETURNING id::text`, s.accountID, wf, fmt.Sprintf("ag-garden-%d", s.n), "Release "+tag)
+		if _, err := s.d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at) VALUES ($1, $2::uuid, 'ask', 0, $3, now())`, s.accountID, c.ID, text); err != nil {
+			t.Fatal(err)
+		}
+		c.Says = append(c.Says, "Release "+tag, "Human sign-off")
+	default:
+		t.Fatalf("no such kind %q", kind)
+	}
+	return c
+}
+
+// show puts cards in b's chat, one message each, the last the newest.
+func (s *waitingCardSeeder) show(t *testing.T, b bot.Bot, cards []waitingCard) {
+	t.Helper()
+	for i, c := range cards {
+		tool, field, path := "show_proposal", "approvalURL", "/workflow-proposals/"
+		switch c.Kind {
+		case "token":
+			tool, field, path = "show_agent_token", "agentTokenURL", "/agent-tokens#token-"
+		case "schedule":
+			tool, field, path = "show_schedule", "scheduleURL", "/schedules/"
+		case "signoff":
+			tool, field, path = "show_signoff", "signoffURL", "/workflow-runs/"
+		}
+		result, _ := json.Marshal(map[string]string{"id": c.ID, field: s.baseURL + path + c.ID})
+		if _, err := s.d.Owner.Exec(t.Context(), `WITH m AS (
+				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
+			)
+			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', $6, $7::jsonb FROM m`,
+			s.accountID, b.ID, b.DefaultThreadID, "This waits on you: "+strings.ReplaceAll(c.Kind, "_", " ")+".", len(cards)-i, tool, string(result)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// decided is what the database says became of a card's request.
+func (s *waitingCardSeeder) decided(t *testing.T, c waitingCard) string {
+	t.Helper()
+	switch c.Kind {
+	case "token":
+		return s.scanID(t, `SELECT status FROM agent_approval_tokens WHERE id = $1`, c.ID)
+	case "schedule":
+		return s.scanID(t, `SELECT status FROM workflow_schedules WHERE id = $1`, c.ID)
+	case "signoff":
+		return s.scanID(t, `SELECT string_agg(kind, ',' ORDER BY id) FROM workflow_run_events WHERE run_id = $1::uuid`, c.ID)
+	}
+	return s.scanID(t, `SELECT effective_status FROM workflow_proposal_status WHERE id = $1`, c.ID)
+}
+
+var waitingCardKinds = []string{"run", "dependent_run", "workflow_change", "bot_change", "token", "schedule", "signoff"}
+
+// waitingCardServer is a server a browser can open, with host-1 enrolled and reporting.
+func waitingCardServer(t *testing.T) *waitingCardSeeder {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+	})
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	hostKey := keyOf(t, h, "host-1")
+	report := wfReport()
+	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	return &waitingCardSeeder{h: h, d: d, accountID: h.(*testServer).acct.ID, baseURL: baseURL, hostKey: hostKey}
+}
+
+// TestBotChatWaitingCardsBrowser approves and rejects every kind of approval card in a bot's chat,
+// short and long, on a phone and on a desktop, with one tap and none before it, and reads each
+// decision from the database (testdata/bot_chat_waiting_cards_browser.py says what else it checks).
+func TestBotChatWaitingCardsBrowser(t *testing.T) {
+	t.Parallel()
+	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
+	if skipped, reason, err := runner.check(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
+	}
+	s := waitingCardServer(t)
+	type chat struct {
+		Slug  string        `json:"slug"`
+		View  string        `json:"view,omitempty"`
+		Cards []waitingCard `json:"cards"`
+	}
+	var chats []chat
+	for _, view := range []string{"phone", "desktop"} {
+		for _, decide := range []string{"approve", "reject"} {
+			c := chat{Slug: view + "-" + decide, View: view}
+			for _, kind := range waitingCardKinds {
+				for _, size := range []string{"short", "long"} {
+					c.Cards = append(c.Cards, s.card(t, kind, size, decide))
+				}
+			}
+			s.show(t, s.bot(t, c.Slug, "Shows cards."), c.Cards)
+			chats = append(chats, c)
+		}
+	}
+	broken := chat{Slug: "broken-panel", Cards: []waitingCard{s.card(t, "run", "short", "approve")}}
+	s.show(t, s.bot(t, broken.Slug, "Shows a card."), broken.Cards)
+
+	// Too many lines change for the card to show them.
+	s.bot(t, "large-garden", strings.Repeat("a\n", 900)+"end")
+	tooLarge := waitingCard{Kind: "bot_change", ID: s.propose(t, map[string]any{"operation": "bot_update", "botSlug": "large-garden", "summary": "Change everything",
+		"bot": map[string]any{"name": "large-garden", "role": strings.Repeat("b\n", 900) + "end", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})}
+	s.show(t, s.bot(t, "large-request", "Shows a card."), []waitingCard{tooLarge})
+
+	var many []waitingCard
+	for len(many) < 24 {
+		many = append(many, s.card(t, []string{"run", "workflow_change", "schedule"}[len(many)%3], "short", ""))
+	}
+	s.show(t, s.bot(t, "long-chat", "Shows many cards."), many)
+
+	plan, err := json.Marshal(map[string]any{"chats": chats, "broken": broken, "large": "large-request", "long": "long-chat", "longCount": len(many)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planFile := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planFile, plan, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bot_chat_waiting_cards_browser.py"), s.baseURL, "someone", testPassword, planFile)
+	if skipped {
+		t.Skip(out)
+	}
+	if err != nil {
+		t.Error(err) // with what the driver printed; what the database says still helps
+	} else {
+		t.Log(strings.TrimSpace(out))
+	}
+
+	// Not now on a schedule or a sign-off only puts the card off: the request still waits.
+	want := map[string]map[string]string{
+		"approve": {"token": "approved", "schedule": "active", "signoff": "ask,reply,signoff_approved", "": "applied"},
+		"reject":  {"token": "denied", "schedule": "pending_approval", "signoff": "ask", "": "rejected"},
+	}
+	for _, c := range append(chats, broken) {
+		for _, card := range c.Cards {
+			w, ok := want[card.Decide][card.Kind]
+			if !ok {
+				w = want[card.Decide][""]
+			}
+			if got := s.decided(t, card); got != w {
+				t.Errorf("%s: %s %s: the database says %q, want %q", c.Slug, card.Kind, card.Size, got, w)
+			}
+		}
+	}
+	for _, card := range append(many, tooLarge) {
+		if got := s.decided(t, card); got != "pending" && got != "pending_approval" {
+			t.Errorf("a card nobody decided: %s is %q", card.Kind, got)
+		}
 	}
 }
