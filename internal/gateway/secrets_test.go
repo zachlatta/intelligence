@@ -795,5 +795,4 @@ func TestSecretRoutesSayWhatWasNotSent(t *testing.T) {
 	if got, notSent := call(toks[0]); got < 400 || !notSent {
 		t.Errorf("no secret: %d, not sent %v", got, notSent)
 	}
-	h.upstream.Close()
 }

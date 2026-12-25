@@ -32,7 +32,7 @@ const maxBotRetryBody = 32 << 20
 var ErrNoBotTurn = errors.New("no active bot turn")
 
 // NotSentHeader is on a gateway's refusal of a secret route (/pdw/, ...) made before anything was
-// sent upstream.
+// sent upstream: the caller may do it another way without doing it twice.
 const NotSentHeader = "X-Intelligence-Not-Sent"
 
 var botPathRe = regexp.MustCompile(`^/bot/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/.*)$`)
