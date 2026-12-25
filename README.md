@@ -431,7 +431,8 @@ The hierarchy is hosts > workspaces > agents:
   `ssh_cert`, with its delivery, upstream reference, a gateway token's hash, providers, routes and
   budget, expiry, and `revoked_at` with `revoke_result` (`ok`, `already_expired`, `exposed` for a
   secret that cannot be recalled, or `failed:<why>`); a `gateway` row with no run credential is a
-  host-scoped token or, when `bot_turn_id` is set, a Paseo bot turn's gateway token), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
+  host-scoped token or, when `bot_turn_id` is set, a Paseo bot turn's gateway token, and a
+  `pdw_token` row with none is a Paseo bot turn's PDW child, named by `bot_turn_id`), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
   revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
   delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
   through the gateway: run, bot (`bot_id`, `bot_turn_id`, `routine_id` when a bot turn made it on
