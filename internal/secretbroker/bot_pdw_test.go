@@ -265,3 +265,39 @@ func TestBotTurnPDWApprovalTokenRequests(t *testing.T) {
 		t.Error("a workflow run may ask for approval tokens")
 	}
 }
+
+// A child recorded just as its turn ended is retired by the next sweep, not kept until it expires.
+func TestSweepRetiresAPDWChildRecordedAfterItsTurnEnded(t *testing.T) {
+	t.Parallel()
+	f := setupBotTurn(t)
+	turn, gw := f.paseoTurn(t, "alpha-bot", "agent-a")
+	tok, err := f.b.PDWToken(ctx, toolCall(gw, "sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`,
+		`UPDATE derived_credentials SET revoked_at = NULL WHERE bot_turn_id = $1 AND kind = 'pdw_token'`,
+	} {
+		if _, err := f.d.Owner.Exec(ctx, q, turn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := f.b.Sweep(ctx); err != nil || n != 1 || !f.pdw.revoked(tok.TokenID) {
+		t.Fatalf("swept %d, revoked %v, %v", n, f.pdw.revoked(tok.TokenID), err)
+	}
+}
+
+// A broker released before the server has migrated may not write bot_turn_id yet: workflow runs
+// still get their PDW children.
+func TestRunPDWBeforeTheBotTurnGrant(t *testing.T) {
+	t.Parallel()
+	f := setupPDW(t, "")
+	if _, err := f.d.Owner.Exec(ctx, `REVOKE INSERT (bot_turn_id) ON derived_credentials FROM intelligence_secret_broker`); err != nil {
+		t.Fatal(err)
+	}
+	_, _, gw := f.gateway(t, 0, "pdw")
+	if _, err := f.b.PDWToken(ctx, sqlCall(gw)); err != nil {
+		t.Fatal(err)
+	}
+}
