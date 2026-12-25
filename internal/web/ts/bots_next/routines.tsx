@@ -6,7 +6,7 @@ import { fetchJSON } from "../api/client";
 import type { BotGateTest, BotGateTestRequest, BotRosterRow, BotRoutine, BotRoutineSpec, BotRunResponse } from "../api/types.gen";
 import { localInputValue, routineSpec } from "../bots/logic";
 import { browserTz, Field, FIELDS } from "./forms";
-import { cx, Time, useEngine } from "./ui";
+import { cx, LocalText, Time, useEngine } from "./ui";
 import { cadenceText, everyText, firingLabel, firingsQuery, refresh, ROUTINE_HOSTS_QUERY, routineRow, routinesQuery, useQuery, type RoutineRow } from "./workspace_data";
 
 export function RoutinesTab({ bot }: { bot: BotRosterRow }): ReactNode {
@@ -44,9 +44,9 @@ function RoutineCard({ base, routine: r, onEdit }: { base: string; routine: Rout
     <article data-routine={r.id} className="rounded-xl border border-solid border-line p-3.5">
       <h3 className="flex flex-wrap items-center gap-1.5 text-[14.5px] font-semibold">{r.name} <span className={cx("badge", color)}>{label}</span><span className="badge">{r.modelClass} model</span>{r.isolated && <span className="badge">isolated</span>}{r.postsToMain && <span className="badge">posts to the main chat</span>}{r.host && <span className="badge">on {r.host}</span>}</h3>
       <p className="meta mt-1">
-        {cadenceText(r)}{r.runAt && <> at <Time at={r.runAt} /></>}{r.tooLateAfter && <> · too late after <Time at={r.tooLateAfter} /></>}{r.cron && ` (${r.tz})`}{r.nextAt && <> · next <Time at={r.nextAt} /></>} · {r.fired} fired, {r.skipped} skipped{r.statusReason && ` · ${r.statusReason}`}
+        {cadenceText(r)}{r.runAt && <> at <Time at={r.runAt} /></>}{r.tooLateAfter && <> · too late after <Time at={r.tooLateAfter} /></>}{r.cron && ` (${r.tz})`}{r.nextAt && <> · next <Time at={r.nextAt} /></>} · {r.fired} fired, {r.skipped} skipped{r.statusReason && <> · <LocalText text={r.statusReason} /></>}
       </p>
-      {r.hostOff && <p className="mt-1 text-[13px] text-orange wrap-anywhere" role="status" data-host-off>It does not run now: {r.hostOff}. It runs once that computer is back, and does not move to another.</p>}
+      {r.hostOff && <p className="mt-1 text-[13px] text-orange wrap-anywhere" role="status" data-host-off>It does not run now: <LocalText text={r.hostOff} />. It runs once that computer is back, and does not move to another.</p>}
       {r.gate && <p className="meta mt-1 wrap-anywhere">Gate (runs first, no model): <code>{r.gate}</code></p>}
       <p className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-subtle p-2.5 text-[13px] wrap-anywhere">{r.instructions}</p>
       <div className="mt-3 flex flex-wrap gap-2">
@@ -79,7 +79,7 @@ function Firings({ routineId }: { routineId: string }): ReactNode {
         const [label, color] = firingLabel(status ?? "", turn ?? "");
         return (
           <li key={id} className="wrap-anywhere"><span className={cx("badge", color)}>{label}</span> <Time at={at ?? ""} />
-            <span className="meta">{kind === "manual" && ` · run now by ${by}`}{gate && ` · ${gate}`}{reason && ` · ${reason}`}</span></li>
+            <span className="meta">{kind === "manual" && ` · run now by ${by}`}{gate && ` · ${gate}`}{reason && <> · <LocalText text={reason} /></>}</span></li>
         );
       })}
     </ul>

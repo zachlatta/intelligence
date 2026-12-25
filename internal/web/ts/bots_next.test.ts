@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
@@ -14,6 +16,7 @@ import { BASE, parseRoute, routeURL, Router } from "./bots_next/router.ts";
 import { groups, preview } from "./bots_next/roster.tsx";
 import { INACTIVE_MS, Scroller } from "./bots_next/scroll.ts";
 import { Tab, type Locks } from "./bots_next/tabs.ts";
+import { LocalText } from "./bots_next/ui.tsx";
 import { followViewport, touchOnly } from "./bots_next/viewport.ts";
 import { cadenceText, everyText, firingLabel, groupFiles, routineRow } from "./bots_next/workspace_data.ts";
 
@@ -605,6 +608,16 @@ test("the roster's rows and groups", () => {
   const g = groups([row({}), row({ name: "Helper", status: "paused" }), row({ name: "Gone", archived: true, status: "archived" })], "");
   expect([g.active.length, g.paused[0]?.name, g.archived[0]?.name]).toEqual([1, "Helper", "Gone"]);
   expect(groups([row({}), row({ name: "Scout", slug: "scout", role: "Watches feeds" })], "feeds scout").active.map((b) => b.name)).toEqual(["Scout"]);
+});
+
+test("an instant in the server's words shows in the reader's zone", () => {
+  const html = (text: string): string => renderToStaticMarkup(createElement(LocalText, { text }));
+  const at = "2026-12-25T01:02:03Z";
+  const local = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(at));
+  const shown = html(`attic-box is not connected (last seen ${at})`);
+  expect(shown.startsWith(`attic-box is not connected (last seen <time dateTime="${at}"`)).toBe(true);
+  expect(shown.endsWith(`>${local}</time>)`)).toBe(true);
+  expect(html("last seen never")).toBe("last seen never");
 });
 
 test("the workspace's words for a file's origin, a firing and a cadence", () => {

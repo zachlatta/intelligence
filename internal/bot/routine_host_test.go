@@ -419,7 +419,7 @@ func TestARoutineWhoseHostIsOffSaysSo(t *testing.T) {
 				t.Fatalf("%d alerts of the bot's own outage, want 1", n)
 			}
 			r := f.repeats("Boiler", "2h", attic, gate)
-			seen := f.clock.Now().UTC().Format("2006-01-02 15:04 UTC")
+			seen := f.clock.Now().UTC().Format(time.RFC3339) // which the page shows in the reader's zone
 			f.die(attic)
 			f.clock.Add(2 * time.Hour)
 			f.pass()

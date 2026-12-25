@@ -89,6 +89,13 @@ export function Time({ at, inbox = false, className }: { at: string; inbox?: boo
   );
 }
 
+const INSTANT = /(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))/;
+
+/** LocalText is the server's words, with each RFC 3339 instant in them as a Time (localText in localtime.go). */
+export function LocalText({ text }: { text: string }): ReactNode {
+  return text.split(INSTANT).map((part, i) => (i % 2 ? <Time key={i} at={part} /> : part));
+}
+
 /** Link goes to a route without loading a page; a click meant for a new tab still opens one. */
 export function Link(props: { to: Partial<Route>; children: ReactNode; className?: string; current?: boolean; label?: string; onGo?: () => void }): ReactNode {
   const engine = useEngine();
