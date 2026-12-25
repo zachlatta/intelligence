@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
@@ -757,4 +758,42 @@ func TestBrokerSecretsOverTheSocket(t *testing.T) {
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("broker saw %q", got)
 	}
+}
+
+// A refusal the gateway made before it sent anything says so, so the caller may go another way; an
+// answer of PDW's never does, even one that carries the header.
+func TestSecretRoutesSayWhatWasNotSent(t *testing.T) {
+	t.Parallel()
+	status := http.StatusOK
+	h, toks := newSecretHarness(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(gatewayrelay.NotSentHeader, "1")
+		w.WriteHeader(status)
+	}, [][]string{{"pdw"}, {"git"}})
+	call := func(tok string) (int, bool) {
+		t.Helper()
+		res, _ := h.do(t, "POST", "", "/pdw/api/tools/propose_mutation", tok, strings.NewReader("{}"))
+		return res.StatusCode, res.Header.Get(gatewayrelay.NotSentHeader) != ""
+	}
+	for _, c := range []struct {
+		name, tok string
+		upstream  int
+		want      int
+		notSent   bool
+	}{
+		{"answered", toks[0], 200, 200, false},
+		{"refused by PDW", toks[0], 403, 403, false},
+		{"PDW failed", toks[0], 503, 503, false},
+		{"no pdw route", toks[1], 200, 403, true},
+		{"an unknown token", newGatewayToken(t), 200, 401, true},
+	} {
+		status = c.upstream
+		if got, notSent := call(c.tok); got != c.want || notSent != c.notSent {
+			t.Errorf("%s: %d, not sent %v", c.name, got, notSent)
+		}
+	}
+	h.source.values = map[string]Secret{}
+	if got, notSent := call(toks[0]); got < 400 || !notSent {
+		t.Errorf("no secret: %d, not sent %v", got, notSent)
+	}
+	h.upstream.Close()
 }

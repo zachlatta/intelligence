@@ -934,11 +934,15 @@ func TestHostConfigGateway(t *testing.T) {
 	}
 	g = c.Gateway
 	if g.Proxy != "gw2.example.com:4128" || g.Relay != "127.0.0.1:14000" || strings.Join(g.Spec.Providers, ",") != "claude,codex" ||
-		g.Spec.BudgetUSD == nil || *g.Spec.BudgetUSD != 40 || g.Spec.CapTokens != 20_000_000 {
+		g.BotPDW("11111111-2222-4333-8444-555555555555") || g.Spec.BudgetUSD == nil || *g.Spec.BudgetUSD != 40 || g.Spec.CapTokens != 20_000_000 {
 		t.Fatalf("overrides: %+v %+v", g, g.Spec)
 	}
 	if c.AgentEnv["HTTPS_PROXY"] != "http://127.0.0.1:14000" {
 		t.Errorf("overrides: %v", c.AgentEnv["HTTPS_PROXY"])
+	}
+
+	if c, err = hostConfig(env(with("HOST_GATEWAY_URL", "https://gw.example.com:8443", "HOST_GATEWAY_BOT_PDW", "")), h); err != nil || c.Gateway.BotPDW == nil {
+		t.Fatalf("bot PDW off: %v", err)
 	}
 
 	// soft rollback: the relay stays, new agents start as before
@@ -961,6 +965,8 @@ func TestHostConfigGateway(t *testing.T) {
 		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_BUDGET_USD", "-1"},
 		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_CAP_TOKENS", "lots"},
 		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_AGENTS", "maybe"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_BOT_PDW", "alpha-bot"},
+		{"HOST_GATEWAY_BOT_PDW", "on"},
 		{"HOST_GATEWAY_PROXY", "gw.example.com:3128"}, // a gateway setting with no gateway
 	} {
 		if _, err := hostConfig(env(with(bad...)), h); err == nil {

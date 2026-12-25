@@ -501,6 +501,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if w.BotGateway != nil {
 		w.BotGateway.SetTurn(lane.key(), a.TurnID)
 	}
+	w.BotPDW.SetTurn(lane, a.TurnID)
 	c := w.waitClient(ctx, cmd)
 	if c == nil {
 		return CommandResult{}, errors.New("not connected to the Paseo daemon")
@@ -519,6 +520,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
 		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
 	}
+	maps.Copy(env, w.BotPDW.Env(w.GatewayRelayAddr, lane))
 	envHash := botEnvFingerprint(env)
 	var skipReason string
 	if a.ReuseAgentID != "" && !a.IsolatedSession {

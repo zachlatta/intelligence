@@ -1,0 +1,367 @@
+package hostclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
+	"github.com/zachlatta/intelligence/internal/paseo"
+)
+
+const testOtherBotID = "99999999-2222-4333-8444-555555555555"
+
+// botPDWRig is a host's relay with two bots' turns, in front of a gateway that answers as its
+// handler says, and a PDW the host has a login of its own to.
+type botPDWRig struct {
+	*BotPDW
+	relay *httptest.Server
+	agent string // who the kernel says is calling
+
+	mu    sync.Mutex
+	seen  []string // "<gateway|pdw> <method> <path> <authorization> <body>"
+	mints []string // "<turn> <agent>"
+}
+
+func newBotPDWRig(t *testing.T, gateway http.HandlerFunc) *botPDWRig {
+	t.Helper()
+	g := &botPDWRig{agent: "agent-a"}
+	record := func(name string, next http.HandlerFunc) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			g.mu.Lock()
+			g.seen = append(g.seen, strings.Join([]string{name, r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), string(b)}, " "))
+			g.mu.Unlock()
+			next(w, r)
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	if gateway == nil {
+		gateway = func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "from the gateway") }
+	}
+	gw := record("gateway", gateway)
+	pdw := record("pdw", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "from pdw") })
+	u, _ := url.Parse(gw.URL)
+	owners := map[string]string{testTurnID: "agent-a", testLaneTurn: "agent-b"}
+	g.BotPDW = &BotPDW{Gateway: u, Enabled: func(string) bool { return true }, BotsDir: t.TempDir(), Logf: t.Logf,
+		Agent: func(*http.Request) (string, string, error) { return g.agent, "it is no agent's process", nil },
+		Login: func() (PDWLogin, error) {
+			return PDWLogin{BaseURL: pdw.URL + "/base", Token: "host-login", Client: "host-1"}, nil
+		},
+		Mint: func(_ context.Context, turn, agent string) (string, time.Time, error) {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.mints = append(g.mints, turn+" "+agent)
+			if owners[turn] != agent {
+				return "", time.Time{}, errNotTurnsAgent
+			}
+			return "igt_" + agent, time.Now().Add(time.Hour), nil
+		}}
+	g.SetTurn(botLane{bot: testBotID}, testTurnID)
+	g.SetTurn(botLane{bot: testOtherBotID}, testLaneTurn)
+	g.relay = httptest.NewServer(&gatewayrelay.Relay{Gateway: u, BotPDW: g.Serve,
+		Token: func(context.Context) (string, error) { return "igt_host", nil }})
+	t.Cleanup(g.relay.Close)
+	return g
+}
+
+func (g *botPDWRig) call(t *testing.T, bot, method, path, bearer, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, g.relay.URL+"/bot/"+bot+"/pdw"+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(b)
+}
+
+func (g *botPDWRig) saw() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.seen...)
+}
+
+const placeholderBearer = "intelligence-bot:" + GatewayRelayPlaceholder
+
+// A bot's call goes through the gateway with the token of its own turn. An agent that calls on
+// another bot's path is refused, and nothing is sent for it.
+func TestBotPDWIsTheTurnsAgentsAlone(t *testing.T) {
+	t.Parallel()
+	g := newBotPDWRig(t, nil)
+	if code, body := g.call(t, testBotID, "POST", "/api/tools/sql?x=1", placeholderBearer, `{"q":1}`); code != 200 || body != "from the gateway" {
+		t.Fatalf("%d %s", code, body)
+	}
+	g.agent = "agent-b"
+	if code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{}`); code != http.StatusForbidden || !strings.Contains(body, "not_your_turn") {
+		t.Fatalf("on another bot's path: %d %s", code, body)
+	}
+	if code, _ := g.call(t, testOtherBotID, "GET", "/api/tools", placeholderBearer, ""); code != 200 {
+		t.Fatalf("on its own: %d", code)
+	}
+	want := []string{`gateway POST /pdw/api/tools/sql?x=1 Bearer igt_agent-a {"q":1}`, `gateway GET /pdw/api/tools Bearer igt_agent-b `}
+	if got := g.saw(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("sent %q, want %q", got, want)
+	}
+}
+
+// What cannot be attributed goes with the host's login, so with no principal, and only once.
+func TestBotPDWFallsBackToTheHostsLoginUnattributed(t *testing.T) {
+	t.Parallel()
+	notSent := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(gatewayrelay.NotSentHeader, "1")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":{"message":"no"}}`)
+		}
+	}
+	const hosts = `pdw POST /base/api/tools/propose_mutation Bearer host-1:host-login {"m":1}`
+	for name, c := range map[string]struct {
+		gateway http.HandlerFunc
+		set     func(*botPDWRig)
+		sent    int // to the gateway first
+	}{
+		"the bot is not turned on":     {nil, func(g *botPDWRig) { g.Enabled = func(string) bool { return false } }, 0},
+		"a process of no agent":        {nil, func(g *botPDWRig) { g.agent = "" }, 0},
+		"no token to be had":           {nil, func(g *botPDWRig) { g.Mint = failingMint }, 0},
+		"no gateway":                   {nil, func(g *botPDWRig) { g.Gateway = &url.URL{Scheme: "http", Host: "127.0.0.1:1"} }, 0},
+		"the broker is down":           {notSent(503), nil, 1},
+		"the turn has ended":           {notSent(403), nil, 1},
+		"the token is refused anew":    {notSent(401), nil, 2},
+		"a turn the host has not seen": {nil, func(g *botPDWRig) { g.turns = nil }, 0},
+	} {
+		g := newBotPDWRig(t, c.gateway)
+		if c.set != nil {
+			c.set(g)
+		}
+		code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{"m":1}`)
+		got := g.saw()
+		if code != 200 || body != "from pdw" || len(got) != c.sent+1 || got[c.sent] != hosts {
+			t.Errorf("%s: %d %s, sent %q", name, code, body, got)
+		}
+	}
+}
+
+func failingMint(context.Context, string, string) (string, time.Time, error) {
+	return "", time.Time{}, errors.New("the server is away")
+}
+
+// An answer that is not a gateway's refusal is the answer, whatever it says: the call reached PDW.
+func TestBotPDWNeverSendsACallTwice(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{400, 401, 403, 500, 502, 504} {
+		g := newBotPDWRig(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		if code, _ := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{}`); code != status || len(g.saw()) != 1 {
+			t.Errorf("%d: answered %d, sent %q", status, code, g.saw())
+		}
+	}
+	g := newBotPDWRig(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	if code, _ := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{}`); code != http.StatusBadGateway || len(g.saw()) != 1 {
+		t.Errorf("cut off: answered %d, sent %q", code, g.saw())
+	}
+}
+
+// Commands beside the tools API work as before: with the host's login, or the credential they carry.
+// A request for an approval token is the bot's or nothing: granted to the host it is no use.
+func TestBotPDWOtherCommands(t *testing.T) {
+	t.Parallel()
+	g := newBotPDWRig(t, nil)
+	for _, c := range []struct{ method, path, bearer, want string }{
+		{"GET", "/api/notifications/mutes", placeholderBearer, "pdw GET /base/api/notifications/mutes Bearer host-1:host-login "},
+		{"GET", "/api/approval-token", "intelligence-bot:made-up-grant", "pdw GET /base/api/approval-token Bearer intelligence-bot:made-up-grant "},
+		{"POST", "/api/approval-token-requests", placeholderBearer, "gateway POST /pdw/api/approval-token-requests Bearer igt_agent-a "},
+	} {
+		if code, body := g.call(t, testBotID, c.method, c.path, c.bearer, ""); code != 200 {
+			t.Errorf("%s: %d %s", c.path, code, body)
+		}
+		if got := g.saw(); got[len(got)-1] != c.want {
+			t.Errorf("%s: sent %q, want %q", c.path, got[len(got)-1], c.want)
+		}
+	}
+	n := len(g.saw())
+	if code, _ := g.call(t, testBotID, "GET", "/api/tools", "", ""); code != http.StatusUnauthorized {
+		t.Errorf("with no credential: %d", code)
+	}
+	g.agent = ""
+	if code, body := g.call(t, testBotID, "POST", "/api/approval-token-requests", placeholderBearer, "{}"); code != 503 || !strings.Contains(body, "not sent") {
+		t.Errorf("an approval token for nobody: %d %s", code, body)
+	}
+	g.Agent = func(*http.Request) (string, string, error) { return "", "", ErrForeignPeer }
+	if code, _ := g.call(t, testBotID, "GET", "/api/tools", placeholderBearer, ""); code != http.StatusForbidden {
+		t.Errorf("another user's process: %d", code)
+	}
+	if got := g.saw(); len(got) != n {
+		t.Errorf("sent %q", got[n:])
+	}
+}
+
+// A call that comes before the server has the turn's agent waits for it; a large one is the host's.
+func TestBotPDWWaitsForTheTurnsAgent(t *testing.T) {
+	t.Parallel()
+	g := newBotPDWRig(t, nil)
+	mint, tries := g.Mint, 0
+	g.Mint = func(ctx context.Context, turn, agent string) (string, time.Time, error) {
+		if tries++; tries < 3 {
+			return "", time.Time{}, errAgentNotKnown
+		}
+		return mint(ctx, turn, agent)
+	}
+	for range 2 {
+		if code, body := g.call(t, testBotID, "POST", "/api/tools/sql", placeholderBearer, `{}`); code != 200 || body != "from the gateway" {
+			t.Fatalf("%d %s", code, body)
+		}
+	}
+	if tries != 3 {
+		t.Errorf("%d mints for two calls", tries)
+	}
+	big := strings.Repeat("x", botPDWMaxBody+10)
+	if code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, big); code != 200 || body != "from pdw" {
+		t.Fatalf("%d %s", code, body)
+	}
+	if got := g.saw(); !strings.HasSuffix(got[len(got)-1], " "+big) {
+		t.Error("the large call was cut")
+	}
+}
+
+// After a restart the host reads each lane's turn, and whose it is, from its folder.
+func TestBotPDWReadsTheTurnFromTheFolder(t *testing.T) {
+	t.Parallel()
+	g := newBotPDWRig(t, nil)
+	g.turns = nil
+	writeBot(t, testTurnID+"\n", g.BotsDir, testBotID, ".turn")
+	writeBot(t, testLaneTurn+"\n", g.BotsDir, testBotID, "threads", testLane, ".turn")
+	for key, want := range map[string]botTurnRef{testBotID: {testBotID, testTurnID}, testLane: {testBotID, testLaneTurn}} {
+		if got, ok := g.turnOf(key); !ok || got != want {
+			t.Errorf("%s: %+v %v", key, got, ok)
+		}
+	}
+	if _, ok := g.turnOf(testOtherBotID); ok {
+		t.Error("a bot with no folder has a turn")
+	}
+}
+
+// Only a bot that is turned on has its agents' pdw pointed at the relay, with no secret in it.
+func TestBotPDWAgentEnv(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := gatewayBotWatcher(t, d)
+	enabled, err := ParseBotPDW(testBotID, "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.BotPDW = &BotPDW{Enabled: enabled}
+	if _, err := startTurn(t, w, botStartArgs(t, nil, map[string]any{"turnId": testLaneTurn, "laneId": testLane})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startTurn(t, w, botStartArgs(t, nil, map[string]any{"botId": testOtherBotID, "turnId": testLaneTurn2})); err != nil {
+		t.Fatal(err)
+	}
+	ag := d.Requests("agent.create.request")
+	if len(ag) != 2 {
+		t.Fatalf("%d agents", len(ag))
+	}
+	env := map[string]string{}
+	for k, v := range ag[0]["env"].(map[string]any) {
+		env[k] = v.(string)
+	}
+	if env["PDW_API_URL"] != "http://127.0.0.1:13128/bot/"+testLane+"/pdw" || env["PDW_SECRET_TOKEN"] != GatewayRelayPlaceholder {
+		t.Errorf("the bot turned on: %v", env)
+	}
+	if err := paseo.CheckEnv(env); err != nil {
+		t.Error(err)
+	}
+	for k := range ag[1]["env"].(map[string]any) {
+		if strings.HasPrefix(k, "PDW_") {
+			t.Errorf("the other bot has %s", k)
+		}
+	}
+	if turn, ok := w.BotPDW.turnOf(testLane); !ok || turn != (botTurnRef{testBotID, testLaneTurn}) {
+		t.Errorf("turn %+v %v", turn, ok)
+	}
+}
+
+func TestParseBotPDW(t *testing.T) {
+	t.Parallel()
+	for v, want := range map[string][2]bool{"": {}, "off": {}, "on": {true, true}, testBotID: {true, false}, testBotID + " , " + testOtherBotID: {true, true}} {
+		f, err := ParseBotPDW(v, "linux")
+		if err != nil || f(testBotID) != want[0] || f(testOtherBotID) != want[1] {
+			t.Errorf("%q: %v", v, err)
+		}
+	}
+	for _, c := range [][2]string{{"alpha-bot", "linux"}, {testBotID + ",", "linux"}, {"on", "darwin"}} {
+		if _, err := ParseBotPDW(c[0], c[1]); err == nil {
+			t.Errorf("%v taken", c)
+		}
+	}
+	if _, err := ParseBotPDW("off", "darwin"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestHostPDWLogin(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	read := HostPDWLogin(home)
+	if _, err := read(); err == nil {
+		t.Error("a login from nowhere")
+	}
+	p := filepath.Join(home, ".config", "pdw", "config.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(map[string]string{"base_url": "https://pdw.example.com", "token": "made-up", "client_name": "host-1"})
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := read(); err != nil || l != (PDWLogin{"https://pdw.example.com", "made-up", "host-1"}) {
+		t.Errorf("%+v %v", l, err)
+	}
+}
+
+// The server's answers to a mint: 403 is another agent's turn, 425 one whose agent it has yet to hear of.
+func TestMintBotTurnPDWToken(t *testing.T) {
+	t.Parallel()
+	status := http.StatusCreated
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": "igt_x", "expires_at": time.Now().Add(time.Hour)})
+	}))
+	defer srv.Close()
+	key := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(key, []byte("hk_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mint := MintBotTurnPDWToken(nil, srv.URL, &Keys{File: key})
+	if tok, _, err := mint(t.Context(), testTurnID, "agent-a"); err != nil || tok != "igt_x" {
+		t.Fatalf("%q %v", tok, err)
+	}
+	if body["agent_id"] != "agent-a" || len(body["routes"].([]any)) != 1 || body["providers"] != nil {
+		t.Errorf("asked for %v", body)
+	}
+	for code, want := range map[int]error{403: errNotTurnsAgent, 425: errAgentNotKnown} {
+		status = code
+		if _, _, err := mint(t.Context(), testTurnID, "agent-a"); !errors.Is(err, want) {
+			t.Errorf("%d: %v", code, err)
+		}
+	}
+}

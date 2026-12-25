@@ -42,6 +42,8 @@ type Watcher struct {
 	GatewayRelayAddr string
 	// BotGateway, when set in gateway mode, tracks each Paseo bot's active turn for the relay.
 	BotGateway *BotGatewayTokens
+	// BotPDW, when set in gateway mode, gives a Paseo bot's PDW calls the bot's own identity.
+	BotPDW *BotPDW
 	// RunContainers, when set (HOST_RUNNER=on), runs the V2 run_container_* commands on this
 	// host. Nil: the host refuses them.
 	RunContainers RunContainers

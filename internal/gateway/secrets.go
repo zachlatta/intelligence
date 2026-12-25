@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
@@ -416,6 +417,10 @@ func secretError(w http.ResponseWriter, kind string, status int, typ, msg string
 	_, _ = w.Write(b)
 }
 
+// NotSentHeader is on an answer of a secret route that the gateway made itself before it sent the
+// request on: the caller may do it another way without doing it twice.
+const NotSentHeader = gatewayrelay.NotSentHeader
+
 const (
 	errApprovalPending = "intelligence_approval_pending"
 	errNotConfigured   = "intelligence_not_configured"
@@ -445,6 +450,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tok := secretClientToken(r)
 	grant, host, ref := authenticate(ctx, r, tok, s.WhoIs, s.Verifier, s.TrustForwardedFromLoopback, s.TrustedForwarders, s.logf)
 	if ref != nil {
+		w.Header().Set(NotSentHeader, "1")
 		secretError(w, kind, ref.status, ref.typ, ref.msg)
 		s.logf("gateway: %s %s %s host=%q refused %d: %s", rt.provider(), r.Method, rt.record, host, ref.status, ref.msg)
 		return
@@ -464,6 +470,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() { finishRecord(s.Recorder, s.logf, &rec, start, s.now()) }()
 	refuse := func(status int, typ, msg string) {
 		rec.Status, rec.ErrorType = status, typ
+		w.Header().Set(NotSentHeader, "1")
 		secretError(w, kind, status, typ, msg)
 	}
 
@@ -537,7 +544,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.forward(w, r, kind, up, body, kind == SecretPDW && attempt == 0, &rec, start) {
 			return
 		}
-		req.Rejected = sec.credentialID
+		req.Rejected = sec.credentialID // PDW refused the token, so did nothing: still not sent
 	}
 }
 
@@ -788,6 +795,7 @@ func (s *SecretRoutes) forward(w http.ResponseWriter, r *http.Request, kind stri
 				return errEncoded
 			}
 			res.Header.Del("Set-Cookie")
+			res.Header.Del(NotSentHeader) // the gateway's word alone
 			maskHeader(res.Header, needles)
 			res.Trailer = nil
 			resp = newRedactor(res.Body, needles)

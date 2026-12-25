@@ -854,6 +854,9 @@ type hostGateway struct {
 	// HOST_GATEWAY_PROVIDERS (default claude), HOST_GATEWAY_BUDGET_USD and HOST_GATEWAY_CAP_TOKENS
 	// (default the server's): what each host token may do and spend
 	Spec hostclient.GatewayTokenSpec
+	// HOST_GATEWAY_BOT_PDW (default off): the Paseo bots whose PDW calls carry their own identity,
+	// "on" for all of them or bot ids separated by commas (hostclient.BotPDW). Nil: none.
+	BotPDW func(botID string) bool
 	// HOST_GATEWAY_AGENTS (default on): new agents are pointed at the relay. Off, they start as
 	// without gateway mode, while the relay keeps serving the agents already pointed at it.
 	Agents bool
@@ -869,7 +872,7 @@ func gatewayConfig(getenv func(string) string) (*hostGateway, error) {
 	raw := strings.TrimSpace(getenv("HOST_GATEWAY_URL"))
 	if raw == "" {
 		for _, k := range []string{"HOST_GATEWAY_PROXY", "HOST_GATEWAY_RELAY", "HOST_GATEWAY_PROVIDERS", "HOST_GATEWAY_BUDGET_USD",
-			"HOST_GATEWAY_CAP_TOKENS", "HOST_GATEWAY_AGENTS"} {
+			"HOST_GATEWAY_CAP_TOKENS", "HOST_GATEWAY_AGENTS", "HOST_GATEWAY_BOT_PDW"} {
 			if getenv(k) != "" {
 				return nil, fmt.Errorf("%s is set but HOST_GATEWAY_URL is not", k)
 			}
@@ -928,6 +931,9 @@ func gatewayConfig(getenv func(string) string) (*hostGateway, error) {
 		g.Agents = false
 	default:
 		return nil, fmt.Errorf("HOST_GATEWAY_AGENTS %q: want on or off", v)
+	}
+	if g.BotPDW, err = hostclient.ParseBotPDW(getenv("HOST_GATEWAY_BOT_PDW"), runtime.GOOS); err != nil {
+		return nil, err
 	}
 	return g, nil
 }
@@ -1086,7 +1092,11 @@ func runHost(ctx context.Context) error {
 		if c.Gateway.Agents {
 			b.Watcher.GatewayRelayAddr = c.Gateway.Relay
 		}
-		stop, err := serveGatewayRelay(ctx, c, b.Link.Keys, botTokens)
+		// served even with no bot turned on: an agent started while its bot was keeps the path
+		peers := &hostclient.PeerAgent{Daemon: func() (int, error) { return paseo.DaemonPID(c.PaseoHome) }}
+		b.Watcher.BotPDW = &hostclient.BotPDW{Gateway: c.Gateway.URL, Enabled: c.Gateway.BotPDW, Agent: peers.Agent,
+			Mint: hostclient.MintBotTurnPDWToken(nil, c.Server, b.Link.Keys), Login: hostclient.HostPDWLogin(home), BotsDir: botTokens.BotsDir}
+		stop, err := serveGatewayRelay(ctx, c, b.Link.Keys, botTokens, b.Watcher.BotPDW)
 		if err != nil {
 			return err
 		}
@@ -1205,13 +1215,16 @@ func runAgentsSync(c hostSettings, home string, workspaces func() []string, botW
 // serveGatewayRelay serves gateway mode's loopback relay (hostclient.GatewayRelay) until ctx
 // ends, with a host-scoped gateway token minted with keys and kept in memory. A relay that cannot
 // listen stops the host client: in gateway mode its agents would have no way to their providers.
-func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Keys, botTokens *hostclient.BotGatewayTokens) (stop func(), err error) {
+func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Keys, botTokens *hostclient.BotGatewayTokens, botPDW *hostclient.BotPDW) (stop func(), err error) {
 	g := c.Gateway
 	tok := &hostclient.GatewayToken{Spec: g.Spec, Mint: hostclient.MintHostGatewayToken(nil, c.Server, keys)}
 	relay := &hostclient.GatewayRelay{Gateway: g.URL, Proxy: g.Proxy, Token: tok.Token}
 	if botTokens != nil {
 		relay.BotToken = botTokens.Token
 		relay.OnBotTokenRejected = botTokens.Invalidate
+	}
+	if botPDW != nil {
+		relay.BotPDW = botPDW.Serve
 	}
 	ln, err := net.Listen("tcp", g.Relay)
 	if err != nil {

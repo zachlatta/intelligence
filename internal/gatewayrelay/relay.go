@@ -31,6 +31,10 @@ const maxBotRetryBody = 32 << 20
 // back to the host-scoped Token so requests outside a turn still succeed.
 var ErrNoBotTurn = errors.New("no active bot turn")
 
+// NotSentHeader is on a gateway's refusal of a secret route (/pdw/, ...) made before anything was
+// sent upstream.
+const NotSentHeader = "X-Intelligence-Not-Sent"
+
 var botPathRe = regexp.MustCompile(`^/bot/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/.*)$`)
 var botUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -75,6 +79,9 @@ type Relay struct {
 	// 407 on CONNECT), so the caller can drop its cached token before the relay retries once with
 	// the host-scoped Token.
 	OnBotTokenRejected func(botID, token string)
+	// BotPDW, when set, serves a bot's PDW calls (/bot/<botID>/pdw/<path>), with path from its slash
+	// on: they never go out with the bot's or the host's model token.
+	BotPDW func(w http.ResponseWriter, r *http.Request, botID, path string)
 	// Dial reaches Proxy; nil is a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Transport carries forwarded requests; nil is one with no proxy and no compression of its own.
@@ -157,6 +164,14 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.IsAbs() || !strings.HasPrefix(r.URL.Path, "/") {
 		http.Error(w, "the gateway relay only tunnels (CONNECT) and serves the gateway's provider routes", http.StatusMethodNotAllowed)
 		return
+	}
+	if g.BotPDW != nil {
+		if id, rest := stripBotPath(r.URL.Path); id != "" {
+			if path, ok := strings.CutPrefix(rest, "/pdw/"); ok {
+				g.BotPDW(w, r, id, "/"+path)
+				return
+			}
+		}
 	}
 	botID, restPath := "", ""
 	if g.BotToken != nil {

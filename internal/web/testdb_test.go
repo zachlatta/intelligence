@@ -20,6 +20,9 @@ func TestMain(m *testing.M) {
 	if op := os.Getenv(gitCredentialShimEnv); op != "" { // git in a run container, through installGitCredentialShim
 		os.Exit(gitcredential.Run(context.Background(), []string{op}, os.Getenv, os.Stdin, os.Stdout, os.Stderr, time.Now))
 	}
+	if os.Getenv(pdwCallerEnv) != "" { // a command a bot's agent runs (bot_pdw_identity_e2e_test.go)
+		os.Exit(pdwCaller())
+	}
 	if os.Getenv("INTELLIGENCE_WEB_GROUPS") == "2" {
 		flag.Parse()
 		parallel, err := strconv.Atoi(flag.Lookup("test.parallel").Value.String())
