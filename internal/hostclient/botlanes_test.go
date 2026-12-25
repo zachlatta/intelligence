@@ -352,6 +352,46 @@ func TestAGateRefreshesItsLanesFiles(t *testing.T) {
 	}
 }
 
+// A gate whose code is a companion file of a skill, in a routine's folder on a host: the first run there makes the
+// folder with the file, a later one has the file's newest version, and one that the server could not send, but
+// named (KeepFiles), is as it was there last, or missing. The gate sees which only by itself: an old copy runs as
+// if it were the newest, a missing one is an error of the shell's, which fails the gate unless the command hides it.
+func TestAGateHasItsSkillsScript(t *testing.T) {
+	t.Parallel()
+	const script = BotSkillsDir + "/boiler/check.sh"
+	w := botWatcher(t, daemon(t))
+	gate := func(command string, keep []string, files ...BotFile) *BotGateResult {
+		t.Helper()
+		args, _ := json.Marshal(BotGateRunArgs{BotID: testBotID, LaneID: testLane, Files: files, KeepFiles: keep, Command: command})
+		res, err := execute(t, w, BotGateRunKind, string(args))
+		if err != nil || res.Gate == nil {
+			t.Fatalf("gate = %+v (%v)", res, err)
+		}
+		return res.Gate
+	}
+	says := func(version string) BotFile {
+		return BotFile{Path: script, Content: `echo '{"wakeAgent": true, "summary": "` + version + `"}'` + "\n"}
+	}
+	const run = "sh " + script
+	soul := BotFile{Path: "SOUL.md", Content: "x"} // what the server sends beside it
+	missing := gate(run, []string{script}, soul)
+	if missing.OK() || missing.WakeAgent || missing.ExitCode == 0 || !strings.Contains(missing.Stderr, "check.sh") {
+		t.Errorf("a script that was never there: %+v", missing)
+	}
+	if hidden := gate(run+` 2>/dev/null || echo '{"wakeAgent": false}'`, []string{script}, soul); !hidden.OK() || hidden.WakeAgent {
+		t.Errorf("a command that hides it: %+v", hidden)
+	}
+	if g := gate(run, nil, soul, says("one")); !g.OK() || g.Summary != "one" {
+		t.Errorf("the first run with it: %+v", g)
+	}
+	if g := gate(run, nil, soul, says("two")); !g.OK() || g.Summary != "two" {
+		t.Errorf("after it changed: %+v", g)
+	}
+	if g := gate(run, []string{script}, soul); !g.OK() || g.Summary != "two" {
+		t.Errorf("a newer version that was not sent: %+v", g)
+	}
+}
+
 // An agent left from the folder's earlier turn finds its own turn, not the one there now.
 func TestTheFolderRemembersEachAgentsTurn(t *testing.T) {
 	t.Parallel()

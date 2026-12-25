@@ -19,17 +19,16 @@ import (
 
 const attic = "attic-box" // the computer a routine has to itself; the bot's own is host-1
 
-// die has host report no more: it is as it was last seen.
+// die has host report no more: it stays as it was last seen.
 func (f *engineFixture) die(host string) {
 	f.t.Helper()
 	f.dead = append(f.dead, host)
-	f.exec(`UPDATE hosts SET connected = false WHERE name = $1`, host)
 }
 
 func (f *engineFixture) comeBack(host string) {
 	f.t.Helper()
 	f.dead = slices.DeleteFunc(f.dead, func(h string) bool { return h == host })
-	f.exec(`UPDATE hosts SET connected = true, last_seen = $2 WHERE name = $1`, host, f.clock.Now())
+	f.exec(`UPDATE hosts SET last_seen = $2 WHERE name = $1`, host, f.clock.Now())
 }
 
 // inAttic files agent, which the fixture has host-1 report, under attic-box, whose it is.
@@ -892,8 +891,9 @@ func TestTheGateOfARoutineOnItsOwnHost(t *testing.T) {
 		t.Errorf("after a change the gate is sent %q", sent(a))
 	}
 	f.finish(last, hostclient.CommandSucceeded, quiet, "")
-	// 13 MB of other files that go first: the script does not fit
-	f.exec(`INSERT INTO bot_files (account_id, bot_id, path, content, sha256, origin_class, actor) SELECT account_id, id, 'state/big' || n || '.json', repeat('x', 1000000), 'x', 'owner', 'ann' FROM bots, generate_series(1, 13) n`)
+	// 13 MB of other files that go first leave no room for a long script (a short one still fits)
+	put("three\n" + strings.Repeat("# why\n", 20000))
+	f.exec(`INSERT INTO bot_files (account_id, bot_id, path, content, sha256, origin_class) SELECT account_id, id, 'state/big' || n || '.json', repeat('x', 250000), repeat('0', 64), 'owner' FROM bots, generate_series(1, 52) n`)
 	if a := gate(); sent(a) != "" || !slices.Contains(a.KeepFiles, path) {
 		t.Errorf("a script that did not fit: sent %q, named %v", sent(a), a.KeepFiles)
 	}

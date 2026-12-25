@@ -34,6 +34,7 @@ type laneRig struct {
 	keyFile string
 	bot     bot.Bot
 	goal    bot.Goal
+	stop    func() // ends the host client, as its computer dying does
 }
 
 func newLaneRig(t *testing.T) *laneRig {
@@ -56,13 +57,8 @@ func newLaneRigVia(t *testing.T, via func(url string) string, settle time.Durati
 	if err := os.WriteFile(r.keyFile, []byte(key), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	host := &hostclient.Client{Name: "host-1", Version: "v", Settle: 10 * time.Millisecond, Logf: t.Logf,
-		Watcher: &hostclient.Watcher{RetryEvery: 20 * time.Millisecond, BotsDir: r.botsDir, Dial: func(ctx context.Context) (*paseo.Client, error) {
-			return paseo.Dial(ctx, paseo.Target{URL: daemon.URL(), Token: "tok", ClientID: "test"})
-		}},
-		Link: &hostclient.Link{Server: via(srv.URL), Token: key, Host: "host-1", RetryEvery: 20 * time.Millisecond}}
+	r.stop = startHostClient(t, "host-1", via(srv.URL), key, r.botsDir, daemon)
 	var running sync.WaitGroup
-	running.Go(func() { _ = host.Run(ctx) })
 	h.srv.botEngine.Settle = settle
 	running.Go(func() { h.srv.botEngine.Run(ctx, 50*time.Millisecond) })
 	t.Cleanup(func() { cancel(); running.Wait() })
@@ -81,6 +77,22 @@ func newLaneRigVia(t *testing.T, via func(url string) string, settle time.Durati
 		t.Fatal("the goal has no thread of its own")
 	}
 	return r
+}
+
+// startHostClient runs a host client (a computer) on daemon until the test ends or stop is called.
+func startHostClient(t *testing.T, name, server, key, botsDir string, daemon *paseotest.Daemon) (stop func()) {
+	t.Helper()
+	host := &hostclient.Client{Name: name, Version: "v", Settle: 10 * time.Millisecond, Logf: t.Logf,
+		Watcher: &hostclient.Watcher{RetryEvery: 20 * time.Millisecond, BotsDir: botsDir, Dial: func(ctx context.Context) (*paseo.Client, error) {
+			return paseo.Dial(ctx, paseo.Target{URL: daemon.URL(), Token: "tok", ClientID: "test"})
+		}},
+		Link: &hostclient.Link{Server: server, Token: key, Host: name, RetryEvery: 20 * time.Millisecond}}
+	ctx, cancel := context.WithCancel(context.Background())
+	var running sync.WaitGroup
+	running.Go(func() { _ = host.Run(ctx) })
+	stop = func() { cancel(); running.Wait() }
+	t.Cleanup(stop)
+	return stop
 }
 
 func (r *laneRig) wait(what string, ok func() bool) {
@@ -385,5 +397,96 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	if n := r.str(`SELECT count(*) FROM (SELECT e.agent_id FROM transcript_entries e JOIN bot_turns t ON t.host = e.host AND t.agent_id = e.agent_id
 			GROUP BY e.agent_id HAVING count(DISTINCT t.thread_id) <> 1) x`); n != "0" {
 		t.Errorf("%s agents worked in more than one thread", n)
+	}
+}
+
+// The whole path with two computers: the bot runs one turn at a time on one, which dies in the middle of a turn. A
+// routine with the other for its own goes on there all the same: its gate, a script of one of the bot's skills, runs
+// in a folder made for it, its agent works and ends its turn, and its files are saved. When the first
+// computer is back its turn ends too, and both turns' lines are kept.
+func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
+	t.Parallel()
+	r := newLaneRig(t)
+	put := func(path, body string) {
+		t.Helper()
+		if rec := call(t, r.h, http.MethodPut, path, body, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("%s = %d %s", path, rec.Code, rec.Body)
+		}
+	}
+	r.wait("the goal's round to run", func() bool { return r.turnIn(r.goal.ThreadID) != "" })
+	round := r.turnIn(r.goal.ThreadID)
+	roundEnv := r.env(round)
+	put("/api/bots/helper", `{"maxTurns":1}`)
+
+	second := *r
+	second.daemon, second.botsDir, second.keyFile = paseotest.New(t, "tok"), filepath.Join(t.TempDir(), "bots"), filepath.Join(t.TempDir(), "host.key")
+	second.daemon.Live()
+	key := keyOf(t, r.h, "attic-box")
+	if err := os.WriteFile(second.keyFile, []byte(key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startHostClient(t, "attic-box", r.url, key, second.botsDir, second.daemon)
+	r.wait("the second computer to say it keeps lanes", func() bool {
+		return r.str(`SELECT bot_lanes AND connected FROM hosts WHERE name = 'attic-box'`) == "true"
+	})
+
+	r.stop()
+	if _, err := r.d.Owner.Exec(t.Context(), `UPDATE hosts SET last_seen = now() - interval '5 minutes' WHERE name = 'host-1'`); err != nil { // as time would
+		t.Fatal(err)
+	}
+	script := hostclient.BotSkillsDir + "/boiler/check.sh"
+	body, _ := json.Marshal(map[string]string{"path": script, "content": `echo '{"wakeAgent": true, "summary": "the boiler is cold"}'` + "\n"})
+	put("/api/bots/helper/files", string(body))
+	var routine bot.Routine
+	r.post("/api/bots/helper/routines", `{"name":"Boiler","instructions":"Look at the boiler.","every":"1h","host":"attic-box","gateCommand":"sh `+script+`"}`, &routine)
+	if routine.Host != "attic-box" {
+		t.Fatalf("routine = %+v", routine)
+	}
+	if _, err := r.d.Owner.Exec(t.Context(), `UPDATE bot_routines SET next_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	r.wait("the routine's turn to run", func() bool {
+		return r.str(`SELECT count(*) FROM bot_turns WHERE routine_id = $1 AND status = 'running' AND away AND host = 'attic-box'`, routine.ID) == "1"
+	})
+	turn := r.str(`SELECT id FROM bot_turns WHERE routine_id = $1`, routine.ID)
+	if got := r.str(`SELECT gate_summary FROM bot_turns WHERE id = $1`, turn); got != "the boiler is cold" {
+		t.Errorf("its gate said %q", got)
+	}
+	if st := r.str(`SELECT status FROM bot_turns WHERE id = $1`, round); st != "running" {
+		t.Fatalf("the turn on the dead computer is %s, want it still running", st)
+	}
+	env := second.env(turn)
+	if want := filepath.Join(second.botsDir, r.bot.ID, "threads", routine.ID); env["INTELLIGENCE_BOT_DIR"] != want {
+		t.Errorf("it works in %q, want %q", env["INTELLIGENCE_BOT_DIR"], want)
+	}
+	end := func(on *laneRig, env map[string]string, turn, from, to string, last ...string) {
+		t.Helper()
+		p := filepath.Join(env["INTELLIGENCE_BOT_DIR"], "MEMORY.md")
+		old, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(strings.Replace(string(old), from, to, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{last, {"done"}} {
+			if code, out := on.cli(env, args...); code != 0 {
+				t.Fatalf("%v: exit %d: %s", args, code, out)
+			}
+		}
+		r.wait("the turn's files", func() bool {
+			return r.str(`SELECT status = 'succeeded' AND collected_at IS NOT NULL FROM bot_turns WHERE id = $1`, turn) == "true"
+		})
+	}
+	end(&second, env, turn, "first", "FIRST", "reply", "--text", "The boiler is cold.")
+	if got := r.str(`SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, turn); got != "The boiler is cold." {
+		t.Errorf("it posted %q", got)
+	}
+
+	startHostClient(t, "host-1", r.url, keyOf(t, r.h, "host-1"), r.botsDir, r.daemon)
+	r.wait("the first computer to be back", func() bool { return r.str(`SELECT last_seen > now() - interval '1 minute' FROM hosts WHERE name = 'host-1'`) == "true" })
+	end(r, roundEnv, round, "last", "LAST", "goal", "checkpoint", "--id", r.goal.ID, "--decision", "needs_input", "--progress", "Drafted", "--reason", "Which date?")
+	if got := r.str(`SELECT content FROM bot_files WHERE bot_id = $1 AND path = 'MEMORY.md'`, r.bot.ID); got != "# Memory\n\nFIRST\n\nmiddle\n\nLAST\n" {
+		t.Errorf("MEMORY.md = %q, want both turns' edits", got)
 	}
 }

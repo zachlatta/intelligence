@@ -371,6 +371,7 @@ export interface BotRoutineSpec {
   at?: string | null;
   tooLateAfter?: string | null;
   tz?: string | null;
+  host?: string | null;
   gateCommand?: string | null;
   isolatedSession?: boolean | null;
   overlapPolicy?: string | null;
@@ -402,6 +403,8 @@ export interface BotRoutine {
   createdBy: string;
   createdAt: string;
   tooLateAfter?: string;
+  host?: string;
+  hostOff?: string;
 }
 
 export interface BotThreadRequest {

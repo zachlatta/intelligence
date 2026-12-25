@@ -28,6 +28,7 @@ CREATE TRIGGER bot_turns_queued_not_away BEFORE INSERT OR UPDATE ON bot_turns
 
 CREATE FUNCTION host_off(host_name text, at timestamptz) RETURNS text LANGUAGE sql STABLE AS $$
 SELECT coalesce((SELECT CASE WHEN h.connected AND h.last_seen > at - interval '1 minute' THEN ''
+        WHEN h.last_seen > at - interval '1 minute' THEN 'its computer ' || h.name || ' is connected, but Paseo does not run there'
         ELSE 'its computer ' || h.name || ' is not connected (last seen ' || coalesce(to_char(h.last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI "UTC"'), 'never') || ')' END
     FROM hosts h WHERE h.name = host_name), 'its computer ' || host_name || ' is not enrolled')
 $$;
