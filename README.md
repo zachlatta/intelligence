@@ -9354,7 +9354,10 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   `INTELLIGENCE_TEST_PACKAGE_MIB=8192 make test-pkg PKG=./internal/web`.
 
   The shared warm Postgres and one-shot Docker containers run outside this process tree.
-  A local Postgres started as a child shares the limit. Nested scripts share the outer
+  For a capped job a separate shell owns the one-shot container from creation through
+  `docker stop`. A local Postgres shares the limit, and the supervisor owns its private
+  data directory. Cleanup finishes before the slot is released, even if the job is
+  killed at the limit or interrupted. Nested scripts share the outer
   lease and budget. Without a usable user scope and kernel support (including Macs and
   ordinary containers), the command still runs under the slot lease without a memory cap.
 - **The line.** Suites go in the order they came. While one waits it prints who runs now, who is ahead

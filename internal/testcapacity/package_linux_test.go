@@ -1,6 +1,8 @@
 package testcapacity
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,17 +20,88 @@ func requireDelegation(t *testing.T) {
 	if _, err := exec.LookPath("busctl"); err != nil {
 		t.Skip("no busctl")
 	}
-	probe := exec.Command("systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "Delegate=memory", "--expand-environment=no", "sh", "-ec", `
-        d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
-        test -w "$d/cgroup.subtree_control"
-        test -f "$d/cgroup.kill"
-        test -f "$d/memory.swap.max"
-        grep -qw memory "$d/cgroup.controllers"`)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	probe := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDelegationProbe$")
+	probe.Env = append(os.Environ(), "TEST_CAPACITY_PROBE=1", "GORACE=atexit_sleep_ms=0", "LC_ALL=C")
 	if os.Getenv("XDG_RUNTIME_DIR") == "" {
-		probe.Env = append(os.Environ(), fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", os.Getuid()))
+		probe.Env = append(probe.Env, fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", os.Getuid()))
 	}
 	if out, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("no delegated user scopes: %v %s", err, out)
+		if probe.ProcessState != nil && probe.ProcessState.ExitCode() == 77 {
+			t.Skipf("no delegated user scopes: %s", out)
+		}
+		t.Fatalf("unexpected delegation probe error: %v %s", err, out)
+	}
+}
+
+// A disposable test process asks the manager directly. Use no systemd-run
+// options and actually try CLONE_INTO_CGROUP (seccomp may forbid it).
+func TestDelegationProbe(t *testing.T) {
+	if os.Getenv("TEST_CAPACITY_PROBE") != "1" {
+		return
+	}
+	unsupported := func(reason any) {
+		fmt.Fprintln(os.Stderr, reason)
+		os.Exit(77)
+	}
+	check := func(err error) {
+		if err == nil {
+			return
+		}
+		for _, unsupportedErr := range []error{syscall.EPERM, syscall.EACCES, syscall.ENOENT, syscall.ENOSYS, syscall.ENODEV, syscall.EOPNOTSUPP, syscall.EROFS} {
+			if errors.Is(err, unsupportedErr) {
+				unsupported(err)
+			}
+		}
+		t.Fatal(err)
+	}
+	pid := fmt.Sprint(os.Getpid())
+	unit := "test-probe-" + pid + ".scope"
+	out, err := exec.Command("busctl", "--user", "call", "org.freedesktop.systemd1",
+		"/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+		"ssa(sv)a(sa(sv))", unit, "fail", "3", "PIDs", "au", "1", pid,
+		"DelegateControllers", "as", "1", "memory", "CollectMode", "s", "inactive-or-failed", "0").CombinedOutput()
+	if err != nil {
+		for _, s := range []string{"Failed to connect to", "Permission denied", "Access denied", "Unknown property", "not supported"} {
+			if strings.Contains(string(out), s) {
+				unsupported(string(out))
+			}
+		}
+		t.Fatalf("busctl: %v %s", err, out)
+	}
+	var dir string
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		b, err := os.ReadFile("/proc/self/cgroup")
+		check(err)
+		path, v2 := strings.CutPrefix(strings.TrimSpace(string(b)), "0::/")
+		if !v2 {
+			unsupported("no unified hierarchy")
+		}
+		if filepath.Base(path) == unit {
+			dir = filepath.Join("/sys/fs/cgroup", path)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("user manager did not move probe")
+		}
+	}
+	check(os.Mkdir(dir+"/parent", 0755))
+	check(os.Mkdir(dir+"/child", 0755))
+	check(os.WriteFile(dir+"/parent/cgroup.procs", []byte("0"), 0))
+	check(os.WriteFile(dir+"/cgroup.subtree_control", []byte("+memory"), 0))
+	check(os.WriteFile(dir+"/child/memory.max", []byte("268435456"), 0))
+	check(os.WriteFile(dir+"/child/memory.swap.max", []byte("0"), 0))
+	check(os.WriteFile(dir+"/child/memory.oom.group", []byte("1"), 0))
+	check(os.WriteFile(dir+"/child/cgroup.kill", []byte("1"), 0))
+	child, err := os.Open(dir + "/child")
+	check(err)
+	defer child.Close()
+	cmd := exec.Command("/bin/true")
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(child.Fd())}
+	check(cmd.Start())
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -45,9 +118,10 @@ func TestPackageMemoryLimit(t *testing.T) {
 	sibling := run("sibling", child)
 	defer h.end("sibling", 0)
 	h.wantLog("start sibling")
-	over := run("over", child+" & "+child+" & wait")
+	over := run("over", "cat /proc/self/cgroup; "+child+" & "+child+" & wait")
 	over.wantExit(1)
 	over.wantSaid("exceeded the package memory limit", "256 MiB", "INTELLIGENCE_TEST_PACKAGE_MIB")
+	t.Log(over.said())
 	sibling.wantSaid("268435456")
 	h.end("sibling", 0)
 	sibling.wantExit(0)
@@ -64,7 +138,11 @@ func TestPackageAllocation(t *testing.T) {
 		return
 	}
 	// Fault in anonymous pages without race detector shadow allocations.
-	b, err := syscall.Mmap(-1, 0, 144<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_POPULATE)
+	mib := 144
+	if name == "postgres" {
+		mib = 288 // one bounded child under the same 256 MiB cap
+	}
+	b, err := syscall.Mmap(-1, 0, mib<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_POPULATE)
 	if err != nil {
 		t.Fatal(err)
 	}

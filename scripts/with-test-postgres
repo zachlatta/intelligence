@@ -80,7 +80,9 @@ if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 
     echo "with-test-postgres: no docker and no Postgres server (initdb): install one, or set TEST_DATABASE_URL" >&2
     exit 1
   fi
-  base="${TMPDIR:-/tmp}"
+  # A capped job's supervisor owns the outer directory even if this
+  # shell dies before it writes owner or runs its EXIT trap.
+  base="${INTELLIGENCE_TEST_PG_ROOT:-${TMPDIR:-/tmp}}"
   for d in "$base"/intelligence-test-pg.*; do
     [ -f "$d/owner" ] || continue
     owner=$(cat "$d/owner" 2>/dev/null || true)
@@ -140,13 +142,33 @@ fi
 pg_image=postgres:18-bookworm
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"
-  docker run -d --rm --name "$name" \
-    --tmpfs /var/lib/postgresql/18/docker:rw,size=4g \
-    --shm-size=1g \
-    -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1" \
-    -p 127.0.0.1::5432 "$pg_image" \
-    "${pg_args[@]}" >/dev/null
-  trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
+  start_one_shot() {
+    docker run -d --rm --name "$name" \
+      --tmpfs /var/lib/postgresql/18/docker:rw,size=4g \
+      --shm-size=1g \
+      -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1" \
+      -p 127.0.0.1::5432 "$pg_image" \
+      "${pg_args[@]}" >/dev/null
+  }
+  if [ -n "${INTELLIGENCE_TEST_PG_CLEANUP:-}" ]; then
+    # Own the container outside the victim group from before creation
+    # until stop returns. The pipe closes even if Bash gets SIGKILL.
+    own_one_shot() {
+      trap '' HUP INT TERM PIPE
+      echo "$BASHPID" > "$INTELLIGENCE_TEST_PG_CLEANUP/cgroup.procs"
+      start_one_shot
+      trap 'docker stop "$name" >/dev/null' EXIT
+      echo ready
+      read -r _ || true
+    }
+    set -m # separate foreground interrupts from the Docker owner
+    coproc own_one_shot
+    set +m
+    read -r _ <&"${COPROC[0]}"
+  else
+    start_one_shot
+    trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
+  fi
   for _ in $(seq 1 200); do
     docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break
     sleep 0.05

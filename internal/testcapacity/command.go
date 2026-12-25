@@ -27,6 +27,10 @@ const packageLimitEnv = "INTELLIGENCE_TEST_PACKAGE_MIB"
 func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Only the package launcher re-enters with a lease already in hand.
+	if len(args) > 1 && args[0] == "--package-worker" && getenv("INTELLIGENCE_TEST_CAPACITY_HELD") == "1" {
+		return packageWorker(ctx, args[1:], stderr)
+	}
 	dir := Dir(getenv)
 	if len(args) == 1 && args[0] == "--status" {
 		l, err := askServer(ctx)
@@ -83,9 +87,7 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 			flags = strings.TrimSpace(string(out))
 		}
 		cmd.Env = append(cmd.Env, "GOFLAGS="+strings.TrimSpace(flags+" -p=2"))
-		if code, ok := limitedPackage(ctx, cmd, limit, stderr); ok {
-			return code
-		}
+		return limitedPackage(ctx, cmd, limit, stderr)
 	}
 	return run(ctx, cmd, stderr, nil)
 }

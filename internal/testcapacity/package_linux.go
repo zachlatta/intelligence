@@ -58,7 +58,7 @@ func packageGroup(ctx context.Context, mib int64) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{"supervisor", "job"} {
+	for _, dir := range []string{"supervisor", "job", "cleanup"} {
 		if err := os.Mkdir(filepath.Join(scope, dir), 0755); err != nil {
 			return nil, err
 		}
@@ -78,10 +78,47 @@ func packageGroup(ctx context.Context, mib int64) (*os.File, error) {
 	return os.Open(filepath.Join(scope, "job"))
 }
 
-func limitedPackage(ctx context.Context, cmd *exec.Cmd, mib int64, stderr io.Writer) (int, bool) {
+// Only the disposable worker changes cgroups. Even a late failure (for
+// example clone3 blocked by a container) leaves the original launcher in
+// place. Retry only on an explicit setup refusal, never on a test exit code.
+func limitedPackage(ctx context.Context, cmd *exec.Cmd, mib int64, stderr io.Writer) int {
+	self, err := os.Executable()
+	if err != nil {
+		return run(ctx, cmd, stderr, nil)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer r.Close()
+	worker := exec.Command(self, append([]string{"--package-worker", strconv.FormatInt(mib, 10)}, cmd.Args...)...)
+	worker.Env = cmd.Env
+	worker.Stdin, worker.Stdout, worker.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+	worker.ExtraFiles = append([]*os.File{w}, cmd.ExtraFiles...)
+	code := run(ctx, worker, stderr, nil)
+	w.Close()
+	var reply [1]byte
+	if n, _ := r.Read(reply[:]); n == 1 && reply[0] == 'F' {
+		return run(ctx, cmd, stderr, nil)
+	}
+	return code
+}
+
+func packageWorker(ctx context.Context, args []string, stderr io.Writer) int {
+	mib, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil || len(args) < 2 || mib <= 0 {
+		return 2
+	}
+	reply := os.NewFile(3, "setup result")
+	refuse := func() int {
+		_, _ = reply.WriteString("F")
+		reply.Close()
+		return 1
+	}
 	group, err := packageGroup(ctx, mib)
 	if err != nil {
-		return 0, false
+		return refuse()
 	}
 	defer group.Close()
 	// clone3 places the command inside the limit before its first instruction.
@@ -90,12 +127,25 @@ func limitedPackage(ctx context.Context, cmd *exec.Cmd, mib int64, stderr io.Wri
 	probe := exec.CommandContext(ctx, "/bin/true")
 	probe.SysProcAttr = attr
 	if probe.Start() != nil {
-		return 0, false
+		return refuse()
 	}
 	if err := probe.Wait(); err != nil {
 		fmt.Fprintf(stderr, "cannot run within the package memory limit of %d MiB: %v\n", mib, err)
-		return 1, true
+		return 1
 	}
+	reply.Close()
+	// Acquire gives a package exactly these two descriptors. The job
+	// receives them at the same positions as on the ordinary launch path.
+	cmd := exec.Command(args[1], args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.ExtraFiles = []*os.File{os.NewFile(4, "slot"), os.NewFile(5, "ticket")}
+	root, err := os.MkdirTemp("", "test-package-")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	cleanup := filepath.Join(filepath.Dir(group.Name()), "cleanup")
+	cmd.Env = append(os.Environ(), "INTELLIGENCE_TEST_PG_ROOT="+root, "INTELLIGENCE_TEST_PG_CLEANUP="+cleanup)
 	cmd.SysProcAttr = attr
 	kill := func() {
 		if err := os.WriteFile(filepath.Join(group.Name(), "cgroup.kill"), []byte("1"), 0); err != nil {
@@ -104,16 +154,36 @@ func limitedPackage(ctx context.Context, cmd *exec.Cmd, mib int64, stderr io.Wri
 	}
 	code := run(ctx, cmd, stderr, kill)
 	kill() // also cover descendants left behind by a failed or interrupted test
+	// First let all job writers die. No new Docker owner can join cleanup
+	// after that. Wait for docker stop, including on a second interrupt.
+	for _, dir := range []string{group.Name(), cleanup} {
+		for {
+			b, err := os.ReadFile(filepath.Join(dir, "cgroup.events"))
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				code = 1
+				break
+			}
+			if strings.Contains(string(b), "populated 0") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err := os.RemoveAll(root); err != nil {
+		fmt.Fprintln(stderr, err)
+		code = 1
+	}
 	events, err := os.ReadFile(filepath.Join(group.Name(), "memory.events.local"))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1, true
+		return 1
 	}
 	if packageOOM(string(events)) {
 		fmt.Fprintf(stderr, "test exceeded the package memory limit of %d MiB (swap disabled). Run a smaller test selection or set %s if the host has room.\n", mib, packageLimitEnv)
-		return 1, true
+		return 1
 	}
-	return code, true
+	return code
 }
 
 // A global OOM victim gets an oom_kill too. Only an allocation that

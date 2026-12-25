@@ -8,6 +8,10 @@ import (
 	"os/exec"
 )
 
-func limitedPackage(context.Context, *exec.Cmd, int64, io.Writer) (int, bool) {
-	return 0, false
+func limitedPackage(ctx context.Context, cmd *exec.Cmd, _ int64, stderr io.Writer) int {
+	return run(ctx, cmd, stderr, nil)
+}
+
+func packageWorker(context.Context, []string, io.Writer) int {
+	return 2
 }
