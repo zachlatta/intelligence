@@ -3423,7 +3423,7 @@ with it its transcript, so a run keeps the agent's id and its last message (`out
 
 A workflow schedule starts a run of a workflow on a cadence, with the same input each time. The
 server fires it, not a host: every 15 seconds it claims the schedules that are due
-(`FOR UPDATE SKIP LOCKED`, so two servers never fire one slot twice, and a firing's slot is unique
+(`FOR NO KEY UPDATE SKIP LOCKED`, so two servers never fire one slot twice, and a firing's slot is unique
 per schedule) and starts each run as any workflow run starts, through the run queue, placement,
 host capacity and failed run alerts. So a schedule outlives a host, and runs on whichever host the
 workflow (or the schedule's `host`, `auto` for any connected host with the repository) names when
