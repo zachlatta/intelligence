@@ -2,12 +2,15 @@ package com.zachlatta.intelligence
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.LocusIdCompat
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -20,6 +23,7 @@ class BubbleActivity : AppCompatActivity() {
     private lateinit var prefs: AppPrefs
     private lateinit var webView: WebView
     private lateinit var configurator: WebViewConfigurator
+    private lateinit var opening: ChatOpening
     private lateinit var backCallback: OnBackPressedCallback
 
     private val windowKey = "bubble-" + UUID.randomUUID().toString()
@@ -33,6 +37,8 @@ class BubbleActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_TARGET_URL = "target_url"
         const val EXTRA_CONVERSATION_ID = "conversation_id"
+        private const val STATE_LEFT_BY_PERSON = "left_by_person"
+        private const val STATE_BY_CONFIGURATION = "by_configuration"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,6 +48,12 @@ class BubbleActivity : AppCompatActivity() {
         SystemInsets.apply(findViewById(R.id.bubble_root))
 
         prefs = AppPrefs(this)
+        opening = ChatOpening(isBubble = true, now = { Instant.now() }, screenWakes = ScreenWake.of(this)::explainsNow)
+        opening.created(
+            recreated = savedInstanceState != null,
+            byConfiguration = savedInstanceState?.getBoolean(STATE_BY_CONFIGURATION) == true,
+            leftByPerson = savedInstanceState?.getBoolean(STATE_LEFT_BY_PERSON) == true,
+        )
         webView = findViewById(R.id.bubble_webview)
 
         configurator = WebViewConfigurator(
@@ -57,6 +69,7 @@ class BubbleActivity : AppCompatActivity() {
         backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (webView.canGoBack()) {
+                    personTouched()
                     webView.goBack()
                 } else {
                     isEnabled = false
@@ -82,6 +95,7 @@ class BubbleActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isWindowResumed = true
+        opening.resumed()
         backCallback.isEnabled = true
         val reload = pendingReloadUrl
         if (!reload.isNullOrBlank()) {
@@ -97,8 +111,51 @@ class BubbleActivity : AppCompatActivity() {
 
     override fun onPause() {
         isWindowResumed = false
+        ScreenWake.checkOff(this)
+        opening.paused()
         ActiveConversationTracker.clearVisible(windowKey)
         super.onPause()
+    }
+
+    override fun onStop() {
+        opening.stopped(byConfiguration = isChangingConfigurations)
+        super.onStop()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        opening.leaving()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) {
+            opening.topLost()
+        } else if (opening.topRegained() && isWindowResumed) {
+            publishVisibilityAndClearExtraNotices()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_LEFT_BY_PERSON, opening.leftByPerson)
+        outState.putBoolean(STATE_BY_CONFIGURATION, isChangingConfigurations)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) personTouched()
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Not the volume, media or power keys.
+        if (event.action == KeyEvent.ACTION_DOWN && !event.isSystem) personTouched()
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun personTouched() {
+        val openedAt = opening.touched() ?: return
+        if (isWindowResumed) clearShownNotices(openedAt)
     }
 
     override fun onDestroy() {
@@ -182,17 +239,24 @@ class BubbleActivity : AppCompatActivity() {
 
     private fun publishVisibilityAndClearExtraNotices() {
         val ids = activeConversationIds()
+        val openedAt = opening.shown(currentUrlConversationId ?: ids.firstOrNull())
         if (ids.isEmpty()) {
             ActiveConversationTracker.clearVisible(windowKey)
             return
         }
         ActiveConversationTracker.setWindowVisible(windowKey, ids, isBubble = true)
-        // Clear pending notices and stop any active alarm for this bot while keeping the open
-        // bubble's own live host notification alive (and durably marked read so later ordinary
-        // messages can take over the bubble once collapsed).
+        clearShownNotices(openedAt)
+    }
+
+    /**
+     * Clears the bot's pending notices, and stops its alarm (an emergency's only if a person brought the
+     * chat to the front, at [openedAt]), while keeping the open bubble's own live host notification
+     * alive (and durably marked read so later ordinary messages can take over the bubble once collapsed).
+     */
+    private fun clearShownNotices(openedAt: Instant?) {
         val coord = AlertRuntime.coordinator(this)
-        for (id in ids) {
-            coord.onBubbleVisible(id)
+        for (id in activeConversationIds()) {
+            coord.onBubbleVisible(id, openedAt)
         }
     }
 

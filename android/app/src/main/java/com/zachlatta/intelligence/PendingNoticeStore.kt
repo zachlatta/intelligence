@@ -117,7 +117,8 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
     }
 
     @Synchronized
-    fun removeByConversation(conversationId: String): List<PendingNotice> = removeWhere { it.isOf(conversationId) }
+    fun removeByConversation(conversationId: String, keep: (PendingNotice) -> Boolean = { false }): List<PendingNotice> =
+        removeWhere { it.isOf(conversationId) && !keep(it) }
 
     /** Removes what the notification [notificationId] of [conversationId] stood for: one level's notices. */
     @Synchronized

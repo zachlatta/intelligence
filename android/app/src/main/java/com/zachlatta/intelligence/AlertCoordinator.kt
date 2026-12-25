@@ -105,6 +105,9 @@ class AlertCoordinator(
     /** The notices read on any device. The server sends the past week's on every connect. */
     private val readElsewhere = mutableSetOf<Long>()
 
+    /** The emergencies that sound, by notification id, and since when. */
+    private val soundingEmergencies = mutableMapOf<Int, Instant>()
+
     @Synchronized
     fun onNotificationEvent(event: NotificationEvent) {
         val level = QuietWindow.classify(event)
@@ -133,6 +136,7 @@ class AlertCoordinator(
                 val id = ConversationNotifier.notificationIdFor(event.conversationId, level)
                 store.recordAlerted(event, AlertLevel.EMERGENCY)
                 store.upsert(toPending(event, now, awaitingMorning = false))
+                soundingEmergencies[id] = now
                 sink.postAlarm(
                     notificationId = id,
                     channelId = ConversationNotifier.CHANNEL_EMERGENCY_ALARM,
@@ -185,8 +189,8 @@ class AlertCoordinator(
                     notificationId = id,
                     channelId = ConversationNotifier.CHANNEL_CONVERSATIONS,
                     event = event,
-                    // The night leaves ordinary notices to the phone's own settings; "Quiet for" does not.
-                    silent = quietFor.until(now) != null,
+                    // Only an emergency sounds at night, whatever the phone's own settings are.
+                    silent = soundsAgainAt(now) != null,
                 )
             }
         }
@@ -332,14 +336,14 @@ class AlertCoordinator(
 
     @Synchronized
     fun onSilenceTimeout(notificationId: Int) {
-        scheduler.cancelSilenceTimeout(notificationId)
+        endSound(notificationId)
         sink.silenceAlarm(notificationId)
     }
 
     @Synchronized
     fun onNotificationOpened(conversationId: String?, notificationId: Int, eventIds: Set<Long> = emptySet()) {
         if (notificationId >= 0) {
-            scheduler.cancelSilenceTimeout(notificationId)
+            endSound(notificationId)
             sink.cancel(notificationId)
         }
         if (eventIds.isNotEmpty()) {
@@ -364,7 +368,7 @@ class AlertCoordinator(
     @Synchronized
     fun onNotificationSwiped(conversationId: String?, notificationId: Int, eventIds: Set<Long> = emptySet()) {
         if (notificationId >= 0) {
-            scheduler.cancelSilenceTimeout(notificationId)
+            endSound(notificationId)
             sink.dismissed(notificationId)
         }
         if (eventIds.isNotEmpty()) {
@@ -387,12 +391,16 @@ class AlertCoordinator(
     /**
      * Called when the app shows a chat or run. [conversationId] comes from the page's URL, which has
      * a bot's slug where the server's conversation ids have its id, so notices match by URL too.
+     *
+     * [openedAt] is when a person brought it to the front ([ChatOpening]), null when it is shown for
+     * any other reason. An emergency that sounds goes on unless they did so since it began.
      */
     @Synchronized
-    fun onConversationVisible(conversationId: String) {
+    fun onConversationVisible(conversationId: String, openedAt: Instant? = null) {
         if (conversationId.isBlank()) return
-        if (clearConversation(conversationId)) silenceSummaries()
-        cancelAllIdsForConversation(conversationId)
+        val soundsOn = emergenciesNotOpened(openedAt)
+        if (clearConversation(conversationId, soundsOn)) silenceSummaries()
+        cancelAllIdsForConversation(conversationId, soundsOn)
         if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
         }
@@ -401,19 +409,22 @@ class AlertCoordinator(
     /**
      * Called when an expanded bot bubble shows a chat. Clears pending notices and stops any active
      * alarm for that bot while keeping the open bubble's own host notification alive so Android
-     * does not close the bubble while the user is reading in it.
+     * does not close the bubble while the user is reading in it. [openedAt] is as for
+     * [onConversationVisible]: an emergency that sounds stops only when a person opened the bubble.
      */
     @Synchronized
-    fun onBubbleVisible(conversationId: String) {
+    fun onBubbleVisible(conversationId: String, openedAt: Instant? = null) {
         if (conversationId.isBlank()) return
-        val removed = store.removeByConversation(conversationId)
+        val soundsOn = emergenciesNotOpened(openedAt)
+        val removed = store.removeByConversation(conversationId) { notificationIdOf(it) in soundsOn }
         store.recordDismissed(removed.map { it.eventId })
         lateBatch.removeAll { it.isOf(conversationId) }
         val convIds = (removed.map { it.conversationId } + conversationId).distinct()
         for (cid in convIds) {
             for (level in AlertLevel.entries) {
                 val id = ConversationNotifier.notificationIdFor(cid, level)
-                scheduler.cancelSilenceTimeout(id)
+                if (id in soundsOn) continue
+                endSound(id)
                 sink.cancelKeepingOpenBubble(id)
             }
         }
@@ -581,23 +592,39 @@ class AlertCoordinator(
         }
     }
 
-    /** Drops and cancels every notice of [conversationId]; reports whether there were any. */
-    private fun clearConversation(conversationId: String): Boolean {
-        val removed = store.removeByConversation(conversationId)
+    /** The sounding emergencies, by notification id, but for those a person has opened something for since. */
+    private fun emergenciesNotOpened(openedAt: Instant?): Set<Int> =
+        soundingEmergencies.filterValues { openedAt == null || openedAt < it }.keys.toSet()
+
+    private fun notificationIdOf(n: PendingNotice): Int =
+        ConversationNotifier.notificationIdFor(n.conversationId, QuietWindow.classify(n.toEvent()))
+
+    private fun endSound(notificationId: Int) {
+        soundingEmergencies.remove(notificationId)
+        scheduler.cancelSilenceTimeout(notificationId)
+    }
+
+    /**
+     * Drops and cancels every notice of [conversationId] but those under the notification ids [keep];
+     * reports whether there were any.
+     */
+    private fun clearConversation(conversationId: String, keep: Set<Int> = emptySet()): Boolean {
+        val removed = store.removeByConversation(conversationId) { notificationIdOf(it) in keep }
         store.recordDismissed(removed.map { it.eventId })
         lateBatch.removeAll { it.isOf(conversationId) }
-        removed.map { it.conversationId }.distinct().forEach { cancelAllIdsForConversation(it) }
+        removed.map { it.conversationId }.distinct().forEach { cancelAllIdsForConversation(it, keep) }
         return removed.isNotEmpty()
     }
 
-    private fun cancelAllIdsForConversation(conversationId: String) {
+    private fun cancelAllIdsForConversation(conversationId: String, keep: Set<Int> = emptySet()) {
         for (level in AlertLevel.entries) {
-            cancelId(ConversationNotifier.notificationIdFor(conversationId, level))
+            val id = ConversationNotifier.notificationIdFor(conversationId, level)
+            if (id !in keep) cancelId(id)
         }
     }
 
     private fun cancelId(notificationId: Int) {
-        scheduler.cancelSilenceTimeout(notificationId)
+        endSound(notificationId)
         sink.cancel(notificationId)
     }
 

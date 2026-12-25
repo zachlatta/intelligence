@@ -22,8 +22,8 @@
     <string name="quiet_for_end">End now</string>
     <string name="quiet_for_ended">Quiet time ended.</string>
     <plurals name="quiet_for_ended_unread">
-        <item quantity="one">Quiet time ended. %1$d urgent notice came and is unread.</item>
-        <item quantity="other">Quiet time ended. %1$d urgent notices came and are unread.</item>
+        <item quantity="one">Quiet time ended. %1$d urgent notice came and is unread. It will not ring later.</item>
+        <item quantity="other">Quiet time ended. %1$d urgent notices came and are unread. They will not ring later.</item>
     </plurals>
     <plurals name="quiet_for_ended_night">
         <item quantity="one">Quiet time ended, but it is night: %1$d unread urgent notice sounds at %2$s.</item>

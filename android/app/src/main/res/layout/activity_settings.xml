@@ -30,6 +30,7 @@
             android:id="@+id/input_server_url"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:autofillHints="url"
             android:hint="@string/server_url_hint"
             android:inputType="textUri"
@@ -39,6 +40,7 @@
             android:id="@+id/checkbox_suppress_web_push"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_marginTop="12dp"
             android:checked="true"
             android:text="@string/suppress_web_push_label" />
@@ -67,6 +69,7 @@
                 android:id="@+id/input_quiet_start"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="23:00"
                 android:inputType="time"
@@ -82,6 +85,7 @@
                 android:id="@+id/input_quiet_end"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:hint="08:00"
                 android:inputType="time"
@@ -92,6 +96,7 @@
             android:id="@+id/btn_save_open"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_marginTop="16dp"
             android:text="@string/save_and_open" />
 
@@ -111,6 +116,8 @@
             android:background="?attr/selectableItemBackground"
             android:clickable="true"
             android:focusable="true"
+            android:gravity="center_vertical"
+            android:minHeight="48dp"
             android:paddingVertical="8dp"
             android:textColor="@color/intelligence_accent"
             android:textSize="14sp"
@@ -120,6 +127,7 @@
             android:id="@+id/btn_permissions"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_marginTop="12dp"
             android:text="@string/grant_permissions" />
 
@@ -127,6 +135,7 @@
             android:id="@+id/btn_reconnect"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_marginTop="8dp"
             android:text="@string/reconnect_stream" />
 

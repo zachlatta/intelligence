@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.widget.FrameLayout
@@ -12,12 +14,14 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.time.Instant
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: AppPrefs
     private lateinit var webView: WebView
     private lateinit var configurator: WebViewConfigurator
+    private lateinit var opening: ChatOpening
     private var quietForBar: QuietForBar? = null
 
     private var loadedServerUrl: String = ""
@@ -37,6 +41,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_EVENT_IDS = "event_ids"
         private const val REQ_INITIAL_PERMS = 4101
         private const val ACTIVITY_KEY = "main"
+        private const val STATE_LEFT_BY_PERSON = "left_by_person"
+        private const val STATE_BY_CONFIGURATION = "by_configuration"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,6 +52,12 @@ class MainActivity : AppCompatActivity() {
         SystemInsets.apply(findViewById(R.id.main_root))
 
         prefs = AppPrefs(this)
+        opening = ChatOpening(isBubble = false, now = { Instant.now() }, screenWakes = ScreenWake.of(this)::explainsNow)
+        opening.created(
+            recreated = savedInstanceState != null,
+            byConfiguration = savedInstanceState?.getBoolean(STATE_BY_CONFIGURATION) == true,
+            leftByPerson = savedInstanceState?.getBoolean(STATE_LEFT_BY_PERSON) == true,
+        )
         if (prefs.lastAppVersionCode == 0) {
             prefs.lastAppVersionCode = BuildConfig.VERSION_CODE
         }
@@ -53,7 +65,8 @@ class MainActivity : AppCompatActivity() {
             ensureChannels()
             pruneLegacyShortcuts()
         }
-        handleOpenedNotification(intent)
+        // A window that Android builds anew has the intent it once started with: a notice tapped long ago.
+        if (savedInstanceState == null) handleOpenedNotification(intent)
         if (BuildConfig.BOTS_ONLY) quietForBar = QuietForBar(this)
 
         // Allow optional server_url intent extra ONLY during first-time setup (when blank)
@@ -93,6 +106,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 if (webView.canGoBack()) {
+                    personTouched()
                     webView.goBack()
                 } else {
                     isEnabled = false
@@ -108,6 +122,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        opening.newIntent()
         handleOpenedNotification(intent)
         if (prefs.serverUrl.isBlank()) {
             intent.getStringExtra(EXTRA_SERVER_URL)?.let { raw ->
@@ -118,8 +133,10 @@ class MainActivity : AppCompatActivity() {
         }
         val server = prefs.serverUrl
         if (server.isBlank()) return
-        if (performNotificationButton(server, intent)) return
         val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent.getStringExtra(EXTRA_TARGET_URL))
+        // The tap opens this page, not the chat that is still on screen until it loads.
+        if (safeTarget != null) handlePageAddress(safeTarget)
+        if (performNotificationButton(server, intent)) return
         if (safeTarget != null) {
             configurator.loadUrl(safeTarget)
         } else if (server != loadedServerUrl) {
@@ -131,6 +148,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isWindowResumed = true
+        opening.resumed()
         quietForBar?.onResume()
         publishMainVisibility()
         val server = prefs.serverUrl
@@ -153,8 +171,51 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         quietForBar?.onPause()
         isWindowResumed = false
+        ScreenWake.checkOff(this)
+        opening.paused()
         ActiveConversationTracker.clearVisible(ACTIVITY_KEY)
         super.onPause()
+    }
+
+    override fun onStop() {
+        opening.stopped(byConfiguration = isChangingConfigurations)
+        super.onStop()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        opening.leaving()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) {
+            opening.topLost()
+        } else if (opening.topRegained() && isWindowResumed) {
+            publishMainVisibility()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_LEFT_BY_PERSON, opening.leftByPerson)
+        outState.putBoolean(STATE_BY_CONFIGURATION, isChangingConfigurations)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) personTouched()
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Not the volume, media or power keys.
+        if (event.action == KeyEvent.ACTION_DOWN && !event.isSystem) personTouched()
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun personTouched() {
+        val openedAt = opening.touched() ?: return
+        if (isWindowResumed) clearShownNotices(openedAt)
     }
 
     override fun onDestroy() {
@@ -239,15 +300,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun publishMainVisibility() {
         val conv = currentConversationId
+        // Until the first page is there the window shows nothing yet that could have been opened.
+        val openedAt = if (lastLoadedUrl.isBlank()) null else opening.shown(conv)
         if (conv.isNullOrBlank()) {
             ActiveConversationTracker.clearVisible(ACTIVITY_KEY)
             return
         }
-        val aliases = ActiveConversationTracker.aliasesFor(conv)
-        ActiveConversationTracker.setWindowVisible(ACTIVITY_KEY, aliases, isBubble = false)
+        ActiveConversationTracker.setWindowVisible(ACTIVITY_KEY, ActiveConversationTracker.aliasesFor(conv), isBubble = false)
+        clearShownNotices(openedAt)
+    }
+
+    /** Clears the notices of the chat on screen, which a person brought there at [openedAt], if one did. */
+    private fun clearShownNotices(openedAt: Instant?) {
+        val conv = currentConversationId?.takeIf { it.isNotBlank() } ?: return
         val coord = AlertRuntime.coordinator(this)
-        for (id in aliases) {
-            coord.onConversationVisible(id)
+        for (id in ActiveConversationTracker.aliasesFor(conv)) {
+            coord.onConversationVisible(id, openedAt)
         }
     }
 

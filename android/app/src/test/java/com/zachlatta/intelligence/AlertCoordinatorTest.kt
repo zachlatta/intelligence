@@ -638,6 +638,146 @@ class AlertCoordinatorTest {
         assertTrue(h.store.allPending().isEmpty())
     }
 
+    // A sounding emergency stops only by a touch.
+
+    private val emergencyId = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.EMERGENCY)
+
+    /** Shows [bot]'s chat in the app and in a bubble, by its URL id and by its server id. */
+    private fun Harness.shows(bot: String, openedAt: Instant? = null) {
+        for (id in listOf("bot-$bot", "bot-id-of-$bot")) {
+            coordinator.onConversationVisible(id, openedAt)
+            coordinator.onBubbleVisible(id, openedAt)
+        }
+    }
+
+    private fun Harness.assertSounds(why: String) {
+        assertFalse("$why: cancelled", emergencyId in sink.cancelled)
+        assertFalse("$why: silenced", emergencyId in sink.silenced)
+        assertNotNull("$why: its end stays set", scheduler.silenceTimers[emergencyId])
+        assertTrue("$why: still unread", store.allPending().any { it.conversationId == "bot-id-of-scout" })
+    }
+
+    @Test
+    fun anEmergencyKeepsSoundingWhenItsChatIsShownWithoutATouch() {
+        for (ringsFirst in listOf(false, true)) {
+            val h = night()
+            if (!ringsFirst) h.shows("scout")
+            h.sink.cancelled.clear()
+            h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+            h.now = h.now.plusSeconds(5)
+            h.shows("scout")
+            h.shows("scout")
+            h.assertSounds("page loaded")
+            assertFalse(h.store.isDismissed(1))
+        }
+    }
+
+    @Test
+    fun anEmergencyStopsWhenAPersonBringsItsChatToTheFront() {
+        for (bubble in listOf(false, true)) {
+            val h = night()
+            h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+            h.now = h.now.plusSeconds(5)
+            if (bubble) h.coordinator.onBubbleVisible("bot-scout", h.now) else h.coordinator.onConversationVisible("bot-scout", h.now)
+            assertTrue(emergencyId in h.sink.cancelled)
+            assertNull(h.scheduler.silenceTimers[emergencyId])
+            assertTrue(h.store.allPending().isEmpty())
+        }
+    }
+
+    @Test
+    fun anEmergencyThatStartsAfterTheChatWasOpenedSoundsOnWhenThePageFinishes() {
+        val h = night()
+        val tapped = h.now
+        h.now = h.now.plusSeconds(2)
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+        h.now = h.now.plusSeconds(2)
+        h.shows("scout", openedAt = tapped)
+        h.assertSounds("opened before it began")
+    }
+
+    @Test
+    fun anEmergencyKeepsSoundingWhenAnotherBotsChatOrNoticeIsOpened() {
+        val h = night()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "maple", level = "emergency"))
+        h.now = h.now.plusSeconds(3)
+        h.shows("maple", openedAt = h.now)
+        val maple = ConversationNotifier.notificationIdFor("bot-id-of-maple", AlertLevel.EMERGENCY)
+        assertTrue(maple in h.sink.cancelled)
+        h.coordinator.onNotificationOpened("bot-id-of-maple", maple, setOf(2))
+        h.coordinator.onNotificationSwiped("bot-id-of-maple", maple, setOf(2))
+        h.assertSounds("another bot")
+    }
+
+    @Test
+    fun aPageLoadStillClearsTheOtherNoticesOfTheBotWhileItsEmergencySounds() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "scout", urgency = "normal"))
+        h.coordinator.onNotificationEvent(h.serverEvent(3, "scout", level = "emergency"))
+        h.shows("scout")
+        assertEquals(listOf(3L), h.store.allPending().map { it.eventId })
+        assertTrue(ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.URGENT) in h.sink.cancelled)
+        h.assertSounds("urgent cleared")
+    }
+
+    @Test
+    fun anEmergencyWhoseSoundHasEndedIsReadByAnOpenChatAsBefore() {
+        val h = night()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+        h.now = h.now.plusSeconds(25)
+        h.coordinator.onSilenceTimeout(emergencyId)
+        assertEquals(1, h.store.allPending().size)
+        h.shows("scout")
+        assertTrue(h.store.allPending().isEmpty())
+    }
+
+    @Test
+    fun anEmergencySoundsOnThroughQuietForTheClockAndOtherNotices() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+        h.coordinator.startQuietFor(1)
+        h.assertSounds("quiet time started")
+        h.coordinator.endQuietForEarly()
+        h.assertSounds("quiet time ended")
+        h.coordinator.onTimezoneOrSettingsChanged()
+        h.assertSounds("clock or zone set")
+        h.coordinator.onMorningAlarmFired()
+        h.assertSounds("morning")
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "scout"))
+        h.coordinator.onNotificationEvent(h.serverEvent(3, "scout", urgency = "normal"))
+        h.coordinator.onUnreadReplayEvent(h.serverEvent(1, "scout", level = "emergency"))
+        h.assertSounds("more notices")
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", setOf(1, 2, 3))
+        h.assertSounds("read elsewhere")
+    }
+
+    // An ordinary notice makes no sound at night, and does not wait for the morning.
+
+    @Test
+    fun anOrdinaryNoticeIsSilentAtNightAndNeverSoundsLater() {
+        for ((hour, minute, silent) in listOf(
+            Triple(22, 59, false),
+            Triple(23, 0, true),
+            Triple(2, 30, true),
+            Triple(7, 59, true),
+            Triple(8, 0, false),
+        )) {
+            val at = "%02d:%02d".format(hour, minute)
+            val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, hour, minute))
+            h.coordinator.onNotificationEvent(h.normalEvent(1))
+            val post = h.sink.posts.single()
+            assertEquals(at, "normal", post.kind)
+            assertEquals(at, ConversationNotifier.CHANNEL_CONVERSATIONS, post.channelId)
+            assertEquals("$at: silent", silent, post.silent)
+            assertFalse("$at: does not wait for the morning", h.store.allPending().single().awaitingMorningAlarm)
+            assertNull("$at: no wake", h.scheduler.morningWakeAt)
+            h.coordinator.onMorningAlarmFired()
+            assertEquals("$at: no sound later", 0, h.sink.alarmPosts().size)
+        }
+    }
+
     @Test
     fun openingOrSwipingOneOfSeveralStopsTheSoundForAll() {
         for (how in listOf("opened", "swiped", "chat")) {

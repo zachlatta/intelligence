@@ -8,6 +8,7 @@ import android.text.format.DateFormat
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -71,15 +72,24 @@ class QuietForBar(private val activity: AppCompatActivity) {
             val pad = (16 * resources.displayMetrics.density).toInt()
             setPadding(pad, pad / 2, pad, 0)
         }
+        // In one scrolling view with the choices: at a large text size Android squeezes the two apart.
+        choices.addView(
+            TextView(activity).apply {
+                text = activity.getString(R.string.quiet_for_explained, clock(nightEnds))
+                setTextAppearance(androidx.appcompat.R.style.TextAppearance_AppCompat_Subhead)
+                val side = (8 * resources.displayMetrics.density).toInt()
+                setPadding(side, 0, side, side)
+            },
+        )
         val dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.quiet_for_title)
-            .setMessage(activity.getString(R.string.quiet_for_explained, clock(nightEnds)))
-            .setView(choices)
+            .setView(ScrollView(activity).apply { addView(choices) })
             .setNegativeButton(android.R.string.cancel, null)
             .create()
         for (hours in QuietFor.HOURS) {
             val button = Button(activity).apply {
                 isAllCaps = false
+                minimumHeight = (MIN_TOUCH_DP * resources.displayMetrics.density).toInt()
                 val until = clock(now.plus(Duration.ofHours(hours.toLong())))
                 text = resources.getQuantityString(R.plurals.quiet_for_choice, hours, hours, until)
                 setOnClickListener {
@@ -97,14 +107,24 @@ class QuietForBar(private val activity: AppCompatActivity) {
         val ended = coordinator.endQuietForEarly()
         val n = ended.unreadUrgent
         val message = when {
-            n == 0 -> activity.getString(R.string.quiet_for_ended)
+            n == 0 -> null
             ended.soundsAt == null -> activity.resources.getQuantityString(R.plurals.quiet_for_ended_unread, n, n)
             else -> activity.resources.getQuantityString(R.plurals.quiet_for_ended_night, n, n, clock(ended.soundsAt))
         }
-        Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+        if (message == null) {
+            Toast.makeText(activity, R.string.quiet_for_ended, Toast.LENGTH_LONG).show()
+        } else {
+            // Android cuts a toast after two lines, and this must be read to its end.
+            AlertDialog.Builder(activity).setMessage(message).setPositiveButton(android.R.string.ok, null).show()
+        }
         show()
     }
 
     /** [at] in the phone's own time and its 12- or 24-hour form. */
     private fun clock(at: Instant): String = DateFormat.getTimeFormat(activity).format(Date.from(at))
+
+    private companion object {
+        /** What Android asks for of anything that is tapped. */
+        const val MIN_TOUCH_DP = 48
+    }
 }

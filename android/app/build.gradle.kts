@@ -11,8 +11,8 @@ android {
         applicationId = "com.zachlatta.intelligence"
         minSdk = 30
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -67,6 +67,8 @@ android {
     testOptions {
         // Lets local tests subclass Context and Intent instead of throwing from android.jar's stubs.
         unitTests.isReturnDefaultValues = true
+        // Robolectric builds the app's real screens and windows from its resources.
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -79,6 +81,7 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }
 
 tasks.register("testDebugUnitTest") {
