@@ -46,6 +46,7 @@ func TestAnAnswerWaitsForTheRunningGoalAndIsNotLost(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	b := f.bot(f.ann, "scout")
+	f.maxGoals("scout", 1)
 	var goals []Goal
 	for _, title := range []string{"Sort the photos", "Count the lamps"} { // both older than the goal that asks
 		start := false

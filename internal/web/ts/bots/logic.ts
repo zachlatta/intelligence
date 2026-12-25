@@ -51,6 +51,7 @@ export interface BotFormValues {
   host: string;
   notifyPolicy: string;
   maxTurns?: string;
+  maxGoals?: string;
   quietStart: string;
   quietEnd: string;
   quietTz: string;
@@ -105,6 +106,8 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
   if (v.ownerMain !== undefined) spec.ownerMain = v.ownerMain && !sharesCheckout(v); // left out, the server decides
   const turns = (v.maxTurns ?? "").trim();
   if (turns !== "") spec.maxTurns = Number(turns);
+  const goals = (v.maxGoals ?? "").trim();
+  if (goals !== "") spec.maxGoals = Number(goals);
   return spec;
 }
 
@@ -139,6 +142,7 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   if (v.commsWakes !== undefined) patch.commsWakesEnabled = v.commsWakes;
   if (v.allowEmergencyNotices !== undefined) patch.allowEmergencyNotices = v.allowEmergencyNotices;
   if (v.maxTurns !== undefined) patch.maxTurns = Number(v.maxTurns.trim()); // emptied: 0, the default
+  if (v.maxGoals !== undefined) patch.maxGoals = Number(v.maxGoals.trim()); // emptied: 0, the default
   if (v.reflectEnabled !== undefined) patch.reflectEnabled = v.reflectEnabled;
   if (v.reflectEveryHours) patch.reflectEveryHours = Number(v.reflectEveryHours);
   return patch;
@@ -232,7 +236,8 @@ export function revisionsQuery(botId: string, path: string): string {
 export function goalsQuery(botId: string): string {
   return `SELECT id::text, bot_id::text, thread_id::text, title, objective, criteria, status, created_by,
 round_count, max_rounds, stall_count, stall_limit, audit_done, tokens_used, elapsed_ms,
-last_progress, blocked_reason, pause_reason, audit_summary, created_at, updated_at, completed_at
+last_progress, blocked_reason, pause_reason, audit_summary, created_at, updated_at, completed_at,
+(SELECT bot_goal_limit(b) FROM bots b WHERE b.id = bot_goals.bot_id)
 FROM bot_goals WHERE bot_id = ${sqlLiteral(botId)}::uuid
 ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'active' THEN 1 WHEN 'auditing' THEN 2 WHEN 'queued' THEN 3 WHEN 'paused' THEN 4 ELSE 5 END,
 CASE WHEN status = 'queued' THEN extract(epoch FROM created_at) ELSE -extract(epoch FROM updated_at) END

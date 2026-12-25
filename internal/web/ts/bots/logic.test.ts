@@ -190,6 +190,11 @@ describe("logic", () => {
     has(botSpec(form({ maxTurns: "2" })), { maxTurns: 2 });
     has(botSpec(form({ maxTurns: "1" })), { maxTurns: 1 });
     expect("maxTurns" in botSpec(form({ maxTurns: "" }))).toBe(false);
+    has(botSpec(form({ maxGoals: "3" })), { maxGoals: 3 });
+    expect("maxGoals" in botSpec(form({ maxGoals: "" }))).toBe(false);
+    has(botPatch(form({ maxGoals: "1" })), { maxGoals: 1 });
+    has(botPatch(form({ maxGoals: "" })), { maxGoals: 0 });
+    expect("maxGoals" in botPatch(form())).toBe(false);
     has(botPatch(form({ maxTurns: "3" })), { maxTurns: 3 });
     has(botPatch(form({ maxTurns: "" })), { maxTurns: 0 });
     expect("maxTurns" in botPatch(form())).toBe(false);

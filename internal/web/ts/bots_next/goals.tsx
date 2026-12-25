@@ -59,6 +59,8 @@ export function GoalsTab({ bot }: { bot: BotRosterRow }): ReactNode {
   const goals = (rows ?? []).map(goalRow);
   const open = goals.filter((g) => OPEN.has(g.status));
   const past = goals.filter((g) => !OPEN.has(g.status));
+  const running = open.filter((g) => g.status === "active" || g.status === "auditing").length;
+  const most = Number(rows?.[0]?.[22] ?? 0) || 0;
   const create = async (e: FormEvent<HTMLFormElement>): Promise<void> => {
     e.preventDefault();
     const d = new FormData(e.currentTarget);
@@ -82,6 +84,9 @@ export function GoalsTab({ bot }: { bot: BotRosterRow }): ReactNode {
         </form>
       )}
       {error && <p className="text-red">{error}</p>}
+      {most > 0 && (running > 1 || open.some((g) => g.status === "queued")) && (
+        <p className="meta" data-goals-at-once>Working on {running} of at most {most} at once; the others wait, oldest first. <Link to={{ bot: Engine.refOf(bot), tab: "settings" }} className="text-link hover:underline">Change it in Settings</Link></p>
+      )}
       {open.map((g) => <GoalCard key={g.id} bot={bot} goal={g} open />)}
       {rows && !open.length && <p className="meta">No open goals. Type <span className="mono">/goal &lt;objective&gt;</span> in chat, or start one here.</p>}
       {past.length > 0 && (

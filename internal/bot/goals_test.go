@@ -66,6 +66,8 @@ func TestGoalLifecycleAuditAndFIFOPromotion(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	f.maxGoals("builder", 1)
+
 	// Create goal 1 (starts active + queues round 1) and goal 2 (starts queued behind goal 1).
 	g1, err := f.s.CreateGoal(f.ctx, f.ann, Owner("ann"), b.ID, CreateGoalInput{
 		Objective: "Write full documentation and verify examples",

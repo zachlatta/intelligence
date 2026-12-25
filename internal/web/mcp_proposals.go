@@ -148,6 +148,7 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`notifyPolicy?, ` +
 	`maxTurns?, ` +
 	`turnLimitMinutes?, ` +
+	`maxGoals?, ` +
 	`ownerMain?, ` +
 	`quietHours?, ` +
 	`files?} ` +
@@ -167,6 +168,7 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`turnLimitMinutes (how long one of its chat, routine or topic turns may run before it is stopped, 15 to 240; 0 for the default, 20), ` +
 	`maxTurns (how many of its turns run at once, 1 to 20; new bots default to 2, existing bots with NULL stay at 1, ` +
 	`and 0 resets to the legacy default of 1 on update; e.g. {"maxTurns": 3} lets it chat while a goal and a routine run), ` +
+	`maxGoals (how many goals it works on at once, 1 to 5, the others wait, oldest first; 0 for the default, 2; one while its turns share a checkout, whatever is set), ` +
 	`ownerMain (true makes its main chat only the owner and the bot: other bots', agents' and Intelligence's messages, ` +
 	`goals and routines go to one background thread, which reaches the owner only with a reason; false turns it off and loses nothing), ` +
 	`allowEmergencyNotices (true lets it send --urgency emergency notices, which sound on the phone even at night; only the owner can approve turning it on) and ` +

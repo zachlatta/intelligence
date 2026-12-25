@@ -1,7 +1,7 @@
 // A bot's settings, and the fields they share with the page that makes a bot (studio.tsx), sent as
 // ../bots/logic.ts botSpec and botPatch make them.
 
-import { cloneElement, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
+import { cloneElement, useEffect, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotReflectResponse, BotRosterRow } from "../api/types.gen";
 import { Unarchive } from "./archive";
@@ -19,7 +19,7 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
     name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"), legacyPrompt: d.has("legacyPrompt"),
     reflectEnabled: d.has("reflectEnabled"), reflectEveryHours: v("reflectEveryHours"), allowEmergencyNotices: d.has("allowEmergencyNotices"), modelGroup: v("modelGroup"),
     bgModelGroup: v("bgModelGroup"), preferModel: v("useFirst") === "model", bgPreferModel: v("bgUseFirst") === "model", model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
-    runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), maxTurns: v("maxTurns"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
+    runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), maxTurns: v("maxTurns"), maxGoals: v("maxGoals"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
     quietTz: v("quietTz"), repo: v("repo"), repoUrl: v("repoUrl"), ...(d.has("commsShown") ? { commsWakes: d.has("commsWakes") } : {}),
   };
 }
@@ -64,6 +64,10 @@ interface ModelFieldEvents {
 
 /** ModelFields are what both forms say about how a bot runs. */
 export function ModelFields({ now, choices, isNew, events }: { now: Defaults; choices: Choices | string; isNew?: boolean; events?: ModelFieldEvents }): ReactNode {
+  // what is in the form now, not what was saved: the reason shows as soon as a repository is put in
+  const [checkout, setCheckout] = useState({ runtime: now.runtime ?? "paseo", repo: now.repo ?? "", repoUrl: now.repoUrl ?? "" });
+  const typed = (e: ChangeEvent<HTMLInputElement | HTMLSelectElement>): void => setCheckout((c) => ({ ...c, [e.target.name]: e.target.value }));
+  const sharesCheckout = checkout.runtime === "paseo" && !!(checkout.repo.trim() || checkout.repoUrl.trim());
   if (typeof choices === "string") return <p className="meta">{choices}</p>; // the choices first: a select cannot start on one it does not have
   const { groups, hosts, models } = choices;
   const options = groups.map((g) => <option key={String(g[0])} value={String(g[0])}>{String(g[1])}</option>);
@@ -83,13 +87,15 @@ export function ModelFields({ now, choices, isNew, events }: { now: Defaults; ch
       </div>
       <datalist id="bots-next-models">{models.map((m) => <option key={String(m[0])} value={String(m[0])}>{String(m[1])}</option>)}</datalist>
       <div className={FIELDS}>
-        <Field label="Runtime"><select name="runtime" defaultValue={now.runtime ?? "paseo"} onChange={events?.onRuntime ? (e) => events.onRuntime?.(e.target.value) : undefined}><option value="paseo">V1 Paseo (an agent on an enrolled host)</option><option value="container">V2 Container</option></select></Field>
+        <Field label="Runtime"><select name="runtime" defaultValue={now.runtime ?? "paseo"} onChange={(e) => { typed(e); events?.onRuntime?.(e.target.value); }}><option value="paseo">V1 Paseo (an agent on an enrolled host)</option><option value="container">V2 Container</option></select></Field>
         <Field label="Host"><select name="host" defaultValue={now.host ?? ""}><option value="">any connected host</option>{hosts.map((h) => <option key={String(h[0])}>{String(h[0])}</option>)}
           {now.host && !hosts.some((h) => h[0] === now.host) && <option>{now.host}</option>}</select></Field>
         <Field label="Turns at once" hint="1 always kept for chat; new bots default to 2">
           <input name="maxTurns" type="number" min={1} max={20} placeholder={isNew ? "2" : "1 (default)"} defaultValue={now.maxTurns ?? (isNew ? "2" : "")} />
         </Field>
+        <Field label="Goals at once" hint="1 to 5; the others wait"><input name="maxGoals" type="number" min={1} max={5} placeholder="2 (default)" defaultValue={now.maxGoals} /></Field>
       </div>
+      {sharesCheckout && <p className="meta" role="status" data-one-goal>It works on one goal at a time, whatever Goals at once says: its turns share the attached repository's checkout, and two goals would edit the same files.</p>}
       <div className={FIELDS}>
         <Field label="Notifications"><select name="notifyPolicy" defaultValue={now.notifyPolicy ?? "important"}><option value="important">important (normal and urgent)</option><option value="all">all</option><option value="urgent_only">urgent only</option><option value="none">none</option></select></Field>
         <Field label="Quiet from"><input name="quietStart" type="time" defaultValue={now.quietStart} /></Field>
@@ -97,8 +103,8 @@ export function ModelFields({ now, choices, isNew, events }: { now: Defaults; ch
         <Field label="Quiet time zone"><input name="quietTz" placeholder={browserTz()} defaultValue={now.quietTz} /></Field>
       </div>
       <div className={FIELDS}>
-        <Field label="Attached repository" hint="checkout path; optional"><input name="repo" className="mono" defaultValue={now.repo} onChange={events?.onRepo ? (e) => events.onRepo?.(e.target.value) : undefined} /></Field>
-        <Field label="Repository URL" hint="github.com/owner/name"><input name="repoUrl" className="mono" defaultValue={now.repoUrl} onChange={events?.onRepoUrl ? (e) => events.onRepoUrl?.(e.target.value) : undefined} /></Field>
+        <Field label="Attached repository" hint="checkout path; optional"><input name="repo" className="mono" defaultValue={now.repo} onChange={(e) => { typed(e); events?.onRepo?.(e.target.value); }} /></Field>
+        <Field label="Repository URL" hint="github.com/owner/name"><input name="repoUrl" className="mono" defaultValue={now.repoUrl} onChange={(e) => { typed(e); events?.onRepoUrl?.(e.target.value); }} /></Field>
       </div>
     </>
   );
@@ -131,7 +137,7 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
     name: col(0), emoji: col(1), role: col(2), primary: r[3] === true, modelGroup: col(4), bgModelGroup: col(5), model: both(col(6), col(7)), thinking: col(8),
     bgModel: both(col(9), col(10)), bgThinking: col(11), runtime: col(12), host: col(13), notifyPolicy: col(14), quietStart: col(15), quietEnd: col(16),
     quietTz: col(17), repo: col(18), repoUrl: col(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true, legacyPrompt: r[23] === true, commsWakes: r[24] === true, allowEmergencyNotices: r[25] === true, maxTurns: col(26),
-    reflectEnabled: r[27] === true, reflectEveryHours: col(28),
+    reflectEnabled: r[27] === true, reflectEveryHours: col(28), maxGoals: col(32),
   };
   // It shows the last answer it had until a new one comes, and starts over with that when it says otherwise: saved as they
   // were, old settings would undo what was changed since. What the reader has begun to change stays, and so does their place.

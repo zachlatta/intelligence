@@ -41,7 +41,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--prefer-model] [--bg-prefer-model]
       [--shape <shape>] [--color <color>] [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--max-goals <n>] [--owner-main[=false]]
       [--reflect=true|false] [--reflect-every <hours>]                               (needs create; primary also needs bot_edit)
       [--turn-limit <minutes>]
       A bot is drawn as a character with eyes. --shape is one of orb, cloud, squircle, spark, clover, heart, flower,
@@ -61,7 +61,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--max-goals <n>] [--owner-main[=false]]
       [--turn-limit <minutes>]
       [--allow-emergency[=false]] [--reflect=true|false] [--reflect-every <hours>] [--keep-host[=false]]
                                                       (needs bot_edit; granting --allow-emergency requires owner approval in settings or via proposal)
@@ -72,6 +72,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       Raise it only for a bot whose turns must be long: heavy work belongs in a workflow run.
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. New bots default to 2; 0 resets to the legacy default of 1.
+      --max-goals is how many goals it works on at once (1 to 5; 0 for the default, 2); the others wait, oldest
+      first. Their rounds share its turns at once. While its turns share a checkout it keeps to one.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
@@ -374,6 +376,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	maxRounds := fs.Int("max-rounds", 0, "")
 	stallLimit := fs.Int("stall-limit", 0, "")
 	maxTurns := fs.Int("max-turns", 0, "")
+	maxGoals := fs.Int("max-goals", 0, "")
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
 	ack := fs.Bool("ack", false, "")
@@ -504,6 +507,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if visited["max-turns"] {
 			spec["maxTurns"] = *maxTurns
 		}
+		if visited["max-goals"] {
+			spec["maxGoals"] = *maxGoals
+		}
 		return spec
 	}
 	buildUpdatePatch := func() map[string]any {
@@ -525,6 +531,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		setGiven(patch, visited)
 		if visited["max-turns"] {
 			patch["maxTurns"] = *maxTurns
+		}
+		if visited["max-goals"] {
+			patch["maxGoals"] = *maxGoals
 		}
 		return patch
 	}

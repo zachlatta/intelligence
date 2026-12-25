@@ -279,11 +279,11 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
 
 /**
  * threadGoals are the bot's live goals that work in this thread, those that wait for an answer first.
- * The main chat also has the ones that wait in other threads: that is where their owner looks. One whose
+ * The main chat has them all, each a way to its thread: that is where their owner looks. One whose
  * question is a post there is not said twice.
  */
 export function threadGoals(t: ThreadState, threadId: string, main = false): BotStreamGoal[] {
-  const goals = (t.bot?.goals ?? []).filter((g) => g.threadId === threadId || (main && g.status === "needs_input" && !g.posted));
+  const goals = (t.bot?.goals ?? []).filter((g) => g.threadId === threadId || (main && !(g.status === "needs_input" && g.posted)));
   return [...goals.filter((g) => g.status === "needs_input"), ...goals.filter((g) => g.status !== "needs_input")];
 }
 

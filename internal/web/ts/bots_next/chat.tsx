@@ -600,6 +600,8 @@ function Question({ text, lines }: { text: string; lines: number }): ReactNode {
 function GoalStrip({ bot, goal, threadId, lines }: { bot: BotRosterRow; goal: BotStreamGoal; threadId: string; lines: number }): ReactNode {
   const engine = useEngine();
   const goals = (): void => engine.router.go({ bot: Engine.refOf(bot), thread: threadId === bot.defaultThreadId ? "" : threadId, tab: "goals" });
+  const elsewhere = goal.threadId !== threadId;
+  const open = (): void => (elsewhere ? engine.router.go({ bot: Engine.refOf(bot), thread: goal.threadId === bot.defaultThreadId ? "" : goal.threadId }) : goals());
   const strip = "flex shrink-0 items-center gap-2.5 border-0 border-b border-solid border-line px-4 py-1.5";
   if (goal.status === "needs_input") {
     return (
@@ -619,7 +621,7 @@ function GoalStrip({ bot, goal, threadId, lines }: { bot: BotRosterRow; goal: Bo
   }
   return (
     <div data-goal-strip={goal.id} className={cx(strip, "bg-subtle")}>
-      <button type="button" aria-label={`Goal: ${goal.title}. Open goals`} className="tap flex min-w-0 flex-1 items-center gap-2 text-[13px]" onClick={goals}>
+      <button type="button" aria-label={`Goal: ${goal.title}. Open ${elsewhere ? "its thread" : "goals"}`} className="tap flex min-w-0 flex-1 items-center gap-2 text-[13px]" onClick={open}>
         <span className="breathe size-2 shrink-0 rounded-full bg-green" />
         <span className="shrink-0 font-semibold">{goalStatus(goal.status)}</span>
         <span className="truncate font-medium">{goal.title}</span>

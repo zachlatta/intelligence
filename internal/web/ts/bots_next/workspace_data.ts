@@ -225,7 +225,8 @@ export function settingsQuery(botId: string): string {
 bg_provider, bg_model, bg_thinking, runtime, host, notify_policy, coalesce(quiet_hours->>'start', ''), coalesce(quiet_hours->>'end', ''),
 coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model, owner_main, legacy_prompt,
 (SELECT b.comms_wakes_enabled FROM bots b WHERE b.id = bot_status.id), allow_emergency_notices, coalesce(max_turns::text, ''),
-reflect_enabled, reflect_every_hours, last_reflected_at, last_reflect_status, last_reflect_summary FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
+reflect_enabled, reflect_every_hours, last_reflected_at, last_reflect_status, last_reflect_summary,
+(SELECT coalesce(b.max_goals::text, '') FROM bots b WHERE b.id = bot_status.id) FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
 }
 
 /** archivedQuery says of an archived bot whether what it was is kept, and how many goals, access and routines ended with it (internal/bot comebackOf). */
