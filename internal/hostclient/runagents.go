@@ -58,8 +58,8 @@ func (w *Watcher) RunWorkspaces() []string {
 }
 
 // BotWorkspaces maps each Paseo workspace holding a live bot agent (intelligence.bot label) to the
-// UUID its turn's gateway token is kept under (botLane.key), so the provider wrapper
-// routes the turn's Claude and Codex agents through the relay's path for it (/bot/<id>/...).
+// UUID its turn's gateway token is kept under (botLane.key), so the provider wrapper routes the
+// turn's agents through the relay's path for it (/bot/<id>/...).
 func (w *Watcher) BotWorkspaces() map[string]string {
 	w.init()
 	w.mu.Lock()

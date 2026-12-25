@@ -38,8 +38,9 @@ type RunAgents struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 	// Workspaces are the Paseo workspaces that hold a workflow run's agents.
 	Workspaces []string `json:"workspaces"`
-	// BotWorkspaces maps a Paseo bot workspace's id to its bot UUID so the wrapper routes its
-	// agents through the relay's /bot/<botID>/... prefix for turn-level attribution.
+	// BotWorkspaces maps a Paseo bot workspace's id to the UUID its relay route is kept under (as
+	// BotRouteEnv), so the wrapper routes its agents through the relay's /bot/<id>/... prefix for
+	// turn-level attribution.
 	BotWorkspaces map[string]string `json:"botWorkspaces,omitempty"`
 	// Env is gateway mode's agent env (hostclient.GatewayAgentEnv); empty when gateway mode, or
 	// pointing new agents at it, is off.

@@ -296,7 +296,7 @@ func (b *BotGatewayTokens) SetTurn(botID, turnID string) {
 }
 
 // Invalidate drops a cached bot token after the gateway rejects it (401/407), so subsequent
-// requests fall back to the host token until SetTurn installs the next turn.
+// requests go on with the relay's BotFallback token until SetTurn installs the next turn.
 func (b *BotGatewayTokens) Invalidate(botID, token string) {
 	if b == nil || !botUUIDRe.MatchString(botID) {
 		return
@@ -311,7 +311,7 @@ func (b *BotGatewayTokens) Invalidate(botID, token string) {
 
 // Token returns a live igt_ for botID's active turn, minting or renewing it as needed. If no turn
 // is known in memory, it checks the folder's .turn; if none is found, it returns
-// gatewayrelay.ErrNoBotTurn so the relay falls back to the host token.
+// gatewayrelay.ErrNoBotTurn so the relay goes on with its BotFallback token.
 func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, error) {
 	if b == nil || !botUUIDRe.MatchString(botID) {
 		return "", gatewayrelay.ErrNoBotTurn
@@ -353,7 +353,7 @@ func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, err
 		if first {
 			b.logf("bot %s turn %s gateway token: %v; its requests go unattributed until one is minted", botID, e.turnID, err)
 		}
-		// If the turn already ended or cannot mint, fall back to the host token rather than stalling.
+		// If the turn already ended or cannot mint, use the relay's fallback rather than stalling.
 		return "", gatewayrelay.ErrNoBotTurn
 	}
 	e.token, e.minted, e.expires, e.failed = tok, now, exp, time.Time{}

@@ -1766,7 +1766,8 @@ each CLI behaves behind it.
     relay is gone or whose provider the host token does not allow, so on a host with a client
     gateway set up every Paseo agent of its providers runs on the gateway. A host without one
     leaves them as they were, silently; a setup that cannot take one (off, a provider it does not
-    allow, a leased login, no gateway CA for agy) says why on stderr and leaves it as it was.
+    allow, a leased login, no gateway CA for agy) says why on stderr and leaves it as it was. A bot's
+    agy takes this route too, but for its model calls (Gateway attribution on Paseo).
   - **Meters.** On such a host the usage meters do not read its own sign-ins for the providers it
     routes (`clientgw.RoutedProviders`: its setup on and naming them, a readable token, and for
     antigravity a gateway CA; the gateway is not probed): no `cswap`, `claude auth status`, `agy`
@@ -11542,7 +11543,8 @@ Host (in `~/.config/intelligence/host.env`):
   rewritten every 5 seconds, no token in it): the Paseo workspaces that hold a run's agents (those
   labelled `intelligence.run`, and every agent started from one, by `paseo.parent-agent-id`) and the
   relay's env, with the bots' workspaces and providers (Gateway attribution on Paseo).
-  `intelligence sandbox exec` gives an agent whose `PASEO_WORKSPACE_ID` is listed that env, with no other credential variable, and Codex, when `HOST_GATEWAY_PROVIDERS` has `codex`, a
+  `intelligence sandbox exec` gives an agent whose `PASEO_WORKSPACE_ID` is listed that env, with no
+  other credential variable, and Codex, when `HOST_GATEWAY_PROVIDERS` has `codex`, a
   `model_provider` on the gateway's `/openai/backend-api/codex` route through the relay (its
   `env_key` holds the placeholder). Every other agent (Zach's own and a schedule's), a run's agy, a
   run's agent whose provider the host token does not allow, and one whose note is over 2 minutes

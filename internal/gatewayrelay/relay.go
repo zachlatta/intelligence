@@ -24,11 +24,11 @@ import (
 )
 
 // maxBotRetryBody is the largest request body buffered so a bot-token 401 can retry once with
-// the host token. Larger bodies stream directly (still invalidating the cached bot token on 401).
+// the fallback token. Larger bodies stream directly (still invalidating the cached bot token on 401).
 const maxBotRetryBody = 32 << 20
 
 // ErrNoBotTurn is returned by Relay.BotToken when a bot has no active turn; the relay then falls
-// back to the host-scoped Token so requests outside a turn still succeed.
+// back to a host-scoped token (BotFallback) so requests outside a turn still succeed.
 var ErrNoBotTurn = errors.New("no active bot turn")
 
 var botPathRe = regexp.MustCompile(`^/bot/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/.*)$`)
