@@ -83,6 +83,8 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
     linear-gradient(to bottom, color-mix(in srgb, var(--fg) 25%, transparent), transparent) 0 0 / 100% .6rem no-repeat scroll,
     linear-gradient(to top, color-mix(in srgb, var(--fg) 25%, transparent), transparent) 0 100% / 100% .6rem no-repeat scroll;
 }
+/* A question's answers leave room for the chat, and for less of it over a keyboard. */
+.quick-replies { max-height: calc(var(--app-height, 100dvh) * .4); scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 #bots-next { position: relative; flex: 1; min-height: 0; color: var(--fg); font-family: var(--font); }
 
 /* The page switcher is a round button in the roster's corner, and a regular bar in an installed window's title bar. */

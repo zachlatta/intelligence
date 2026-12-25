@@ -2,7 +2,7 @@
 // Stored in localStorage under cache:*; cleared on sign-out and whenever another account signs in.
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
-import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamPostRequest, BotStreamRef, BotStreamState, BotStreamTurn } from "../api/types.gen";
+import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamPostRequest, BotStreamRef, BotStreamState, BotStreamStop, BotStreamTurn } from "../api/types.gen";
 import { SHELL_CACHE } from "../lib/offline_clear";
 import { completeBoot } from "./boot";
 import { emptyThread, pastTurns, type ThreadState } from "./chatstate";
@@ -109,6 +109,7 @@ export function sanitizeThread(t: ThreadState): ThreadState {
     messages,
     turns: pastTurns(t.turns).filter((x) => theirs.has(x.id) || (!x.messageIds?.length && Date.parse(x.createdAt) >= Date.parse(since))).map((x) => ({ ...x, canRetry: false })),
     starts: [],
+    stops: t.stops,
     bot: t.bot ? { ...withoutBackground(t.bot), activeTurnId: "", activeTurnStatus: "", queuedTurns: 0, workingThreads: [], goals: [] } : null,
     live: {},
     posted: {},
@@ -131,6 +132,11 @@ const texts = (v: Record<string, unknown>, ...keys: string[]): boolean => keys.e
 const isRef = (v: unknown): v is BotStreamRef => {
   const r = record(v);
   return r !== null && typeof r.id === "number" && texts(r, "threadId");
+};
+
+const isStop = (v: unknown): v is BotStreamStop => {
+  const r = record(v);
+  return r !== null && typeof r.messageId === "number" && texts(r, "turnId", "at");
 };
 
 const isRequest = (v: unknown): v is BotStreamPostRequest => {
@@ -185,7 +191,7 @@ function completeThread(raw: unknown): ThreadState | null {
   }
   const saved = record(t.bot);
   const bot = saved && { ...(saved as unknown as BotStreamState), posts: (Array.isArray(saved.posts) ? saved.posts : []).flatMap((p) => completePost(p) ?? []) };
-  return { ...sanitizeThread({ ...emptyThread(), messages, bot, turns: Array.isArray(t.turns) ? t.turns.filter(isTurn) : [] }), ready: false, updating: true };
+  return { ...sanitizeThread({ ...emptyThread(), messages, bot, turns: Array.isArray(t.turns) ? t.turns.filter(isTurn) : [], stops: Array.isArray(t.stops) ? t.stops.filter(isStop) : [] }), ready: false, updating: true };
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });

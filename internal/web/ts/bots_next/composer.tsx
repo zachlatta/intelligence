@@ -7,6 +7,7 @@ import type { BotRosterRow } from "../api/types.gen";
 import { addFiles, clipboardFiles, dropPick, LIMITS, type Picked } from "./attachments";
 import { threadCancelTarget } from "./chatstate";
 import { answerTo } from "./engine";
+import { QuickReplies } from "./quick_replies";
 import { cx, Icon, IconButton, useApp, useEngine } from "./ui";
 import { touchOnly } from "./viewport";
 
@@ -159,6 +160,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
         e.preventDefault();
         add(e.dataTransfer.files);
       }}>
+      <QuickReplies bot={bot} threadId={threadId} shown={shown} plain={nothing} box={box} onSend={props.onSend} />
       <div className={cx("flex flex-col rounded-[26px] border border-solid bg-panel p-1 shadow-md focus-within:border-muted", dropping ? "border-dashed border-muted" : "border-line-strong")}>
         {answering && (
           <div data-answering={answering.id} className="flex items-center gap-1 pl-3.5 text-[12.5px] text-muted">

@@ -85,6 +85,14 @@ export function withFiles(text: string, files: Pick<SendFile, "isImage" | "refer
   return `${text ? `${text}\n\n` : ""}${heading}\n${files.map((f) => f.reference).join("\n")}`;
 }
 
+const FILES = /(?:^|\n\n)Attached (?:images|files):(?:\n\[attachment:[^\]\s]+\])+\s*$/;
+
+/** splitFiles is a sent message's words, and what follows them for its files (withFiles), "" for none. */
+export function splitFiles(body: string): { words: string; files: string } {
+  const at = body.search(FILES);
+  return at < 0 ? { words: body, files: "" } : { words: body.slice(0, at), files: body.slice(at).trimStart() };
+}
+
 /** sentFrom is the time zone this device is in, so bots give the owner times in it. */
 function sentFrom(): Pick<BotMessageRequest, "timeZone"> {
   const { timeZone } = Intl.DateTimeFormat().resolvedOptions();

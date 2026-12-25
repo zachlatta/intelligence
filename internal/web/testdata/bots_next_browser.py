@@ -2359,6 +2359,7 @@ def contrast(browser):
             expect(app.row("Asked of Scout").locator("[data-start]")).to_be_visible()
             expect(app.chat.locator("[data-fold]")).to_be_visible()
             expect(app.chat.locator("[data-next]")).to_be_visible()
+            app.chat.locator("iframe.mcp-app-frame").scroll_into_view_if_needed()  # a card loads once it is near
             app.card_settled()
             app.chat.locator("[data-turn-failed] summary").click()
             got = look("a chat")
@@ -5669,6 +5670,230 @@ def work_cut(browser):
         app.page.wait_for_timeout(3500)  # nothing may happen
         check(asked.details == was + 1, f"{n}: a finished turn's call was loaded {asked.details - was} times")
         app.done()
+
+
+def screens(browser, slug="chief"):
+    """The app at a desk and on a phone, with how each presses a button; a page has all of its look and its live chat first."""
+    for name, ctx in [("desktop", {}), ("phone", TALL)]:
+        app = App(browser, f"{ROOT}/{slug}", ahead=False, **ctx)
+        app.styled()
+        app.live()
+        app.scroller("b => { b.scrollTop = b.scrollHeight }")  # it opened at the first unread message
+        app.still()
+        yield name, app, (lambda b: b.tap()) if ctx else (lambda b: b.click())
+        app.done()
+
+
+def shots(app, name):
+    """A picture in light and in dark, for people to look at (BOTS_NEXT_OUT)."""
+    if not OUT:
+        return
+    for scheme in ["light", "dark"]:
+        app.page.emulate_media(color_scheme=scheme)
+        app.still()
+        app.page.screenshot(path=f"{OUT}/{name}-{scheme}.png")
+    app.page.emulate_media(color_scheme="light")
+
+
+def fits_a_finger(app, buttons):
+    for b in buttons.all():
+        at = b.bounding_box()
+        check(at["height"] >= 43.5 and at["width"] >= 43.5, f"{b.inner_text()!r} is {at['width']} by {at['height']}: too small for a finger")
+    check(app.page.evaluate(FITS), "the page is wider than the screen")
+
+
+ASK = """The example newsletter is ready, with the three photos in it.
+
+When should it go out?
+
+1. Tonight at 8
+2. Tomorrow morning, after you have read it once more and I have checked every one of the links in it
+3. **Next week**"""
+
+
+def quick_replies(browser):
+    """A question's answers: a tap, or a number key at a desk, sends one, once, as an ordinary message; a request for approval has none."""
+    chief = main_thread("chief")
+    control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{chief}' AND status = 'queued'")
+    said = lambda text: int(sql(f"SELECT count(*) FROM bot_messages WHERE thread_id = '{chief}' AND origin_class = 'owner' AND body = '{text}'")[0][0])
+    for name, app, press in screens(browser):
+        panel = app.chat.locator("[data-quick-replies]")
+        expect(panel).to_have_count(0)
+        before = said("Next week")
+        control("say", thread=chief, text=ASK)
+        expect(panel).to_be_visible()
+        app.still()
+        expect(panel.get_by_role("button")).to_have_count(3)
+        check(app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop") <= 2, "the answers hide the end of the question")
+        shots(app, f"options-{name}")
+        if name == "phone":
+            fits_a_finger(app, panel.get_by_role("button"))
+            expect(panel.locator("[data-key-hint]").first).to_be_visible()
+        else:
+            expect(app.box).to_be_focused()
+            # typed as a word of a message, a number is only that
+            app.box.press_sequentially("At 3")
+            check(app.box.input_value() == "At 3", "a number was not written in the box")
+            app.box.fill("")
+            app.page.wait_for_timeout(700)  # answers just shown take no key yet: an interval, not a wait for something
+            app.page.keyboard.press("9")
+            check(app.box.input_value() == "9", "a number that is no answer is not written")
+            app.box.fill("")
+        if name == "phone":
+            press(panel.get_by_role("button", name="Next week"))
+        else:
+            app.page.keyboard.press("3")
+        expect(panel).to_have_count(0)
+        expect(app.rows.last).to_contain_text("Next week")
+        eventually(lambda: said("Next week") == before + 1, "the answer is posted")
+        check(app.box.input_value() == "", "the number went into the box too")
+        # its own words instead
+        control("say", thread=chief, text=ASK)
+        expect(panel).to_be_visible()
+        app.box.fill(f"Not at all ({name})")
+        press(app.chat.get_by_role("button", name="Send", exact=True))
+        expect(panel).to_have_count(0)
+        control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{chief}' AND status = 'queued'")
+        control("wake", thread=chief)
+    # a bot's list beside a request for approval gives no buttons that could be taken for it
+    scout = main_thread("scout")
+    control("sql", q=f"UPDATE bot_messages SET body = E'Shall I have this token?\\n\\n1. Approve\\n2. Deny' WHERE thread_id = '{scout}'")
+    app = App(browser, f"{ROOT}/scout")
+    app.card_settled()
+    expect(app.row("Shall I have this token?")).to_be_visible()
+    expect(app.chat.locator("[data-quick-replies]")).to_have_count(0)
+    app.done()
+
+
+def waiting_message(browser):
+    """A message that waits is edited, removed and sent now, on every device; when the bot has it already, nothing is lost or said twice."""
+    chief = main_thread("chief")
+    control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{chief}' AND status = 'queued'")
+    turn_of = lambda text: sql(f"SELECT t.status, t.id::text, count(*) OVER () FROM bot_messages m JOIN bot_turns t ON t.id = m.turn_id WHERE m.body = '{text}'")
+    for name, app, press in screens(browser):
+        def post(text):
+            app.box.fill(text)
+            press(app.chat.get_by_role("button", name="Send", exact=True))
+            expect(app.row(text)).to_have_attribute("data-kind", "message")
+        post(f"First {name}")
+        turn = control("start", thread=chief)
+        control("sql", q=f"UPDATE bot_turns SET runtime = 'paseo', replied = true WHERE id = '{turn}'")
+        control("write", turn=turn, kind="user_message", text="--- Turn (bot chief) ---")
+        control("tool", turn=turn, text="cat MEMORY.md", status="completed")
+        for text in [f"Water the ferns {name}", f"Order the seeds {name}", f"Paint the shed {name}"]:
+            post(text)
+        control("sql", q=f"UPDATE bot_turns SET replied = false WHERE id = '{turn}'")
+        control("wake", thread=chief)
+        other = App(browser, f"{ROOT}/chief", ahead=False)
+        ferns, seeds, shed = app.row(f"Water the ferns {name}"), app.row(f"Order the seeds {name}"), app.row(f"Paint the shed {name}")
+        expect(seeds.locator("[data-waiting]")).to_be_visible()
+        app.still()
+        if name == "phone":
+            fits_a_finger(app, seeds.locator("[data-waiting] button"))
+        shots(app, f"waiting-{name}")
+
+        # edited: the same row, here and on the other device
+        row = app.chat.locator(f"article[data-message-id='{ferns.get_attribute('data-message-id')}']")
+        press(row.get_by_role("button", name="Edit"))
+        field = row.get_by_role("textbox")
+        expect(field).to_be_focused()
+        check(field.input_value() == f"Water the ferns {name}", "the edit box has other words")
+        check(field.bounding_box()["height"] <= 52, f"the edit box of one line is {field.bounding_box()['height']} px tall")
+        field.fill(f"Water the mosses {name}")
+        app.still()
+        if name == "phone":
+            fits_a_finger(app, row.locator("[data-edit] button"))
+        shots(app, f"editing-{name}")
+        press(row.get_by_role("button", name="Save"))
+        expect(row.locator(".prose")).to_have_text(f"Water the mosses {name}")
+        expect(row.locator("[data-edit]")).to_have_count(0)
+        expect(other.row(f"Water the mosses {name}")).to_have_count(1)
+        expect(other.row(f"Water the ferns {name}")).to_have_count(0)
+
+        # removed, and its words can come back
+        press(seeds.get_by_role("button", name="Remove"))
+        expect(seeds).to_have_count(0)
+        expect(other.row(f"Order the seeds {name}")).to_have_count(0)
+        press(app.page.get_by_role("button", name="Put it in the box"))
+        expect(app.box).to_have_value(f"Order the seeds {name}")
+        app.box.fill("")
+
+        # sent now: it joins the turn at work, over the one still waiting, and the bot is sent it once
+        press(shed.get_by_role("button", name="Send now"))
+        expect(shed.locator("[data-next]")).to_have_count(0)
+        check(turn_of(f"Paint the shed {name}") == [["running", turn, 1]], f"{turn_of(f'Paint the shed {name}')}")
+        n = sql(f"SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'text' LIKE '%Paint the shed {name}%'")[0][0]
+        check(int(n) == 1, f"it was sent {n} times")
+        order = "() => [...document.querySelectorAll('section[data-shown] article')].slice(-3).map(a => a.dataset.kind + ':' + a.dataset.role)"
+        eventually(lambda: app.page.evaluate(order) == ["message:user", "live:bot", "message:user"], "the sent one is over the reply under way")
+
+        # the turn takes the last one while it is being changed here: what was typed stays, and goes as a new message
+        press(row.get_by_role("button", name="Edit"))
+        field.fill(f"Water the cacti {name}")
+        control("reply", turn=turn, text=f"First answer {name}")
+        control("finish", turn=turn, status="succeeded")
+        taken = []
+
+        def start_first(route):  # the turn starts while the edit is on its way
+            taken.append(control("start", thread=chief))
+            route.continue_()
+        app.page.route("**/messages/*", start_first)
+        press(row.get_by_role("button", name="Save"))
+        expect(row.locator("[data-edit-note]")).to_contain_text("already has this message")
+        expect(field).to_have_value(f"Water the cacti {name}")
+        shots(app, f"too-late-{name}")
+        app.page.unroute("**/messages/*")
+        check(turn_of(f"Water the mosses {name}") == [["running", taken[0], 1]], "the message was changed or lost")
+        press(row.get_by_role("button", name="Send as a new message"))
+        expect(row.locator(".prose")).to_have_text(f"Water the mosses {name}")
+        expect(app.row(f"Water the cacti {name}")).to_have_count(1)
+        eventually(lambda: turn_of(f"Water the cacti {name}") != [], "the new message is posted")
+        check(turn_of(f"Water the cacti {name}")[0][2] == 1, "it was posted twice")
+        other.done()
+        control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{chief}' AND status IN ('queued', 'running')")
+        control("wake", thread=chief)
+
+
+def stopped(browser):
+    """Stopping a turn leaves a mark, over a reload and on another device, and moves nothing for who has scrolled up; a turn that fails leaves none."""
+    chief = main_thread("chief")
+    control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{chief}' AND status = 'queued'")
+    for name, app, press in screens(browser):
+        app.box.fill(f"Sort the example photos ({name})")
+        press(app.chat.get_by_role("button", name="Send", exact=True))
+        expect(app.row(f"photos ({name})")).to_have_attribute("data-kind", "message")
+        turn = control("start", thread=chief)
+        control("write", turn=turn, kind="user_message", text="--- Turn (bot chief) ---")
+        control("write", turn=turn, text="Sorting the photos by day.\n\nThis is a longer reply that is still being written.")
+        expect(app.chat.locator("[data-kind=live]")).to_contain_text("longer reply")
+        other = App(browser, f"{ROOT}/chief", ahead=False)
+        other.live()
+        other.scroller("b => { b.scrollTop = b.scrollHeight / 3 }")
+        other.still()
+        top = "b => { const a = [...b.querySelectorAll('article')].find(x => x.getBoundingClientRect().bottom > b.getBoundingClientRect().top + 1); return a.dataset.key + ' ' + Math.round(a.getBoundingClientRect().top) }"
+        read = other.scroller(top)
+        press(app.chat.get_by_role("button", name="Stop"))
+        mark = f"[data-stopped='{turn}']"
+        expect(app.chat.locator(mark)).to_contain_text("Stopped by you")
+        expect(app.chat.locator("[data-kind=live]")).to_have_count(0)
+        check(app.rows.last.get_attribute("data-key") == f"stop-{turn}", "the mark is not under the message")
+        expect(other.chat.locator(mark)).to_have_count(1)
+        other.still()
+        check(other.scroller(top) == read, f"the mark moved what was read: {read}, then {other.scroller(top)}")
+        other.done()
+
+        # many turns later, and after a full reload, it is still there, in its place
+        control("sql", q=f"""INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, error, host, started_at, finished_at)
+            SELECT account_id, bot_id, id, 'message', 'failed', 'boom', 'host-1', now(), now() FROM bot_threads, generate_series(1, 12) WHERE id = '{chief}'""")
+        control("say", thread=chief, text=f"Something else entirely ({name})")
+        app.page.reload()
+        app.page.evaluate("window.samePage = true")
+        app.styled()
+        app.live()
+        expect(app.chat.locator(mark)).to_be_visible()
+        expect(app.chat.locator("[data-stopped]")).to_have_count(1 if name == "desktop" else 2)
+        check(app.row(f"photos ({name})").evaluate("a => a.nextElementSibling.dataset.key") == f"stop-{turn}", "the mark is somewhere else")
+        shots(app, f"stopped-{name}")
 
 
 def run(parts):

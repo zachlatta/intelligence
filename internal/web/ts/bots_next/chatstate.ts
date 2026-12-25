@@ -11,6 +11,7 @@ import type {
   BotStreamStart,
   BotStreamState,
   BotStreamStep,
+  BotStreamStop,
   BotStreamTurn,
 } from "../api/types.gen";
 
@@ -29,6 +30,7 @@ export interface ThreadState {
   messages: BotStreamMessage[]; // by id, each once
   turns: BotStreamTurn[]; // this thread's newest, newest first, and older ones whose work a reply here still names
   starts: BotStreamStart[]; // its turns that could not start, newest first
+  stops: BotStreamStop[]; // its turns that the reader stopped, newest first
   bot: BotStreamState | null; // what the bot is doing in this thread, and which of its threads are at work
   live: Record<string, BotStreamActivity>; // by turn
   posted: Record<string, Posted>; // by turn
@@ -55,7 +57,7 @@ export interface OpenAt {
 }
 
 export function emptyThread(): ThreadState {
-  return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {},
+  return { ready: false, messages: [], turns: [], starts: [], stops: [], bot: null, live: {}, posted: {},
     firstId: 0, lastId: 0, unreadId: 0, latestId: 0, older: "", newer: "", windowed: false, windowHasNew: false, pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
 }
 
@@ -236,6 +238,16 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     }
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
+    case "stops":
+      return { ...t, stops: (data as BotSSEEventMap["stops"]).stops };
+    case "edited": {
+      const m = data as BotSSEEventMap["edited"];
+      return t.messages.some((x) => x.id === m.id) ? { ...t, messages: t.messages.map((x) => (x.id === m.id ? m : x)) } : t;
+    }
+    case "removed": {
+      const { id } = data as BotSSEEventMap["removed"];
+      return t.messages.some((x) => x.id === id) ? { ...t, messages: t.messages.filter((x) => x.id !== id) } : t;
+    }
     case "history": {
       const { firstId, lastId, unreadId, latestId } = data as BotSSEEventMap["history"];
       return { ...t, firstId, lastId: Math.max(t.lastId, lastId ?? 0), unreadId, latestId: latestId || t.latestId };
@@ -356,12 +368,13 @@ export interface OutMessage {
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */
 export type ChatItem =
-  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; did?: BotStreamTurn; start?: BotStreamStart; next?: boolean; post?: BotStreamPost }
+  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; did?: BotStreamTurn; start?: BotStreamStart; next?: boolean; change?: boolean; post?: BotStreamPost }
   | { kind: "out"; key: string; out: OutMessage }
   | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null; to: string }
   | { kind: "ended"; key: string; turn: BotStreamTurn; steps: BotStreamStep[]; html: string } // cut short, with no reply
   | { kind: "failed"; key: string; turn: BotStreamTurn }
   | { kind: "start"; key: string; start: BotStreamStart }
+  | { kind: "stop"; key: string; stop: BotStreamStop }
   | FoldItem;
 
 /** FoldItem is talk between bots or agents, with none of the owner's words between, as one line; its rows show once it is opened. */
@@ -472,11 +485,39 @@ function folded(t: ThreadState, items: ChatItem[]): ChatItem[] {
 }
 
 /**
+ * canChange: the reader's message m waits for turn, so it can still be edited, removed or sent now. The server has
+ * the last word: one that is an answer that was passed on, or that the bot has tried already, cannot.
+ */
+function canChange(m: BotStreamMessage, turn: BotStreamTurn | undefined, posts: BotStreamPost[]): boolean {
+  return m.fromOwner && m.role === "user" && !m.copyOf && !m.waitedUntil && turn?.status === "queued" && turn.kind === "message" && !posts.some((p) => p.answerId === m.id);
+}
+
+/** QuickReplies are the answers that the thread's last question offers: message asks it. */
+export interface QuickReplies {
+  message: BotStreamMessage;
+  choices: string[];
+}
+
+/**
+ * quickReplies are the answers to show as buttons: of the bot's newest message to the reader, while nothing came after it and
+ * nothing is on its way there. A message with a card, or that is about a request, never has any: those are settled by their own buttons.
+ */
+export function quickReplies(t: ThreadState | undefined, outbox: readonly OutMessage[]): QuickReplies | null {
+  if (!t?.ready || t.windowed) return null;
+  const last = t.messages.findLast((m) => !m.ack && !m.betweenBots);
+  if (!last?.choices?.length || last.role !== "bot" || last.cards?.length) return null;
+  if (outbox.some((o) => o.threadId === last.threadId)) return null;
+  const post = last.post && ((t.bot?.posts ?? []).find((p) => p.id === last.post?.id) ?? last.post);
+  if (post && (post.request || post.status !== "posted")) return null;
+  return { message: last, choices: last.choices };
+}
+
+/**
  * chatItems lays the thread out: its messages; what a turn did that was cut short without a reply, under
  * the last message it had or, when it had none, at its time; a note after one that failed so;
  * then each live turn's reply; then what waits for its turn, and what is still being sent. A turn
  * that could not start is said with the last message it had, or, for a routine's or goal's that had
- * none, in a row at its time. A message keeps the key it was sent under, and a turn's reply the key
+ * none, in a row at its time; so is one that the reader stopped. A message keeps the key it was sent under, and a turn's reply the key
  * its live reply had, so each is replaced in place. Older messages loaded on top (withOlder) go by
  * their own ids, so they change no key below them. Talk between bots is folded.
  */
@@ -511,6 +552,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   const starts = new Map(t.starts.map((s) => [s.turnId, s]));
   const posts = new Map((t.bot?.posts ?? []).map((p) => [p.id, p])); // as they are now
   const working = t.turns.some((x) => RUNNING.has(x.status));
+  const stopped = new Map(t.stops.filter((s) => s.messageId).map((s) => [s.messageId, s]));
   const cut = (turn: BotStreamTurn): ChatItem => {
     const was = t.posted[turn.id];
     return { kind: "ended", key: replyKey(turn.id), turn, steps: was?.steps ?? [], html: was?.html ?? "" };
@@ -520,6 +562,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     ...t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId)).map((s) => ({ at: Date.parse(s.createdAt), item: (): ChatItem => ({ kind: "start", key: `start-${s.turnId}`, start: s }) })),
     // one whose messages are not here is with them
     ...t.turns.filter((x) => !t.windowed && unanswered(x) && !lastOfTurn.has(x.id) && !x.messageIds?.length).map((x) => ({ at: Date.parse(x.finishedAt || x.createdAt), item: () => cut(x) })),
+    ...t.stops.filter((s) => !s.messageId).map((s) => ({ at: Date.parse(s.at), item: (): ChatItem => ({ kind: "stop", key: `stop-${s.turnId}`, stop: s }) })),
   ].filter((x) => !Number.isNaN(x.at)).sort((a, b) => a.at - b.at);
   // one from before what is here comes with the messages around it
   const from = hasOlder(t) ? Date.parse(t.messages[0]?.createdAt ?? "") : 0;
@@ -536,9 +579,11 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     const start = asked.get(m.turnId) === m.id ? starts.get(m.turnId) : undefined;
     const post = m.post && (posts.get(m.post.id) ?? m.post);
     items.push({ kind: "message", key, message: m, steps: first ? (t.posted[m.turnId]?.steps ?? []) : [], agentUrl: m.role === "bot" ? (turn?.agentUrl ?? "") : "",
-      ...(first && turn && { did: turn }), ...(start && { start }), ...(post && { post }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
+      ...(first && turn && { did: turn }), ...(start && { start }), ...(post && { post }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }), ...(!start && canChange(m, turn, t.bot?.posts ?? []) && { change: true }) });
     if (turn && unanswered(turn) && lastOfTurn.get(turn.id) === m.id) items.push(cut(turn));
     if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === m.id) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
+    const stop = stopped.get(m.id);
+    if (stop) items.push({ kind: "stop", key: `stop-${stop.turnId}`, stop });
   };
   for (const m of read) {
     noticesBefore(Date.parse(m.createdAt));

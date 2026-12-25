@@ -1,0 +1,8 @@
+{
+  "id": "bot-chat-quick-replies-and-turn-control",
+  "released": "2026-12-25",
+  "title": "Answer a bot with one tap, and change a message that waits",
+  "summary": "In a bot's chat (/bots, and the Bots app), a question that ends with a numbered list of answers now shows them as buttons above the box: tap one, or press its number on a computer, or write your own words as before. A message that waits behind a reply (Next, after this reply) has Send now, which puts it into that reply, Edit and Remove. If the bot was quicker, the chat says so and keeps what you typed. When you stop a turn, Stopped by you stays in the chat, on every device. The buttons only send a message: approvals keep their own cards.",
+  "media": "bot-chat-quick-replies-and-turn-control.png",
+  "mediaAlt": "A bot's chat on a phone, on a local instance with throwaway data: a first request is marked Stopped by you, and the bot's last question, when to water the mint, has its three answers as numbered buttons above the message box."
+}

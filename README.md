@@ -6588,6 +6588,57 @@ it; a heading, bold or quoted "Details" (in a draft, say) stays in view.
 - *Only for the owner*: what a bot answers another bot, what bots and agents write to it, and the
   owner's own messages are shown and passed on as written.
 
+**Quick replies** (`botChoices` in `internal/web/bots_waiting.go`, `ts/bots_next/quick_replies.tsx`). A bot
+offers answers by ending what the owner sees at once with a question and a numbered list, in plain Markdown:
+
+```
+When should it go out?
+
+1. Tonight
+2. Tomorrow morning
+```
+
+- *The format*: the last line before the list ends with `?`; the list is numbered from 1 without a gap, has 2 to 9
+  different answers of one line and at most 160 characters each, none of them a question, a `/` command or a
+  file, and is the end of the reply but for its details. Anything else stays prose. No prompt tells bots of this:
+  a bot that should ask so more often can be told in its own files.
+- *What shows*: the answers, as plain text, in a panel above the box, while that question is the last word in the
+  thread. It goes once the owner or the bot writes anything, and is not in a saved copy of the chat, where the
+  question may be answered already. The stream sends them as `choices` of the message.
+- *What it does*: a tap sends the words of the answer as the owner's own ordinary message, through the same route as one
+  that is typed, once. With a keyboard the keys 1 to 9 do so too, but only while the box is empty and has the
+  focus (or nothing else has), with no dialog open, no modifier and no key held down, and not in the
+  first 0.6 seconds. Words of one's own can always be written instead.
+- *Never an approval*: a message with a card, or that is about a proposal, a permission or a run at its sign-off, gets
+  none; those are settled by their own buttons alone. The answer to an open post goes to what asked it, the
+  answer to a goal's question to that goal, and any other to neither.
+
+**Changing a message that waits** (`internal/bot/waiting.go`, `ts/bots_next/waiting.tsx`). The owner's message that waits
+behind a reply, marked "Next, after this reply", has **Send now**, **Edit** and **Remove**, until the bot starts on it.
+
+- *Who is first*: each change locks the bot's row, as the start of a turn does, so either the bot gets the message as
+  changed or the change is refused with 409, `reason` and the message as it is (`current`): `taken` (the bot has
+  it), `changed` (its words are others than the edit began with, `expectText`), `not_now`, or `answered` (it is an
+  answer that was passed on). A 404: it was removed. What was typed in an edit stays in any case: it can go as a
+  new message, take the place of the other change, or, when the message is gone, it is put in the box.
+- *Send now* puts the message into the reply under way, as a follow-up sent while the bot works goes. Others that
+  wait stay. If the computer does not deliver it, it waits again. A reply takes none when it is given already or only
+  starting, when the bot works on a goal or a routine there or runs in a container, or when its agent is not
+  working; nor does any reply take a message with files. The button is then faint, says why on a tap (`notNow` in the
+  stream's state), and the message goes next as it would have. It never stops the reply under way.
+- *Edit* keeps the message's files and its place. *Remove* deletes the message, and its turn when that has no other;
+  the notice offers to put its words back in the box.
+- *Other pages* hear of it by the stream's `edited` and `removed`; one that was away hears when it is back. These come from
+  `audit_events` (`bot_message.edit`, `bot_message.remove`: which message, never its words), which also keeps
+  a removed message from coming back when a device that never heard it was sent sends it again.
+- *On a server from before this* the messages are as they were changed; a page that is open on it does not hear of changes.
+
+**Stopped by you.** A turn that the owner stops leaves a quiet mark in the chat, under its last message, or at its time
+when it had none, as a routine's. It is on every device and after a reload, for a thread's newest 200, and in the
+copy saved on the device. It is read from `bot_turns` (`status = 'canceled'` and `canceled_by` the owner's
+`account:<username>`), so turns stopped earlier have it too. A turn that failed, ran out of time or was canceled by
+Intelligence, by an agent's token or with its bot's archiving has none (`readBotStops`).
+
 **Length of a reply** (`internal/bot/reply_length.go`). A reply to the owner whose part in view (above its
 details) has more than 60 words is sent back to the bot once: `intelligence bot reply` fails (422) and says
 why, and how to use details. The second try is posted, whatever its length.
@@ -7258,6 +7309,9 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/profile/revert` `{"revision", "andLater"?}` | owner only | 200 About you without that update (`andLater`: nor any after it), as a new revision; 409 when later ones changed the same lines or nothing of it is left, 403 for any token or host key |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); with a token, the headers `X-Intelligence-Host-Key` and `X-Intelligence-Bot-Turn` show the turn it is sent from, and `answerNote` in the answer says why nothing will come back; `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `PUT /api/bots/{id}/messages/{mid}` `{"text", "expectText"}` | owner | 200 the message, which still waits, with its new words; 409 `{"message", "reason", "current"}` when the bot has it or it was changed (Changing a message that waits, above) |
+| `DELETE /api/bots/{id}/messages/{mid}` | owner | 200 `{"removed": true}`: the message, which still waited, is gone; 409 as above |
+| `POST /api/bots/{id}/messages/{mid}/send-now` `{}` | owner | 200 the message, now in the reply under way; 409 as above, also when that reply cannot take it (`not_now`) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `tooLateAfter` with `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above, `host`: Lanes, above) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
@@ -7464,7 +7518,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   A call that was cut off says so, and is not read again. The steps stay open when the reader opened one of them, or is scrolled to the middle of them. The line is
   there for the thread's 10 newest turns when a chat loads, and in the copy of the chat saved on the
   device. The live transcript, linked under a live reply, has everything. The posted reply takes over its row. A message sent meanwhile waits below the
-  live reply, marked "Next, after this reply", and the mark goes when its turn starts.
+  live reply, marked "Next, after this reply", with Send now, Edit and Remove (Changing a message that waits, above), and the mark goes when its turn starts.
+  A question's answers are buttons above the box (Quick replies, above), and a turn you stopped stays marked.
   What bots and agents write to the bot, and its replies to them, fold into one line with who, about
   what and how many messages; a tap opens it in place. A reply that speaks to the owner or asks them
   something, one with a card, a routine's, one that notified, the first unread message and one that a

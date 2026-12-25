@@ -2,7 +2,7 @@
 // under one key, as are a live reply and the reply it becomes, so each changes in place.
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamTurn, BotStreamWork } from "../api/types.gen";
+import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamStop, BotStreamTurn, BotStreamWork } from "../api/types.gen";
 import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
@@ -12,6 +12,7 @@ import { cardURL, holdsRequest, needKey, requestAlone } from "./needs";
 import { PostRequest } from "./needsyou";
 import { isOutlinerCard, OutlinerCard } from "./outliner_card";
 import { parseRoute } from "./router";
+import { EditWaiting, WaitingControls } from "./waiting";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 import { Work } from "./work";
 
@@ -290,11 +291,12 @@ function OtherMessage({ message, start, next, retry, retryLabel }: { message: Bo
 }
 
 /** UserMessage is the owner's own message, sent or being sent. */
-function UserMessage({ chat, message, out, start, next, retry, retryLabel }: { chat: Chat; message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
-  const bubble = "on-raised rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
+function UserMessage({ chat, message, out, start, next, change, retry, retryLabel }: { chat: Chat; message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; change?: boolean; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+  const editing = useApp((s) => message !== null && message.id in s.editing);
+  const bubble = "on-raised ml-auto w-fit max-w-full rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
     <>
-      {message ? <Html html={message.html} className={bubble} /> : (
+      {message && editing ? <EditWaiting chat={chat} message={message} waits={change === true} /> : message ? <Html html={message.html} className={bubble} /> : (
         <div className={cx("prose whitespace-pre-wrap", bubble)}>
           {out?.text}
           {out?.files.map((f, i) => <div key={i} className="text-[12.5px] text-muted">{f}</div>)}
@@ -303,6 +305,7 @@ function UserMessage({ chat, message, out, start, next, retry, retryLabel }: { c
       {message?.copyOf && <div className="mt-1 text-right text-xs text-muted"><MessageLink chat={chat} to={message.copyOf} className="tap inline-flex items-center text-muted hover:text-fg hover:underline">Your answer in the main chat</MessageLink></div>}
       {start && <StartLine start={start} retry={retry} retryLabel={retryLabel} className="mt-1.5 text-right" />}
       {message ? <Meta m={message} agentUrl="" next={next} /> : out && <OutState out={out} />}
+      {message && next && change && !editing && <WaitingControls chat={chat} message={message} />}
     </>
   );
 }
@@ -321,6 +324,16 @@ function TurnFailed({ turn, retry, retryLabel = "Retry" }: { turn: BotStreamTurn
         <p className="font-mono text-[12px] wrap-anywhere" data-raw-error>{turn.error}</p>
         {turn.agentUrl && <a className="tap inline-flex items-center py-1 text-fg underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
       </details>
+    </div>
+  );
+}
+
+/** StopMark stays where a turn was that the reader stopped, so that no answer there is no riddle later. */
+function StopMark({ stop }: { stop: BotStreamStop }): ReactNode {
+  return (
+    <div className="flex items-center gap-2 text-[13px] text-muted" data-stopped={stop.turnId}>
+      <span aria-hidden="true" className="inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-solid border-line-strong"><span className="size-1.5 rounded-[1px] bg-muted" /></span>
+      <span>{stop.began ? "Stopped by you" : "Stopped by you before it began"} · <Time at={stop.at} /></span>
     </div>
   );
 }
@@ -344,16 +357,17 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
 export const Row = memo(function Row({ chat, item, saved = false, highlighted = false, find = "", foundAt = 0, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; saved?: boolean; highlighted?: boolean; find?: string; foundAt?: number; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
-  const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
+  const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" || item.kind === "stop" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
-  const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
+  const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.kind === "stop" ? item.stop.turnId : item.turn.id;
   const other = item.kind === "message" && role === "user" && !item.message.fromOwner;
   let body: ReactNode;
   if (item.kind === "failed") body = <TurnFailed turn={item.turn} retry={retry} retryLabel={retryLabel} />;
   else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} retryLabel={retryLabel} className="text-center" />;
+  else if (item.kind === "stop") body = <StopMark stop={item.stop} />;
   else if (other) body = <OtherMessage message={item.message} start={item.start} next={item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "user") body = <UserMessage chat={chat} message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
-    start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
+    start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} change={item.kind === "message" && item.change} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
     body = item.kind === "ended" ? <BotReply chat={chat} message={null} turn={null} did={item.turn} html={item.html} doing="" steps={item.steps} earlier={false} agentUrl="" saved={saved} send={send} />
       : item.kind === "message"
@@ -362,16 +376,17 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
     <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-post={item.kind === "message" ? item.post?.reason : undefined} data-post-status={item.kind === "message" ? item.post?.status : undefined} data-highlighted={highlighted || undefined}
-      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? cx("max-w-[85%] md:max-w-[72%]", other ? "self-start" : "self-end") : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center", highlighted && "jump-highlight")}>
+      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? cx("max-w-[85%] md:max-w-[72%]", other ? "self-start" : "self-end") : role === "bot" || item.kind === "stop" ? "self-stretch" : "max-w-[34rem] self-center", highlighted && "jump-highlight")}>
       {body}
     </article>
   );
 }, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.find === b.find && a.foundAt === b.foundAt && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
-  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.post === b.post && a.did?.id === b.did?.id && a.did?.status === b.did?.status && sameWork(a.did?.work, b.did?.work) && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.change === b.change && a.post === b.post && a.did?.id === b.did?.id && a.did?.status === b.did?.status && sameWork(a.did?.work, b.did?.work) && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
   if (a.kind === "out" && b.kind === "out") return a.out === b.out;
   if (a.kind === "start" && b.kind === "start") return a.start === b.start;
+  if (a.kind === "stop" && b.kind === "stop") return a.stop.turnId === b.stop.turnId && a.stop.at === b.stop.at;
   if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl && a.turn.status === b.turn.status && a.turn.startedAt === b.turn.startedAt && a.to === b.to;
   if (a.kind === "ended" && b.kind === "ended") return a.turn.id === b.turn.id && a.turn.status === b.turn.status && a.turn.agentUrl === b.turn.agentUrl && a.html === b.html && sameWork(a.turn.work, b.turn.work) && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
   return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.canRetry === b.turn.canRetry && a.turn.agentUrl === b.turn.agentUrl;
