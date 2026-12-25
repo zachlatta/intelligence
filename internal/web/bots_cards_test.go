@@ -1270,13 +1270,12 @@ func (s *waitingCardSeeder) card(t *testing.T, kind, size, decide string) waitin
 			"bot": map[string]any{"name": slug, "role": "Waters the beds.\n" + text, "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})
 		c.Says = append(c.Says, "Change "+tag, "Asked for "+tag)
 	case "token":
-		names := []string{"Seeds " + last}
 		scope, scopeValue, actions := "all", "", []string{"approve"}
 		var ids []string
 		c.Says = []string{"Approve " + tag, "Every run in your account"}
 		c.Risk = "Wide scope"
 		if size == "long" {
-			names = []string{"Seeds " + tag, "Hedges " + tag, "Pond " + tag, "Compost " + tag, "Paths " + tag, "Greenhouse " + tag, "Tools " + tag, "Orchard " + last}
+			names := []string{"Seeds " + tag, "Hedges " + tag, "Pond " + tag, "Compost " + tag, "Paths " + tag, "Greenhouse " + tag, "Tools " + tag, "Orchard " + last}
 			scope, actions, c.Risk = "workflows", []string{"approve", "deny", "input", "launch"}, ""
 			for _, n := range names {
 				ids = append(ids, s.workflow(t, n))
