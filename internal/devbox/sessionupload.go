@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,107 +17,359 @@ import (
 )
 
 const (
-	// FinalUploadLimit is how long a teardown waits for the box's last session upload, or half the
-	// wipe budget if that is shorter. It never goes past the last tick before hard_expires_at.
+	// FinalUploadLimit is how long one try of a box's last session upload may take. Where the wipe
+	// has to start already (a cap reached late), one try may still take up to half the wipe budget.
 	FinalUploadLimit = 2 * time.Minute
+	// UploadRetryMargin is how long before the wipe has to start a hard-end teardown begins on a box
+	// that uploads sessions. It fits four tries that each hang for their whole FinalUploadLimit, or
+	// five that fail at once, with their pauses: enough to outlast a PDW deploy or a box's reboot,
+	// for 3% of an eight-hour box.
+	UploadRetryMargin = 15 * time.Minute
+	// The pause after a failed try doubles from uploadRetryFirst to uploadRetryMax. No try starts
+	// with less than uploadRetryFirst left for it.
+	uploadRetryFirst = time.Minute
+	uploadRetryMax   = 10 * time.Minute
+	// noticeAfterTries is how many tries fail before the owner is told, if there is time for more:
+	// one bad answer that the next try puts right is not news.
+	noticeAfterTries = 2
 	// UploadSilence is how long a ready box's uploader may finish no pass before the box says so.
 	UploadSilence = 15 * time.Minute
+
+	uploadsOff = "session uploads are turned off on the server"
 )
 
-// beginTeardownTx starts a box's teardown once its runs have ended or been evacuated. A box that
-// was ever ready first sends its last agent sessions to PDW: its broker leases, and with them the
-// upload key, stay until lastUploadTx is done waiting. Any other box goes straight to its wipe.
-func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, now time.Time) error {
-	if !r.SessionUploads {
-		return startTeardownTx(ctx, tx, id, hostName, reason, now)
-	}
-	tag, err := tx.Exec(ctx, `UPDATE devbox_instances
-		SET state = 'draining', final_upload_started_at = coalesce(final_upload_started_at, $3),
-		    delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
-		WHERE id = $1 AND ready_at IS NOT NULL AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed')`, id, reason, now)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return startTeardownTx(ctx, tx, id, hostName, reason, now)
-	}
-	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
-		return err
-	}
-	return r.lastUploadTx(ctx, tx, id, hostName, now)
+// savingBox is a devbox_instances row as its teardown sees it while its sessions may need saving.
+type savingBox struct {
+	id, host, provider, reason string
+	account                    int64
+	live                       bool // not wiping, deleted or failed
+	readyAt, ranAgentAt        *time.Time
+	startedAt, retryAt, toldAt *time.Time
+	createdAt, hardEnd         time.Time
+	hourlyUSD, monthlyUSD, cap float64
 }
 
-// lastUploadTx moves a box's last session upload on by one step: it queues
-// devbox_upload_sessions, waits for the answer, and once there is one, or no time is left, records
-// how it went in the box's history and starts the wipe. A failed, hung or offline upload costs at
-// most its limit. All of its state is in the database, so a restart goes on where it was.
-func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, id, hostName string, now time.Time) error {
-	var provider, reason string
-	var started, hardEnd time.Time
-	if err := tx.QueryRow(ctx, `SELECT provider, delete_reason, final_upload_started_at, hard_expires_at
-		FROM devbox_instances WHERE id = $1`, id).Scan(&provider, &reason, &started, &hardEnd); err != nil {
+func loadSavingBox(ctx context.Context, tx pgx.Tx, id string) (b savingBox, err error) {
+	err = tx.QueryRow(ctx, `SELECT id::text, host_name, provider, delete_reason, account_id,
+			state NOT IN ('wiping', 'deleting', 'deleted', 'failed'), ready_at, ran_agent_at,
+			final_upload_started_at, final_upload_retry_at, session_notice_at, created_at, hard_expires_at,
+			hourly_usd, monthly_usd, spend_cap_usd
+		FROM devbox_instances WHERE id = $1`, id).Scan(&b.id, &b.host, &b.provider, &b.reason, &b.account,
+		&b.live, &b.readyAt, &b.ranAgentAt, &b.startedAt, &b.retryAt, &b.toldAt, &b.createdAt, &b.hardEnd,
+		&b.hourlyUSD, &b.monthlyUSD, &b.cap)
+	return b, err
+}
+
+// end is when the box must be cancelled: at its hard end, or before the first hour that would cost
+// more than its spend cap.
+func (b savingBox) end() time.Time {
+	if b.hourlyUSD <= 0 || b.cap <= 0 || (b.monthlyUSD > 0 && b.monthlyUSD <= b.cap) {
+		return b.hardEnd
+	}
+	paid := b.createdAt.Add(time.Duration(max(math.Floor(b.cap/b.hourlyUSD), 1)) * time.Hour)
+	if paid.Before(b.hardEnd) {
+		return paid
+	}
+	return b.hardEnd
+}
+
+// wipeBy is when b's wipe starts whether its sessions are saved or not: one wipe budget before its
+// end. A teardown that began later than that gives the upload one try out of the wipe's budget, and
+// never past the last tick before the hard end.
+func (r *Reconciler) wipeBy(b savingBox, started time.Time) time.Time {
+	budget := r.wipeBudget(r.Providers[b.provider])
+	by := b.end().Add(-budget)
+	if try := started.Add(min(FinalUploadLimit, budget/2)); by.Before(try) {
+		by = try
+	}
+	if last := b.hardEnd.Add(-Every); last.Before(by) {
+		by = last
+	}
+	return by
+}
+
+// uploadLead is how much earlier than its wipe a hard-end teardown starts (UploadRetryMargin).
+func (r *Reconciler) uploadLead() time.Duration {
+	if r.SessionUploads {
+		return UploadRetryMargin
+	}
+	return 0
+}
+
+// publishUploadLeadTx keeps final_upload_lead_min current on live boxes, so that whoever reads when
+// a box's teardown begins (placement, a waiting run's page) counts the lead.
+func (r *Reconciler) publishUploadLeadTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `UPDATE devbox_instances SET final_upload_lead_min = $1
+		WHERE state NOT IN ('wiping', 'deleting', 'deleted', 'failed') AND final_upload_lead_min <> $1`, int(r.uploadLead()/time.Minute))
+	return err
+}
+
+// noteAgentsTx marks the ready boxes an agent has run on (ran_agent_at). It is kept because the
+// evidence is not: an archived agent leaves agents, and an evacuated run leaves the box.
+func noteAgentsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE devbox_instances d SET ran_agent_at = $1
+		WHERE d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
+		  AND (EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM bot_turn_agents a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM agent_minutes a WHERE a.host = d.host_name)
+		    OR EXISTS (SELECT 1 FROM commands c WHERE c.host = d.host_name AND c.kind = $2 AND c.sent_at IS NOT NULL AND c.status <> 'failed'))`,
+		now, hostclient.CreateAgentKind)
+	return err
+}
+
+// beginTeardownTx starts a box's teardown once its runs have ended or been evacuated. A box that
+// was ever ready and ran an agent first sends its sessions to PDW: its broker leases, and with them
+// the upload key, stay until PDW has confirmed them or no time is left (lastUploadTx). Any other box
+// goes straight to its wipe, and so does one with uploads off, whose owner is told what that loses.
+// The owner's notices are added to pushes, to be sent once tx commits.
+func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id, hostName, reason string, now time.Time) error {
+	return r.savingStepTx(ctx, tx, pushes, id, now, func(tx pgx.Tx) error {
+		if err := noteAgentsTx(ctx, tx, now); err != nil {
+			return err
+		}
+		b, err := loadSavingBox(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !b.live || b.readyAt == nil || b.ranAgentAt == nil {
+			return startTeardownTx(ctx, tx, id, hostName, reason, now)
+		}
+		if b.reason == "" {
+			b.reason = reason
+		}
+		if !r.SessionUploads {
+			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
+		}
+		if err := tx.QueryRow(ctx, `UPDATE devbox_instances
+			SET state = 'draining', final_upload_started_at = coalesce(final_upload_started_at, $3), delete_reason = $2
+			WHERE id = $1 RETURNING final_upload_started_at`, id, b.reason, now).Scan(&b.startedAt); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+			return err
+		}
+		return r.lastUploadTx(ctx, tx, pushes, b, now)
+	})
+}
+
+// continueTeardownTx moves on the teardown of a box that waits for its last session upload.
+func (r *Reconciler) continueTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id string, now time.Time) error {
+	return r.savingStepTx(ctx, tx, pushes, id, now, func(tx pgx.Tx) error {
+		b, err := loadSavingBox(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		return r.lastUploadTx(ctx, tx, pushes, b, now)
+	})
+}
+
+// savingStepTx runs one box's step in a savepoint. A step that fails is logged and undone, so it
+// holds up no other box, and the next tick runs it again; once the box's wipe has to start, it starts.
+func (r *Reconciler) savingStepTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id string, now time.Time, step func(pgx.Tx) error) error {
+	sent := len(*pushes)
+	err := pgx.BeginFunc(ctx, tx, step)
+	if err == nil {
+		return nil
+	}
+	*pushes = (*pushes)[:sent]
+	if ctx.Err() != nil {
 		return err
 	}
-	limit := min(FinalUploadLimit, r.wipeBudget(r.Providers[provider])/2)
-	deadline := started.Add(limit)
-	// the deadline is only seen by a tick, so the last one before the hard end must be it
-	if last := hardEnd.Add(-Every); last.Before(deadline) {
-		deadline = last
+	log.Printf("devbox %s: save its sessions: %v", id, err)
+	err = pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error {
+		b, err := loadSavingBox(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if now.Before(b.end().Add(-r.wipeBudget(r.Providers[b.provider]))) {
+			return nil
+		}
+		return r.wipeUnsavedTx(ctx, tx, pushes, b, "failed (the server could not ask the box for them)", now)
+	})
+	if err != nil {
+		*pushes = (*pushes)[:sent]
 	}
-	over := !now.Before(deadline)
+	return err
+}
+
+// lastUploadTx moves b's last session upload on by one step: it queues devbox_upload_sessions, waits
+// for the answer and records it in the box's history. Only a confirmed upload starts the wipe before
+// wipeBy; any other answer is followed by a pause and another try while there is time for one. All
+// of its state is in the database, so a restart goes on where it was.
+func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, now time.Time) error {
+	if b.startedAt == nil {
+		return fmt.Errorf("devbox %s: its last session upload has not begun", b.id)
+	}
+	by := r.wipeBy(b, *b.startedAt)
+	over := !now.Before(by)
 
 	var cmdID, status string
 	var sent bool
+	var expires time.Time
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT id::text, status, sent_at IS NOT NULL, result FROM commands
+	tries := 0
+	err := tx.QueryRow(ctx, `SELECT id::text, status, sent_at IS NOT NULL, expires_at, result, count(*) OVER ()::int FROM commands
 		WHERE host = $1 AND kind = $2 AND created_at >= $3 ORDER BY created_at DESC LIMIT 1`,
-		hostName, hostclient.DevboxUploadSessionsKind, started).Scan(&cmdID, &status, &sent, &raw)
-	var outcome string
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+		b.host, hostclient.DevboxUploadSessionsKind, *b.startedAt).Scan(&cmdID, &status, &sent, &expires, &raw, &tries)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if tries == 0 {
 		if over {
-			outcome = "skipped (no time left before the box's hard end)"
-			break
+			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped (no time left before the box's end)", now)
 		}
 		// The agents of runs that just ended or left are still being stopped: the next tick's
 		// upload has their last lines. One that will not stop does not hold it longer than that.
 		var stopping bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = ANY($2)
-			AND status IN ('queued', 'sent', 'running') AND expires_at > $3)`, hostName,
+			AND status IN ('queued', 'sent', 'running') AND expires_at > $3)`, b.host,
 			[]string{hostclient.CancelAgentKind, hostclient.StopRunAgentsKind}, now).Scan(&stopping); err != nil {
 			return err
 		}
-		if stopping && now.Before(started.Add(limit/5)) {
+		if stopping && now.Before(b.startedAt.Add(FinalUploadLimit/5)) {
 			return nil
 		}
-		_, err := fleet.EnqueueTx(ctx, tx, hostName, hostclient.DevboxUploadSessionsKind, nil, deadline.Sub(now), now)
-		if !errors.Is(err, fleet.ErrUnknownHost) {
-			return err
-		}
-		outcome = "skipped (the box is no longer a host)" // and must not hold up the other boxes
-	case err != nil:
-		return err
+		return r.askForSessionsTx(ctx, tx, pushes, b, by, now)
+	}
+
+	outcome := ""
+	switch {
 	case status == hostclient.CommandSucceeded:
 		outcome = uploadOutcome(raw)
 	case status == hostclient.CommandFailed:
 		outcome = "failed (the box could not run it)"
-	case status != hostclient.CommandExpired && !over:
-		return nil
+	case status != hostclient.CommandExpired && now.Before(expires) && !over:
+		return nil // under way
 	default:
 		outcome = hostclient.SessionsTimedOut
 		if !sent {
 			outcome = "skipped (the box was offline)"
 		}
-		if _, err := tx.Exec(ctx, `UPDATE commands SET status = 'expired', error = 'no answer before the box had to be wiped', finished_at = $2
+		if _, err := tx.Exec(ctx, `UPDATE commands SET status = 'expired', error = 'no answer in the time it had', finished_at = $2
 			WHERE id = $1 AND status IN ('queued', 'sent', 'running')`, cmdID, now); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO devbox_instance_events (instance_id, account_id, at, state, detail)
-		SELECT id, account_id, $2, state, $3 FROM devbox_instances WHERE id = $1`, id, now, "last session upload: "+outcome); err != nil {
+	if b.retryAt != nil { // the outcome is recorded: pausing
+		switch {
+		case !r.SessionUploads:
+			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
+		case over:
+			return r.wipeAnywayTx(ctx, tx, pushes, b, outcome, now)
+		case now.Before(*b.retryAt):
+			return nil
+		}
+		return r.askForSessionsTx(ctx, tx, pushes, b, by, now)
+	}
+	if outcome == hostclient.SessionsSent || strings.HasPrefix(outcome, hostclient.SessionsSent+" ") {
+		return r.wipeSavedTx(ctx, tx, pushes, b, outcome, now)
+	}
+
+	next := now.Add(min(uploadRetryFirst<<min(tries-1, 10), uploadRetryMax))
+	if last := by.Add(-FinalUploadLimit); next.After(last) {
+		next = last // the last try starts with all the time it may take
+		if soon := now.Add(uploadRetryFirst); next.Before(soon) {
+			next = soon
+		}
+	}
+	if !r.SessionUploads || next.Add(uploadRetryFirst).After(by) {
+		return r.wipeUnsavedTx(ctx, tx, pushes, b, outcome, now)
+	}
+	if err := recordUploadTx(ctx, tx, b.id, outcome, now); err != nil {
 		return err
 	}
-	return startTeardownTx(ctx, tx, id, hostName, reason, now)
+	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET final_upload_retry_at = $2, pdw_upload_problem = $3 WHERE id = $1`,
+		b.id, next, plainOutcome(outcome)); err != nil {
+		return err
+	}
+	if tries < noticeAfterTries {
+		return nil
+	}
+	until, err := ownerTime(ctx, tx, b.account, by)
+	if err != nil {
+		return err
+	}
+	return r.tellOnceTx(ctx, tx, pushes, b, b.host+": agent sessions not saved yet",
+		fmt.Sprintf("The agent sessions on %s are not confirmed in PDW: %s. Intelligence keeps trying until %s. After that the box is wiped, and what is not in PDW is lost.",
+			b.host, plainOutcome(outcome), until), now)
+}
+
+// askForSessionsTx queues one try of b's last session upload, which ends by by.
+func (r *Reconciler) askForSessionsTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, by, now time.Time) error {
+	if !r.SessionUploads {
+		return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
+	}
+	_, err := fleet.EnqueueTx(ctx, tx, b.host, hostclient.DevboxUploadSessionsKind, nil, min(FinalUploadLimit, by.Sub(now)), now)
+	if errors.Is(err, fleet.ErrUnknownHost) { // nothing can be asked of it again
+		return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped (the box is no longer a host)", now)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE devbox_instances SET final_upload_retry_at = NULL WHERE id = $1`, b.id)
+	return err
+}
+
+// wipeSavedTx starts the wipe of a box whose sessions are confirmed, and tells its owner so if they
+// were told otherwise.
+func (r *Reconciler) wipeSavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, outcome string, now time.Time) error {
+	if err := recordUploadTx(ctx, tx, b.id, outcome, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET sessions_confirmed_at = $2, pdw_upload_problem = '' WHERE id = $1`, b.id, now); err != nil {
+		return err
+	}
+	if b.toldAt != nil {
+		if err := r.tellTx(ctx, tx, pushes, b, b.host+": agent sessions saved",
+			fmt.Sprintf("A later try worked: the agent sessions on %s are confirmed in PDW, and the box is being wiped.", b.host), now); err != nil {
+			return err
+		}
+	}
+	return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
+}
+
+// wipeUnsavedTx records why b's sessions are not confirmed and starts its wipe all the same: there
+// is no time left, or waiting cannot help.
+func (r *Reconciler) wipeUnsavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, outcome string, now time.Time) error {
+	if err := recordUploadTx(ctx, tx, b.id, outcome, now); err != nil {
+		return err
+	}
+	return r.wipeAnywayTx(ctx, tx, pushes, b, outcome, now)
+}
+
+// wipeAnywayTx starts the wipe of a box whose sessions are not confirmed, telling its owner unless
+// they know.
+func (r *Reconciler) wipeAnywayTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, outcome string, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET pdw_upload_problem = $2, final_upload_retry_at = NULL WHERE id = $1`, b.id, plainOutcome(outcome)); err != nil {
+		return err
+	}
+	if err := r.tellOnceTx(ctx, tx, pushes, b, b.host+": wiped with agent sessions not in PDW",
+		fmt.Sprintf("The agent sessions on %s are not confirmed in PDW: %s. They can no longer be saved: the box is being wiped now.",
+			b.host, plainOutcome(outcome)), now); err != nil {
+		return err
+	}
+	return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
+}
+
+func recordUploadTx(ctx context.Context, tx pgx.Tx, id, outcome string, now time.Time) error {
+	_, err := tx.Exec(ctx, `INSERT INTO devbox_instance_events (instance_id, account_id, at, state, detail)
+		SELECT id, account_id, $2, state, $3 FROM devbox_instances WHERE id = $1`, id, now, "last session upload: "+outcome)
+	return err
+}
+
+// plainOutcome is why an upload that ended with outcome is not confirmed, for the owner.
+func plainOutcome(outcome string) string {
+	switch outcome {
+	case hostclient.SessionsTimedOut:
+		return "the box did not finish sending them in time"
+	case "skipped (the box was offline)":
+		return "the box is offline"
+	}
+	if _, why, ok := strings.Cut(outcome, " ("); ok {
+		return strings.TrimSuffix(why, ")")
+	}
+	return "the upload " + outcome
 }
 
 // uploadOutcome is a box's answer to devbox_upload_sessions in plain words.

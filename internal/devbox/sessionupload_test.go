@@ -13,33 +13,29 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// uploadBox is a ready box on a reconciler that gives boxes the upload key, with one live broker
-// lease, and a clock the test moves.
+// uploadBox is a ready box that has run an agent, on a reconciler that gives boxes the upload key,
+// with one live broker lease, and a clock the test moves.
 type uploadBox struct {
 	*fixture
-	rec *devbox.Reconciler
-	fp  *devbox.FakeProvider
-	id  string
-	now time.Time
+	rec  *devbox.Reconciler
+	fp   *devbox.FakeProvider
+	push *fakePush
+	host string
+	id   string
+	now  time.Time
 }
 
 const uploadHost = "devbox-upload-1"
 
 func newUploadBox(t *testing.T, opts devbox.ProvisionOpts) *uploadBox {
 	t.Helper()
-	b := &uploadBox{fixture: setup(t), now: t0}
+	b := &uploadBox{fixture: setup(t), now: t0, push: &fakePush{}, host: uploadHost}
 	clock := func() time.Time { return b.now }
 	b.fp = devbox.NewFakeProvider("hetzner_auction")
 	b.fp.Now = clock
 	b.rec = &devbox.Reconciler{DB: b.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": b.fp},
-		Runs: workflow.NewEngine(b.d.Owner, clock), Now: clock, SessionUploads: true, WipeTimeout: 20 * time.Minute}
-	spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", Location: "fsn1", CPUs: 6, RAMGiB: 64, DiskGB: 1024, HourlyUSD: 0.18, MonthlyUSD: 111}
-	inst, err := b.rec.Provision(t.Context(), b.accountID, uploadHost, spec, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.id = inst.ID
-	b.markReady(uploadHost, b.now)
+		Runs: workflow.NewEngine(b.d.Owner, clock), Now: clock, Push: b.push, SessionUploads: true, WipeTimeout: 20 * time.Minute}
+	b.provision(opts)
 	var login string
 	if err := b.d.Owner.QueryRow(t.Context(), `INSERT INTO broker_provider_logins (account_id, provider, login, sealed, access_expires_at, enrolled_at, updated_at)
 		VALUES ($1, 'claude', 'person@example.com', '\x00', $2, $3, $3) RETURNING id::text`, b.accountID, b.now.Add(48*time.Hour), b.now).Scan(&login); err != nil {
@@ -48,6 +44,20 @@ func newUploadBox(t *testing.T, opts devbox.ProvisionOpts) *uploadBox {
 	b.exec(`INSERT INTO devbox_credential_leases (account_id, host, login_id, provider, login, slot, issued_at, expires_at)
 		VALUES ($1, $2, $3, 'claude', 'person@example.com', 1, $4, $5)`, b.accountID, uploadHost, login, b.now, b.now.Add(48*time.Hour))
 	return b
+}
+
+// provision orders b.host, makes it ready and has it report an agent that has finished.
+func (b *uploadBox) provision(opts devbox.ProvisionOpts) {
+	b.t.Helper()
+	spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", Location: "fsn1", CPUs: 6, RAMGiB: 64, DiskGB: 1024, HourlyUSD: 0.18, MonthlyUSD: 111}
+	inst, err := b.rec.Provision(b.t.Context(), b.accountID, b.host, spec, opts)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.id = inst.ID
+	b.markReady(b.host, b.now)
+	b.exec(`INSERT INTO workspaces (host, id) VALUES ($1, 'ws-agent')`, b.host)
+	b.exec(`INSERT INTO agents (host, id, workspace_id, status) VALUES ($1, 'agent-1', 'ws-agent', 'idle')`, b.host)
 }
 
 func (b *uploadBox) tick(at time.Time) {
@@ -72,11 +82,11 @@ func (b *uploadBox) state() string {
 }
 
 func (b *uploadBox) uploads() string {
-	return b.text(`SELECT count(*) FROM commands WHERE host = $1 AND kind = $2`, uploadHost, hostclient.DevboxUploadSessionsKind)
+	return b.text(`SELECT count(*) FROM commands WHERE host = $1 AND kind = $2`, b.host, hostclient.DevboxUploadSessionsKind)
 }
 
 func (b *uploadBox) liveLeases() string {
-	return b.text(`SELECT count(*) FROM devbox_credential_leases WHERE host = $1 AND revoked_at IS NULL`, uploadHost)
+	return b.text(`SELECT count(*) FROM devbox_credential_leases WHERE host = $1 AND revoked_at IS NULL`, b.host)
 }
 
 // result is the last upload's line in the box's history.
@@ -90,7 +100,7 @@ func (b *uploadBox) answer(res hostclient.SessionUploadResult) {
 	if err != nil {
 		b.t.Fatal(err)
 	}
-	b.exec(`UPDATE commands SET status = 'succeeded', sent_at = $2, result = $3, finished_at = $2 WHERE host = $1 AND kind = 'devbox_upload_sessions'`, uploadHost, b.now, raw)
+	b.exec(`UPDATE commands SET status = 'succeeded', sent_at = $2, result = $3, finished_at = $2 WHERE host = $1 AND kind = 'devbox_upload_sessions' AND status IN ('queued', 'sent', 'running')`, b.host, b.now, raw)
 }
 
 // waiting fails unless the box waits for its last upload: asked for once, nothing revoked or wiped.
@@ -206,9 +216,9 @@ func TestUploadDoesNotWaitLongForAnAgentToStop(t *testing.T) {
 	}
 }
 
-// A box that does not answer, or is not there, is wiped at the upload's limit; the answer that
-// never came is marked expired so nothing runs it later.
-func TestHungOrOfflineUploadDoesNotHoldTheWipe(t *testing.T) {
+// A box that does not answer, or is not there, has had its try at the upload's limit; the answer that
+// never came is marked expired so nothing runs it later, and the box is kept for the next try.
+func TestHungOrOfflineUploadEndsItsTry(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, status, want string }{
 		{"hung", "running", "last session upload: timed out"},
@@ -224,7 +234,10 @@ func TestHungOrOfflineUploadDoesNotHoldTheWipe(t *testing.T) {
 			b.tick(end.Add(devbox.FinalUploadLimit - 30*time.Second))
 			b.waiting("inside the limit")
 			b.tick(end.Add(devbox.FinalUploadLimit))
-			b.gone("at the limit", "idle", tc.want)
+			b.waiting("at the limit")
+			if got := b.result(); got != tc.want {
+				t.Fatalf("history says %q, want %q", got, tc.want)
+			}
 			if s := b.text(`SELECT status FROM commands WHERE host = $1 AND kind = 'devbox_upload_sessions'`, uploadHost); s != hostclient.CommandExpired {
 				t.Fatalf("the unanswered command is %q", s)
 			}
@@ -232,8 +245,8 @@ func TestHungOrOfflineUploadDoesNotHoldTheWipe(t *testing.T) {
 	}
 }
 
-// The upload never moves the wipe past hard_expires_at: it gets what is left before it, and
-// nothing when an evacuation used that up.
+// The upload never moves the wipe past hard_expires_at: a teardown that began late gets one try out of
+// what is left before it, and nothing when an evacuation used that up.
 func TestLastUploadKeepsTheHardEnd(t *testing.T) {
 	t.Parallel()
 	hard := t0.Add(2 * time.Hour)
@@ -255,7 +268,7 @@ func TestLastUploadKeepsTheHardEnd(t *testing.T) {
 		t.Parallel()
 		b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
 		b.tick(hard)
-		b.gone("at the hard end", "hard_lifetime", "last session upload: skipped (no time left before the box's hard end)")
+		b.gone("at the hard end", "hard_lifetime", "last session upload: skipped (no time left before the box's end)")
 		if b.uploads() != "0" {
 			t.Fatal("an upload was asked for with no time for it")
 		}
@@ -271,8 +284,8 @@ func TestLastUploadKeepsTheHardEnd(t *testing.T) {
 	})
 }
 
-// No upload is asked for from a box that was never ready, or when boxes are given no key; a box
-// that was ready once and is being checked again still sends its last sessions.
+// No upload is asked for from a box that was never ready or is no longer a host, or when boxes are
+// given no key; a box that was ready once and is being checked again still sends its last sessions.
 func TestWhichBoxesUploadLast(t *testing.T) {
 	t.Parallel()
 	hard := t0.Add(2 * time.Hour)
@@ -281,7 +294,7 @@ func TestWhichBoxesUploadLast(t *testing.T) {
 		b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
 		b.rec.SessionUploads = false
 		b.tick(hard.Add(-20 * time.Minute))
-		b.gone("with the setting off", "hard_lifetime", "")
+		b.gone("with the setting off", "hard_lifetime", "last session upload: skipped (session uploads are turned off on the server)")
 	})
 	t.Run("never ready", func(t *testing.T) {
 		t.Parallel()
@@ -293,6 +306,7 @@ func TestWhichBoxesUploadLast(t *testing.T) {
 	t.Run("host row gone", func(t *testing.T) {
 		t.Parallel()
 		b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 2 * time.Hour})
+		b.tick(t0.Add(time.Minute)) // which sees that it ran an agent
 		b.exec(`DELETE FROM host_keys WHERE host = $1`, uploadHost)
 		b.exec(`DELETE FROM devbox_credential_leases WHERE host = $1`, uploadHost)
 		b.exec(`DELETE FROM hosts WHERE name = $1`, uploadHost)

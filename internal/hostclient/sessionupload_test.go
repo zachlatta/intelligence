@@ -23,15 +23,18 @@ type ran struct {
 	env  []string
 }
 
-// uploader is a SessionUploader whose key has arrived in a RAM directory, and whose commands answer
-// answers by the program's name.
+// uploader is a SessionUploader whose key has arrived in a RAM directory, in a home with two session
+// files, and whose commands answer answers by the program's name.
 func uploader(t *testing.T, calls *[]ran, answers map[string]func(context.Context) ([]byte, error)) *SessionUploader {
 	t.Helper()
 	d := devboxsecrets.Dir{Path: t.TempDir()}
 	if _, err := d.ApplyBundle(nil, nil, nil, &devboxsecrets.PDWIngest{BaseURL: "https://pdw.example.com", Secret: testIngestKey, Account: "person@example.com"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	return &SessionUploader{Home: "/home/someone", EnvFile: d.PDWIngestPath(),
+	home := t.TempDir()
+	sessionFile(t, home, ".claude/projects/demo/s1.jsonl")
+	sessionFile(t, home, ".codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-aaaaaaaa-0000-4000-8000-000000000001.jsonl")
+	return &SessionUploader{Home: home, EnvFile: d.PDWIngestPath(),
 		Run: func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 			*calls = append(*calls, ran{line: name + " " + strings.Join(args, " "), env: env})
 			if f := answers[filepath.Base(name)]; f != nil {
@@ -39,6 +42,18 @@ func uploader(t *testing.T, calls *[]ran, answers map[string]func(context.Contex
 			}
 			return nil, nil
 		}}
+}
+
+func sessionFile(t *testing.T, home, name string) string {
+	t.Helper()
+	p := filepath.Join(home, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func says(out string, err error) func(context.Context) ([]byte, error) {
@@ -52,7 +67,7 @@ func TestFinalSessionUpload(t *testing.T) {
 	var calls []ran
 	u := uploader(t, &calls, map[string]func(context.Context) ([]byte, error){
 		"pdw": says("Uploaded agent-sessions batch  with 3 records\nAgent sessions upload complete: files=2 new=1 lines=3 skipped=0 batches=1\n", nil)})
-	if got := u.Final(t.Context()); got != (SessionUploadResult{Outcome: SessionsSent, Detail: "3 new lines"}) {
+	if got := u.Final(t.Context()); got != (SessionUploadResult{Outcome: SessionsSent, Detail: "3 new lines, 2 session files"}) {
 		t.Fatalf("result %+v", got)
 	}
 	var lines []string
@@ -64,12 +79,12 @@ func TestFinalSessionUpload(t *testing.T) {
 	}
 	want := []string{
 		"systemctl --user stop personal-data-warehouse-agent-sessions-upload.path personal-data-warehouse-agent-sessions-upload.service",
-		"/home/someone/.local/bin/pdw ingest agent-sessions --mode incremental"}
+		u.Home + "/.local/bin/pdw ingest agent-sessions --mode incremental"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("ran %q, want %q", lines, want)
 	}
 	env := calls[1].env
-	for _, kv := range []string{"HOME=/home/someone", "PDW_NO_AUTO_UPDATE=1", "PDW_API_URL=https://pdw.example.com", "PDW_INGEST_SECRET=" + testIngestKey, "AGENT_SESSIONS_ACCOUNT=person@example.com"} {
+	for _, kv := range []string{"HOME=" + u.Home, "PDW_NO_AUTO_UPDATE=1", "PDW_API_URL=https://pdw.example.com", "PDW_INGEST_SECRET=" + testIngestKey, "AGENT_SESSIONS_ACCOUNT=person@example.com"} {
 		if !slices.Contains(env, kv) {
 			t.Errorf("pdw's environment lacks %s", kv[:strings.IndexByte(kv, '=')])
 		}
@@ -113,7 +128,7 @@ func TestFinalSessionUploadFailures(t *testing.T) {
 		var calls []ran
 		u := uploader(t, &calls, map[string]func(context.Context) ([]byte, error){"systemctl": says("", errors.New("exit status 1")),
 			"pdw": says("Agent sessions upload complete: files=2 new=0 lines=0 skipped=0 batches=0", nil)})
-		if got := u.Final(t.Context()); got != (SessionUploadResult{SessionsSent, "0 new lines"}) {
+		if got := u.Final(t.Context()); got != (SessionUploadResult{SessionsSent, "0 new lines, 2 session files"}) {
 			t.Fatalf("result %+v", got)
 		}
 		if len(calls) != 3 || calls[1].line != "systemctl --user kill --signal=SIGKILL personal-data-warehouse-agent-sessions-upload.service" {
@@ -129,6 +144,65 @@ func TestFinalSessionUploadFailures(t *testing.T) {
 			t.Fatalf("result %+v, ran %v", got, calls)
 		}
 	})
+}
+
+// pdw says it is complete whatever it left out: a session file it cannot open or does not find is not
+// an error to it. So its count is held against the box's own.
+func TestFinalSessionUploadCountsTheSessions(t *testing.T) {
+	t.Parallel()
+	pass := func(files string) map[string]func(context.Context) ([]byte, error) {
+		return map[string]func(context.Context) ([]byte, error){
+			"pdw": says("Agent sessions upload complete: files="+files+" new=1 lines=5 skipped=0 batches=1", nil)}
+	}
+	for name, tc := range map[string]struct {
+		files string
+		home  func(t *testing.T, home string)
+		want  SessionUploadResult
+	}{
+		"pdw missed one": {"1", nil, SessionUploadResult{SessionsFailed, "pdw read 1 of the box's 2 session files"}},
+		"every tool": {"6", func(t *testing.T, home string) {
+			sessionFile(t, home, ".codex/archived_sessions/rollout-2026-12-01T11-00-00-aaaaaaaa-0000-4000-8000-000000000002.jsonl.zst")
+			sessionFile(t, home, ".pi/agent/sessions/demo/1_aaaaaaaa-0000-4000-8000-000000000003.jsonl")
+			sessionFile(t, home, ".gemini/antigravity-cli/brain/s4/.system_generated/logs/transcript_full.jsonl")
+			sessionFile(t, home, ".claude/projects/demo/s1/subagents/agent-1.jsonl")
+		}, SessionUploadResult{SessionsSent, "5 new lines, 6 session files"}},
+		"what pdw leaves out on purpose": {"2", func(t *testing.T, home string) {
+			// the archived copy of a session still listed, and files that are not transcripts
+			sessionFile(t, home, ".codex/archived_sessions/rollout-2026-12-01T10-00-00-aaaaaaaa-0000-4000-8000-000000000001.jsonl")
+			sessionFile(t, home, ".codex/sessions/2026/12/01/notes.jsonl")
+			sessionFile(t, home, ".claude/projects/demo/journal.jsonl")
+			sessionFile(t, home, ".claude/projects/demo/tool-results/out.jsonl")
+			sessionFile(t, home, ".gemini/antigravity-cli/brain/s4/.system_generated/logs/transcript.jsonl")
+		}, SessionUploadResult{SessionsSent, "5 new lines, 2 session files"}},
+		"one that cannot be read": {"3", func(t *testing.T, home string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads every file")
+			}
+			if err := os.Chmod(sessionFile(t, home, ".claude/projects/demo/s2.jsonl"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}, SessionUploadResult{SessionsFailed, "1 of the box's 3 session files could not be read"}},
+		// only a box that ran an agent is asked
+		"none at all": {"0", func(t *testing.T, home string) {
+			for _, dir := range []string{".claude", ".codex"} {
+				if err := os.RemoveAll(filepath.Join(home, dir)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, SessionUploadResult{SessionsFailed, "no session files were found on the box"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls []ran
+			u := uploader(t, &calls, pass(tc.files))
+			if tc.home != nil {
+				tc.home(t, u.Home)
+			}
+			if got := u.Final(t.Context()); got != tc.want {
+				t.Fatalf("result %+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }
 
 // A real process that hangs, with a child holding its output, still ends at the limit.
@@ -157,9 +231,9 @@ func TestExecuteUploadSessionsOnlyOnADevbox(t *testing.T) {
 	}
 	var calls []ran
 	w.SessionUploader = uploader(t, &calls, map[string]func(context.Context) ([]byte, error){
-		"pdw": says("Agent sessions upload complete: files=1 new=1 lines=1 skipped=0 batches=1", nil)})
+		"pdw": says("Agent sessions upload complete: files=2 new=1 lines=1 skipped=0 batches=1", nil)})
 	res, err := w.Execute(t.Context(), cmd)
-	if err != nil || res.SessionUpload == nil || *res.SessionUpload != (SessionUploadResult{SessionsSent, "1 new line"}) {
+	if err != nil || res.SessionUpload == nil || *res.SessionUpload != (SessionUploadResult{SessionsSent, "1 new line, 2 session files"}) {
 		t.Errorf("devbox: %+v %v", res.SessionUpload, err)
 	}
 }

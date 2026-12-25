@@ -340,15 +340,42 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   `AGENT_SESSIONS_ACCOUNT`), which starts the uploader unit. The server refuses to start on a key
   shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ISSUER_TOKEN`,
   `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes upload nothing.
-  The teardown of a box that was ever ready, for whatever reason, sends the last sessions before
-  anything is revoked: once its runs have ended or been evacuated and their agents stopped, the
-  reconciler queues `devbox_upload_sessions`, and the host client stops the uploader and runs `pdw
-  ingest agent-sessions --mode incremental` once (at most 90 s). The box stays `draining` with its
-  leases until the answer, for at most 2 minutes (or half the wipe budget, if shorter) and never past
-  `hard_expires_at`; if the upload fails, hangs or never starts, the box is wiped all the same. How it
-  went is a line in
-  `devbox_instance_events`: `last session upload: sent (12 new lines)`, `failed (...)`, `timed out`
-  or `skipped (...)`. While a box is ready, each lease sync reports whether the uploader runs and
+  The teardown of a box that was ever ready and ran an agent (`devbox_instances.ran_agent_at`), for
+  whatever reason, sends the last sessions before anything is revoked: once its runs have ended or
+  been evacuated and their agents stopped, the reconciler queues `devbox_upload_sessions`, and the
+  host client stops the uploader and runs `pdw ingest agent-sessions --mode incremental` once (at
+  most 90 s). Each try is a line in `devbox_instance_events`: `last session upload: sent (12 new
+  lines, 3 session files)`, `failed (...)`, `timed out` or `skipped (...)`. A box that was never
+  ready, or ran no agent, is wiped at once.
+  - *Only a confirmed upload starts the wipe early.* After anything else the box stays `draining` with
+    its leases and is asked again after 1 minute, then 2, 4, 8 and every 10 (`final_upload_retry_at`),
+    each try getting up to 2 minutes, the last one starting 2 minutes before the wipe has to.
+  - *The hard end and the spend cap win.* The wipe starts, saved or not, one wipe budget (20 minutes
+    on Robot) before `hard_expires_at`, or before the first hour that would cost more than the box's
+    spend cap if that is sooner. So a hard-end teardown begins 15 minutes earlier than the wipe needs
+    (`UploadRetryMargin`, `final_upload_lead_min`): room for four tries that each hang for 2 minutes,
+    or five that fail at once, which outlasts a PDW deploy or a reboot of the box, for 3% of an
+    eight-hour box. Placement and a waiting run's page count it. A branch push still gets its whole
+    wipe budget; one that hangs through it leaves the sessions one try. A teardown that begins with no
+    time left (the server was down, say) takes one try of 2 minutes at most out of the wipe's budget.
+  - *What it can cost.* An idle box that cannot be saved is kept from its idle timeout until then: with
+    the defaults (1 hour idle, 8 hours' life, 20 minutes' wipe) at most 6 h 40 min longer than before,
+    six more billed hours. A box ordered with a longer life can be kept longer.
+    None ever costs more in all than its spend cap ($2.50 by default). While it is kept it counts as an
+    active box (`max_active`). A box at its hard end or spend cap costs nothing more.
+  - *Its owner is told once* (Web Push and the notification feed, `session_notice_at`): after the
+    second failed try, with why and until when it can still be saved, or as the wipe starts if there is
+    no time for another. If a later try works, a second notice says so.
+  - *With no upload key set* a box that ran agents is wiped without waiting, which could not help, and
+    its owner gets the same one notice.
+  - *What "confirmed" shows* (`sessions_confirmed_at`): PDW answered 2xx to every batch, so its inbox
+    has every complete line pdw read from the session files; pdw could open them all, and read at least
+    as many as the host client counts itself (Claude Code, Codex, pi and Antigravity), and not none.
+    It does not show that PDW has filed them from its inbox yet, a last line its agent never finished,
+    a line that is not JSON (pdw skips it), or the sessions of a tool pdw has no reader for. A host
+    client from before the count is taken at pdw's word.
+  All of this is in the database, so a restarted server goes on where it was, and a box that cannot be
+  asked holds up no other. While a box is ready, each lease sync reports whether the uploader runs and
   when it last finished a pass (`devbox_instances.pdw_upload_running`, `pdw_upload_last_pass_at`);
   one that is not running, or has finished no pass for 15 minutes, shows in `pdw_upload_problem` and
   in the box's history, and the box stays ready.
@@ -438,7 +465,8 @@ server refuses to start with any other value.
   server on a fresh context. A quick failure with budget left is retried by the next tick. When
   the budget or the hard cap runs out, the tick cancels the job, which records `crypto_erase_only`
   and cancels anyway (Delete also stops the Robot wipe). A hard-cap teardown starts one wipe
-  budget before `hard_expires_at`, so the box is cancelled by its cap; the 15-minute
+  budget before `hard_expires_at` (and 15 minutes more on boxes that upload their sessions, above), so
+  the box is cancelled by its cap; the 15-minute
   warning push counts down to that teardown, not to the cap. When a hard-lifetime or spend-cap
   teardown starts on a box with started V1 runs, the reconciler evacuates them instead of canceling
   outright: it keeps the box in `draining` (holding broker lease revocation and disk wiping) while a
@@ -451,7 +479,7 @@ server refuses to start with any other value.
   If a branch push fails, times out within the wipe budget, or no home host is available, the
   reconciler falls back to `CancelWithReason` before wiping. Queue placement and admission
   also refuse to re-home, auto-place or start an unlaunched run on any devbox whose remaining
-  lifetime (`hard_expires_at` minus wipe budget) is shorter than the workflow's p75 succeeded run
+  lifetime (`hard_expires_at` minus wipe budget and that lead) is shorter than the workflow's p75 succeeded run
   duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the
   box's teardown time on the run page and in the Needs you tray. A restart loses the jobs;
   the next tick starts them again from the rows.

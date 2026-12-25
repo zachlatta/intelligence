@@ -217,13 +217,14 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 }
 
 // readDevboxTeardowns returns each active devbox's teardown start time (hard_expires_at minus its
-// provider's wipe budget) for the given host names, readable via the account's read-only role.
+// last session upload's lead and its provider's wipe budget) for the given host names, readable via
+// the account's read-only role.
 func readDevboxTeardowns(ctx context.Context, p *pgxpool.Pool, hosts []string) (map[string]time.Time, error) {
 	out := map[string]time.Time{}
 	if len(hosts) == 0 {
 		return out, nil
 	}
-	rows, err := p.Query(ctx, `SELECT host_name, provider, hard_expires_at
+	rows, err := p.Query(ctx, `SELECT host_name, provider, hard_expires_at - make_interval(mins => final_upload_lead_min)
 		FROM devbox_instances
 		WHERE host_name = ANY($1::text[]) AND state NOT IN ('deleted', 'failed')`, hosts)
 	if err != nil {

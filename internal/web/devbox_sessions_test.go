@@ -196,6 +196,8 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 	}
 	set(`UPDATE hosts SET ephemeral = true, connected = true, stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'burst-e2e'`, now)
 	set(`UPDATE devbox_instances SET state = 'ready', ready_at = $2 WHERE id = $1`, inst.ID, now)
+	set(`INSERT INTO workspaces (host, id) VALUES ('burst-e2e', 'ws-1')`)
+	set(`INSERT INTO agents (host, id, workspace_id, status) VALUES ('burst-e2e', 'agent-1', 'ws-1', 'idle')`)
 
 	// the box: a home with a session, its RAM directory, and the host client's lease sync
 	home := t.TempDir()
@@ -301,7 +303,7 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 	if err := d.Owner.QueryRow(t.Context(), `SELECT string_agg(state || ' ' || detail, ' | ' ORDER BY id) FROM devbox_instance_events WHERE instance_id = $1`, inst.ID).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(history, "draining last session upload: sent (2 new lines) | wiping idle") {
+	if !strings.Contains(history, "draining last session upload: sent (2 new lines, 1 session file) | wiping idle") {
 		t.Errorf("history: %s", history)
 	}
 	for _, sql := range []string{`SELECT coalesce(string_agg(c::text, ' '), '') FROM commands c`, `SELECT string_agg(e::text, ' ') FROM devbox_instance_events e`,

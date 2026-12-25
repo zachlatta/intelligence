@@ -24,6 +24,10 @@ const (
 	devboxRobotWipeBudget   = 20 * time.Minute
 )
 
+// hardEndLessUploadSQL is a devbox_instances row's hard end, less the time its last session upload may
+// need before the wipe: what DevboxTeardownAt counts back from.
+const hardEndLessUploadSQL = `hard_expires_at - make_interval(mins => final_upload_lead_min)`
+
 // DevboxWipeBudget returns the teardown wipe budget for a devbox provider.
 func DevboxWipeBudget(provider string) time.Duration {
 	if provider == "hetzner_auction" {
@@ -32,8 +36,8 @@ func DevboxWipeBudget(provider string) time.Duration {
 	return devboxDefaultWipeBudget
 }
 
-// DevboxTeardownAt returns when a devbox's hard-cap teardown begins (hard_expires_at minus its
-// provider's wipe budget).
+// DevboxTeardownAt returns when a devbox's hard-cap teardown begins: its provider's wipe budget before
+// hardExpiresAt, which is hard_expires_at less final_upload_lead_min.
 func DevboxTeardownAt(provider string, hardExpiresAt time.Time) time.Time {
 	return hardExpiresAt.Add(-DevboxWipeBudget(provider))
 }
@@ -90,7 +94,7 @@ func formatDevboxDuration(d time.Duration) string {
 func (e *Engine) devboxLifetimeReason(ctx context.Context, tx pgx.Tx, host string, account int64, workflowID string, now time.Time) (string, error) {
 	var provider string
 	var hardExpiresAt time.Time
-	err := tx.QueryRow(ctx, `SELECT provider, hard_expires_at
+	err := tx.QueryRow(ctx, `SELECT provider, `+hardEndLessUploadSQL+`
 		FROM devbox_instances
 		WHERE host_name = $1 AND state NOT IN ('deleted', 'failed')
 		ORDER BY created_at DESC LIMIT 1`, host).Scan(&provider, &hardExpiresAt)
@@ -120,7 +124,7 @@ func (e *Engine) filterDevboxLifetime(ctx context.Context, tx pgx.Tx, hosts []st
 	if len(hosts) == 0 {
 		return hosts, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT host_name, provider, hard_expires_at
+	rows, err := tx.Query(ctx, `SELECT host_name, provider, `+hardEndLessUploadSQL+`
 		FROM devbox_instances
 		WHERE host_name = ANY($1::text[]) AND state NOT IN ('deleted', 'failed')`, hosts)
 	if err != nil {

@@ -1759,6 +1759,18 @@ func TestPlacementRefusesShortRemainingLifetimeDevbox(t *testing.T) {
 		t.Fatalf("run moved to %q despite insufficient remaining lifetime, want seed-host", host)
 	}
 
+	// 2h25m left would do (2h05m after the wipe budget), but not less the 15 minutes its last session upload may need.
+	f.exec(`UPDATE devbox_instances SET hard_expires_at = $1, final_upload_lead_min = 15 WHERE host_name = 'devbox-old-1'`, now.Add(145*time.Minute))
+	if err := eng.StartQueued(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host FROM workflow_runs WHERE id = $1`, runID).Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host != "seed-host" {
+		t.Fatalf("run moved to %q, whose teardown begins in 1h50m, want seed-host", host)
+	}
+
 	// Add a newer ready devbox with 8h left (7h40m after wipe budget > 2h floor): run should move there.
 	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
 		VALUES ('devbox-new-1', gen_random_uuid(), true, $1, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)

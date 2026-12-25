@@ -134,8 +134,8 @@ type Reconciler struct {
 	// SSHAuthorizedKeys are extra OpenSSH public keys authorized on every provisioned/verified
 	// devbox in addition to fleet hosts' reported ssh_public_key values.
 	SSHAuthorizedKeys []string
-	// SessionUploads: the server gives boxes PDW's upload-only key, so a box once ready sends its
-	// last agent sessions before its teardown, and its uploader is watched (sessionupload.go).
+	// SessionUploads: the server gives boxes PDW's upload-only key, so a box that ran agents is wiped
+	// early only once PDW has its sessions, and its uploader is watched (sessionupload.go).
 	SessionUploads bool
 	Now            func() time.Time
 
@@ -535,6 +535,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	if !locked {
 		return nil
 	}
+	// Sent however this pass ends: what they say is committed, and is not said again.
+	defer func() { r.sendPushes(ctx, pushes) }()
 
 	// Evacuate started V1 runs whose branch push succeeded (or that have no branch) back to their
 	// home host; cancel runs whose push failed/timed out or when evacuation fails.
@@ -570,13 +572,14 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	// Start teardown (last session upload, then revoke broker leases + enter wiping) for boxes whose
 	// runs have finished evacuating or canceling.
 	if len(boxesToTeardown) > 0 {
+		var notices []pushItem
 		if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 			var tdLocked bool
 			if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&tdLocked); err != nil || !tdLocked {
 				return err
 			}
 			for _, b := range boxesToTeardown {
-				if err := r.beginTeardownTx(ctx, tx, b.id, b.hostName, b.reason, now); err != nil {
+				if err := r.beginTeardownTx(ctx, tx, &notices, b.id, b.hostName, b.reason, now); err != nil {
 					return err
 				}
 			}
@@ -584,6 +587,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+		pushes = append(pushes, notices...)
 	}
 
 	// Phase 1.5: automatic readiness verification (SSH trust sync, requested repo clones, readiness checks).
@@ -619,7 +623,6 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		r.markOrphanSwept(now)
 	}
 
-	r.sendPushes(ctx, pushes)
 	return nil
 }
 
@@ -631,6 +634,13 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 	// Expire stale pending proposals.
 	if _, err := tx.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired'
 		WHERE status = 'pending' AND expires_at <= $1`, now); err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := noteAgentsTx(ctx, tx, now); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := r.publishUploadLeadTx(ctx, tx); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -689,7 +699,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 
 		// Its teardown has begun and waits only for its last session upload.
 		if inst.lastUpload {
-			if err := r.lastUploadTx(ctx, tx, inst.id, inst.hostName, now); err != nil {
+			if err := r.continueTeardownTx(ctx, tx, &pushes, inst.id, now); err != nil {
 				return nil, nil, nil, err
 			}
 			continue
@@ -739,7 +749,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		if inst.state == "verifying" {
 			budget := r.wipeBudget(r.Providers[inst.provider])
 			if accrued >= inst.spendCapUSD {
-				ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -750,8 +760,11 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				continue
 			}
 			teardownAt := inst.hardExpiresAt.Add(-budget)
+			if inst.readyAt != nil {
+				teardownAt = teardownAt.Add(-r.uploadLead())
+			}
 			if !now.Before(teardownAt) {
-				ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -778,7 +791,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// Unconditional per-box spend cap & hard lifetime cap.
 		budget := r.wipeBudget(r.Providers[inst.provider])
 		if accrued >= inst.spendCapUSD {
-			ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
+			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -788,10 +801,11 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			}
 			continue
 		}
-		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap.
-		teardownAt := inst.hardExpiresAt.Add(-budget)
+		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap, and
+		// earlier still by the time its last session upload may need.
+		teardownAt := inst.hardExpiresAt.Add(-budget - r.uploadLead())
 		if !now.Before(teardownAt) {
-			ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
+			ended, td, err := r.handleCapTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -803,7 +817,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		}
 
 		// 15-minute warning before the hard-cap teardown (not the cap itself: the teardown starts
-		// one wipe budget earlier) when work is still active.
+		// at least one wipe budget earlier) when work is still active.
 		if inst.hardCapWarnedAt == nil && hasActivity && !now.Before(teardownAt.Add(-DefaultHardCapWarnLead)) {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET hard_cap_warned_at = $2 WHERE id = $1`, inst.id, now); err != nil {
 				return nil, nil, nil, err
@@ -851,7 +865,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		}
 
 		if !now.Before(idleSince.Add(idleTimeout)) {
-			if err := r.beginTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", now); err != nil {
+			if err := r.beginTeardownTx(ctx, tx, &pushes, inst.id, inst.hostName, "idle", now); err != nil {
 				return nil, nil, nil, err
 			}
 		} else if !now.Before(idleSince.Add(idleTimeout-drainLead)) && inst.state != "draining" {
@@ -887,7 +901,7 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 // devbox_push_branch command pushes each branch to origin, bounded by the wipe budget. Once every
 // branch push succeeds (or fails/times out), it returns the runs to evacuate or cancel and signals
 // that teardown (lease revocation + wiping) may proceed.
-func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
+func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
 		return nil, nil, err
 	}
@@ -915,7 +929,7 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, id, hos
 		return nil, nil, err
 	}
 	if len(started) == 0 {
-		if err := r.beginTeardownTx(ctx, tx, id, hostName, reason, now); err != nil {
+		if err := r.beginTeardownTx(ctx, tx, pushes, id, hostName, reason, now); err != nil {
 			return nil, nil, err
 		}
 		return nil, nil, nil
@@ -945,9 +959,10 @@ func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, id, hos
 		return nil, nil, err
 	}
 
-	// Bound evacuation by the wipe budget and never past hard_expires_at.
+	// Bound evacuation by the wipe budget and never past hard_expires_at. A hard-cap teardown that
+	// started early for the last session upload ends it early too, so a push that hangs leaves a try.
 	evacDeadline := hardExpiresAt
-	if reason == "spend_cap" && budget > 0 {
+	if (reason == "spend_cap" || r.SessionUploads) && budget > 0 {
 		var firstPushAt *time.Time
 		if err := tx.QueryRow(ctx, `SELECT min(created_at) FROM commands
 			WHERE host = $1 AND kind = $2`, hostName, hostclient.DevboxPushBranchKind).Scan(&firstPushAt); err != nil {
@@ -1485,13 +1500,13 @@ func (r *Reconciler) sendPushes(ctx context.Context, pushes []pushItem) {
 	if r.Push == nil || len(pushes) == 0 {
 		return
 	}
-	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	for _, p := range pushes {
 		if p.accountID <= 0 {
 			continue
 		}
-		if _, _, err := r.Push.SendAccount(bounded, p.accountID, p.msg); err != nil && ctx.Err() == nil {
+		if _, _, err := r.Push.SendAccount(bounded, p.accountID, p.msg); err != nil {
 			log.Printf("devbox push: %v", err)
 		}
 	}

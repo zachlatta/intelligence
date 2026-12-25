@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,12 +75,20 @@ func runSessionTool(ctx context.Context, env []string, name string, args ...stri
 }
 
 var (
-	uploadDoneRe = regexp.MustCompile(`(?m)^Agent sessions upload complete:.* lines=(\d+)`)
+	uploadDoneRe = regexp.MustCompile(`(?m)^Agent sessions upload complete: files=(\d+) .*\blines=(\d+)`)
 	uploadHTTPRe = regexp.MustCompile(`HTTP ([1-5]\d\d)\b`)
 )
 
 // Final stops the uploader and runs one incremental pass, so the last lines the box's agents wrote
-// reach PDW before its disk is wiped. It ends within Limit whatever happens.
+// reach PDW before its disk is wiped. It ends within Limit whatever happens, and can run again.
+//
+// SessionsSent is what lets the wipe start, so it is what pdw can show and no more. pdw prints its
+// "complete" line only after PDW answered 2xx to every batch, and it remembers a line as sent only
+// then: so every whole line it read, now or before, is in PDW's inbox. It does not say that it read
+// everything: a session file it cannot open or does not find it passes over in silence, so its count
+// of files is held against the box's own. Not shown either way: that PDW has filed the lines (it does
+// so later, from the inbox), a last line its agent never finished, a line that is not JSON (pdw skips
+// those), and the sessions of a tool that pdw has no reader for.
 func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 	limit := u.Limit
 	if limit <= 0 {
@@ -95,6 +105,7 @@ func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 		return SessionUploadResult{Outcome: SessionsFailed, Detail: "the upload key could not be read"}
 	}
 	u.stop(ctx)
+	files, unread := sessionFiles(u.Home) // before the pass, which then has these at least
 	env := []string{"HOME=" + u.Home, "PATH=" + os.Getenv("PATH"), "PDW_NO_AUTO_UPDATE=1"}
 	env = append(env, strings.Split(strings.TrimSpace(string(key)), "\n")...)
 	out, err := u.run(ctx, env, filepath.Join(u.Home, ".local", "bin", "pdw"), "ingest", "agent-sessions", "--mode", "incremental")
@@ -103,11 +114,22 @@ func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 	done := uploadDoneRe.FindSubmatch(out)
 	switch {
 	case err == nil && done != nil:
-		n := string(done[1])
-		if n == "1" {
-			return SessionUploadResult{Outcome: SessionsSent, Detail: "1 new line"}
+		read, rerr := strconv.Atoi(string(done[1]))
+		switch {
+		case rerr != nil:
+			return failed("pdw ended without finishing")
+		case unread > 0:
+			return failed(fmt.Sprintf("%d of the box's %s could not be read", unread, plural(files, "session file")))
+		case read < files:
+			return failed(fmt.Sprintf("pdw read %d of the box's %s", read, plural(files, "session file")))
+		case read == 0: // and only a box that ran an agent is asked
+			return failed("no session files were found on the box")
 		}
-		return SessionUploadResult{Outcome: SessionsSent, Detail: n + " new lines"}
+		lines := string(done[2]) + " new lines"
+		if lines == "1 new lines" {
+			lines = "1 new line"
+		}
+		return SessionUploadResult{Outcome: SessionsSent, Detail: lines + ", " + plural(read, "session file")}
 	case ctx.Err() != nil:
 		return SessionUploadResult{Outcome: SessionsTimedOut}
 	case errors.Is(err, os.ErrNotExist):
@@ -121,6 +143,75 @@ func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 		return failed("PDW answered HTTP " + string(m[1]))
 	}
 	return failed("pdw ended without finishing")
+}
+
+func plural(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	return strconv.Itoa(n) + " " + what + "s"
+}
+
+// sessionFiles counts the session files under home of the tools a devbox runs, as pdw does (the same
+// places and names, a Codex session once however many copies it has), and how many of them, or of the
+// directories they are in, cannot be read.
+func sessionFiles(home string) (files, unread int) {
+	codex := map[string]bool{}
+	for _, tool := range []struct {
+		dir   string
+		count func(path, name string) bool
+	}{
+		{".claude/projects", func(_, name string) bool { return strings.HasSuffix(name, ".jsonl") && name != "journal.jsonl" }},
+		{".codex/sessions", nil},
+		{".codex/archived_sessions", nil},
+		{".pi/agent/sessions", func(_, name string) bool { return strings.HasSuffix(name, ".jsonl") }},
+		{".gemini/antigravity-cli/brain", func(path, _ string) bool {
+			ok, err := filepath.Match("*/.system_generated/logs/transcript_full.jsonl", path)
+			return ok && err == nil
+		}},
+	} {
+		root := filepath.Join(home, tool.dir)
+		// the walk's own error is always nil: each is counted as it is met
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					unread++
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if d.Name() == "tool-results" && tool.dir == ".claude/projects" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if tool.count == nil {
+				live := strings.TrimSuffix(d.Name(), ".zst")
+				if !strings.HasPrefix(live, "rollout-") || !strings.HasSuffix(live, ".jsonl") || codex[live] {
+					return nil
+				}
+				codex[live] = true
+			} else if rel, err := filepath.Rel(root, path); err != nil || !tool.count(rel, d.Name()) {
+				return nil
+			}
+			files++
+			f, err := os.Open(path)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					files-- // gone since it was listed
+				} else {
+					unread++
+				}
+				return nil
+			}
+			_ = f.Close()
+			return nil
+		})
+	}
+	return files, unread
 }
 
 // stop ends the uploader, whose lock would make the last pass skip. The .path unit goes with it:

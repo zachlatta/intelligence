@@ -506,8 +506,10 @@ The hierarchy is hosts > workspaces > agents:
   request per run.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
-  `final_upload_started_at` and, of its PDW session uploader, `pdw_upload_running`,
-  `pdw_upload_last_pass_at` and `pdw_upload_problem` (`deploy/devbox/README.md`, Session uploads),
+  of its PDW session uploader, `pdw_upload_running`, `pdw_upload_last_pass_at` and
+  `pdw_upload_problem`, and of its last session upload, `ran_agent_at`, `final_upload_lead_min`,
+  `final_upload_started_at`, `final_upload_retry_at`, `sessions_confirmed_at` and
+  `session_notice_at` (`deploy/devbox/README.md`, Session uploads),
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
   `reboot`, `unlock` or `connect`; and what a restarted server resumes provisioning from:
   `spec_json`, `provider_order_id` and the lease `create_token`/`create_lease_until`, with
@@ -10105,7 +10107,7 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   `deploy/devbox/README.md` has the details. Only work listed as needing no login goes to a
   box by itself (Burst devboxes and logins, above). Placement never re-homes, auto-places or starts an
   unlaunched run on a devbox whose remaining lifetime (`hard_expires_at` minus its provider's wipe
-  budget) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded
+  budget and, where boxes upload their sessions, 15 minutes for the last upload) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded
   runs over the last 30 days, with a 2-hour floor), preferring newer boxes with more time left. When
   a devbox hits its hard-lifetime or spend cap with started V1 runs, the reconciler does not cancel
   them outright: it holds broker lease revocation and disk wiping while a `devbox_push_branch`

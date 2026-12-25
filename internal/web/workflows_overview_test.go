@@ -179,13 +179,14 @@ func TestWaitingRunOnDevboxShowsTeardownDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Register an active burst devbox with hard_expires_at = now + 2h (20m Robot wipe budget -> tears down in 1h 40m).
+	// Register an active burst devbox with hard_expires_at = now + 2h15m (15m for its last session upload and
+	// 20m Robot wipe budget -> tears down in 1h 40m).
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, ephemeral) VALUES ('devbox-ask-1', $1, true)`, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
-		VALUES ($1, 'devbox-ask-1', 'hetzner_auction', 'ready', 0.18, $2, $2, $3)`,
-		accountID, now.Add(-6*time.Hour), now.Add(2*time.Hour)); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at, final_upload_lead_min)
+		VALUES ($1, 'devbox-ask-1', 'hetzner_auction', 'ready', 0.18, $2, $2, $3, 15)`,
+		accountID, now.Add(-6*time.Hour), now.Add(135*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 
