@@ -9351,11 +9351,16 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   set a positive whole number of MiB, for example
   `INTELLIGENCE_TEST_PACKAGE_MIB=8192 make test-pkg PKG=./internal/web`.
 
+  The scripts use `go run` to start the wrapper. Go needs a writable temporary
+  directory (`GOTMPDIR` if set, otherwise `TMPDIR` or the system default).
+  Tests may need their own temporary space too.
+
   The shared warm Postgres and one-shot Docker containers run outside this process tree.
   For a capped job a separate shell owns the one-shot container from creation through
   `docker stop`. A local Postgres shares the limit, and the supervisor owns its private
-  data directory. If that directory cannot be created, the limit still applies.
-  Only local Postgres requires a writable `TMPDIR` with room for its data.
+  data directory under `TMPDIR`. If the wrapper cannot create that directory,
+  it keeps the memory limit and refuses local Postgres setup. Docker needs no
+  such directory.
   Cleanup finishes before the slot is released, even if the job is
   killed at the limit or interrupted. Nested scripts share the outer
   lease and budget. Without a usable user scope and kernel support (including Macs and

@@ -23,7 +23,10 @@
 #
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
 # Without Docker, or with INTELLIGENCE_TEST_PG_LOCAL=1, it runs a private local Postgres instead (below).
-# Only local Postgres needs a writable TMPDIR with room for its data.
+# To start the wrapper, go run needs a writable temporary directory (GOTMPDIR,
+# otherwise TMPDIR or the system default). After startup, only local Postgres
+# setup needs a private directory under TMPDIR. Failure to create it leaves the
+# package limit in place.
 # Set INTELLIGENCE_TEST_PG_RESET=1 to force recreating the warm container.
 # Logins still use SCRAM-SHA-256 with real passwords, but with one hash iteration instead of 4096.
 set -euo pipefail
