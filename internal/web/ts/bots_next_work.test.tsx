@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { BotStreamActivity, BotStreamMessage, BotStreamStep, BotStreamTurn, BotStreamWork } from "./api/types.gen.ts";
 import { applyEvent, chatItems, emptyThread, liveStatus, type ThreadState } from "./bots_next/chatstate.ts";
 import { sanitizeThread } from "./bots_next/offline_cache.ts";
-import { detailQuery, headOf, workText } from "./bots_next/work_data.ts";
+import { allSteps, detailQuery, headOf, workText } from "./bots_next/work_data.ts";
 
 // What a turn did, as the chat keeps and says it. testdata/bots_next_browser.py (work, work_scroll) tests it on the page.
 
@@ -92,6 +92,15 @@ describe("a turn's steps", () => {
     expect(kinds({ ...t, turns: [{ ...routine, messageIds: [2] }] })).toEqual(["message:m-5", "message:m-6"]);
     expect(kinds({ ...t, firstId: 1, messages: [ask(6, "y", "2026-12-21T10:10:00Z")] })).toEqual(["message:m-6"]);
   });
+});
+
+test("a list read while the turn ran has none of what came after it, so the steps known here go on from it", () => {
+  const list = (...at: number[]): { turnId: string; steps: BotStreamStep[] } => ({ turnId: "t", steps: at.map((n) => step(n)) });
+  const all = (known: number[], did: ReturnType<typeof list> | null, whole: boolean): number[] => allSteps(known.map((n) => step(n)), did, whole).map((s) => s.seq);
+  expect(all([3, 4], null, false)).toEqual([3, 4]);
+  expect(all([3, 4, 5], list(1, 2, 3, 4), false)).toEqual([1, 2, 3, 4, 5]);
+  expect(all([], list(1, 2), false)).toEqual([1, 2]);
+  expect(all([3, 4], list(1, 2, 3, 4, 5), true)).toEqual([1, 2, 3, 4, 5]);
 });
 
 test("a step's query names its entries alone, and quotes what it is given", () => {

@@ -7,7 +7,7 @@ import type { BotStreamDid, BotStreamStep, BotStreamTurn } from "../api/types.ge
 import { elapsed } from "../bots/logic";
 import { isOver, WRITING } from "./chatstate";
 import { cx, Icon, useEngine, type Chat } from "./ui";
-import { stepDetail, turnSteps, workText, type Detail, type Entry, type Source } from "./work_data";
+import { allSteps, stepDetail, turnSteps, workText, type Detail, type Entry, type Source } from "./work_data";
 
 /** While a turn runs the chat shows this many of its last steps, the ones before them on a tap. */
 const SHOWN = 5;
@@ -46,9 +46,9 @@ function readingIn(el: Element | null): boolean {
   return r.top < view.top && r.bottom > view.top + 1;
 }
 
-/** useSteps is all that the turn did, once wanted, and again when that changed (key). */
-function useSteps(chat: Chat, turnId: string, wanted: boolean, key: string): { did: BotStreamDid | null; failed: boolean; retry: () => void } {
-  const [did, setDid] = useState<BotStreamDid | null>(null);
+/** useSteps is all that the turn did, once wanted, and again when that changed (key); whole: it was read when the turn was done. */
+function useSteps(chat: Chat, turnId: string, wanted: boolean, live: boolean, key: string): { did: BotStreamDid | null; whole: boolean; failed: boolean; retry: () => void } {
+  const [{ did, whole }, setGot] = useState<{ did: BotStreamDid | null; whole: boolean }>({ did: null, whole: false });
   const [failed, setFailed] = useState(false);
   const [tries, setTries] = useState(0);
   const { bot: { id }, threadId } = chat;
@@ -56,10 +56,10 @@ function useSteps(chat: Chat, turnId: string, wanted: boolean, key: string): { d
     if (!wanted || !turnId) return;
     let here = true;
     setFailed(false);
-    turnSteps(id, threadId, turnId).then((d) => here && setDid(d), () => here && setFailed(true));
+    turnSteps(id, threadId, turnId).then((d) => here && setGot({ did: d, whole: !live }), () => here && setFailed(true));
     return () => { here = false; };
-  }, [id, threadId, turnId, wanted, key, tries]);
-  return { did, failed, retry: () => setTries((n) => n + 1) };
+  }, [id, threadId, turnId, wanted, live, key, tries]);
+  return { did, whole, failed, retry: () => setTries((n) => n + 1) };
 }
 
 /**
@@ -81,9 +81,9 @@ export function Work({ chat, live, turn, steps: known, earlier, now, to = "", ms
     if (!live && pick === null && (opened.size > 0 || readingIn(list.current))) setPick(true);
   }
   const open = pick ?? (live && !to);
-  const { did, failed, retry } = useSteps(chat, turn?.id ?? "", open && (live ? all && earlier : true), live ? "" : JSON.stringify(turn?.work));
-  const start = known[0]?.seq ?? Infinity;
-  const steps = !did ? known : live ? [...did.steps.filter((s) => s.seq < start), ...known] : did.steps;
+  // while it runs, again when the steps known here no longer go on from those before (a page that was away)
+  const { did, whole, failed, retry } = useSteps(chat, turn?.id ?? "", open && (live ? all && earlier : true), live, live ? String(known[0]?.seq) : JSON.stringify(turn?.work));
+  const steps = allSteps(known, did, whole);
   if (live && !all && (!first.current || engine.places.get(chat.threadId).end)) first.current = steps[Math.max(0, steps.length - SHOWN)]?.seq ?? 0; // a reader who scrolled up loses none
   const from = live && !all ? Math.min(first.current, steps.find((s) => opened.has(s.seq))?.seq ?? Infinity) : 0;
   const shown = steps.filter((s) => s.seq >= from);

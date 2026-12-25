@@ -40,6 +40,13 @@ export function turnSteps(botId: string, threadId: string, turnId: string): Prom
   });
 }
 
+/** allSteps is a turn's steps: the ones known here, after those of did, its list, that come before them; or did alone once it is whole, read when the turn was done. */
+export function allSteps(known: BotStreamStep[], did: BotStreamDid | null, whole: boolean): BotStreamStep[] {
+  if (!did) return known;
+  const start = known[0]?.seq ?? Infinity;
+  return whole ? did.steps : [...did.steps.filter((s) => s.seq < start), ...known];
+}
+
 /** Source is whose transcript a step is in. */
 export interface Source {
   host: string;

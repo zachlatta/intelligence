@@ -432,9 +432,10 @@ func readBotActivity(ctx context.Context, v viewer, host, agent string, floor in
 	return act, nil
 }
 
-// botTurnEndSQL is the last entry of turn t's agent that is t's: the next turn it ran began after that.
+// botTurnEndSQL is the last entry of turn t's agent that is t's: the next turn it ran began after that, or at
+// the same entry when t was stopped before it did anything.
 const botTurnEndSQL = `coalesce((SELECT min(n.transcript_seq) FROM bot_turns n WHERE n.host = t.host AND n.agent_id = t.agent_id AND n.agent_id <> ''
-	AND n.transcript_seq > t.transcript_seq), 2147483647)`
+	AND n.transcript_seq >= t.transcript_seq AND n.started_at > t.started_at), 2147483647)`
 
 // readBotDid is all that turn of ref's thread did; ok is false when it is none of that thread's.
 func readBotDid(ctx context.Context, v viewer, ref botRef, turn string) (did botStreamDid, ok bool, err error) {
