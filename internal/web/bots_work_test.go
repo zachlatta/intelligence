@@ -174,6 +174,15 @@ func TestBotStreamTurnWork(t *testing.T) {
 		t.Fatalf("work = %s", log.of("work")[0].Data)
 	}
 
+	// one stopped before its agent did anything began at the same entry as the turn after it, and did none of that
+	exec(`UPDATE bot_turns SET transcript_seq = 14, started_at = now() - interval '1 minute' WHERE id = $1`, turn)
+	if w := turnOf().Work; w != nil {
+		t.Fatalf("a turn that did nothing has the next one's work: %+v", w)
+	}
+	if did := decodeFrame[botStreamDid](t, botFrames(t, h, "/api/bots/chief/stream?work="+turn).of("work")[0]); len(did.Steps) != 0 {
+		t.Fatalf("a turn that did nothing has the next one's lines: %s", stepLines(did.Steps))
+	}
+
 	srv := serve(t, h)
 	status := func(path string) int {
 		t.Helper()
