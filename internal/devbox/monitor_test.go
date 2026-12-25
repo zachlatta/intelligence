@@ -91,6 +91,8 @@ func TestProvisionRecordsStepsAndHistory(t *testing.T) {
 	for _, at := range []time.Duration{11 * time.Minute, 67 * time.Minute, 72 * time.Minute, 73 * time.Minute, 74 * time.Minute} {
 		clock = t0.Add(at)
 		f.exec(`UPDATE hosts SET last_seen = $2 WHERE name = $1`, "devbox-hist-1", clock)
+		// it has no sessions to lose, so its teardown adds no line about them
+		f.exec(`UPDATE devbox_instances SET session_files = 0, session_files_at = $2 WHERE id = $1`, inst.ID, clock)
 		if err := rec.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}

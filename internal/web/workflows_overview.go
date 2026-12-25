@@ -73,7 +73,7 @@ type waitingRun struct {
 	// the human's sign-off or asks for secrets. "" when the bulk panel can send its reply.
 	OwnPage string
 	// DevboxTeardownAt is when the ephemeral devbox hosting this waiting run begins hard-cap
-	// teardown (hard_expires_at minus wipe budget), or nil if the run is not on an active devbox.
+	// teardown (workflow.DevboxTeardownAt), or nil if the run is not on an active devbox.
 	DevboxTeardownAt *time.Time
 	DevboxTeardownIn string
 	// FallbackNotice is non-empty when a bot-owned run fell back to Zach's Needs you list because
@@ -224,7 +224,7 @@ func readDevboxTeardowns(ctx context.Context, p *pgxpool.Pool, hosts []string) (
 	if len(hosts) == 0 {
 		return out, nil
 	}
-	rows, err := p.Query(ctx, `SELECT host_name, provider, hard_expires_at - make_interval(mins => final_upload_lead_min)
+	rows, err := p.Query(ctx, `SELECT host_name, provider, `+workflow.DevboxHardEndLessUploadSQL+`
 		FROM devbox_instances
 		WHERE host_name = ANY($1::text[]) AND state NOT IN ('deleted', 'failed')`, hosts)
 	if err != nil {

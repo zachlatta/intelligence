@@ -10108,7 +10108,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   `deploy/devbox/README.md` has the details. Only work listed as needing no login goes to a
   box by itself (Burst devboxes and logins, above). Placement never re-homes, auto-places or starts an
   unlaunched run on a devbox whose remaining lifetime (`hard_expires_at` minus its provider's wipe
-  budget and, where boxes upload their sessions, 15 minutes for the last upload) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded
+  budget and, where boxes upload their sessions, 15 minutes for the last upload) is shorter than the
+  workflow's typical run duration (the p75 of that workflow's succeeded
   runs over the last 30 days, with a 2-hour floor), preferring newer boxes with more time left. When
   a devbox hits its hard-lifetime or spend cap with started V1 runs, the reconciler does not cancel
   them outright: it holds broker lease revocation and disk wiping while a `devbox_push_branch`

@@ -340,12 +340,12 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   `AGENT_SESSIONS_ACCOUNT`), which starts the uploader unit. The server refuses to start on a key
   shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ISSUER_TOKEN`,
   `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes upload nothing.
-  The teardown of a box that was ever ready, for whatever reason, sends the last sessions before anything is revoked: once its runs have ended or
-  been evacuated and their agents stopped, the reconciler queues `devbox_upload_sessions`, and the
-  host client stops the uploader and runs `pdw ingest agent-sessions --mode incremental` once (at
-  most 90 s). Each try is a line in `devbox_instance_events`: `last session upload: sent (12 new
-  lines, 3 session files)`, `failed (...)`, `timed out` or `skipped (...)`. A box that was never
-  ready is wiped at once.
+  The teardown of a box that was ever ready, for whatever reason, sends the last sessions before
+  anything is revoked: once its runs have ended or been evacuated and their agents stopped, the
+  reconciler queues `devbox_upload_sessions`, and the host client stops the uploader and runs `pdw
+  ingest agent-sessions --mode incremental` once (at most 90 s). Each try is a line in
+  `devbox_instance_events`: `last session upload: sent (12 new lines, 3 session files)`,
+  `failed (...)`, `timed out` or `skipped (...)`. A box that was never ready is wiped at once.
   - *Whether a box has sessions is the box's word.* An agent started by hand over SSH is in no server
     record, so each lease sync (every minute, key or no key) says how many session files the box has
     (`session_files`); any at all, or an agent on record, sets `ran_agent_at`. A box with neither is
@@ -474,9 +474,9 @@ server refuses to start with any other value.
   server on a fresh context. A quick failure with budget left is retried by the next tick. When
   the budget or the hard cap runs out, the tick cancels the job, which records `crypto_erase_only`
   and cancels anyway (Delete also stops the Robot wipe). A hard-cap teardown starts one wipe
-  budget before `hard_expires_at` (and 15 minutes more on boxes that upload their sessions, above), so
-  the box is cancelled by its cap; the 15-minute
-  warning push counts down to that teardown, not to the cap. When a hard-lifetime or spend-cap
+  budget before `hard_expires_at` (and 15 minutes more on boxes that upload their sessions, above),
+  so the box is cancelled by its cap; the 15-minute warning push counts down to that teardown, not
+  to the cap. When a hard-lifetime or spend-cap
   teardown starts on a box with started V1 runs, the reconciler evacuates them instead of canceling
   outright: it keeps the box in `draining` (holding broker lease revocation and disk wiping) while a
   `devbox_push_branch` command commits any uncommitted work and pushes each run's branch to `origin`
@@ -488,8 +488,8 @@ server refuses to start with any other value.
   If a branch push fails, times out within the wipe budget, or no home host is available, the
   reconciler falls back to `CancelWithReason` before wiping. Queue placement and admission
   also refuse to re-home, auto-place or start an unlaunched run on any devbox whose remaining
-  lifetime (`hard_expires_at` minus wipe budget and that lead) is shorter than the workflow's p75 succeeded run
-  duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the
+  lifetime (`hard_expires_at` minus wipe budget and that lead) is shorter than the workflow's p75
+  succeeded run duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the
   box's teardown time on the run page and in the Needs you tray. A restart loses the jobs;
   the next tick starts them again from the rows.
 - **Boxes that never join.** A box that unlocked but never joined the tailnet can say why only in its

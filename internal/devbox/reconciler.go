@@ -134,8 +134,9 @@ type Reconciler struct {
 	// SSHAuthorizedKeys are extra OpenSSH public keys authorized on every provisioned/verified
 	// devbox in addition to fleet hosts' reported ssh_public_key values.
 	SSHAuthorizedKeys []string
-	// SessionUploads: the server gives boxes PDW's upload-only key, so a box that ran agents is wiped
-	// early only once PDW has its sessions, and its uploader is watched (sessionupload.go).
+	// SessionUploads: the server gives boxes PDW's upload-only key, so a box once ready is wiped
+	// early only when PDW has its sessions or it says it has none, and its uploader is watched
+	// (sessionupload.go).
 	SessionUploads bool
 	Now            func() time.Time
 

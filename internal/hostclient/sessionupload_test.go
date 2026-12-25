@@ -186,7 +186,7 @@ func TestFinalSessionUploadCountsTheSessions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, SessionUploadResult{Outcome: SessionsFailed, Detail: "1 of the box's 3 session files could not be read"}},
-		// only a box that ran an agent is asked
+		// a failure all the same: only the server knows whether an agent ran on the box
 		"none at all": {"0", func(t *testing.T, home string) {
 			for _, dir := range []string{".claude", ".codex"} {
 				if err := os.RemoveAll(filepath.Join(home, dir)); err != nil {

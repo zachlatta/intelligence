@@ -39,7 +39,9 @@ const (
 	// it every minute.
 	sessionFilesFresh = 5 * time.Minute
 
-	uploadsOff = "session uploads are turned off on the server"
+	// Outcomes the server gives an upload that the box did not answer.
+	uploadsOff = hostclient.SessionsSkipped + " (session uploads are turned off on the server)"
+	boxOffline = hostclient.SessionsSkipped + " (the box was offline)"
 )
 
 // savingBox is a devbox_instances row as its teardown sees it while its sessions may need saving.
@@ -57,8 +59,8 @@ type savingBox struct {
 func loadSavingBox(ctx context.Context, tx pgx.Tx, id string) (b savingBox, err error) {
 	err = tx.QueryRow(ctx, `SELECT id::text, host_name, provider, delete_reason, account_id,
 			state NOT IN ('wiping', 'deleting', 'deleted', 'failed'), ready_at, ran_agent_at,
-			CASE WHEN session_files = 0 THEN session_files_at END, final_upload_started_at, final_upload_retry_at, session_notice_at, created_at, hard_expires_at,
-			hourly_usd, monthly_usd, spend_cap_usd
+			CASE WHEN session_files = 0 THEN session_files_at END, final_upload_started_at, final_upload_retry_at,
+			session_notice_at, created_at, hard_expires_at, hourly_usd, monthly_usd, spend_cap_usd
 		FROM devbox_instances WHERE id = $1`, id).Scan(&b.id, &b.host, &b.provider, &b.reason, &b.account,
 		&b.live, &b.readyAt, &b.ranAgentAt, &b.saidEmptyAt, &b.startedAt, &b.retryAt, &b.toldAt, &b.createdAt, &b.hardEnd,
 		&b.hourlyUSD, &b.monthlyUSD, &b.cap)
@@ -158,7 +160,7 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 			if b.ranAgentAt == nil && b.saidEmptyAt != nil && now.Sub(*b.saidEmptyAt) <= sessionFilesFresh {
 				return startTeardownTx(ctx, tx, id, hostName, reason, now)
 			}
-			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
+			return r.wipeUnsavedTx(ctx, tx, pushes, b, uploadsOff, now)
 		}
 		if err := tx.QueryRow(ctx, `UPDATE devbox_instances
 			SET state = 'draining', final_upload_started_at = coalesce(final_upload_started_at, $3), delete_reason = $2
@@ -273,7 +275,7 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	default:
 		outcome = hostclient.SessionsTimedOut
 		if !sent {
-			outcome = "skipped (the box was offline)"
+			outcome = boxOffline
 		}
 		if _, err := tx.Exec(ctx, `UPDATE commands SET status = 'expired', error = 'no answer in the time it had', finished_at = $2
 			WHERE id = $1 AND status IN ('queued', 'sent', 'running')`, cmdID, now); err != nil {
@@ -283,7 +285,7 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	if b.retryAt != nil { // the outcome is recorded: pausing
 		switch {
 		case !r.SessionUploads:
-			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
+			return r.wipeUnsavedTx(ctx, tx, pushes, b, uploadsOff, now)
 		case over:
 			return r.wipeAnywayTx(ctx, tx, pushes, b, outcome, now)
 		case now.Before(*b.retryAt):
@@ -327,7 +329,7 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 // askForSessionsTx queues one try of b's last session upload, which ends by by.
 func (r *Reconciler) askForSessionsTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, by, now time.Time) error {
 	if !r.SessionUploads {
-		return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
+		return r.wipeUnsavedTx(ctx, tx, pushes, b, uploadsOff, now)
 	}
 	_, err := fleet.EnqueueTx(ctx, tx, b.host, hostclient.DevboxUploadSessionsKind, nil, min(FinalUploadLimit, by.Sub(now)), now)
 	if errors.Is(err, fleet.ErrUnknownHost) { // nothing can be asked of it again
@@ -410,7 +412,7 @@ func plainOutcome(outcome string) string {
 	switch outcome {
 	case hostclient.SessionsTimedOut:
 		return "the box did not finish sending them in time"
-	case "skipped (the box was offline)":
+	case boxOffline:
 		return "the box is offline"
 	}
 	if _, why, ok := strings.Cut(outcome, " ("); ok {
