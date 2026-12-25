@@ -337,8 +337,9 @@ The hierarchy is hosts > workspaces > agents:
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
   attention; its `waiting_goal*` columns: the goal that waits for the owner's answer, also while
   another runs), `needs_you` (one row for each thing that waits on the owner: Needs you, below),
-  `bot_update_proposal_groups` (each pending change to a bot, with who asks, what changes in plain
-  words and the group of equal changes it is in: Needs you, below),
+  `workflow_proposals_pending` (each workflow proposal that waits, with who asks and the group it is in;
+  `needs_you` and the next both read it), `bot_update_proposal_groups` (each pending change to a bot, with
+  who asks, what changes in plain words and the group of equal changes it is in: Needs you, below),
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
   whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
@@ -7243,7 +7244,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   /api/bots`.
 - **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or
   the line "Nothing needs you". The `needs_you` view is the one definition of what does, for the
-  list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page:
+  list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page. Postgres
+  plans it again on each new connection, and the time that takes grows with its plan, so
+  `TestNeedsYouIsQuickToPlan` (`internal/db`) limits the size: read what several kinds of row need once.
 
   | `kind` | what waits | settled by |
   | --- | --- | --- |
