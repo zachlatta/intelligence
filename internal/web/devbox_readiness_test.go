@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -157,6 +160,64 @@ func TestStreamSendsDevboxHostKeysOnHelloAndUpdate(t *testing.T) {
 	}
 	if f.Type != hostclient.DevboxHostKeysFrame || len(f.DevboxHostKeys) != 2 {
 		t.Fatalf("frame = %+v, want DevboxHostKeysFrame with 2 keys", f)
+	}
+}
+
+// A devbox that changes between a stream's read of the keys and its hello is not in the hello, so
+// the stream sends the keys again right after it.
+func TestStreamSendsDevboxHostKeysChangedBeforeItsHello(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v")
+	srv := serve(t, h)
+	ctx, cancel := context.WithTimeout(t.Context(), streamWait)
+	defer cancel()
+	h.srv.changes.Ready(ctx)
+	key := keyOf(t, h, "fleet-peer-1")
+	ownerExec(t, d, `INSERT INTO hosts (name, last_seen) VALUES ('fleet-peer-1', now())`)
+
+	// The stream reads the keys, answers the dial, then waits here to attach.
+	tx, err := d.Owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE name = 'fleet-peer-1' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL(srv, "fleet-peer-1"), &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + key}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	waitForLockWaiters(t, d.Owner, 1)
+
+	announced, stop := h.srv.changes.Subscribe(fleet.DevboxTopic(h.acct.ID))
+	defer stop()
+	ownerExec(t, d, `INSERT INTO devbox_instances
+		(account_id, host_name, provider, hourly_usd, idle_timeout_min, hard_expires_at, spend_cap_usd, state, step, ssh_host_key, ssh_fingerprint)
+		VALUES ($1, 'burst-ssh-1', 'hetzner-auction', 0.25, 30, now() + interval '4 hours', 5, 'ready', 'verify', 'ssh-ed25519 AAAAexample', 'SHA256:abc')`, h.acct.ID)
+	select {
+	case <-announced: // and every subscriber of the topic has its wake
+	case <-ctx.Done():
+		t.Fatal("the devbox was never announced")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := hostclient.ReadFrame(ctx, conn)
+	if err != nil || f.Type != hostclient.HelloFrame || len(f.Hello.DevboxHostKeys) != 0 {
+		t.Fatalf("hello = %+v, %v; want one from before the devbox", f, err)
+	}
+	fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer fcancel()
+	f, err = hostclient.ReadFrame(fctx, conn)
+	if err != nil {
+		t.Fatalf("read devbox_host_keys frame: %v", err)
+	}
+	if f.Type != hostclient.DevboxHostKeysFrame || len(f.DevboxHostKeys) != 1 || f.DevboxHostKeys[0].Host != "burst-ssh-1" {
+		t.Fatalf("frame = %+v, want DevboxHostKeysFrame with burst-ssh-1", f)
 	}
 }
 
