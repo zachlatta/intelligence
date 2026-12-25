@@ -7319,7 +7319,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   more** reads up to 60,000 characters, and past that a link opens the full transcript. One that does not load has
   **Try again**. Once the turn is done its steps fold to one line of what it did, such as "Changed 2 files
   and ran 3 commands · 14s" ("Thought for 9s" when it only thought); a tap loads all its steps, up to the
-  last 500. They stay open when the reader opened one of them, or is scrolled to the middle of them. The line is
+  last 500. A turn that was stopped, or failed without a reply, keeps this line and its steps too, with
+  Stopped under it or the note that says why it failed, and as much of its reply as had come until the page is loaded again.
+  A call that was cut off says so, and is not read again. The steps stay open when the reader opened one of them, or is scrolled to the middle of them. The line is
   there for the thread's 10 newest turns when a chat loads, and in the copy of the chat saved on the
   device. The live transcript, linked under a live reply, has everything. The posted reply takes over its row. A message sent meanwhile waits below the
   live reply, marked "Next, after this reply", and the mark goes when its turn starts.

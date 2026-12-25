@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { BotStreamDid, BotStreamStep, BotStreamTurn } from "../api/types.gen";
 import { elapsed } from "../bots/logic";
-import { WRITING } from "./chatstate";
+import { isOver, WRITING } from "./chatstate";
 import { cx, Icon, useEngine, type Chat } from "./ui";
 import { stepDetail, turnSteps, workText, type Detail, type Entry, type Source } from "./work_data";
 
@@ -126,7 +126,7 @@ export function Work({ chat, live, turn, steps: known, earlier, now, to = "", ms
           {failed ? <li className="flex flex-wrap items-center gap-x-2 py-1" role="status">The steps did not load.<TryAgain onClick={retry} /></li>
             : !did && !steps.length ? <li className="py-1" role="status">Loading the steps…</li> : null}
           {did?.earlier && <li className="py-1">Only its last {did.steps.length} steps are here.{turn?.agentUrl && <> <Transcript url={turn.agentUrl} /></>}</li>}
-          {shown.map((s) => <Step key={s.seq} step={s} source={source} agentUrl={turn?.agentUrl ?? ""} open={opened.has(s.seq)} flip={flip} runs={running && s === steps[steps.length - 1]} />)}
+          {shown.map((s) => <Step key={s.seq} step={s} source={source} agentUrl={turn?.agentUrl ?? ""} open={opened.has(s.seq)} flip={flip} runs={running && s === steps[steps.length - 1]} over={isOver(turn)} />)}
         </ul>
       )}
     </details>
@@ -144,7 +144,7 @@ function Transcript({ url }: { url: string }): ReactNode {
 }
 
 /** Step is a line of the work: the bot's own words, or a thought or call by name, which opens to what is behind it. */
-function Step({ step: s, source, agentUrl, open, flip, runs }: { step: BotStreamStep; source: Source | null; agentUrl: string; open: boolean; flip: (seq: number) => void; runs: boolean }): ReactNode {
+function Step({ step: s, source, agentUrl, open, flip, runs, over }: { step: BotStreamStep; source: Source | null; agentUrl: string; open: boolean; flip: (seq: number) => void; runs: boolean; over: boolean }): ReactNode {
   const engine = useEngine();
   const button = useRef<HTMLButtonElement>(null);
   if (s.said) return <li data-step={s.seq} className="py-1 text-fg-2 wrap-anywhere">{s.text}</li>;
@@ -156,20 +156,21 @@ function Step({ step: s, source, agentUrl, open, flip, runs }: { step: BotStream
       <button ref={button} type="button" aria-expanded={open} className={cx(STEP, runs && "sweep")} onClick={() => { engine.haptics.play("tick"); hold(button.current); flip(s.seq); }}>
         {name}<span className={cx("inline-flex shrink-0 transition-transform", !open && "-rotate-90")}><Icon name="chevron" size={13} /></span>
       </button>
-      {open && <StepDetail step={s} source={source} agentUrl={agentUrl} loaded={() => { if (inView(button.current)) hold(button.current); }} />}
+      {open && <StepDetail step={s} over={over} source={source} agentUrl={agentUrl} loaded={() => { if (inView(button.current)) hold(button.current); }} />}
     </li>
   );
 }
 
-/** StepDetail loads what is behind a step, and again while that still runs or once it changed. loaded is told before each change of size is painted. */
-function StepDetail({ step, source, agentUrl, loaded }: { step: BotStreamStep; source: Source; agentUrl: string; loaded: () => void }): ReactNode {
+/** StepDetail loads what is behind a step, and again once it changed or while it runs, which nothing does once its turn is over. loaded is told before each change of size is painted. */
+function StepDetail({ step, over, source, agentUrl, loaded }: { step: BotStreamStep; over: boolean; source: Source; agentUrl: string; loaded: () => void }): ReactNode {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [failed, setFailed] = useState(false);
   const [more, setMore] = useState(false);
   const [shows, setShows] = useState(false); // the detail here is that of Show more
   const [tries, setTries] = useState(0);
   const { host, agentId } = source;
-  const { seq, end, n, thinking, status } = step;
+  const { seq, end, n, thinking } = step;
+  const status = over && step.status === "running" ? "cut" : step.status;
   useEffect(() => {
     let here = true;
     let next: ReturnType<typeof setTimeout> | undefined;
@@ -198,7 +199,7 @@ function StepDetail({ step, source, agentUrl, loaded }: { step: BotStreamStep; s
   const cut = detail.more || detail.entries.some((e) => e.cut);
   return (
     <div data-detail="shown" className="grid gap-2 pb-2 pt-0.5">
-      {detail.entries.map((e) => (thinking ? <pre key={e.seq} className={cx(TEXT, "px-2 font-sans text-[13px] leading-relaxed text-muted")}>{e.body.replace(/^\*\*(.+)\*\*$/gm, "$1")}</pre> : <Call key={e.seq} entry={e} />))}
+      {detail.entries.map((e) => (thinking ? <pre key={e.seq} className={cx(TEXT, "px-2 font-sans text-[13px] leading-relaxed text-muted")}>{e.body.replace(/^\*\*(.+)\*\*$/gm, "$1")}</pre> : <Call key={e.seq} entry={e} over={over} />))}
       {!detail.entries.length && <span className="px-2">There is nothing more to show.</span>}
       {failed ? again : cut && (shows ? <span className="px-2">There is more than fits here. {agentUrl && <Transcript url={agentUrl} />}</span>
         : <button type="button" disabled={more} onClick={() => setMore(true)} className="tap justify-self-start rounded-lg px-2 py-1 font-medium text-fg-2 hover:bg-raised">{more ? "Loading…" : "Show more"}</button>)}
@@ -210,7 +211,7 @@ const TEXT = "m-0 min-w-0 border-0 bg-transparent p-0 whitespace-pre-wrap wrap-a
 const CODE = cx(TEXT, "font-mono text-[12px] leading-normal");
 
 /** Call is one tool call: what was asked for, then the change it made or what it answered. */
-function Call({ entry: e }: { entry: Entry }): ReactNode {
+function Call({ entry: e, over }: { entry: Entry; over: boolean }): ReactNode {
   const { type, what, body, diff, error, exit, status } = e;
   const silent = !body && !diff && !error;
   return (
@@ -220,7 +221,7 @@ function Call({ entry: e }: { entry: Entry }): ReactNode {
       {body && <pre className={cx(CODE, "text-fg-2")}>{body}</pre>}
       {error && <pre className={cx(CODE, "text-red")}>{error}</pre>}
       {exit !== 0 && <span className="text-red">Ended with exit code {exit}.</span>}
-      {status === "running" ? <span>Still running…</span> : silent && <span>No output.</span>}
+      {status === "running" ? <span>{over ? "Cut off before it finished." : "Still running…"}</span> : silent && <span>No output.</span>}
     </div>
   );
 }

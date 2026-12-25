@@ -102,11 +102,12 @@ function withoutBackground({ background: _, ...bot }: BotStreamState): BotStream
 /** sanitizeThread keeps recent messages, and what their turns did, and drops all live turns/streaming state. */
 export function sanitizeThread(t: ThreadState): ThreadState {
   const messages = t.messages.slice(-MAX_CACHED_MESSAGES);
-  const answered = new Set(messages.flatMap((m) => (m.role === "bot" ? [m.turnId] : [])));
+  const theirs = new Set(messages.map((m) => m.turnId));
+  const since = messages[0]?.createdAt ?? "";
   return {
     ready: true,
     messages,
-    turns: pastTurns(t.turns).filter((x) => answered.has(x.id)),
+    turns: pastTurns(t.turns).filter((x) => theirs.has(x.id) || (!x.messageIds?.length && Date.parse(x.createdAt) >= Date.parse(since))).map((x) => ({ ...x, canRetry: false })),
     starts: [],
     bot: t.bot ? { ...withoutBackground(t.bot), activeTurnId: "", activeTurnStatus: "", queuedTurns: 0, workingThreads: [], goals: [] } : null,
     live: {},

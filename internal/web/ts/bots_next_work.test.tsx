@@ -8,7 +8,7 @@ import { detailQuery, headOf, workText } from "./bots_next/work_data.ts";
 
 const step = (seq: number, over: Partial<BotStreamStep> = {}): BotStreamStep => ({ seq, text: `Step ${seq}`, status: "completed", ...over });
 const turn = (id: string, status: string, work?: BotStreamWork): BotStreamTurn =>
-  ({ id, status, host: "host-1", agentId: "a", agentUrl: "/hosts/host-1/agents/a", createdAt: "2026-12-21T10:00:00Z", messageIds: [], ...(work && { work }) }) as unknown as BotStreamTurn;
+  ({ id, status, host: "host-1", agentId: "a", agentUrl: "/hosts/host-1/agents/a", createdAt: "2026-12-21T10:00:00Z", startedAt: "2026-12-21T10:00:00Z", messageIds: [], ...(work && { work }) }) as unknown as BotStreamTurn;
 const reply = (id: number, turnId: string): BotStreamMessage => ({ id, threadId: "th", role: "bot", html: "<p>Done</p>", turnId, createdAt: "2026-12-21T10:00:14Z" }) as BotStreamMessage;
 const act = (steps: BotStreamStep[], earlier = false): BotStreamActivity => ({ turnId: "t", agentId: "a", text: "", html: "", doing: "Running tests", steps, ...(earlier && { earlier }) });
 const seqs = (t: ThreadState): number[] => t.live.t?.steps.map((s) => s.seq) ?? [];
@@ -51,12 +51,46 @@ describe("a turn's steps", () => {
     t = applyEvent(t, "th", "turns", { turns: [turn("t", "succeeded", { files: 1 }), turn("f", "failed", { files: 1 }), turn("n", "succeeded")] });
     t = applyEvent(t, "th", "message", reply(1, "t"));
     t = applyEvent(t, "th", "turns", { turns: [turn("later", "running")] });
-    expect(t.turns.map((x) => x.id)).toEqual(["later", "t"]);
+    expect(t.turns.map((x) => x.id)).toEqual(["later", "t", "f"]);
     const did = (s: ThreadState): unknown => chatItems(s, []).map((i) => i.kind === "message" && i.did?.work);
     expect(did(t)).toContainEqual({ files: 1 });
     const saved = sanitizeThread(t);
     expect(saved.turns.map((x) => x.id)).toEqual(["t"]);
     expect(did(saved)).toEqual([{ files: 1 }]);
+  });
+
+  const ask = (id: number, turnId: string, createdAt = "2026-12-21T10:00:00Z"): BotStreamMessage => ({ ...reply(id, turnId), role: "user", fromOwner: true, createdAt });
+  const kinds = (t: ThreadState): string[] => chatItems(t, []).map((i) => `${i.kind}:${i.key}`);
+
+  for (const status of ["canceled", "failed"]) {
+    test(`a turn that is ${status} without a reply keeps its row, its steps and what it had written`, () => {
+      const failed = status === "failed" ? ["failed:failed-t"] : [];
+      let t: ThreadState = { ...emptyThread(), ready: true };
+      t = applyEvent(t, "th", "turns", { turns: [turn("t", "running")] });
+      t = applyEvent(t, "th", "message", ask(1, "t"));
+      t = applyEvent(t, "th", "activity", { ...act([step(1), step(2)]), text: "Half", html: "<p>Half</p>" });
+      expect(kinds(t)).toEqual(["message:m-1", "live:turn-t"]);
+      t = applyEvent(t, "th", "turns", { turns: [turn("t", status, { files: 1 })] });
+      const shows = (): unknown[] => chatItems(t, []).flatMap((i) => (i.kind === "ended" ? [[i.key, i.html, i.steps]] : []));
+      const had = [["turn-t", "<p>Half</p>", [step(1), step(2)]]];
+      expect(shows()).toEqual(had);
+      t = applyEvent(t, "th", "activity", { ...act([]), turnId: "", agentId: "" });
+      expect(shows()).toEqual(had);
+      expect(kinds(t)).toEqual(["message:m-1", "ended:turn-t", ...failed]);
+      expect(kinds(sanitizeThread(t))).toEqual(["message:m-1", "ended:turn-t", ...failed]);
+      // one that did nothing leaves no row, and one that had replied has it with the reply
+      expect(kinds({ ...t, turns: [turn("t", status)] })).toEqual(["message:m-1", ...failed]);
+      expect(kinds(applyEvent(t, "th", "message", reply(2, "t")))).toEqual(["message:m-1", "message:turn-t"]);
+    });
+  }
+
+  test("one with no message of its own is at its time, and not over what is not loaded", () => {
+    const routine = { ...turn("r", "canceled", { commands: 1 }), finishedAt: "2026-12-21T10:05:00Z" };
+    const t: ThreadState = { ...emptyThread(), ready: true, messages: [ask(5, "x"), ask(6, "y", "2026-12-21T10:10:00Z")], turns: [routine], firstId: 5 };
+    expect(kinds(t)).toEqual(["message:m-5", "ended:turn-r", "message:m-6"]);
+    expect(kinds({ ...t, windowed: true })).toEqual(["message:m-5", "message:m-6"]);
+    expect(kinds({ ...t, turns: [{ ...routine, messageIds: [2] }] })).toEqual(["message:m-5", "message:m-6"]);
+    expect(kinds({ ...t, firstId: 1, messages: [ask(6, "y", "2026-12-21T10:10:00Z")] })).toEqual(["message:m-6"]);
   });
 });
 

@@ -509,7 +509,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived", "work", "work_scroll"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived", "work", "work_scroll", "work_cut"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
