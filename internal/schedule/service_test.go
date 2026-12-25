@@ -36,6 +36,8 @@ type fixture struct {
 	other    int64
 	workflow string // fixed-project workflow on host-1
 	matcher  string // match-project workflow on host-1
+	roles    *db.AccountRoles
+	reader   map[int64]string // each account's read-only role
 }
 
 var browser = Actor{Browser: true, Name: "alice"}
@@ -43,7 +45,11 @@ var agent = Actor{Name: "host-1"}
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	d := dbtest.New(t)
+	return newFixtureOn(t, dbtest.New(t))
+}
+
+func newFixtureOn(t *testing.T, d dbtest.DB) *fixture {
+	t.Helper()
 	ctx := context.Background()
 	roles := db.NewAccountRoles(d.Owner, d.Readonly)
 	t.Cleanup(roles.Close)
@@ -92,6 +98,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	return &fixture{t: t, ctx: ctx, pool: d.Owner, clock: c, account: acct.ID, other: other.ID, workflow: fixed, matcher: match,
+		roles: roles, reader: map[int64]string{acct.ID: acct.Role, other.ID: other.Role},
 		svc: &Service{DB: d.Owner, Engine: eng, Now: c.Now}}
 }
 
