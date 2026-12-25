@@ -29,6 +29,8 @@ type Broker struct {
 	HTTP      *http.Client // for the token endpoints; default one that never follows a redirect
 	Now       func() time.Time
 	Logf      func(format string, args ...any)
+	// QuotaWait is the longest an Issue waits for usage_pace; zero: DefaultQuotaWait.
+	QuotaWait time.Duration
 }
 
 // ErrNotConfigured: no INTELLIGENCE_SECRETS_KEY, so nothing can be sealed or opened.
@@ -369,7 +371,7 @@ type Lease struct {
 	Login           string    `json:"login"`
 	Plan            string    `json:"plan,omitempty"`
 	Slot            int       `json:"slot,omitempty"`
-	Active          bool      `json:"active,omitempty"` // Claude: the login the devbox starts on
+	Active          bool      `json:"active,omitempty"` // Claude and Codex: the login the devbox starts on; Codex's is listed first
 	ExpiresAt       time.Time `json:"expiresAt"`        // the lease's end
 	AccessExpiresAt time.Time `json:"accessExpiresAt"`
 	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
@@ -377,8 +379,9 @@ type Lease struct {
 }
 
 // Issue leases every usable broker login of the account to host until until (or extends its
-// live leases to then). Claude logins get slots 1, 2, ... and the one with the most headroom now
-// (usage_pace) is the one the devbox starts on.
+// live leases to then). Claude logins get slots 1, 2, .... The Claude and the Codex login the
+// devbox starts on are the ones the gateway would give a new session now (Quota): not cooling, with
+// a live access token, and the highest pace over the reserve.
 func (b *Broker) Issue(ctx context.Context, account int64, host string, until time.Time) ([]Lease, error) {
 	var out []Lease
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
@@ -416,58 +419,95 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 			return invalid(errors.New("a lease must end in the future"))
 		}
 		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
-				(SELECT min(p.pace) FROM usage_pace p WHERE p.provider = l.provider AND p.account = l.login AND p.window_id IN ('7d', '5h')) AS pace
-			FROM broker_provider_logins l
+				l.access_expires_at > $3 AND (st.cooling_until IS NULL OR st.cooling_until <= $3) AS ready,
+				coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at
+			FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
 			WHERE l.account_id = $1 AND l.status <> 'needs_enroll' AND l.enabled AND ($2::text[] IS NULL OR l.provider = ANY($2))
-			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account, providers)
+			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account, providers, now)
 		if err != nil {
 			return err
 		}
 		type cand struct {
 			id, provider, login string
-			pace                *float64
+			ready               bool // it could serve a request now
+			headers             QuotaHeaders
 		}
 		cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
 			var c cand
-			return c, r.Scan(&c.id, &c.provider, &c.login, &c.pace)
+			var headers []byte
+			var seen *time.Time
+			if err := r.Scan(&c.id, &c.provider, &c.login, &c.ready, &headers, &seen); err != nil {
+				return c, err
+			}
+			if seen != nil {
+				c.headers.SeenAt = *seen
+			}
+			_ = json.Unmarshal(headers, &c.headers.Headers) // quota headers are strings; anything else is ignored
+			return c, nil
 		})
 		if err != nil {
 			return err
 		}
-		best := -1
-		for i, c := range cands {
-			if c.provider != Claude {
-				continue
-			}
-			if best < 0 || (c.pace != nil && (cands[best].pace == nil || *c.pace > *cands[best].pace)) {
-				best = i
-			}
-		}
 		// A login already leased to the host keeps its slot; a new one takes the lowest free slot,
-		// so a login that joins later never shares one. Only a host with no live Claude lease yet
-		// gets a starting pick: after that the devbox keeps its own active login.
-		rows, err = tx.Query(ctx, `SELECT login_id::text, slot FROM devbox_credential_leases
-			WHERE host = $1 AND provider = 'claude' AND revoked_at IS NULL AND slot IS NOT NULL`, host)
+		// so a login that joins later never shares one. Only a host with no live lease of the
+		// provider yet gets a starting pick: after that the devbox keeps its own active login.
+		rows, err = tx.Query(ctx, `SELECT login_id::text, provider, coalesce(slot, 0) FROM devbox_credential_leases
+			WHERE host = $1 AND revoked_at IS NULL AND (provider = 'codex' OR provider = 'claude' AND slot IS NOT NULL)`, host)
 		if err != nil {
 			return err
 		}
 		held := map[string]int{}
 		used := map[int]bool{}
+		started := map[string]bool{} // providers the host already holds
 		for rows.Next() {
-			var id string
+			var id, provider string
 			var slot int
-			if err := rows.Scan(&id, &slot); err != nil {
+			if err := rows.Scan(&id, &provider, &slot); err != nil {
 				rows.Close()
 				return err
 			}
-			held[id], used[slot] = slot, true
+			started[provider] = true
+			if provider == Claude {
+				held[id], used[slot] = slot, true
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		firstPick := len(held) == 0
+		best := map[string]int{} // the index in cands of the login to start on, for each provider new to the host
+		for _, provider := range []string{Claude, Codex} {
+			logins := map[string]QuotaHeaders{}
+			for _, c := range cands {
+				if c.provider == provider {
+					logins[c.login] = c.headers
+				}
+			}
+			if len(logins) == 0 || started[provider] {
+				continue
+			}
+			// On the pool, not in tx: a failed statement would end the transaction, and the leases
+			// must be issued whether or not usage_pace can be read.
+			quotas, err := Quotas(ctx, b.DB, provider, logins, now, b.QuotaWait)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				b.logf("broker: read usage_pace, choosing %s's starting %s login by quota headers alone: %v", host, provider, err)
+			}
+			for i, c := range cands {
+				if c.provider != provider {
+					continue
+				}
+				j, ok := best[provider]
+				if !ok || (c.ready && !cands[j].ready) || (c.ready == cands[j].ready && quotas[c.login].Compare(quotas[cands[j].login]) > 0) {
+					best[provider] = i
+				}
+			}
+		}
 		for i, c := range cands {
+			j, picked := best[c.provider]
+			start := picked && i == j
 			var s *int
 			if c.provider == Claude {
 				slot, ok := held[c.id]
@@ -481,7 +521,7 @@ func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host str
 			if _, err := tx.Exec(ctx, `INSERT INTO devbox_credential_leases (account_id, host, login_id, provider, login, slot, initially_active, issued_at, expires_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				ON CONFLICT (host, login_id) WHERE revoked_at IS NULL DO UPDATE SET expires_at = EXCLUDED.expires_at`,
-				account, host, c.id, c.provider, c.login, s, firstPick && i == best, now, until); err != nil {
+				account, host, c.id, c.provider, c.login, s, start, now, until); err != nil {
 				return err
 			}
 		}
@@ -505,7 +545,7 @@ func leases(ctx context.Context, tx pgx.Tx, account int64, host string, now time
 			l.access_expires_at, l.login_expires_at
 		FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
 		WHERE d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL AND d.expires_at > $3 AND l.enabled
-		ORDER BY array_position(ARRAY['claude','codex','antigravity'], d.provider), d.slot, d.login`, account, host, now)
+		ORDER BY array_position(ARRAY['claude','codex','antigravity'], d.provider), d.slot, d.initially_active DESC, d.login`, account, host, now)
 	if err != nil {
 		return nil, err
 	}

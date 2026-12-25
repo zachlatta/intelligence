@@ -79,17 +79,24 @@ func newFixture(t *testing.T) *fixture {
 	f.claudeA = newFakeOAuth(t, "claude-a-refresh-0", true, false, 8*time.Hour)
 	f.codex = newFakeOAuth(t, "codex-refresh-0", true, false, 10*24*time.Hour)
 	f.google = newFakeOAuth(t, "agy-refresh-0", false, true, time.Hour)
-	f.broker = &Broker{DB: d.Owner, Box: newBox(t), Now: f.clock.Now, Logf: t.Logf,
+	f.broker = &Broker{DB: d.Owner, Box: newBox(t), Now: f.clock.Now, Logf: t.Logf, QuotaWait: time.Minute,
 		Endpoints: Endpoints{ClaudeTokenURL: f.claudeA.srv.URL, ClaudeClientID: "c", CodexTokenURL: f.codex.srv.URL, CodexClientID: "x",
 			GoogleTokenURL: f.google.srv.URL, GoogleClientID: "g", GoogleClientSecret: "s"}}
+	f.enrollFirst(t, claudeA, agyL)
+	return f
+}
+
+// enrollFirst enrolls f.acct's first logins: a Claude and a Codex one named login, and an
+// Antigravity one named agy.
+func (f *fixture) enrollFirst(t *testing.T, login, agy string) {
+	t.Helper()
 	now := f.clock.Now()
-	f.enroll(t, Claude, claudeA, claudeFile("claude-a-refresh-0", now.Add(8*time.Hour), now.Add(29*24*time.Hour)))
-	f.enroll(t, Codex, codexL, `{"auth_mode":"chatgpt","tokens":{"id_token":"id-0","access_token":"`+
+	f.enroll(t, Claude, login, claudeFile("claude-a-refresh-0", now.Add(8*time.Hour), now.Add(29*24*time.Hour)))
+	f.enroll(t, Codex, login, `{"auth_mode":"chatgpt","tokens":{"id_token":"id-0","access_token":"`+
 		fakeJWT(t, map[string]any{"exp": now.Add(10 * 24 * time.Hour).Unix()})+`","refresh_token":"codex-refresh-0","account_id":"acct-1"}}`)
 	// agy's own nested shape
-	f.enroll(t, Antigravity, agyL, `{"token":{"access_token":"agy-access-0","token_type":"Bearer","refresh_token":"agy-refresh-0","expiry":"`+
+	f.enroll(t, Antigravity, agy, `{"token":{"access_token":"agy-access-0","token_type":"Bearer","refresh_token":"agy-refresh-0","expiry":"`+
 		now.Add(time.Hour).Format(time.RFC3339)+`","expires_in":3599},"auth_method":"consumer"}`)
-	return f
 }
 
 func claudeFile(refresh string, exp, loginExp time.Time) string {
@@ -414,7 +421,7 @@ func TestLeases(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 	f.enroll(t, Claude, claudeB, claudeFile("claude-b-refresh-0", f.clock.Now().Add(8*time.Hour), f.clock.Now().Add(29*24*time.Hour)))
-	// the second Claude login has more headroom, so the devbox starts on it
+	// the second Claude login has the higher pace, so the devbox starts on it
 	now := time.Now()
 	for _, r := range []struct {
 		login string

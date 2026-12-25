@@ -6,7 +6,7 @@
 // (SecretRoutes): /pdw/, /git/<owner>/<repo> and /secrets/<name>/, whose values come from the
 // secret broker over its Unix socket. Each request carries a run's igt_ gateway token, checked by
 // gatewayauth against the tailnet host it came from; the gateway swaps it for the access token of
-// the broker login the Router picks for the session (sticky, most headroom first, failing over on
+// the broker login the Router picks for the session (sticky, quota expiring first, failing over on
 // rate limits), read from its sealed row, or for the secret, streams the response back as it
 // comes, and records each request in gateway_requests (Recorder). A token whose scope has used
 // its token cap is refused on the provider routes and the intercepted hosts (Budgets), and a hard

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/subbroker"
@@ -76,7 +77,7 @@ func newRouteFixture(t *testing.T, configure ...func(*Router)) *routeFixture {
 	t.Cleanup(upstream.Close)
 	u, _ := url.Parse(upstream.URL)
 	f.verifier = &fakeVerifier{grants: map[string]gatewayauth.Grant{}}
-	f.router = &Router{DB: f.pool(t), Box: f.box, Now: f.clk.now, Logf: f.logs.logf}
+	f.router = &Router{DB: f.pool(t), Box: f.box, Now: f.clk.now, Logf: f.logs.logf, QuotaWait: slowHost}
 	for _, c := range configure {
 		c(f.router)
 	}
@@ -194,7 +195,7 @@ func TestRoutingKeepsASessionOnItsLoginOver100Requests(t *testing.T) {
 	}
 	first := f.boundTo(t, "s1")
 	other := map[string]string{"a": "b", "b": "a"}[first]
-	// The other login now has far more headroom: the session stays where its cache is.
+	// The other login now has far more left: the session stays where its cache is.
 	f.setHeaders(t, first, map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.9"})
 	f.setHeaders(t, other, map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.1"})
 	for i := range 99 {
@@ -210,7 +211,7 @@ func TestRoutingKeepsASessionOnItsLoginOver100Requests(t *testing.T) {
 			t.Fatalf("record on login %s status %d", rec.LoginID, rec.Status)
 		}
 	}
-	// A new session in the same run picks by headroom.
+	// A new session in the same run picks by what is left.
 	if r := f.send(t, tok, "s2"); r.status != 200 || f.boundTo(t, "s2") != other {
 		t.Fatalf("new session: %d on %s, want %s", r.status, f.boundTo(t, "s2"), other)
 	}
@@ -223,7 +224,7 @@ func TestRoutingKeepsASessionOnItsLoginOver100Requests(t *testing.T) {
 	}
 }
 
-func TestRoutingPicksTheMostHeadroom(t *testing.T) {
+func TestRoutingWithoutResetsPicksTheMostLeft(t *testing.T) {
 	t.Parallel()
 	f := newRouteFixture(t)
 	tok := f.newRun(t)
@@ -231,6 +232,7 @@ func TestRoutingPicksTheMostHeadroom(t *testing.T) {
 	// a: 5h nearly spent. b: 5h fresh, but 7d at 85%: min(5h, 7d) is what counts.
 	f.setHeaders(t, "a", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.7", "anthropic-ratelimit-unified-7d-utilization": "0.2"})
 	f.setHeaders(t, "b", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.0", "anthropic-ratelimit-unified-7d-utilization": "0.85"})
+	// No reset is reported, so neither has a pace: the most left breaks the tie.
 	if f.send(t, tok, "h1"); f.boundTo(t, "h1") != "a" {
 		t.Fatalf("h1 on %s: want a (30%% left beats 15%%)", f.boundTo(t, "h1"))
 	}
@@ -258,6 +260,416 @@ func TestRoutingPicksTheMostHeadroom(t *testing.T) {
 	}
 	if f.send(t, tok, "h3"); f.boundTo(t, "h3") != "b" {
 		t.Fatalf("h3 on %s: want b (a has 5%% left by usage_pace)", f.boundTo(t, "h3"))
+	}
+}
+
+// paceFixture is a Router over two logins of one provider, a and b, picked from directly.
+type paceFixture struct {
+	dbFixture
+	provider string
+	router   *Router
+	id       map[string]string // "a", "b" → login id
+}
+
+// newPaceFixture is a paceFixture on a database of its own.
+func newPaceFixture(t *testing.T, provider string) *paceFixture {
+	t.Helper()
+	return newDBFixture(t).pace(t, provider)
+}
+
+// pace makes a paceFixture on f's database, for one case of several that share it: with an account,
+// a host, a clock and the two logins of its own. The account's id is in the host's and the logins'
+// names, as a usage reading is kept by login name and a session's binding by host, not by account.
+// at, if given, is what the clock stands at.
+func (f dbFixture) pace(t *testing.T, provider string, at ...time.Time) *paceFixture {
+	t.Helper()
+	if err := f.d.Owner.QueryRow(t.Context(), `INSERT INTO accounts (id, username, password_hash, role_name)
+		SELECT max(id) + 1, 'case-' || max(id) + 1, 'x', 'role_' || max(id) + 1 FROM accounts RETURNING id`).Scan(&f.acct); err != nil {
+		t.Fatal(err)
+	}
+	f.clk = &clock{t: time.Now().UTC().Truncate(time.Second)}
+	for _, now := range at {
+		f.clk.add(now.Sub(f.clk.now()))
+	}
+	f.broker = &subbroker.Broker{DB: f.d.Owner, Box: f.box, Now: f.clk.now, Logf: t.Logf, Endpoints: f.broker.Endpoints}
+	p := &paceFixture{dbFixture: f, provider: provider, id: map[string]string{}}
+	for _, name := range []string{"a", "b"} {
+		login, exp := p.login(name), f.clk.now().Add(30*24*time.Hour)
+		if provider == subbroker.Codex {
+			l, _ := f.enrollCodex(t, login, codexAccountID, exp)
+			p.id[name] = l.ID
+		} else {
+			p.id[name] = f.enrollClaude(t, login, newAccessToken(t), exp).ID
+		}
+	}
+	p.router = &Router{DB: f.pool(t), Box: f.box, Now: f.clk.now, Logf: t.Logf, QuotaWait: slowHost}
+	return p
+}
+
+// login is the email of the case's login name, "a" or "b": a's sorts first.
+func (f *paceFixture) login(name string) string {
+	return fmt.Sprintf("%s-%d@example.com", name, f.acct)
+}
+
+// window is one quota window as a provider reports it: its id, percent used, and time to its reset.
+type window struct {
+	id   string
+	used float64
+	left time.Duration
+}
+
+// headers stores name's newest quota headers, read at the fixture's clock, in its provider's form.
+func (f *paceFixture) headers(t *testing.T, name string, ws ...window) {
+	t.Helper()
+	h := map[string]string{}
+	for i, w := range ws {
+		reset := strconv.FormatInt(f.clk.now().Add(w.left).Unix(), 10)
+		if f.provider == subbroker.Codex {
+			pre := "x-codex-" + []string{"primary", "secondary"}[i] + "-"
+			h[pre+"used-percent"] = strconv.FormatFloat(w.used, 'f', -1, 64)
+			h[pre+"window-minutes"] = map[string]string{"5h": "300", "7d": "10080"}[w.id]
+			h[pre+"reset-at"] = reset
+			continue
+		}
+		pre := "anthropic-ratelimit-unified-" + w.id + "-"
+		h[pre+"utilization"] = strconv.FormatFloat(w.used/100, 'f', -1, 64)
+		h[pre+"reset"] = reset
+	}
+	b, _ := json.Marshal(h)
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO gateway_login_state (login_id, account_id, last_headers, last_seen_at)
+		VALUES ($1, $4, $2, $3) ON CONFLICT (login_id) DO UPDATE SET last_headers = EXCLUDED.last_headers, last_seen_at = EXCLUDED.last_seen_at`,
+		f.id[name], b, f.clk.now(), f.acct); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reading stores a usage_readings row of name's window, observed at at.
+func (f *paceFixture) reading(t *testing.T, name string, w window, at time.Time) {
+	t.Helper()
+	seconds := map[string]int{"5h": 5 * 3600, "7d": 7 * 86400}[w.id]
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO usage_accounts (provider, account, label, first_seen, last_seen)
+		VALUES ($1, $2, $2, $3, $3) ON CONFLICT DO NOTHING`, f.provider, f.login(name), at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(t.Context(), `INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`, f.provider, f.login(name), w.id, seconds, w.used, f.clk.now().Add(w.left), at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *paceFixture) key(session string) RouteKey {
+	return RouteKey{AccountID: f.acct, Provider: f.provider, Host: fmt.Sprintf("host-%d", f.acct), Session: session, Expires: f.clk.now().Add(24 * time.Hour)}
+}
+
+// wantPick picks for session (not avoid) and checks which login serves it.
+func (f *paceFixture) wantPick(t *testing.T, session, avoid, want, why string) {
+	t.Helper()
+	up, err := f.router.Pick(t.Context(), f.key(session), f.id[avoid])
+	if err != nil {
+		t.Fatalf("%s: %s: %v", session, why, err)
+	}
+	if up.LoginID != f.id[want] {
+		t.Fatalf("%s: not on %s: %s", session, want, why)
+	}
+}
+
+const day = 24 * time.Hour
+
+// slowHost is the tests' limit on a usage_pace read: a loaded test host never meets it.
+const slowHost = time.Minute
+
+// A new session goes to the login furthest ahead of its pace, whose quota would expire unused
+// first; a login at the reserve is passed over however soon it resets.
+func TestRoutingRanksNewSessionsByPace(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	type windows []window
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		for _, c := range []struct {
+			name string
+			a, b windows
+			want string
+		}{
+			{"equal left: the sooner reset", windows{{"5h", 20, 2 * time.Hour}, {"7d", 35, 3 * day}}, windows{{"5h", 20, 2 * time.Hour}, {"7d", 35, day}}, "b"},
+			{"less left but expiring sooner", windows{{"7d", 20, 6 * day}}, windows{{"7d", 40, day}}, "b"},
+			{"near reset at the reserve", windows{{"7d", 55, 6 * day}}, windows{{"7d", 95, time.Hour}}, "a"},
+			{"near reset just over the reserve", windows{{"7d", 55, 6 * day}}, windows{{"7d", 94, time.Hour}}, "b"},
+			{"5h at the reserve", windows{{"5h", 50, time.Hour}, {"7d", 55, 6 * day}}, windows{{"5h", 96, time.Minute}, {"7d", 35, day}}, "a"},
+			{"5h spent too fast", windows{{"5h", 20, 2 * time.Hour}, {"7d", 40, 4 * day}}, windows{{"5h", 80, 4 * time.Hour}, {"7d", 35, day}}, "a"},
+			{"a passed reset is full, not spent", windows{{"5h", 100, 2 * time.Hour}, {"7d", 35, day}}, windows{{"5h", 100, 0}, {"7d", 35, 2 * day}}, "b"},
+			{"a passed 5h reset does not hide the week", windows{{"5h", 50, 2 * time.Hour}, {"7d", 35, 2 * day}}, windows{{"5h", 100, -time.Hour}, {"7d", 35, day}}, "b"},
+			{"both at the reserve: the most left", windows{{"7d", 99, time.Hour}}, windows{{"7d", 96, 2 * day}}, "b"},
+		} {
+			t.Run(provider+"/"+c.name, func(t *testing.T) {
+				f := db.pace(t, provider)
+				f.headers(t, "a", c.a...)
+				f.headers(t, "b", c.b...)
+				f.wantPick(t, "s1", "", c.want, c.name)
+			})
+		}
+	}
+}
+
+// A login nothing has read ranks as one exactly on pace: behind quota that would go unused, ahead
+// of a login spending too fast, and never held back by the reserve.
+func TestRoutingUnknownQuotaRanksOnPace(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		t.Run(provider, func(t *testing.T) {
+			f := db.pace(t, provider)
+			f.wantPick(t, "u1", "", "a", "neither is known: the first by name")
+			f.headers(t, "b", window{"7d", 40, day})
+			f.wantPick(t, "u2", "", "b", "b is known to be ahead of its pace")
+			f.headers(t, "b", window{"7d", 55, 6 * day})
+			f.wantPick(t, "u3", "", "a", "b is spending too fast")
+			f.headers(t, "a", window{"7d", 97, time.Hour})
+			if _, err := f.d.Owner.Exec(t.Context(), `DELETE FROM gateway_login_state WHERE login_id = $1`, f.id["b"]); err != nil {
+				t.Fatal(err)
+			}
+			f.wantPick(t, "u4", "", "b", "a is at the reserve")
+		})
+	}
+}
+
+// Without headers, or for a window they lack, usage_pace ranks; a usage reading newer than the
+// headers replaces them, and an older one does not.
+func TestRoutingFallsBackToUsagePace(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		t.Run(provider, func(t *testing.T) {
+			f := db.pace(t, provider)
+			now := f.clk.now()
+			f.reading(t, "a", window{"7d", 35, 3 * day}, now.Add(-10*time.Minute))
+			f.reading(t, "b", window{"7d", 35, day}, now.Add(-10*time.Minute))
+			f.wantPick(t, "p1", "", "b", "no headers: b's week ends sooner in usage_pace")
+			// Headers with the 5h window only: the week still comes from usage_pace.
+			f.headers(t, "a", window{"5h", 0, time.Hour})
+			f.headers(t, "b", window{"5h", 0, time.Hour})
+			f.wantPick(t, "p2", "", "b", "headers lack the week")
+			// Headers newer than the readings win.
+			f.headers(t, "a", window{"7d", 35, day})
+			f.headers(t, "b", window{"7d", 80, day})
+			f.wantPick(t, "p3", "", "a", "the headers are newer")
+			// A reading newer than the headers wins: a was spent elsewhere.
+			f.reading(t, "a", window{"7d", 96, day}, now.Add(time.Minute))
+			f.wantPick(t, "p4", "", "b", "a's newer reading is at the reserve")
+		})
+	}
+}
+
+// Across a login's reset, on a fixed clock: until it passes, new sessions spend the quota that ends
+// then; from that moment, headers read before it no longer count, neither what they said was left
+// nor the pace it gave, so new sessions go to the other login. A session already bound stays.
+func TestRoutingAcrossAReset(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	reset := time.Date(2031, 5, 20, 3, 30, 0, 0, time.UTC)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		t.Run(provider, func(t *testing.T) {
+			f := db.pace(t, provider, reset.Add(-2*time.Hour))
+			f.headers(t, "a", window{"7d", 45, 2 * time.Hour})    // 55 left, 1% of the week to run: +54
+			f.headers(t, "b", window{"7d", 30, 3 * 7 * day / 10}) // 70 left, 30% of the week to run: +40
+			f.wantPick(t, "before", "", "a", "two hours before: a's quota expires first")
+			f.clk.add(2*time.Hour - time.Second)
+			f.wantPick(t, "just before", "", "a", "a second before: a's quota still expires first")
+			f.clk.add(time.Second)
+			// Trusted, a's old headers would still give it +55 and win.
+			f.wantPick(t, "at", "", "b", "at the reset: a's headers are from before it")
+			f.clk.add(40 * time.Minute)
+			f.wantPick(t, "after", "", "b", "b is far ahead of its pace, a is not")
+			f.wantPick(t, "before", "", "a", "a session bound before the reset stays")
+			f.headers(t, "a", window{"7d", 3, 7*day - 40*time.Minute})
+			f.wantPick(t, "read again", "", "b", "a's first headers of the new week put it at about 0")
+		})
+		t.Run(provider+"/spent before the reset", func(t *testing.T) {
+			f := db.pace(t, provider, reset.Add(-2*time.Hour))
+			f.headers(t, "a", window{"7d", 98, 2 * time.Hour})
+			f.headers(t, "b", window{"7d", 55, 6 * day})
+			f.wantPick(t, "before", "", "b", "a is at the reserve")
+			f.clk.add(2 * time.Hour)
+			f.wantPick(t, "after", "", "a", "what a had left is from before its reset: it is full, and b is spending too fast")
+		})
+	}
+}
+
+// Headers newer than the usage reading that lack the reset: what they say is left still counts,
+// and usage_pace adds only how much of the window is still to run.
+func TestRoutingKeepsWhatNewerHeadersSayIsLeft(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		for _, c := range []struct {
+			name string
+			used float64       // a's, by headers with no reset
+			at   time.Duration // when usage_pace read a at half left, from the headers
+			want string
+		}{
+			{"at the reserve", 98, -10 * time.Minute, "b"},
+			{"spent too fast since the reading", 90, -10 * time.Minute, "b"},
+			{"a newer reading replaces them whole", 98, time.Minute, "a"},
+		} {
+			t.Run(provider+"/"+c.name, func(t *testing.T) {
+				f := db.pace(t, provider)
+				f.reading(t, "a", window{"7d", 50, day}, f.clk.now().Add(c.at))
+				f.headers(t, "a", window{"7d", c.used, 0})
+				if _, err := f.d.Owner.Exec(t.Context(), `UPDATE gateway_login_state SET last_headers = last_headers
+					- 'anthropic-ratelimit-unified-7d-reset' - 'x-codex-primary-reset-at' WHERE login_id = $1`, f.id["a"]); err != nil {
+					t.Fatal(err)
+				}
+				f.headers(t, "b", window{"7d", 70, 2 * day}) // about +1
+				f.wantPick(t, "s", "", c.want, c.name)
+			})
+		}
+	}
+}
+
+// failUsage makes every read of usage_pace fail: it waits on a lock past the router's own limit
+// (stall), or Postgres ends it with an error first.
+func (f *paceFixture) failUsage(t *testing.T, stall bool) {
+	t.Helper()
+	if stall {
+		f.router.QuotaWait = 50 * time.Millisecond
+	} else {
+		cfg := f.router.DB.Config().Copy()
+		cfg.ConnConfig.RuntimeParams["lock_timeout"] = "50"
+		p, err := pgxpool.NewWithConfig(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+		f.router.DB = p
+	}
+	tx, err := f.d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := tx.Exec(t.Context(), `LOCK TABLE usage_readings IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A usage_pace read that stalls or fails never costs a request: new sessions rank by the headers
+// alone, a login without any counting as on pace, and a bound session stays.
+func TestRoutingServesWithoutUsagePace(t *testing.T) {
+	t.Parallel()
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		for name, stall := range map[string]bool{"stall": true, "error": false} {
+			t.Run(provider+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				f := newPaceFixture(t, provider)
+				f.headers(t, "a", window{"7d", 35, day})
+				f.wantPick(t, "bound", "", "a", "a is ahead of its pace")
+				f.failUsage(t, stall)
+				// The test's own end is what a stall without a limit would run into.
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				pick := func(session, want, why string) {
+					t.Helper()
+					up, err := f.router.Pick(ctx, f.key(session), "")
+					if err != nil || up.LoginID != f.id[want] {
+						t.Fatalf("%s: not on %s (%v): %s", session, want, err, why)
+					}
+				}
+				pick("new", "a", "by headers a is ahead of its pace, and b is unknown")
+				f.headers(t, "a", window{"7d", 55, 6 * day})
+				pick("new 2", "b", "by headers a spends too fast, and b is unknown")
+				f.headers(t, "a", window{"7d", 97, day})
+				pick("bound", "a", "a is at the reserve, but can serve")
+				// A client that left gets no login.
+				gone, leave := context.WithCancel(t.Context())
+				leave()
+				if _, err := f.router.Pick(gone, f.key("gone"), ""); err == nil {
+					t.Fatal("picked for a client that left")
+				}
+			})
+		}
+	}
+}
+
+// Turning a login off moves its sessions at their next request; turning it on again gives it new
+// sessions, but none that moved away.
+func TestRoutingLoginTurnedOffAndOn(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		t.Run(provider, func(t *testing.T) {
+			f := db.pace(t, provider)
+			enable := func(on bool) {
+				t.Helper()
+				if _, err := f.broker.SetEnabled(t.Context(), f.acct, f.id["a"], on); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.headers(t, "a", window{"7d", 35, day})
+			f.headers(t, "b", window{"7d", 35, 3 * day})
+			f.wantPick(t, "moves", "", "a", "a's quota expires first")
+			enable(false)
+			f.wantPick(t, "moves", "", "b", "a is off")
+			f.wantPick(t, "new while off", "", "b", "a is off")
+			enable(true)
+			f.wantPick(t, "moves", "", "b", "it moved, so its cache is on b now")
+			f.wantPick(t, "new after", "", "a", "a is on again, and its quota expires first")
+		})
+	}
+}
+
+// A bound session keeps its login, and so its prompt cache, while the login is healthy, however
+// much better another ranks. It moves when its login reaches the reserve and another has not, and
+// then stays: with every login at the reserve nothing moves and every request is still served.
+func TestRoutingBoundSessionMovesOnlyWhenItsLoginCannotServeWell(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		t.Run(provider, func(t *testing.T) {
+			f := db.pace(t, provider)
+			f.headers(t, "a", window{"7d", 35, day})
+			f.headers(t, "b", window{"7d", 35, 6 * day})
+			f.wantPick(t, "s", "", "a", "a resets sooner")
+			f.headers(t, "a", window{"7d", 90, 6 * day})
+			f.headers(t, "b", window{"7d", 10, day})
+			f.wantPick(t, "s", "", "a", "bound, and a is over the reserve")
+			f.wantPick(t, "new", "", "b", "a new session ranks by pace")
+			f.headers(t, "a", window{"7d", 95, 6 * day})
+			f.wantPick(t, "s", "", "b", "a reached the reserve")
+			f.headers(t, "b", window{"7d", 98, day})
+			for range 3 {
+				f.wantPick(t, "s", "", "b", "both are at the reserve: a bound session does not flap")
+			}
+			// Cooling and disabled logins are left at once, reserve or not.
+			if err := f.router.Cool(t.Context(), f.acct, f.id["b"], f.clk.now().Add(time.Hour), "test"); err != nil {
+				t.Fatal(err)
+			}
+			f.wantPick(t, "s", "", "a", "b is cooling, and a at the reserve still serves")
+			f.headers(t, "b", window{"7d", 10, day})
+			f.clk.add(time.Hour + time.Second)
+			if _, err := f.d.Owner.Exec(t.Context(), `UPDATE broker_provider_logins SET enabled = false WHERE id = $1`, f.id["a"]); err != nil {
+				t.Fatal(err)
+			}
+			f.wantPick(t, "s", "", "b", "a is disabled")
+		})
+	}
+}
+
+// A login at the reserve is still the failover when the other just failed the request, and still
+// serves alone.
+func TestRoutingReserveNeverRefusesARequest(t *testing.T) {
+	t.Parallel()
+	db := newDBFixture(t)
+	for _, provider := range []string{subbroker.Claude, subbroker.Codex} {
+		t.Run(provider, func(t *testing.T) {
+			f := db.pace(t, provider)
+			f.headers(t, "a", window{"7d", 35, day})
+			f.headers(t, "b", window{"7d", 100, day})
+			f.wantPick(t, "s", "", "a", "b is spent")
+			f.wantPick(t, "s", "a", "b", "a just failed this request")
+			if err := f.router.Cool(t.Context(), f.acct, f.id["a"], f.clk.now().Add(time.Hour), "test"); err != nil {
+				t.Fatal(err)
+			}
+			f.wantPick(t, "s2", "", "b", "only b can serve")
+		})
 	}
 }
 
@@ -580,37 +992,6 @@ func TestThrottleHoldsARequestWithinTheWait(t *testing.T) {
 	clk.add(time.Second)
 	if err := r.Throttle(context.Background(), key, "login"); err != nil {
 		t.Fatalf("after a refill: %v", err)
-	}
-}
-
-func TestHeadroomFromHeaders(t *testing.T) {
-	t.Parallel()
-	now := time.Unix(1_800_000_000, 0)
-	future, past := strconv.FormatInt(now.Add(time.Hour).Unix(), 10), strconv.FormatInt(now.Add(-time.Hour).Unix(), 10)
-	for _, c := range []struct {
-		provider string
-		h        map[string]string
-		want     float64
-		ok       bool
-	}{
-		{"claude", nil, 100, false},
-		{"claude", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.25"}, 75, true},
-		{"claude", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-7d-utilization": "0.9",
-			"anthropic-ratelimit-unified-7d-reset": future}, 10, true},
-		{"claude", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-7d-utilization": "0.9",
-			"anthropic-ratelimit-unified-7d-reset": past}, 75, true},
-		{"claude", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "1.2"}, 0, true},
-		{"codex", map[string]string{"x-codex-primary-used-percent": "40", "x-codex-primary-window-minutes": "300",
-			"x-codex-secondary-used-percent": "70", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-at": future}, 30, true},
-		{"codex", map[string]string{"x-codex-primary-used-percent": "40", "x-codex-primary-window-minutes": "300",
-			"x-codex-secondary-used-percent": "70", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-at": past}, 60, true},
-		// Codex reports an unused secondary as 0 minutes: not a window.
-		{"codex", map[string]string{"x-codex-secondary-used-percent": "0", "x-codex-secondary-window-minutes": "0"}, 100, false},
-	} {
-		got, ok := headroomFromHeaders(c.provider, c.h, now)
-		if ok != c.ok || (got-c.want) > 1e-9 || (c.want-got) > 1e-9 {
-			t.Errorf("%s %v: %v %v, want %v %v", c.provider, c.h, got, ok, c.want, c.ok)
-		}
 	}
 }
 

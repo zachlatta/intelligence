@@ -101,9 +101,14 @@ func (e *ThrottledError) Error() string { return "throttled for " + e.Wait.Strin
 // pick, so every gateway process sees the same bindings and cooling:
 //
 //   - Affinity: a session (RouteKey) stays on the login it was first given, in gateway_affinity,
-//     until its token ends, so its prompt cache and server-side state stay on one account.
-//   - Choice: an unbound session gets the eligible login with the most headroom, min(5h, 7d
-//     remaining) from the login's newest quota headers (gateway_login_state), else from usage_pace.
+//     until its token ends, so its prompt cache and server-side state stay on one account. That
+//     cache is worth more than a better pace, so a bound session does not move because another
+//     login now ranks higher: only when its login is no longer eligible, or is down at the reserve
+//     (subbroker.ReservePct) while another is not. When all are, it stays, so it cannot flap.
+//   - Choice: an unbound session gets the eligible login whose quota would expire unused first: the
+//     highest pace (subbroker.Quota, the rule of usage_pace), from the login's newest quota headers
+//     (gateway_login_state) and usage_pace. A login at the reserve comes after every other, but
+//     still serves when no other can.
 //     Eligible: enabled, not needs_enroll, a live access token, not cooling.
 //   - Cooling: Cool marks a login rate-limited until the provider's reset; a session bound to it is
 //     rebound to the next best login on its next pick.
@@ -122,6 +127,7 @@ type Router struct {
 	BucketRate  float64       // zero: DefaultBucketRate
 	BucketBurst int           // zero: DefaultBucketBurst
 	BucketWait  time.Duration // zero: DefaultBucketWait
+	QuotaWait   time.Duration // the longest a pick waits for usage_pace; zero: subbroker.DefaultQuotaWait
 	// HostRunCap, HostBucketRate and HostBucketBurst are RunCap, BucketRate and BucketBurst for a
 	// host-scoped token's host, which every agent on a V1 host shares (zero: the run's).
 	HostRunCap      int
@@ -155,9 +161,8 @@ type candidate struct {
 	id, login string
 	sealed    []byte
 	cooling   time.Time // zero: not cooling
-	headers   map[string]string
-	headroom  float64
-	known     bool // headroom read from headers or usage_pace
+	headers   subbroker.QuotaHeaders
+	quota     subbroker.Quota // set by fillQuota
 }
 
 // Pick returns the login that serves key now, binding the session to it if it was not bound to an
@@ -190,24 +195,39 @@ func (r *Router) Pick(ctx context.Context, key RouteKey, avoid string) (Upstream
 		}
 		eligible = append(eligible, c)
 	}
+	var held *candidate // the login the session is bound to, if it is eligible
 	for _, c := range eligible {
 		if c.id == bound {
-			return r.open(key, c)
+			held = c
 		}
+	}
+	// The headers of a bound session's login are as new as its last response, so they alone say
+	// whether it nears its end; only then are the logins compared.
+	if held != nil && !subbroker.HeaderQuota(key.Provider, held.headers.Headers, now).Spent() {
+		return r.open(key, held)
 	}
 	if len(eligible) == 0 {
 		return Upstream{}, &NoLoginError{RetryAt: retryAt}
 	}
-	if err := r.fillHeadroom(ctx, key.Provider, eligible, now); err != nil {
-		return Upstream{}, err
+	if err := r.fillQuota(ctx, key.Provider, eligible, now); err != nil {
+		if ctx.Err() != nil {
+			return Upstream{}, ctx.Err() // the client left
+		}
+		r.logf("gateway: %s read usage_pace, choosing by quota headers alone: %v", key.Provider, err)
+		if held != nil {
+			return r.open(key, held) // it can still serve: not worth its cache on half the picture
+		}
 	}
 	best := slices.MaxFunc(eligible, func(a, b *candidate) int {
-		if c := cmp.Compare(a.headroom, b.headroom); c != 0 {
+		if c := a.quota.Compare(b.quota); c != 0 {
 			return c
 		}
 		// ties go to the login named first, so the choice is stable
 		return cmp.Compare(b.login+b.id, a.login+a.id)
 	})
+	if held != nil && (!held.quota.Spent() || best.quota.Spent()) {
+		return r.open(key, held)
+	}
 	// Bind: replace a binding to a login that cannot serve, but keep one another pick made
 	// meanwhile (two first requests of a session at once), so the session stays on one login.
 	var won string
@@ -257,7 +277,7 @@ func (r *Router) open(key RouteKey, c *candidate) (Upstream, error) {
 // new sign-in, with an access token that does not end within loginMargin. Cooling ones are
 // included, to say when the soonest comes back.
 func (r *Router) candidates(ctx context.Context, account int64, provider string, now time.Time) ([]*candidate, error) {
-	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb)
+	rows, err := r.DB.Query(ctx, `SELECT l.id::text, l.login, l.sealed, st.cooling_until, coalesce(st.last_headers, '{}'::jsonb), st.last_seen_at
 		FROM broker_provider_logins l LEFT JOIN gateway_login_state st ON st.login_id = l.id
 		WHERE l.account_id = $1 AND l.provider = $2 AND l.enabled AND l.status <> 'needs_enroll' AND l.access_expires_at > $3
 		ORDER BY l.login, l.id`, account, provider, now.Add(loginMargin))
@@ -268,102 +288,35 @@ func (r *Router) candidates(ctx context.Context, account int64, provider string,
 	var out []*candidate
 	for rows.Next() {
 		c := &candidate{}
-		var cooling *time.Time
+		var cooling, seen *time.Time
 		var headers []byte
-		if err := rows.Scan(&c.id, &c.login, &c.sealed, &cooling, &headers); err != nil {
+		if err := rows.Scan(&c.id, &c.login, &c.sealed, &cooling, &headers, &seen); err != nil {
 			return nil, err
 		}
 		if cooling != nil {
 			c.cooling = *cooling
 		}
-		_ = json.Unmarshal(headers, &c.headers) // quota headers are strings; anything else is ignored
+		if seen != nil {
+			c.headers.SeenAt = *seen
+		}
+		_ = json.Unmarshal(headers, &c.headers.Headers) // quota headers are strings; anything else is ignored
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-// fillHeadroom sets each candidate's headroom: min(5h, 7d remaining %) from its newest quota
-// headers, else from usage_pace (hosts' and the gateway's readings), else 100: a login nothing has
-// read yet is taken to be unused.
-func (r *Router) fillHeadroom(ctx context.Context, provider string, cands []*candidate, now time.Time) error {
-	var unknown []string
+// fillQuota sets each candidate's quota. An error says usage_pace could not be read in time: the
+// quotas are set all the same, by headers alone.
+func (r *Router) fillQuota(ctx context.Context, provider string, cands []*candidate, now time.Time) error {
+	logins := make(map[string]subbroker.QuotaHeaders, len(cands))
 	for _, c := range cands {
-		c.headroom, c.known = headroomFromHeaders(provider, c.headers, now)
-		if !c.known {
-			unknown = append(unknown, c.login)
-		}
+		logins[c.login] = c.headers
 	}
-	if len(unknown) == 0 {
-		return nil
-	}
-	rows, err := r.DB.Query(ctx, `SELECT account, min(remaining_pct)::double precision FROM usage_pace
-		WHERE provider = $1 AND account = ANY($2) AND window_id IN ('5h', '7d') AND remaining_pct IS NOT NULL
-		GROUP BY account`, provider, unknown)
-	if err != nil {
-		return err
-	}
-	pace := map[string]float64{}
-	for rows.Next() {
-		var login string
-		var pct float64
-		if err := rows.Scan(&login, &pct); err != nil {
-			rows.Close()
-			return err
-		}
-		pace[login] = pct
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
+	quotas, err := subbroker.Quotas(ctx, r.DB, provider, logins, now, r.QuotaWait)
 	for _, c := range cands {
-		if c.known {
-			continue
-		}
-		if pct, ok := pace[c.login]; ok {
-			c.headroom, c.known = pct, true
-		} else {
-			c.headroom = 100
-		}
+		c.quota = quotas[c.login]
 	}
-	return nil
-}
-
-// headroomFromHeaders is min(5h, 7d remaining %) from a login's newest quota headers. A window
-// whose reset has passed counts as full. ok is false when the headers report neither window.
-//
-// Claude: anthropic-ratelimit-unified-{5h,7d}-utilization (a fraction) and -reset (Unix seconds).
-// Codex: x-codex-{primary,secondary}-used-percent, -window-minutes (300 and 10080) and -reset-at.
-func headroomFromHeaders(provider string, h map[string]string, now time.Time) (float64, bool) {
-	best, ok := 100.0, false
-	take := func(remaining float64, reset string) {
-		if sec, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64); err == nil && sec > 0 && !time.Unix(sec, 0).After(now) {
-			remaining = 100
-		}
-		best, ok = math.Min(best, math.Max(remaining, 0)), true
-	}
-	switch provider {
-	case subbroker.Claude:
-		for _, w := range []string{"5h", "7d"} {
-			pre := "anthropic-ratelimit-unified-" + w + "-"
-			if u, err := strconv.ParseFloat(strings.TrimSpace(h[pre+"utilization"]), 64); err == nil {
-				take(100*(1-u), h[pre+"reset"])
-			}
-		}
-	case subbroker.Codex:
-		for _, w := range []string{"primary", "secondary"} {
-			pre := "x-codex-" + w + "-"
-			used, err := strconv.ParseFloat(strings.TrimSpace(h[pre+"used-percent"]), 64)
-			if err != nil {
-				continue
-			}
-			if m, err := strconv.Atoi(strings.TrimSpace(h[pre+"window-minutes"])); err != nil || (m != 300 && m != 10080) {
-				continue
-			}
-			take(100-used, h[pre+"reset-at"])
-		}
-	}
-	return best, ok
+	return err
 }
 
 // Cool marks a login rate-limited until until: picks skip it, and sessions bound to it move to the
@@ -379,7 +332,7 @@ func (r *Router) Cool(ctx context.Context, account int64, loginID string, until 
 
 // ClearCooling ends a login's cooling at once, so picks take it again: after a Codex reset credit
 // is redeemed (the hub's reset-quota). Its quota headers, read before the reset, go too, so its
-// headroom is read afresh. cleared says whether it was cooling. ErrNoLogin: the account has no
+// quota is read afresh. cleared says whether it was cooling. ErrNoLogin: the account has no
 // such login.
 func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string) (cleared bool, err error) {
 	var exists bool

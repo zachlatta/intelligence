@@ -50,6 +50,7 @@ type dbFixture struct {
 	box    *secretbox.Box
 	broker *subbroker.Broker
 	clk    *clock
+	acct   int64 // whose logins enrollClaude and enrollCodex enroll
 }
 
 func newDBFixture(t *testing.T) dbFixture {
@@ -59,7 +60,7 @@ func newDBFixture(t *testing.T) dbFixture {
 		`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', 'role_1')`); err != nil {
 		t.Fatal(err)
 	}
-	f := dbFixture{d: d, box: newBox(t), clk: &clock{t: time.Now().UTC().Truncate(time.Second)}}
+	f := dbFixture{d: d, box: newBox(t), clk: &clock{t: time.Now().UTC().Truncate(time.Second)}, acct: 1}
 	f.broker = &subbroker.Broker{DB: d.Owner, Box: f.box, Now: f.clk.now, Logf: t.Logf,
 		Endpoints: subbroker.Endpoints{ClaudeTokenURL: "http://127.0.0.1:1/never", ClaudeClientID: "c",
 			CodexTokenURL: "http://127.0.0.1:1/never", CodexClientID: "c"}}
@@ -71,7 +72,7 @@ func (f dbFixture) enrollClaude(t *testing.T, login, access string, exp time.Tim
 	t.Helper()
 	file := `{"claudeAiOauth":{"accessToken":"` + access + `","refreshToken":"refresh-x","expiresAt":` +
 		strconv.FormatInt(exp.UnixMilli(), 10) + `,"scopes":["user:inference"],"subscriptionType":"max"}}`
-	l, err := f.broker.Enroll(context.Background(), 1, "enrolling-host", subbroker.Claude, login, []byte(file))
+	l, err := f.broker.Enroll(context.Background(), f.acct, "enrolling-host", subbroker.Claude, login, []byte(file))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func (f dbFixture) enrollCodex(t *testing.T, login, chatgptAccount string, exp t
 	_, _ = rand.Read(nonce)
 	access := enc([]byte(`{"alg":"none"}`)) + "." + enc([]byte(`{"exp":`+strconv.FormatInt(exp.Unix(), 10)+`,"n":"`+enc(nonce)+`"}`)) + ".sig"
 	file := `{"auth_mode":"chatgpt","tokens":{"access_token":"` + access + `","refresh_token":"refresh-x","account_id":"` + chatgptAccount + `"}}`
-	l, err := f.broker.Enroll(context.Background(), 1, "enrolling-host", subbroker.Codex, login, []byte(file))
+	l, err := f.broker.Enroll(context.Background(), f.acct, "enrolling-host", subbroker.Codex, login, []byte(file))
 	if err != nil {
 		t.Fatal(err)
 	}

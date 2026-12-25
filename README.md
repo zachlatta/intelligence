@@ -421,7 +421,8 @@ The hierarchy is hosts > workspaces > agents:
   `broker_refreshes` (each refresh it made, never a token; every change to a login sends
   `NOTIFY broker_login_refreshed` with its id, so the gateway drops its cached access token) and
   `devbox_credential_leases` (each
-  host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation),
+  host's lease of a broker login: slot, the Claude and Codex login it starts on, end, syncs,
+  revocation),
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
   read-only PDW access) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
   its end and idle timeout, syncs, last use, why and when it was revoked here and in PDW, the token
@@ -588,8 +589,9 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   so they add no alert of their own.
 - **Leases.** `POST /api/broker/leases` (signed in; a host cannot lease itself anything) leases
   every usable broker login to one of the account's hosts for up to 24 hours. Claude logins get
-  slots 1, 2, …, and the one with the most headroom (`usage_pace`) is the one the devbox starts
-  on. The devbox (one where `/run/devbox-secrets` exists, `HOST_BROKER_SECRETS_DIR`) pulls
+  slots 1, 2, …. A devbox starts on the Claude and the Codex login the gateway would give a new
+  session (Which login, in Agent API gateway, below); its `codex-auth.json` is that Codex login's.
+  The devbox (one where `/run/devbox-secrets` exists, `HOST_BROKER_SECRETS_DIR`) pulls
   `POST /api/broker/leases/sync` every minute with its key and writes exactly what it gets: the
   provider's own credential file with the current access token and an empty refresh token
   (`claude-credentials.json`, `claude-<slot>.json`, `codex-auth.json`, `agy-oauth-token`), each
@@ -1462,16 +1464,25 @@ each CLI behaves behind it.
   host), and the CLI's session id: Claude Code's `x-claude-code-session-id`, Codex's `session-id`,
   else the token's) stays on the login its first request was given, in `gateway_affinity` until
   the token ends, so its prompt cache and server-side state stay on one account. An unbound session
-  gets the eligible login with the most headroom, the lower of its 5-hour and 7-day remaining
-  percent from its newest quota headers (`gateway_login_state.last_headers`), else from
-  `usage_pace`, else taken as unused. Eligible: enabled, not `needs_enroll`, a live access token,
-  and not cooling. A rate-limit or overload answer (429, 529, or a quota marked `rejected`) cools
-  the login until the provider's reset (`retry-after`, else the exhausted window's reset, else a
-  minute; 30 s for an overload), in `gateway_login_state.cooling_until`. If it comes before any
-  byte reached the client, the session is rebound to the next best login and the request is sent
-  there once (requests over 32 MiB are not kept to send again); the client never sees it, and the
-  `gateway_requests` row names the attempt it failed over from. After bytes have streamed (an error
-  event inside the stream), it passes through and the CLI's own retry lands on the rebound login.
+  gets the eligible login whose quota would expire unused first: the highest pace, percent left
+  minus percent of the window still to run, the lower of its 5-hour and 7-day windows (the rule of
+  `usage_pace` and `model_group_candidates`; `subbroker.Quota`). Each window is read from the
+  login's newest quota headers (`gateway_login_state.last_headers`), or from `usage_pace` where the
+  headers lack it, its reset has passed, or the reading is newer; newer headers that lack only the
+  reset take just the time to run from it. `usage_pace` gets 0.3 s: if it cannot be read, the
+  headers alone decide, and a bound session stays, so it never costs a request. A login nothing has
+  read counts as exactly on pace (0), and equal paces go to the most left. A login with 5% or less
+  left in either window (the reserve; a window that has reset is full) comes after every other, but
+  still serves when no other can. A bound session does not move because another login ranks higher,
+  only when its own is no longer eligible, or is at the reserve while another eligible one is not.
+  Eligible: enabled, not `needs_enroll`, a live access token, and not cooling. A rate-limit or
+  overload answer (429, 529, or a quota marked `rejected`) cools the login until the provider's
+  reset (`retry-after`, else the exhausted window's reset, else a minute; 30 s for an overload), in
+  `gateway_login_state.cooling_until`. If it comes before any byte reached the client, the session
+  is rebound to the next best login and the request is sent there once (requests over 32 MiB are not
+  kept to send again); the client never sees it, and the `gateway_requests` row names the attempt it
+  failed over from. After bytes have streamed (an error event inside the stream), it passes through
+  and the CLI's own retry lands on the rebound login.
   A 401 asks the broker to refresh the login if the refused token is still its current one (under
   the broker's advisory lock, so racing requests refresh it once) and is sent once more. With no
   eligible login, the client gets 429 `intelligence_no_login` with `retry-after` the soonest a

@@ -97,7 +97,7 @@ type Proxy struct {
 	Verifier  TokenVerifier
 	WhoIs     HostResolver
 	Logins    LoginSource
-	// Router, if set, picks the login instead of Logins: session affinity, headroom, cooling and
+	// Router, if set, picks the login instead of Logins: session affinity, quota pace, cooling and
 	// failover, the 401 refresh, and the per-run cap and token buckets (doc 04 §1.6).
 	Router   *Router
 	Recorder RequestRecorder // nil: no records

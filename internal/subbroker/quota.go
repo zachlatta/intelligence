@@ -1,0 +1,193 @@
+package subbroker
+
+import (
+	"cmp"
+	"context"
+	"maps"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ReservePct is the percent left in a login's 5h or 7d window at or below which the login is
+// nearly spent: the reserve model groups keep (model_group_reserve_pct() in SQL).
+const ReservePct = 5
+
+// Quota is how much of a login's subscription is left, for choosing between logins. It is the one
+// rule for the gateway's sessions (gateway.Router) and a devbox's starting logins (Broker.Issue).
+//
+// Pace is the rule of the usage_pace view, which model_group_candidates also scores by: percent
+// left minus percent of the window still to run, the lowest over the 5h and 7d windows. The login
+// with the highest pace holds the quota that would go unused first. A window that has reset, or
+// whose reset is unknown, has no pace, as in the view, and a login with no window that has one is
+// taken as exactly on pace (0): behind quota that would expire unused, ahead of a login spending
+// too fast.
+//
+// Left is the lowest percent left over the same windows. It only gates (Spent): pace ranks. A
+// window that has reset is full, and a login nothing has read is not held back.
+type Quota struct{ Left, Pace float64 }
+
+// Spent says the login is at or below the reserve. Such a login is a last resort, never refused:
+// it still serves when no other can.
+func (q Quota) Spent() bool { return q.Left <= ReservePct }
+
+// Compare is positive when q's login is the better choice: one over the reserve before one that is
+// not, then the higher pace, then the most left. Between two at the reserve, the most left first.
+func (q Quota) Compare(o Quota) int {
+	switch {
+	case q.Spent() && o.Spent():
+		return cmp.Or(cmp.Compare(q.Left, o.Left), cmp.Compare(q.Pace, o.Pace))
+	case q.Spent():
+		return -1
+	case o.Spent():
+		return 1
+	}
+	return cmp.Or(cmp.Compare(q.Pace, o.Pace), cmp.Compare(q.Left, o.Left))
+}
+
+// QuotaHeaders are a login's newest quota headers (gateway_login_state.last_headers) and when they
+// were seen.
+type QuotaHeaders struct {
+	Headers map[string]string
+	SeenAt  time.Time
+}
+
+// quotaWindow is what is known of one window. paced: it has a pace. passed: its reset has passed.
+type quotaWindow struct {
+	left, pace    float64
+	paced, passed bool
+}
+
+// quotaOf is the quota windows, by id, add up to.
+func quotaOf(windows map[string]quotaWindow) Quota {
+	q, paced := Quota{Left: 100}, false
+	for _, w := range windows {
+		q.Left = min(q.Left, w.left)
+		if w.paced && (!paced || w.pace < q.Pace) {
+			q.Pace, paced = w.pace, true
+		}
+	}
+	return q
+}
+
+// HeaderQuota is a login's quota by its headers alone.
+func HeaderQuota(provider string, headers map[string]string, now time.Time) Quota {
+	return quotaOf(headerWindows(provider, headers, now))
+}
+
+// headerWindows reads the 5h and 7d windows quota headers report.
+//
+// Claude: anthropic-ratelimit-unified-{5h,7d}-utilization (a fraction) and -reset (Unix seconds).
+// Codex: x-codex-{primary,secondary}-used-percent, -window-minutes (300 or 10080; an unused one is
+// 0) and -reset-at (Unix seconds).
+func headerWindows(provider string, h map[string]string, now time.Time) map[string]quotaWindow {
+	out := map[string]quotaWindow{}
+	number := func(name string) (float64, bool) {
+		v, err := strconv.ParseFloat(strings.TrimSpace(h[name]), 64)
+		return v, err == nil && v >= 0 && !math.IsInf(v, 0) // NaN is not >= 0
+	}
+	take := func(id string, length time.Duration, used float64, reset string) {
+		w := quotaWindow{left: max(100-used, 0)}
+		if sec, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64); err == nil && sec > 0 {
+			if left := time.Unix(sec, 0).Sub(now); left > 0 {
+				w.pace, w.paced = w.left-100*left.Seconds()/length.Seconds(), true
+			} else {
+				w.left, w.passed = 100, true
+			}
+		}
+		out[id] = w
+	}
+	lengths := map[string]time.Duration{"5h": 5 * time.Hour, "7d": 7 * 24 * time.Hour}
+	switch provider {
+	case Claude:
+		for id, length := range lengths {
+			pre := "anthropic-ratelimit-unified-" + id + "-"
+			if u, ok := number(pre + "utilization"); ok {
+				// to the hundredth of a percent, so 0.95 leaves 5, not 5.000000000000004
+				take(id, length, math.Round(u*10000)/100, h[pre+"reset"])
+			}
+		}
+	case Codex:
+		for _, slot := range []string{"primary", "secondary"} {
+			pre := "x-codex-" + slot + "-"
+			used, ok := number(pre + "used-percent")
+			minutes, err := strconv.Atoi(strings.TrimSpace(h[pre+"window-minutes"]))
+			if !ok || err != nil {
+				continue
+			}
+			for id, length := range lengths {
+				if time.Duration(minutes)*time.Minute == length {
+					take(id, length, used, h[pre+"reset-at"])
+				}
+			}
+		}
+	}
+	return out
+}
+
+// DefaultQuotaWait is the longest a choice of login waits for usage_pace. The read normally takes
+// tens of milliseconds, so this leaves a busy database several times that, and yet is a delay
+// nobody notices in front of a model's answer. It only refines what the headers say, so past it the
+// headers do.
+const DefaultQuotaWait = 300 * time.Millisecond
+
+// Quotas reads the quota of provider's logins, by login name, window by window: from the login's
+// newest headers, or from usage_pace (hosts' and the gateway's readings) where the headers lack the
+// window, where its reset has passed, or where the reading is newer. Newer headers that lack only
+// the reset keep what they say is left, and take from usage_pace how much of the window is to run.
+//
+// The quotas are good whatever happens: an error only says usage_pace could not be read within wait
+// (zero: DefaultQuotaWait), so they are by the headers alone. It takes the pool, never a caller's
+// transaction, which a failed or cancelled read would end.
+func Quotas(ctx context.Context, db *pgxpool.Pool, provider string, logins map[string]QuotaHeaders, now time.Time, wait time.Duration) (map[string]Quota, error) {
+	windows := make(map[string]map[string]quotaWindow, len(logins)) // by login, then window id
+	for name, h := range logins {
+		windows[name] = headerWindows(provider, h.Headers, now)
+	}
+	readings, err := usagePace(ctx, db, provider, slices.Collect(maps.Keys(logins)), cmp.Or(wait, DefaultQuotaWait))
+	for _, r := range readings {
+		ws, asked := windows[r.login]
+		if !asked {
+			continue
+		}
+		h, ok := ws[r.window]
+		switch {
+		case !ok || h.passed || r.seen.After(logins[r.login].SeenAt):
+			ws[r.window] = quotaWindow{left: r.left, pace: r.left - r.toRun, paced: true}
+		case !h.paced || r.toRun == 0: // 0: the reset keeps moving, so the view compares what is left to nothing
+			ws[r.window] = quotaWindow{left: h.left, pace: h.left - r.toRun, paced: true}
+		}
+	}
+	out := make(map[string]Quota, len(logins))
+	for name, ws := range windows {
+		out[name] = quotaOf(ws)
+	}
+	return out, err
+}
+
+// paceReading is a usage_pace row: percent left, and percent of the window still to run.
+type paceReading struct {
+	login, window string
+	left, toRun   float64
+	seen          time.Time
+}
+
+// usagePace reads the logins' 5h and 7d rows of usage_pace: all of them within wait, or none.
+func usagePace(ctx context.Context, db *pgxpool.Pool, provider string, logins []string, wait time.Duration) ([]paceReading, error) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	rows, err := db.Query(ctx, `SELECT account, window_id, remaining_pct::double precision, window_left_pct::double precision, last_observed
+		FROM usage_pace WHERE provider = $1 AND account = ANY($2) AND window_id IN ('5h', '7d') AND remaining_pct IS NOT NULL`, provider, logins)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (paceReading, error) {
+		var r paceReading
+		return r, row.Scan(&r.login, &r.window, &r.left, &r.toRun, &r.seen)
+	})
+}
