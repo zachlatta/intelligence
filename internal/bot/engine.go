@@ -1984,8 +1984,8 @@ func doneAgentStateTx(ctx context.Context, tx pgx.Tx, turnID string) (doneAgentS
 // already posted (or part of a posted reply, ignoring spaces and line breaks) posts nothing extra;
 // a reflection's text is its summary and is not posted either; any other final text is posted to t's
 // thread as the bot's reply (outcome replied). Unless the transcript is whole, a text that may be the
-// beginning of a quiet word or an error is not posted either: the turn's summary says so (cutOff), and
-// mendCut posts what it turns out to be.
+// beginning of a quiet word or an error is not posted either. For that one, and one that posts nothing after a reply, the
+// turn's summary says so (cutOff), and mendCut posts what it turns out to be.
 func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whole bool, now time.Time) (outcome, providerErr string, err error) {
 	text, err := finalTranscriptTextTx(ctx, tx, t)
 	if err != nil {
@@ -1995,20 +1995,27 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whol
 		return "", msg, nil
 	}
 	if !whole && beginsUnposted(text) {
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET summary = concat_ws(E'\n', nullif(summary, ''), $2::text) WHERE id = $1 AND right(summary, length($2::text)) <> $2::text`, t.ID, cutOff)
-		return "", "", err
+		return "", "", holdBackTx(ctx, tx, t)
 	}
 	if t.Kind == KindReflect {
 		outcome, err := keepReflectionTx(ctx, tx, t, text)
 		return outcome, "", err
 	}
 	if t.Replied || t.Held {
-		if text == "" || isQuiet(text) {
+		if text == "" {
 			return "", "", nil
 		}
 		text = clipReply(text)
-		dup, err := alreadyPostedInTurnTx(ctx, tx, t.ID, text)
-		if err != nil || dup {
+		nothing := isQuiet(text)
+		if !nothing {
+			if nothing, err = alreadyPostedInTurnTx(ctx, tx, t.ID, text); err != nil {
+				return "", "", err
+			}
+		}
+		if nothing {
+			if !whole {
+				err = holdBackTx(ctx, tx, t)
+			}
 			return "", "", err
 		}
 	} else {
@@ -2018,6 +2025,11 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whol
 		}
 		switch {
 		case quiet && t.Kind == KindComms && t.Outcome == "replied": // it has said it in its topic
+			if !whole {
+				if err := holdBackTx(ctx, tx, t); err != nil {
+					return "", "", err
+				}
+			}
 			_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
 			return "replied", "", err
 		case quiet:
@@ -2027,6 +2039,15 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whol
 		}
 		text = clipReply(text)
 		if t.Kind == KindComms {
+			if !whole {
+				if said, err := saidAlreadyTx(ctx, tx, t, text); err != nil {
+					return "", "", err
+				} else if said {
+					if err := holdBackTx(ctx, tx, t); err != nil {
+						return "", "", err
+					}
+				}
+			}
 			return "replied", "", finalAnswerInTopicTx(ctx, tx, account, t, text, now)
 		}
 	}

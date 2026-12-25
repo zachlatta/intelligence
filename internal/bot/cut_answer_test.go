@@ -185,6 +185,10 @@ func TestTheBeginningOfAQuietWordOrAnErrorIsNotPosted(t *testing.T) {
 			f.confirm(false)
 			f.entry("agent-1", 1, f.clock.Now(), asked("first"))
 			f.cuts(tc.first)
+			if tc.first == "HEARTBEAT" { // no wait makes this an answer
+				f.after(lateGrace)
+				f.after(time.Minute)
+			}
 			if got := f.replies(); got != "" {
 				t.Fatalf("posted %q", got)
 			}
@@ -210,12 +214,26 @@ func TestTheBeginningOfAQuietWordOrAnErrorIsNotPosted(t *testing.T) {
 func TestBeginsUnposted(t *testing.T) {
 	t.Parallel()
 	for text, want := range map[string]bool{
-		"": false, "N": true, "NO_REP": true, "NO_REPLY": false, "No": false, "HEART": true, "HEARTBEAT_OK": false, "NO_REPLY to that": false,
-		"API Err": true, "API Error: 50": true, "⚠": true, "⚠ UNAVAIL": true, "You": false, "You've hit": true, "Your week is free": false,
+		"": false, "N": true, "NO_REP": true, "NO_REPLY": false, "No": true, "Now": false, "HEART": true, "HEARTBEAT_OK": false, "NO_REPLY to that": false,
+		"API Err": true, "API Error: 50": true, "⚠": true, "⚠ UNAVAIL": true, "You": true, "API": true, "OAuth token has": true, "Not logged in ·": true, "[Sys": true, "⚠ NOT_FOUND (code 5": true,
+		"Half an answer.\n⚠ UNAV": true, "Half an answer.\nNot": false, "APIs are up.": false, "You've hit": true, "Your week is free": false,
 		"API Error: 500 means that the server failed, not you.": false, "Two meetings.": false,
 	} {
 		if got := beginsUnposted(text); got != want {
 			t.Errorf("beginsUnposted(%q) = %v, want %v", text, got, want)
+		}
+	}
+	const never = -1
+	for text, want := range map[string]time.Duration{
+		"NO": lateGrace, "You": lateGrace, "Not": lateGrace, "API": cutWindow, "Not logged in": cutWindow, "You've hit your": cutWindow,
+		"NO_": never, "HEART": never, "HEARTBEAT": never, "API Error: 5": never, "⚠": never, "[Sys": never, "unexpected status 5": never, "Half an answer.\n⚠ UNAV": never,
+	} {
+		got, ok := aloneAfter(text)
+		if !ok {
+			got = never
+		}
+		if got != want {
+			t.Errorf("aloneAfter(%q) = %v, want %v", text, got, want)
 		}
 	}
 }
@@ -308,6 +326,18 @@ type cutBetweenBots struct {
 
 func newCutBetweenBots(t *testing.T) *cutBetweenBots {
 	t.Helper()
+	f := newAskedBetweenBots(t)
+	f.saysCut("agent-scout", half)
+	f.ended("without the rest", half)
+	if n := f.returned("body = $2", half); n != 1 {
+		t.Fatalf("the cut answer went back %d times", n)
+	}
+	return f
+}
+
+// newAskedBetweenBots has chief ask scout, whose turn has not started.
+func newAskedBetweenBots(t *testing.T) *cutBetweenBots {
+	t.Helper()
 	f := &cutBetweenBots{endFixture: &endFixture{engineFixture: newEngineFixture(t)}}
 	f.chief = f.onBot("chief", "Chief")
 	f.onBot("scout", "Scout")
@@ -322,11 +352,6 @@ func newCutBetweenBots(t *testing.T) *cutBetweenBots {
 	f.says(f.asked.TurnID, "Asked.")
 	f.pass()
 	f.turnID = sent.TurnID
-	f.saysCut("agent-scout", half)
-	f.ended("without the rest", half)
-	if n := f.returned("body = $2", half); n != 1 {
-		t.Fatalf("the cut answer went back %d times", n)
-	}
 	return f
 }
 
@@ -597,5 +622,286 @@ func TestAnErroredAgentsWordsAreReadWhole(t *testing.T) {
 	f.failed("with all of it", "529")
 	if n := f.count(`SELECT count(*) FROM commands WHERE kind = $1`, hostclient.BotTurnStartKind); n < 1 {
 		t.Error("no start")
+	}
+}
+
+// growsAt has the entry at seq read text, with its host's word that this is all, and has the engine look for a minute.
+func (f *endFixture) growsAt(seq int, text string) {
+	f.t.Helper()
+	f.clock.Add(4 * time.Second)
+	f.exec(`UPDATE transcript_entries SET item = $1, received_at = $2 WHERE agent_id = 'agent-1' AND seq_start = $3`, said(text), f.clock.Now(), seq)
+	f.synced("agent-1")
+	f.after(0)
+	f.after(time.Second)
+	f.after(time.Minute)
+}
+
+// endsAt has the turn end without its host's word, text at seq the last of its transcript.
+func (f *endFixture) endsAt(seq int, text string) {
+	f.t.Helper()
+	f.entry("agent-1", seq, f.clock.Now(), said(text))
+	f.clock.Add(100 * time.Millisecond)
+	f.report("agent-1", "idle", f.ago(0))
+	f.after(0)
+	f.after(lateGrace)
+	if turn, _ := f.turn(f.turnID); turn.Status != TurnSucceeded {
+		f.t.Fatalf("the turn is %s (%s), want it succeeded", turn.Status, turn.Error)
+	}
+}
+
+// An answer is put right only from the text it was read from, whatever else of the turn begins as it does.
+func TestAnAnswerIsPutRightOnlyFromItsOwnText(t *testing.T) {
+	t.Parallel()
+	const early = "Done with the calendar, now I read the mail."
+	t.Run("a whole answer that an earlier text begins with", func(t *testing.T) {
+		t.Parallel()
+		f := newEndFixture(t)
+		f.works()
+		f.entry("agent-1", 2, f.clock.Now(), said(early))
+		f.clock.Add(5 * time.Second)
+		f.entry("agent-1", 3, f.clock.Now(), said("Done"))
+		f.clock.Add(100 * time.Millisecond)
+		f.report("agent-1", "idle", f.ago(0))
+		f.synced("agent-1")
+		f.after(0)
+		f.after(time.Second)
+		f.after(time.Second)
+		f.ended("a pass later", "Done")
+		f.exec(`UPDATE transcript_entries SET received_at = $1`, f.clock.Now()) // its host sends the transcript again
+		f.after(time.Minute)
+		f.ended("sent again", "Done")
+	})
+	t.Run("a cut answer that an earlier text begins with", func(t *testing.T) {
+		t.Parallel()
+		f := newEndFixture(t)
+		f.works()
+		f.entry("agent-1", 2, f.clock.Now(), said("The calendar is open, I read it now."))
+		f.clock.Add(5 * time.Second)
+		f.endsAt(3, "The")
+		f.ended("cut off", "The")
+		f.growsAt(3, "The week has two meetings.")
+		f.ended("grown", "The week has two meetings.")
+	})
+	t.Run("a cut answer, and another text after it", func(t *testing.T) {
+		t.Parallel()
+		f := newEndFixture(t)
+		f.works()
+		f.endsAt(2, half)
+		f.clock.Add(time.Second)
+		f.entry("agent-1", 3, f.clock.Now(), said(half+" is not all I found."))
+		f.growsAt(2, whole)
+		f.ended("grown", whole)
+	})
+	t.Run("a whole answer, and a longer text after it", func(t *testing.T) {
+		t.Parallel()
+		f := newEndFixture(t)
+		f.works()
+		f.endsAt(2, "Done")
+		f.clock.Add(time.Second)
+		f.entry("agent-1", 3, f.clock.Now(), said(early))
+		f.synced("agent-1")
+		f.after(time.Minute)
+		f.ended("later", "Done")
+	})
+	for name, tc := range map[string]struct{ early, posted, all string }{
+		"a whole answer in a topic": {early, "Done", "Done"},
+		"a cut answer in a topic":   {"The feed is open, I read it now.", "The", "The parser stopped."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := &cutInTopic{engineFixture: commsFixture(t)}
+			p := f.asks("Feed is late", "@alpha-bot why is the feed late?")
+			f.topicID, f.turnID = p.Topic.ID, p.Wakes[0].TurnID
+			f.pass()
+			f.run(f.turnID, "agent-a")
+			f.entry("agent-a", 1, f.clock.Now(), said(tc.early))
+			f.clock.Add(5 * time.Second)
+			f.entry("agent-a", 2, f.clock.Now(), said(tc.posted))
+			now := f.clock.Now()
+			f.report("agent-a", "idle", &now)
+			f.pass()
+			f.clock.Add(lateGrace)
+			f.pass()
+			if got := f.says(); len(got) != 1 || got[0] != tc.posted {
+				t.Fatalf("the bot's messages = %q", got)
+			}
+			if tc.all != tc.posted {
+				f.clock.Add(4 * time.Second)
+				f.exec(`UPDATE transcript_entries SET item = $1, received_at = $2 WHERE agent_id = 'agent-a' AND seq_start = 2`, said(tc.all), f.clock.Now())
+			}
+			f.synced("agent-a")
+			for range 3 {
+				f.pass()
+				f.clock.Add(time.Second)
+			}
+			f.want(tc.all, 1, 0)
+		})
+	}
+}
+
+// After a reply of the bot's own, a first piece that would post nothing is no word on the whole of the answer.
+func TestAnAnswerAfterAReplyIsNotLostForItsFirstPiece(t *testing.T) {
+	t.Parallel()
+	const all = "The week has two meetings."
+	for name, tc := range map[string]struct{ reply, first, all, want string }{
+		"the piece is in the reply":           {"I look into The week now.", "The", all, "I look into The week now. // " + all},
+		"NO_REPLY and more":                   {"I look into it.", "NO_REPLY", "NO_REPLYING is the flag to change.", "I look into it. // NO_REPLYING is the flag to change."},
+		"NO_ and more":                        {"I look into it.", "NO_", "NO_ENTRY signs are up.", "I look into it. // NO_ENTRY signs are up."},
+		"NO_REPLY, which is all":              {"I look into it.", "NO_REPLY", "NO_REPLY", "I look into it."},
+		"the whole of it is in the reply too": {"I look into The week now.", "The", "The week", "I look into The week now."},
+	} {
+		for host, word := range map[string]bool{"": true, ", an older host": false} {
+			t.Run(name+host, func(t *testing.T) {
+				t.Parallel()
+				f := newEndFixture(t)
+				f.works()
+				if _, err := f.s.Reply(f.ctx, f.ann, "host-1", f.turnID, tc.reply); err != nil {
+					t.Fatal(err)
+				}
+				f.addBotReplyToolCall("agent-1", 2, `intelligence bot reply --text "x"`)
+				f.clock.Add(time.Second)
+				f.endsAt(3, tc.first)
+				if got := f.replies(); got != tc.reply {
+					t.Fatalf("posted %q before the rest came", got)
+				}
+				f.after(time.Minute)
+				if word {
+					f.growsAt(3, tc.all)
+				} else {
+					f.exec(`UPDATE transcript_entries SET item = $1, received_at = $2 WHERE agent_id = 'agent-1' AND seq_start = 3`, said(tc.all), f.clock.Now())
+					f.after(0)
+					f.after(lateGrace)
+					f.after(cutWindow)
+				}
+				f.ended("whole", tc.want)
+				if turn, _ := f.turn(f.turnID); strings.Contains(turn.Summary, cutOff) {
+					t.Errorf("summary = %q", turn.Summary)
+				}
+				if n := f.told(); n != 1 {
+					t.Errorf("%d notices", n)
+				}
+			})
+		}
+	}
+}
+
+// The same in a topic, where the bot has posted before it ends.
+func TestATopicsAnswerAfterAPostIsNotLostForItsFirstPiece(t *testing.T) {
+	t.Parallel()
+	for first, all := range map[string]string{"NO_REPLY": "NO_REPLYING is the flag to change.", "I look into it": "I look into it no more: the parser stopped."} {
+		t.Run(first, func(t *testing.T) {
+			t.Parallel()
+			f := &cutInTopic{engineFixture: commsFixture(t)}
+			p := f.asks("Feed is late", "@alpha-bot why is the feed late?")
+			f.topicID, f.turnID = p.Topic.ID, p.Wakes[0].TurnID
+			f.pass()
+			f.run(f.turnID, "agent-a")
+			if _, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", f.turnID, CommsPost{Topic: f.topicID, Text: "I look into it"}); err != nil {
+				t.Fatal(err)
+			}
+			f.clock.Add(time.Second)
+			f.entry("agent-a", 1, f.clock.Now(), said(first))
+			now := f.clock.Now()
+			f.report("agent-a", "idle", &now)
+			f.pass()
+			f.clock.Add(lateGrace)
+			f.pass()
+			f.comes(all)
+			for range 3 {
+				f.pass()
+				f.clock.Add(time.Second)
+			}
+			if own := f.says(); len(own) != 2 || own[1] != all {
+				t.Errorf("the bot's messages = %q, want %q after its own", own, all)
+			}
+		})
+	}
+}
+
+// The bot that asked has got only the reply; what comes after it reaches that bot too, once.
+func TestTheBotThatAskedGetsAnAnswerHeldBackAfterAReply(t *testing.T) {
+	t.Parallel()
+	const all = "The week has two meetings."
+	f := newAskedBetweenBots(t)
+	f.run(f.turnID, "agent-scout")
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", f.turnID, "I look into The week now."); err != nil {
+		t.Fatal(err)
+	}
+	f.addBotReplyToolCall("agent-scout", 1, `intelligence bot reply --text "x"`)
+	f.clock.Add(time.Second)
+	f.entry("agent-scout", 2, f.clock.Now(), said("The"))
+	f.report("agent-scout", "idle", f.ago(0))
+	f.after(0)
+	f.after(lateGrace)
+	if n := f.returned("true"); n != 1 {
+		t.Fatalf("the bot that asked got %d messages, want the reply", n)
+	}
+	f.clock.Add(4 * time.Second)
+	f.exec(`UPDATE transcript_entries SET item = $1, received_at = $2 WHERE agent_id = 'agent-scout' AND seq_start = 2`, said(all), f.clock.Now())
+	f.synced("agent-scout")
+	f.after(0)
+	f.after(time.Minute)
+	if n := f.returned("body LIKE '%' || $2 AND no_answer AND bot_id = $3", all, f.chief.ID); n != 1 {
+		t.Errorf("the bot that asked got the answer %d times", n)
+	}
+	if n := f.returned("true"); n != 2 {
+		t.Errorf("the bot that asked got %d messages, want 2", n)
+	}
+}
+
+// How every provider's error, and the word for keeping quiet, may begin is not posted at once, nor "API" or "HEARTBEAT" after a wait;
+// a real answer that begins so is.
+func TestAFirstWordOfAnErrorIsHeldBack(t *testing.T) {
+	t.Parallel()
+	const apiError = `API Error: 529 {"type":"error"}`
+	for name, tc := range map[string]struct {
+		first, all, waited, want, status string
+	}{
+		"API and an error":             {"API", apiError, "", "", TurnFailed},
+		"API and an answer":            {"API", "API keys are rotated.", "", "API keys are rotated.", TurnSucceeded},
+		"API, which is all":            {"API", "API", "", "API", TurnSucceeded},
+		"HEARTBEAT and an answer":      {"HEARTBEAT", "HEARTBEATS are steady.", "", "HEARTBEATS are steady.", TurnSucceeded},
+		"half an error":                {"Not logged", "Not logged in · Please run /login", "", "", TurnFailed},
+		"most of an error":             {"Not logged in · Pl", "Not logged in · Please run /login", "", "", TurnFailed},
+		"Your, which waits as NO does": {"Your", "Your week is free.", "Your", "Your week is free.", TurnSucceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEndFixture(t)
+			f.works()
+			f.provider("claude")
+			f.endsAt(2, tc.first)
+			if got := f.replies(); got != "" {
+				t.Fatalf("posted %q at once", got)
+			}
+			f.after(lateGrace)
+			f.after(time.Minute)
+			if got := f.replies(); got != tc.waited {
+				t.Fatalf("posted %q after the second wait, want %q", got, tc.waited)
+			}
+			f.growsAt(2, tc.all)
+			if got := f.replies(); got != tc.want {
+				t.Errorf("posted %q, want %q", got, tc.want)
+			}
+			if turn, _ := f.turn(f.turnID); turn.Status != tc.status {
+				t.Errorf("the turn is %s (%s), want %s", turn.Status, turn.Error, tc.status)
+			}
+		})
+	}
+	for first, want := range map[string]string{"API": "API", "Not logged in": "Not logged in", "HEARTBEAT": "", "API Error: 5": ""} {
+		t.Run(first+" and an older host that sends no more", func(t *testing.T) {
+			t.Parallel()
+			f := newEndFixture(t)
+			f.works()
+			f.endsAt(2, first)
+			f.after(cutWindow - time.Second)
+			if got := f.replies(); got != "" {
+				t.Fatalf("posted %q while the rest may come", got)
+			}
+			f.after(2 * time.Second)
+			if got := f.replies(); got != want {
+				t.Errorf("posted %q, want %q", got, want)
+			}
+		})
 	}
 }

@@ -7449,10 +7449,14 @@ turn settling asks for the next as soon as it is due:
   failed (`its agent is gone`). Each time it is back the count starts again, as it does when the server
   restarts (it is kept in memory).
 - **An answer that was cut off is put right** (`internal/bot/cut_answer.go`). When the 30 seconds were not enough, what
-  is here is posted, unless it may be the beginning of `NO_REPLY`, `HEARTBEAT_OK` or a provider's error: then nothing is, and
-  the turn's `summary` says that the end of its answer had not come. When the rest comes within 10 minutes, a posted
+  is here is posted, unless it may be the beginning of `NO_REPLY`, `HEARTBEAT_OK` or a provider's error, or comes after a
+  reply and would post nothing (a quiet word, or words that are in the reply): then nothing is, and
+  the turn's `summary` says that the end of its answer had not come. If no more comes and its host still has not said that this is all,
+  what was held back is posted later when it can be an answer in itself: one word such as `NO`, `You` or `Your` 30 seconds after the turn ended,
+  and `API` or several words of an error (`Not logged in`) 10 minutes after. If such a word then turns out to begin an error or a quiet word, it
+  stays as it was posted. What is no answer (`NO_`, `HEARTBEAT`, `API Error: 5`) is never posted. When the rest comes within 10 minutes, a posted
   text that is the beginning of it becomes the whole text, once, in place (its `client_message_id` is then
-  `whole-` and its id), with the cards of the whole turn, and an open chat shows it. A post in the main chat made from it changes too. The owner
+  `whole-` and its id), only ever from the text it was read from, not from another of the turn that begins alike, with the cards of the whole turn, and an open chat shows it. A post in the main chat made from it changes too. The owner
   gets no second notice. A bot that got the cut answer gets the whole one as a new message, once, which says that it replaces the
   last; in a topic, so do the bots it mentions. An answer held back, or taken for a quiet one, is then posted, kept quiet or fails the turn, as it would
   have been. What a bot sent with `intelligence bot reply`, what the owner wrote and a text that is not the beginning of the whole one are never changed.

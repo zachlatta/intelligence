@@ -21,13 +21,13 @@ const (
 	wholeMark = "whole-"         // client_message_id of a message that was put right, which is once
 )
 
-// cutOff ends the summary of a turn that posted nothing because its last words, as far as they had come, may
-// have been the beginning of a word for keeping quiet, or of a provider's error. mendCut takes it away.
+// cutOff ends the summary of a turn whose last words, as far as they had come, were not posted: they may have been the
+// beginning of a word for keeping quiet or of a provider's error, or, after a reply, were in it already. mendCut takes it away.
 const cutOff = "The end of its answer had not come when the turn ended."
 
 // errorBeginnings are how the provider errors that DetectProviderError knows begin.
 var errorBeginnings = func() []string {
-	list := []string{systemErrorPrefix, "API Error: ", "Failed to authenticate", "Invalid API key", "Not logged in", "OAuth token revoked",
+	list := []string{systemErrorPrefix, "API Error: ", "Failed to authenticate", "Invalid API key", "Not logged in", "OAuth token revoked", "OAuth token has expired",
 		"Credit balance is too low", "Prompt is too long", "You've hit your limit", "You've hit your usage limit",
 		"stream error: unexpected status ", "unexpected status ", "stream disconnected before completion:",
 		"You exceeded your current quota", "Your access token could not be refreshed",
@@ -39,8 +39,9 @@ var errorBeginnings = func() []string {
 	return list
 }()
 
-// beginsUnposted reports whether text, which may be cut off, can be the beginning of what is never posted:
-// a quiet word (any part of one), or an error (enough of it to tell it from "You" or "Your").
+// beginsUnposted reports whether text, which may be cut off, can be the beginning of what is never posted: a
+// quiet word or a provider's error, any part of one. Its last line can also be the beginning of the warning that ends
+// an answer which failed on the way.
 func beginsUnposted(text string) bool {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -51,18 +52,35 @@ func beginsUnposted(text string) bool {
 			return true
 		}
 	}
-	for _, e := range errorBeginnings {
-		if strings.HasPrefix(e, text) && (len(text) >= len("You'v") || strings.HasPrefix(text, "⚠")) {
-			return true
-		}
+	if beginsError(text) {
+		return true
 	}
-	// "API Error: 50": DetectProviderError knows it only by what follows
-	for _, e := range []string{"API Error: ", "unexpected status "} {
-		if strings.HasPrefix(text, e) && len(text) <= len(e)+len("Service Unavailable") && !strings.Contains(text, "\n") {
-			return true
-		}
+	last := strings.TrimSpace(text[strings.LastIndex(text, "\n")+1:])
+	return last != text && strings.HasPrefix(last, "⚠") && beginsError(last)
+}
+
+func beginsError(text string) bool {
+	return slices.ContainsFunc(errorBeginnings, func(e string) bool {
+		// "API Error: 50", "Not logged in ·": DetectProviderError knows it only by what follows
+		return strings.HasPrefix(e, text) || strings.HasPrefix(text, e) && len(text) <= len(e)+len("Service Unavailable") && !strings.Contains(text, "\n")
+	})
+}
+
+// aloneAfter is how long after its turn finished a text that beginsUnposted is taken for all of an answer, when its host
+// never says so and no more comes; ok is false when it never is. A word that is an answer in itself ("NO", "Your") has the
+// wait of any other; "API", or several words of an error ("Not logged in"), may be one, and has as long as the rest can take.
+func aloneAfter(text string) (wait time.Duration, ok bool) {
+	text = strings.TrimSpace(text)
+	switch {
+	case text == "N" || text == "NO":
+		return lateGrace, true
+	case strings.HasPrefix(HeartbeatOK, text), strings.HasPrefix(NoReply, text), strings.HasPrefix(text, "API "), strings.ContainsAny(text, "⚠["),
+		strings.HasPrefix(text, "unexpected s"), strings.HasPrefix(text, "stream "):
+		return 0, false
+	case strings.Contains(text, " ") || strings.HasPrefix("API", text):
+		return cutWindow, true
 	}
-	return false
+	return lateGrace, true
 }
 
 // finalPost are the messages m that the engine itself posted as the final answer of turn t: in the same
@@ -157,22 +175,17 @@ func (e *Engine) mendTurnTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if err != nil {
 		return false, nil, err
 	}
-	var grown []saidEntry
-	for _, x := range texts {
-		if s := strings.TrimSpace(x.Text); len(s) > len(post.Body) && strings.HasPrefix(s, post.Body) && x.Received != nil && !x.Received.After(post.At.Add(cutWindow)) {
-			grown = append(grown, x)
-		}
-	}
-	if len(grown) != 1 { // of two that begin alike, nothing says which was posted
+	from, ok := postedFrom(texts, post.Body, post.At)
+	if !ok {
 		return false, nil, nil
 	}
-	if ok, err := e.allHereTx(ctx, tx, t, grown[0], now); err != nil || !ok {
+	if ok, err := e.allHereTx(ctx, tx, t, from, now); err != nil || !ok {
 		return false, nil, err
 	}
-	if isQuiet(grown[0].Text) {
+	if isQuiet(from.Text) {
 		return false, nil, nil
 	}
-	if _, bad := DetectProviderError(t.Provider, grown[0].Text); bad {
+	if _, bad := DetectProviderError(t.Provider, from.Text); bad {
 		return false, nil, nil
 	}
 	said, err := turnTranscriptTx(ctx, tx, t)
@@ -186,7 +199,7 @@ func (e *Engine) mendTurnTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if ok, err := stillCutTx(ctx, tx, post.Topic, post.ID, post.Body); err != nil || !ok {
 		return false, nil, err
 	}
-	whole := clipReply(grown[0].Text)
+	whole := clipReply(from.Text)
 	if post.Topic {
 		kick, err = mendTopicPostTx(ctx, tx, account, t, post.ID, post.Body, whole, now)
 	} else {
@@ -197,11 +210,44 @@ func (e *Engine) mendTurnTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if err != nil {
 		return false, nil, err
 	}
-	sent, err := mendPassedOnTx(ctx, tx, b, t, post.Body, whole, now)
+	sent, err := mendPassedOnTx(ctx, tx, b, t, post.Body, whole, "This replaces my last message to you, which was cut off when it was sent. The whole of it:", now)
 	if err != nil {
 		return false, nil, err
 	}
 	return kick || sent, nil, publish(ctx, tx, account, b.ID)
+}
+
+// postedFrom is the text, of a turn's in their order, that body was read from when it was posted at at, if it has grown
+// since; ok is false when that one was whole, or nothing tells which it is. An answer is read from the last text
+// there is. Of those that have not changed since, only the last can be it, and then it is whole; else it is the
+// first of those that have. What else of the turn begins as body does counts for nothing.
+func postedFrom(texts []saidEntry, body string, at time.Time) (from saidEntry, ok bool) {
+	begins := func(x saidEntry) bool { return strings.HasPrefix(strings.TrimSpace(x.Text), body) }
+	same := -1 // the last that has not changed since
+	for i, x := range texts {
+		if x.Received == nil || !x.Received.After(at) {
+			same = i
+		}
+	}
+	if slices.ContainsFunc(texts[max(same, 0):], func(x saidEntry) bool { return clipReply(x.Text) == body }) {
+		return from, false
+	}
+	rest := texts[same+1:]
+	if same < 0 { // the turn's only text then, or its host has sent all of the transcript again, at one time
+		rest = slices.DeleteFunc(slices.Clone(rest), func(x saidEntry) bool { return !begins(x) })
+		if len(rest) > 1 && rest[1].Received.Equal(*rest[0].Received) {
+			return from, false
+		}
+	}
+	switch {
+	case len(rest) > 0 && begins(rest[0]):
+		from = rest[0]
+	case same >= 0 && begins(texts[same]) && texts[same].Received != nil && at.Sub(*texts[same].Received) <= time.Minute:
+		from = texts[same] // the rest came while the answer was being posted
+	default:
+		return from, false
+	}
+	return from, !from.Received.After(at.Add(cutWindow))
 }
 
 // allHereTx reports whether text x of t is known to be all there: t's host read its agent's timeline to the end
@@ -286,8 +332,8 @@ func mendTopicPostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, id i
 
 // mendPassedOnTx sees to where turn t's cut answer went on to when it settled: a post to the owner made from it
 // (reportTx) now reads whole, in place and with no second notice, and each bot that got it (returnAnswersTx,
-// reportTx) gets the whole of it as a new message. It is told from other posts and messages of the turn by its words.
-func mendPassedOnTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, cut, whole string, now time.Time) (sent bool, err error) {
+// reportTx) gets the whole of it as a new message, which begins with lead. It is told from other posts and messages of the turn by its words.
+func mendPassedOnTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, cut, whole, lead string, now time.Time) (sent bool, err error) {
 	cut, whole = clipText(cut, maxReportRunes), clipText(whole, maxReportRunes)
 	if cut == whole {
 		return false, nil // it went on shortened, and that much of it was there
@@ -325,7 +371,7 @@ func mendPassedOnTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, cut, whole st
 		return false, err
 	}
 	for _, x := range list {
-		ok, err := toBotTx(ctx, tx, b, t.ID, x.Bot, x.Thread, "This replaces my last message to you, which was cut off when it was sent. The whole of it:\n\n"+whole,
+		ok, err := toBotTx(ctx, tx, b, t.ID, x.Bot, x.Thread, lead+"\n\n"+whole,
 			Message{askedID: x.Asked, reports: x.Reports}, now)
 		if err != nil {
 			return false, err
@@ -358,15 +404,31 @@ func (e *Engine) postHeldBackTx(ctx context.Context, tx pgx.Tx, account int64, t
 	if !held && (isQuiet(last.Text) || !beganQuiet(last.Text) || !last.Received.After(*t.FinishedAt)) {
 		return false, nil, nil
 	}
-	if !sure && beginsUnposted(last.Text) {
-		// With no word from the host, "NO" may still be all of an answer, but "NO_" is none.
-		if !strings.HasPrefix(NoReply, strings.TrimSpace(last.Text)) && !strings.HasPrefix(HeartbeatOK, strings.TrimSpace(last.Text)) || strings.Contains(last.Text, "_") {
+	replied := t.Replied || t.Held || t.Kind == KindComms && t.Outcome == "replied"
+	if !sure {
+		wait, ok := time.Duration(0), true
+		if beginsUnposted(last.Text) {
+			wait, ok = aloneAfter(last.Text)
+		} else if replied {
+			// what is quiet, or said already, posts nothing for now: nothing is lost by waiting for more
+			nothing, err := saidAlreadyTx(ctx, tx, t, last.Text)
+			if err != nil {
+				return false, nil, err
+			}
+			if nothing || isQuiet(last.Text) {
+				wait = cutWindow
+			}
+		}
+		if left := t.FinishedAt.Add(wait).Sub(now); !ok || left > 0 {
+			if ok {
+				e.wakeIn(left)
+			}
 			return false, nil, nil
 		}
-		if left := t.FinishedAt.Add(lateGrace).Sub(now); left > 0 {
-			e.wakeIn(min(left, idlePoll))
-			return false, nil, nil
-		}
+	}
+	before, _, err := turnSaidTx(ctx, tx, t)
+	if err != nil {
+		return false, nil, err
 	}
 	t.Summary = strings.TrimSpace(summary)
 	if t.Outcome == "no_change" {
@@ -374,6 +436,9 @@ func (e *Engine) postHeldBackTx(ctx context.Context, tx pgx.Tx, account int64, t
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET summary = $2, outcome = $3 WHERE id = $1`, t.ID, t.Summary, t.Outcome); err != nil {
 		return false, nil, err
+	}
+	if t.Kind == KindComms {
+		t.Replied = false // what it posted in its topic is no final answer (finalAnswerInTopicTx)
 	}
 	outcome, why, err := takeFinalAnswer(ctx, tx, account, t, true, now)
 	if err != nil {
@@ -386,13 +451,22 @@ func (e *Engine) postHeldBackTx(ctx context.Context, tx pgx.Tx, account int64, t
 	if outcome == "" {
 		return false, nil, publish(ctx, tx, account, t.BotID)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, outcome); err != nil {
+	// settled anew: what is posted now can be put right too, if it was not the whole of it (finalPost)
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2, settled_at = $3 WHERE id = $1`, t.ID, outcome, now); err != nil {
 		return false, nil, err
 	}
 	t.Outcome, t.Replied = outcome, outcome == "replied"
 	b, err := loadBotAny(ctx, tx, account, t.BotID)
 	if err != nil {
 		return false, nil, err
+	}
+	if replied { // that went where it had to go when the turn settled, and the owner was told: this goes after it
+		after, _, err := turnSaidTx(ctx, tx, t)
+		if err != nil || after == before {
+			return false, nil, err
+		}
+		sent, err := mendPassedOnTx(ctx, tx, b, t, before, after, "I had more to say after my last message to you:", now)
+		return sent, nil, errors.Join(err, publish(ctx, tx, account, t.BotID))
 	}
 	returned, err := returnAnswersTx(ctx, tx, b, t, now)
 	if err != nil {
@@ -408,6 +482,24 @@ func (e *Engine) postHeldBackTx(ctx context.Context, tx pgx.Tx, account int64, t
 		}
 	}
 	return returned || passed, addPending(nil, p), publish(ctx, tx, account, t.BotID)
+}
+
+// holdBackTx marks turn t's last words as not posted because they may go on (cutOff), once; not when the engine has
+// posted its final answer, which is what they are then.
+func holdBackTx(ctx context.Context, tx pgx.Tx, t Turn) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_turns t SET summary = concat_ws(E'\n', nullif(t.summary, ''), $2::text)
+		WHERE t.id = $1 AND right(t.summary, length($2::text)) <> $2::text AND NOT EXISTS (SELECT 1 FROM `+finalPost+` m)`, t.ID, cutOff)
+	return err
+}
+
+// saidAlreadyTx reports whether text, which turn t ends with, posts nothing as t has said it: in a reply, or as the last
+// it posted in its topic.
+func saidAlreadyTx(ctx context.Context, tx pgx.Tx, t Turn, text string) (bool, error) {
+	if t.Kind != KindComms {
+		return alreadyPostedInTurnTx(ctx, tx, t.ID, clipReply(text))
+	}
+	last, err := lastInTopicTx(ctx, tx, t)
+	return last == strings.TrimSpace(text), err
 }
 
 // beganQuiet reports whether some beginning of text, up to a quiet word in it, is a quiet answer.

@@ -269,9 +269,8 @@ func clipTopicText(text string) string {
 // turn posted there last. What it posted before is no final answer: only this marks the turn as replied, which
 // is once (needsFinalCheck).
 func finalAnswerInTopicTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, text string, now time.Time) error {
-	var last string
-	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM comms_messages WHERE turn_id = $1::uuid AND topic_id = $2::uuid AND sender_type = 'bot' ORDER BY id DESC LIMIT 1), '')`,
-		t.ID, t.TopicID).Scan(&last); err != nil {
+	last, err := lastInTopicTx(ctx, tx, t)
+	if err != nil {
 		return err
 	}
 	if last != strings.TrimSpace(text) {
@@ -279,8 +278,15 @@ func finalAnswerInTopicTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 			return err
 		}
 	}
-	_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
 	return err
+}
+
+// lastInTopicTx is what turn t posted last in its topic, or "".
+func lastInTopicTx(ctx context.Context, tx pgx.Tx, t Turn) (last string, err error) {
+	err = tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM comms_messages WHERE turn_id = $1::uuid AND topic_id = $2::uuid AND sender_type = 'bot' ORDER BY id DESC LIMIT 1), '')`,
+		t.ID, t.TopicID).Scan(&last)
+	return last, err
 }
 
 // topicTurnFailedTx tells the topic that its turn t came to nothing. No phone is told, as nothing in
