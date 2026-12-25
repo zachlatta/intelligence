@@ -688,12 +688,14 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 	return id, err
 }
 
-// locked reads the account's schedule id for update in tx.
+// locked reads the account's schedule id for update in tx. It and fire lock the row FOR NO KEY
+// UPDATE: they start a run, which waits for its host's queue, and whoever holds that queue may need
+// the schedule FOR KEY SHARE (workflow's lockQueue).
 func locked(ctx context.Context, tx pgx.Tx, account int64, id string) (Schedule, error) {
 	if !validID(id) {
 		return Schedule{}, ErrNotFound
 	}
-	return scanSchedule(tx.QueryRow(ctx, "SELECT "+scheduleColumns+" FROM workflow_schedules WHERE id = $1 AND account_id = $2 FOR UPDATE", id, account))
+	return scanSchedule(tx.QueryRow(ctx, "SELECT "+scheduleColumns+" FROM workflow_schedules WHERE id = $1 AND account_id = $2 FOR NO KEY UPDATE", id, account))
 }
 
 func save(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
@@ -1211,7 +1213,7 @@ func (s *Service) fire(ctx context.Context, id string, now time.Time) error {
 	txCtx, flush := s.Engine.CollectPushes(ctx)
 	err := pgx.BeginFunc(txCtx, s.DB, func(tx pgx.Tx) error {
 		sc, err := scanSchedule(tx.QueryRow(txCtx, "SELECT "+scheduleColumns+` FROM workflow_schedules
-			WHERE id = $1 AND status = 'active' AND next_fire_at <= $2 FOR UPDATE SKIP LOCKED`, id, now))
+			WHERE id = $1 AND status = 'active' AND next_fire_at <= $2 FOR NO KEY UPDATE SKIP LOCKED`, id, now))
 		if errors.Is(err, ErrNotFound) {
 			return nil // another instance has it, or it changed
 		}

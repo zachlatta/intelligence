@@ -623,3 +623,78 @@ func TestAScheduleMayNotUseABurstDevbox(t *testing.T) {
 		t.Fatalf("firings %+v, %d runs", fs, f.runs(id))
 	}
 }
+
+// waitForLockWaiters returns once n of the test database's backends wait on a lock.
+func (f *fixture) waitForLockWaiters(n int) {
+	f.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) < n {
+		if time.Now().After(deadline) {
+			f.t.Fatalf("fewer than %d backends wait on a lock", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A start holds its schedule's row while it waits for the host's queue lock. A queue pass that has
+// that lock and writes one of the schedule's runs twice (its memory estimate, then why it waits)
+// makes Postgres check the run's schedule again, so it must not wait for the start.
+func TestScheduledStartAndQueuePassDoNotDeadlock(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"slot", "run now"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			id := f.create(browser, Spec{Every: "1h", Overlap: OverlapAllow, Host: "host-1"})
+			exec := func(sql string, args ...any) {
+				t.Helper()
+				if _, err := f.pool.Exec(f.ctx, sql, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`UPDATE hosts SET intermittent = true, stream_id = NULL WHERE name = 'host-1'`) // away: its runs stay queued
+			f.hour()
+			run := f.firings(id)[0].run
+			exec(`UPDATE workflow_runs SET estimated_memory_bytes = 1, queue_reason = '' WHERE id = $1 AND status = 'queued'`, run)
+
+			hold, err := f.pool.Begin(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = hold.Rollback(f.ctx) }()
+			if _, err := hold.Exec(f.ctx, `SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE`, run); err != nil {
+				t.Fatal(err)
+			}
+			passed := make(chan error, 1)
+			go func() { passed <- f.svc.Engine.StartQueued(f.ctx) }()
+			f.waitForLockWaiters(1) // the pass has the queue lock and waits for the run
+			started := make(chan error, 1)
+			if how == "slot" {
+				f.clock.Set(f.clock.Now().Add(time.Hour))
+				go func() { started <- f.svc.Tick(f.ctx) }()
+			} else {
+				go func() {
+					_, err := f.svc.RunNow(f.ctx, f.account, browser, id)
+					started <- err
+				}()
+			}
+			f.waitForLockWaiters(2) // the start has the schedule and waits for the queue lock
+			if err := hold.Rollback(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := <-passed; err != nil {
+				t.Errorf("queue pass: %v", err)
+			}
+			if err := <-started; err != nil {
+				t.Errorf("start: %v", err)
+			}
+			if n := f.count(`SELECT count(*) FROM workflow_runs WHERE id = '` + run + `' AND queue_reason <> ''`); n != 1 {
+				t.Error("the pass did not write the run")
+			}
+			if n := f.runs(id); n != 2 {
+				t.Errorf("%d runs, want 2", n)
+			}
+		})
+	}
+}
