@@ -39,10 +39,10 @@ func (s *Store) TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, bo
 	return tellBotTx(ctx, tx, account, b, turnID, text, now)
 }
 
-// TellAdviceTx delivers primary-bot advice on an open request, or word that a run it launched is
-// blocked, to the asking bot's thread (the
-// turn's thread when still unarchived, else where messages of Intelligence go), without answering or resuming
-// any goal waiting on the owner and without recording an owner reply. A deleted bot is told nothing.
+// TellAdviceTx delivers text to bot botID: primary-bot advice on a request of its that is still open, or
+// word that a run it owns is blocked. It goes to turn turnID's thread when that is still unarchived, else
+// where messages of Intelligence go, without answering or resuming any goal waiting on the owner and
+// without recording an owner reply. A deleted bot is told nothing.
 func (s *Store) TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error {
 	b, err := loadBot(ctx, tx, account, botID, true)
 	if errors.Is(err, ErrNotFound) {

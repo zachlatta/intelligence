@@ -216,8 +216,8 @@ func (a *app) botSessionProposalAction(acct accounts.Account, host string) http.
 }
 
 // botSessionLaunch: POST /api/bot-turns/{id}/workflows/{workflow}/runs {"input", "repo"?,
-// "dependsOn"?, "dependencyCondition"?} with an Idempotency-Key header: starts a run with the bot's session, as
-// /api/agent-token/workflows/{id}/runs does with a token.
+// "dependsOn"?, "dependencyCondition"?} with an Idempotency-Key header: starts a run with the bot's
+// session, as /api/agent-token/workflows/{id}/runs does with a token.
 func (a *app) botSessionLaunch(acct accounts.Account, host string) http.HandlerFunc {
 	return a.actAsBot(acct, host, "workflow", a.agentTokenLaunch)
 }

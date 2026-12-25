@@ -499,8 +499,8 @@ func (e *Engine) markRunDependencyBlockedTx(ctx context.Context, tx pgx.Tx, r ru
 
 // tellBotBlockedTx tells the bot that owns r, in the thread of the turn that launched it, that r is
 // blocked and what it can do, so it need not watch the runs it lined up. A run is blocked only once,
-// and this is in the transaction that blocks it, so the bot is told once.
-// It says what becomes of the runs lined up after r too: they wait on, and tell the bot nothing.
+// and this is in the transaction that blocks it, so the bot is told once. The runs lined up after r wait
+// on and tell the bot nothing, so the text says what becomes of them too.
 func (e *Engine) tellBotBlockedTx(ctx context.Context, tx pgx.Tx, r run, reason string) error {
 	if e.BotProposals == nil {
 		return nil // a server without bots
