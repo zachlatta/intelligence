@@ -122,8 +122,8 @@ class EmergencyStopTest {
         passes(1)
     }
 
-    /** A finger on [on], through the window as Android sends it, and [draggedPx] along it. */
-    private fun Activity.touch(on: View = web, draggedPx: Float = 0f) {
+    /** A finger on [on], [x] of its width from the left, through the window as Android sends it, and [draggedPx] along it. */
+    private fun Activity.touch(on: View = web, draggedPx: Float = 0f, x: Float = 0.5f): Input {
         // A WebView is laid out by the browser engine, which Robolectric has not: it fills its frame.
         (web.parent as View).let {
             web.right = it.width
@@ -131,11 +131,11 @@ class EmergencyStopTest {
         }
         val t = SystemClock.uptimeMillis()
         val at = IntArray(2).also(on::getLocationInWindow)
-        val x = at[0] + on.width / 2f
+        val px = at[0] + on.width * x
         val y = at[1] + on.height / 2f
         assertTrue("${on.id} is on screen", on.width > 0 && on.height > 0)
         for ((action, dy) in listOf(MotionEvent.ACTION_DOWN to 0f, MotionEvent.ACTION_MOVE to draggedPx, MotionEvent.ACTION_UP to draggedPx)) {
-            val event = MotionEvent.obtain(t, SystemClock.uptimeMillis(), action, x, y - dy, 0)
+            val event = MotionEvent.obtain(t, SystemClock.uptimeMillis(), action, px, y - dy, 0)
             if (on === web && action != MotionEvent.ACTION_DOWN) {
                 // A real WebView takes the touch, so the window sends it the rest; Robolectric's never does.
                 event.offsetLocation(-at[0].toFloat(), -at[1].toFloat())
@@ -145,24 +145,39 @@ class EmergencyStopTest {
             }
             event.recycle()
         }
+        return Input(t, x, on.height / 2f / on.width)
     }
 
-    /** The page's word that a person went from one page to another. Any script in the page can send it. */
-    private fun Activity.pageTells(from: String, to: String, sourceOrigin: String = server) {
+    /** A tap or key as the page knows it: when, by the uptime, and where, if it was a tap. */
+    private class Input(val at: Long, val x: Float? = null, val y: Float? = null)
+
+    /**
+     * The page's word that a person went from one page to another by [by], which any script in the page can
+     * send. It comes now; the page sent it [onItsWayMs] ago.
+     */
+    private fun Activity.pageTells(from: String, to: String, by: Input, onItsWayMs: Long = 0, sourceOrigin: String = server) {
+        val place = if (by.x == null) "" else ""","x":${by.x},"y":${by.y}"""
+        val age = SystemClock.uptimeMillis() - onItsWayMs - by.at
+        val raw = """{"from":"$server$from","to":"$server$to"$place,"ageMs":$age.25,"sentAtMs":${System.currentTimeMillis() - onItsWayMs}}"""
         val configurator = javaClass.getDeclaredField("configurator").apply { isAccessible = true }.get(this) as WebViewConfigurator
-        configurator.receiveSelection("""{"from":"$server$from","to":"$server$to"}""", sourceOrigin, isMainFrame = true)
+        configurator.receiveSelection(raw, sourceOrigin, isMainFrame = true)
     }
+
+    /** A tap in the middle of the page right now, as a script would make it up. */
+    private val madeUp: Input get() = Input(SystemClock.uptimeMillis(), 0.5f, 0.7f)
 
     /** A person taps a link: the finger, and then the page's word of where it goes. */
-    private fun Activity.clicks(from: String, to: String) {
-        touch()
+    private fun Activity.clicks(from: String, to: String): Input {
+        val tap = touch()
         passes(80)
-        pageTells(from, to)
+        pageTells(from, to, tap)
+        return tap
     }
 
-    private fun Activity.presses(key: Int) {
+    private fun Activity.presses(key: Int): Input {
         val t = SystemClock.uptimeMillis()
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) shadowOf(web).webViewClient.shouldOverrideKeyEvent(web, KeyEvent(t, t, action, key, 0))
+        return Input(t)
     }
 
     /** Android's mark on a notice that its bubble shows it. */
@@ -554,12 +569,12 @@ class EmergencyStopTest {
     @Test
     fun aChoiceToldOfJustAfterThePageMovedStopsIt() = bothOn("/bots") { w, name ->
         emergencyFrom(alpha)
-        w.get().touch()
+        val tap = w.get().touch()
         w.get().pageGoesTo("/bots/alpha")
         assertSoundsOn("$name, moved")
-        w.get().pageTells("/bots", "/bots/alpha", sourceOrigin = "https://other.example")
+        w.get().pageTells("/bots", "/bots/alpha", tap, sourceOrigin = "https://other.example")
         assertSoundsOn("$name, another site says so")
-        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageTells("/bots", "/bots/alpha", tap)
         assertStopped("$name, chosen")
     }
 
@@ -567,14 +582,16 @@ class EmergencyStopTest {
     fun choosingItWithAKeyStopsIt() = bothOn("/bots") { w, name ->
         emergencyFrom(alpha)
         for (key in listOf(KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_VOLUME_UP)) {
-            w.get().presses(key)
+            w.get().pageTells("/bots", "/bots/alpha", w.get().presses(key))
         }
-        w.get().pageTells("/bots", "/bots/alpha")
         w.get().pageGoesTo("/bots/alpha")
         assertSoundsOn("$name, keys that choose nothing")
         w.get().pageGoesTo("/bots")
-        w.get().presses(KeyEvent.KEYCODE_ENTER)
-        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageTells("/bots", "/bots/alpha", w.get().touch().let { Input(it.at) })
+        w.get().pageGoesTo("/bots/alpha")
+        assertSoundsOn("$name, a tap is no key")
+        w.get().pageGoesTo("/bots")
+        w.get().pageTells("/bots", "/bots/alpha", w.get().presses(KeyEvent.KEYCODE_ENTER))
         w.get().pageGoesTo("/bots/alpha")
         assertStopped("$name, Enter")
     }
@@ -585,20 +602,36 @@ class EmergencyStopTest {
     fun thePagesWordWithoutATapDoesNotStopIt() {
         for (from in listOf("/bots", "/bots/beta")) bothOn(from) { w, name ->
             emergencyFrom(alpha)
-            w.get().pageTells(from, "/bots/alpha")
+            for (by in listOf(madeUp, Input(SystemClock.uptimeMillis()))) {
+                w.get().pageTells(from, "/bots/alpha", by)
+                w.get().pageGoesTo("/bots/alpha")
+                assertSoundsOn("$name from $from, told first")
+                w.get().pageTells(from, "/bots/alpha", by)
+                assertSoundsOn("$name from $from, told after")
+                w.get().pageGoesTo(from)
+            }
+        }
+    }
+
+    @Test
+    fun aWordAboutAnotherPlaceOrTimeIsNotAboutThisTap() = bothOn("/bots") { w, name ->
+        emergencyFrom(alpha)
+        val tap = w.get().touch(x = 0.2f)
+        passes(400)
+        for (by in listOf(Input(tap.at, 0.8f, tap.y), Input(tap.at, tap.x, tap.y!! + 0.3f), Input(tap.at + 400, tap.x, tap.y))) {
+            w.get().pageTells("/bots", "/bots/alpha", by)
             w.get().pageGoesTo("/bots/alpha")
-            assertSoundsOn("$name from $from, told first")
-            w.get().pageTells(from, "/bots/alpha")
-            assertSoundsOn("$name from $from, told after")
+            assertSoundsOn(name)
+            w.get().pageGoesTo("/bots")
         }
     }
 
     @Test
     fun oneTapStandsForOneWordOfThePage() = bothOn("/bots") { w, name ->
         emergencyFrom(alpha)
-        w.get().clicks("/bots", "/bots/beta")
+        val tap = w.get().clicks("/bots", "/bots/beta")
         w.get().pageGoesTo("/bots/beta")
-        w.get().pageTells("/bots/beta", "/bots/alpha")
+        w.get().pageTells("/bots/beta", "/bots/alpha", tap)
         w.get().pageGoesTo("/bots/alpha")
         assertSoundsOn("$name, a second word")
     }
@@ -606,24 +639,70 @@ class EmergencyStopTest {
     @Test
     fun aTapLongAgoDoesNotStandForThePagesWord() = bothOn("/bots") { w, name ->
         emergencyFrom(alpha)
-        w.get().touch()
+        val tap = w.get().touch()
         passes(2_100)
-        w.get().pageTells("/bots", "/bots/alpha")
+        w.get().pageTells("/bots", "/bots/alpha", tap)
         w.get().pageGoesTo("/bots/alpha")
         assertSoundsOn(name)
     }
 
-    /** The page's word waits behind other work, and the sound starts meanwhile. */
+    // Two taps, one of which chose the chat: the page's word counts for that one, however late it comes.
+
+    /** Does [act] in both windows, with the two taps at the same spot and apart, and the word late in the page or on its way. */
+    private fun withTwoTaps(act: (Activity, secondX: Float, wordLate: Boolean, String) -> Unit) {
+        for (secondX in listOf(0.5f, 0.9f)) for (wordLate in listOf(false, true)) bothOn("/bots") { w, name ->
+            act(w.get(), secondX, wordLate, "$name, second tap at $secondX, word late on its way: $wordLate")
+        }
+    }
+
+    private fun Activity.wordComes(by: Input, late: Boolean) {
+        val sinceTap = SystemClock.uptimeMillis() - by.at
+        pageTells("/bots", "/bots/alpha", by, onItsWayMs = if (late) sinceTap - 40 else 0)
+        pageGoesTo("/bots/alpha")
+    }
+
+    private fun assertSoundsToItsEnd(what: String, soundedMs: Long) {
+        assertSoundsOn(what)
+        passes(QuietWindow.ALARM_DURATION_MS - soundedMs - 100)
+        assertSoundsOn("$what, almost to its end")
+        passes(200)
+        assertStopped("$what, at its end")
+    }
+
     @Test
-    fun aTapBeforeItSoundedDoesNotStopItWhenThePagesWordComesLate() = bothOn("/bots") { w, name ->
-        w.get().touch()
+    fun aChoiceBeforeItSoundedDoesNotStopItWhenItsWordComesAfterALaterTap() = withTwoTaps { page, secondX, late, name ->
+        val chose = page.touch()
         passes(300)
         emergencyFrom(alpha)
+        passes(600)
+        page.touch(x = secondX) // on nothing
+        passes(80)
+        page.wordComes(chose, late)
+        assertSoundsToItsEnd(name, soundedMs = 680)
+    }
+
+    @Test
+    fun aChoiceTooLongAgoDoesNotCountAsALaterTap() = withTwoTaps { page, secondX, late, name ->
+        val chose = page.touch()
+        passes(1_900)
+        emergencyFrom(alpha)
         passes(100)
-        w.get().touch() // on nothing: the page's word is still about the first tap
-        w.get().pageTells("/bots", "/bots/alpha")
-        w.get().pageGoesTo("/bots/alpha")
-        assertSoundsOn(name)
+        page.touch(x = secondX)
+        passes(80)
+        page.wordComes(chose, late)
+        assertSoundsToItsEnd(name, soundedMs = 180)
+    }
+
+    @Test
+    fun aChoiceAfterItSoundedStopsItAlsoAfterATapOnNothingBefore() = withTwoTaps { page, secondX, late, name ->
+        page.touch() // on nothing, of which the page says nothing
+        passes(300)
+        emergencyFrom(alpha)
+        passes(600)
+        val chose = page.touch(x = secondX)
+        passes(80)
+        page.wordComes(chose, late)
+        assertStopped(name)
     }
 
     @Test
@@ -645,9 +724,9 @@ class EmergencyStopTest {
     fun scrollingAnotherChatDoesNotLetARedirectStopIt() {
         for (told in listOf(false, true)) bothOn("/bots/beta") { w, name ->
             emergencyFrom(alpha)
-            w.get().touch(draggedPx = 200f)
+            val scroll = w.get().touch(draggedPx = 200f)
             passes(300)
-            if (told) w.get().pageTells("/bots/beta", "/bots/alpha")
+            if (told) w.get().pageTells("/bots/beta", "/bots/alpha", scroll)
             w.get().pageGoesTo("/bots/alpha")
             assertSoundsOn("$name, redirect after a scroll, told=$told")
         }
@@ -669,9 +748,9 @@ class EmergencyStopTest {
         passes(100)
         val bar = main.get().findViewById<View>(R.id.quiet_text)
         emergencyFrom(alpha)
-        main.get().touch(bar)
+        val onBar = main.get().touch(bar)
         passes(300)
-        main.get().pageTells("/bots/beta", "/bots/alpha")
+        main.get().pageTells("/bots/beta", "/bots/alpha", onBar)
         main.get().pageGoesTo("/bots/alpha")
         assertSoundsOn("the bar, then a redirect")
 

@@ -91,8 +91,8 @@ class WebViewConfigurator(
         cm.setAcceptThirdPartyCookies(webView, false)
 
         val inputs = PersonInputs(ViewConfiguration.get(activity).scaledTouchSlop).also { this.inputs = it }
-        webView.setOnTouchListener { _, event ->
-            inputs.onTouch(event)
+        webView.setOnTouchListener { view, event ->
+            inputs.onTouch(event, view.width)
             if (event.actionMasked == MotionEvent.ACTION_DOWN) onTouch(event.eventTime)
             false
         }
@@ -371,7 +371,8 @@ class WebViewConfigurator(
 
     internal fun receiveSelection(data: String?, sourceOrigin: String, isMainFrame: Boolean) {
         val selection = PageSelections.parse(serverUrlProvider(), sourceOrigin, isMainFrame, data) ?: return
-        val at = inputs?.take(SystemClock.uptimeMillis()) ?: return
+        val now = SystemClock.uptimeMillis()
+        val at = inputs?.take(selection.input, selection.doneAt(now, System.currentTimeMillis()), now) ?: return
         onSelection(selection, at)
     }
 

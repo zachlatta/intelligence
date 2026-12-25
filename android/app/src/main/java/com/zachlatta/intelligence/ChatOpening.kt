@@ -3,6 +3,7 @@ package com.zachlatta.intelligence
 import android.view.KeyEvent
 import android.view.MotionEvent
 import org.json.JSONObject
+import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
@@ -154,16 +155,19 @@ class ChatOpening(private val uptimeMs: () -> Long) {
 
 /**
  * What Android itself saw a person do in the page: taps, and keys that can choose something. The page only
- * says where a choice leads, and any script in it can say so, so each such word needs a tap or key of its
- * own from here, a moment before it. That also tells when the person did it, however late the word comes.
+ * says where a choice leads, and any script in it can say so, so each such word needs the very tap or key it
+ * names ([PageInput]) from here, and uses it up. The time that counts is Android's own of that one.
  */
 class PersonInputs(private val touchSlopPx: Int) {
-    private val unused = ArrayDeque<Long>()
+    private class Seen(val input: PageInput, val at: Long)
+
+    private val unused = mutableListOf<Seen>()
     private var downX = 0f
     private var downY = 0f
     private var isTap = false
 
-    fun onTouch(e: MotionEvent) {
+    /** A touch on the page, which is [widthPx] wide. */
+    fun onTouch(e: MotionEvent, widthPx: Int) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x
@@ -176,7 +180,7 @@ class PersonInputs(private val touchSlopPx: Int) {
                 if (hypot(e.x - downX, e.y - downY) > touchSlopPx) isTap = false
                 if (e.actionMasked == MotionEvent.ACTION_UP && isTap) {
                     isTap = false
-                    add(e.eventTime)
+                    if (widthPx > 0) add(PageInput.Tap(e.x / widthPx, e.y / widthPx), e.eventTime)
                 }
             }
         }
@@ -186,31 +190,32 @@ class PersonInputs(private val touchSlopPx: Int) {
         if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0 && !e.isSystem && e.keyCode !in MOVING_KEYS &&
             !KeyEvent.isModifierKey(e.keyCode)
         ) {
-            add(e.eventTime)
+            add(PageInput.Key, e.eventTime)
         }
     }
 
     /**
-     * Uses up the tap or key that a page's word, come at [nowUptimeMs], can stand for; its time, or null
-     * when there is none. The oldest first: a word that waited must not count as a later tap.
+     * Uses up the [input] that the page says was made at about [at], and returns its exact time; null when
+     * Android saw none such, or when it is too long ago at [now]. Then a later one is not taken for it.
      */
-    fun take(nowUptimeMs: Long): Long? {
-        forgetBefore(nowUptimeMs)
-        return unused.removeFirstOrNull()
+    fun take(input: PageInput, at: Long, now: Long): Long? {
+        unused.removeAll { now - it.at > WORD_WITHIN_MS }
+        val seen = unused.filter { it.input.isSameAs(input) && abs(it.at - at) <= SAME_WITHIN_MS }.minByOrNull { abs(it.at - at) }
+        if (seen != null) unused.remove(seen)
+        return seen?.at
     }
 
-    private fun add(at: Long) {
-        forgetBefore(at)
-        unused.addLast(at)
-    }
-
-    private fun forgetBefore(nowUptimeMs: Long) {
-        unused.removeAll { nowUptimeMs - it > WORD_WITHIN_MS }
+    private fun add(input: PageInput, at: Long) {
+        unused.removeAll { at - it.at > WORD_WITHIN_MS }
+        unused.add(Seen(input, at))
     }
 
     private companion object {
         /** How long the page may take to handle a tap and say where it leads; the page it leads to may take longer. */
         const val WORD_WITHIN_MS = 2_000L
+
+        /** The browser may give a tap or key a slightly later time than Android. */
+        const val SAME_WITHIN_MS = 250L
 
         /** They scroll or move the focus. */
         val MOVING_KEYS = setOf(
@@ -221,14 +226,38 @@ class PersonInputs(private val touchSlopPx: Int) {
     }
 }
 
-/** A person's own move from one page to another, as [PageSelections.SCRIPT] tells it. */
-data class PageSelection(val from: String, val to: String)
+/** A tap or key in the page, as both Android and the page see it. */
+sealed interface PageInput {
+    fun isSameAs(other: PageInput): Boolean
+
+    /** Where, in widths of the page from its top left: the height changes with the keyboard. */
+    data class Tap(val x: Float, val y: Float) : PageInput {
+        override fun isSameAs(other: PageInput) = other is Tap && hypot(x - other.x, y - other.y) <= SAME_SPOT
+    }
+
+    data object Key : PageInput {
+        override fun isSameAs(other: PageInput) = other is Key
+    }
+
+    private companion object {
+        const val SAME_SPOT = 0.1f
+    }
+}
+
+/**
+ * A person's own move from one page to another, as [PageSelections.SCRIPT] tells it: by [input], [ageMs]
+ * before the page sent the word at [sentAtMs] by the phone's clock.
+ */
+data class PageSelection(val from: String, val to: String, val input: PageInput, val ageMs: Long, val sentAtMs: Long) {
+    /** When [input] was, by the phone's uptime, however long the word was on its way. */
+    fun doneAt(nowUptimeMs: Long, nowMs: Long): Long = nowUptimeMs - (nowMs - sentAtMs).coerceAtLeast(0) - ageMs
+}
 
 /**
  * What a person chooses in the web page. The page moves by itself too, and a touch near such a move says
  * nothing about it. So [SCRIPT], run before the page's own scripts, tells only of moves made while the
- * browser handles a person's own click or key, each with where it goes. Whether there was one is not for
- * the page to say: see [PersonInputs].
+ * browser handles a person's own click or key, each with where it goes and which click or key it was.
+ * Whether there was one is not for the page to say: see [PersonInputs].
  */
 object PageSelections {
     const val LISTENER_NAME = "IntelligenceSelections"
@@ -238,25 +267,41 @@ object PageSelections {
           const port = window.$LISTENER_NAME;
           if (!port || window !== window.top) return;
           const kinds = ["click", "keydown", "keyup", "pointerup", "mouseup", "touchend", "submit"];
-          // the event being handled right now, if it is a person's; a script's own click is not trusted
-          const input = () => { const e = window.event; return !!e && e.isTrusted && kinds.includes(e.type); };
+          // Each finger, mouse button or key as it was first seen. A click comes after it, with a time and place that
+          // the browser may have moved, and perhaps after the next finger too: its pointer tells which it was.
+          const pointers = new Map();
+          let last = null;
+          addEventListener("pointerup", (e) => {
+            if (!e.isTrusted) return;
+            const v = window.visualViewport;
+            last = { at: e.timeStamp, x: (e.clientX - v.offsetLeft) / v.width, y: (e.clientY - v.offsetTop) / v.width };
+            pointers.set(e.pointerId, last);
+            if (pointers.size > 8) pointers.delete(pointers.keys().next().value);
+          }, true);
+          addEventListener("keydown", (e) => { if (e.isTrusted && !e.repeat) last = { at: e.timeStamp }; }, true);
+          // the input being handled right now, if it is a person's; a script's own click is not trusted
+          const input = () => {
+            const e = window.event;
+            return e && e.isTrusted && kinds.includes(e.type) ? pointers.get(e.pointerId) || last : null;
+          };
           // one word for each click or key: a move that the page corrects at once is one move
           let told = null;
-          const tell = (from, to) => {
+          const tell = (by, from, to) => {
             if (told) { told.to = to; return; }
-            told = { from, to };
+            told = { by, from, to };
             queueMicrotask(() => {
-              const move = told;
+              const { by, from, to } = told;
               told = null;
-              if (move.from !== move.to) port.postMessage(JSON.stringify(move));
+              if (from === to) return;
+              port.postMessage(JSON.stringify({ from, to, x: by.x, y: by.y, ageMs: performance.now() - by.at, sentAtMs: Date.now() }));
             });
           };
           for (const name of ["pushState", "replaceState"]) {
             const move = history[name];
             history[name] = function (...args) {
-              const from = location.href, mine = input();
+              const from = location.href, by = input();
               const done = move.apply(this, args);
-              if (mine) tell(from, location.href);
+              if (by) tell(by, from, location.href);
               return done;
             };
           }
@@ -264,19 +309,21 @@ object PageSelections {
           for (const name of ["back", "forward", "go"]) {
             const move = history[name];
             history[name] = function (...args) {
-              back = input() && location.href;
+              const by = input();
+              back = by && { by, from: location.href };
               return move.apply(this, args);
             };
           }
           addEventListener("popstate", () => {
-            const from = back;
+            const was = back;
             back = null;
-            if (from) tell(from, location.href);
+            if (was) tell(was.by, was.from, location.href);
           });
           addEventListener("click", (e) => {
-            if (!e.isTrusted || e.defaultPrevented) return;
+            const by = input();
+            if (!by || e.defaultPrevented) return;
             const link = e.composedPath().find((n) => n instanceof HTMLAnchorElement && n.href);
-            if (link && (!link.target || link.target === "_self") && !link.hasAttribute("download")) tell(location.href, link.href);
+            if (link && (!link.target || link.target === "_self") && !link.hasAttribute("download")) tell(by, location.href, link.href);
           });
         })();
     """.trimIndent()
@@ -288,7 +335,9 @@ object PageSelections {
             val o = JSONObject(raw)
             val to = o.getString("to")
             if (!UrlNormalizer.isSameOrigin(serverUrl, to)) return null
-            PageSelection(o.getString("from"), to)
+            // JSON leaves out the place of a key, which has none.
+            val input = if (o.has("x")) PageInput.Tap(o.getDouble("x").toFloat(), o.getDouble("y").toFloat()) else PageInput.Key
+            PageSelection(o.getString("from"), to, input, o.getDouble("ageMs").toLong().coerceAtLeast(0), o.getLong("sentAtMs"))
         } catch (_: org.json.JSONException) {
             null
         }

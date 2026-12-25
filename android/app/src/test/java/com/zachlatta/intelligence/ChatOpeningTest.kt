@@ -205,12 +205,15 @@ class ChatOpeningTest {
 
     @Test
     fun onlyTheServersOwnPageTellsOfAChoice() {
-        val raw = """{"from":"https://example.com/bots","to":"https://example.com/bots/scout"}"""
-        assertEquals(PageSelection("https://example.com/bots", "https://example.com/bots/scout"), parse(raw))
+        val raw = """{"from":"https://example.com/bots","to":"https://example.com/bots/scout","x":0.5,"y":1.25,"ageMs":120.7,"sentAtMs":9000}"""
+        val said = PageSelection("https://example.com/bots", "https://example.com/bots/scout", PageInput.Tap(0.5f, 1.25f), 120, 9_000)
+        assertEquals(said, parse(raw))
+        assertEquals(said.copy(input = PageInput.Key), parse(raw.replace(""""x":0.5,"y":1.25,""", "")))
+        assertEquals("30 ms on its way", 50_000L - 30 - 120, said.doneAt(nowUptimeMs = 50_000, nowMs = 9_030))
         assertNull(parse(raw, origin = "https://other.example"))
         assertNull(parse(raw, mainFrame = false))
         assertNull(parse(raw.replace("https://example.com/bots/scout", "https://other.example/bots/scout")))
-        for (bad in listOf(null, "", "tick", "{}", """{"from":"a","to":"b"}""")) assertNull(bad, parse(bad))
+        for (bad in listOf(null, "", "tick", "{}", """{"from":"a","to":"b"}""", raw.replace("120.7", "null"), raw.replace(",\"sentAtMs\":9000", ""))) assertNull(bad, parse(bad))
     }
 
     @Test
