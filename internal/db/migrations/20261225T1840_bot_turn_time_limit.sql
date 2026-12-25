@@ -9,6 +9,7 @@ ALTER TABLE bot_turns
     ADD COLUMN wrap_up_tried_at timestamptz,
     ADD COLUMN wrap_up_at timestamptz,
     ADD COLUMN timed_out boolean NOT NULL DEFAULT false;
+CREATE INDEX bot_turns_wrap_up_command ON bot_turns (wrap_up_command_id) WHERE wrap_up_command_id IS NOT NULL;
 
 COMMENT ON COLUMN bots.turn_limit_minutes IS 'How many minutes one of its chat, routine or topic turns may run (15 to 240) before it is stopped; NULL for the default (20). A goal''s round and a reflection have 2 hours, whatever this says';
 COMMENT ON COLUMN bot_turns.turn_limit_minutes IS 'The owner''s own limit for this turn, in minutes, before its bot''s (bots.turn_limit_minutes); NULL for none';

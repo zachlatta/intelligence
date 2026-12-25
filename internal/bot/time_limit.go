@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -94,7 +93,7 @@ func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
 			command = &d.CommandID
 			return err
 		}); err != nil {
-			log.Printf("bot %s: turn %s not told to wrap up: %v", b.ID, t.ID, err)
+			e.logf("bot %s: turn %s not told to wrap up: %v", b.ID, t.ID, err)
 			command = nil
 		}
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET wrap_up_command_id = $2::uuid, wrap_up_tried_at = $3 WHERE id = $1`, t.ID, command, now)

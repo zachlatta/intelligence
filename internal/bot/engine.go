@@ -1637,8 +1637,7 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 }
 
 // reconcile ends running turns whose agents finished (idle, after answering: turn_end.go), errored
-// or went missing, and those running past their limit, and
-// warns those that near it (time_limit.go).
+// or went missing, and those running past their limit, and warns those that near it (time_limit.go).
 func (e *Engine) reconcile(ctx context.Context) error {
 	list, err := runningTurns(ctx, e.Store.DB, "")
 	if err != nil {
@@ -1666,7 +1665,11 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 				return nil, err // it moved since it was read: the next pass sees how
 			}
 			late := e.late(y, now)
+			if !late && strings.HasPrefix(why, timedOutPrefix) {
+				return nil, nil // it was given longer in between, or ended by itself
+			}
 			if late {
+				why = timedOutAfter(e.limit(y))
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET timed_out = true WHERE id = $1`, x.id); err != nil {
 					return nil, err
 				}

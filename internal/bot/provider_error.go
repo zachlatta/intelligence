@@ -317,7 +317,7 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	if err != nil {
 		return nil, err
 	}
-	// Non-retry failure (timeout, agent gone/closed/error, bot fail): alert only when an owner's
+	// Non-retry failure (agent gone/closed/error, bot fail): alert only when an owner's
 	// message went unanswered (T2). Routines and bot-to-bot chats stay silent on first-try failure.
 	if t.RetryOfTurnID == nil {
 		if t.Kind != "message" || !unansweredOwnerMsg {

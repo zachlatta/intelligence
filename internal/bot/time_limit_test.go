@@ -563,3 +563,51 @@ func TestARetryKeepsTheTurnsOwnLimit(t *testing.T) {
 		})
 	}
 }
+
+// The limit counts as it is when the turn is ended, not as it was when the pass read the turn: one given
+// longer in between goes on, and one whose limit passed in between is told of as stopped at it.
+func TestALimitThatMovesDuringAPass(t *testing.T) {
+	t.Parallel()
+	read := func(f *engineFixture, turn string) running {
+		t.Helper()
+		list, err := runningTurns(f.ctx, f.d.Owner, turn)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("running turns = %d (%v), want 1", len(list), err)
+		}
+		return list[0]
+	}
+	t.Run("longer", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "example-bot")
+		m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
+		f.works("agent-1", 19*time.Minute)
+		f.clock.Add(2 * time.Minute)
+		x := read(f, m.TurnID)
+		if _, err := f.s.LimitTurn(f.ctx, f.ann, owner, "example-bot", m.TurnID, 60); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.e.reconcileOne(f.ctx, x, f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if turn, _ := f.turn(m.TurnID); turn.Status != TurnRunning {
+			t.Errorf("turn = %s %q, want it to go on", turn.Status, turn.Error)
+		}
+	})
+	t.Run("passed", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "example-bot")
+		m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
+		f.works("agent-1", 19*time.Minute)
+		f.agent("agent-1", "closed", 1, "")
+		x, before := read(f, m.TurnID), f.clock.Now()
+		f.clock.Add(2 * time.Minute)
+		if err := f.e.reconcileOne(f.ctx, x, before); err != nil {
+			t.Fatal(err)
+		}
+		if turn, _ := f.turn(m.TurnID); !turn.TimedOut || turn.Error != "timed out after 20 minutes" {
+			t.Errorf("turn = %s %q, timed out %v, want it stopped at its limit", turn.Status, turn.Error, turn.TimedOut)
+		}
+	})
+}
