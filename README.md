@@ -7939,10 +7939,13 @@ turn settling asks for the next as soon as it is due:
   `SELECT created_at, status, error, result->>'notArchived' AS why FROM commands WHERE kind = 'park_agents' AND args ? 'doneAt'
   ORDER BY created_at DESC`.
 - **How long a turn may run** (`internal/bot/time_limit.go`). A chat's messages wait behind its running
-  turn, so a chat, routine or topic turn is stopped at 20 minutes (`timed_out`), and the owner always gets
-  one `bot_alert` that says so (or its routine's pause, when that is what it led to), after quiet hours
-  when those hold it back. At 10 minutes its agent is told once, by a steer, to hand heavy work to a
-  Factory Task, and to reply now (`wrap_up_at`; one that does not arrive is sent again). A container's
+  turn, so a chat, routine or topic turn is stopped at 20 minutes (`timed_out`), and the owner gets
+  one `bot_alert` that says so (or its routine's pause, when that is what it led to). It has normal urgency:
+  quiet hours hold it until they end, and `notify_policy` `urgent_only` lets it through all the same. With
+  `none` no alert is sent, as for any other notice: the failed turn shows only in the app and in
+  `bot_turns`. At 10 minutes its agent is told once, by a steer, to hand heavy work to a
+  Factory Task, and to reply now (`wrap_up_at`; one that does not arrive is sent again), also when it has
+  replied, notified or kept quiet by then and works on. A retry keeps the turn's own limit. A container's
   agent cannot be steered, so it gets no word before it is stopped. A bot whose turns must be longer has a limit of its
   own: `bots.turn_limit_minutes`, 15 to 240 (`PUT /api/bots/{id} {"turnLimitMinutes": 60}`, `intelligence bot
   update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is then told at half of it. The

@@ -64,10 +64,11 @@ func timedOutAfter(limit time.Duration) string {
 }
 
 // wrapUpDue: x has run long enough to be told to wrap up, and its agent, still at work, was not yet. A
-// container's agent cannot be told: nothing is steered into one.
+// container's agent cannot be told: nothing is steered into one. What the turn did so far is no reason to
+// leave it be: one that replied, notified or kept quiet holds up its lane as long as its agent works on.
 func (e *Engine) wrapUpDue(x running, now time.Time) bool {
 	ran, limit := now.Sub(x.since), e.limit(x)
-	return !x.long() && x.runtime == RuntimePaseo && x.agentID != "" && x.agentStatus == "running" && x.outcome == "" &&
+	return !x.long() && x.runtime == RuntimePaseo && x.agentID != "" && x.agentStatus == "running" &&
 		x.wrapUpAt == nil && !x.steerPending && (x.wrapUpTried == nil || now.Sub(*x.wrapUpTried) >= wrapUpRetry) &&
 		ran >= max(wrapUpAfter, limit/2) && ran < limit
 }
@@ -121,6 +122,15 @@ func (e *Engine) toldToWrapUp(ctx context.Context, commandID string, c commandRo
 	return err
 }
 
+// tellTimeoutNotPauseTx: timed-out turn t paused its routine, and the pause's own notice will not go out: the
+// bot's policy is urgent_only, or a notice the turn sent before stands for it. The owner is then told that
+// the turn was stopped, which says of the pause too; it is true when that is so.
+func tellTimeoutNotPauseTx(ctx context.Context, tx pgx.Tx, t Turn, now time.Time) (bool, error) {
+	tag, err := tx.Exec(ctx, `UPDATE bot_routines r SET pause_alerted_at = coalesce(r.pause_alerted_at, $2) FROM bots b
+		WHERE r.id = $1 AND b.id = r.bot_id AND (r.pause_alerted_at IS NOT NULL OR b.notify_policy = 'urgent_only')`, t.RoutineID, now)
+	return tag.RowsAffected() > 0, err
+}
+
 // timedOutNotice is what the owner is told of a turn that was stopped at its limit; unanswered: it leaves
 // a message of theirs without an answer.
 func timedOutNotice(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why string, unanswered bool) (title, body string, err error) {
@@ -137,6 +147,15 @@ func timedOutNotice(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why string, u
 	body = what + " ran too long and was stopped: it " + why + "."
 	if unanswered {
 		body = "Your message was not answered. " + body
+	}
+	if t.RoutineID != nil {
+		var paused bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_routines WHERE id = $1 AND status = 'auto_paused')`, *t.RoutineID).Scan(&paused); err != nil {
+			return "", "", err
+		}
+		if paused {
+			body += " It kept failing, so it is paused: fix it, then resume it."
+		}
 	}
 	return b.Name + " was stopped after " + strings.TrimPrefix(why, timedOutPrefix), body + " What it had already done stays done.", nil
 }

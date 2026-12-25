@@ -238,10 +238,10 @@ func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.T
 	var retry string
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (
 			account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
-			created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model, urgent, asked_message_id, reports, topic_id
+			created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model, urgent, asked_message_id, reports, topic_id, turn_limit_minutes
 		)
 		SELECT account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
-			created_by, $2, gate_summary, gate_data, id, $3, urgent, asked_message_id, reports, topic_id
+			created_by, $2, gate_summary, gate_data, id, $3, urgent, asked_message_id, reports, topic_id, turn_limit_minutes
 		FROM bot_turns WHERE id = $1
 		RETURNING id::text`, id, now, exclude).Scan(&retry); err != nil {
 		return "", err
@@ -280,6 +280,15 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		// Only when THIS failure transitioned the routine to auto_paused does the pause alert
 		// (sent now or after quiet hours) cover the failure; a manual run of an already
 		// auto_paused routine still alerts on failure.
+		if pausedNow && p == nil && t.TimedOut {
+			tell, err := tellTimeoutNotPauseTx(ctx, tx, t, now)
+			if err != nil {
+				return nil, err
+			}
+			if tell {
+				return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
+			}
+		}
 		if pausedNow {
 			if t.RetryOfTurnID != nil || t.TimedOut {
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
@@ -470,6 +479,11 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 		}
 	}
 	if t.TimedOut && t.Kind != "goal" && t.GoalID == nil {
+		// The owner hears of every turn that was stopped, but it is no alarm: urgent_only lets it through at
+		// normal urgency, so that quiet hours still hold it. With none, nothing comes this far.
+		if b.NotifyPolicy == NotifyUrgentOnly {
+			b.NotifyPolicy = NotifyImportant
+		}
 		unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 		if err != nil {
 			return nil, err

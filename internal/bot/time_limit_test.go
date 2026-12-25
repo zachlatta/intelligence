@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -256,15 +257,14 @@ func TestTurnLimits(t *testing.T) {
 		why    string        // and past it fails with this
 		warned int           // the minute it is told at; 0: never
 	}{
-		"the bot's":              {`UPDATE bots SET turn_limit_minutes = 45`, 44 * time.Minute, "timed out after 45 minutes", 22},
-		"the shortest":           {`UPDATE bots SET turn_limit_minutes = 15`, 14 * time.Minute, "timed out after 15 minutes", 10},
-		"the turn's own":         {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET turn_limit_minutes = 30`, 29 * time.Minute, "timed out after 30 minutes", 15},
-		"a goal's round":         {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'goal'`, 119 * time.Minute, "timed out after 120 minutes", 0},
-		"a reflection":           {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'reflect'`, 119 * time.Minute, "timed out after 120 minutes", 0},
-		"a goal's with its own":  {`UPDATE bot_turns SET kind = 'goal', turn_limit_minutes = 30`, 29 * time.Minute, "timed out after 30 minutes", 0},
-		"a turn in a container":  {`UPDATE bot_turns SET runtime = 'container'`, 19 * time.Minute, "timed out after 20 minutes", 0},
-		"a turn in a topic":      {`UPDATE bot_turns SET kind = 'comms'`, 19 * time.Minute, "timed out after 20 minutes", 10},
-		"one that ended already": {`UPDATE bot_turns SET outcome = 'done'`, 19 * time.Minute, "timed out after 20 minutes", 0},
+		"the bot's":             {`UPDATE bots SET turn_limit_minutes = 45`, 44 * time.Minute, "timed out after 45 minutes", 22},
+		"the shortest":          {`UPDATE bots SET turn_limit_minutes = 15`, 14 * time.Minute, "timed out after 15 minutes", 10},
+		"the turn's own":        {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET turn_limit_minutes = 30`, 29 * time.Minute, "timed out after 30 minutes", 15},
+		"a goal's round":        {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'goal'`, 119 * time.Minute, "timed out after 120 minutes", 0},
+		"a reflection":          {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'reflect'`, 119 * time.Minute, "timed out after 120 minutes", 0},
+		"a goal's with its own": {`UPDATE bot_turns SET kind = 'goal', turn_limit_minutes = 30`, 29 * time.Minute, "timed out after 30 minutes", 0},
+		"a turn in a container": {`UPDATE bot_turns SET runtime = 'container'`, 19 * time.Minute, "timed out after 20 minutes", 0},
+		"a turn in a topic":     {`UPDATE bot_turns SET kind = 'comms'`, 19 * time.Minute, "timed out after 20 minutes", 10},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -373,5 +373,193 @@ func TestAnAnsweredTurnThatIsStoppedIsNotCalledUnanswered(t *testing.T) {
 	a := f.alerted()
 	if len(a) != 1 || !strings.Contains(a[0], "stopped after 20 minutes") || strings.Contains(a[0], "not answered") {
 		t.Errorf("alerts = %q, want one that says only that it was stopped", a)
+	}
+}
+
+// Having posted, notified or kept quiet, a turn that works on still holds up the messages behind it: it is
+// told to wrap up, once, like any other.
+func TestATurnThatWorksOnAfterItAnsweredIsWarned(t *testing.T) {
+	t.Parallel()
+	for outcome, act := range map[string]func(f *engineFixture, turn string) error{
+		"replied": func(f *engineFixture, turn string) error {
+			_, err := f.s.Reply(f.ctx, f.ann, "host-1", turn, "Tidied.")
+			return err
+		},
+		"notified": func(f *engineFixture, turn string) error {
+			_, err := f.s.Notify(f.ctx, f.ann, "host-1", turn, Notice{Title: "Shed", Body: "The door is stuck."})
+			return err
+		},
+		"no_change": func(f *engineFixture, turn string) error {
+			_, err := f.s.Quiet(f.ctx, f.ann, "host-1", turn, "")
+			return err
+		},
+	} {
+		for _, kind := range []string{"message", "routine", "comms"} {
+			t.Run(outcome+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				f := newEngineFixture(t)
+				f.bot(f.ann, "example-bot")
+				m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
+				if err := act(f, m.TurnID); err != nil {
+					t.Fatal(err)
+				}
+				f.exec(`UPDATE bot_turns SET kind = $1`, kind)
+				if turn, _ := f.turn(m.TurnID); turn.Outcome != outcome {
+					t.Fatalf("outcome = %q, want %q", turn.Outcome, outcome)
+				}
+				f.works("agent-1", 9*time.Minute)
+				if texts, _ := f.steers("agent-1"); len(texts) != 0 {
+					t.Fatalf("warned before 10 minutes")
+				}
+				f.works("agent-1", 2*time.Minute)
+				texts, ids := f.steers("agent-1")
+				if len(ids) != 1 || !strings.Contains(texts[0], "If your whole answer is already sent") {
+					t.Fatalf("warnings = %q, want one", texts)
+				}
+				f.finish(ids[0], hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+				f.works("agent-1", 7*time.Minute)
+				if _, ids := f.steers("agent-1"); len(ids) != 1 {
+					t.Errorf("warned %d times, want once", len(ids))
+				}
+			})
+		}
+	}
+}
+
+// Every notify policy but none delivers one alert of a turn that was stopped, at normal urgency; quiet
+// hours hold it until they end, under urgent_only too.
+func TestTheStoppedAlertUnderEachNotifyPolicy(t *testing.T) {
+	t.Parallel()
+	for policy, want := range map[string]int{NotifyAll: 1, NotifyImportant: 1, NotifyUrgentOnly: 1, NotifyNone: 0} {
+		for _, quiet := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/quiet %v", policy, quiet), func(t *testing.T) {
+				t.Parallel()
+				f := newEngineFixture(t)
+				f.bot(f.ann, "example-bot")
+				f.exec(`UPDATE bots SET notify_policy = $1`, policy)
+				if quiet {
+					f.quietFor(time.Hour)
+				}
+				m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
+				f.works("agent-1", 22*time.Minute)
+				if turn, _ := f.turn(m.TurnID); !turn.TimedOut {
+					t.Fatalf("turn = %+v, want it stopped", turn)
+				}
+				if quiet {
+					f.works("agent-1", 30*time.Minute)
+					if a := f.alerted(); len(a) != 0 {
+						t.Fatalf("alerted in quiet hours: %q", a)
+					}
+				}
+				f.works("agent-1", time.Hour)
+				if a := f.alerted(); len(a) != want {
+					t.Errorf("alerts = %q, want %d", a, want)
+				}
+				if n := f.count(`SELECT count(*) FROM notification_events WHERE urgency <> 'normal' OR alert_level <> ''`); n != 0 {
+					t.Errorf("%d alerts would sound an alarm, want none", n)
+				}
+			})
+		}
+	}
+}
+
+// A timeout that pauses its routine is told once whatever holds the pause's own notice back: the policy
+// urgent_only, or a notice the turn sent before.
+func TestATimeoutThatPausesItsRoutineIsAlwaysTold(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		policy   string
+		notifies bool
+		want     int
+	}{
+		"urgent_only":                          {NotifyUrgentOnly, false, 1},
+		"important, after a notice of its own": {NotifyImportant, true, 1},
+		"none":                                 {NotifyNone, false, 0},
+	} {
+		for _, quiet := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/quiet %v", name, quiet), func(t *testing.T) {
+				t.Parallel()
+				f := newEngineFixture(t)
+				f.bot(f.ann, "example-bot")
+				f.exec(`UPDATE bots SET notify_policy = $1`, c.policy)
+				r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "example-bot", RoutineSpec{Name: str("Digest"), Instructions: str("Digest."), Every: str("12h"), MaxConsecutiveFailures: new(1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, err := f.s.RunRoutine(f.ctx, f.ann, owner, "example-bot", r.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.pass()
+				f.run(id, "agent-r")
+				if c.notifies {
+					if _, err := f.s.Notify(f.ctx, f.ann, "host-1", id, Notice{Title: "Started", Body: "On it.", Reason: ReasonDecision}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if quiet {
+					f.quietFor(time.Hour)
+				}
+				before := f.count(`SELECT count(*) FROM notification_events`)
+				f.works("agent-r", 50*time.Minute)
+				if quiet && f.count(`SELECT count(*) FROM notification_events`) != before {
+					t.Fatal("alerted in quiet hours")
+				}
+				f.works("agent-r", time.Hour)
+				if n := f.count(`SELECT count(*) FROM notification_events`) - before; n != c.want {
+					t.Fatalf("%d alerts, want %d", n, c.want)
+				}
+				if c.want == 1 {
+					a := f.alerted()
+					if last := a[len(a)-1]; !strings.Contains(last, "stopped after 20 minutes") || !strings.Contains(last, "paused") {
+						t.Errorf("alert = %q, want it to say the turn was stopped and the routine paused", last)
+					}
+				}
+			})
+		}
+	}
+}
+
+// quietFor has every bot's quiet hours run from now for d.
+func (f *engineFixture) quietFor(d time.Duration) {
+	f.t.Helper()
+	now := f.clock.Now().UTC()
+	f.exec(`UPDATE bots SET quiet_hours = jsonb_build_object('start', $1::text, 'end', $2::text, 'tz', 'UTC')`, now.Format("15:04"), now.Add(d).Format("15:04"))
+}
+
+// A retry, by itself after a provider's error or by the owner, may run as long as the turn it retries.
+func TestARetryKeepsTheTurnsOwnLimit(t *testing.T) {
+	t.Parallel()
+	for name, retry := range map[string]func(f *engineFixture, turn string) error{
+		"provider error": func(f *engineFixture, turn string) error {
+			f.agent("agent-1", "idle", 1, `API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+			f.pass()
+			f.clock.Add(2 * time.Second)
+			f.pass()
+			return nil
+		},
+		"the owner's": func(f *engineFixture, turn string) error {
+			if _, err := f.s.Fail(f.ctx, f.ann, "host-1", turn, "crashed"); err != nil {
+				return err
+			}
+			_, err := f.s.RetryTurn(f.ctx, f.ann, owner, "example-bot", turn)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "example-bot")
+			m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
+			if _, err := f.s.LimitTurn(f.ctx, f.ann, owner, "example-bot", m.TurnID, 60); err != nil {
+				t.Fatal(err)
+			}
+			if err := retry(f, m.TurnID); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.count(`SELECT coalesce(max(turn_limit_minutes), 0) FROM bot_turns WHERE retry_of_turn_id = $1`, m.TurnID); n != 60 {
+				t.Errorf("the retry's limit = %d, want 60", n)
+			}
+		})
 	}
 }
