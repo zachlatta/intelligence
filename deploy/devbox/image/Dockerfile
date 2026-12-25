@@ -65,7 +65,8 @@ RUN apt-get install -y \
       nvme-cli gdisk dosfstools e2fsprogs util-linux \
       openssh-server sudo ufw iptables locales tzdata less vim-tiny tmux htop rsync \
       git git-lfs gh build-essential pkg-config jq unzip zstd xz-utils file procps psmisc lsof \
-      python3 python3-venv poppler-utils postgresql postgresql-client openjdk-21-jdk-headless \
+      python3 python3-venv poppler-utils tesseract-ocr libheif-examples libheif-plugin-libde265 \
+      postgresql postgresql-client openjdk-21-jdk-headless \
       "docker-ce=${DOCKER_CE_VERSION}" "docker-ce-cli=${DOCKER_CE_VERSION}" containerd.io \
       docker-buildx-plugin docker-compose-plugin \
       "tailscale=${TAILSCALE_VERSION}" \

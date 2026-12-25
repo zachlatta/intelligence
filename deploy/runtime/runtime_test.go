@@ -215,8 +215,8 @@ func TestRuntimePlaceholdersPassTheSecretScan(t *testing.T) {
 // It has the Postgres server, with no cluster and no service, so make test's
 // scripts/with-test-postgres can run a private one inside a run container, which has no Docker.
 // It has the tools repositories' own tests and checks call: Go, a JDK (java and javac), pdftoppm,
-// rsync, zsh, shellcheck and a full browser (Chrome, also as chromium), checked against its pin and
-// with its own update source off.
+// tesseract, heif-convert, rsync, zsh, shellcheck and a full browser (Chrome, also as chromium),
+// checked against its pin and with its own update source off.
 func TestDockerfileRunner(t *testing.T) {
 	t.Parallel()
 	df := read(t, filepath.Join("..", "..", "Dockerfile.runner"))
@@ -235,7 +235,10 @@ func TestDockerfileRunner(t *testing.T) {
 		"USER 1000:1000",
 		`ENTRYPOINT ["/usr/local/bin/intelligence-runtime-env"]`,
 		" postgresql-18 ",
-		" poppler-utils ",           // pdftoppm
+		" poppler-utils ", // pdftoppm
+		" tesseract-ocr ",
+		" libheif-examples ",        // heif-convert
+		" libheif-plugin-libde265 ", // its HEVC decoder
 		" openjdk-21-jdk-headless ", // java and javac
 		" rsync ",
 		" zsh ",
@@ -269,6 +272,9 @@ func TestDockerfileRunner(t *testing.T) {
 	}
 	if !strings.Contains(build, "chromium --version") || !strings.Contains(build, `"${CHROME_VERSION%-*}"`) {
 		t.Error("deploy/runtime/build does not check that the built image's chromium is the pinned one")
+	}
+	if !strings.Contains(build, `<"$repo/deploy/devbox/image/check-ocr-heic"`) {
+		t.Error("deploy/runtime/build does not run check-ocr-heic in the built image")
 	}
 	if !strings.Contains(read(t, "README.md"), "`chromium`") {
 		t.Error("README.md does not name the browser")

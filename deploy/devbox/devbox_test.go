@@ -56,7 +56,7 @@ func run(t *testing.T, env []string, stdin string, name string, args ...string) 
 func TestShellScriptsPassShellcheck(t *testing.T) {
 	t.Parallel()
 	need(t, "shellcheck")
-	scripts := []string{"image/build", "rebuild", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "diagnose/devbox-diagnose", "upload", "bucket", "vm/dryrun",
+	scripts := []string{"image/build", "image/check-ocr-heic", "rebuild", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "diagnose/devbox-diagnose", "upload", "bucket", "vm/dryrun",
 		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
 	args := []string{"-x"}
 	for _, s := range scripts {
@@ -708,7 +708,7 @@ func TestScriptsNeverPipeIntoGrepQ(t *testing.T) {
 			t.Fatalf("the check flags %q", ok)
 		}
 	}
-	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "diagnose/devbox-diagnose", "image/build", "rebuild", "upload", "bucket",
+	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "diagnose/devbox-diagnose", "image/build", "image/check-ocr-heic", "rebuild", "upload", "bucket",
 		"vm/dryrun", "vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"} {
 		for i, line := range strings.Split(readFile(t, s), "\n") {
 			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && quiet.MatchString(l) {
@@ -906,6 +906,8 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 		// what the test suites of repositories on boxes need: a JDK, the host from a container, and a
 		// full browser (Chrome, also as chromium), checked against its pin, its own update source off
 		"openjdk-21-jdk-headless", "ufw allow in on docker0 ",
+		// OCR, and HEIC pictures with their HEVC decoder
+		" tesseract-ocr ", " libheif-examples ", " libheif-plugin-libde265 ",
 		"google-chrome-stable_${CHROME_VERSION}_amd64.deb", `echo "$CHROME_SHA256  /tmp/chrome.deb" | sha256sum -c -`,
 		`repo_add_once="false"`, "ln -s google-chrome-stable /usr/bin/chromium"} {
 		if !strings.Contains(df, want) {
@@ -921,6 +923,9 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 	}
 	if !strings.Contains(readFile(t, "rebuild"), "smoke chromium --version") {
 		t.Error("rebuild does not smoke-test chromium")
+	}
+	if !strings.Contains(readFile(t, "rebuild"), `<"$here/image/check-ocr-heic"`) {
+		t.Error("rebuild does not run image/check-ocr-heic in the built image")
 	}
 	if !strings.Contains(readFile(t, "README.md"), "`chromium`") {
 		t.Error("README.md does not name the browser")
@@ -944,6 +949,44 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 		if strings.Join(lines, "\n") != strings.Join(want, "\n") || !strings.Contains(rules, "*filter") || !strings.Contains(rules, "COMMIT") {
 			t.Errorf("%s DOCKER-USER rules = %q", f, lines)
 		}
+	}
+}
+
+// image/check-ocr-heic, run on stdin as both image builds run it, passes only when tesseract runs and
+// has English and heif-convert decodes its HEIC picture, and leaves no files behind. Not parallel:
+// a fork while a stub is still open for writing would make running it fail ("text file busy").
+func TestCheckOCRHEIC(t *testing.T) {
+	const (
+		tesseract = `[ "$1" != --list-langs ] || printf 'List of available languages (2):\neng\nosd\n'`
+		// as the real one: it reads a HEIC file and writes the picture where it is told
+		convert = `[ "$(head -c 12 "$1" | tail -c 8)" = ftypheic ] && echo picture > "$2"`
+	)
+	for name, tc := range map[string]struct {
+		tesseract, convert string
+		wantErr            string
+	}{
+		"all there":        {tesseract, convert, ""},
+		"no tesseract":     {"exit 127", convert, "tesseract does not run"},
+		"no English":       {"echo osd", convert, "no English"},
+		"no HEVC decoder":  {tesseract, "echo 'No decoding plugin installed' >&2; exit 1", "does not decode"},
+		"no picture comes": {tesseract, "exit 0", "does not decode"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, tmp := t.TempDir(), t.TempDir()
+			for cmd, body := range map[string]string{"tesseract": tc.tesseract, "heif-convert": tc.convert} {
+				if err := os.WriteFile(filepath.Join(bin, cmd), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "TMPDIR=" + tmp}
+			out, errOut, code := run(t, env, readFile(t, "image/check-ocr-heic"), "/bin/sh", "-s")
+			if (code == 0) != (tc.wantErr == "") || !strings.Contains(errOut, tc.wantErr) {
+				t.Errorf("exit %d, want error %q\n%s%s", code, tc.wantErr, out, errOut)
+			}
+			if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v %v", left, err)
+			}
+		})
 	}
 }
 

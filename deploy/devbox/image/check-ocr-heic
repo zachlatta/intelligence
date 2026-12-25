@@ -1,0 +1,31 @@
+#!/bin/sh
+# Check a built image's OCR and HEIC tools: tesseract runs and has English, and heif-convert decodes
+# a HEIC picture. deploy/devbox/rebuild and deploy/runtime/build run it on stdin in their image, offline:
+#
+#   docker run --rm -i --network none --entrypoint /bin/sh <image> -s < check-ocr-heic
+#
+# libheif loads its HEVC decoder as a plugin from a package of its own, so heif-convert can be there
+# and still read no phone photo: only decoding one tells.
+set -eu
+
+die() { echo "check-ocr-heic: $*" >&2; exit 1; }
+
+version=$(tesseract --version 2>&1) || die "tesseract does not run: $version"
+langs=$(tesseract --list-langs 2>&1) || die "tesseract does not list its languages: $langs"
+echo "$langs" | grep -x eng >/dev/null || die "tesseract has no English (eng): $langs"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# 64x64, half red and half blue, HEVC: the images have no HEVC encoder, so the picture comes made
+# (heif-enc -e x265 -q 30).
+base64 -d > "$tmp/in.heic" <<'EOF'
+AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAVZtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAA
+AA5waXRtAAAAAAABAAAAImlsb2MAAAAAREAAAQABAAAAAAF6AAEAAAAAAAAAJAAAACNpaW5mAAAAAAABAAAAFWluZmUCAAAAAAEA
+AGh2YzEAAAAA1mlwcnAAAAC3aXBjbwAAAHhodmNDAQNwAAAAAAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMA
+AAMAHroCQGEAAQArQgEBA3AAAAMAkAAAAwAAAwAeoCCBBZbqSSmubgIaDAgAAAMAyAAAAwAIQGIAAQAHRAHBcrAiQAAAABNjb2xy
+bmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAXaXBtYQAAAAAAAAABAAEEgQIDBAAAACxt
+ZGF0AAAAICgBrxmA93yFN//3+Mf9fav+KRL3/8v819+13/N2DvM4
+EOF
+said=$(heif-convert "$tmp/in.heic" "$tmp/out.png" 2>&1) && [ -s "$tmp/out.png" ] ||
+  die "heif-convert does not decode a HEIC picture: $said"
+echo "check-ocr-heic: $(echo "$version" | head -n 1) with eng; heif-convert decodes HEIC"

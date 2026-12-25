@@ -33,7 +33,7 @@ test:
 	go test -count=1 .
 
 lint:
-	cd ../.. && shellcheck -x deploy/devbox/image/build deploy/devbox/rebuild deploy/devbox/install/devbox-install \
+	cd ../.. && shellcheck -x deploy/devbox/image/build deploy/devbox/image/check-ocr-heic deploy/devbox/rebuild deploy/devbox/install/devbox-install \
 		deploy/devbox/wipe/devbox-wipe deploy/devbox/upload deploy/devbox/bucket deploy/devbox/vm/dryrun \
 		deploy/devbox/vm/inside deploy/devbox/vm/scenario \
 		deploy/devbox/image/rootfs/usr/local/sbin/devbox-firstboot

@@ -73,7 +73,9 @@ What is in it, matching the primary agent host:
   agent-sessions --watch 300s`). Its env file, `/run/devbox-secrets/pdw-ingest.env`, comes with the
   box's first lease sync when the server has an upload key; until then the unit is skipped, and its
   `.path` unit starts it when the file appears (Session uploads, below).
-- Tailscale, Go, Node, Bun, uv, a JDK (21), gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
+- Tailscale, Go, Node, Bun, uv, a JDK (21), gh, git-lfs, Postgres, poppler-utils, `tesseract` (with English) and
+  `heif-convert` with its HEVC decoder (repositories' own test suites read text in pictures and decode
+  HEIC photos), `claude` (native binary),
   `codex` and `paseo` (npm), all at the primary agent host's versions, and a full browser for
   repositories' own browser tests (Google Chrome, as `google-chrome` and `chromium`), at the version
   pinned in `versions.env`. `agy` and `pdw` have no public pinned
@@ -148,7 +150,8 @@ with `rebuild`:
 2. `image/build` builds from that copy (`DEVBOX_VERSIONS`); the version ends in `-v<hash of its
    pins>`, and the manifest records every version.
 3. The built image must run `paseo`, `codex`, `claude` and `chromium` at the pinned versions, with
-   Paseo at least `MinDevboxPaseoVersion` (`internal/hostclient/paseoversion.go`).
+   Paseo at least `MinDevboxPaseoVersion` (`internal/hostclient/paseoversion.go`), and pass
+   `image/check-ocr-heic`: `tesseract` has English and `heif-convert` decodes a HEIC picture.
 4. `intelligence devbox-image publish <manifest>` publishes it through the image catalog (below).
 
 To set up a builder: the host must be enrolled (`~/.config/intelligence/host.env` and `host.key`),

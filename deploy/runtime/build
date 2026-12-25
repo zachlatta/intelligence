@@ -94,6 +94,10 @@ for want in "$CLAUDE_VERSION" "$CODEX_VERSION" "$PASEO_VERSION" "${CHROME_VERSIO
   grep -qF "$want" "$scratch/versions.txt" || { cat "$scratch/versions.txt" >&2; echo "build: no $want in the CLIs' versions" >&2; exit 1; }
 done
 
+# OCR and HEIC decoding work, as in the devbox image.
+docker run --rm -i --network none --entrypoint /bin/sh "$tag" -s <"$repo/deploy/devbox/image/check-ocr-heic" ||
+  { echo "build: the image's OCR or HEIC tools do not work" >&2; exit 1; }
+
 # The provider catalog: what the image's own Paseo daemon lists, with no logins and no network.
 catalog="$scratch/catalog.json"
 rm -f "$catalog"

@@ -5,7 +5,8 @@
 #      of versions.env under .factory-scratch (the committed file is the baseline, not changed);
 #   2. build the image from this checkout with that copy (image/build);
 #   3. smoke-test the built image: Paseo, Codex, Claude Code and Chrome run and are the pinned versions,
-#      and Paseo is at least the devbox minimum (older ones list flat Antigravity models only);
+#      Paseo is at least the devbox minimum (older ones list flat Antigravity models only), and OCR
+#      and HEIC decoding work (image/check-ocr-heic);
 #   4. publish it (intelligence devbox-image publish): the server hands out presigned upload URLs,
 #      checks the upload, makes it the active image new boxes install, retires the one before and
 #      prunes old ones. The object storage keys never reach this host.
@@ -72,6 +73,8 @@ case "$paseo_got" in *"$PASEO_VERSION"*) ;; *) die "paseo --version said '$paseo
 case "$codex_got" in *"$CODEX_VERSION"*) ;; *) die "codex --version said '$codex_got', want $CODEX_VERSION" ;; esac
 case "$claude_got" in *"$CLAUDE_VERSION"*) ;; *) die "claude --version said '$claude_got', want $CLAUDE_VERSION" ;; esac
 case "$chrome_got" in *"${CHROME_VERSION%-*}"*) ;; *) die "chromium --version said '$chrome_got', want ${CHROME_VERSION%-*}" ;; esac
+docker run --rm -i --network none --entrypoint /bin/sh "$tag" -s <"$here/image/check-ocr-heic" ||
+  die "the image's OCR or HEIC tools do not work"
 min=$(sed -n 's/^const MinDevboxPaseoVersion = "\(.*\)"$/\1/p' "$repo/internal/hostclient/paseoversion.go")
 [ -n "$min" ] || die "no MinDevboxPaseoVersion in internal/hostclient/paseoversion.go"
 lowest=$(printf '%s\n%s\n' "$min" "$PASEO_VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)

@@ -24,7 +24,9 @@ to T2.4). V1 hosts and devboxes are unchanged.
   jq, ripgrep, Python, the Postgres client and server (for tests: `make test`'s
   `scripts/with-test-postgres` runs a private one on the container's loopback, since a run
   container has no Docker; no cluster is made, no service runs, and the server's binaries stay off
-  `PATH` in `/usr/lib/postgresql/18/bin`), poppler (`pdftoppm`), a JDK (`java`, `javac`),
+  `PATH` in `/usr/lib/postgresql/18/bin`), poppler (`pdftoppm`),
+  `tesseract` (with English) and `heif-convert` with its HEVC decoder (repositories' own test suites
+  read text in pictures and decode HEIC photos), a JDK (`java`, `javac`),
   `rsync`, `zsh`, `shellcheck`, a full browser for repositories' own browser tests (Google
   Chrome's `.deb`, as `google-chrome` and `chromium`, with its libraries and fonts, since Ubuntu's
   `chromium-browser` only installs a snap; in a run container, start it with `--no-sandbox
@@ -87,7 +89,9 @@ other pins in `RUNTIME_VERSIONS`). In order, it:
 1. assembles a small build context (the Dockerfile, the pins, `rootfs/`, agy, the CA) in
    `.factory-scratch/runtime/context` and builds the image `intelligence-runtime:<version>`;
 2. runs the secret scan on the exported image;
-3. checks `claude`, `codex`, `paseo` and `chromium` report the pinned versions (with no network);
+3. checks `claude`, `codex`, `paseo` and `chromium` report the pinned versions, and that
+   `tesseract` has English and `heif-convert` decodes a HEIC picture
+   (`deploy/devbox/image/check-ocr-heic`), all with no network;
 4. **captures the provider model catalog**: it runs the image, with no network and no login,
    starts its own Paseo daemon and waits for every provider to finish loading
    (`intelligence runtime-image catalog`), and records each provider as hosts report them in
