@@ -291,7 +291,10 @@ func TestBotGoalsSchemaAndRLS(t *testing.T) {
 		VALUES (1, $1, $2, 'Ship docs', 'Refresh docs end to end', 'active', 2, 10) RETURNING id::text`, annBot, annThread).Scan(&g1); err != nil {
 		t.Fatal(err)
 	}
-	// A second active or auditing goal on the same bot must fail.
+	// A second active or auditing goal on a bot that works on one at a time must fail.
+	if _, err := d.Owner.Exec(ctx, `UPDATE bots SET max_goals = 1 WHERE id = $1`, annBot); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
 		VALUES (1, $1, $2, 'Second active', 'Conflict', 'auditing')`, annBot, annThread); err == nil {
 		t.Error("a second active/auditing goal on the same bot was accepted")

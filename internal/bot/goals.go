@@ -506,9 +506,13 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 	if err != nil {
 		return Goal{}, err
 	}
+	var older bool // a paused bot's wait until it goes on
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status = 'queued')`, b.ID).Scan(&older); err != nil {
+		return Goal{}, err
+	}
 	status := GoalQueued
 	var nextAfter *time.Time
-	if start && len(running) < b.goalsAtOnce() {
+	if start && !older && len(running) < b.goalsAtOnce() {
 		status = GoalActive
 		if in.SourceTurnID != "" && in.CreatedBy != GoalCreatedByDelegate {
 			t := now.Add(goalSelfCreateGap)

@@ -125,6 +125,12 @@ func TestABotWorksOnTwoGoalsAndTheRestWaitOldestFirst(t *testing.T) {
 	f.maxGoals("scout", 5)
 	f.pass()
 	f.wantGoals("scout", "A canceled, B active, C active, D active, E active", "with room for five")
+	// a paused bot starts none, and a new one does not go before those that wait
+	f.exec(`UPDATE bots SET status = 'paused' WHERE slug = 'scout'`)
+	f.exec(`UPDATE bot_goals SET status = 'canceled' WHERE title IN ('B', 'C')`)
+	f.exec(`UPDATE bot_goals SET status = 'queued' WHERE title = 'E'`)
+	f.makeGoals("scout", "F")
+	f.wantGoals("scout", "A canceled, B canceled, C canceled, D active, E queued, F queued", "with the bot paused")
 	f.maxGoals("scout", 0)
 	if n := f.count(`SELECT count(*) FROM bots WHERE slug = 'scout' AND max_goals IS NULL`); n != 1 {
 		t.Error("0 is not kept as the default")
