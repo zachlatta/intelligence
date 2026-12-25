@@ -117,7 +117,12 @@ func TestBotPDWIsTheTurnsAgentsAlone(t *testing.T) {
 	if code, _ := g.call(t, testOtherBotID, "GET", "/api/tools", placeholderBearer, ""); code != 200 {
 		t.Fatalf("on its own: %d", code)
 	}
-	want := []string{`gateway POST /pdw/api/tools/sql?x=1 Bearer igt_agent-a {"q":1}`, `gateway GET /pdw/api/tools Bearer igt_agent-b `}
+	// a shell that dropped PDW_SECRET_TOKEN: pdw sends the host's login, and is the bot all the same
+	if code, _ := g.call(t, testOtherBotID, "GET", "/api/tools", "host-1:host-login", ""); code != 200 {
+		t.Fatalf("with the host's login: %d", code)
+	}
+	want := []string{`gateway POST /pdw/api/tools/sql?x=1 Bearer igt_agent-a {"q":1}`, `gateway GET /pdw/api/tools Bearer igt_agent-b `,
+		`gateway GET /pdw/api/tools Bearer igt_agent-b `}
 	if got := g.saw(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("sent %q, want %q", got, want)
 	}
