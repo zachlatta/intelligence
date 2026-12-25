@@ -1615,6 +1615,8 @@ def folds(browser):
         fold.locator("button").click()
         expect(app.row("Reply 125.")).to_have_count(1)
         check(abs(y() - was) <= 1, f"opening a fold moved it from {was} to {y()}")
+        app.chat.locator("[data-fold-close]").scroll_into_view_if_needed()
+        app.still()  # at the chat's end the page puts its place right, which moves the button for some frames
         app.chat.locator("[data-fold-close]").click()
         expect(app.row("Reply 125.")).to_have_count(0)
         expect(fold).to_be_in_viewport()
