@@ -26,7 +26,7 @@ export interface ThreadState {
   /** updating: messages are this device's saved copy, shown until the stream is ready; nothing else here is known yet, so no card or post in them can be used. */
   updating?: boolean;
   messages: BotStreamMessage[]; // by id, each once
-  turns: BotStreamTurn[]; // this thread's newest, newest first
+  turns: BotStreamTurn[]; // this thread's newest, newest first, and older ones whose work a reply here still names
   starts: BotStreamStart[]; // its turns that could not start, newest first
   bot: BotStreamState | null; // what the bot is doing in this thread, and which of its threads are at work
   live: Record<string, BotStreamActivity>; // by turn
@@ -167,6 +167,21 @@ function withTurns(messages: BotStreamMessage[], turns: BotStreamTurn[]): BotStr
   return changed ? next : messages;
 }
 
+/** At most this many turns are kept for the line their work folded to. */
+const PAST_TURNS = 100;
+
+/** pastTurns are those of turns that are done and say what they did, but for those in newer: a reply keeps that line when its turn is no longer among the newest. */
+export function pastTurns(turns: BotStreamTurn[], newer: ReadonlySet<string> = new Set()): BotStreamTurn[] {
+  return turns.filter((x) => x.status === "succeeded" && x.work && !newer.has(x.id)).slice(0, PAST_TURNS);
+}
+
+/** withEarlier is a with the steps that an activity before it, was, had and it no longer sends. With none of those in both, some between them are not known. */
+function withEarlier(a: BotStreamActivity, was: BotStreamActivity | undefined): BotStreamActivity {
+  const from = a.steps[0]?.seq;
+  if (!a.earlier || !was || from === undefined || !was.steps.some((s) => s.seq === from)) return a;
+  return { ...a, steps: [...was.steps.filter((s) => s.seq < from), ...a.steps], earlier: was.earlier };
+}
+
 /** withoutEnded drops what turns that ended while the stream was away had been writing. */
 function withoutEnded(t: ThreadState): ThreadState {
   let live = t.live;
@@ -196,10 +211,10 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "ready":
       return { ...withoutEnded(t), bot: data as BotSSEEventMap["ready"], ready: true, older: t.older === "failed" ? "" : t.older, newer: t.newer === "failed" ? "" : t.newer };
     case "turns": {
-      const turns = (data as BotSSEEventMap["turns"]).turns;
+      const newest = (data as BotSSEEventMap["turns"]).turns;
       // a turn's end arrives just before its reply: its live bubble waits for that, or for the
       // empty activity that follows, so the reply takes its place without a gap
-      return { ...t, turns, messages: withTurns(t.messages, turns) };
+      return { ...t, turns: [...newest, ...pastTurns(t.turns, new Set(newest.map((x) => x.id)))], messages: withTurns(t.messages, newest) };
     }
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
@@ -224,7 +239,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
       if (!a.turnId) return Object.keys(t.live).length ? { ...t, live: {} } : t;
       const posted = t.posted[a.turnId];
       if (posted && (!a.text || posted.text === a.text)) return t; // the reply it posted, still in its transcript, or what it does after
-      return { ...t, live: { ...t.live, [a.turnId]: a } };
+      return { ...t, live: { ...t.live, [a.turnId]: withEarlier(a, t.live[a.turnId]) } };
     }
   }
   return t;
@@ -264,12 +279,15 @@ function activeTurn(t: ThreadState): BotStreamTurn | undefined {
   return running.find((x) => x.id === t.bot?.activeTurnId) ?? running[0];
 }
 
+/** WRITING is what the server says a turn does while its reply comes (bots_stream.go). */
+export const WRITING = "Writing its reply";
+
 /** doingNow is what a turn at work is doing, in plain words. */
 export function doingNow(turn: BotStreamTurn, doing: string | undefined): string {
   return doing || (turn.status === "starting" ? "Getting started" : "Thinking…");
 }
 
-/** LiveStatus is the thread's turn at work: what it is doing now, and the steps before that, oldest first. */
+/** LiveStatus is the thread's turn at work: what it is doing now, and the steps before that, oldest first, but for its thoughts, which are in the chat. */
 export interface LiveStatus {
   turn: BotStreamTurn;
   text: string;
@@ -281,8 +299,12 @@ export function liveStatus(t: ThreadState): LiveStatus | null {
   if (!turn) return null;
   const activity = t.live[turn.id];
   const posted = t.posted[turn.id];
-  if (!activity && posted) return { turn, text: "Finishing up", steps: posted.steps };
-  return { turn, text: doingNow(turn, activity?.doing), steps: activity?.steps ?? [] };
+  if (!activity && posted) return { turn, text: "Finishing up", steps: named(posted.steps) };
+  return { turn, text: doingNow(turn, activity?.doing), steps: named(activity?.steps ?? []) };
+}
+
+function named(steps: BotStreamStep[]): BotStreamStep[] {
+  return steps.filter((s) => !s.thinking);
 }
 
 /** threadStatus is the chat header's word for a thread with no turn at work (liveStatus); "" when idle. */
@@ -316,7 +338,7 @@ export interface OutMessage {
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */
 export type ChatItem =
-  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; startedAt?: string; start?: BotStreamStart; next?: boolean; post?: BotStreamPost }
+  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; did?: BotStreamTurn; start?: BotStreamStart; next?: boolean; post?: BotStreamPost }
   | { kind: "out"; key: string; out: OutMessage }
   | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null; to: string }
   | { kind: "failed"; key: string; turn: BotStreamTurn }
@@ -489,7 +511,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     const start = asked.get(m.turnId) === m.id ? starts.get(m.turnId) : undefined;
     const post = m.post && (posts.get(m.post.id) ?? m.post);
     items.push({ kind: "message", key, message: m, steps: first ? (t.posted[m.turnId]?.steps ?? []) : [], agentUrl: m.role === "bot" ? (turn?.agentUrl ?? "") : "",
-      ...(first && turn?.startedAt && { startedAt: turn.startedAt }), ...(start && { start }), ...(post && { post }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
+      ...(first && turn && { did: turn }), ...(start && { start }), ...(post && { post }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
     if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === m.id) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
   };
   for (const m of read) {

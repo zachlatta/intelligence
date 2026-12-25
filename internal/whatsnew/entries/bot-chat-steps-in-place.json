@@ -1,0 +1,8 @@
+{
+  "id": "bot-chat-steps-in-place",
+  "released": "2026-12-25",
+  "title": "See what a bot is doing, right in its chat",
+  "summary": "While a bot works, its steps now appear one by one in its chat (/bots), with a light over the one that runs. Tap a step to see the command and its output, or the change made to a file, without leaving the chat. Its thinking is there too, as a quiet line that opens on a tap. When it is done, the steps fold to one line, such as Changed 2 files and ran 3 commands, which opens them all again. If you scrolled up to read, nothing moves.",
+  "media": "bot-chat-steps-in-place.gif",
+  "mediaAlt": "A bot's chat on a phone-sized local instance with throwaway data: steps appear one by one under Working, fold to Changed 2 files and ran 1 command, and a tap opens them, then the output of a test and a thought."
+}
