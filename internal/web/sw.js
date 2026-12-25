@@ -129,11 +129,14 @@ function isBotsURL(url) {
   }
 }
 
-// shellResponse is the static page. saved: the server may well be there, and the app says nothing of being offline.
+// shellResponse is the static page, framed only by this site, as the server's pages are. saved: the server may well be there, and the app says nothing of being offline.
 function shellResponse(html, saved) {
   return new Response(saved ? html.replace('data-offline-shell="1"', 'data-offline-shell="saved"') : html, {
     status: 200,
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    headers: {
+      "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+      "Content-Security-Policy": "frame-ancestors 'self'", "X-Frame-Options": "SAMEORIGIN",
+    },
   });
 }
 

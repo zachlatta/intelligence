@@ -91,6 +91,9 @@ if the workflow changes. Read their status, before/after snapshots and undo reco
 `query` against the proposal relations above. Browser approval/undo refuse conflicting
 later edits. CLI host keys are not MCP credentials.
 
+Only the owner approves a proposal filed here. For one that another bot or agent may approve, file it with the
+`intelligence` CLI in your own session on your host.
+
 To propose a run (not start one), call `propose_mutation` with
 `{"operation":"run","workflowId":"<workflow UUID>","input":"Full task text","summary":"Why this run is needed"}`.
 `input` is required only for runs. Optional `baseVersion` must match; otherwise the current

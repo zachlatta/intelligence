@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -131,7 +132,7 @@ func TestHostKeySchedulesWaitForApproval(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/run", `{}`, asHost); rec.Code != http.StatusForbidden {
 		t.Fatalf("host run of a pending schedule = %d %s, want 403", rec.Code, rec.Body)
 	}
-	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
+	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", versionBody(shownVersion(t, h, id, "approve")), sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
 		t.Fatalf("browser approve = %d %s", rec.Code, rec.Body)
 	}
 	// A run's stop condition ends its own schedule with the host's key.
@@ -218,7 +219,7 @@ func TestAStagedScheduleIsApprovedPausedAndResumedByItsHost(t *testing.T) {
 	if !strings.Contains(get(t, h, "/schedules/"+id, nil).Body.String(), `data-ws-action="approve"`) {
 		t.Error("a staged schedule's page should offer Approve")
 	}
-	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "paused" {
+	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", versionBody(shownVersion(t, h, id, "approve")), sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "paused" {
 		t.Fatalf("browser approve = %d, status %s: want it kept paused", rec.Code, scheduleStatus(t, h, id))
 	}
 	if strings.Contains(get(t, h, "/schedules", nil).Body.String(), `data-ws-action="approve" data-schedule="`+id+`"`) {
@@ -226,5 +227,124 @@ func TestAStagedScheduleIsApprovedPausedAndResumedByItsHost(t *testing.T) {
 	}
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/resume", `{}`, asHost); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
 		t.Fatalf("host resume after approval = %d, status %s", rec.Code, scheduleStatus(t, h, id))
+	}
+}
+
+// shownVersion is the version the page of schedule id gives its action button, or "" with none.
+func shownVersion(t *testing.T, h http.Handler, id, action string) string {
+	t.Helper()
+	page := get(t, h, "/schedules/"+id, nil).Body.String()
+	button := regexp.MustCompile(`<button[^>]* data-ws-action="` + action + `" data-schedule="` + id + `"[^>]*>`).FindString(page)
+	if button == "" {
+		t.Fatalf("the page of schedule %s has no %s button", id, action)
+	}
+	if m := regexp.MustCompile(` data-version="([0-9]+)"`).FindStringSubmatch(button); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func versionBody(version string) string { return `{"version":"` + version + `"}` }
+
+// What a browser does with a schedule that was never approved names the version its page showed: an older
+// one is 412, none is 400, and neither changes the schedule or starts a run.
+func TestAnUnapprovedScheduleIsActedOnAsShown(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	wf := scheduleWorkflow(t, h)
+	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
+	for _, c := range []struct {
+		action, staged, status string
+		done                   int
+		after                  string
+	}{
+		{"approve", "", "pending_approval", http.StatusNoContent, "active"},
+		{"approve", `,"paused":true`, "paused", http.StatusNoContent, "paused"},
+		{"resume", `,"paused":true`, "paused", http.StatusNoContent, "active"},
+		{"run", `,"paused":true`, "paused", http.StatusCreated, "paused"},
+	} {
+		what := c.action + " of a " + c.status + " schedule"
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			runs := func(id string) (n int) {
+				t.Helper()
+				if err := d.Owner.QueryRow(t.Context(), "SELECT count(*) FROM workflow_runs WHERE schedule_id = $1", id).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			code, status, id := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Watch","input":"Watch.","every":"1h"`+c.staged+`}`)
+			if code != http.StatusCreated || status != c.status {
+				t.Fatalf("%s: create = %d %s", what, code, status)
+			}
+			path := "/api/workflow-schedules/" + id + "/" + c.action
+			refused := func(why string, as http.Handler, header map[string]string, body string, want int, says string) {
+				t.Helper()
+				rec := call(t, as, http.MethodPost, path, body, header)
+				if rec.Code != want || !strings.Contains(rec.Body.String(), says) {
+					t.Errorf("%s, %s = %d %s, want %d saying %q", what, why, rec.Code, rec.Body, want, says)
+				}
+				var approved bool
+				if err := d.Owner.QueryRow(t.Context(), "SELECT approved_at IS NOT NULL FROM workflow_schedules WHERE id = $1", id).Scan(&approved); err != nil {
+					t.Fatal(err)
+				}
+				if got := scheduleStatus(t, h, id); got != c.status || approved || runs(id) != 0 {
+					t.Errorf("%s, %s: left it %s, approved %v, with %d runs", what, why, got, approved, runs(id))
+				}
+			}
+			read := shownVersion(t, h, id, c.action)
+			if read == "" {
+				t.Errorf("%s: its button names no version", what)
+				read = "1"
+			}
+			if !strings.Contains(get(t, h, "/schedules", nil).Body.String(), `data-ws-action="`+c.action+`" data-schedule="`+id+`" data-version="`+read+`"`) {
+				t.Errorf("%s: the list's button names no version", what)
+			}
+			if rec := call(t, anon(h), http.MethodPut, "/api/workflow-schedules/"+id, `{"input":"Watch something else."}`, asHost); rec.Code != http.StatusNoContent {
+				t.Fatalf("%s: edit = %d %s", what, rec.Code, rec.Body)
+			}
+			if c.staged != "" { // the edit made it wait, no longer paused
+				if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/pause", `{}`, asHost); rec.Code != http.StatusNoContent {
+					t.Fatalf("%s: pause = %d %s", what, rec.Code, rec.Body)
+				}
+			}
+			refused("by a host key", anon(h), asHost, `{}`, http.StatusForbidden, "browser")
+			refused("with no version", h, sameOriginFetch, `{}`, http.StatusBadRequest, "reload the page and review")
+			refused("with an empty version", h, sameOriginFetch, `{"version":""}`, http.StatusBadRequest, "reload the page and review")
+			refused("with a version that is none", h, sameOriginFetch, `{"version":"x"}`, http.StatusBadRequest, "version")
+			refused("with an older version", h, sameOriginFetch, versionBody(read), http.StatusPreconditionFailed, "review it again")
+
+			rec := call(t, h, http.MethodPost, path, versionBody(shownVersion(t, h, id, c.action)), sameOriginFetch)
+			if got := scheduleStatus(t, h, id); rec.Code != c.done || got != c.after {
+				t.Errorf("%s, as shown = %d %s, then %s; want %d, then %s", what, rec.Code, rec.Body, got, c.done, c.after)
+			}
+		})
+	}
+}
+
+// An approved schedule is resumed and run with no version, from a browser and with a host's key.
+func TestAnApprovedScheduleResumesAndRunsWithNoVersion(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	wf := scheduleWorkflow(t, h)
+	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
+	_, _, id := createSchedule(t, h, sameOriginFetch, `{"workflowId":"`+wf+`","name":"Watch","input":"Watch.","every":"1h","overlap":"allow"}`)
+	for who, c := range map[string]struct {
+		h      http.Handler
+		header map[string]string
+	}{"browser": {h, sameOriginFetch}, "host key": {anon(h), asHost}} {
+		for _, step := range []struct {
+			action string
+			want   int
+		}{{"pause", http.StatusNoContent}, {"run", http.StatusCreated}, {"resume", http.StatusNoContent}, {"run", http.StatusCreated}} {
+			if rec := call(t, c.h, http.MethodPost, "/api/workflow-schedules/"+id+"/"+step.action, `{}`, c.header); rec.Code != step.want {
+				t.Errorf("%s by a %s = %d %s, want %d", step.action, who, rec.Code, rec.Body, step.want)
+			}
+		}
+	}
+	if v := shownVersion(t, h, id, "run"); v != "" {
+		t.Errorf("Run now of an approved schedule names version %s, so a page read before its last run would be refused", v)
 	}
 }

@@ -108,6 +108,8 @@ One binary, with these commands:
   of the account's runs, private repositories or hosts, and says what to write instead.
 - `intelligence environment check [file]`: checks a repository's `.intelligence/environment.yaml`
   offline and prints what a V2 run would start with (Repository environments (V2), below).
+- `intelligence clean-transcripts`: run where the server runs, finds the secrets in transcript entries stored
+  before new ones were hidden, and hides them with `--apply` (Secrets in transcripts, below).
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
   `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` for Web Push notifications (`-subject mailto:you@example.com`).
 - `intelligence version`: prints the commit the binary was built from.
@@ -208,7 +210,8 @@ The hierarchy is hosts > workspaces > agents:
   through the account's own read-only Postgres role with RLS enforced and writes refused: name,
   prefix, SHA-256 hash, creation, expiry, last-used and revocation times; the view
   `sql_read_token_status` omits the hash and adds `active`; managed on **Account -> Read-only SQL
-  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`) and
+  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`, and all revoked by a
+  password change) and
   `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
 - `audit_events` and the unified view `audit_log`: append-only audit trail answering "who did this,
   when, and from where?" across the whole account without touching secrets, tokens, passwords, key
@@ -555,14 +558,14 @@ single-use, so two holders of one race and kill it; Google caps a login at 100 r
 Intelligence therefore holds **one dedicated grant per login**, signed in apart from every host's
 own, and is the only thing that ever refreshes it (`internal/subbroker`).
 
-- **Enroll** on an enrolled host (never a devbox): `intelligence broker enroll claude --login
+- **Enroll** on an enrolled permanent host (the server refuses a burst devbox): `intelligence broker enroll claude --login
   <email>` (also `codex`, `antigravity`). It runs the provider's own sign-in inside a throwaway
   directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `HOME` for `agy`; in `XDG_RUNTIME_DIR` where
   the host has one), so no login a host's tools use is touched, posts the credential file it wrote
   to `POST /api/broker/logins` with the host's key, and zeroes and removes the directory. The
   server seals it in `broker_provider_logins`. `--from-file <path>` sends a file made another way
   and refuses the host's live credential files. A Codex or Antigravity file that names another
-  email is refused. Enrolling a login again replaces its grant in place. macOS keeps Claude and
+  email is refused, by the CLI and by the server. Enrolling a login again replaces its grant in place. macOS keeps Claude and
   Antigravity logins in the Keychain, so enroll those from a Linux host.
 - **Refresh.** Every minute the server refreshes each login that is due, one at a time under one
   advisory lock, so two server instances never spend a refresh token twice: Claude every 6 hours
@@ -2841,7 +2844,8 @@ eligible host fails atomically and leaves the draft intact. Discussion never app
 }
 ```
 
-To propose a run, use the same route (or MCP `propose_mutation`) with:
+To propose a run, use the same route (or MCP `propose_mutation`, whose proposals only Zach approves, never an
+agent token or bot session: Who filed a proposal, below) with:
 
 ```json
 {"operation":"run","workflowId":"<workflow UUID>","input":"The full task to perform","summary":"Why this run is needed"}
@@ -2865,7 +2869,8 @@ do not intend to change. Proposals cannot choose a default workflow; an update p
 choice while its trigger remains `task`.
 
 To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`), use the
-same route (or MCP `propose_mutation`, or `intelligence bot propose create|update|delete|unarchive`):
+same route (or `intelligence bot propose create|update|delete|unarchive`, or MCP `propose_mutation`, whose
+proposals only Zach approves):
 
 ```json
 {"operation":"bot_create","summary":"Create Scout bot","bot":{"slug":"scout","name":"Scout","modelGroup":"frontier_model","runtime":"paseo","files":{"NOTES.md":"Initial notes.\n"}}}
@@ -2949,7 +2954,8 @@ email-trigger overlap and default conflicts. Existing runs retain their original
 The account-token MCP endpoint (below) also exposes `propose_mutation`, `withdraw_mutation`,
 and `propose_mutation_help` alongside its existing SQL and transcript tools. MCP proposals record
 `mcp:<token id>` as the authenticated proposer. A token can withdraw or replace only its own
-pending proposals. Neither MCP tokens nor host keys can approve, reject or undo.
+pending proposals. Neither MCP tokens nor host keys can approve, reject or undo by themselves; the links in review
+cards can (Threat model, below). An agent token or bot session approves no proposal filed through MCP.
 Configure `PUBLIC_URL` to the browser-facing origin so approval links use the correct external URL.
 
 On an enrolled host, the CLI reads the same host configuration as run moves:
@@ -3028,8 +3034,8 @@ or a run's sign-off inline in the chat:
   proposal-targeted `workflow_prefill` results include a presigned `embedURL`
   (`<PUBLIC_URL>/embed/workflow-proposals/{id}?token=...`), which the card frames inside the chat
   without needing cookies or an embedded login (third-party and partitioned cookies are dropped in
-  sandboxed MCP App hosts). Each token is HMAC-SHA256 signed with a server-only key derived from
-  the database read-only role password, scoped strictly to one account and one proposal UUID,
+  sandboxed MCP App hosts). Each token is HMAC-SHA256 signed with a server-only key
+  (`EMBED_SIGNING_KEY`, or by default one derived from the database read-only role password), scoped strictly to one account and one proposal UUID,
   expires after 24 hours, and is invalidated automatically if the account's password changes.
   Approve and reject (`POST /embed/api/workflow-proposals/{id}/approve|reject`) require that
   presigned token in `X-Embed-Token`, `sameOrigin` and `application/json`, and read or set no
@@ -3194,7 +3200,8 @@ that asked can never sign off its own work. Each presigned embed token is strict
 and one proposal, schedule, agent token request or run (a run's for one ask) (never a general session, never
 accepted on `/api/*` or `/api/sql`, never valid for another, and never able to undo, sign off or answer
 asks on its own: a sign-off's link does so only with the account password typed beside it), expires after 24
-hours, and is invalidated on password change; `resources/read` returns no secrets or tokens, and
+hours, and is invalidated on password change and when the signing key changes (`EMBED_SIGNING_KEY`). Whoever
+has the link can use it until then, so stored transcripts hide its token (Secrets in transcripts); `resources/read` returns no secrets or tokens, and
 `/embed/*` refuses any `Authorization` header. When `PUBLIC_URL` is not configured, no `embedURL`
 is minted and approval requires opening `approvalURL` in a signed-in browser. The inner approval
 iframe runs on Intelligence's own origin (or, under a sandbox without `allow-same-origin`, on an
@@ -3252,7 +3259,7 @@ token in a host-only cookie (HttpOnly, Secure, SameSite=Lax, 30 days). Lax lets 
 cookie when opening a top-level link from email. A direct visit with an existing Strict cookie
 updates its attributes and preserves the token and expiration. Postgres keeps only the token hash.
 The fixed expiry is 30 days from sign-in. Signing out ends that session, and changing the password
-ends all of them.
+ends all of them, and revokes the account's MCP tokens and read-only SQL tokens.
 
 The `sessions` table exposes `user_agent` and `created_from_path` through read-only SQL. The path
 records the page the browser was trying to reach when it signed in or created an account. It keeps
@@ -3289,7 +3296,7 @@ session tokens and host keys are not accepted at `/mcp`. MCP tokens work only th
 sign in to a browser or authorize a write API. Each reads through its account's own Postgres login
 role and the same read-only transaction, timeout and row limits as `/api/sql`. The proposal
 write tools may create/withdraw proposal rows or post discussion comments through the engine; only a browser-session approval
-can apply them. MCP tokens never authorize approval, rejection, undo or direct write APIs. Cross-origin requests are refused, with no CORS support. Set `PUBLIC_URL` to the
+can apply them. MCP tokens never authorize approval, rejection, undo or direct write APIs; a review card's presigned link is separate (Threat model, above). Cross-origin requests are refused, with no CORS support. Set `PUBLIC_URL` to the
 external HTTPS origin when a proxy terminates TLS, so an Origin header can be checked against it;
 server-to-server clients normally send no Origin.
 
@@ -3305,7 +3312,7 @@ read-only SQL role and makes changes by calling these JSON APIs from the browser
   only its SHA-256 hash is stored, and it expires after 90 days. Keep it as a secret.
 - `DELETE /api/mcp-tokens/{id}`: revoke one of the account's credentials (204, or 404 if absent).
   Both routes require the browser session and the usual same-origin checks. There is no MCP write
-  tool for credentials. Changing the account password revokes all its MCP tokens too; signing out
+  tool for credentials. Changing the account password revokes all its MCP tokens too (and its read-only SQL tokens); signing out
   one browser leaves integrations running.
 - Read credential IDs, creation and expiry through SQL:
   `SELECT id, created_at, expires_at FROM mcp_tokens ORDER BY created_at DESC`.
@@ -3538,6 +3545,10 @@ Ending from a run (below) says.
   resumes it when it chooses, so a cutover from another scheduler starts it on the minute. In an
   MCP Apps chat such as T3 Code, `show_schedule` shows a schedule waiting for approval with an
   inline Approve that approves only the version shown (Inline review cards, above).
+- **Approved as read.** Approve in a browser names the version its page showed (`{"version"}`, the
+  schedule's `updated_at` in microseconds), and so do Resume and Run now on a schedule that was never
+  approved. A schedule changed since is `412`, and no version is `400`; either way nothing changes,
+  and the page says to review it again. Once approved, Resume and Run now need no version.
 - **Model.** `modelGroup` (a model group's token: Model groups, below), or `provider` and `model`
   (with `thinking`), replaces the workflow's orchestrator model for the schedule's runs. Either
   replaces the other; none is the workflow's own. A group is asked at each run.
@@ -3545,8 +3556,7 @@ Ending from a run (below) says.
   the schedule stays as it is, firing with its approved model, and the change waits beside it
   (`workflow_schedules.pending_model`). `/schedules` lists every such change with what each uses now
   and what was asked for, and approves one, or all it lists at once; **Keep current**
-  (`POST .../keep-model`) turns one down. An approval names the version shown (`{"version"}`, the
-  schedule's `updated_at` in microseconds), so a model asked for since is refused with `412`. Any
+  (`POST .../keep-model`) turns one down. An approval names the version shown, so a model asked for since is refused with `412`. Any
   other change with a host key, alone or with the model, still stops the schedule until it is
   approved.
 
@@ -3556,7 +3566,7 @@ Ending from a run (below) says.
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
 names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
 `"runsMayEnd"` lets its V2 runs end it, `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
-only) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
+only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
 signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
 schedules.
 
@@ -5064,6 +5074,33 @@ runs it started or its bot owns, with a reason). Every proposal edit records a n
 resets any prior approval; every proposal action records which token or session acted, on Zach's
 behalf, in `workflow_proposal_events` and `agent_approval_token_uses`.
 
+**Who filed a proposal.** An agent token or bot session approves a proposal only when the server's own record says
+who filed it, who edited it and who approves it, and that they are not the same (`internal/workflow/proposal_filer.go`).
+Every other one is refused (403) and waits for Zach. This is about tokens and sessions: Zach's own approvals, in
+the browser or through a review card's link (Threat model, above), are not checked this way.
+
+- *The filer* is on record when a host's key filed the proposal and named an agent that host has reported
+  (`filed_by_agent_id`, from the `X-Paseo-Agent-Id` header the `intelligence` CLI sends in an agent's
+  session). A proposal through an MCP token never has one, so none that comes through PDW: its callers share the token.
+- *The approver*, with a token, is the agent that asked for it (`requested_agent_id`), on record when the host it asked
+  from has reported that agent. An agent that edited with a token is known the same way, and a bot by its session.
+- *A bot's session* approves only from a live turn whose agent is on record: `bot_turns.agent_id`, reported by
+  the turn's host. In the first moments of a turn the server may not have it yet; the refusal says to try again
+  in a minute or two. A container turn has no agent that a host reports, so the run token of the turn's own
+  container stands for it.
+- What an agent calls itself when it approves can refuse, never permit.
+- An agent whose record is gone, or that was started by one whose record is gone, is not on record.
+- *How far that goes.* V1 host keys are shared by all the agents on a host, so the key proves the host, not the
+  agent.
+- *Its own.* A bot is its session, the agents of its turns and of all their starts (also one that was replaced or
+  came late), the agents those started and the tokens any of them asked for. While a start that was sent may have
+  made an agent and names none, an agent made on its host from 10 minutes before the start was asked for to an hour
+  after it expires counts as the bot's too, unless it is known to be another bot's. An agent that is no bot's
+  counts as one with those that started it, those it started, and those the same agent started. What one of them
+  filed or edited, none of them approves.
+- *What the filer wrote.* When `proposed_by` names the approving bot (`bot:<slug>`, `bot/<slug>`, either with its
+  turn, the bare slug or name, or one of its turns), that refuses the approval; no name in it ever allows one.
+
 **A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by
 UUID; none deleted, none another account's: each is refused, 400, naming it, when asked for and
 when approved). It covers every run of those workflows: runs already in progress, including one
@@ -6389,7 +6426,7 @@ thread nor a routine holds up the main chat. The rules:
   goal rounds and routines never take the last. It holds from the next turn on, with no restart.
 - *Raising it for one bot*. The owner: `PUT /api/bots/{id} {"maxTurns": 3}`, or with an agent token
   that has `bot_edit`, `intelligence bot update <bot> --max-turns 3`. An agent proposes it for the
-  owner to approve, with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":
+  owner to approve (nobody else can, when it comes through MCP), with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":
   "<bot>", "summary": "Chat while it works", "bot": {"maxTurns": 3}}`, or with the command line,
   `intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"`; both
   answer the `approvalURL`, whose page shows **Turns at once**. The same with `1` (or `0`, the
@@ -7134,7 +7171,7 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`, `bot_reflect`,
   `bot_gate_test` or `bot_gate_test_command`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
-- Any agent (through MCP `propose_mutation` or host-key `POST /api/workflow-proposals` /
+- Any agent (through MCP `propose_mutation`, whose proposals only Zach approves, or host-key `POST /api/workflow-proposals` /
   `intelligence bot propose create|update|delete|unarchive`) can propose creating, updating (including model
   group, runtime, primary and files), archiving or bringing back a bot (`bot_create`,
   `bot_update`, `bot_delete`, `bot_unarchive`) for human review on `/workflow-proposals/{id}` or inline in an MCP App
@@ -7380,7 +7417,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   or result advertises `_meta.ui.resourceUri`) mount inline under bot replies inside a pure native
   MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
   fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
-  `embedURL`s on read (never stored in Postgres). A card sent again reaches its running app only when
+  `embedURL`s on read (`bot_mcp_app_invocations` keeps none, and a stored transcript hides their tokens). A card sent again reaches its running app only when
   what it says changed or the app's link has expired, so a panel being filled in is not reloaded. First-party `ui://intelligence/review` apps
   forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, deciding one change for
   the ticked bots of a group, and undoing a proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
@@ -7934,6 +7971,35 @@ agent, which starts a closed agent again. An agent's transcript is copied while 
 kept after Paseo closes it; one closed before syncing reached it has none until it is opened again.
 A transcript goes when its agent is gone from a connected host's report (archived), unless a
 workflow run retains that agent or it ran a bot's turn; a host that loses its daemon keeps its transcripts.
+
+**Secrets in transcripts.** Before an entry is stored, what looks like a secret in any string of its item
+(object keys too) becomes `[REDACTED]`, and `kind`, `text` and what is made from them (interruptions, a
+bot's final answer, handoffs) read the hidden copy. An entry sent again is hidden again. The rules are in
+`internal/redact`, one set shared with session handoffs. Stored entries get only its precise ones: passwords in
+URLs, private keys (also only their start or end), keys and tokens of known shape, signed tokens (JWTs),
+password hashes, and the tokens of embed links.
+
+A URL's password is what stands between `user:` and the last `@` before its host, also when it starts with an
+`@` or the URL's slashes are escaped (`:\/\/`): 4 characters or more, or fewer with an `@` among them. A database
+URL's may hold `/`, `?` and `#` before its first `@`, and is hidden when cut off too. Left out:
+
+- a password in a URL's query (`?password=`, `?pwd=`), or after a user name that holds an `@` or is over 64
+  characters;
+- one that starts with `'`, `{`, `[`, `*` or `%(`, is `$` and capitals only (also up to its first `@`), or is a
+  lone `%` or `$` up to its first `@`;
+- one that holds a double quote, a backtick, `<`, `>`, a space or a backslash; in a database URL a `/` first,
+  after one or two digits or after the first `@`, or any `/` when the scheme is in capitals; in any other URL a
+  `/`, `?` or `#`;
+- what reads as something after the URL: a port and then a comma, `;`, `&` or the like, and what follows such a
+  mark after an `@` and a name with a dot (a URL, a comma and an address: the address stays).
+
+Also left out, since they would change ordinary code: `NAME=value` and `"name": "value"` by the name alone,
+headers, and command-line flags. Nor is a secret found that is split between two entries or two strings of a
+list, or encoded (base64).
+
+`intelligence clean-transcripts`, run where the server runs, finds the entries stored before by the same rules and
+prints each one's agent id, seq and rule names; with `--apply` it hides them. It reads at most `--limit` entries and
+says where to go on.
 
 **A bot's agent stays readable once archived.** As an agent a bot turn names (`bot_turns.host`,
 `agent_id`) leaves the host's reports, its last row and its workspace's are kept in `bot_turn_agents`
@@ -8605,6 +8671,12 @@ Every page and read route needs a signed-in account and shows only its own hosts
 browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`, `/bots-shell`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
+Only Intelligence's own pages may frame a page, `/login` and `/bots-shell` included
+(`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, set by `page` in
+`internal/web/auth.go`; the service worker sends the same with a Bots page from the device), and
+nothing may frame `/settings` (`'none'`, `DENY`). The panels under `/embed/` are made for other apps to
+frame, each with its own signed token (Inline review cards, above), and carry neither limit.
+
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),
@@ -8818,7 +8890,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   404 for one the account does not have).
   Both sign-in and account creation accept an optional `next` local path for session diagnostics.
 - `PUT /api/account/password` with `{"current", "password"}`: changes the password, signs every
-  browser of the account out and this one in again (204).
+  browser of the account out and this one in again, and revokes the account's MCP tokens and
+  read-only SQL tokens (204).
 - `POST /api/host-enrollments` with `{"host"}` (from a host, no account): 201 with `{"id",
   "code", "secret", "expiresAt"}`. `POST /api/host-enrollments/{id}/key?wait=50s` (at most 1m)
   with `Authorization: Bearer <secret>`: 200 `{"key", "host"}` once the code is entered (once only),
@@ -8846,7 +8919,11 @@ origin (another site's request is refused with 403), and those with a body must 
   "truncated"}`, or 400 with `{"error"}`. At most 10000 rows; 5 seconds per query. It takes a
   signed-in session or a host's key (`Authorization: Bearer`, as `intelligence sql` sends it),
   which reads as the key's account through the same role; a request with a key is never read as a
-  session, and a bad key is 401.
+  session, and a bad key is 401. A session reads only from this site's own pages: a request a browser
+  marks as another origin's (`Sec-Fetch-Site`, or `Origin` without it) or as a navigation
+  (`Sec-Fetch-Mode: navigate`, an address opened as a page) is 403 and runs nothing. A client that
+  sends no such header reads as before, and a key or an SQL token reads whatever they say. No answer
+  is kept by a browser (`Cache-Control: no-store`).
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
 - `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new
@@ -9154,7 +9231,9 @@ origin (another site's request is refused with 403), and those with a body must 
   key>`: `intelligence broker enroll`. Seals `file`, the provider's credential file, as the
   account's broker login (Subscription broker, above). 201 with the login (`id`, `provider`,
   `login`, `status`, `accessExpiresAt`, `loginExpiresAt`, `nextRefreshAt`), never its tokens; 400
-  for a bad provider, login or file; 503 without `INTELLIGENCE_SECRETS_KEY`.
+  for a bad provider, login or file, and for a file that names another email than `login` (compared
+  without case; an alias is another email); 403 for a burst devbox (`hosts.ephemeral`); 503 without
+  `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/broker/leases` with `{"host", "hours"}` (default 8, at most 24): signed-in session
   only. Leases every usable broker login to one of the account's hosts, or extends its live
   leases; `{"leases": [...]}` without files. 404 for a host not in the account.
@@ -9496,6 +9575,9 @@ Server:
 - `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
   in view is too long for the owner is sent back to the bot once (Length of a reply, above). Anything else
   stops the server.
+- `EMBED_SIGNING_KEY`: optional; at least 32 random characters that sign the links review cards frame
+  (`/embed/...?token=`). Unset, the key is derived from the read-only role's password. Set or change it to
+  end every link handed out before; cards mint new ones.
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.

@@ -8,6 +8,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // postRig is a bot whose main chat is only the owner and it, on host-1, and what it asks for.
@@ -258,9 +259,12 @@ func TestASettledRequestClosesItsPost(t *testing.T) {
 			func(r *postRig, id string) {
 				r.owner(http.MethodPost, "/api/workflow-proposals/"+id+"/reject", `{"reason":"Not now"}`, http.StatusOK, nil)
 			}, "not_now"},
-		"approved by an agent": {func(r *postRig) string { return r.proposal("Print the garden signs") },
+		"approved by an agent": {func(r *postRig) string {
+			return needsProposal(r.t, r.h, r.key, r.wf, "Print the garden signs", nil, map[string]string{workflow.AgentHeader: knownFiler})
+		},
 			func(r *postRig, id string) {
 				other := r.turn(r.ownerMain("moss", "Moss"))
+				knownTurn(r.t, r.d, other, "agent-of-moss")
 				grantBotSession(r.t, r.h, r.key, other, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Look after the signs"}`)
 				if rec := call(r.t, anon(r.h), http.MethodPost, "/api/bot-turns/"+other+"/proposals/"+id+"/approve", `{}`, hostJSON(r.key)); rec.Code != http.StatusOK {
 					r.t.Fatalf("approve as an agent = %d %s", rec.Code, rec.Body)

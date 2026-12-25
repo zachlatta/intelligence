@@ -15,8 +15,8 @@ var proposalPrefixRe = regexp.MustCompile(`^[0-9a-f-]{1,36}$`)
 
 // mcpShowProposal answers show_proposal: the account's proposal that ref (an id or unique
 // prefix) names, with its review link and, while it is still pending, a freshly presigned
-// embedURL. A presigned link lasts 24 hours and is not stored anywhere an agent can read it
-// again, so reopening a proposal later needs a new one; this is that path, and unlike
+// embedURL. A presigned link lasts 24 hours, and a stored transcript keeps it without its token
+// (internal/redact), so reopening a proposal later needs a new one; this is that path, and unlike
 // propose_mutation or workflow_prefill it writes nothing. It grants no capability an MCP token
 // lacked: workflow_prefill already returns an embedURL for any of the account's proposals.
 func (a *app) mcpShowProposal(r *http.Request, account int64, ref string) (map[string]string, error) {

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
 )
 
 func TestSQLReadTokenLifecycleAndReadOnlyEnforcement(t *testing.T) {
@@ -130,5 +132,74 @@ func TestSQLReadTokenLifecycleAndReadOnlyEnforcement(t *testing.T) {
 	afterRevoke := call(t, anon(h), http.MethodPost, "/api/sql", `{"query":"SELECT 1"}`, bearer)
 	if afterRevoke.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked SQL token accepted on /api/sql: %d %s", afterRevoke.Code, afterRevoke.Body)
+	}
+}
+
+// A new password ends the account's read-only SQL tokens with its sessions and MCP tokens, and the audit
+// log says how many. A refused change ends none, and no other account's token is touched.
+func TestChangingThePasswordRevokesSQLReadTokens(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	ctx := t.Context()
+	bob := extraAccountFor(t, h, "bob")
+	create := func(a accounts.Account, name string) accounts.SQLReadToken {
+		t.Helper()
+		tok, err := ts.store.CreateSQLReadToken(ctx, a, name, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	one, two, old, bobs := create(ts.acct, "one"), create(ts.acct, "two"), create(ts.acct, "old"), create(bob, "bobs")
+	if ok, err := ts.store.RevokeSQLReadToken(ctx, ts.acct, old.ID); err != nil || !ok {
+		t.Fatalf("revoke: %v %v", ok, err)
+	}
+	const earlier = "2026-01-02 03:04:05+00"
+	if _, err := d.Owner.Exec(ctx, "UPDATE sql_read_tokens SET created_at = $2::text::timestamptz, revoked_at = $2::text::timestamptz WHERE id = $1", old.ID, earlier); err != nil {
+		t.Fatal(err)
+	}
+	reads := func(tok accounts.SQLReadToken, want int) {
+		t.Helper()
+		rec := call(t, anon(h), http.MethodPost, "/api/sql", q("SELECT 1"), map[string]string{"Authorization": "Bearer " + tok.Token})
+		if rec.Code != want {
+			t.Errorf("token %s reads %d %s, want %d", tok.Name, rec.Code, rec.Body, want)
+		}
+	}
+	change := func(current string, want int) {
+		t.Helper()
+		rec := call(t, h, http.MethodPut, "/api/account/password", `{"current":"`+current+`","password":"a brand new password"}`, sameOriginFetch)
+		if rec.Code != want {
+			t.Fatalf("change password: %d %s, want %d", rec.Code, rec.Body, want)
+		}
+		for _, c := range rec.Result().Cookies() {
+			ts.cookie = c // the browser that changed it stays signed in
+		}
+	}
+
+	if page := call(t, h, http.MethodGet, "/account", "", nil).Body.String(); !strings.Contains(page, "revokes all MCP tokens and read-only SQL tokens") {
+		t.Error("the password form does not say that it revokes SQL tokens")
+	}
+	change("not the password", http.StatusUnauthorized)
+	reads(one, http.StatusOK)
+	reads(two, http.StatusOK)
+
+	change(testPassword, http.StatusNoContent)
+	reads(one, http.StatusUnauthorized)
+	reads(two, http.StatusUnauthorized)
+	reads(old, http.StatusUnauthorized)
+	reads(bobs, http.StatusOK)
+
+	var kept bool
+	if err := d.Owner.QueryRow(ctx, "SELECT revoked_at = $2::text::timestamptz FROM sql_read_tokens WHERE id = $1", old.ID, earlier).Scan(&kept); err != nil || !kept {
+		t.Errorf("a token revoked before keeps when it was: %v %v", kept, err)
+	}
+	var counted string
+	if err := d.Owner.QueryRow(ctx, `SELECT coalesce(deleted_counts->>'sql_read_tokens', 'none') FROM audit_events
+		WHERE account_id = $1 AND action = 'account.password_change' AND result = 'done'`, ts.acct.ID).Scan(&counted); err != nil || counted != "2" {
+		t.Errorf("the audit row counts %s SQL tokens, want 2 (%v)", counted, err)
+	}
+	if page := call(t, h, http.MethodGet, "/audit", "", nil).Body.String(); !strings.Contains(page, "2 read-only SQL tokens") {
+		t.Error("/audit does not say how many SQL tokens went")
 	}
 }

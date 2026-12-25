@@ -37,10 +37,21 @@ func brokerError(w http.ResponseWriter, err error) {
 
 // enrollBrokerLogin: POST /api/broker/logins {"provider", "login", "file"}, with a host's key
 // (`intelligence broker enroll`): seals file, the provider's credential file from a fresh
-// dedicated sign-in, as the account's broker login. 201 with the login, never its tokens.
+// dedicated sign-in, as the account's broker login. 201 with the login, never its tokens. Only a
+// permanent host may: a burst devbox leases logins and enrolls none (403).
 func (a *app) enrollBrokerLogin(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		ephemeral, err := hostIsEphemeral(r.Context(), a.cfg.DB, host)
+		if err != nil {
+			log.Printf("broker: enroll from %s: %v", host, err)
+			workflowMessage(w, http.StatusInternalServerError, "could not check this host, so nothing was enrolled; try again")
+			return
+		}
+		if ephemeral {
+			workflowMessage(w, http.StatusForbidden, host+" is a burst devbox, which may not enroll a broker login: enroll it on a permanent host")
+			return
+		}
 		var req struct {
 			Provider string `json:"provider"`
 			Login    string `json:"login"`

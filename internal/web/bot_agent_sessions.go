@@ -159,7 +159,8 @@ func (a *app) botSessionStatus(w http.ResponseWriter, r *http.Request, account i
 }
 
 // actAsBot serves h (an agent token route's handler) for the turn host runs, with its bot's live
-// session, as the bot (bot:<slug>), each use recorded with the turn. pathID is the path value h
+// session, as the bot (bot:<slug>), each use recorded with the turn. What the caller calls itself is kept beside
+// that, for the check of who approves a proposal. pathID is the path value h
 // reads as {id} (the run or the workflow). No session: 401.
 func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workflow.AgentToken) http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +178,7 @@ func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workfl
 			workflowResult(w, "", err)
 			return
 		}
-		r = r.WithContext(workflow.WithBotTurn(r.Context(), turn.ID))
+		r = r.WithContext(workflow.WithTurnCallerAgent(workflow.WithBotTurn(r.Context(), turn.ID), r.Header.Get(workflow.AgentHeader)))
 		r.SetPathValue("id", r.PathValue(pathID))
 		r.Header.Set(workflow.AgentHeader, workflow.BotSessionAgentID(b.Slug))
 		h(t)(w, r)

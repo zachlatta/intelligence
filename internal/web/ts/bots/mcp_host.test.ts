@@ -59,6 +59,28 @@ describe("mcp_host", () => {
     expect(isSafeOpenLinkURL("//evil.example.com/x", "https://intelligence.example.com")).toBe("");
   });
 
+  test("a path stays on its origin, and no link holds a control character", () => {
+    for (const base of ["", "https://intelligence.example.com"]) {
+      for (const path of ["/workflow-runs/1?view=diff&x=a%09b#review", "/", "/bots/chief/pages/a b"]) {
+        expect(isSafeOpenLinkURL(path, base)).toBe(path);
+      }
+      for (const url of ["/\t/other.example.com/x", "/\t\\other.example.com/x", "/a\tb", "/a\u0001b", "/a\u007fb", "/\\other.example.com/x",
+        "//other.example.com/x", "/\n/other.example.com/x", "https://other.exam\tple.com/x"]) {
+        expect(isSafeOpenLinkURL(url, base)).toBe("");
+      }
+      // at either end too, where spaces alone are trimmed
+      for (const link of ["/workflow-runs/1", "https://intelligence.example.com/runs/1"]) {
+        expect(isSafeOpenLinkURL(` ${link} `, base)).toBe(link);
+        for (const code of [...Array(0x20).keys(), 0x7f]) {
+          const c = String.fromCharCode(code);
+          for (const url of [c + link, link + c, ` ${c}${link}`, `${link}${c} `]) {
+            expect([code, isSafeOpenLinkURL(url, base)]).toEqual([code, ""]);
+          }
+        }
+      }
+    }
+  });
+
   test("handles ui/initialize, tool-result delivery, read-only tools/call, size-changed and safe ui/open-link", async () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const win = env.window as unknown as Window;
@@ -129,6 +151,7 @@ describe("mcp_host", () => {
     const opened: string[] = [];
     const toolCalls: Array<{ server: string; name: string; args: Record<string, unknown> }> = [];
     let allowExternal = false;
+    let asked = 0;
 
     const pdwCard: BotStreamCard = {
       id: "33333333-4444-4555-8666-777777777777",
@@ -143,7 +166,10 @@ describe("mcp_host", () => {
       window: win,
       document: env.window.document as unknown as Document,
       openLink: (u) => opened.push(u),
-      confirmOpenLink: () => allowExternal,
+      confirmOpenLink: () => {
+        asked++;
+        return allowExternal;
+      },
       callServerTool: async (server, name, args) => {
         toolCalls.push({ server, name, args });
         return { isError: false, structuredContent: { status: "pending" } };
@@ -181,12 +207,23 @@ describe("mcp_host", () => {
     // External link requires confirmation
     sendFromOpaque({ jsonrpc: "2.0", id: 4, method: "ui/open-link", params: { url: "https://external.example.com/review/1" } });
     expect(opened).toEqual([]);
+    expect(asked).toBe(1);
     expect((posted[3]?.msg as { id: number; error: { code: number } }).error.code).toBe(-32003);
 
     allowExternal = true;
     sendFromOpaque({ jsonrpc: "2.0", id: 5, method: "ui/open-link", params: { url: "https://external.example.com/review/1" } });
     expect(opened).toEqual(["https://external.example.com/review/1"]);
     expect((posted[4]?.msg as { id: number; result: Record<string, unknown> }).result).toEqual({});
+
+    // A link that is not a plain path or address is refused before anyone is asked, and opens nothing.
+    asked = 0;
+    for (const [i, url] of ["/\t/other.example.com/x", "/\t\\other.example.com/x"].entries()) {
+      sendFromOpaque({ jsonrpc: "2.0", id: 50 + i, method: "ui/open-link", params: { url } });
+      const reply = posted.at(-1)?.msg as { id: number; error?: { message: string } };
+      expect([reply.id, reply.error?.message]).toEqual([50 + i, "unsafe url"]);
+    }
+    expect(asked).toBe(0);
+    expect(opened).toHaveLength(1);
 
     // Messages from a different source or a non-null origin are ignored.
     const countBefore = posted.length;

@@ -101,51 +101,6 @@ func agentTokenProposalScopeMatches(t AgentToken, workflowID, repo string) bool 
 	return false
 }
 
-// botTurnAgentIDsTx returns all distinct non-empty Paseo agent_ids that have run turns for botID.
-func botTurnAgentIDsTx(ctx context.Context, tx pgx.Tx, botID string) ([]string, error) {
-	if !uuidRe.MatchString(botID) {
-		return nil, nil
-	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT agent_id FROM bot_turns WHERE bot_id = $1 AND agent_id <> ''`, botID)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
-}
-
-// agentTokenSameActorAsProposal reports whether token t (acting as agentID, plus any Paseo
-// agent_ids belonging to t's bot turns) belongs to the same agent or bot that filed the proposal
-// (checking proposer, proposedBy, and server-recorded filedByAgentID).
-func agentTokenSameActorAsProposal(t AgentToken, agentID string, botAgentIDs []string, proposer, proposedBy, filedByAgentID string) bool {
-	identities := map[string]bool{
-		strings.ToLower("agent-token:" + t.ID): true,
-	}
-	add := func(s string) {
-		s = strings.ToLower(strings.TrimSpace(s))
-		if s == "" {
-			return
-		}
-		identities[s] = true
-		identities["agent:"+s] = true
-		if slug, ok := strings.CutPrefix(s, "bot:"); ok && slug != "" {
-			identities[slug] = true
-		}
-	}
-	add(agentID)
-	add(t.RequestedAgentID)
-	for _, id := range botAgentIDs {
-		add(id)
-	}
-	if t.BotID != "" {
-		identities[strings.ToLower("bot:"+t.BotID)] = true
-	}
-	check := func(s string) bool {
-		s = strings.ToLower(strings.TrimSpace(s))
-		return s != "" && identities[s]
-	}
-	return check(proposer) || check(proposedBy) || check(filedByAgentID)
-}
-
 func agentTokenActorLabel(t AgentToken, agentID string) string {
 	if agentID != "" {
 		return agentID
@@ -161,37 +116,6 @@ func nullableUUID(id string) any {
 		return id
 	}
 	return nil
-}
-
-// agentTokenEditedProposalTx reports whether token t, its bot (including any Paseo agent_id of
-// its turns), or its agent previously edited proposalID (recorded in workflow_proposal_revisions
-// or workflow_proposal_events).
-func agentTokenEditedProposalTx(ctx context.Context, tx pgx.Tx, proposalID string, t AgentToken, agentID string) (bool, error) {
-	var edited bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM workflow_proposal_revisions r
-		WHERE r.proposal_id = $1 AND (
-			r.agent_token_id = $2
-			OR ($3::uuid IS NOT NULL AND r.bot_id = $3::uuid)
-			OR ($4 <> '' AND lower(r.actor_agent_id) = lower($4))
-			OR ($5 <> '' AND lower(r.actor_agent_id) = lower($5))
-			OR ($3::uuid IS NOT NULL AND r.actor_agent_id <> '' AND EXISTS (
-				SELECT 1 FROM bot_turns bt WHERE bt.bot_id = $3::uuid AND bt.agent_id <> '' AND lower(bt.agent_id) = lower(r.actor_agent_id)
-			))
-		)
-	) OR EXISTS (
-		SELECT 1 FROM workflow_proposal_events e
-		WHERE e.proposal_id = $1 AND e.kind = 'edited' AND (
-			e.agent_token_id = $2
-			OR ($3::uuid IS NOT NULL AND e.bot_id = $3::uuid)
-			OR ($4 <> '' AND lower(e.actor_agent_id) = lower($4))
-			OR ($5 <> '' AND lower(e.actor_agent_id) = lower($5))
-			OR ($3::uuid IS NOT NULL AND e.actor_agent_id <> '' AND EXISTS (
-				SELECT 1 FROM bot_turns bt WHERE bt.bot_id = $3::uuid AND bt.agent_id <> '' AND lower(bt.agent_id) = lower(e.actor_agent_id)
-			))
-		)
-	)`, proposalID, t.ID, nullableUUID(t.BotID), strings.TrimSpace(agentID), strings.TrimSpace(t.RequestedAgentID)).Scan(&edited)
-	return edited, err
 }
 
 func (e *Engine) recordAgentTokenProposalRefusal(ctx context.Context, t AgentToken, action, agentID, proposalID string, wfRef any, err error, notFound string) error {
@@ -684,7 +608,8 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 // ApproveProposalWithAgentToken approves a pending proposal in scope using token t. It enforces:
 //   - proposal-approve action is held
 //   - proposal is within token scope
-//   - token/agent/bot did not file or edit the proposal itself
+//   - token/agent/bot did not file or edit the proposal itself, and the server knows who did
+//     (proposal_filer.go)
 //   - privileged proposals (creating/changing a workflow, schedule, secret, or token) require the
 //     separate proposal-approve-privileged permission
 func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken, proposalID, agentID string) (AgentTokenProposalResult, error) {
@@ -762,19 +687,16 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
-		botAgentIDs, err := botTurnAgentIDsTx(ctx, tx, cur.BotID)
+		who, err := approverTx(ctx, tx, cur, agentID)
 		if err != nil {
 			return err
 		}
-		if agentTokenSameActorAsProposal(cur, agentID, botAgentIDs, proposer, proposedBy, filedByAgentID) {
-			return forbidden("an agent approval token or bot session cannot approve a proposal its own agent or bot filed")
-		}
-		edited, err := agentTokenEditedProposalTx(ctx, tx, proposalID, cur, agentID)
+		by, err := proposalByTx(ctx, tx, cur.Account, proposalID, proposer, proposedBy, filedByAgentID)
 		if err != nil {
 			return err
 		}
-		if edited {
-			return forbidden("an agent approval token or bot session cannot approve a proposal it edited itself")
+		if err := who.checkNotOwnTx(ctx, tx, by); err != nil {
+			return err
 		}
 		if hasSecretSlots {
 			// Zach may fill declared secret slots as he approves; secrets stay with him.
@@ -798,6 +720,9 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		}
 		if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
 			return conflict("proposal changed (now revision %d, expected revision %d); review it again", rev, wantRev)
+		}
+		if err := who.checkKnown(by); err != nil {
+			return err
 		}
 
 		if IsBotOperation(op) {

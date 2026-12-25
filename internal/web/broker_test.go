@@ -1,8 +1,10 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -119,5 +121,57 @@ func TestBrokerRoutesNeedTheSecretsKey(t *testing.T) {
 	}
 	if rec := call(t, anon(h), http.MethodPost, "/api/broker/leases/sync", `{}`, map[string]string{"Authorization": "Bearer " + key}); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("sync without INTELLIGENCE_SECRETS_KEY: %d", rec.Code)
+	}
+}
+
+// Broker logins are enrolled on permanent hosts: a burst devbox may not, nor a host the server cannot
+// check, and what is enrolled stays as it was.
+func TestBrokerEnrollmentIsForPermanentHosts(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	keys := map[string]string{}
+	for _, host := range []string{"permanent-1", "devbox-1", "never-reported"} {
+		keys[host] = keyOf(t, h, host)
+	}
+	needsExec(t, d, `INSERT INTO hosts (name, last_seen, ephemeral) VALUES ('permanent-1', now(), false), ('devbox-1', now(), true)
+		ON CONFLICT (name) DO UPDATE SET ephemeral = EXCLUDED.ephemeral`)
+	enroll := func(host, refresh string) (int, string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"provider": "claude", "login": "first@example.com", "file": claudeCredFile(refresh)})
+		rec := call(t, anon(h), http.MethodPost, "/api/broker/logins", string(body), map[string]string{"Authorization": "Bearer " + keys[host]})
+		return rec.Code, rec.Body.String()
+	}
+	row := func() string {
+		t.Helper()
+		return needsValue[string](t, d, `SELECT coalesce(string_agg(encode(sealed, 'hex') || enrolled_from || enrolled_at || updated_at, ' '), '') FROM broker_provider_logins`)
+	}
+	if code, body := enroll("devbox-1", "web-refresh-0"); code != http.StatusForbidden || row() != "" {
+		t.Fatalf("enroll on a devbox: %d %s", code, body)
+	}
+	if code, body := enroll("permanent-1", "web-refresh-1"); code != http.StatusCreated {
+		t.Fatalf("enroll on a permanent host: %d %s", code, body)
+	}
+	before := row()
+	if code, body := enroll("devbox-1", "web-refresh-2"); code != http.StatusForbidden || !strings.Contains(body, "permanent host") {
+		t.Errorf("enroll again on a devbox: %d %s", code, body)
+	}
+	if row() != before {
+		t.Error("a refused enrollment changed the login")
+	}
+	if code, body := enroll("never-reported", "web-refresh-3"); code != http.StatusCreated {
+		t.Errorf("enroll on a host that has not reported: %d %s", code, body)
+	}
+	before = row()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the database does not answer
+	body, _ := json.Marshal(map[string]string{"provider": "claude", "login": "first@example.com", "file": claudeCredFile("web-refresh-4")})
+	rec := httptest.NewRecorder()
+	ts := h.(*testServer)
+	ts.srv.enrollBrokerLogin(ts.acct, "permanent-1")(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/broker/logins", strings.NewReader(string(body))))
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "could not check this host") {
+		t.Errorf("enroll when the host cannot be checked: %d %s", rec.Code, rec.Body)
+	}
+	if row() != before {
+		t.Error("an enrollment that could not be checked changed the login")
 	}
 }

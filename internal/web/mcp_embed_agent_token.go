@@ -51,7 +51,7 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenInput:                     "Reply to a run’s ask, or send a live run more input",
 	workflow.AgentTokenLaunch:                    "Launch a run of a selected workflow (Factory Task included) with its input, in its project, and cancel live runs this token started (or its bot owns) with a reason",
 	workflow.AgentTokenCreate:                    "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
-	workflow.AgentTokenProposalApprove:           "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals)",
+	workflow.AgentTokenProposalApprove:           "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals, nor one with no filer on record; the agents on a host share its V1 host key, so the filer is the agent’s own word)",
 	workflow.AgentTokenProposalReject:            "Reject pending proposals in scope with a recorded reason",
 	workflow.AgentTokenProposalEdit:              "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
 	workflow.AgentTokenProposalWithdraw:          "Withdraw any pending proposal in scope (not only its own) with a recorded reason",

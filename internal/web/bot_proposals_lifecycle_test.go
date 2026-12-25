@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
@@ -20,7 +21,7 @@ func proposeBotRenameForTest(t *testing.T, h http.Handler, hostKey, botID, name 
 		"bot":       map[string]any{"name": name},
 	})
 	hdr := hostJSON(hostKey)
-	hdr[workflow.AgentHeader] = "agent-filer"
+	hdr[workflow.AgentHeader] = knownFiler
 	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("propose bot_update = %d %s", rec.Code, rec.Body)
@@ -42,6 +43,7 @@ func TestBotProposalsInProposalLifecycle(t *testing.T) {
 	h, d := dbServer(t)
 	ts := h.(*testServer)
 	acct := ts.acct.ID
+	sendReport(t, h, wfReport()) // its agents, one of which files
 	hostKey := keyOf(t, h, "host-1")
 
 	rec := call(t, h, http.MethodPost, "/api/bots",
@@ -111,6 +113,7 @@ func TestBotProposalsInProposalLifecycle(t *testing.T) {
 
 	// With proposal-approve-privileged an agent token applies it and is recorded as the decider.
 	priv := botToken(t, h, acct, workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged)
+	knownApprover(t, d)
 	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p1+"/approve", `{}`, tokenJSON(priv)); rec.Code != http.StatusOK {
 		t.Fatalf("approve bot proposal with privileged = %d %s", rec.Code, rec.Body)
 	}
@@ -174,6 +177,7 @@ func TestAgentTokenCannotApproveEmergencyNoticeGrantProposal(t *testing.T) {
 	h, d := dbServer(t)
 	ts := h.(*testServer)
 	acct := ts.acct.ID
+	sendReport(t, h, wfReport()) // its agents, one of which files
 	hostKey := keyOf(t, h, "host-1")
 
 	rec := call(t, h, http.MethodPost, "/api/bots",
@@ -192,7 +196,7 @@ func TestAgentTokenCannotApproveEmergencyNoticeGrantProposal(t *testing.T) {
 		"bot":       map[string]any{"allowEmergencyNotices": true},
 	})
 	hdr := hostJSON(hostKey)
-	hdr[workflow.AgentHeader] = "agent-filer"
+	hdr[workflow.AgentHeader] = knownFiler
 	propRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hdr)
 	if propRec.Code != http.StatusCreated {
 		t.Fatalf("propose allowEmergencyNotices = %d %s", propRec.Code, propRec.Body)
@@ -203,8 +207,11 @@ func TestAgentTokenCannotApproveEmergencyNoticeGrantProposal(t *testing.T) {
 	decodeBotBody(t, propRec.Body.Bytes(), &prop)
 
 	priv := botToken(t, h, acct, workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged)
+	knownApprover(t, d)
 	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+prop.ID+"/approve", `{}`, tokenJSON(priv)); rec.Code != http.StatusForbidden {
 		t.Fatalf("agent token approve allowEmergencyNotices proposal = %d %s, want 403", rec.Code, rec.Body)
+	} else if !strings.Contains(rec.Body.String(), "only the owner can approve a proposal that grants emergency notice permission") {
+		t.Errorf("agent token approve allowEmergencyNotices proposal is refused for another reason: %s", rec.Body)
 	}
 	var allowed bool
 	if err := d.Owner.QueryRow(t.Context(), `SELECT allow_emergency_notices FROM bots WHERE id = $1`, watch.ID).Scan(&allowed); err != nil || allowed {

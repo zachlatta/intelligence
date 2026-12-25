@@ -225,6 +225,7 @@ var auditCounted = []struct{ Key, One, Many string }{
 	{"broker_lease_hosts", "subscription login setting", "subscription login settings"},
 	{"sessions", "browser sign-in", "browser sign-ins"},
 	{"mcp_tokens", "MCP token", "MCP tokens"},
+	{"sql_read_tokens", "read-only SQL token", "read-only SQL tokens"},
 	{"workflow_schedule_firings", "record of its runs", "records of its runs"},
 	{"bot_routine_firings", "record of its firings", "records of its firings"},
 	{"devbox_credential_leases", "lease", "leases"},

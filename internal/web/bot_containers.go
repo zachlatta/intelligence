@@ -10,6 +10,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/runtimeimage"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Container bot turns (README, Bots, V2 container turns). The host running a container turn mints
@@ -166,7 +167,7 @@ func (a *app) botTurnBound(h func(accounts.Account, string) http.HandlerFunc) fu
 				runCredentialError(w, err)
 				return
 			}
-			h(acct, host)(w, r)
+			h(acct, host)(w, r.WithContext(workflow.WithTurnContainer(r.Context(), given)))
 		}
 	}
 }

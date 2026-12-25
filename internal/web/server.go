@@ -153,7 +153,7 @@ type Config struct {
 	// admission: the secrets its workflow declares (its PDW access) are requested when the
 	// container's run credential is minted; nil requests none, so the broker grants none.
 	SecretRequests SecretRequests
-	// EmbedSigningKey optionally overrides the HMAC-SHA256 key used to sign presigned MCP App
+	// EmbedSigningKey (EMBED_SIGNING_KEY) optionally overrides the HMAC-SHA256 key used to sign presigned MCP App
 	// embed tokens; when empty, a domain-separated key is derived from the server's database
 	// read-only password. EmbedTokenTTL sets how long presigned embed links stay valid (default 24h).
 	EmbedSigningKey []byte

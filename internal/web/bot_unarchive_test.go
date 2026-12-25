@@ -116,6 +116,7 @@ func TestUnarchiveProposal(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	ts := h.(*testServer)
+	sendReport(t, h, wfReport()) // its agents, one of which files
 	key := keyOf(t, h, "host-1")
 	b := archivable(t, h, "scout", "Scout", false)
 	if rec := call(t, h, http.MethodPost, "/api/bots/scout/routines", `{"name":"Hourly","instructions":"Check.","every":"1h"}`, sameOriginFetch); rec.Code != http.StatusCreated {
@@ -180,14 +181,16 @@ func TestUnarchiveProposal(t *testing.T) {
 	}
 
 	// another agent's token with the privileged permission may, as for bot_delete
-	id = proposeBot(t, h, key, "agent-1", ask)
-	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(botToken(t, h, ts.acct.ID, "proposal-approve", "proposal-approve-privileged"))); rec.Code != http.StatusOK {
+	id = proposeBot(t, h, key, knownFiler, ask)
+	approver := botToken(t, h, ts.acct.ID, "proposal-approve", "proposal-approve-privileged")
+	knownApprover(t, ts.d)
+	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokenJSON(approver)); rec.Code != http.StatusOK {
 		t.Errorf("approve with the privileged permission = %d %s", rec.Code, rec.Body)
 	}
 
 	// a taken short name: refused when proposed, or as it is approved; proposed under another it works
 	archiveOf(t, h, b)
-	id = proposeBot(t, h, key, "agent-1", ask)
+	id = proposeBot(t, h, key, knownFiler, ask)
 	archivable(t, h, "scout", "New Scout", false)
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "New Scout") {
 		t.Errorf("approve with its name taken = %d %s, want 409", rec.Code, rec.Body)
@@ -196,7 +199,7 @@ func TestUnarchiveProposal(t *testing.T) {
 		t.Errorf("refused it is %q", got)
 	}
 	ask["bot"] = map[string]any{"slug": "scout-2"}
-	id = proposeBot(t, h, key, "agent-1", ask)
+	id = proposeBot(t, h, key, knownFiler, ask)
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Errorf("approve under another name = %d %s", rec.Code, rec.Body)
 	}

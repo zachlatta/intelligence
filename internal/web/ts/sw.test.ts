@@ -274,6 +274,16 @@ describe("a saved chat", () => {
     return ((await navigate(w, undefined, at(path))) as Response).text();
   };
 
+  test("is framed only by this site, as the server's page is", async () => {
+    const saved = loadWorker({ fetch: serves(() => V1), caches: kept(V1, [CHIEF]) });
+    const offline = loadWorker({ fetch: () => Promise.reject(new Error("offline")), caches: kept(V1, [CHIEF]) });
+    for (const [w, path] of [[saved, "/bots/chief"], [offline, "/bots/other"]] as const) {
+      const res = (await navigate(w, undefined, at(path))) as Response;
+      expect(res.headers.get("Content-Security-Policy")).toBe("frame-ancestors 'self'");
+      expect(res.headers.get("X-Frame-Options")).toBe("SAMEORIGIN");
+    }
+  });
+
   test("opens from the device at once, without waiting for the server", async () => {
     for (const path of ["/bots/chief", "/bots/b1", "/bots/chief?thread=T1", "/bots/chief?message=4", "/bots/chief?thread=t1&message=5&find=words"]) {
       expect(await opens(path)).toContain('data-offline-shell="saved"');

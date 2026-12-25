@@ -67,7 +67,7 @@ const (
 type Error struct {
 	Status int
 	Msg    string
-	Stale  bool   // ApproveSeen's refusal: the schedule changed since the approver read it
+	Stale  bool   // the schedule changed since the version the caller read (asSeen)
 	Code   string // EndFromRun's refusal, as workflow_schedule_end_requests.code records it
 }
 
@@ -80,6 +80,10 @@ func bad(format string, a ...any) error { return &Error{Status: 400, Msg: fmt.Sp
 func forbidden(format string, a ...any) error {
 	return &Error{Status: 403, Msg: fmt.Sprintf(format, a...)}
 }
+
+// ErrUnseen refuses a browser that acts on a schedule waiting for approval and does not name the version it read.
+var ErrUnseen = &Error{Status: 400, Msg: "name the version of the schedule you read: reload the page and review it again"}
+
 func conflict(format string, a ...any) error {
 	return &Error{Status: 409, Msg: fmt.Sprintf(format, a...)}
 }
@@ -269,7 +273,7 @@ func (s Schedule) NeedsApproval() bool {
 	return s.Status == StatusPendingApproval || s.Status == StatusPaused && s.ApprovedAt == nil || s.PendingModel != nil
 }
 
-// Version names s as it is read now, for an approval of it (ApproveSeen): updated_at in microseconds.
+// Version names s as it is read now, for acting on it as seen (asSeen): updated_at in microseconds.
 func (s Schedule) Version() string { return strconv.FormatInt(s.UpdatedAt.UnixMicro(), 10) }
 
 const scheduleColumns = `id::text, account_id, workflow_id::text, name, input, host, repo, orchestrator_provider, orchestrator_model,
@@ -930,12 +934,32 @@ func (s *Service) Pause(ctx context.Context, account int64, actor Actor, id stri
 	})
 }
 
+// asSeen refuses to act on s when it changed since seen, the updated_at of the version the caller read
+// (412, Stale), so a click on an old view never does what was not read. A change of model waits on a
+// schedule that goes on firing, which moves updated_at: it is refused only when the change was asked for
+// since. seen is nil for a caller that names no version, which a browser must for a schedule never approved.
+func (s *Schedule) asSeen(actor Actor, seen *time.Time) error {
+	if seen == nil {
+		if actor.Browser && s.ApprovedAt == nil {
+			return ErrUnseen
+		}
+		return nil
+	}
+	if !s.UpdatedAt.Equal(*seen) && (s.PendingModel == nil || s.PendingModel.At.After(*seen)) {
+		return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", s.Name), Stale: true}
+	}
+	return nil
+}
+
 // Resume fires a paused (or ended, with room left) schedule again from its next slot. A host
-// key resumes only a schedule approved in a browser; a browser's resume approves it.
-func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id string) error {
+// key resumes only a schedule approved in a browser; a browser's resume approves it, as seen (asSeen).
+func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) error {
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
 			return forbidden("schedule %s waits for approval in a browser; a host key cannot resume it", sc.Name)
+		}
+		if err := sc.asSeen(actor, seen); err != nil {
+			return err
 		}
 		if sc.Status == StatusActive {
 			return nil
@@ -967,10 +991,7 @@ func (s *Service) Approve(ctx context.Context, account int64, actor Actor, id st
 }
 
 // ApproveSeen approves the schedule only as the approver saw it: seen is the updated_at of the
-// version they read. A schedule changed since (an agent's host key edited it, say) is refused
-// (412, Stale), so a click on an old view never approves what the approver did not read. A change of
-// model waits on a schedule that goes on firing, which moves updated_at: it is refused only when
-// the change was asked for since.
+// version they read, and one changed since is refused (asSeen).
 func (s *Service) ApproveSeen(ctx context.Context, account int64, actor Actor, id string, seen time.Time) error {
 	return s.approve(ctx, account, actor, id, &seen)
 }
@@ -980,8 +1001,10 @@ func (s *Service) approve(ctx context.Context, account int64, actor Actor, id st
 		return forbidden("only a signed-in browser approves a schedule")
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		if seen != nil && !sc.UpdatedAt.Equal(*seen) && (sc.PendingModel == nil || sc.PendingModel.At.After(*seen)) {
-			return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
+		if seen != nil {
+			if err := sc.asSeen(actor, seen); err != nil {
+				return err
+			}
 		}
 		beforeStatus := sc.Status
 		if sc.PendingModel != nil {
@@ -1060,8 +1083,8 @@ func (s *Service) Delete(ctx context.Context, account int64, _ Actor, id string)
 
 // RunNow starts a run of the schedule now, outside its cadence (a manual firing that moves no
 // slot and counts toward no maxRuns). Overlap skip refuses (409) while a run of it is unfinished.
-// A host key runs only a schedule approved in a browser.
-func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string) (string, error) {
+// A host key runs only a schedule approved in a browser; a browser runs one never approved as seen (asSeen).
+func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) (string, error) {
 	now := s.now()
 	var run string
 	var refused error
@@ -1073,6 +1096,9 @@ func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id str
 		}
 		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
 			return forbidden("schedule %s waits for approval in a browser; a host key cannot run it", sc.Name)
+		}
+		if err := sc.asSeen(actor, seen); err != nil {
+			return err
 		}
 		live, err := liveRuns(txCtx, tx, sc.ID)
 		if err != nil {

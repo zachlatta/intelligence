@@ -1,11 +1,14 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/devbox"
@@ -28,6 +31,13 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox-images/{version}/activate", a.hostWrite(a.devboxImageActivate))
 }
 
+// hostIsEphemeral reports whether host is a burst devbox. One always has its hosts row (Provision makes
+// it); a host that has not reported yet has none and is not ephemeral.
+func hostIsEphemeral(ctx context.Context, db *pgxpool.Pool, host string) (ephemeral bool, err error) {
+	err = db.QueryRow(ctx, `SELECT coalesce((SELECT ephemeral FROM hosts WHERE name = $1), false)`, host).Scan(&ephemeral)
+	return ephemeral, err
+}
+
 // devboxImagePublisher is the image catalog if host may publish to it; otherwise it has answered.
 // Only a permanent host named in DEVBOXES_IMAGE_PUBLISHERS may: a devbox never picks its image.
 func (a *app) devboxImagePublisher(w http.ResponseWriter, r *http.Request, host string) *devbox.Images {
@@ -36,11 +46,8 @@ func (a *app) devboxImagePublisher(w http.ResponseWriter, r *http.Request, host 
 		return nil
 	}
 	imgs := a.devboxRec.Images
-	var ephemeral bool
-	// A burst devbox always has its hosts row (Provision makes it); a host that has not reported
-	// yet has none and is not ephemeral.
-	if err := a.devboxRec.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT ephemeral FROM hosts WHERE name = $1), false)`,
-		host).Scan(&ephemeral); err != nil {
+	ephemeral, err := hostIsEphemeral(r.Context(), a.devboxRec.DB, host)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return nil
 	}

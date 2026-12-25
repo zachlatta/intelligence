@@ -22,6 +22,8 @@ func TestBotUpdateEmergencyNoticesArePlainAndOwnerOnly(t *testing.T) {
 	}
 	_, tok := issueAgentTokenGranting(t, h, key,
 		`{"scope":"all","actions":["proposal-approve","proposal-approve-privileged","proposal-reject"],"ttl":"2h","reason":"Review proposals"}`, `{}`)
+	knownApprover(t, d)
+	filer := map[string]string{workflow.AgentHeader: knownFiler}
 	tokHdr := map[string]string{"Authorization": "Bearer " + tok, "Content-Type": "application/json", workflow.AgentHeader: "reviewer-agent"}
 	allowed := func() int {
 		return needsValue[int](t, d, `SELECT count(*)::int FROM bots WHERE allow_emergency_notices`)
@@ -31,8 +33,8 @@ func TestBotUpdateEmergencyNoticesArePlainAndOwnerOnly(t *testing.T) {
 	}
 	change := func(on bool) map[string]any { return map[string]any{"allowEmergencyNotices": on} }
 
-	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Let Fern wake you", change(true), nil, nil)
-	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Let Maple wake you", change(true), nil, nil)
+	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Let Fern wake you", change(true), nil, filer)
+	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Let Maple wake you", change(true), nil, filer)
 	card := drawnGroup(t, h, p1, p2)
 	row := needsRows(t, h)[0]
 	if !row.BotUpdate.OwnerOnly || !ownerOnly(p1) || !ownerOnly(p2) {
@@ -58,13 +60,15 @@ func TestBotUpdateEmergencyNoticesArePlainAndOwnerOnly(t *testing.T) {
 		t.Errorf("token on approve-batch = %d %s, want 401 or 403", rec.Code, rec.Body)
 	}
 	// nor beside a change that it may approve
-	p3 := proposeBotUpdateForTest(t, h, key, "clover", "More turns, and wake you", map[string]any{"allowEmergencyNotices": true, "maxTurns": 3}, nil, nil)
+	p3 := proposeBotUpdateForTest(t, h, key, "clover", "More turns, and wake you", map[string]any{"allowEmergencyNotices": true, "maxTurns": 3}, nil, filer)
 	if !ownerOnly(p3) {
 		t.Error("emergency notices beside another change are not owner only")
 	}
 	for _, id := range []string{p1, p2, p3} {
 		if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+id+"/approve", `{}`, tokHdr); rec.Code != http.StatusForbidden {
 			t.Errorf("token on proposal %s = %d %s, want 403", id, rec.Code, rec.Body)
+		} else if !strings.Contains(rec.Body.String(), "only the owner can approve a proposal that grants emergency notice permission") {
+			t.Errorf("token on proposal %s is refused for another reason: %s", id, rec.Body)
 		}
 	}
 	if n := allowed(); n != 0 {
@@ -75,7 +79,7 @@ func TestBotUpdateEmergencyNoticesArePlainAndOwnerOnly(t *testing.T) {
 		t.Fatalf("the owner's approval = %d %s, and %d bots allowed, want 2", rec.Code, rec.Body, allowed())
 	}
 
-	off := proposeBotUpdateForTest(t, h, key, "fern", "Let the owner sleep", change(false), nil, nil)
+	off := proposeBotUpdateForTest(t, h, key, "fern", "Let the owner sleep", change(false), nil, filer)
 	n := needOf(needsRows(t, h), off)
 	if n == nil || n.BotUpdate == nil || n.BotUpdate.OwnerOnly || ownerOnly(off) || !strings.HasPrefix(n.BotUpdate.Changes[0].Effect, "Stops the bot from sending emergency notices") {
 		t.Fatalf("taking them away = %+v", n)

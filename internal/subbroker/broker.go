@@ -97,7 +97,8 @@ func nextRefresh(provider string, now, exp time.Time) time.Time {
 func NormalizeLogin(login string) string { return strings.ToLower(strings.TrimSpace(login)) }
 
 // Enroll seals a provider's credential file (from a fresh, dedicated sign-in) as the account's
-// broker login, replacing an earlier grant of the same login in place so its leases carry on.
+// broker login, replacing an earlier grant of the same login in place so its leases carry on. A file that
+// names its email (Codex's, and Antigravity's when agy wrote it) is enrolled only as that login.
 func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, login string, file []byte) (Login, error) {
 	if b.Box == nil {
 		return Login{}, ErrNotConfigured
@@ -109,6 +110,9 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 	c, err := ParseFile(provider, file)
 	if err != nil {
 		return Login{}, invalid(err)
+	}
+	if email := NormalizeLogin(c.Email); email != "" && email != login {
+		return Login{}, invalid(fmt.Errorf("that sign-in is %s, not %s: not enrolling it", email, login))
 	}
 	// a login the server cannot refresh would fail at its first refresh, within the hour
 	if err := b.Endpoints.CanRefresh(provider); err != nil {

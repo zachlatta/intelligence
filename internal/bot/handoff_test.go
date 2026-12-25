@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/redact"
 )
 
 func TestRedactSecrets(t *testing.T) {
@@ -20,37 +21,37 @@ func TestRedactSecrets(t *testing.T) {
 			name:     "intelligence and pdw tokens",
 			in:       "key=ibk_" + strings.Repeat("A", 43) + " and pdw_abcdefghijkl_0123456789abcdef0123456789abcdef and igt_" + strings.Repeat("B", 43),
 			mustHide: []string{"ibk_", "pdw_abcdefghijkl", "igt_"},
-			mustKeep: []string{handoffRedactedMarker},
+			mustKeep: []string{redact.Marker},
 		},
 		{
 			name:     "bare bot device alert key",
 			in:       "using ibak_" + strings.Repeat("K", 43) + " for alerts",
 			mustHide: []string{"ibak_", strings.Repeat("K", 43)},
-			mustKeep: []string{"using " + handoffRedactedMarker + " for alerts"},
+			mustKeep: []string{"using " + redact.Marker + " for alerts"},
 		},
 		{
 			name:     "provider and github tokens",
 			in:       "sk-" + "ant-api03-" + strings.Repeat("a", 28) + " " + "ghp_" + strings.Repeat("b", 32) + " " + "xoxb-" + "1234567890-" + "abcdef",
 			mustHide: []string{"sk-" + "ant-", "ghp_", "xoxb-"},
-			mustKeep: []string{handoffRedactedMarker},
+			mustKeep: []string{redact.Marker},
 		},
 		{
 			name:     "bearer jwt and url credentials",
 			in:       "Authorization: Bearer " + strings.Repeat("c", 24) + " https://alice:" + "myval1234@" + "db.example.com/app " + "eyJ" + strings.Repeat("a", 16) + "." + "eyJ" + strings.Repeat("b", 16) + "." + strings.Repeat("c", 16),
 			mustHide: []string{strings.Repeat("c", 24), "myval1234", "eyJ" + strings.Repeat("a", 16)},
-			mustKeep: []string{"Authorization: " + handoffRedactedMarker, "https://alice:" + handoffRedactedMarker + "@db.example.com/app"},
+			mustKeep: []string{"Authorization: " + redact.Marker, "https://alice:" + redact.Marker + "@db.example.com/app"},
 		},
 		{
 			name:     "kv assignment keeps env var refs",
 			in:       "API_KEY=" + "myval1234567890" + " TOKEN=$KEEP_ME_REF --token <placeholder>",
 			mustHide: []string{"myval1234567890"},
-			mustKeep: []string{"API_KEY=" + handoffRedactedMarker, "TOKEN=$KEEP_ME_REF", "--token <placeholder>"},
+			mustKeep: []string{"API_KEY=" + redact.Marker, "TOKEN=$KEEP_ME_REF", "--token <placeholder>"},
 		},
 		{
 			name:     "pem private key",
 			in:       "before -----BEGIN " + "RSA PRIVATE KEY-----\n" + strings.Repeat("M", 24) + "\n-----END " + "RSA PRIVATE KEY----- after",
 			mustHide: []string{strings.Repeat("M", 24), "BEGIN " + "RSA PRIVATE KEY"},
-			mustKeep: []string{"before", "after", handoffRedactedMarker},
+			mustKeep: []string{"before", "after", redact.Marker},
 		},
 		{
 			name: "json fields headers cli flags and curl basic auth",
@@ -60,12 +61,12 @@ func TestRedactSecrets(t *testing.T) {
 				`curl -u alice:` + "valcurl901" + ` https://api.example.com/v1`,
 			mustHide: []string{"valpass123", "valkey4567", "valhdr8901", "valflag234", "valtok5678", "valcurl901"},
 			mustKeep: []string{
-				`"password": "` + handoffRedactedMarker + `"`,
-				`"api_key":"` + handoffRedactedMarker + `"`,
-				`X-API-Key: ` + handoffRedactedMarker,
-				`--password ` + handoffRedactedMarker,
-				`--token ` + handoffRedactedMarker,
-				`curl -u alice:` + handoffRedactedMarker,
+				`"password": "` + redact.Marker + `"`,
+				`"api_key":"` + redact.Marker + `"`,
+				`X-API-Key: ` + redact.Marker,
+				`--password ` + redact.Marker,
+				`--token ` + redact.Marker,
+				`curl -u alice:` + redact.Marker,
 			},
 		},
 	}
@@ -132,7 +133,7 @@ func TestBuildSessionHandoff(t *testing.T) {
 		"agent-prev-1",
 		"MEMORY.md",
 		"internal/bot/engine.go",
-		"Authorization: " + handoffRedactedMarker,
+		"Authorization: " + redact.Marker,
 		"Found that idle sessions were closed after 60m",
 		`intelligence sql "SELECT seq_start, kind, tool, status, left(text, 400) AS text FROM transcript_entries WHERE host = 'host-1' AND agent_id = 'agent-prev-1' ORDER BY seq_start DESC LIMIT 40"`,
 	} {

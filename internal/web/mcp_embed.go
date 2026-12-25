@@ -60,6 +60,8 @@ var (
 	mcpEmbedScript    = asset("mcp_embed.js", "text/javascript; charset=utf-8", mcpEmbedJS)
 )
 
+// deriveEmbedSignKey is the key embed links are signed with, from Config.EmbedSigningKey or else a
+// database password. Changing the setting or the version in the label ends every link handed out before.
 func deriveEmbedSignKey(cfg Config) []byte {
 	var seed []byte
 	switch {
@@ -74,7 +76,7 @@ func deriveEmbedSignKey(cfg Config) []byte {
 		_, _ = rand.Read(seed)
 	}
 	mac := hmac.New(sha256.New, seed)
-	_, _ = mac.Write([]byte("intelligence-mcp-embed-signing-key:v1"))
+	_, _ = mac.Write([]byte("intelligence-mcp-embed-signing-key:v2"))
 	return mac.Sum(nil)
 }
 
@@ -89,7 +91,7 @@ const (
 func embedTokenMAC(key []byte, scope string, accountID int64, id string, iatMs, expSec int64) []byte {
 	mac := hmac.New(sha256.New, key)
 	if scope == embedScopeProposal {
-		// Unchanged since proposal tokens were the only kind, so links already handed out still work.
+		// Proposal tokens were the first kind, and name no scope.
 		_, _ = fmt.Fprintf(mac, "intelligence-embed:v1:%d:%s:%d:%d", accountID, id, iatMs, expSec)
 	} else {
 		_, _ = fmt.Fprintf(mac, "intelligence-embed:%s:v1:%d:%s:%d:%d", scope, accountID, id, iatMs, expSec)

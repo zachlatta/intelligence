@@ -22,6 +22,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -1528,5 +1529,69 @@ func TestBotChatCardPanelsRefuse(t *testing.T) {
 		if after := s.decided(t, c); after != before {
 			t.Errorf("%s went from %q to %q", kind, before, after)
 		}
+	}
+}
+
+// A card is made from the transcript its host sent, though the store keeps its embed link without the
+// token: whichever way the tool was called.
+func TestBotCardsRenderFromAStoredTranscript(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+	})
+	ts := h.(*testServer)
+	hostKey := keyOf(t, h, "host-1")
+	prop, run, _, tok := seedCardTestTargets(t, ts, ts.acct.ID)
+	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"chief","name":"Chief","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
+	}
+	rec = call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Show pending reviews"}`, sameOriginFetch)
+	var msg bot.Message
+	decodeBotBody(t, rec.Body.Bytes(), &msg)
+	if _, err := (&bot.Store{DB: ts.d.Owner}).StartTurn(t.Context(), ts.acct.ID, msg.TurnID, "host-1", "ag-1"); err != nil {
+		t.Fatal(err)
+	}
+	needsExec(t, ts.d, `INSERT INTO hosts (name, last_seen) VALUES ('host-1', now()) ON CONFLICT DO NOTHING`)
+	needsExec(t, ts.d, `INSERT INTO workspaces (host, id) VALUES ('host-1', 'ws-1') ON CONFLICT DO NOTHING`)
+	needsExec(t, ts.d, `INSERT INTO agents (host, id, workspace_id) VALUES ('host-1', 'ag-1', 'ws-1') ON CONFLICT DO NOTHING`)
+
+	const madeUp = "Zz9_"
+	token := "v1.7.1700000000000.1700086400." + strings.Repeat(madeUp, 10) + "Zz9"
+	origin := "https://intelligence.example.com"
+	items := []map[string]any{
+		{"type": "tool_call", "name": "mcp__intelligence__show_proposal", "status": "completed",
+			"mcp": map[string]any{"server": "intelligence", "tool": "show_proposal"},
+			"detail": map[string]any{"type": "unknown", "output": map[string]any{"output": map[string]any{
+				"id": prop, "approvalURL": origin + "/workflow-proposals/" + prop, "embedURL": origin + "/embed/workflow-proposals/" + prop + "?token=" + token}}}},
+		{"type": "tool_call", "name": "Bash", "status": "completed", "detail": map[string]any{"type": "shell",
+			"command": `pdw call intelligence__show_agent_token --data '{"id":"` + tok + `"}'`,
+			"output":  `{"id":"` + tok + `","agentTokenURL":"` + origin + `/agent-tokens#token-` + tok + `","embedURL":"` + origin + `/embed/agent-tokens/` + tok + `?token=` + token + `"}`}},
+		{"type": "tool_call", "name": "Bash", "status": "completed", "detail": map[string]any{"type": "shell",
+			"command": `pdw call intelligence__show_signoff --data '{"id":"` + run + `"}'`,
+			"output":  `{"id":"` + run + `","signoffURL":"` + origin + `/workflow-runs/` + run + `","embedURL":"` + origin + `/embed/signoffs/` + run + `?ask=7\u0026token=` + token + `"}`}},
+	}
+	batch := hostclient.TranscriptBatch{Host: "host-1", AgentID: "ag-1", Epoch: "ep1", Replace: true}
+	for i, item := range items {
+		b, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch.Entries = append(batch.Entries, hostclient.TranscriptEntry{SeqStart: i + 1, SeqEnd: i + 1, Provider: "claude", At: time.Now(), Item: b})
+	}
+	if err := fleet.New(ts.d.Owner).StoreTranscript(t.Context(), batch, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+msg.TurnID+"/reply", `{"text":"Here they are."}`, hostJSON(hostKey))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+	}
+	if got := needsValue[string](t, ts.d, `SELECT string_agg(tool_result->>'id', ' ' ORDER BY created_at, id) FROM bot_mcp_app_invocations`); len(strings.Fields(got)) != 3 ||
+		!strings.Contains(got, prop) || !strings.Contains(got, tok) || !strings.Contains(got, run) {
+		t.Errorf("cards are for %q, want %s, %s and %s", got, prop, tok, run)
+	}
+	if kept := needsValue[int](t, ts.d, `SELECT (SELECT count(*) FROM transcript_entries WHERE item::text LIKE '%Zz9\_%')::int +
+		(SELECT count(*) FROM bot_mcp_app_invocations WHERE tool_result::text LIKE '%Zz9\_%' OR tool_result::text LIKE '%token=%')::int`); kept != 0 {
+		t.Errorf("%d rows keep an embed token", kept)
 	}
 }

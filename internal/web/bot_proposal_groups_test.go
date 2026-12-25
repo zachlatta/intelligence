@@ -356,11 +356,12 @@ func TestBotUpdateGroupAgentTokenCannotApprove(t *testing.T) {
 
 	createLegacyBotForTest(t, h, "fern", "Fern", "", true)
 	createLegacyBotForTest(t, h, "maple", "Maple", "", true)
-	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Update fern", map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: "filer-agent"})
-	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Update maple", map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: "filer-agent"})
+	p1 := proposeBotUpdateForTest(t, h, key, "fern", "Update fern", map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: knownFiler})
+	p2 := proposeBotUpdateForTest(t, h, key, "maple", "Update maple", map[string]any{"legacyPrompt": false}, nil, map[string]string{workflow.AgentHeader: knownFiler})
 
 	_, tok := issueAgentTokenGranting(t, h, key,
 		`{"scope":"all","actions":["proposal-approve","proposal-approve-privileged","proposal-reject"],"ttl":"2h","reason":"Review proposals"}`, `{}`)
+	knownApprover(t, d)
 	tokHdr := map[string]string{
 		"Authorization":      "Bearer " + tok,
 		"Content-Type":       "application/json",
@@ -377,11 +378,13 @@ func TestBotUpdateGroupAgentTokenCannotApprove(t *testing.T) {
 	// Single-proposal endpoint still refuses legacyPrompt for agent tokens.
 	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p1+"/approve", `{}`, tokHdr); rec.Code != http.StatusForbidden {
 		t.Fatalf("agent token on legacyPrompt proposal = %d %s, want 403", rec.Code, rec.Body)
+	} else if !strings.Contains(rec.Body.String(), "this proposal changes legacyPrompt") {
+		t.Errorf("agent token on legacyPrompt proposal is refused for another reason: %s", rec.Body)
 	}
 
 	// Even for a non-owner-only group (maxTurns), the agent token cannot approve the group at once.
-	p3 := proposeBotUpdateForTest(t, h, key, "fern", "More turns", map[string]any{"maxTurns": 3}, nil, map[string]string{workflow.AgentHeader: "filer-agent"})
-	p4 := proposeBotUpdateForTest(t, h, key, "maple", "More turns", map[string]any{"maxTurns": 3}, nil, map[string]string{workflow.AgentHeader: "filer-agent"})
+	p3 := proposeBotUpdateForTest(t, h, key, "fern", "More turns", map[string]any{"maxTurns": 3}, nil, map[string]string{workflow.AgentHeader: knownFiler})
+	p4 := proposeBotUpdateForTest(t, h, key, "maple", "More turns", map[string]any{"maxTurns": 3}, nil, map[string]string{workflow.AgentHeader: knownFiler})
 	batch2, _ := json.Marshal(approveProposalsBatchRequest{IDs: []string{p3, p4}, Revisions: map[string]int{p3: 1, p4: 1}})
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals/approve-batch", string(batch2), tokHdr); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 		t.Fatalf("agent token on non-legacy approve-batch = %d %s, want 401/403", rec.Code, rec.Body)

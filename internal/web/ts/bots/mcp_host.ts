@@ -10,8 +10,8 @@
 // - External / PDW MCP Apps run in an opaque-origin sandbox (sandbox="allow-scripts allow-forms",
 //   no allow-same-origin) and proxy tools/call through POST /api/bots/mcp/tools/call, which
 //   enforces server-side app-visible read-only tool allowlisting.
-// - `ui/open-link` only opens safe relative `/` or `https:` (or same-origin `http:`) URLs;
-//   `javascript:`, `data:`, `vbscript:` and protocol-relative `//` URLs are refused.
+// - `ui/open-link` only opens `/` paths that resolve to this same origin and `https:` (or same-origin
+//   `http:`) URLs; other schemes and any ASCII control character are refused.
 // - The Outliner's proposal card is not an MCP App and shares none of the above but the link check:
 //   mountOutlinerCard, at the end, has its rules.
 
@@ -38,16 +38,18 @@ export function isSafeAppFrameURL(raw: string): boolean {
 
 /**
  * isSafeOpenLinkURL validates a URL requested by an MCP App via `ui/open-link`.
- * Allows relative `/` paths (not `//`), `https:` URLs, and same-origin `http:` URLs.
+ * Allows a path starting with `/` that resolves to this same origin, `https:` URLs, and same-origin
+ * `http:` URLs. Anything with an ASCII control character is refused. A path comes back as given.
  */
 export function isSafeOpenLinkURL(raw: string, baseOrigin = ""): string {
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return "";
   const s = raw.trim();
-  if (!s || /[\r\n\0]/.test(s)) return "";
-  if (s.startsWith("/")) {
-    if (s.startsWith("//") || s.startsWith("/\\")) return "";
-    return s;
-  }
+  if (!s) return "";
   try {
+    if (s.startsWith("/")) {
+      const base = new URL(baseOrigin || "https://example.invalid").origin;
+      return new URL(s, base).origin === base ? s : "";
+    }
     const u = new URL(s);
     if (u.protocol === "https:") return u.href;
     if (u.protocol === "http:" && baseOrigin && u.origin === baseOrigin) return u.href;
