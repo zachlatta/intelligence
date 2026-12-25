@@ -3,12 +3,14 @@ package web
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -1449,6 +1452,80 @@ func TestBotChatWaitingCardsBrowser(t *testing.T) {
 	for _, card := range append(many, tooLarge) {
 		if got := s.decided(t, card); got != "pending" && got != "pending_approval" {
 			t.Errorf("a card nobody decided: %s is %q", card.Kind, got)
+		}
+	}
+}
+
+// TestBotChatCardPanelsRefuse: the panel a waiting card frames at once still decides nothing for
+// another site, without its signed link, with a link of another request or one that has ended, or on
+// the signed-in routes without a session. Each request then waits as before.
+func TestBotChatCardPanelsRefuse(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	key := deriveEmbedSignKey(Config{EmbedSigningKey: []byte("test-embed-signing-key-32-bytes!!")})
+	now := time.Now()
+	link := func(scope, id string, expires time.Time) string {
+		sig := embedTokenMAC(key, scope, s.accountID, id, now.UnixMilli(), expires.Unix())
+		return fmt.Sprintf("v1.%d.%d.%d.%s", s.accountID, now.UnixMilli(), expires.Unix(), base64.RawURLEncoding.EncodeToString(sig))
+	}
+	for kind, p := range map[string]struct{ page, form, api string }{
+		"run":      {"/embed/workflow-proposals/", "/embed/form/workflow-proposals/", "/api/workflow-proposals/"},
+		"schedule": {"/embed/workflow-schedules/", "/embed/form/workflow-schedules/", "/api/workflow-schedules/"},
+		"token":    {"/embed/agent-tokens/", "/embed/form/agent-tokens/", "/api/agent-tokens/"},
+		"signoff":  {"/embed/signoffs/", "/embed/form/signoffs/", ""},
+	} {
+		c := s.card(t, kind, "short", "")
+		before, scope, query := s.decided(t, c), embedScopeProposal, ""
+		switch kind {
+		case "schedule":
+			scope = embedScopeSchedule
+		case "token":
+			scope = embedScopeAgentToken
+		case "signoff":
+			ask := s.scanID(t, `SELECT id::text FROM workflow_run_events WHERE run_id = $1::uuid AND kind = 'ask'`, c.ID)
+			scope, query = signoffScope(parseAsk(ask)), "&ask="+ask
+		}
+		good := link(scope, c.ID, now.Add(time.Hour))
+		page := func(tok string) string {
+			rec := call(t, anon(s.h), http.MethodGet, p.page+c.ID+"?compact=1"+query+"&token="+url.QueryEscape(tok), "", nil)
+			return rec.Body.String()
+		}
+		shown := page(good)
+		if !strings.Contains(shown, `data-action="approve"`) {
+			t.Fatalf("%s: a good link shows no Approve: %s", kind, shown)
+		}
+		_, version, _ := strings.Cut(shown, `name="version" value="`)
+		version, _, _ = strings.Cut(version, `"`)
+		form := func(tok string) string {
+			return url.Values{"token": {tok}, "version": {version}, "password": {testPassword}, "compact": {"1"}}.Encode()
+		}
+		here := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": s.baseURL, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
+		elsewhere := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
+		ended := link(scope, c.ID, now.Add(-time.Minute))
+		for name, try := range map[string]struct {
+			tok     string
+			headers map[string]string
+			want    int
+		}{
+			"another site":         {good, elsewhere, http.StatusForbidden},
+			"no link":              {"", here, http.StatusUnauthorized},
+			"another request's":    {link(scope, "11111111-2222-4333-8444-555555555555", now.Add(time.Hour)), here, http.StatusUnauthorized},
+			"a link that is ended": {ended, here, http.StatusUnauthorized},
+		} {
+			if rec := call(t, anon(s.h), http.MethodPost, p.form+c.ID+"/approve", form(try.tok), try.headers); rec.Code != try.want {
+				t.Errorf("%s, %s: approve = %d %s, want %d", kind, name, rec.Code, rec.Body, try.want)
+			}
+		}
+		if body := page(ended); strings.Contains(body, `data-action="approve"`) || !strings.Contains(body, `data-state="expired"`) {
+			t.Errorf("%s: an ended link's panel: %s", kind, body)
+		}
+		if p.api != "" {
+			if rec := call(t, anon(s.h), http.MethodPost, p.api+c.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusUnauthorized {
+				t.Errorf("%s: approve without a session = %d, want 401", kind, rec.Code)
+			}
+		}
+		if after := s.decided(t, c); after != before {
+			t.Errorf("%s went from %q to %q", kind, before, after)
 		}
 	}
 }

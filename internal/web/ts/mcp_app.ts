@@ -251,7 +251,7 @@ function applyHostContext(ctx: Obj): void {
   const keyboard = compactMode && widthSeen === window.innerWidth;
   if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0 && !keyboard) {
     widthSeen = window.innerWidth;
-    const h = Math.max(200, Math.min(480, Math.round(ctx.viewportHeight * 0.4)));
+    const h = Math.max(200, Math.min(480, Math.round(ctx.viewportHeight * (compactMode ? 0.33 : 0.4)))); // a chat shows the sentence, the text and Approve together
     root.style.setProperty("--whole-max-h", h + "px");
   }
   const styles = isObj(ctx.styles) ? ctx.styles : {};

@@ -1,5 +1,13 @@
 [
   {
+    "id": "approval-cards-whole-at-once",
+    "released": "2026-12-25",
+    "title": "Approve from a bot's chat without tapping Read first",
+    "summary": "In a bot's chat (/bots, and the Bots app), a card that waits for your approval now shows the whole request with Not now and Approve at once. There is no Read button any more. When a text is longer than its box, it fades at the edge and says Scroll for the rest. If the buttons do not load, the card says so and has Try again. A sign-off still asks for your password.",
+    "media": "approval-cards-whole-at-once.png",
+    "mediaAlt": "A bot's chat on a phone, on a local instance with throwaway data: a card asks to change garden-bot, shows why and the lines that change in a box that says Scroll for the rest, and has Not now and Approve under it."
+  },
+  {
     "id": "bot-chats-open-from-device",
     "released": "2026-12-25",
     "title": "Bot chats open at once, also on a slow connection",

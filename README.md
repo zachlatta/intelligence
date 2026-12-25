@@ -3142,12 +3142,19 @@ or a run's sign-off inline in the chat:
   Bots page's own MCP Apps host), the same card draws compactly (`renderCompact` in `mcp_app.ts`)
   and frames the same panel with `compact=1`, which leaves out what the card already says and is
   carried through the panel's form redirects; every other host gets the full card. The routes,
-  tokens, version checks and password step-ups are the same. It shows one sentence, up to three
-  facts and any warnings that come from the data, then **Not now** and **Approve**. When a fact is
-  cut on the page or something Approve would allow is not shown, **Read** stands in for them: it
-  opens the whole request (for a change, its diff) in the card, and the panel is framed only then.
-  A request edited while it is open (its `revision`, content or `updated_at`) closes Read and says
-  so. It reads every 3 seconds while the ask waits and the page is visible (a read that fails leaves
+  tokens, version checks and password step-ups are the same. It shows one sentence, the whole
+  request (every fact, and the full text or, for a change, its diff) and any warnings that come from
+  the data, then **Not now** and **Approve**, all without a tap. A text longer than its box, a third of
+  the screen, scrolls in it: it fades at the edge, and a line under it says "Scroll for the rest" until
+  its end is reached. A change too large to show has **Open in Intelligence** and no Approve. The
+  panel's place has its height before the panel loads (`PANEL_PX`; a panel that asks for secrets is
+  higher, and grows once), and takes no tap for 0.4 seconds after its buttons come or move, so a tap
+  meant for another button decides nothing. The panel loads when its card is within 600 px of the
+  screen, so a long chat does not load them all. One that has not loaded in 5 seconds says so, with
+  **Try again** and **Open in Intelligence**; one whose link has ended says to reload the chat. The
+  phone's keyboard does not change the card's height. A request edited while it is open (its
+  `revision`, content or `updated_at`) is shown as it is now, says it was edited, and its new panel
+  takes no tap for 1.5 seconds. It reads every 3 seconds while the ask waits and the page is visible (a read that fails leaves
   the card as it is, and only the third in a row says so), and folds to one line
   once it is decided anywhere, with **Undo** or **Revoke** (asked once more in place) where those
   exist: the host makes them for first-party apps alone, as `intelligence/undo-proposal` and
@@ -3187,9 +3194,9 @@ shows is set as text, never parsed as HTML; it interpolates only checked UUIDs i
 no network access of its own. Tests:
 `TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `TestMCPShowSchedule*`, `TestScheduleEmbed*`,
 `TestMCPShowAgentToken*`, `TestAgentTokenInline*`, `TestAgentTokenKnownColumnsMatchTheSchema`,
-`TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestMCPAppColorsMatchBots`, `TestMCPOwnerInputListsParkedSignoffs`,
+`TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestBotChatCardPanelsRefuse`, `TestMCPAppColorsMatchBots`, `TestMCPOwnerInputListsParkedSignoffs`,
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
-`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`), `TestBotChatSecretSignoffBrowser` (all four cards in light and dark at 390 px and desktop, and a sign-off's secrets given in the chat) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
+`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`), `TestBotChatWaitingCardsBrowser` (every kind of compact card, short and long, approved and rejected with one tap on a phone and a desktop, and read back from the database), `TestBotChatSecretSignoffBrowser` (all four cards in light and dark at 390 px and desktop, and a sign-off's secrets given in the chat) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
 
 #### The Outliner's proposal card

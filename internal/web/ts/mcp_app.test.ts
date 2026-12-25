@@ -928,7 +928,7 @@ describe("mcp review app", () => {
       });
       const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, { viewportHeight: 915 }, chatHost);
       await settle();
-      expect(document.documentElement.style.getPropertyValue("--whole-max-h")).toBe("366px");
+      expect(document.documentElement.style.getPropertyValue("--whole-max-h")).toBe("302px");
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
       // M7: Scout 2 preserved verbatim
@@ -1189,12 +1189,12 @@ describe("mcp review app", () => {
       test("the phone's keyboard does not shrink the text above it", async () => {
         const h = await show(chatHost, { viewportHeight: 915 });
         const high = (): string => document.documentElement.style.getPropertyValue("--whole-max-h");
-        expect(high()).toBe("366px");
+        expect(high()).toBe("302px");
         h.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { viewportHeight: 520 } });
-        expect(high()).toBe("366px");
+        expect(high()).toBe("302px");
         Object.defineProperty(env!.window, "innerWidth", { configurable: true, value: 915 }); // turned on its side
-        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { viewportHeight: 520 } });
-        expect(high()).toBe("208px");
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { viewportHeight: 700 } });
+        expect(high()).toBe("231px");
       });
 
       test("a text longer than its box says there is more, until its end", async () => {

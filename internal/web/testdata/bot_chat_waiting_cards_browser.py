@@ -149,7 +149,7 @@ def shows_all(chat, i, card, where):
     approve.scroll_into_view_if_needed()
     top, end = inside.locator(".card-summary").bounding_box(), approve.bounding_box()
     seen = chat.page.viewport_size["height"]
-    ok &= check(end["y"] + end["height"] - top["y"] < seen - 150, f"{where}: what is asked and Approve do not fit the screen together: {top} {end}")
+    ok &= check(end["y"] + end["height"] - top["y"] < seen - 200, f"{where}: what is asked and Approve do not fit the screen together: {top} {end}")
     return ok
 
 

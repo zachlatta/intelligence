@@ -255,9 +255,9 @@ with sync_playwright() as p:
         cd.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=15000)
         check(cd.get_by_role("button", name="Read", exact=True).count() == 0, f"phone {label} still has Read")
         if label == "long_prompt":
-            # M4: the text's box is ~40% of the 915px screen (~320-375px)
+            # M4: the text's box is a third of the 915px screen (~302px)
             wt_box = cd.locator("[data-whole-text]").bounding_box()
-            check(wt_box is not None and 300 <= wt_box["height"] <= 385, f"M4: text box height = {wt_box} (want ~320-375px on 915px phone)")
+            check(wt_box is not None and 290 <= wt_box["height"] <= 315, f"M4: text box height = {wt_box} (want ~302px on 915px phone)")
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "after-long-prompt-phone.png"))
             # M3: scroll inside [data-whole-text] and verify scrollTop survives two 3s poll cycles
