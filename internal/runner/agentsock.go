@@ -591,22 +591,57 @@ func (p agentProxy) serverHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(h)
 }
 
-// serveAgentSock serves the run's agent socket in its io directory.
-func (m *Manager) serveAgentSock(r *run) error {
-	sock := filepath.Join(r.dir, "io", AgentSockName)
-	if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+type agentSock struct {
+	srv *http.Server
+	l   net.Listener
+}
+
+// Close stops serving. It closes the listener itself too: a server closed before its Serve began
+// does not know its listener yet, and would leave it open until Serve got to run.
+func (s *agentSock) Close() error {
+	err := s.srv.Close()
+	if lerr := s.l.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) {
+		err = errors.Join(err, lerr)
 	}
-	l, err := net.Listen("unix", sock)
+	return err
+}
+
+// serveAgentSock serves the run's agent socket in its io directory, in place of an earlier
+// generation's. It binds beside the io directory, which the container does not see, and renames the
+// socket into place once only its owner can use it. Closing it never removes the file: by then the
+// path may be a newer generation's. A stopped run's file refuses connections until the next start or
+// the run's teardown replaces or removes it.
+func (m *Manager) serveAgentSock(r *run) error {
+	l, err := m.bindAgentSock(filepath.Join(r.dir, AgentSockName), filepath.Join(r.dir, "io", AgentSockName))
 	if err != nil {
 		return fmt.Errorf("the run's agent socket: %w", err)
 	}
-	if err := os.Chmod(sock, 0o600); err != nil {
-		_ = l.Close()
-		return err
-	}
 	srv := &http.Server{Handler: agentProxy{m: m, r: r}, ReadHeaderTimeout: 10 * time.Second}
-	r.sock = srv
+	r.sock = &agentSock{srv: srv, l: l}
 	go func() { _ = srv.Serve(l) }()
 	return nil
+}
+
+// bindAgentSock listens on a socket made at tmp and renamed to sock with mode 0600.
+func (m *Manager) bindAgentSock(tmp, sock string) (net.Listener, error) {
+	m.sockMu.Lock() // tmp is one start's at a time
+	defer m.sockMu.Unlock()
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) { // a crash left it
+		return nil, err
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: tmp, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	l.SetUnlinkOnClose(false)
+	err = os.Chmod(tmp, 0o600)
+	if err == nil {
+		err = os.Rename(tmp, sock)
+	}
+	if err != nil {
+		_ = l.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	return l, nil
 }

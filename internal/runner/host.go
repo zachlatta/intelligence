@@ -250,7 +250,7 @@ type run struct {
 	root   atomic.Pointer[string] // st.Root, as last set
 	st     state
 	dir    string
-	sock   *http.Server
+	sock   *agentSock
 	paseo  *paseo.Client
 	cancel context.CancelFunc // the renewal loop
 	done   chan struct{}
@@ -286,6 +286,8 @@ type Manager struct {
 	// for when it was: a start of that generation or older that was in flight stands down.
 	asked          map[string]int
 	removedThrough map[string]int
+	// sockMu guards the path an agent socket is bound at before it is moved into place.
+	sockMu sync.Mutex
 	// images guards the record of the services' images (publicImages).
 	images sync.Mutex
 	// saved are the host's saved copies; nil when they are off.
