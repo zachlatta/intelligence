@@ -73,9 +73,10 @@ What is in it, matching the primary agent host:
   agent-sessions --watch 300s`). Its env file, `/run/devbox-secrets/pdw-ingest.env`, comes with the
   box's first lease sync when the server has an upload key; until then the unit is skipped, and its
   `.path` unit starts it when the file appears (Session uploads, below).
-- Tailscale, Go, Node, Bun, uv, a JDK (21), gh, git-lfs, Postgres, poppler-utils, a full
-  browser for repositories' own browser tests (Google Chrome, as `google-chrome` and `chromium`),
-  `claude` (native binary), `codex` and `paseo` (npm), all at the primary agent host's versions. `agy` and `pdw` have no public pinned
+- Tailscale, Go, Node, Bun, uv, a JDK (21), gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
+  `codex` and `paseo` (npm), all at the primary agent host's versions, and a full browser for
+  repositories' own browser tests (Google Chrome, as `google-chrome` and `chromium`), at the version
+  pinned in `versions.env`. `agy` and `pdw` have no public pinned
   download, so the build copies them from its own `PATH` (or `DEVBOX_AGY`/`DEVBOX_PDW`) and
   records their sha256. `agy` updates itself. `pdw` does until the box
   reads PDW through the server (PDW, below), which serves no `pdw` releases: from then on it stays at
