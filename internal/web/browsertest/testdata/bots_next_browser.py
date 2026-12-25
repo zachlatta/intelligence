@@ -1764,6 +1764,9 @@ def two_goals(browser):
         app.still()
         if OUT:
             app.page.screenshot(path=f"{OUT}/two-goals-tab-{name}.png")
+            cards.nth(2).scroll_into_view_if_needed()
+            app.still()
+            app.page.screenshot(path=f"{OUT}/two-goals-tab-waiting-{name}.png")
 
         # the setting, and why a bot with a repository keeps to one
         drawer.get_by_role("link", name="Change it in Settings").click()

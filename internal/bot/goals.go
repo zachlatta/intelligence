@@ -783,6 +783,9 @@ func resolveDefaultGoalForActionTx(ctx context.Context, tx pgx.Tx, account int64
 }
 
 func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+	if err := lockBot(ctx, tx, botID); err != nil { // before its goals, as whoever starts one does
+		return Goal{}, err
+	}
 	var g Goal
 	var err error
 	if strings.TrimSpace(idOrPrefix) == "" {
@@ -831,7 +834,7 @@ func (s *Store) PauseGoal(ctx context.Context, account int64, actor Actor, botRe
 }
 
 func resumeGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix string, preempt bool, actorName string, now time.Time) (Goal, error) {
-	if err := lockBot(ctx, tx, botID); err != nil { // a bot's own turn has not
+	if err := lockBot(ctx, tx, botID); err != nil { // before its goals, as whoever starts one does
 		return Goal{}, err
 	}
 	var g Goal
@@ -907,6 +910,9 @@ func (s *Store) ResumeGoal(ctx context.Context, account int64, actor Actor, botR
 }
 
 func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+	if err := lockBot(ctx, tx, botID); err != nil { // before its goals, as whoever starts one does
+		return Goal{}, err
+	}
 	var g Goal
 	var err error
 	if strings.TrimSpace(idOrPrefix) == "" {
@@ -931,9 +937,6 @@ func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, 
 		return Goal{}, err
 	}
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "canceled", "", true, reason, "Canceled: "+reason, now); err != nil {
-		return Goal{}, err
-	}
-	if err := lockBot(ctx, tx, botID); err != nil {
 		return Goal{}, err
 	}
 	if _, err := promoteNextGoalTx(ctx, tx, account, botID, now); err != nil {

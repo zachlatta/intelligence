@@ -1,0 +1,8 @@
+{
+  "id": "bots-two-goals-at-once",
+  "released": "2026-12-27",
+  "title": "A bot can work on two goals at once",
+  "summary": "Give a bot (/bots) a second goal and it starts at once, beside the first; more wait, oldest first. The two take turns or overlap within the bot's Turns at once, and chat keeps its place. The chat shows a line for each running goal, and a tap opens its thread. The bot list and the Goals tab show them too. Goals at once in the bot's Settings makes it 1 to 5. A bot whose turns share a repository's checkout keeps to one, and Settings says why.",
+  "media": "bots-two-goals-at-once.png",
+  "mediaAlt": "A bot's page on a local instance with throwaway data: Scout's chat has a line for each of its two running goals, Sort the photos and Plan the picnic, and the Goals tab beside it lists both and Water the plants, which waits."
+}
