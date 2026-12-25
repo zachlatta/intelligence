@@ -270,3 +270,67 @@ func TestOnlyTheOwnerChangesAWaitingMessage(t *testing.T) {
 		}
 	}
 }
+
+// What the owner says in the main chat is told to the bot's work beside it while it waits for its own turn. Then it
+// cannot be taken back quietly: those turns may act on it. New words reach them, as any do.
+func TestAWaitingMessageThatBackgroundWorkHasHeard(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.onBot("helper", "Helper")
+	first := f.post1("helper", owner, NewMessage{Text: "Hello"})
+	f.pass()
+	f.run(first.TurnID, "agent-main")
+	f.agent("agent-main", "idle", 0, "") // takes no follow-up now
+	bg := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "Order the flowers"}).TurnID
+	f.pass()
+	f.run(bg, "agent-bg")
+	m := f.post1("helper", owner, NewMessage{Text: "Cancel the flowers"})
+	if _, err := f.s.EditWaiting(f.ctx, f.ann, owner, "helper", m.ID, m.Body, "Cancel all the flowers"); err != nil {
+		t.Fatalf("before anyone heard it: %v", err)
+	}
+	f.pass()
+	told := f.commands(hostclient.SendMessageKind)
+	if len(told) != 1 || !strings.Contains(string(told[0].Args), "Cancel all the flowers") {
+		t.Fatalf("the background was told %+v", told)
+	}
+	refused := func(when string) {
+		t.Helper()
+		_, err := f.s.EditWaiting(f.ctx, f.ann, owner, "helper", m.ID, "Cancel all the flowers", "Keep the flowers")
+		if r := waitingReason(t, err); r != "heard" {
+			t.Errorf("%s: edit: %s", when, r)
+		}
+		if r := waitingReason(t, f.s.RemoveWaiting(f.ctx, f.ann, owner, "helper", m.ID)); r != "heard" {
+			t.Errorf("%s: remove: %s", when, r)
+		}
+		if body := f.text(`SELECT body FROM bot_messages WHERE id = $1`, m.ID); body != "Cancel all the flowers" {
+			t.Errorf("%s: it says %q", when, body)
+		}
+	}
+	refused("on its way there")
+	// not delivered, nobody has heard it
+	f.finish(told[0].ID, hostclient.CommandFailed, nil, "gone")
+	if _, err := f.s.EditWaiting(f.ctx, f.ann, owner, "helper", m.ID, "Cancel all the flowers", "Cancel all the flowers"); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE bot_messages SET body = 'Cancel all the flowers ' WHERE id = $1`, m.ID)
+	if _, err := f.s.EditWaiting(f.ctx, f.ann, owner, "helper", m.ID, "Cancel all the flowers ", "Cancel all the flowers"); err != nil {
+		t.Fatalf("undelivered: %v", err)
+	}
+	f.pass()
+	told = f.commands(hostclient.SendMessageKind)
+	if len(told) != 2 {
+		t.Fatalf("%d notes", len(told))
+	}
+	for _, c := range told {
+		f.finish(c.ID, hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+	}
+	refused("delivered")
+	f.end(bg, nil)
+	refused("that work done")
+
+	// sent now, the reply gets the words the background has, and says nothing twice to it
+	f.agent("agent-main", "running", 0, "")
+	if sent, err := f.s.SendWaitingNow(f.ctx, f.ann, owner, "helper", m.ID); err != nil || sent.TurnID != first.TurnID || sent.Body != "Cancel all the flowers" {
+		t.Errorf("send now = %+v %v", sent, err)
+	}
+}

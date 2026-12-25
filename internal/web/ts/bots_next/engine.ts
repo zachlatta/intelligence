@@ -30,7 +30,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, quickReplies, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { type QuickReplies, applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, quickReplies, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { Ahead } from "./ahead";
 import { completeBoot } from "./boot";
@@ -88,6 +88,7 @@ export interface Editing {
   text: string;
   was: string;
   changed?: boolean; // it says something else by now (was): saving takes the place of that
+  heard?: boolean; // the bot's other work has it already, so it stays as it was
 }
 
 export interface AppState {
@@ -165,6 +166,23 @@ export function answerTo(s: AppState, threadId: string): GoalRef | null {
   if (picked && !sent.has(picked.id) && (!t?.ready || waits.some((g) => g.id === picked.id) || (picked.post && openPosts(t).some((p) => p.id === picked.id)))) return picked;
   const d = s.declined[threadId];
   return d === "" || d === asks(t, threadId) ? null : (waits[0] ?? null);
+}
+
+/**
+ * openReplies are the thread's quick replies, and what a tap on one answers: the post that asks, the goal whose round
+ * asked, or neither (to is empty). None when the box now answers something else (answerTo): a tap and typed words never
+ * go to different questions.
+ */
+export function openReplies(s: AppState, threadId: string): (QuickReplies & { to: { postId?: string; goalId?: string } }) | null {
+  const t = s.threads[threadId];
+  const open = quickReplies(t, s.outbox);
+  if (!open) return null;
+  const { post, goalId } = open.message;
+  const box = answerTo(s, threadId);
+  if (post) return !box || box.id === post.id ? { ...open, to: { postId: post.id } } : null;
+  const waits = goalId && waitingHere(t, threadId).some((g) => g.id === goalId) ? goalId : "";
+  if ((box?.id ?? "") !== waits) return null;
+  return { ...open, to: waits ? { goalId: waits } : {} };
 }
 
 /** Chat is the shown thread's stream. */
@@ -1209,19 +1227,16 @@ export class Engine {
   }
 
   /**
-   * choose sends one of the answers that message id offers, as the reader's own ordinary message: to the post it is, if it is
-   * one, else to the goal whose question it is, else to none. Only while that is the thread's open question, so never twice.
+   * choose sends one of the answers that message id offers, as the reader's own ordinary message, to what asked
+   * (openReplies). Only while that is the thread's open question, so never twice.
    */
   choose(botId: string, threadId: string, id: number, text: string): boolean {
     const s = this.store.get();
-    const t = s.threads[threadId];
-    const open = quickReplies(t, s.outbox);
-    const first = open?.choices[0];
-    if (open?.message.id !== id || first === undefined || !open.choices.includes(text)) return false;
-    const waits = waitingHere(t, threadId);
-    const goal = waits.find((g) => g.question.includes(first));
-    const post = open.message.post;
-    this.outbox.send(botId, threadId, text, [], post ? { postId: post.id } : goal ? { goalId: goal.id } : waits.length ? { notAnswer: true } : {}).catch(() => {}); // the message itself says so
+    const open = openReplies(s, threadId);
+    if (open?.message.id !== id || !open.choices.includes(text)) return false;
+    // a goal may wait here all the same, when the reader has chosen not to answer it
+    const to = !open.to.postId && !open.to.goalId && waitingHere(s.threads[threadId], threadId).length ? { notAnswer: true } : open.to;
+    this.outbox.send(botId, threadId, text, [], to).catch(() => {}); // the message itself says so
     return true;
   }
 
@@ -1284,7 +1299,9 @@ export class Engine {
       }
       const typed = this.store.get().editing[m.id];
       const now = err instanceof APIError ? (err.body as Partial<BotWaitingRefusal> | null)?.current?.body : undefined;
-      if (this.refused(err) === "changed" && typed && now) this.edit(m.id, { ...typed, was: now, changed: true });
+      const why = this.refused(err);
+      if (why === "changed" && typed && now) this.edit(m.id, { ...typed, was: now, changed: true });
+      else if (why === "heard" && typed) this.edit(m.id, { ...typed, heard: true });
     }
   }
 

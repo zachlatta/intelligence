@@ -479,7 +479,7 @@ func askedNote(id int64) string {
 // it, which began before they were said: "not before Friday" is for the work now at hand. A turn has one
 // such note on its way at a time; what it cannot take in time, its next turn is told.
 func (e *Engine) tellRunning(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id FROM bot_turns t JOIN bots b ON b.id = t.bot_id AND b.owner_main
+	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id, t.bot_id::text FROM bot_turns t JOIN bots b ON b.id = t.bot_id AND b.owner_main
 			JOIN bot_threads h ON h.bot_id = b.id AND h.is_default JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> '' AND a.status = 'running' AND t.lane_id <> h.id
 		  AND t.main_seen_id IS NOT NULL AND t.note_command_id IS NULL AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = ''
@@ -491,6 +491,7 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 	type ref struct {
 		ID      string
 		Account int64
+		Bot     string
 	}
 	turns, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ref])
 	if err != nil {
@@ -499,12 +500,13 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 	var errs []error
 	for _, r := range turns {
 		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-			t, err := lockTurn(ctx, tx, r.Account, r.ID)
-			if err != nil || t.Status != TurnRunning || t.Replied || t.Held || t.Outcome != "" {
+			// The bot is locked, and first: its owner may be changing a message that waits (changeWaiting).
+			b, err := loadBot(ctx, tx, r.Account, r.Bot, true)
+			if err != nil {
 				return nil, err
 			}
-			b, err := loadBot(ctx, tx, r.Account, t.BotID, false)
-			if err != nil {
+			t, err := lockTurn(ctx, tx, r.Account, r.ID)
+			if err != nil || t.Status != TurnRunning || t.Replied || t.Held || t.Outcome != "" {
 				return nil, err
 			}
 			var seen int64
@@ -534,8 +536,10 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 				log.Printf("bot %s: turn %s not told what the owner said: %v", b.ID, t.ID, err)
 				return nil, nil
 			}
-			_, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = $3 WHERE id = $1`, t.ID, d.CommandID, newest)
-			return nil, err
+			if _, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = $3 WHERE id = $1`, t.ID, d.CommandID, newest); err != nil {
+				return nil, err
+			}
+			return nil, publish(ctx, tx, r.Account, b.ID) // the chat shows which words can no longer be taken back
 		}))
 	}
 	return errors.Join(errs...)

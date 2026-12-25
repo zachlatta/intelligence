@@ -24,6 +24,7 @@ const (
 	WaitingChanged = "changed"  // its words are others than the change was made on
 	WaitingNotNow  = "not_now"  // the reply under way cannot take it: it goes on waiting
 	WaitingAnswers = "answered" // it is an answer that was passed on
+	WaitingHeard   = "heard"    // the bot's other work has heard it already, and may act on it
 )
 
 // WaitingError refuses a change to a message, which stays as Current says.
@@ -60,12 +61,15 @@ func (s *Store) EditWaiting(ctx context.Context, account int64, actor Actor, ref
 	if err != nil {
 		return Message{}, err
 	}
-	return s.changeWaiting(ctx, account, actor, ref, id, func(tx pgx.Tx, _ Bot, m *Message, now time.Time) error {
+	return s.changeWaiting(ctx, account, actor, ref, id, func(tx pgx.Tx, b Bot, m *Message, now time.Time) error {
 		if m.Body == text { // done already: an earlier try whose answer was lost
 			return nil
 		}
 		if m.Body != was {
 			return refuseWaiting(WaitingChanged, *m, "This message was changed somewhere else in the meantime.")
+		}
+		if err := unheardTx(ctx, tx, b, *m); err != nil {
+			return err
 		}
 		if isGoalCommand(text) {
 			return bad("a message that waits cannot become a /goal command: remove it, and send the command")
@@ -86,7 +90,10 @@ func (s *Store) EditWaiting(ctx context.Context, account int64, actor Actor, ref
 
 // RemoveWaiting deletes the owner's message id, which waits; its turn goes too when it has no other.
 func (s *Store) RemoveWaiting(ctx context.Context, account int64, actor Actor, ref string, id int64) error {
-	_, err := s.changeWaiting(ctx, account, actor, ref, id, func(tx pgx.Tx, _ Bot, m *Message, now time.Time) error {
+	_, err := s.changeWaiting(ctx, account, actor, ref, id, func(tx pgx.Tx, b Bot, m *Message, now time.Time) error {
+		if err := unheardTx(ctx, tx, b, *m); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM bot_messages WHERE id = $1`, m.ID); err != nil {
 			return err
 		}
@@ -130,6 +137,26 @@ func (s *Store) SendWaitingNow(ctx context.Context, account int64, actor Actor, 
 		}
 		return leftTurnTx(ctx, tx, left, waitingMovedBy, now)
 	})
+}
+
+// HeardOfMain is a turn t beside the main chat whose agent was told of the main chat up to t.main_seen_id: in its
+// prompt, or by a note as the owner spoke (tellRunning). One that ended has heard it all the same.
+const HeardOfMain = `t.main_seen_id IS NOT NULL AND t.lane_id <> t.main_lane AND (t.status IN ('starting', 'running', 'succeeded') OR t.status <> 'queued' AND t.agent_id <> '')`
+
+// unheardTx refuses to take back message m, which waits, once other work of the bot has its words: a turn beside
+// the main chat, or one that began in m's thread after it was sent, whose prompt has the thread. They may act on it, and only a new message reaches them.
+func unheardTx(ctx context.Context, tx pgx.Tx, b Bot, m Message) error {
+	var heard bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM (SELECT x.*, $2::uuid AS main_lane FROM bot_turns x WHERE x.bot_id = $1 AND x.id <> $5::uuid) t
+		WHERE $3::uuid = $2::uuid AND t.main_seen_id >= $4 AND `+HeardOfMain+`
+			OR t.thread_id = $3::uuid AND t.kind IN ('message', 'goal') AND t.started_at > $6 AND (t.status IN ('starting', 'running') OR t.agent_id <> '' AND t.status <> 'queued'))`,
+		b.ID, b.DefaultThreadID, m.ThreadID, m.ID, m.TurnID, m.CreatedAt).Scan(&heard); err != nil {
+		return err
+	}
+	if heard {
+		return refuseWaiting(WaitingHeard, m, "The bot's other work has heard this message already, so it stays as it was. A new message can correct it.")
+	}
+	return nil
 }
 
 // WaitsForFiles is why a message with a file cannot join a reply under way.

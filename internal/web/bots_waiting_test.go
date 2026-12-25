@@ -37,7 +37,27 @@ func TestBotChoices(t *testing.T) {
 		"long":                 {"Which one?\n\n1. " + strings.Repeat("long ", 40) + "\n2. Green", nil},
 		"a command":            {"Which one?\n\n1. /goal cancel\n2. Green", nil},
 		"turned-round words":   {"Which one?\n\n1. Red\u202e\n2. Green", nil},
-		"a file":               {"Which one?\n\n1. [attachment:7d1f0a52-93c4-4e0b-8a77-0f6f0c6f7f11]\n2. Green", nil},
+		// a list to say yes to is no list of answers
+		"yes to two jobs":     {"All is well so far.\n\n**Yes to both of these?**\n1. Finish the garden lamp job.\n2. Make the doorbell louder at night.", nil},
+		"ok to":               {"OK to throw these out?\n\n1. The old seeds\n2. The cracked pots", nil},
+		"should I":            {"I found two. Should I go with the first one?\n\n1. The red one\n2. The green one", nil},
+		"can you":             {"It needs a key only you can make. Can you set it up?\n\n1. Open the settings\n2. Copy the key", nil},
+		"want me to":          {"Want me to book it?\n\n1. Friday\n2. Saturday", nil},
+		"a yes in disguise":   {"What do you say to both of these?\n\n1. Sell the bench\n2. Move the shed", nil},
+		"no question word":    {"Both fine?\n\n1. The bench\n2. The shed", nil},
+		"yes or no":           {"Shall I also water the ferns?\n\n1. Yes\n2. No, not yet", []string{"Yes", "No, not yet"}},
+		"yes, and a job":      {"Shall I water the ferns?\n\n1. Yes\n2. The mosses", nil},
+		"at what time":        {"All is packed. For the ferry, at what time do we leave?\n\n1. At 8\n2. At 9", []string{"At 8", "At 9"}},
+		"which, a or b":       {"All set. Which day, Friday or Saturday?\n\n1. Friday\n2. Saturday", []string{"Friday", "Saturday"}},
+		"when, then a yes":    {"When I am done, shall I sell these?\n\n1. The bench\n2. The shed", nil},
+		"and which":           {"And _which_ colour?\n\n1. Red\n2. Blue", []string{"Red", "Blue"}},
+		"approve":             {"Which one?\n\n1. Approve the plan\n2. Wait", nil},
+		"approve, dressed up": {"What now?\n\n1. Wait\n2. ✅ **APPROVE** it", nil},
+		"deny":                {"What now?\n\n1. [Deny](https://example.com) it\n2. Wait", nil},
+		"reject":              {"What now?\n\n1. Wait\n2. ~~*rejected*~~", nil},
+		"sign off":            {"What now?\n\n1. `Sign-off` on it\n2. Wait", nil},
+		"yes, approve":        {"Shall I?\n\n1. Yes, approve it\n2. No", nil},
+		"a file":              {"Which one?\n\n1. [attachment:7d1f0a52-93c4-4e0b-8a77-0f6f0c6f7f11]\n2. Green", nil},
 	} {
 		if got := botChoices(c.body); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
@@ -206,11 +226,15 @@ func TestBotStreamSaysWhatTheOwnerChanged(t *testing.T) {
 		t.Errorf("a page that is back hears %d edited, %d removed", len(e), len(g))
 	}
 	c.row(`UPDATE bot_turns SET runtime = 'container' WHERE id = $1 RETURNING id::text`, c.turn)
+	// a turn beside the main chat was told of the message that waits
+	beside := c.row(`INSERT INTO bot_threads (account_id, bot_id, title) SELECT account_id, id, 'Beside' FROM bots WHERE id = $1 RETURNING id::text`, c.chief.ID)
+	c.row(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, agent_id, started_at, finished_at, main_seen_id)
+		SELECT account_id, id, $2::uuid, 'message', 'succeeded', 'host-1', 'agent-x', now(), now(), $3 FROM bots WHERE id = $1 RETURNING ''`, c.chief.ID, beside, c.first.ID)
 	if _, err := c.d.Owner.Exec(t.Context(), fleet.NotifySQL, fleet.BotTopic(c.chief.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if st := decodeFrame[botStreamState](t, back.read(t, r, func(f sseFrame) bool { return f.Event == "bot" })); !strings.Contains(st.NotNow, "container") {
-		t.Errorf("notNow = %q", st.NotNow)
+	if st := decodeFrame[botStreamState](t, back.read(t, r, func(f sseFrame) bool { return f.Event == "bot" })); !strings.Contains(st.NotNow, "container") || st.HeardTo != c.first.ID {
+		t.Errorf("notNow = %q, heardTo = %d, want %d", st.NotNow, st.HeardTo, c.first.ID)
 	}
 }
 
@@ -280,6 +304,10 @@ func TestBotStreamSendsAQuestionsChoices(t *testing.T) {
 		c.row(`INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, message_id, posted_at, request_kind, request_id)
 			SELECT account_id, id, CASE WHEN $4 = '' THEN 'asked' ELSE 'decision' END, $3, 'When?', $2::bigint, now(), $4, CASE WHEN $4 = '' THEN NULL ELSE gen_random_uuid() END FROM bots WHERE id = $1 RETURNING ''`, c.chief.ID, p[0], p[2], p[1])
 	}
+	goal := c.row(`INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, created_by) SELECT account_id, id, $2::uuid, 'Paint', 'Paint', 'needs_input', 'owner' FROM bots WHERE id = $1 RETURNING id::text`, c.chief.ID, c.chief.DefaultThreadID)
+	c.row(`WITH t AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, goal_id, goal_round, status, host, started_at, finished_at)
+			SELECT account_id, bot_id, thread_id, 'goal', id, 1, 'succeeded', 'host-1', now(), now() FROM bot_goals WHERE id = $1 RETURNING id)
+		UPDATE bot_messages SET turn_id = (SELECT id FROM t) WHERE id = $2::bigint RETURNING ''`, goal, plain)
 	_, r := openBotStream(t, serve(t, c.h), c.h.cookie, c.page, "")
 	var log runStreamLog
 	log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
@@ -287,6 +315,9 @@ func TestBotStreamSendsAQuestionsChoices(t *testing.T) {
 	for _, f := range log.of("message") {
 		if m := decodeFrame[botStreamMessage](t, f); m.Role == "bot" {
 			got[fmt.Sprint(m.ID)] = len(m.Choices)
+			if want := map[bool]string{true: goal}[fmt.Sprint(m.ID) == plain]; m.GoalID != want {
+				t.Errorf("message %d is of goal %q, want %q", m.ID, m.GoalID, want)
+			}
 		}
 	}
 	for id, want := range map[string]int{plain: 2, post: 2, request: 0, closed: 0} {

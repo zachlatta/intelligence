@@ -10,13 +10,17 @@ import { touchOnly } from "./viewport";
 
 const PILL = "tap inline-flex items-center justify-center rounded-full border border-solid border-line-strong px-3 py-0.5 text-[13px] font-medium text-fg hover:bg-raised disabled:opacity-60 pointer-coarse:min-w-11 pointer-coarse:px-3.5";
 
-/** WaitingControls change a message that waits. Send now stays where it is when the reply under way cannot take the message, and then says why. */
+const FAINT = "!border-dashed !text-muted";
+const HEARD = "The bot's other work has heard this message already, so it stays as it was. A new message can correct it.";
+
+/** WaitingControls change a message that waits. A button that cannot do it now is faint, and says why. */
 export function WaitingControls({ chat, message }: { chat: Chat; message: BotStreamMessage }): ReactNode {
   const engine = useEngine();
   const [busy, setBusy] = useState(false);
   const files = splitFiles(message.body).files !== "";
   const notNow = useApp((s) => s.threads[chat.threadId]?.bot?.notNow ?? "");
   const why = files ? "A message with files cannot join a reply under way. It goes next." : notNow;
+  const heard = useApp((s) => (s.threads[chat.threadId]?.bot?.heardTo ?? 0) >= message.id);
   const run = (fn: () => Promise<void>): void => {
     setBusy(true);
     void fn().finally(() => setBusy(false));
@@ -32,19 +36,23 @@ export function WaitingControls({ chat, message }: { chat: Chat; message: BotStr
   return (
     <div className="mt-1 flex flex-wrap justify-end gap-1.5" role="group" aria-label="This message waits" data-waiting>
       <button type="button" disabled={busy} aria-disabled={why !== "" || undefined} title={why || "Put it into the reply the bot is working on now"}
-        className={cx(PILL, why && "!border-dashed !text-muted")} onClick={() => (why ? engine.say(why) : run(() => engine.sendNow(chat.bot.id, message)))}>Send now</button>
-      <button type="button" disabled={busy} className={PILL} onClick={edit}>Edit</button>
-      <button type="button" disabled={busy} className={PILL} onClick={() => run(() => engine.removeWaiting(chat.bot.id, message))}>Remove</button>
+        className={cx(PILL, why && FAINT)} onClick={() => (why ? engine.say(why) : run(() => engine.sendNow(chat.bot.id, message)))}>Send now</button>
+      <button type="button" disabled={busy} aria-disabled={heard || undefined} title={heard ? HEARD : undefined}
+        className={cx(PILL, heard && FAINT)} onClick={() => (heard ? engine.say(HEARD) : edit())}>Edit</button>
+      <button type="button" disabled={busy} aria-disabled={heard || undefined} title={heard ? HEARD : undefined}
+        className={cx(PILL, heard && FAINT)} onClick={() => (heard ? engine.say(HEARD) : run(() => engine.removeWaiting(chat.bot.id, message)))}>Remove</button>
     </div>
   );
 }
 
 /** EditWaiting is the box a message that waits is changed in. waits: it still does; once it does not, what was typed can go as a new message. */
-export function EditWaiting({ chat, message, waits }: { chat: Chat; message: BotStreamMessage; waits: boolean }): ReactNode {
+export function EditWaiting({ chat, message, waits: queued }: { chat: Chat; message: BotStreamMessage; waits: boolean }): ReactNode {
   const engine = useEngine();
   const e = useApp((s) => s.editing[message.id]);
   const box = useRef<HTMLTextAreaElement>(null);
   const [busy, setBusy] = useState(false);
+  const heard = useApp((s) => (s.threads[chat.threadId]?.bot?.heardTo ?? 0) >= message.id) || e?.heard === true;
+  const waits = queued && !heard;
   const text = e?.text ?? "";
   useLayoutEffect(() => {
     const el = box.current;
@@ -64,7 +72,8 @@ export function EditWaiting({ chat, message, waits }: { chat: Chat; message: Bot
     setBusy(true);
     void engine.saveEdit(chat.bot.id, message).finally(() => setBusy(false));
   };
-  const note = !waits ? "The bot already has this message, so it stays as it was. You can send your words as a new one."
+  const note = queued && heard ? "The bot's other work has heard this message already, so it stays as it was. You can send your words as a new one."
+    : !waits ? "The bot already has this message, so it stays as it was. You can send your words as a new one."
     : e.changed ? `This message was changed somewhere else. It now says: “${splitFiles(e.was).words}”`
       : files ? "Its files stay with it." : "";
   return (

@@ -168,18 +168,36 @@ describe("in a page", () => {
     expect(el.querySelector("[data-quick-replies]")).toBe(null);
   });
 
-  test("an answer goes to the question it is under, not to another that waits", async () => {
-    const goal = { id: "g", threadId: TH, title: "Paint", status: "needs_input", question: "Which colour?" };
-    come([asks(1)], [], { goals: [goal] } as unknown as Partial<BotStreamState>);
+  const goal = (question: string, id = "g"): Record<string, string> => ({ id, threadId: TH, title: "Paint", status: "needs_input", question });
+  const goals = (...list: Record<string, string>[]): Partial<BotStreamState> => ({ goals: list }) as unknown as Partial<BotStreamState>;
+  const target = (): (string | undefined)[] => [asked.at(-1)?.body?.text, asked.at(-1)?.body?.goalId, asked.at(-1)?.body?.notAnswer].map((x) => (x === undefined ? undefined : String(x)));
+
+  test("a tap answers the goal whose round asked, whatever words that goal waits with, as the box says", async () => {
+    come([asks(1, { choices: ["Red", "Blue"], goalId: "g" })], [], goals(goal("I need the colour of the shed from you")));
+    expect(el.querySelector("[data-answering]")?.getAttribute("data-answering")).toBe("g");
     el.querySelector<HTMLButtonElement>("[data-quick-reply]")?.click();
     await settle();
-    expect([asked[0]?.body?.text, asked[0]?.body?.notAnswer, asked[0]?.body?.goalId]).toEqual(["Tonight", true, undefined]);
-    emit("message", asks(2, { choices: ["Red", "Blue"] }));
-    emit("bot", state({ goals: [{ ...goal, question: "Which colour?\nRed\nBlue" }] } as unknown as Partial<BotStreamState>));
-    flushSync(() => engine.outbox.discard(engine.outbox.all()[0]?.clientId ?? ""));
+    expect(target()).toEqual(["Red", "g", undefined]);
+  });
+
+  test("another question's answers never go to a goal that waits, though its words have them", async () => {
+    come([asks(1, { choices: ["No", "Yes"] })], [], goals(goal("Which month: November or May?")));
+    expect(el.querySelector("[data-quick-replies]")).toBe(null); // the box answers the goal
+    flushSync(() => el.querySelector<HTMLButtonElement>("[data-answering] button")?.click());
+    expect(el.querySelector("[data-answering]")).toBe(null);
     el.querySelector<HTMLButtonElement>("[data-quick-reply]")?.click();
     await settle();
-    expect([asked[1]?.body?.text, asked[1]?.body?.goalId]).toEqual(["Red", "g"]);
+    expect(target()).toEqual(["No", undefined, "true"]);
+  });
+
+  test("of two goals that wait, only the one the box answers has its answers up", () => {
+    come([asks(1, { goalId: "h" })], [], goals(goal("Which month?"), goal("When?", "h")));
+    expect(el.querySelector("[data-quick-replies]")).toBe(null);
+    flushSync(() => engine.answering(TH, { id: "h", threadId: TH, title: "Paint" }));
+    expect(el.querySelectorAll("[data-quick-reply]")).toHaveLength(2);
+    // answered elsewhere, it is an ordinary question
+    emit("bot", state(goals()));
+    expect(el.querySelectorAll("[data-quick-reply]")).toHaveLength(2);
   });
 
   test("a number key picks only when nothing else can be meant", async () => {
@@ -272,5 +290,26 @@ describe("in a page", () => {
     expect(el.querySelector("[data-message-id='2']")).toBe(null);
     flushSync(() => engine.store.get().toast?.action?.run());
     expect(box().value).toBe("Water the ferns");
+  });
+
+  test("what other work of the bot has heard is not taken back, and typed words stay", async () => {
+    waits();
+    button("Edit").click();
+    type("Keep the ferns dry");
+    answer = (method) => (method === "PUT" ? [409, { message: "Heard.", reason: "heard", current: mine(2, { turnId: "q", body: "Water the ferns" }) }] : [200, { id: 50 }]);
+    button("Save").click();
+    await settle();
+    expect(el.querySelector("[data-edit-note]")?.textContent).toContain("has heard this message already");
+    flushSync(() => button("Send as a new message").click());
+    await settle();
+    expect(sent()).toEqual(["Keep the ferns dry"]);
+    // known beforehand, the buttons say so without asking
+    emit("bot", state({ heardTo: 2 }));
+    const n = asked.length;
+    for (const name of ["Edit", "Remove"]) {
+      flushSync(() => engine.say(""));
+      flushSync(() => button(name).click());
+      expect([asked.length, engine.store.get().toast?.text.includes("has heard this message already"), el.querySelector("[data-edit]")]).toEqual([n, true, null]);
+    }
   });
 });
