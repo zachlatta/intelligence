@@ -185,6 +185,29 @@ func workflowState(ctx context.Context, tx pgx.Tx, account int64, id string) (*W
 	return &s, err
 }
 
+// lockForStart holds the account's workflow id as it is until tx ends, for a run to start on it, and
+// returns its current version. A deleted workflow is returned too (deleted), for callers to refuse.
+//
+// Lock, then read: a statement that waits here for a save sees the new version's number, but not its
+// row in workflow_versions, so one that joined them would find nothing.
+func lockForStart(ctx context.Context, tx pgx.Tx, account int64, id string) (version int, d Definition, deleted bool, err error) {
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2 FOR SHARE", id, account); err != nil {
+		return 0, d, false, err
+	}
+	var def []byte
+	err = tx.QueryRow(ctx, `SELECT w.version, v.definition, w.deleted_at IS NOT NULL
+		FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+		WHERE w.id = $1 AND w.account_id = $2`, id, account).Scan(&version, &def, &deleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, d, false, ErrNotFound
+	}
+	if err != nil {
+		return 0, d, false, err
+	}
+	err = json.Unmarshal(def, &d)
+	return version, d, deleted, err
+}
+
 func (e *Engine) CreateWorkflow(ctx context.Context, account int64, name, description string, d Definition) (string, error) {
 	return e.CreateVariant(ctx, account, name, description, d, "")
 }
@@ -936,24 +959,12 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 	var id, host string
 	var onDevbox bool // a person put it on a burst devbox, warned
 	err := func() error {
-		var version int
-		var def []byte
-		// Lock, then read: a statement that waits here for a save sees the new version's number, but
-		// not its row in workflow_versions, so one that joined them would find nothing.
-		if _, err := tx.Exec(ctx, "SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2 FOR SHARE", workflowID, account); err != nil {
-			return err
-		}
-		err := tx.QueryRow(ctx, `SELECT w.version, v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL`, workflowID, account).Scan(&version, &def)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
+		version, d, deleted, err := lockForStart(ctx, tx, account, workflowID)
 		if err != nil {
 			return err
 		}
-		var d Definition
-		if err := json.Unmarshal(def, &d); err != nil {
-			return err
+		if deleted {
+			return ErrNotFound
 		}
 		d = d.normalized()
 		ov := orchestratorOverrideFrom(ctx)

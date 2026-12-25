@@ -47,20 +47,14 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 		if err != nil {
 			return err
 		}
-		var deleted bool
-		var host string
-		err = tx.QueryRow(ctx, `SELECT w.deleted_at IS NOT NULL, coalesce(v.definition->>'host', '')
-			FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.id = $1 AND w.account_id = $2 FOR SHARE OF w`, workflowID, account).Scan(&deleted, &host)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
+		_, d, deleted, err := lockForStart(ctx, tx, account, workflowID)
 		if err != nil {
 			return err
 		}
 		if deleted {
 			return conflict("this run's workflow was deleted")
 		}
+		host := d.Host
 		if hostChosen { // a run's host never changes: its retry goes where it went
 			host = runHost
 		}

@@ -698,3 +698,59 @@ func TestScheduledStartAndQueuePassDoNotDeadlock(t *testing.T) {
 		})
 	}
 }
+
+// A slot that fires while its V2 workflow is being saved waits for the save, and its run is still
+// told how a V2 run ends the schedule.
+func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.svc.Engine.ContainerRuntime = true
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), runtime = 'container', arch = 'amd64', cpus = 8, mem_total = 34359738368, disk_of = 'docker',
+		disk_total = 1099511627776, disk_free = 1099511627776, docker_version = '27.3.1', capacity_at = now() WHERE name = 'host-1'`)
+	wf, err := f.svc.Engine.CreateWorkflow(f.ctx, f.account, "V2 task", "d", workflow.Definition{
+		Runtime: workflow.RuntimeV2, Trigger: workflow.TriggerManual,
+		Project:      workflow.Project{Mode: workflow.ProjectFixed, Directory: "https://github.com/acme/app"},
+		Orchestrator: workflow.Orchestrator{Provider: "claude", Model: "claude-opus-5-5", Thinking: "medium", Instructions: "go"},
+		Steps:        []workflow.Step{{ID: "s1", Title: "Do", Kind: workflow.KindStep, Instructions: "do"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := f.create(browser, Spec{WorkflowID: wf, Every: "1h", RunsMayEnd: true})
+
+	save, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = save.Rollback(f.ctx) }()
+	for _, sql := range []string{
+		`UPDATE workflows SET version = 2 WHERE id = $1`,
+		`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
+			SELECT workflow_id, 2, account_id, definition, now() FROM workflow_versions WHERE workflow_id = $1`,
+	} {
+		if _, err := save.Exec(f.ctx, sql, wf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.clock.Set(f.clock.Now().Add(time.Hour))
+	ticked := make(chan error, 1)
+	go func() { ticked <- f.svc.Tick(f.ctx) }()
+	f.waitForLockWaiters(1)
+	if err := save.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ticked; err != nil {
+		t.Fatal(err)
+	}
+	var input, runtime string
+	var version int
+	if err := f.pool.QueryRow(f.ctx, `SELECT input, runtime, version FROM workflow_runs WHERE schedule_id = $1`, id).Scan(&input, &runtime, &version); err != nil {
+		t.Fatalf("%v; firings %+v", err, f.firings(id))
+	}
+	if runtime != workflow.RuntimeContainer || version != 2 {
+		t.Errorf("the run is on %s, version %d; want V2 on version 2", runtime, version)
+	}
+	if !strings.Contains(input, "intelligence schedule end "+id) || strings.Contains(input, "schedule delete "+id) {
+		t.Errorf("the V2 run is told: %s", input)
+	}
+}

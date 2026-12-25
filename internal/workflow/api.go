@@ -423,18 +423,14 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var out APIRunResult
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		var apiEnabled bool
-		err := tx.QueryRow(ctx, `SELECT coalesce((v.definition->>'apiTrigger')::boolean, false)
-			FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL FOR SHARE OF w`,
-			workflowID, account).Scan(&apiEnabled)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
+		_, d, deleted, err := lockForStart(ctx, tx, account, workflowID)
 		if err != nil {
 			return err
 		}
-		if !apiEnabled {
+		if deleted {
+			return ErrNotFound
+		}
+		if !d.APITrigger {
 			return conflict("API trigger is disabled for this workflow")
 		}
 		if idemKey != "" {

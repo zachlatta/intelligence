@@ -167,37 +167,60 @@ func changedWorkflowBody(t *testing.T, d dbtest.DB, wf string) string {
 	return wfBody(t, "Task from Intelligence", def)
 }
 
-// A run started while its workflow is being saved waits for the save, then runs the saved version.
+// A run started while its workflow is being saved waits for the save, then runs the saved version,
+// however it is started.
 func TestRunStartedDuringAWorkflowSaveRunsTheNewVersion(t *testing.T) {
 	t.Parallel()
-	h, d, wf, _ := queuedOnAwayHost(t)
-	save, err := d.Owner.Begin(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = save.Rollback(context.WithoutCancel(t.Context())) }()
-	for _, sql := range []string{
-		`UPDATE workflows SET version = 2 WHERE id = $1`,
-		`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
-			SELECT workflow_id, 2, account_id, definition, now() FROM workflow_versions WHERE workflow_id = $1`,
-	} {
-		if _, err := save.Exec(t.Context(), sql, wf); err != nil {
-			t.Fatal(err)
-		}
-	}
-	started := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		started <- call(t, h, http.MethodPost, "/api/workflow-runs", `{"workflowId":"`+wf+`","input":"Fix the tests"}`, sameOriginFetch)
-	}()
-	waitForLockWaiters(t, d.Owner, 1)
-	if err := save.Commit(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if rec := <-started; rec.Code != http.StatusCreated {
-		t.Fatalf("start = %d %s", rec.Code, rec.Body)
-	}
-	var version int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT version FROM workflow_runs WHERE input = 'Fix the tests'`).Scan(&version); err != nil || version != 2 {
-		t.Errorf("the run is on version %d (%v), want 2", version, err)
+	for _, how := range []string{"browser", "API key", "retry"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			h, d, wf, run := queuedOnAwayHost(t)
+			ownerExec(t, d, `UPDATE workflow_versions SET definition = definition || '{"apiTrigger": true}' WHERE workflow_id = $1`, wf)
+			var start func() *httptest.ResponseRecorder
+			switch how {
+			case "browser":
+				start = func() *httptest.ResponseRecorder {
+					return call(t, h, http.MethodPost, "/api/workflow-runs", `{"workflowId":"`+wf+`","input":"Fix the tests"}`, sameOriginFetch)
+				}
+			case "API key":
+				_, key := issueAPIKey(t, h, wf, "ci")
+				start = func() *httptest.ResponseRecorder {
+					return callAPI(t, h, http.MethodPost, "/api/workflow-api/runs", key, `{"input":"Fix the tests"}`)
+				}
+			case "retry":
+				ownerExec(t, d, `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`, run)
+				start = func() *httptest.ResponseRecorder {
+					return call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/retry", `{}`, sameOriginFetch)
+				}
+			}
+
+			save, err := d.Owner.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = save.Rollback(context.WithoutCancel(t.Context())) }()
+			for _, sql := range []string{
+				`UPDATE workflows SET version = 2 WHERE id = $1`,
+				`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
+					SELECT workflow_id, 2, account_id, definition, now() FROM workflow_versions WHERE workflow_id = $1`,
+			} {
+				if _, err := save.Exec(t.Context(), sql, wf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			started := make(chan *httptest.ResponseRecorder, 1)
+			go func() { started <- start() }()
+			waitForLockWaiters(t, d.Owner, 1)
+			if err := save.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if rec := <-started; rec.Code != http.StatusCreated {
+				t.Fatalf("start = %d %s", rec.Code, rec.Body)
+			}
+			var version int
+			if err := d.Owner.QueryRow(t.Context(), `SELECT version FROM workflow_runs WHERE id <> $1`, run).Scan(&version); err != nil || version != 2 {
+				t.Errorf("the run is on version %d (%v), want 2", version, err)
+			}
+		})
 	}
 }
