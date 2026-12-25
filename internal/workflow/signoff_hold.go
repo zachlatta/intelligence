@@ -392,7 +392,7 @@ func (e *Engine) askAgain(ctx context.Context, tx pgx.Tx, r run, change int64, w
 	if err != nil || !target.NeedsOwner {
 		return err
 	}
-	return e.alertAskTx(ctx, tx, r, note)
+	return e.alertAskTx(ctx, tx, r, note, false)
 }
 
 // validChange checks what the CLI read of a checkout.

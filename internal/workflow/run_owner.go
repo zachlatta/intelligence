@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
 // AgentTokenEscalate is the run action a bot or agent uses to explicitly escalate a waiting ask
@@ -198,15 +199,35 @@ func EvaluateRunWaitTargets(ctx context.Context, q RunWaitQuerier, runIDs []stri
 	return all, err
 }
 
-// alertAskTx tells Zach that run r waits for an answer to note, and records that it did.
-func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string) error {
+// alertAskTx tells Zach that run r waits for an answer to note, and records that it did. The same ask
+// tells him once, however often the run comes back to wait on it (an ask ahead, when its step is
+// reached), as long as that notice stands. Escalated, it tells him again, but not twice in the same
+// words. The caller has locked r, so two alerts of one ask do not race.
+func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string, escalated bool) error {
 	var summary string
-	if err := tx.QueryRow(ctx, `UPDATE workflow_runs SET ask_alerted_at = $2 WHERE id = $1 RETURNING task_summary`, r.ID, e.Now()).Scan(&summary); err != nil {
+	var ask int64
+	if err := tx.QueryRow(ctx, `UPDATE workflow_runs SET ask_alerted_at = $2 WHERE id = $1
+		RETURNING task_summary, coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = $1 AND e.kind = 'ask'), 0)`, r.ID, e.Now()).Scan(&summary, &ask); err != nil {
 		return err
 	}
 	label := runPushLabel(summary, r.Title)
 	p := askPush(r.Account, r.ID, label, note)
-	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, &p.msg)
+	// A notice that was closed, or is about to be (webpush.CloseCards), since the run was answered or approved
+	// after this ask, tells him nothing any more.
+	var told bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM notification_events WHERE ask_event_id = $1 AND kind = 'workflow_ask'
+			AND card_closed_at IS NULL AND (NOT $2 OR ask_escalated AND body = $3))
+		AND NOT EXISTS (SELECT 1 FROM workflow_run_events WHERE run_id = $4 AND id > $1 AND kind IN ('reply', 'denied', 'signoff_approved'))`,
+		ask, escalated, strings.TrimSpace(p.msg.Body), r.ID).Scan(&told); err != nil || told {
+		return err
+	}
+	if !escalated { // the new notice stands for the ask now (notification_events_ask_once); the old one keeps it as its card_revision
+		if _, err := tx.Exec(ctx, `UPDATE notification_events SET ask_event_id = NULL WHERE ask_event_id = $1 AND NOT ask_escalated`, ask); err != nil {
+			return err
+		}
+	}
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, label, &p.msg,
+		webpush.NotificationEvent{Kind: "workflow_ask", AskEventID: ask, AskEscalated: escalated})
 	if e.Push != nil {
 		addPush(ctx, p)
 	}
@@ -245,7 +266,7 @@ func (e *Engine) SendAgentAskAlerts(ctx context.Context) error {
 			if err := tx.QueryRow(pctx, `SELECT note FROM workflow_runs WHERE id = $1`, id).Scan(&note); err != nil {
 				return err
 			}
-			return e.alertAskTx(pctx, tx, r, note)
+			return e.alertAskTx(pctx, tx, r, note, false)
 		})
 		if err != nil {
 			failures = append(failures, fmt.Errorf("run %s: %w", id, err))
@@ -309,7 +330,7 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 		if reason != "" {
 			pushNote = reason + "\n\n" + note
 		}
-		if err := e.alertAskTx(ctx, tx, r, pushNote); err != nil {
+		if err := e.alertAskTx(ctx, tx, r, pushNote, true); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {

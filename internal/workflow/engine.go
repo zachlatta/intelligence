@@ -1869,7 +1869,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 					return terr
 				}
 				if target.NeedsOwner {
-					if err := e.alertAskTx(ctx, tx, r, m.Note); err != nil {
+					if err := e.alertAskTx(ctx, tx, r, m.Note, false); err != nil {
 						return err
 					}
 				}

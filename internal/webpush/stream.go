@@ -50,6 +50,10 @@ type NotificationEvent struct {
 	// the notice counts as read once that message is (the notification_event_reads view).
 	TurnID    string `json:"-"`
 	MessageID int64  `json:"-"`
+	// AskEventID is the ask a workflow_ask notice is about (workflow_run_events.id), which alerts once;
+	// AskEscalated says that this notice is an escalation of it, which may alert again.
+	AskEventID   int64 `json:"-"`
+	AskEscalated bool  `json:"-"`
 }
 
 func normalizeUrgencyAndLevel(u, level string) (string, string) {
@@ -90,8 +94,8 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 	var ignored string
 	err := q.QueryRow(ctx, `WITH ins AS (
 		INSERT INTO notification_events
-			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions, turn_id, message_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, nullif($14, '')::uuid, $15)
+			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions, turn_id, message_id, ask_event_id, ask_escalated)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, nullif($14, '')::uuid, $15, nullif($16::bigint, 0), $17)
 		RETURNING id
 	)
 	SELECT ins.id, pg_notify('fleet', $12)::text FROM ins`,
@@ -110,6 +114,8 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 		actions,
 		ev.TurnID,
 		ev.MessageID,
+		ev.AskEventID,
+		ev.AskEscalated,
 	).Scan(&id, &ignored)
 	return id, err
 }

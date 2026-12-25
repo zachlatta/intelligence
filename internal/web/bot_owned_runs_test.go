@@ -302,10 +302,52 @@ func TestBotOwnedRunEscalationsGoToZach(t *testing.T) {
 		if !strings.Contains(needs, runID) {
 			t.Errorf("explicitly escalated run missing from Needs you:\n%s", needs)
 		}
-		if n := countRunAskNotifications(t, d, runID); n < 1 {
-			t.Errorf("after escalation notifications = %d, want >= 1", n)
+		alerts := func(what string, want int) {
+			t.Helper()
+			if n := countRunAskNotifications(t, d, runID); n != want {
+				t.Errorf("%s: %d alerts, want %d", what, n, want)
+			}
+		}
+		alerts("after escalation", 1)
+		escalate := func(why string) {
+			t.Helper()
+			if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/runs/"+runID+"/escalate", `{"text":"`+why+`"}`, hostJSON(key1)); rec.Code != http.StatusOK {
+				t.Fatalf("escalate again = %d %s", rec.Code, rec.Body)
+			}
+		}
+		escalate("Needs Zach's product call.")
+		alerts("escalated again in the same words", 1)
+		escalate("The release waits on this now.")
+		alerts("escalated with news", 2)
+
+		// Each alert names its ask, and that it escalates one, for read-only SQL.
+		code, res := sqlPost(t, h, q(`SELECT count(*)::text, count(DISTINCT n.ask_event_id)::text, bool_and(n.ask_escalated)::text
+			FROM notification_events n JOIN workflow_run_events e ON e.id = n.ask_event_id AND e.kind = 'ask' WHERE e.run_id = `+sqlString(runID)))
+		if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "2" || res.Rows[0][1] != "1" || res.Rows[0][2] != "true" {
+			t.Errorf("alerts by ask = %d %+v, want 2 escalations of 1 ask", code, res.Rows)
 		}
 	})
+}
+
+// A run that asks something new after its answer alerts for it: only the same ask is told once.
+func TestEachNewAskAlertsOnce(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	run := startRun(t, h, agentTokenSignoffWorkflow(t, h, "/w/app"), "Synthetic human task")
+	succeed(t, host, host.command(), `{"workspaceId":"w-orch","agentId":"orch-1"}`)
+	for n := 1; n <= 2; n++ {
+		if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which colour?"}); code != http.StatusOK {
+			t.Fatalf("ask %d = %d %s", n, code, msg)
+		}
+		if got := countRunAskNotifications(t, d, run); got != n {
+			t.Fatalf("after ask %d: %d alerts", n, got)
+		}
+		if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Blue."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+			t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+		}
+	}
 }
 
 // TestZachOwnedRunUnchanged: a run started by Zach has no bot owner, waits on "Zach", appears in

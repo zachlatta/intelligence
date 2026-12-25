@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -161,15 +162,33 @@ func TestAskAheadUnansweredWaitsAtItsStep(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM commands WHERE kind = 'park_agents'`); n != 1 {
 		t.Fatalf("park commands = %d, want 1", n)
 	}
-	// Zach was told when it was asked, and is told again now that the run waits on it.
-	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 2 {
-		t.Fatalf("ask notifications = %d, want 2", n)
+	// Zach was told when it was asked: the same ask, now that the run waits on it, does not alert him again.
+	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 1 {
+		t.Fatalf("ask notifications = %d, want 1", n)
+	}
+	// That one notice is linked to the run's card, for this ask, and stands until he answers.
+	closed := func() (open, shut int) {
+		t.Helper()
+		if err := webpush.CloseCards(t.Context(), d.Owner, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE card_closed_at IS NULL), count(*) FILTER (WHERE card_closed_at IS NOT NULL)
+			FROM notification_events WHERE card_kind = 'run' AND card_id = $1 AND card_revision = ask_event_id`, run).Scan(&open, &shut); err != nil {
+			t.Fatal(err)
+		}
+		return open, shut
+	}
+	if open, shut := closed(); open != 1 || shut != 0 {
+		t.Fatalf("while the ask waits, %d notices stand and %d are closed; want 1 and 0", open, shut)
 	}
 	if code, msg := move(t, h, key, run, map[string]string{"move": "next", "summary": "Published"}); code != http.StatusConflict {
 		t.Fatalf("next while waiting = %d %s, want 409", code, msg)
 	}
 	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Use the org account."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+	}
+	if open, shut := closed(); open != 0 || shut != 1 {
+		t.Fatalf("answered, %d notices stand and %d are closed; want 0 and 1", open, shut)
 	}
 	if r := readRun(t, h, run); r["status"] != workflow.Running || r["note"] != "" {
 		t.Fatalf("after reply: %v", r)
@@ -253,6 +272,10 @@ func TestAskAheadSurvivesAnAutomaticSignoff(t *testing.T) {
 	if status, _, step := g.run(run); status != workflow.Waiting || step != 2 || !strings.Contains(note(run), "registry login") {
 		t.Fatalf("after the automatic sign-off the run is %s at step %d, note %q; want waiting at step 2 with the ask", status, step, note(run))
 	}
+	// An automatic sign-off (signoff_auto) closes no notice, so the first still stands and the owner is not told again.
+	if n := countRows(t, g.d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 1 {
+		t.Fatalf("ask notifications after the automatic sign-off = %d, want 1", n)
+	}
 	if msg := g.lastMessage(run); !strings.Contains(msg, "End your turn") || !strings.Contains(msg, "approved automatically") {
 		t.Fatalf("the orchestrator was told %q", msg)
 	}
@@ -279,6 +302,34 @@ func TestAskAheadSurvivesAnAutomaticSignoff(t *testing.T) {
 	}
 	if msg := g.lastMessage(run2); !strings.Contains(msg, "Use the org account.") {
 		t.Fatalf("reply not sent: %q", msg)
+	}
+}
+
+// An approval with a hold records signoff_approved and no reply: it closes the notice of an ask ahead
+// (webpush.CloseCards), which is open still. The owner is told anew when the run reaches the step.
+func TestAskAheadAlertsAgainAfterAnApproval(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	key, run := aheadRun(t, h, d)
+	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "forStep": "publish", "note": "Which registry account publishes it?"}); code != http.StatusOK {
+		t.Fatalf("ask ahead = %d %s", code, msg)
+	}
+	ownerExec(t, d, `INSERT INTO workflow_run_events (run_id, account_id, kind, at) SELECT id, account_id, 'signoff_approved', now() FROM workflow_runs WHERE id = $1`, run)
+	for _, summary := range []string{"Built", "Meets it"} {
+		if code, msg := move(t, h, key, run, map[string]string{"move": "next", "summary": summary}); code != http.StatusOK {
+			t.Fatalf("next = %d %s", code, msg)
+		}
+	}
+	if r := readRun(t, h, run); r["status"] != workflow.Waiting || r["step"] != float64(2) {
+		t.Fatalf("at the unanswered step: %v", r)
+	}
+	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 2 {
+		t.Fatalf("ask notifications after the approval = %d, want 2", n)
+	}
+	// The new notice is the one that stands for the ask now.
+	if n := countRows(t, d, `SELECT count(*) FROM notification_events n WHERE n.ask_event_id IS NOT NULL AND n.conversation_id = $1
+		AND n.id = (SELECT max(id) FROM notification_events WHERE conversation_id = $1)`, "workflow-"+run); n != 1 {
+		t.Fatalf("the new notice is not linked to the ask")
 	}
 }
 

@@ -418,7 +418,10 @@ The hierarchy is hosts > workspaces > agents:
   agent started carries Retry, which the app POSTs, then opens the new run. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
   browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
-  notifications while desktop and iPhone Web Push keep working.
+  notifications while desktop and iPhone Web Push keep working. A `workflow_ask` event names the ask it
+  is about (`ask_event_id`, a `workflow_run_events.id`): one ask alerts once, however often its run comes
+  back to wait on it, and again only as an escalation (`ask_escalated`), each in new words, or when its notice was
+  closed with the ask still open (a sign-off approved after an ask ahead closes it).
 - `whats_new` (the release notes, synced from `internal/whatsnew/entries/` and
   `internal/whatsnew/entries.json` when the server starts; the same for every account, as they hold
   no account's state), `whats_new_seen` (which entries the account has seen) and the view
@@ -2900,7 +2903,8 @@ with the question in `workflow_runs.note`: no agent is parked and every move wor
 note. His reply or stored secrets reach the orchestrator as a message whenever he gives them, while
 the run is running, stalled or waiting on model quota or the gateway (an answer does not end those
 waits). If the run reaches that step with the ask still open, whoever moved it there, it waits
-there (`waiting`, agents parked) like any ask, and he is notified again. One ask ahead is open at a
+there (`waiting`, agents parked) like any ask. He was notified when it was asked, and is not again: one
+ask alerts once (`notification_events.ask_event_id`). One ask ahead is open at a
 time; a plain `ask` made while one is open carries its question and its secret fields, and
 Intelligence resolving that plain ask by itself (model quota) leaves the ask ahead open. Answers
 stay Zach's: an ask ahead is for what he must provide, never a decision an agent takes for him, and

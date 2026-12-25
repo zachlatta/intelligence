@@ -70,48 +70,42 @@ func (e *Engine) pushBestEffort(ctx context.Context, items ...pendingPush) {
 // recordRunNotification records a standalone workflow stream notification event. It returns true
 // ONLY when the event was recorded cleanly, so callers know whether it is safe to suppress
 // duplicate Android Chrome Web Push. It works in a savepoint, so a
-// failed lookup or insert is logged and rolled back without aborting the caller's transaction.
-func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg *webpush.Message) bool {
+// failed lookup or insert is logged and rolled back without aborting the caller's transaction. ev has
+// the event's kind, and the ask it is about; the rest is filled in from label and msg. An ask's saved event is
+// linked to its card, and msg gets the card's key, so that both notices close when the ask is settled.
+func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, label string, msg *webpush.Message, ev webpush.NotificationEvent) bool {
 	if accountID == 0 {
 		return false
 	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
-		log.Printf("workflow notification event (%s): savepoint: %v", kind, err)
+		log.Printf("workflow notification event (%s): savepoint: %v", ev.Kind, err)
 		return false
 	}
-	emitted, err := e.recordRunNotificationIn(ctx, sp, accountID, runID, kind, label, msg)
+	emitted, err := e.recordRunNotificationIn(ctx, sp, accountID, runID, label, msg, ev)
 	if err == nil {
 		err = sp.Commit(ctx)
 	}
 	if err != nil {
 		_ = sp.Rollback(ctx)
-		log.Printf("workflow notification event (%s): %v", kind, err)
+		log.Printf("workflow notification event (%s): %v", ev.Kind, err)
 		return false
 	}
 	return emitted
 }
 
-func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg *webpush.Message) (bool, error) {
+func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, label string, msg *webpush.Message, ev webpush.NotificationEvent) (bool, error) {
 	convTitle := webpush.PlainTitle(label)
 	if convTitle == "" {
 		convTitle = "Workflow run"
 	}
-	event, err := webpush.RecordEvent(ctx, tx, accountID, webpush.NotificationEvent{
-		Kind:              kind,
-		ConversationID:    "workflow-" + runID,
-		ConversationTitle: clipRunes(convTitle, 60),
-		Title:             msg.Title,
-		Body:              msg.Body,
-		URL:               msg.URL,
-		Tag:               msg.Tag,
-		Actions:           msg.Actions,
-		CreatedAt:         e.Now(),
-	})
+	ev.ConversationID, ev.ConversationTitle = "workflow-"+runID, clipRunes(convTitle, 60)
+	ev.Title, ev.Body, ev.URL, ev.Tag, ev.Actions, ev.CreatedAt = msg.Title, msg.Body, msg.URL, msg.Tag, msg.Actions, e.Now()
+	event, err := webpush.RecordEvent(ctx, tx, accountID, ev)
 	if err != nil {
 		return false, err
 	}
-	if kind == "workflow_ask" {
+	if ev.Kind == "workflow_ask" {
 		msg.CardKey, err = webpush.LinkCard(ctx, tx, accountID, event, "run", runID, "")
 		if err != nil {
 			return false, err
