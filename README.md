@@ -7293,8 +7293,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     list of saved chats that the app keeps beside the static page (`tellSavedChats`: ids and short names,
     gone with the copy). Every other address goes to the server. The app says nothing of being offline
     unless the request fails, or 15 s pass without a word from the server.
-    - *Whose it is*: until the server has said whose page it is, nothing is saved and no draft or unsent
-      message is dropped. Signed out, the chat goes from the page and the device at once and sign-in
+    - *Whose it is*: until the server has said whose page it is, nothing is saved, and no draft or unsent
+      message is dropped or sent (`Engine.mine`): a message written meanwhile goes out right after. Signed out, the chat goes from the page and the device at once and sign-in
       shows; for another account, the copy is dropped and the server's page loads.
     - *The static page* is `GET /bots-shell` (`internal/web/bots_shell.go`): what `GET /bots` sends, without
       anything of an account in it. It names its scripts and style sheets by their content

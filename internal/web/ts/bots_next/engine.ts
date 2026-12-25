@@ -1,7 +1,7 @@
 // The app behind the page: what it knows (AppState), the streams that keep it live, and what can be
 // done. Components read the state and call the engine; they never fetch for the chat themselves.
 
-import { APIError, fetchJSON, querySQLRows } from "../api/client";
+import { APIError, fetchJSON, NetworkError, querySQLRows } from "../api/client";
 import type {
   ApproveProposalsBatchRequest,
   ApproveProposalsBatchResponse,
@@ -195,6 +195,7 @@ export class Engine {
   private stale: boolean; // its bots are not known to be all, so no words are dropped for want of theirs
   private confirmed: boolean; // the server has said whose page this is; until then nothing is saved for later
   private fromDevice: OfflineSnapshot | null; // what the page was opened with from this device, until the server is heard
+  private hydrating: Promise<void> | null = null; // it is asking the server
   private heard = false; // the roster's stream has sent the bots
   private roster: Live | null = null;
   private chat: Chat | null = null;
@@ -248,6 +249,7 @@ export class Engine {
       started: (m) => this.haptics.once(`send:${m.clientId}`, "tick"),
       failed: (m) => this.haptics.once(`send:${m.clientId}`, "reject"),
       posted: (m) => this.expectEcho(m),
+      mine: () => this.mine(),
       fileStore,
       uploadFile: uploadBlob,
       storageFull: () => this.say("Storage is full — this message is not saved on this device if you close the app.", true),
@@ -393,8 +395,15 @@ export class Engine {
     if (this.accountId && this.confirmed) this.cache.scheduleThread(this.accountId, botId, threadId, t, this.store.get().roster.find((b) => b.id === botId)?.lastMessageAt ?? "");
   }
 
+  /** mine is once the server has said that this page is its reader's: with another account signed in, nothing the first one wrote is sent. */
+  private async mine(): Promise<void> {
+    if (!this.confirmed) await this.hydrating;
+    if (!this.confirmed) throw new NetworkError(); // it waits, and goes out once that is known
+  }
+
   /** vanish takes all that is shown off the page, which is about to go: it is not this reader's to see. */
   private vanish(): void {
+    this.openings.stop();
     document.getElementById("bots-next")?.style.setProperty("visibility", "hidden");
   }
 
@@ -934,8 +943,12 @@ export class Engine {
    * hydrateBoot fetches what the server's page says (whose it is, the bots, presets, dictation): for an app
    * opened from this device behind what it shows, or once connected, and for one of an older page once connected.
    */
-  private async hydrateBoot(): Promise<void> {
+  private hydrateBoot(): Promise<void> {
     this.needsBootHydration = false;
+    return (this.hydrating = this.hydrate());
+  }
+
+  private async hydrate(): Promise<void> {
     try {
       const res = await fetch("/bots", { credentials: "same-origin", cache: "no-store" });
       if (res.status === 401 || new URL(res.url, location.origin).pathname === "/login") {
@@ -982,6 +995,8 @@ export class Engine {
         if (!this.heard) this.listed(next.roster.bots, next.needs);
         const t = this.chat && this.store.get().threads[this.chat.threadId];
         if (this.chat && t?.ready && !t.windowed) this.save(this.chat.botId, this.chat.threadId, t); // it came first
+        this.ahead.soon();
+        this.outbox.flush(true);
       }
       this.store.set({ bootRev: this.store.get().bootRev + 1 });
       if (next.dictation && !window.dictation && !document.querySelector('script[src^="/dictation.js"]')) {

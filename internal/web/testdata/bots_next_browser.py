@@ -4160,7 +4160,7 @@ def device(browser):
     app.page.goto(base + f"{ROOT}/chief", wait_until="commit")
     eventually(lambda: "404" in app.page.evaluate("document.body?.innerText ?? ''"), "the server's answer to another account")
     check(app.page.locator("article").count() == 0, "a chat of the other account shows")
-    check(not [k for k in local() if ":cache:" in k and "openings" not in k], f"left behind: {local()}")
+    check(not [k for k in local() if ":cache:" in k], f"left behind: {local()}")
     check("a third thought" in drafts(), "the first reader's draft")
     check(not app.errors, f"page errors: {app.errors}")
     app.ctx.close()
