@@ -151,7 +151,7 @@
     <li>Only you approve a request. No agent, bot or token can.</li>
     <li>A token does what you granted, where you granted it, until it ends or you revoke it. Revoking stops it at once.</li>
     <li>It never approves a proposal that its own agent or bot filed or edited, and never approves a change to workflows or bots unless you granted that permission separately.</li>
-    <li>It never gives out secrets, and never answers a run that waits for one.</li>
+    <li>It never gives out secrets, and never answers a run that waits for one, or that asks about a credential, money, something destructive or security.</li>
     <li>A workflow it makes is never one it can start: that takes a new token.</li>
     <li>If a run asks something it cannot settle, it can pass the question to you.</li>
     <li>“One repository” is exactly one: a checkout’s path or host/owner/name.</li>

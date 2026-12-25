@@ -4974,7 +4974,8 @@ may fill them, in Intelligence), never approves proposals that create or change 
 bot, schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
 bot proposal (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`) at all. It never issues secrets or approves tokens, never answers a run
-waiting on secrets, never retries or moves a run, and never cancels another's or Zach's own runs:
+waiting on secrets or one whose ask is blocked by credential, money, destructive or security,
+never retries or moves a run, and never cancels another's or Zach's own runs:
 those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
 runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's

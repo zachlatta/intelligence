@@ -134,9 +134,10 @@ func (e *Engine) askAhead(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 
 // keepAheadAsk runs after anything that moves or resumes the run without answering it: every move
 // (the orchestrator's, and an automatic sign-off's) and a quota resume. While an ask ahead is open
-// the run keeps its question and an owner-only reason on show (those paths clear them), and once the run is running at
-// or past the step it is for, it waits on it like an ordinary ask, and Zach is told: that step does
-// not start without his answer. msg is what the mover is told next; it says so when the run waits.
+// the run keeps its question and an owner-only reason on show (those paths clear them), and once
+// the run is running at or past the step it is for, it waits on it like an ordinary ask, and Zach
+// is told: that step does not start without his answer. msg is what the mover is told next; it
+// says so when the run waits.
 func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string) (string, error) {
 	ahead, err := openAheadAsk(ctx, tx, runID)
 	if err != nil || !ahead.Open {
