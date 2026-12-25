@@ -47,20 +47,20 @@ STILL = """([frames, limit]) => new Promise((done, fail) => {
 LIMIT_MS = 30_000
 
 
-def frame_fits(frame, card, frames=FRAMES):
+def frame_fits(frame, card):
     """Waits until frame (an app's iframe, as a locator) has the height of card, what is in it, and keeps it."""
     given, needs = "e => parseFloat(e.style.height)", "e => Math.ceil(e.getBoundingClientRect().height)"
     eventually(lambda: frame.evaluate(given) == card.locator("html").evaluate(needs), "the card has its height")
-    still(frame.page, frames)
+    still(frame.page)
 
 
 def drawn(page):
     page.evaluate(DRAWN)
 
 
-def still(page, frames=FRAMES):
+def still(page):
     """Waits until nothing in the page moves any more, and fails with what still does when that never comes. What was asked of the server is to be waited for before."""
-    page.evaluate(STILL, [frames, LIMIT_MS])
+    page.evaluate(STILL, [FRAMES, LIMIT_MS])
 
 
 def eventually(fn, what, seconds=10, page=None):

@@ -39,7 +39,7 @@ def seed():
 
 
 def open_app(browser, path=CHANNELS, **ctx):
-    app = App(browser, path, wait=False, **ctx)
+    app = App(browser, path, wait=False, calm=True, **ctx)
     expect(app.page.locator("[data-channels]")).to_be_attached()
     app.page.evaluate("window.samePage = true")
     return app
@@ -58,7 +58,7 @@ def fits(app, where):
 
 def desktop(browser):
     ids = seed()
-    app = App(browser, "/bots")
+    app = App(browser, "/bots", calm=True)
     page = app.page
     expect(page.locator("[data-view-count=channels]")).to_have_text("1")
     page.locator("[data-roster] [data-views]").get_by_role("link", name="Channels").click()
@@ -128,7 +128,7 @@ def middle(browser):
 def phone(browser):
     """At 390 px: channels, then a channel's topics, then a topic, each the whole screen, and back."""
     ids = seed()
-    app = App(browser, "/bots", viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2)
+    app = App(browser, "/bots", viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2, calm=True)
     page = app.page
     page.locator("[data-roster] [data-views]").get_by_role("link", name="Channels").tap()
     rail, topics, thread = page.locator("[data-rail]"), page.locator("[data-topics]"), page.locator("[data-thread]")
@@ -293,7 +293,7 @@ def switches(browser):
     shot(app, "desktop-switches")
     other.done()
     app.done()
-    app = App(browser, "/bots/scout#settings")
+    app = App(browser, "/bots/scout#settings", calm=True)
     form = app.page.get_by_role("form", name="Bot settings")
     box = form.locator("input[name=commsWakes]")
     expect(box).to_be_checked()
@@ -306,7 +306,7 @@ def switches(browser):
 def needs(browser):
     """A topic that waits is one row of Needs you, which opens it; the owner's answer takes it away."""
     ids = seed()
-    app = App(browser, "/bots")
+    app = App(browser, "/bots", calm=True)
     page = app.page
     row = page.locator("[data-need=topic]")
     expect(row).to_have_count(1)
@@ -342,7 +342,7 @@ def posts(browser):
     turn = control("start", thread=hidden[0][0])
     notify(turn, title="The source goes away tonight", body="It moves to example.com at 20:00.", reason="urgent")
     control("finish", turn=turn, status="succeeded")
-    app = App(browser, "/bots/scout")
+    app = App(browser, "/bots/scout", calm=True)
     page = app.page
     post = app.chat.locator("[data-post=urgent]")
     expect(post).to_contain_text("The source goes away tonight")
@@ -363,7 +363,7 @@ def posts(browser):
     expect(thread.locator("[data-status=waiting_owner]")).to_be_visible()
     expect(thread.locator("[data-sender=scout]").last).to_contain_text("Keep the old copy?")
     app.done()
-    app = App(browser, "/bots?needs=1", wait=False)
+    app = App(browser, "/bots?needs=1", wait=False, calm=True)
     expect(app.page.locator("[data-need]").filter(has_text="Keep the old copy?")).to_have_count(1)
     expect(app.page.locator("[data-need=decision]")).to_have_count(0)
     app.done()

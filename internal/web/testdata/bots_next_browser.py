@@ -18,7 +18,7 @@ import zlib
 from pathlib import Path
 
 try:
-    from playwright.sync_api import expect, sync_playwright
+    from playwright.sync_api import Locator, expect, sync_playwright
 except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
@@ -107,16 +107,40 @@ RESTED = """limit => new Promise((done, fail) => {
 })"""
 
 
+CALM = {}  # by page, the App whose presses wait for the page's answers
+
+
+def calmly(press):
+    def pressed(locator, *args, **kwargs):
+        if app := CALM.get(locator.page):
+            app.settled()
+        return press(locator, *args, **kwargs)
+    return pressed
+
+
+for name in ["click", "dblclick", "tap"]:
+    setattr(Locator, name, calmly(getattr(Locator, name)))
+
+
 class App:
     """One browser page signed in, and the chat it shows."""
 
-    def __init__(self, browser, path=ROOT, wait=True, **ctx):
+    def __init__(self, browser, path=ROOT, wait=True, ahead=True, calm=False, **ctx):
+        """calm: before each press the page has the answers to all it asked (settled); for parts that keep no request waiting.
+        ahead: the page saves the chats of the other bots on the device by itself, 1.5 s after a chat is live (ahead.ts); not in a browser that is asked to save data."""
         ctx = {"viewport": {"width": 1280, "height": 800}, **ctx}
         self.ctx = browser.new_context(**ctx)
         self.ctx.add_cookies([{"name": cookie_name, "value": cookie_value, "url": base}])
+        if not ahead:
+            self.ctx.add_init_script("Object.defineProperty(navigator, 'connection', { value: { saveData: true } })")
         self.page = self.ctx.new_page()
-        self.errors = []
+        self.errors, self.asks = [], set()
+        if calm:
+            CALM[self.page] = self
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        self.page.on("request", self.asked)
+        for ended in ["requestfinished", "requestfailed"]:
+            self.page.on(ended, self.asks.discard)
         self.page.goto(base + path, wait_until="domcontentloaded")
         if wait:
             self.page.locator("[data-roster]").wait_for(state="attached")
@@ -180,9 +204,26 @@ class App:
         """Waits for fn, which looks at what the page asked for."""
         return eventually(fn, what, page=self.page)
 
+    def asked(self, request):
+        if request.is_navigation_request():
+            if request.frame == self.page.main_frame:
+                self.asks.clear()  # the page before is gone, with what it asked
+        elif "/api/" in request.url and "/stream" not in request.url:
+            self.asks.add(request)
+
+    def settled(self):
+        """Waits until the page has the answers to all it asked, and has drawn them. A list, a menu or a note shows the last answer
+        it had first: the newer one may move what is under it, and a press aimed at where a button was does nothing."""
+        def rests():
+            if self.asks:
+                return False
+            self.drawn()
+            return not self.asks
+        self.until(rests, "the page has all its answers")
+
     def live(self):
-        """Waits until the live chat is here, not its saved copy, and stands still."""
-        expect(self.chat.locator("[data-updating], [data-saved-card]")).to_have_count(0)
+        """Waits until the live chat is here, not its saved copy, with all of its rows drawn (rows.ts), and stands still."""
+        expect(self.chat.locator("[data-updating], [data-saved-card], [role=log][aria-live=off]")).to_have_count(0)
         self.still()
 
     def wheel(self, by):
@@ -319,7 +360,7 @@ def sending(browser):
 
 
 def streaming(browser):
-    app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"])
+    app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"], calm=True)
     chief = main_thread("chief")
     app.send("How is the example launch?")
     expect(app.row("How is the example launch?")).to_have_attribute("data-kind", "message")
@@ -417,7 +458,7 @@ def streaming(browser):
 
 
 def switching(browser):
-    app = App(browser)
+    app = App(browser, calm=True)
     expect(app.page.get_by_role("heading", name="Chief is ready")).to_be_visible()
     app.open("chief")
     expect(app.row("Two things")).to_have_count(1)
@@ -506,7 +547,7 @@ def switching(browser):
     expect(app.box).to_have_count(0)
     app.done()
 
-    deep = App(browser, side[len(base):])
+    deep = App(browser, side[len(base):], calm=True)
     expect(deep.row("A side question")).to_have_count(1)
     deep.page.reload()
     deep.page.evaluate("window.samePage = true")
@@ -516,7 +557,7 @@ def switching(browser):
     expect(deep.page.locator("#nav-menu")).to_be_visible()
     deep.done()
     for scheme, bg in [("light", 200), ("dark", 60)]:
-        app = App(browser, f"{ROOT}/chief", color_scheme=scheme)
+        app = App(browser, f"{ROOT}/chief", color_scheme=scheme, calm=True)
         shade = app.page.evaluate("Number(getComputedStyle(document.querySelector('section[data-shown]')).backgroundColor.match(/\\d+/)[0])")
         check(shade > bg if scheme == "light" else shade < bg, f"{scheme}: background {shade}")
         app.done()
@@ -674,7 +715,7 @@ SMALL = """() => [...document.querySelectorAll('#bots-next button, #bots-next a,
 
 
 def phone(browser):
-    app = App(browser, viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2, permissions=["microphone"])
+    app = App(browser, viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2, permissions=["microphone"], calm=True)
     chief = main_thread("chief")
     app.page.route_web_socket(re.compile("assemblyai"), hear)
 
@@ -785,7 +826,7 @@ def phone(browser):
 
 
 def workspace(browser):
-    app = App(browser, f"{ROOT}/chief")
+    app = App(browser, f"{ROOT}/chief", calm=True)
     app.page.on("dialog", lambda d: d.accept())
     app.chat.get_by_role("button", name="Workspace").click()
     drawer = app.page.locator("[data-workspace]")
@@ -974,7 +1015,7 @@ def workspace(browser):
     app.done()
 
     # a living page's own address
-    app = App(browser, f"{ROOT}/chief/pages/weekly-plan")
+    app = App(browser, f"{ROOT}/chief/pages/weekly-plan", calm=True)
     reader = app.page.locator("[data-reader=weekly-plan]")
     expect(reader).to_contain_text("Ours")
     expect(reader).to_contain_text("rev 3")
@@ -987,7 +1028,7 @@ def workspace(browser):
 
 
 def creating(browser):
-    app = App(browser, f"{ROOT}?new=1")
+    app = App(browser, f"{ROOT}?new=1", calm=True)
     form = app.page.get_by_role("dialog", name="New bot")
     check(form.get_by_label("Primary bot").count() == 0, "there is a primary already")
     # a starting point fills in the emoji and the role
@@ -1066,7 +1107,7 @@ def details(browser):
     api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room", "threadId": chief})
     control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
     api("POST", "/api/bots/scout/messages", {"text": "Waiting for its turn"})
-    app = App(browser, f"{ROOT}/scout")
+    app = App(browser, f"{ROOT}/scout", calm=True)
     fold = app.chat.locator("[data-fold]")
     expect(fold).to_contain_text("An agent and Another bot")
     app.card_settled()  # the app above it moves it while it loads
@@ -1138,7 +1179,7 @@ def details(browser):
 
     # no bots at all
     control("sql", q="UPDATE bots SET status = 'archived', deleted_at = now(), is_primary = false")
-    app = App(browser)
+    app = App(browser, calm=True)
     expect(app.page.get_by_role("heading", name="Make your first bot")).to_be_visible()
     app.done()
     check(chief, "no thread")
@@ -1153,7 +1194,7 @@ def reading(browser):
     check(before == 2, f"{before} unread to begin with")
 
     # a living page's address, opened directly: its bot's chat is not on the screen, so not read
-    app = App(browser, f"{ROOT}/scout/pages/notes")
+    app = App(browser, f"{ROOT}/scout/pages/notes", calm=True)
     expect(app.page.locator("[data-reader=notes]")).to_contain_text("Notes")
     app.page.wait_for_timeout(600)  # nothing may happen: what the page reads it says at once
     check(unread() == before, f"opening a page marked {before - unread()} messages read")
@@ -1181,7 +1222,7 @@ def tabs(browser):
 
     def second(path):  # another tab of the same browser
         b = App.__new__(App)
-        b.ctx, b.page, b.errors = a.ctx, a.ctx.new_page(), []
+        b.ctx, b.page, b.errors, b.asks = a.ctx, a.ctx.new_page(), [], set()
         b.page.on("pageerror", lambda e: b.errors.append(str(e)))
         b.page.goto(base + path)
         expect(b.rows.first).to_be_visible()
@@ -1296,7 +1337,7 @@ def waiting(browser):
         control("sql", q=f"UPDATE bot_goals SET status = 'active' WHERE id = '{running}'")
         goal, side = add_goal("scout", f"Plan picnic {n}", "needs_input", "Which **day**: Saturday or Sunday?")
         status = lambda: sql(f"SELECT status FROM bot_goals WHERE id = '{goal}'")[0][0]
-        app = App(browser, **screen)
+        app = App(browser, calm=True, **screen)
         row = app.roster("scout")
         expect(row.locator("[data-preview]")).to_have_text("Which day: Saturday or Sunday?")
         expect(row.get_by_role("button", name="Resume")).to_have_count(0)
@@ -1350,7 +1391,7 @@ def questions(browser):
     api("POST", "/api/bots/scout/read")
     for n, screen in enumerate([TALL, {}]):
         first, side = add_goal("scout", f"Plan picnic {n}", "needs_input", "x")
-        app = App(browser, f"{ROOT}/scout", **screen)
+        app = App(browser, f"{ROOT}/scout", calm=True, **screen)
         strip = lambda goal: app.chat.locator(f"[data-goal-strip='{goal}']")
         answer = lambda goal: strip(goal).locator("[data-answer]")
         for size in [60, 300, 600, 1000, 8000]:
@@ -1454,7 +1495,7 @@ def unread(browser):
     for screen in [TALL, {}]:
         seen = lambda: api("POST", "/api/bots/chief/read")
         seen()
-        app = App(browser, **screen)
+        app = App(browser, calm=True, **screen)
 
         def opens(text, how):
             expect(app.row(text)).to_have_count(1)
@@ -1492,7 +1533,7 @@ def unread(browser):
         # a cold start
         app.done()
         control("say", thread=chief, text="Fourth. " + LONG[8:])
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         opens("Fourth. ", "a cold start")
 
         # back from sleep at its end, and a notification tapped from the middle of the chat
@@ -1520,7 +1561,7 @@ def unread(browser):
         app.done()
         add(chief, "bot", "bot", "seed", "Where it began")
         control("sql", q=f"INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body) SELECT account_id, bot_id, id, 'bot', 'bot', 'seed', 'Later ' || n FROM bot_threads, generate_series(1, 180) n WHERE id = '{chief}' ORDER BY n")
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         opens("Where it began", "many unread")
         eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'chief'")[0][0] == 0, "read")
         control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}' AND id > (SELECT max(id) FROM bot_messages WHERE thread_id = '{chief}' AND body LIKE 'Answer 40.%')")
@@ -1537,7 +1578,7 @@ def senders(browser):
     add(scout, "user", "bot", f"bot:chief:turn:{turn}", "Chief has a request")
     api("POST", "/api/bots/chief/read")
     for screen in [TALL, {}]:
-        app = App(browser, f"{ROOT}/scout", **screen)
+        app = App(browser, f"{ROOT}/scout", calm=True, **screen)
         sides = "a => { const b = a.closest('[role=log]').getBoundingClientRect(), r = a.getBoundingClientRect(); return r.left - b.left < b.right - r.right ? 'left' : 'right'; }"
         expect(app.row("Mine to say")).to_have_count(1)
         check(app.row("Mine to say").evaluate(sides) == "right", "the owner's message is not on their side")
@@ -1603,7 +1644,7 @@ def folds(browser):
     ids = [str(r[0]) for r in sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' ORDER BY id")]
     inside = sql(f"SELECT id::text FROM bot_messages WHERE thread_id = '{chief}' AND body LIKE 'Reply 33.%'")[0][0]
     for screen in [TALL, {}]:
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         expect(app.row("Reply 120.")).to_have_count(1)
         fold = app.chat.locator("[data-fold]").last
         expect(fold.locator("[data-fold-who]")).to_have_text("Scout")
@@ -1652,7 +1693,7 @@ def folds(browser):
         app.done()
 
         # a link to a message in a fold, an old one, shows it
-        app = App(browser, f"{ROOT}/chief?message={inside}", **screen)
+        app = App(browser, f"{ROOT}/chief?message={inside}", calm=True, **screen)
         linked = app.chat.locator(f"article[data-message-id='{inside}']")
         expect(linked).to_contain_text("Reply 33.")
         expect(linked).to_be_in_viewport()
@@ -1662,7 +1703,7 @@ def folds(browser):
         add(chief, "user", "bot", "bot:scout", "A last ask")
         control("say", thread=chief, text="News for the owner")
         add(chief, "user", "bot", "bot:scout", "Another ask")
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         expect(app.row("News for the owner")).to_be_in_viewport()
         app.done()
         api("POST", "/api/bots/chief/read")
@@ -1685,9 +1726,9 @@ def thousand(browser):
     api("POST", "/api/bots/chief/read")
     more = 501
     for screen in [TALL, {}]:
-        app = App(browser, **screen)
+        app = App(browser, ahead=False, **screen)  # it opens as one this browser never had
         asked = []
-        app.page.on("request", lambda r: asked.append(r.url) if "/api/bots/" in r.url and "/stream" in r.url and "/api/bots/stream" not in r.url else None)
+        app.page.on("request", lambda r: asked.append(r.url) if "/api/bots/" in r.url and "/stream?" in r.url and f"thread={chief}" in r.url else None)
         if screen:  # a phone's connection
             net = app.ctx.new_cdp_session(app.page)
             net.send("Network.enable")
@@ -1744,7 +1785,7 @@ def following(browser):
     chief = main_thread("chief")
     for screen in [TALL, {}]:
         n = "phone" if screen else "desktop"
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         expect(app.row("Two things")).to_have_count(1)
 
         def post(text):
@@ -1826,7 +1867,7 @@ def older(browser):
     ids = [str(r[0]) for r in sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' ORDER BY id")]
     shown = "() => [...document.querySelectorAll('section[data-shown] article')].map(a => a.dataset.messageId)"
     for screen in [TALL, {}]:
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         expect(app.row("Entry 250.")).to_be_visible()
         app.live()
         app.page.wait_for_timeout(300)  # nothing may happen: it loads no more by itself
@@ -1897,7 +1938,7 @@ def starts(browser):
     for screen in [{}, PHONE]:
         phone = bool(screen)
         n = "phone" if phone else "desktop"
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         chief = main_thread("chief")
         expect(app.row("Two things")).to_be_visible()
 
@@ -1974,7 +2015,7 @@ def threads(browser):
     api("POST", f"/api/bots/chief/messages", {"text": "An old question", "threadId": side["Asked before"]})
     control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{side['Asked before']}'")
     for screen in [{}, PHONE]:
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         expect(app.row("Two things")).to_be_visible()
         app.chat.get_by_role("button", name="Chief: threads").click()
         menu = app.page.locator("[data-thread-menu]")
@@ -2005,7 +2046,7 @@ def threads(browser):
     # a thread older than the 100 the menu lists is in it while it is the one shown
     control("sql", q=f"INSERT INTO bot_threads (account_id, bot_id, title, created_at) SELECT account_id, id, 'Talk ' || n, now() - n * interval '1 hour' FROM bots, generate_series(1, 130) n WHERE slug = 'chief'")
     old = sql("SELECT id::text FROM bot_threads WHERE title = 'Talk 130'")[0][0]
-    app = App(browser, f"{ROOT}/chief?thread={old}")
+    app = App(browser, f"{ROOT}/chief?thread={old}", calm=True)
     expect(app.chat.get_by_text("No messages in this thread yet")).to_be_visible()
     app.chat.get_by_role("button", name="Chief: threads").click()
     menu = app.page.locator("[data-thread-menu]")
@@ -2031,7 +2072,7 @@ def reply(browser):
         SELECT account_id, bot_id, id, id, 'message', 'test', now(), now(), 'succeeded', 'host-1', 'codex', 'gpt-example', 'claude/claude-opus-5-5' FROM bot_threads WHERE id = '%s' RETURNING *)
         INSERT INTO bot_messages (account_id, bot_id, thread_id, turn_id, role, origin_class, author, body, created_at)
         SELECT account_id, bot_id, thread_id, id, 'bot', 'bot', 'scout', 'From the backup', now() FROM t""" % scout)
-    app = App(browser, f"{ROOT}/scout")
+    app = App(browser, f"{ROOT}/scout", calm=True)
     expect(app.row("From the backup").locator("[data-backup]")).to_have_text("Answered by the backup model codex/gpt-example: claude/claude-opus-5-5 could not run.")
     expect(app.chat.locator("[data-backup]")).to_have_count(1)
     app.done()
@@ -2044,7 +2085,7 @@ def reply(browser):
         } return out; }"""
     for screen in [{}, PHONE]:
         phone = bool(screen)
-        app = App(browser, f"{ROOT}/scout", permissions=["clipboard-read", "clipboard-write"], **screen)
+        app = App(browser, f"{ROOT}/scout", permissions=["clipboard-read", "clipboard-write"], calm=True, **screen)
         table = app.chat.locator(".prose table").first
         expect(table).to_contain_text("$1,200.00")
         check(not table.evaluate(split), f"split words: {table.evaluate(split)}")
@@ -2297,7 +2338,7 @@ def contrast(browser):
     worst = {}
     for scheme in ["dark", "light"]:
         for screen in [{}, PHONE]:
-            app = App(browser, f"{ROOT}/scout", color_scheme=scheme, permissions=["microphone"], **screen)
+            app = App(browser, f"{ROOT}/scout", color_scheme=scheme, permissions=["microphone"], calm=True, **screen)
             app.page.route_web_socket(re.compile("assemblyai"), hear)
             where = f"{scheme} {'phone' if screen else 'desktop'}"
 
@@ -2372,7 +2413,7 @@ def contrast(browser):
     # the notice of a broken login, which is above every page
     control("sql", q="INSERT INTO login_incidents (host, provider, login, reason, source, opened_at, last_seen_at) VALUES ('host-1', 'codex', 'sam@example.com', 'login_expired', 'transcript', now(), now())")
     for scheme, screen in [("dark", PHONE), ("dark", {}), ("light", PHONE)]:
-        app = App(browser, ROOT, color_scheme=scheme, **screen)
+        app = App(browser, ROOT, color_scheme=scheme, calm=True, **screen)
         lost = []  # its own style sheet, the first time, as when the network changes while the page loads
         app.page.route("**/bots_next.css", lambda route: route.continue_() if lost else (lost.append(route.request.url), route.abort("connectionreset")))
         app.page.reload(wait_until="domcontentloaded")
@@ -2432,14 +2473,14 @@ def addresses(browser):
     # an old link, and the same one from when the app was at /bots-next
     for tail, to in places.items():
         for start in ["/bots", "/bots-next"]:
-            app = App(browser, start + tail)
+            app = App(browser, start + tail, calm=True)
             shows(app, to)
             at = app.page.url[len(base):]
             check(at.lower() == f"/bots{tail}".lower() or to[0] == "form" and at == "/bots", f"{start}{tail} went to {at}")
             app.done()
 
     # a notification, tapped: the real service worker, with an open app that has moved since it was loaded
-    app = App(browser, f"{ROOT}/chief")
+    app = App(browser, f"{ROOT}/chief", calm=True)
     app.box.fill("A draft for Chief")
     app.open("scout")
     expect(app.row("Please review")).to_be_visible()
@@ -3080,7 +3121,8 @@ def instant(browser):
     app.page.evaluate("window.dispatchEvent(new Event('focus'))")
     app.page.wait_for_timeout(4000)  # nothing may happen: past the 3 s after which the app looks for what it sent (engine.ts, ECHO_MS)
     expect(status()).to_have_text("Updating…")
-    check(len(held) == 1, f"the stream was asked for {len(held)} times")
+    mine = [r.request.url for r in held if f"thread={chief}" in r.request.url]
+    check(len(mine) == 1, f"the stream was asked for {len(mine)} times")
     check(not reads and unread() == 1, f"read from a saved copy: {reads}, {unread()} unread")
     release()
     expect(app.row("Said while away")).to_have_count(1)
@@ -3263,7 +3305,7 @@ def openings(browser):
     sent, unsent, seen, close = [], [], [0], []
 
     def start(path):
-        app = App(browser, "/account", wait=False, **phone)
+        app = App(browser, "/account", wait=False, ahead=False, **phone)  # what a chat shows first is up to this part alone
         app.page.add_init_script(f"({LOOK})()")
         app.page.on("request", lambda r: sent.append(r.post_data) if r.url.endswith("/api/bot-chat-openings") else None)
         app.page.on("requestfailed", lambda r: unsent.append(r.post_data) if r.url.endswith("/api/bot-chat-openings") else None)
@@ -3483,7 +3525,7 @@ def typed_card(browser):
     for copy in [True, False]:
         for leave in [latest, send, from_card]:
             what = f"{leave.__name__}, {'with' if copy else 'without'} a saved copy"
-            app = App(browser, f"{ROOT}/chief" if copy else ROOT, viewport={"width": 412, "height": 915}, has_touch=True, is_mobile=True)
+            app = App(browser, f"{ROOT}/chief" if copy else ROOT, ahead=copy, viewport={"width": 412, "height": 915}, has_touch=True, is_mobile=True)
             if copy:
                 expect(app.row(f"Example line 130.")).to_have_count(1)
                 expect(app.chat.locator("[data-updating]")).to_have_count(0)
@@ -3572,7 +3614,7 @@ def saved_posts(browser):
 def live(browser):
     """The chat's header says what the bot is doing now; a tap on it shows the steps, with Stop, wherever the chat is scrolled."""
     chief = main_thread("chief")
-    app = App(browser, f"{ROOT}/chief", **SMALL_PHONE)
+    app = App(browser, f"{ROOT}/chief", calm=True, **SMALL_PHONE)
     expect(app.row("Answer 40.")).to_have_count(1)
     status, button, log = app.chat.locator("[data-status]"), app.chat.locator("[data-live-status]"), app.chat.locator("[data-live-log]")
     expect(status).to_have_text(re.compile("claude"))
@@ -3711,7 +3753,7 @@ def search(browser):
 
     phone_412 = {"viewport": {"width": 412, "height": 915}, "is_mobile": True, "has_touch": True}
     for label, screen in [("phone", phone_412), ("desktop", {})]:
-        app = App(browser, **screen)
+        app = App(browser, calm=True, **screen)
         page = app.page
         box = page.get_by_role("searchbox", name="Search bots")
 
@@ -3991,11 +4033,20 @@ AT = """() => {
 }"""
 
 
+def forget_kept(app, then=""):
+    """A chat kept on the device (the part "device"), as it is after a few seconds, opens from there. In the parts on pages that the browser kept it must not: this drops it, and does then at once."""
+    drop = "caches.delete('intelligence-shell-v1')"
+    app.page.evaluate(f"() => void {drop}.then(() => {{ {then} }})" if then else drop)
+
+
 def store_old(app, path):
-    """The browser keeps an older version's page of path."""
+    """The browser keeps an older version's page of path. Were the chat opened from the device, the server's page would be cut off as it comes, and might not be kept."""
     control("oldpages", on=1)
-    app.page.goto(base + path)
+    with app.page.expect_navigation(url=base + path):  # at once: a page of the app that stays open keeps its chats again
+        forget_kept(app, f"location.href = {json.dumps(path)}")
     control("oldpages")
+    got = app.page.evaluate("JSON.parse(document.getElementById('bots-next-data')?.textContent ?? '{}').version ?? 'from the device'")
+    check(got == "older", f"{path}: the page to keep is not the older one, but {got}")
 
 
 def stored(browser):
@@ -4033,6 +4084,7 @@ def stored(browser):
             app.still()
             at = app.page.evaluate(AT)
         app.page.goto(base + "/workflows")
+        forget_kept(app)
         app.errors.clear()
         app.page.go_back()
         check("needs" not in app.page.evaluate(BOOT), f"{path}: the page is not the stored one")
@@ -4075,7 +4127,7 @@ def dropped(browser):
     app.ctx.clear_cookies(name="intelligence_pages")
     first = app.page.goto(base + "/bots")
     check(first.from_service_worker, "the first /bots page did not come through the service worker, as on the phone")
-    app.page.evaluate("history.go(-2)")
+    forget_kept(app, "history.go(-2)")
     app.page.wait_for_url(base + "/bots/chief")
     check("needs" in app.page.evaluate(BOOT), "the old copy was shown")
     expect(app.rows).not_to_have_count(0)
@@ -4129,6 +4181,9 @@ def soon(app, path):
     took = []
     while len(took) < 3 and (not took or min(took) >= 500):
         app.page.goto("about:blank")
+        if took:  # what the opening before asked for has the browser's six connections until it is answered: the next would wait for those, not only for the server
+            quiet = lambda: not control("held") and not app.page.wait_for_timeout(200) and not control("held")  # what waited for a connection in the browser comes as soon as one is free
+            eventually(quiet, "all that the opening before asked for has ended", 60)
         took.append(ask(app, path)["shownBy"])
     check(min(took) < 500, f"{path} took {took} ms")
     return min(took)
@@ -4161,7 +4216,7 @@ def device(browser):
     app.box.fill("Written before the server answered")
     app.chat.get_by_role("button", name="Send").tap()
     app.box.fill("half a thought")
-    app.page.wait_for_timeout(6000)  # past what a hung server is given on another page
+    app.page.wait_for_timeout(6000)  # nothing may happen: past what a hung server is given on another page
     said = app.page.evaluate("window.said")
     check(said[0][1] == "Updating…" and all(at > 9500 for at, _ in said[1:]), f"while the server had not answered, it said {said}")
     check(app.page.evaluate("!window.saidOffline"), "it said it was offline")
@@ -4196,8 +4251,7 @@ def device(browser):
             expect(app.row("Question 21")).to_be_in_viewport()
 
     # offline, it says so at once, and what is written waits
-    expect(app.chat.locator("[data-updating]")).to_have_count(0)
-    app.page.wait_for_timeout(300)
+    app.live()
     app.ctx.set_offline(True)
     soon(app, f"{ROOT}/chief")
     expect(app.chat.locator("[data-offline-banner]")).to_contain_text("Offline. Last updated", timeout=1000)
@@ -4230,7 +4284,7 @@ def device(browser):
     # another account signs in on the same device: the saved chat goes, and what the server says of the address shows
     kept_chat(app, "chief")
     app.box.fill("a third thought")
-    app.page.wait_for_timeout(300)
+    eventually(lambda: "a third thought" in drafts(), "the draft is on the device")
     app.page.goto("about:blank")
     app.ctx.add_cookies([{"name": cookie_name, "value": control("other"), "url": base}])
     app.page.goto(base + f"{ROOT}/chief", wait_until="commit")
@@ -4244,8 +4298,11 @@ def device(browser):
 
 def kept_chat(app, slug):
     """Waits until the static page and slug's chat are kept, as the service worker sees it."""
-    eventually(lambda: app.page.evaluate("""async slug => Boolean(await caches.match('/bots-shell'))
-        && ((await (await caches.match('/__offline_has_copy'))?.json())?.chats ?? []).some(c => c.bots.includes(slug))""", slug), f"{slug} is kept")
+    kept = lambda: app.page.evaluate("""async () => [Boolean(await caches.match('/bots-shell')), ((await (await caches.match('/__offline_has_copy'))?.json())?.chats ?? []).flatMap(c => c.bots)]""")
+    try:
+        eventually(lambda: kept()[0] and slug in kept()[1], f"{slug} is kept")
+    except AssertionError as err:
+        raise AssertionError(f"{err}: the static page and the chats of {kept()} are") from None
 
 
 def deployed(browser):
@@ -4253,28 +4310,35 @@ def deployed(browser):
     app = App(browser, f"{ROOT}/chief", **PHONE)
     expect(app.row("Answer 40.")).to_have_count(1)
     kept_chat(app, "chief")
+    # the static page the browser keeps, which names the version of each of its files; what it opens next is that
+    kept = lambda: app.page.evaluate("async () => (await caches.match('/bots-shell'))?.text()")
+    on_device = lambda words: app.page.evaluate("words => Object.entries(localStorage).some(([k, v]) => k.startsWith('bots-next:draft:') && v.includes(words))", words)
     app.box.fill("half a thought")
-    app.page.wait_for_timeout(300)
+    eventually(lambda: on_device("half a thought"), "the draft is on the device")
+    first = kept()
     version = lambda: app.page.evaluate("""() => [document.documentElement.dataset.js ?? '1', getComputedStyle(document.documentElement).getPropertyValue('--css').trim() || '1']""")
     loads = []
     app.page.on("framenavigated", lambda f: loads.append(f.url))
+    app.page.goto("about:blank")  # a page that is open has the browser fetch the new version when it is idle, so the next would open with that
+    loads.clear()
     control("deploy", version=2)
     app.page.goto(base + f"{ROOT}/chief")
     app.page.evaluate("window.samePage = true")
     check(version() == ["1", "1"], f"opened with {version()}")
     expect(app.chat.locator("[data-updating]")).to_have_count(0)
-    app.page.wait_for_timeout(500)
+    app.page.wait_for_timeout(500)  # nothing may happen: the page is not loaded again
     check(len(loads) == 1 and app.page.evaluate("window.samePage === true"), f"it was loaded again: {loads}")
     # the old script goes on with the new server
     control("say", thread=main_thread("chief"), text="News after the deploy")
     expect(app.row("News after the deploy")).to_have_count(1)
     check(app.box.input_value() == "half a thought", "the draft")
+    eventually(lambda: kept() != first, "the new version is kept, for the next time")
     app.ctx.set_offline(True)
     app.box.fill("Written across versions")
     app.box.press("Control+Enter")
     expect(app.row("Written across versions").locator("[data-out=waiting]")).to_be_visible()
     app.box.fill("another half")
-    app.page.wait_for_timeout(300)
+    eventually(lambda: on_device("another half"), "the draft is on the device")
     app.page.goto("about:blank")
     app.ctx.set_offline(False)
     app.page.goto(base + f"{ROOT}/chief")
@@ -4283,16 +4347,18 @@ def deployed(browser):
     expect(app.row("Written across versions")).to_have_attribute("data-kind", "message", timeout=10000)
     check(app.box.input_value() == "another half", "the draft")
     # opened right after one another, and closed at once, it is still one version each time, and soon the new one
+    app.page.goto("about:blank")  # as above
     control("deploy", version=3)
-    seen = []
-    for _ in range(6):
+    seen, end = [], time.monotonic() + 10
+    while len(seen) < 6 or seen[-1] != ["3", "3"] and time.monotonic() < end:  # how soon the browser has fetched the new one is up to the machine
         app.page.goto(base + f"{ROOT}/chief")
         seen.append(version())
         app.page.goto("about:blank")
-        app.page.wait_for_timeout(100)
+        app.page.wait_for_timeout(100)  # the time that is tested: how soon it is opened again
     check(all(js == css for js, css in seen), f"mixed: {seen}")
     check(seen[0] == ["2", "2"] and seen[-1] == ["3", "3"], f"versions: {seen}")
     # one whose files are kept neither here nor there starts over, once, with the server's
+    eventually(lambda: not control("held"), "the browser has fetched all it was at")  # else it may keep the new version over what is put there below
     control("deploy", version=4)
     app.page.evaluate("1")
     app.page.goto(base + "/account")
@@ -4338,7 +4404,8 @@ def newest_first(browser):
         check(frames[0][0] < 40, f"drew {frames[0][0]} rows first")
         where = {tuple(f[1:]) for f in frames[3:]}
         check(len({m for m, _ in where}) == 1 and max(y for _, y in where) - min(y for _, y in where) <= 1, f"what is read moved while the rest was drawn: {where}")
-        app.page.wait_for_timeout(2700)  # saved
+        if not saved:  # the second time it is there from the first
+            eventually(lambda: app.page.evaluate("Object.entries(localStorage).some(([k, v]) => k.startsWith('bots-next:cache:thread:') && v.includes('Report 100.'))"), "the chat is saved")
     app.page.locator("section[data-shown] [data-to-end]").tap()
     expect(app.row("Report 100.")).to_be_in_viewport()
     check(not app.errors, f"page errors: {app.errors}")
@@ -4426,7 +4493,7 @@ def about(browser):
     for narrow in (False, True):
         size = {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touch": True, "device_scale_factor": 2} if narrow else {}
         shot = "phone" if narrow else "desktop"
-        app = App(browser, **size)
+        app = App(browser, calm=True, **size)
         roster, page = app.page.locator("[data-roster]"), app.page.locator("[data-about]")
         text, history = page.locator("[data-about-text]"), page.locator("[data-about-history]")
         roster.get_by_role("button", name="About you").click()
@@ -4524,7 +4591,7 @@ def about(browser):
         # its address opens it, and says which bots are not told
         api("PUT", "/api/bots/profile", {"content": "- Likes tea."})
         api("PUT", "/api/bots/chief", {"legacyPrompt": True})
-        app = App(browser, path=ROOT + "?about=1", **size)
+        app = App(browser, path=ROOT + "?about=1", calm=True, **size)
         page = app.page.locator("[data-about]")
         expect(page.locator("[data-about-text]")).to_contain_text("Likes tea.")
         expect(page.locator("[data-about-subtitle]")).to_have_text("Shared across your bots")
@@ -4536,7 +4603,7 @@ def about(browser):
 def owner_main(browser):
     """With "Only you and the bot in the main chat" on, other work is in the background: the main chat has posts that say why, and their answers go back."""
     scout, chief = main_thread("scout"), main_thread("chief")
-    app = App(browser, f"{ROOT}/scout#settings")
+    app = App(browser, f"{ROOT}/scout#settings", calm=True)
     switch = app.page.get_by_role("checkbox", name="Only you and the bot in the main chat")
     expect(switch).not_to_be_checked()
     switch.check()
@@ -4584,7 +4651,7 @@ def owner_main(browser):
     control("finish", turn=turn, status="succeeded")
 
     for name, screen in [("phone", PHONE), ("desktop", {})]:
-        app = App(browser, **screen)
+        app = App(browser, calm=True, **screen)
         row = app.roster("scout")
         expect(row.locator("[data-preview]")).to_contain_text("Which place for the picnic?")
         need = app.page.locator("[data-need=decision]")
@@ -4651,7 +4718,7 @@ def owner_main(browser):
     eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0] == 0, "read")
 
     # words just typed are an ordinary message; a tap on Answer, in the list or on the post, has them go to the thread that asked
-    app = App(browser, f"{ROOT}/scout", **PHONE)
+    app = App(browser, f"{ROOT}/scout", calm=True, **PHONE)
     app.box.fill("Is it raining now?")
     app.chat.get_by_role("button", name="Send").click()
     expect(app.row("Is it raining now?")).to_have_attribute("data-kind", "message")
@@ -4660,6 +4727,7 @@ def owner_main(browser):
     control("finish", turn=chat, status="succeeded")
     app.page.goto(base + "/bots")
     app.page.evaluate("window.samePage = true")
+    app.rested()
     app.page.locator("[data-need=decision]").get_by_role("button", name="Answer").click()
     answering = app.chat.locator("[data-answering]")
     expect(answering).to_contain_text("Which place for the picnic?")
@@ -4700,7 +4768,7 @@ def owner_main(browser):
     app.chat.get_by_role("button", name="Send").click()
     expect(app.chat.locator("[data-post=urgent]")).to_have_attribute("data-post-status", "answered")
     app.done()
-    app = App(browser)
+    app = App(browser, calm=True)
     app.page.get_by_role("searchbox", name="Search bots").fill("van for Saturday")
     app.page.locator("[data-search-message]").first.locator("a").click()
     expect(app.chat).to_have_attribute("data-pane", back)
@@ -4734,7 +4802,7 @@ def requests(browser):
     main = main_thread("scout")
     back = sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'scout'")[0][0]
     for screen, size in [("phone", TALL), ("desktop", {})]:
-        app = App(browser, **size)
+        app = App(browser, calm=True, **size)
         page = app.page
         press = lambda button: (app.rested(), button.tap() if size else button.click())  # a tap just after the rows moved is not taken
         shot = lambda name: OUT and (app.still(), page.screenshot(path=f"{OUT}/{screen}-{name}.png"))
@@ -4839,7 +4907,7 @@ def outliner(browser):
     url = f"{site}/proposals/{ids[0]}/card"
 
     for screen in [PHONE, {}]:
-        app = App(browser, f"{ROOT}/chief", **screen)
+        app = App(browser, f"{ROOT}/chief", calm=True, **screen)
         cards = card_of(app)
         expect(cards).to_have_count(1)
         card = cards.first
@@ -4863,7 +4931,7 @@ def outliner(browser):
         check(100 < box["height"] <= 1400 and box["x"] >= 0 and box["x"] + box["width"] <= app.page.viewport_size["width"], f"the frame is {box}")
         app.ctx.close()
 
-    app = App(browser, f"{ROOT}/chief", **PHONE)
+    app = App(browser, f"{ROOT}/chief", calm=True, **PHONE)
     card = card_of(app)
     frame = card.first.locator("iframe")
     inside = frame.content_frame
@@ -4932,7 +5000,7 @@ def outliner(browser):
 
     # the Outliner cannot be reached: no blank box, the link stays, and it is tried again
     control("outliner", down="1")
-    app = App(browser, f"{ROOT}/chief", **PHONE)
+    app = App(browser, f"{ROOT}/chief", calm=True, **PHONE)
     expect(card_of(app)).to_have_count(2)
     card_of(app).last.scroll_into_view_if_needed()
     expect(card_of(app).last).to_have_attribute("data-state", "failed")
@@ -4994,7 +5062,7 @@ def outliner_password(browser):
             press(*row)
             tells("the card asks")
             asks = told.index("the card asks")
-            app.until(lambda: told[max([asks] + [i for i, what in enumerate(told) if what == "moves"]):].count("still") >= 2, "the chat with the card stands still")
+            app.until(lambda: told[max([asks] + [i for i, what in enumerate(told) if what == "moves"]):].count("still") >= 4, "the chat with the card stands still")
             n = len(told)
             press(*box)
             app.page.keyboard.type("hi ")
@@ -5047,9 +5115,9 @@ def archived(browser):
     for name, screen in screens.items():
         slug, bot = "scout", sql("SELECT id::text FROM bots WHERE slug = 'scout' AND deleted_at IS NULL")[0][0]
         thread = sql(f"SELECT id::text FROM bot_threads WHERE bot_id = '{bot}' AND is_default")[0][0]
-        app = App(browser, f"{ROOT}/{slug}#settings", **screen)
+        app = App(browser, f"{ROOT}/{slug}#settings", calm=True, **screen)
         app.page.on("dialog", lambda d: d.accept())
-        other = App(browser, f"{ROOT}/{slug}")  # another device, on the same chat
+        other = App(browser, f"{ROOT}/{slug}", calm=True)  # another device, on the same chat
         press = lambda el: el.tap() if name == "phone" else el.click()
         toast, banner = app.page.locator("[data-toast]"), app.chat.locator("[data-unarchive]")
         button = banner.get_by_role("button", name="Unarchive")
@@ -5113,6 +5181,9 @@ def archived(browser):
         taker = api("POST", "/api/bots", {"slug": slug, "name": "New Scout", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"})
         expect(button).to_be_visible()
         check(app.page.url.endswith(bot), f"the archived bot is at {app.page.url}")
+        # what was said of the archiving before shows until the answer about this one: it had no goals, so the button moves up
+        expect(app.chat.locator("[data-archived-note]")).to_have_count(0)
+        app.still()
         press(button)
         form = banner.get_by_role("form", name="Bring it back under another short name")
         expect(form.get_by_role("alert")).to_contain_text("“New Scout” has the short name scout now, so nothing was changed.")

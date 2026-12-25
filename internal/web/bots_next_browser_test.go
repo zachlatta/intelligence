@@ -337,6 +337,8 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 			return "", nil
 		}
 		return strconv.Itoa(demo.navHits[v("path")]), nil
+	case "held": // the requests that have not ended
+		return demo.watched.held(), nil
 	case "outliner": // whether the Outliner can be reached
 		demo.outliner.down.Store(v("down") != "")
 		return demo.outliner.URL, nil

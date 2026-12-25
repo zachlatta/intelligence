@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ type watchedServer struct {
 
 	mu    sync.Mutex
 	asked []*askedRequest
+	open  map[*askedRequest]struct{} // those with no end yet, however many came since
 }
 
 // askedRequest is one request: when, what, and how it ended.
@@ -35,7 +37,7 @@ const (
 
 func watchServer(t *testing.T, h http.Handler) *watchedServer {
 	t.Helper()
-	return &watchedServer{Handler: h, logs: captureServerLog(t)}
+	return &watchedServer{Handler: h, logs: captureServerLog(t), open: map[*askedRequest]struct{}{}}
 }
 
 func (s *watchedServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -43,16 +45,32 @@ func (s *watchedServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req := &askedRequest{what: fmt.Sprintf("%s %s %.160s", began.Format("15:04:05.000"), r.Method, r.URL.RequestURI()), how: "no end yet"}
 	s.mu.Lock()
 	s.asked = append(s.asked, req)
+	s.open[req] = struct{}{}
 	s.asked = s.asked[max(0, len(s.asked)-keptRequests):]
 	s.mu.Unlock()
 	how := "cut off"
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		delete(s.open, req)
 		req.how = fmt.Sprintf("%s after %d ms", how, time.Since(began).Milliseconds())
 	}()
 	s.Handler.ServeHTTP(sw, r)
 	how = fmt.Sprint(cmp.Or(sw.status, http.StatusOK))
+}
+
+// held is the requests that have not ended, but for a test's own (/__test/).
+func (s *watchedServer) held() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var held []string
+	for r := range s.open {
+		if !strings.Contains(r.what, " /__test/") {
+			held = append(held, r.what)
+		}
+	}
+	slices.Sort(held)
+	return strings.Join(held, "\n")
 }
 
 // said is what the server was asked last and how each request ended, and what was logged.
@@ -81,9 +99,14 @@ func (r uvPlaywrightRunner) runWatched(ctx context.Context, s *watchedServer, sc
 
 func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {
 	t.Parallel()
+	slow, answer := make(chan struct{}), make(chan struct{})
 	s := watchServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/gone" {
 			panic(http.ErrAbortHandler)
+		}
+		if r.URL.Path == "/slow" {
+			close(slow)
+			<-answer
 		}
 		log.Print("the example feed is late")
 		http.Error(w, "no", http.StatusTeapot)
@@ -99,7 +122,22 @@ func TestAFailedBrowserTestSaysWhatItsServerDid(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 	}
-	srv.Close() // both have ended
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/slow", http.NoBody)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		s.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-slow
+	if held := s.held(); !strings.HasSuffix(held, " GET /slow") || strings.Contains(held, "\n") {
+		t.Errorf("held while one waits: %q", held)
+	}
+	close(answer)
+	<-ended
+	srv.Close() // all have ended
+	if held := s.held(); held != "" {
+		t.Errorf("held after the end: %q", held)
+	}
 	runner := uvPlaywrightRunner{uvBin: filepath.Join(t.TempDir(), "no-such-uv"), require: true}
 	_, _, err := runner.runWatched(t.Context(), s, "driver.py")
 	for _, want := range []string{"uv not available", "GET /asked?n=1 = 418 after", "GET /gone = cut off after", "the example feed is late"} {
