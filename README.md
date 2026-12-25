@@ -8631,6 +8631,12 @@ Every page and read route needs a signed-in account and shows only its own hosts
 browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`, `/bots-shell`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
+Only Intelligence's own pages may frame a page, `/login` and `/bots-shell` included
+(`Content-Security-Policy: frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`, set by `page` in
+`internal/web/auth.go`; the service worker sends the same with a Bots page from the device), and
+nothing may frame `/settings` (`'none'`, `DENY`). The panels under `/embed/` are made for other apps to
+frame, each with its own signed token (Inline review cards, above), and carry neither limit.
+
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),

@@ -16,6 +16,7 @@ import (
 
 func loginPage(cfg Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		framedHere(w)
 		var next string
 		if u := localPageURL(r.URL.Query().Get("next")); u != nil {
 			next = u.String()
