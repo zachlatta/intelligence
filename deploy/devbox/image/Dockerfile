@@ -13,6 +13,8 @@ ARG DOCKER_CE_VERSION
 ARG DOCKER_KEY_SHA256
 ARG TAILSCALE_VERSION
 ARG TAILSCALE_KEY_SHA256
+ARG CHROME_VERSION
+ARG CHROME_SHA256
 ARG UBUNTU_CODENAME
 ARG GO_VERSION
 ARG GO_SHA256
@@ -68,6 +70,17 @@ RUN apt-get install -y \
       docker-buildx-plugin docker-compose-plugin \
       "tailscale=${TAILSCALE_VERSION}" \
  && locale-gen en_US.UTF-8
+
+# A full browser for repositories' own browser tests, as google-chrome and chromium:
+# Chrome's own .deb, since Ubuntu's chromium packages only install a snap, which cannot run in a
+# container. It is the full browser, not the headless shell. The defaults file keeps its installer
+# from adding an apt source that would move it off the pin.
+RUN printf 'repo_add_once="false"\nrepo_reenable_on_distupgrade="false"\n' > /etc/default/google-chrome \
+ && curl -fsSLo /tmp/chrome.deb "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_VERSION}_amd64.deb" \
+ && echo "$CHROME_SHA256  /tmp/chrome.deb" | sha256sum -c - \
+ && apt-get install -y /tmp/chrome.deb \
+ && ln -s google-chrome-stable /usr/bin/chromium \
+ && rm -f /tmp/chrome.deb
 
 # Language toolchains and agent CLIs, from upstream release artifacts checked against versions.env.
 RUN cd /tmp \

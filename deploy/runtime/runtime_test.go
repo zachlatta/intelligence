@@ -215,7 +215,8 @@ func TestRuntimePlaceholdersPassTheSecretScan(t *testing.T) {
 // It has the Postgres server, with no cluster and no service, so make test's
 // scripts/with-test-postgres can run a private one inside a run container, which has no Docker.
 // It has the tools repositories' own tests and checks call: Go, a JDK (java and javac), pdftoppm,
-// rsync, zsh and shellcheck.
+// rsync, zsh, shellcheck and a full browser (Chrome, also as chromium), checked against its pin and
+// with its own update source off.
 func TestDockerfileRunner(t *testing.T) {
 	t.Parallel()
 	df := read(t, filepath.Join("..", "..", "Dockerfile.runner"))
@@ -240,6 +241,10 @@ func TestDockerfileRunner(t *testing.T) {
 		" zsh ",
 		" shellcheck ",
 		"https://go.dev/dl/go${GO_VERSION}",
+		"google-chrome-stable_${CHROME_VERSION}_amd64.deb",
+		`echo "$CHROME_SHA256  /tmp/chrome.deb" | sha256sum -c -`,
+		`repo_add_once="false"`,
+		"ln -s google-chrome-stable /usr/bin/chromium",
 		"create_main_cluster = false",
 		// ssl-cert (postgresql-common's) makes a private key at install; the test server needs none
 		"rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem",
@@ -261,6 +266,12 @@ func TestDockerfileRunner(t *testing.T) {
 	build := read(t, "build")
 	if !strings.Contains(build, "deploy/devbox/versions.env") || !strings.Contains(build, "SCAN_ALLOW_PLACEHOLDERS=1") {
 		t.Error("deploy/runtime/build does not build from the devbox pins or scan with placeholders allowed")
+	}
+	if !strings.Contains(build, "chromium --version") || !strings.Contains(build, `"${CHROME_VERSION%-*}"`) {
+		t.Error("deploy/runtime/build does not check that the built image's chromium is the pinned one")
+	}
+	if !strings.Contains(read(t, "README.md"), "`chromium`") {
+		t.Error("README.md does not name the browser")
 	}
 }
 

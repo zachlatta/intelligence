@@ -1,8 +1,8 @@
 // Command refreshversions writes a copy of deploy/devbox/versions.env with every input moved to its
 // newest release that is at least a day old (the cooldown keeps a just-published, possibly pulled
 // release out of the image): the apt snapshot and npm cutoff, Paseo, Codex, Claude Code, Go,
-// Node (same major), Bun, uv, Docker CE, Tailscale and the base image digest, each download's
-// sha256 from its vendor. Go, Docker CE, Tailscale and the base image publish no release time in
+// Node (same major), Bun, uv, Docker CE, Tailscale, Chrome and the base image digest, each download's
+// sha256 from its vendor. Go, Docker CE, Tailscale, Chrome and the base image publish no release time in
 // the indexes read here, so they take the newest release without the cooldown. A source that
 // cannot be read keeps its current pin, with a warning.
 //
@@ -39,6 +39,7 @@ type Sources struct {
 	GitHubDL     string // https://github.com
 	DockerApt    string // https://download.docker.com/linux/ubuntu
 	TailscaleApt string // https://pkgs.tailscale.com/stable/ubuntu
+	ChromeApt    string // https://dl.google.com/linux/chrome/deb
 	RegistryAuth string // https://auth.docker.io
 	Registry     string // https://registry-1.docker.io
 	HTTP         *http.Client
@@ -54,6 +55,7 @@ var DefaultSources = Sources{
 	GitHubDL:     "https://github.com",
 	DockerApt:    "https://download.docker.com/linux/ubuntu",
 	TailscaleApt: "https://pkgs.tailscale.com/stable/ubuntu",
+	ChromeApt:    "https://dl.google.com/linux/chrome/deb",
 	RegistryAuth: "https://auth.docker.io",
 	Registry:     "https://registry-1.docker.io",
 }
@@ -115,6 +117,7 @@ func Refresh(ctx context.Context, env string, src Sources, cutoff, now time.Time
 		{"uv", r.uv},
 		{"docker-ce", r.dockerCE},
 		{"tailscale", r.tailscale},
+		{"chrome", r.chrome},
 		{"base image", r.baseImage},
 	}
 	var warnings []string
@@ -407,6 +410,34 @@ func (r *resolver) tailscale(ctx context.Context) error {
 	}
 	r.set("TAILSCALE_VERSION", v)
 	return nil
+}
+
+var chromeVersionRe = regexp.MustCompile(`^\d+(\.\d+){3}-\d+$`)
+
+// chrome pins the stable channel's package, whose index lists only its current version.
+func (r *resolver) chrome(ctx context.Context) error {
+	b, err := r.get(ctx, r.src.ChromeApt+"/dists/stable/main/binary-amd64/Packages", nil)
+	if err != nil {
+		return err
+	}
+	for _, stanza := range strings.Split(string(b), "\n\n") {
+		f := map[string]string{}
+		for _, line := range strings.Split(stanza, "\n") {
+			if k, v, ok := strings.Cut(line, ": "); ok {
+				f[k] = v
+			}
+		}
+		if f["Package"] != "google-chrome-stable" {
+			continue
+		}
+		if !chromeVersionRe.MatchString(f["Version"]) || !isSHA256(f["SHA256"]) {
+			return fmt.Errorf("google-chrome-stable has version %q, sha256 %q", f["Version"], f["SHA256"])
+		}
+		r.set("CHROME_VERSION", f["Version"])
+		r.set("CHROME_SHA256", f["SHA256"])
+		return nil
+	}
+	return errors.New("no google-chrome-stable in the index")
 }
 
 // baseImage pins ubuntu:<release> to the digest of its current multi-platform index.
