@@ -20,9 +20,8 @@ func (a *app) runtimeImageRoutes(mux *http.ServeMux) {
 // named in RUNTIME_IMAGE_PUBLISHERS may: a burst devbox never picks what runs run in.
 func (a *app) runtimeImagePublish(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var ephemeral bool
-		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT ephemeral FROM hosts WHERE name = $1), false)`,
-			host).Scan(&ephemeral); err != nil {
+		ephemeral, err := hostIsEphemeral(r.Context(), a.cfg.DB, host)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

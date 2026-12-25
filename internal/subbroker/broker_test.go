@@ -158,6 +158,51 @@ func TestEnrollSealsTheLogin(t *testing.T) {
 	}
 }
 
+// A credential file that names its email is enrolled as that login only, however its case is written; one
+// that names none is taken as the login given.
+func TestEnrollTakesOnlyTheSignInsOwnEmail(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	exp := f.clock.Now().Add(10 * 24 * time.Hour)
+	codex := func(email string) string {
+		return `{"auth_mode":"chatgpt","tokens":{"id_token":"` + fakeJWT(t, map[string]any{"email": email}) + `","access_token":"` +
+			fakeJWT(t, map[string]any{"exp": exp.Unix()}) + `","refresh_token":"codex-refresh-9","account_id":"acct-9"}}`
+	}
+	agy := func(email string) string {
+		return `{"token":{"access_token":"agy-access-9","refresh_token":"agy-refresh-9","expiry":"` + exp.Format(time.RFC3339) + `"},"id_token_email":"` + email + `"}`
+	}
+	row := func(provider, login string) (s string) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(ctx, `SELECT coalesce((SELECT encode(sealed, 'hex') || enrolled_from || enrolled_at || updated_at FROM broker_provider_logins
+			WHERE provider = $1 AND login = $2), '')`, provider, login).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for _, c := range []struct{ provider, login, file string }{
+		{Codex, codexL, codex("other@example.com")}, {Antigravity, agyL, agy("other@example.com")},
+	} {
+		before := row(c.provider, c.login)
+		if before == "" {
+			t.Fatalf("no %s login to begin with", c.provider)
+		}
+		f.clock.t = f.clock.t.Add(time.Minute)
+		_, err := f.broker.Enroll(ctx, f.acct, "enrolling-host", c.provider, c.login, []byte(c.file))
+		if !errors.As(err, new(*InvalidError)) || !strings.Contains(err.Error(), "other@example.com") {
+			t.Errorf("%s: %v, want it refused", c.provider, err)
+		}
+		if row(c.provider, c.login) != before {
+			t.Errorf("%s: a refused enrollment changed the login", c.provider)
+		}
+	}
+	f.enroll(t, Codex, " Third@Example.com ", codex("THIRD@example.com"))
+	f.enroll(t, Antigravity, "third@example.com", agy("Third@Example.com"))
+	if row(Codex, "third@example.com") == "" || row(Antigravity, "third@example.com") == "" {
+		t.Error("a sign-in whose email differs only in case was not enrolled")
+	}
+}
+
 // A server without agy's Google OAuth client cannot refresh an Antigravity login, so it refuses
 // to enroll one, saying what to set, rather than take the upload and fail at its first refresh
 // (at once, when the access token has under 15 minutes left). Claude and Codex need no client.

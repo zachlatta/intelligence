@@ -556,14 +556,14 @@ single-use, so two holders of one race and kill it; Google caps a login at 100 r
 Intelligence therefore holds **one dedicated grant per login**, signed in apart from every host's
 own, and is the only thing that ever refreshes it (`internal/subbroker`).
 
-- **Enroll** on an enrolled host (never a devbox): `intelligence broker enroll claude --login
+- **Enroll** on an enrolled permanent host (the server refuses a burst devbox): `intelligence broker enroll claude --login
   <email>` (also `codex`, `antigravity`). It runs the provider's own sign-in inside a throwaway
   directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `HOME` for `agy`; in `XDG_RUNTIME_DIR` where
   the host has one), so no login a host's tools use is touched, posts the credential file it wrote
   to `POST /api/broker/logins` with the host's key, and zeroes and removes the directory. The
   server seals it in `broker_provider_logins`. `--from-file <path>` sends a file made another way
   and refuses the host's live credential files. A Codex or Antigravity file that names another
-  email is refused. Enrolling a login again replaces its grant in place. macOS keeps Claude and
+  email is refused, by the CLI and by the server. Enrolling a login again replaces its grant in place. macOS keeps Claude and
   Antigravity logins in the Keychain, so enroll those from a Linux host.
 - **Refresh.** Every minute the server refreshes each login that is due, one at a time under one
   advisory lock, so two server instances never spend a refresh token twice: Claude every 6 hours
@@ -9176,7 +9176,9 @@ origin (another site's request is refused with 403), and those with a body must 
   key>`: `intelligence broker enroll`. Seals `file`, the provider's credential file, as the
   account's broker login (Subscription broker, above). 201 with the login (`id`, `provider`,
   `login`, `status`, `accessExpiresAt`, `loginExpiresAt`, `nextRefreshAt`), never its tokens; 400
-  for a bad provider, login or file; 503 without `INTELLIGENCE_SECRETS_KEY`.
+  for a bad provider, login or file, and for a file that names another email than `login` (compared
+  without case; an alias is another email); 403 for a burst devbox (`hosts.ephemeral`); 503 without
+  `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/broker/leases` with `{"host", "hours"}` (default 8, at most 24): signed-in session
   only. Leases every usable broker login to one of the account's hosts, or extends its live
   leases; `{"leases": [...]}` without files. 404 for a host not in the account.
