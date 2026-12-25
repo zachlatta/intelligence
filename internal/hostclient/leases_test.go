@@ -313,7 +313,7 @@ func TestFetchLeaseBundleReadsPDW(t *testing.T) {
 	if err := os.WriteFile(keyFile, []byte("hk_test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	b, err := FetchLeaseBundle(srv.Client(), srv.URL, &Keys{File: keyFile, Server: srv.URL, Host: "devbox-1"}, nil)(t.Context())
+	b, err := FetchLeaseBundle(srv.Client(), srv.URL, &Keys{File: keyFile, Server: srv.URL, Host: "devbox-1"}, nil, nil)(t.Context())
 	if err != nil || b.PDW == nil || b.PDW.Token != "pdw_t_s" || b.PDW.ClientName != "box" || b.PDW.ExpiresAt.IsZero() {
 		t.Fatalf("bundle %+v %v", b.PDW, err)
 	}

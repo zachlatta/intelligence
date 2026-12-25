@@ -100,12 +100,12 @@ func TestFinalSessionUploadFailures(t *testing.T) {
 		pdw  func(context.Context) ([]byte, error)
 		want SessionUploadResult
 	}{
-		"refused":  {says(signed+"/ingest/agent-sessions/batch: HTTP 403: no", errors.New("exit status 1")), SessionUploadResult{SessionsFailed, "PDW answered HTTP 403"}},
-		"offline":  {says(signed+"\nAgent sessions upload skipped: app ingest preflight failed: dial tcp: connection refused", nil), SessionUploadResult{SessionsFailed, "PDW could not be reached"}},
-		"locked":   {says("Agent sessions upload skipped: another uploader run is active", nil), SessionUploadResult{SessionsFailed, "another upload was still running"}},
-		"crashed":  {says(signed+"panic", errors.New("exit status 2")), SessionUploadResult{SessionsFailed, "pdw ended without finishing"}},
-		"no pdw":   {says("", os.ErrNotExist), SessionUploadResult{SessionsFailed, "pdw is not installed"}},
-		"says nil": {says("", nil), SessionUploadResult{SessionsFailed, "pdw ended without finishing"}},
+		"refused":  {says(signed+"/ingest/agent-sessions/batch: HTTP 403: no", errors.New("exit status 1")), SessionUploadResult{Outcome: SessionsFailed, Detail: "PDW answered HTTP 403"}},
+		"offline":  {says(signed+"\nAgent sessions upload skipped: app ingest preflight failed: dial tcp: connection refused", nil), SessionUploadResult{Outcome: SessionsFailed, Detail: "PDW could not be reached"}},
+		"locked":   {says("Agent sessions upload skipped: another uploader run is active", nil), SessionUploadResult{Outcome: SessionsFailed, Detail: "another upload was still running"}},
+		"crashed":  {says(signed+"panic", errors.New("exit status 2")), SessionUploadResult{Outcome: SessionsFailed, Detail: "pdw ended without finishing"}},
+		"no pdw":   {says("", os.ErrNotExist), SessionUploadResult{Outcome: SessionsFailed, Detail: "pdw is not installed"}},
+		"says nil": {says("", nil), SessionUploadResult{Outcome: SessionsFailed, Detail: "pdw ended without finishing"}},
 		"hung": {func(ctx context.Context) ([]byte, error) { <-ctx.Done(); return nil, ctx.Err() },
 			SessionUploadResult{Outcome: SessionsTimedOut}},
 	} {
@@ -128,7 +128,7 @@ func TestFinalSessionUploadFailures(t *testing.T) {
 		var calls []ran
 		u := uploader(t, &calls, map[string]func(context.Context) ([]byte, error){"systemctl": says("", errors.New("exit status 1")),
 			"pdw": says("Agent sessions upload complete: files=2 new=0 lines=0 skipped=0 batches=0", nil)})
-		if got := u.Final(t.Context()); got != (SessionUploadResult{SessionsSent, "0 new lines, 2 session files"}) {
+		if got := u.Final(t.Context()); got != (SessionUploadResult{Outcome: SessionsSent, Detail: "0 new lines, 2 session files"}) {
 			t.Fatalf("result %+v", got)
 		}
 		if len(calls) != 3 || calls[1].line != "systemctl --user kill --signal=SIGKILL personal-data-warehouse-agent-sessions-upload.service" {
@@ -140,8 +140,12 @@ func TestFinalSessionUploadFailures(t *testing.T) {
 		var calls []ran
 		u := uploader(t, &calls, nil)
 		u.EnvFile = filepath.Join(t.TempDir(), "none")
-		if got := u.Final(t.Context()); got != (SessionUploadResult{SessionsSkipped, "the box had no upload key"}) || len(calls) != 0 {
+		if got := u.Final(t.Context()); got != (SessionUploadResult{Outcome: SessionsSkipped, Detail: "the box had no upload key"}) || len(calls) != 0 {
 			t.Fatalf("result %+v, ran %v", got, calls)
+		}
+		u.Home = t.TempDir()
+		if got := u.Final(t.Context()); !got.NoSessionFiles {
+			t.Fatalf("no key and no session files: %+v", got)
 		}
 	})
 }
@@ -159,13 +163,13 @@ func TestFinalSessionUploadCountsTheSessions(t *testing.T) {
 		home  func(t *testing.T, home string)
 		want  SessionUploadResult
 	}{
-		"pdw missed one": {"1", nil, SessionUploadResult{SessionsFailed, "pdw read 1 of the box's 2 session files"}},
+		"pdw missed one": {"1", nil, SessionUploadResult{Outcome: SessionsFailed, Detail: "pdw read 1 of the box's 2 session files"}},
 		"every tool": {"6", func(t *testing.T, home string) {
 			sessionFile(t, home, ".codex/archived_sessions/rollout-2026-12-01T11-00-00-aaaaaaaa-0000-4000-8000-000000000002.jsonl.zst")
 			sessionFile(t, home, ".pi/agent/sessions/demo/1_aaaaaaaa-0000-4000-8000-000000000003.jsonl")
 			sessionFile(t, home, ".gemini/antigravity-cli/brain/s4/.system_generated/logs/transcript_full.jsonl")
 			sessionFile(t, home, ".claude/projects/demo/s1/subagents/agent-1.jsonl")
-		}, SessionUploadResult{SessionsSent, "5 new lines, 6 session files"}},
+		}, SessionUploadResult{Outcome: SessionsSent, Detail: "5 new lines, 6 session files"}},
 		"what pdw leaves out on purpose": {"2", func(t *testing.T, home string) {
 			// the archived copy of a session still listed, and files that are not transcripts
 			sessionFile(t, home, ".codex/archived_sessions/rollout-2026-12-01T10-00-00-aaaaaaaa-0000-4000-8000-000000000001.jsonl")
@@ -173,7 +177,7 @@ func TestFinalSessionUploadCountsTheSessions(t *testing.T) {
 			sessionFile(t, home, ".claude/projects/demo/journal.jsonl")
 			sessionFile(t, home, ".claude/projects/demo/tool-results/out.jsonl")
 			sessionFile(t, home, ".gemini/antigravity-cli/brain/s4/.system_generated/logs/transcript.jsonl")
-		}, SessionUploadResult{SessionsSent, "5 new lines, 2 session files"}},
+		}, SessionUploadResult{Outcome: SessionsSent, Detail: "5 new lines, 2 session files"}},
 		"one that cannot be read": {"3", func(t *testing.T, home string) {
 			if os.Geteuid() == 0 {
 				t.Skip("root reads every file")
@@ -181,7 +185,7 @@ func TestFinalSessionUploadCountsTheSessions(t *testing.T) {
 			if err := os.Chmod(sessionFile(t, home, ".claude/projects/demo/s2.jsonl"), 0); err != nil {
 				t.Fatal(err)
 			}
-		}, SessionUploadResult{SessionsFailed, "1 of the box's 3 session files could not be read"}},
+		}, SessionUploadResult{Outcome: SessionsFailed, Detail: "1 of the box's 3 session files could not be read"}},
 		// only a box that ran an agent is asked
 		"none at all": {"0", func(t *testing.T, home string) {
 			for _, dir := range []string{".claude", ".codex"} {
@@ -189,12 +193,15 @@ func TestFinalSessionUploadCountsTheSessions(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-		}, SessionUploadResult{SessionsFailed, "no session files were found on the box"}},
+		}, SessionUploadResult{Outcome: SessionsFailed, Detail: "no session files were found on the box", NoSessionFiles: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			var calls []ran
 			u := uploader(t, &calls, pass(tc.files))
+			if n := u.SessionFiles(); n == nil || *n != 2 {
+				t.Fatalf("a home with two session files reports %v", n)
+			}
 			if tc.home != nil {
 				tc.home(t, u.Home)
 			}
@@ -233,7 +240,7 @@ func TestExecuteUploadSessionsOnlyOnADevbox(t *testing.T) {
 	w.SessionUploader = uploader(t, &calls, map[string]func(context.Context) ([]byte, error){
 		"pdw": says("Agent sessions upload complete: files=2 new=1 lines=1 skipped=0 batches=1", nil)})
 	res, err := w.Execute(t.Context(), cmd)
-	if err != nil || res.SessionUpload == nil || *res.SessionUpload != (SessionUploadResult{SessionsSent, "1 new line, 2 session files"}) {
+	if err != nil || res.SessionUpload == nil || *res.SessionUpload != (SessionUploadResult{Outcome: SessionsSent, Detail: "1 new line, 2 session files"}) {
 		t.Errorf("devbox: %+v %v", res.SessionUpload, err)
 	}
 }
@@ -293,9 +300,10 @@ func TestLeaseSyncDeliversTheIngestKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	var status *SessionUploaderStatus
+	var files *int
 	dir := devboxsecrets.Dir{Path: t.TempDir()}
 	s := &LeaseSync{Dir: dir, Logf: t.Logf, FetchBundle: FetchLeaseBundle(srv.Client(), srv.URL, &Keys{File: keyFile, Server: srv.URL, Host: "devbox-1"},
-		func(context.Context) *SessionUploaderStatus { return status })}
+		func(context.Context) *SessionUploaderStatus { return status }, func() *int { return files })}
 	if err := s.SyncOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -307,9 +315,13 @@ func TestLeaseSyncDeliversTheIngestKey(t *testing.T) {
 		t.Fatalf("a host with no uploader reported one: %v", asked)
 	}
 	status = &SessionUploaderStatus{Running: true, LastPassAt: time.Unix(1798088041, 0).UTC()}
+	files = new(int)
 	send = false
 	if err := s.SyncOnce(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if asked["sessionFiles"] != 0.0 {
+		t.Fatalf("a devbox with no session files said %v", asked)
 	}
 	if up, _ := asked["sessionUploader"].(map[string]any); up["running"] != true || up["lastPassAt"] != "2026-12-24T04:54:01Z" {
 		t.Fatalf("sync said %v", asked)

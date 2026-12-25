@@ -112,6 +112,44 @@ func TestBrokerSyncDeliversIngestKeyToBurstDevboxesOnly(t *testing.T) {
 	}
 }
 
+// With no upload key set, what a box says in its lease sync decides whether its wipe is news: session
+// files that no server record explains (an agent run by hand over SSH) are, none are not, and a box
+// that has not said lately may have some.
+func TestSessionFilesReportedBySyncReachTheOwner(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SecretBox = testSecretBox(t) })
+	now := time.Now().UTC()
+	for host, body := range map[string]string{"box-files": `{"sessionFiles":2}`, "box-empty": `{"sessionFiles":0}`, "box-silent": `{}`} {
+		key := keyOf(t, h, host)
+		for _, sql := range []string{
+			`INSERT INTO hosts (name, last_seen, ephemeral) VALUES ($1, now(), true) ON CONFLICT (name) DO UPDATE SET ephemeral = true`,
+			`INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, idle_timeout_min, created_at, ready_at, hard_expires_at, spend_cap_usd, state)
+			 SELECT account_id, host, 'hetzner_auction', 0.1, 60, now(), now(), now() + interval '10 seconds', 5, 'ready' FROM host_keys WHERE host = $1`,
+		} {
+			if _, err := d.Owner.Exec(t.Context(), sql, host); err != nil {
+				t.Fatalf("%s: %v", sql, err)
+			}
+		}
+		if rec := call(t, anon(h), http.MethodPost, "/api/broker/leases/sync", body, map[string]string{"Authorization": "Bearer " + key}); rec.Code != http.StatusOK {
+			t.Fatalf("sync %s: %d %s", host, rec.Code, rec.Body)
+		}
+	}
+	rec := &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": devbox.NewFakeProvider("hetzner_auction")}, Now: func() time.Time { return now }}
+	if err := rec.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec.WaitJobs()
+	var told, gone string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce((SELECT string_agg(title, ' | ' ORDER BY title) FROM notification_events), ''),
+		(SELECT string_agg(state, ' ') FROM devbox_instances)`).Scan(&told, &gone); err != nil {
+		t.Fatal(err)
+	}
+	if want := "box-files: wiped with agent sessions not in PDW | box-silent: wiped with agent sessions not in PDW"; told != want || gone != "deleted deleted deleted" {
+		t.Fatalf("told %q, boxes %q; want told %q and all deleted", told, gone, want)
+	}
+}
+
 type fakePDWIngest struct {
 	mu    sync.Mutex
 	lines []string // each transcript line of each batch
@@ -241,7 +279,7 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 			return cmd.CombinedOutput()
 		}}
 	sync := &hostclient.LeaseSync{Dir: ram, Logf: log.Printf, FetchBundle: hostclient.FetchLeaseBundle(srv.Client(), srv.URL,
-		&hostclient.Keys{File: keyFile, Server: srv.URL, Host: "burst-e2e"}, nil)}
+		&hostclient.Keys{File: keyFile, Server: srv.URL, Host: "burst-e2e"}, nil, box.SessionFiles)}
 	if err := sync.SyncOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}

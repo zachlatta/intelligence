@@ -162,7 +162,7 @@ func (s *LeaseSync) Run(ctx context.Context) {
 
 // FetchLeases asks the server for this host's leases (POST /api/broker/leases/sync) with its key.
 func FetchLeases(client *http.Client, server string, keys *Keys) func(context.Context) ([]devboxsecrets.Lease, error) {
-	fetch := FetchLeaseBundle(client, server, keys, nil)
+	fetch := FetchLeaseBundle(client, server, keys, nil, nil)
 	return func(ctx context.Context) ([]devboxsecrets.Lease, error) {
 		b, err := fetch(ctx)
 		return b.Leases, err
@@ -170,8 +170,9 @@ func FetchLeases(client *http.Client, server string, keys *Keys) func(context.Co
 }
 
 // FetchLeaseBundle asks the server for this host's leases and a devbox's optional Git and PDW
-// credentials. uploader, if set, says how a devbox's session uploader is doing, sent along.
-func FetchLeaseBundle(client *http.Client, server string, keys *Keys, uploader func(context.Context) *SessionUploaderStatus) func(context.Context) (LeaseBundle, error) {
+// credentials. uploader and sessionFiles, if set, say how a devbox's session uploader is doing and
+// how many session files the box has, sent along.
+func FetchLeaseBundle(client *http.Client, server string, keys *Keys, uploader func(context.Context) *SessionUploaderStatus, sessionFiles func() *int) func(context.Context) (LeaseBundle, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -183,6 +184,10 @@ func FetchLeaseBundle(client *http.Client, server string, keys *Keys, uploader f
 		}
 		var ask struct {
 			SessionUploader *SessionUploaderStatus `json:"sessionUploader,omitempty"`
+			SessionFiles    *int                   `json:"sessionFiles,omitempty"`
+		}
+		if sessionFiles != nil {
+			ask.SessionFiles = sessionFiles()
 		}
 		if uploader != nil {
 			ask.SessionUploader = uploader(ctx)

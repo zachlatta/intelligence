@@ -223,7 +223,7 @@ func TestHostPDWWithTheRealCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &hostclient.LeaseSync{Dir: devboxsecrets.Dir{Path: t.TempDir()}, PDWHome: home, Logf: t.Logf,
-		FetchBundle: hostclient.FetchLeaseBundle(srv.Client(), srv.URL, &hostclient.Keys{File: keyFile, Server: srv.URL, Host: "pdw-box"}, nil)}
+		FetchBundle: hostclient.FetchLeaseBundle(srv.Client(), srv.URL, &hostclient.Keys{File: keyFile, Server: srv.URL, Host: "pdw-box"}, nil, nil)}
 	run := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(t.Context(), cli, args...)
 		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "PDW_NO_AUTO_UPDATE=1"}

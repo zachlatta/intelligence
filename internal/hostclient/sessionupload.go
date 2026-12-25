@@ -43,6 +43,8 @@ type UploadSessionsArgs struct{}
 type SessionUploadResult struct {
 	Outcome string `json:"outcome"`
 	Detail  string `json:"detail,omitempty"`
+	// NoSessionFiles: the box looked and has none. Only this shows that it has nothing to save.
+	NoSessionFiles bool `json:"noSessionFiles,omitempty"`
 }
 
 // SessionUploaderStatus is how the box's uploader is doing, sent with each lease sync.
@@ -99,7 +101,8 @@ func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 	// read before anything else: the lease sync removes it once the server stops sending the key
 	key, err := os.ReadFile(u.EnvFile)
 	if errors.Is(err, os.ErrNotExist) {
-		return SessionUploadResult{Outcome: SessionsSkipped, Detail: "the box had no upload key"}
+		files, unread := sessionFiles(u.Home)
+		return SessionUploadResult{Outcome: SessionsSkipped, Detail: "the box had no upload key", NoSessionFiles: files+unread == 0}
 	}
 	if err != nil {
 		return SessionUploadResult{Outcome: SessionsFailed, Detail: "the upload key could not be read"}
@@ -122,8 +125,8 @@ func (u *SessionUploader) Final(ctx context.Context) SessionUploadResult {
 			return failed(fmt.Sprintf("%d of the box's %s could not be read", unread, plural(files, "session file")))
 		case read < files:
 			return failed(fmt.Sprintf("pdw read %d of the box's %s", read, plural(files, "session file")))
-		case read == 0: // and only a box that ran an agent is asked
-			return failed("no session files were found on the box")
+		case read == 0: // for the server to judge: it may know of an agent that ran
+			return SessionUploadResult{Outcome: SessionsFailed, Detail: "no session files were found on the box", NoSessionFiles: true}
 		}
 		lines := string(done[2]) + " new lines"
 		if lines == "1 new lines" {
@@ -150,6 +153,18 @@ func plural(n int, what string) string {
 		return "1 " + what
 	}
 	return strconv.Itoa(n) + " " + what + "s"
+}
+
+// SessionFiles is how many session files the box has, those it cannot read included, for its lease
+// sync; nil on a host that is not a devbox. It needs no upload key: it is how the server learns of
+// sessions no Paseo agent wrote.
+func (u *SessionUploader) SessionFiles() *int {
+	if u == nil {
+		return nil
+	}
+	files, unread := sessionFiles(u.Home)
+	n := max(files, unread)
+	return &n
 }
 
 // sessionFiles counts the session files under home of the tools a devbox runs, as pdw does (the same

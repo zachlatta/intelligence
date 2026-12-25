@@ -77,7 +77,8 @@ func (a *app) enrollBrokerLogin(acct accounts.Account, host string) http.Handler
 // agent-sessions uploader; and "pdw", its key to the read-only PDW route (host_pdw.go) when the
 // broker gives it PDW access (internal/pdwtokens). A PDW failure is logged and leaves "pdw" out, never failing the sync: the
 // host keeps the key it holds until that ends. A devbox may say how its uploader is doing:
-// {"sessionUploader": {"running", "lastPassAt"}}, kept on its devbox_instances row.
+// {"sessionUploader": {"running", "lastPassAt"}}, and how many agent session files it has:
+// {"sessionFiles"}, kept on its devbox_instances row.
 func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	acct, host, ok := a.hostCaller(w, r)
@@ -93,6 +94,7 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 		ls = []subbroker.Lease{}
 	}
 	resp := map[string]any{"leases": ls}
+	a.keepSessionStatus(w, r, acct.ID, host)
 	if a.cfg.DevboxGitToken != "" || a.cfg.DevboxPDWIngest != nil {
 		var isActiveDevbox bool
 		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT EXISTS(
@@ -106,7 +108,6 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 		}
 		if isActiveDevbox && a.cfg.DevboxPDWIngest != nil {
 			resp["pdwIngest"] = a.cfg.DevboxPDWIngest
-			a.keepUploaderStatus(w, r, acct.ID, host)
 		}
 		if isActiveDevbox && a.cfg.DevboxGitToken != "" {
 			resp["git"] = devboxsecrets.GitCredentials{
@@ -128,13 +129,25 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
-// keepUploaderStatus records what a devbox's lease sync says of its session uploader, which the
-// devbox reconciler watches. A sync that says nothing, or nothing readable, changes nothing.
-func (a *app) keepUploaderStatus(w http.ResponseWriter, r *http.Request, account int64, host string) {
+// keepSessionStatus records what a devbox's lease sync says of its session files and, where boxes are
+// given an upload key, of its session uploader, for the devbox reconciler. A sync that says nothing,
+// or nothing readable, changes nothing.
+func (a *app) keepSessionStatus(w http.ResponseWriter, r *http.Request, account int64, host string) {
 	var req struct {
 		SessionUploader *hostclient.SessionUploaderStatus `json:"sessionUploader"`
+		SessionFiles    *int32                            `json:"sessionFiles"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req) != nil || req.SessionUploader == nil {
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req) != nil {
+		return
+	}
+	if req.SessionFiles != nil && *req.SessionFiles >= 0 {
+		if _, err := a.cfg.DB.Exec(r.Context(), `UPDATE devbox_instances SET session_files = $3, session_files_at = $4
+			WHERE account_id = $1 AND host_name = $2 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed')`,
+			account, host, *req.SessionFiles, a.cfg.Now()); err != nil {
+			log.Printf("devbox session files: %s: %v", host, err)
+		}
+	}
+	if req.SessionUploader == nil || a.cfg.DevboxPDWIngest == nil {
 		return
 	}
 	var last *time.Time

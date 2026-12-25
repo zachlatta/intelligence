@@ -340,13 +340,19 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   `AGENT_SESSIONS_ACCOUNT`), which starts the uploader unit. The server refuses to start on a key
   shorter than 32 characters, or one equal to another PDW token it holds (`DEVBOXES_PDW_ISSUER_TOKEN`,
   `PDW_SECRET_TOKEN`, `PDW_API_KEY`, `PDW_NOTIFY_KEY`). Unset, boxes upload nothing.
-  The teardown of a box that was ever ready and ran an agent (`devbox_instances.ran_agent_at`), for
-  whatever reason, sends the last sessions before anything is revoked: once its runs have ended or
+  The teardown of a box that was ever ready, for whatever reason, sends the last sessions before anything is revoked: once its runs have ended or
   been evacuated and their agents stopped, the reconciler queues `devbox_upload_sessions`, and the
   host client stops the uploader and runs `pdw ingest agent-sessions --mode incremental` once (at
   most 90 s). Each try is a line in `devbox_instance_events`: `last session upload: sent (12 new
   lines, 3 session files)`, `failed (...)`, `timed out` or `skipped (...)`. A box that was never
-  ready, or ran no agent, is wiped at once.
+  ready is wiped at once.
+  - *Whether a box has sessions is the box's word.* An agent started by hand over SSH is in no server
+    record, so each lease sync (every minute, key or no key) says how many session files the box has
+    (`session_files`); any at all, or an agent on record, sets `ran_agent_at`. A box with neither is
+    still asked at its teardown, and wiped with no notice on its answer that it has no session files,
+    normally one 30-second tick later. If it is offline it cannot answer, so it is kept, tried again
+    and told of like any other box; if it then answers that it has none, a second notice says so. One
+    that did run an agent but has no session files is not confirmed: they are missing.
   - *Only a confirmed upload starts the wipe early.* After anything else the box stays `draining` with
     its leases and is asked again after 1 minute, then 2, 4, 8 and every 10 (`final_upload_retry_at`),
     each try getting up to 2 minutes, the last one starting 2 minutes before the wipe has to.
@@ -361,18 +367,21 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   - *What it can cost.* An idle box that cannot be saved is kept from its idle timeout until then: with
     the defaults (1 hour idle, 8 hours' life, 20 minutes' wipe) at most 6 h 40 min longer than before,
     six more billed hours. A box ordered with a longer life can be kept longer.
-    None ever costs more in all than its spend cap ($2.50 by default). While it is kept it counts as an
-    active box (`max_active`). A box at its hard end or spend cap costs nothing more.
+    None ever costs more in all than its spend cap ($2.50 by default). While it is kept it adds
+    to the month's spend (the monthly limit only refuses new orders) and counts as an active box
+    (`max_active`). A box at its hard end or spend cap costs nothing more.
   - *Its owner is told once* (Web Push and the notification feed, `session_notice_at`): after the
     second failed try, with why and until when it can still be saved, or as the wipe starts if there is
     no time for another. If a later try works, a second notice says so.
-  - *With no upload key set* a box that ran agents is wiped without waiting, which could not help, and
-    its owner gets the same one notice.
+  - *With no upload key set* a box is wiped without waiting, which could not help, and its owner gets
+    the same one notice, unless no agent was seen on it and it said within the last 5 minutes that it
+    has no session files. One that has not said lately (it is offline) may have some, so that is told.
   - *What "confirmed" shows* (`sessions_confirmed_at`): PDW answered 2xx to every batch, so its inbox
-    has every complete line pdw read from the session files; pdw could open them all, and read at least
-    as many as the host client counts itself (Claude Code, Codex, pi and Antigravity), and not none.
+    has every complete line pdw read from the session files; the host client could open them all, and pdw
+    found at least as many as it counts itself (Claude Code, Codex, pi and Antigravity), and not none.
     It does not show that PDW has filed them from its inbox yet, a last line its agent never finished,
-    a line that is not JSON (pdw skips it), or the sessions of a tool pdw has no reader for. A host
+    a line that is not JSON or a compressed Codex file that is damaged (pdw skips both, and still counts
+    the file), or the sessions of a tool pdw has no reader for. A host
     client from before the count is taken at pdw's word.
   All of this is in the database, so a restarted server goes on where it was, and a box that cannot be
   asked holds up no other. While a box is ready, each lease sync reports whether the uploader runs and

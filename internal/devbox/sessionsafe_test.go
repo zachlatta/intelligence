@@ -228,8 +228,8 @@ func TestUploadFromAnOfflineBox(t *testing.T) {
 const wipedOff = "devbox-upload-1: wiped with agent sessions not in PDW | The agent sessions on devbox-upload-1 are not confirmed in PDW: session uploads are turned off on the server. " +
 	"They can no longer be saved: the box is being wiped now."
 
-// With uploads off a box that ran agents is wiped as before, but not silently; one that ran none is
-// nobody's news.
+// With uploads off a box that ran agents is wiped as before, but not silently; one that has just said
+// it has no session files is nobody's news.
 func TestUploadsOff(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -251,11 +251,14 @@ func TestUploadsOff(t *testing.T) {
 				b.tick(t0.Add(time.Minute))
 				// archived since: what the box ran is remembered
 				b.exec(`DELETE FROM workspaces WHERE host = $1`, uploadHost)
+				if !agents {
+					b.exec(`UPDATE devbox_instances SET session_files = 0, session_files_at = $2 WHERE id = $1`, b.id, t0.Add(tc.at-time.Minute))
+				}
 				b.tick(t0.Add(tc.at))
 				if b.uploads() != "0" {
 					t.Fatal("an upload was asked for with uploads off")
 				}
-				if at := b.wipeStartedAt(); !at.Equal(t0.Add(tc.at)) {
+				if at := b.wipeStartedAt(); !at.Equal(t0.Add(tc.at)) { // at once
 					t.Fatalf("the wipe was held until %s", at)
 				}
 				if !agents {
@@ -270,28 +273,103 @@ func TestUploadsOff(t *testing.T) {
 	}
 }
 
-// Nothing is lost with a box that was never ready or ran no agent: no wait, no notice.
-func TestNothingToSaveIsWipedAtOnce(t *testing.T) {
+// Nothing is lost with a box that was never ready: no wait, no notice.
+func TestNeverReadyIsWipedAtOnce(t *testing.T) {
 	t.Parallel()
-	for name, sql := range map[string]string{
-		"never ready":  `UPDATE devbox_instances SET state = 'verifying', ready_at = NULL WHERE host_name = $1`,
-		"ran no agent": `DELETE FROM workspaces WHERE host = $1`,
-	} {
-		for _, on := range []bool{true, false} {
-			t.Run(name+map[bool]string{true: ", uploads on", false: ", uploads off"}[on], func(t *testing.T) {
-				t.Parallel()
-				b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 40 * time.Minute})
-				b.rec.SessionUploads = on
-				b.exec(sql, uploadHost)
-				b.tick(t0.Add(20 * time.Minute))
-				b.gone("nothing to save", "hard_lifetime", "")
-				b.wantTold("nothing to save")
-				if b.uploads() != "0" {
-					t.Fatal("an upload was asked for")
-				}
-			})
-		}
+	for _, on := range []bool{true, false} {
+		t.Run(map[bool]string{true: "uploads on", false: "uploads off"}[on], func(t *testing.T) {
+			t.Parallel()
+			b := newUploadBox(t, devbox.ProvisionOpts{HardLifetime: 40 * time.Minute})
+			b.rec.SessionUploads = on
+			b.exec(`UPDATE devbox_instances SET state = 'verifying', ready_at = NULL WHERE host_name = $1`, uploadHost)
+			b.tick(t0.Add(20 * time.Minute))
+			b.gone("never ready", "hard_lifetime", "")
+			b.wantTold("never ready")
+			if b.uploads() != "0" {
+				t.Fatal("an upload was asked for")
+			}
+		})
 	}
+}
+
+// unseen forgets every agent the server knew of on b, before it has looked.
+func (b *uploadBox) unseen() { b.exec(`DELETE FROM workspaces WHERE host = $1`, b.host) }
+
+// noFiles is a box saying itself that it has no session files.
+func (b *uploadBox) noFiles() {
+	b.t.Helper()
+	b.exec(`UPDATE commands SET status = 'succeeded', sent_at = $2, finished_at = $2,
+		result = '{"sessionUpload":{"outcome":"failed","detail":"no session files were found on the box","noSessionFiles":true}}'
+		WHERE host = $1 AND kind = 'devbox_upload_sessions' AND status = 'queued'`, b.host, b.now)
+}
+
+const emptyBox = "last session upload: skipped (the box has no session files)"
+
+// An agent someone starts by hand over SSH is in no server record. So a box with none is asked, and
+// its session files are saved like any other's.
+func TestUploadOfSessionsTheServerNeverSaw(t *testing.T) {
+	t.Parallel()
+	b := newUploadBox(t, devbox.ProvisionOpts{})
+	b.unseen()
+	b.tick(t0.Add(time.Minute))
+	end := t0.Add(idleEnd)
+	b.tick(end)
+	b.waiting("no agent on record")
+	b.answer(http500)
+	b.tick(end.Add(30 * time.Second))
+	b.held("a failed try", "1")
+	b.tick(end.Add(90 * time.Second))
+	b.answer(allSent)
+	b.tick(end.Add(120 * time.Second))
+	b.gone("saved", "idle", "last session upload: failed (PDW answered HTTP 500) | last session upload: sent (3 new lines, 1 session file)")
+}
+
+// A box with no agent on record that says it has no session files is wiped then, and is no news; one
+// that did run an agent should have some.
+func TestABoxThatSaysItHasNoSessionFiles(t *testing.T) {
+	t.Parallel()
+	for _, agents := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no agent on record", true: "after an agent"}[agents], func(t *testing.T) {
+			t.Parallel()
+			b := newUploadBox(t, devbox.ProvisionOpts{})
+			if !agents {
+				b.unseen()
+			}
+			b.tick(t0.Add(time.Minute))
+			b.tick(t0.Add(idleEnd))
+			b.waiting("asked")
+			b.noFiles()
+			b.tick(t0.Add(idleEnd + 30*time.Second))
+			if agents {
+				b.held("its sessions are missing", "1")
+				return
+			}
+			b.gone("empty", "idle", emptyBox)
+			b.wantTold("empty")
+		})
+	}
+}
+
+// A box with no agent on record that is offline cannot say that it is empty, so it is kept and its
+// owner told, as for any other; if it comes back empty they are told that too.
+func TestAnOfflineBoxWithNoAgentOnRecord(t *testing.T) {
+	t.Parallel()
+	b := newUploadBox(t, devbox.ProvisionOpts{})
+	b.unseen()
+	b.tick(t0.Add(time.Minute))
+	end := t0.Add(idleEnd)
+	for _, at := range []time.Duration{0, 2 * time.Minute, 3 * time.Minute, 5 * time.Minute, 7 * time.Minute} {
+		b.tick(end.Add(at))
+	}
+	b.held("offline", "3")
+	notice := "devbox-upload-1: agent sessions not saved yet | Any agent sessions on devbox-upload-1 are not confirmed in PDW: the box is offline. " +
+		"Intelligence keeps trying until Sun 29 Nov, 7:40 PM UTC. After that the box is wiped, and what is not in PDW is lost."
+	b.wantTold("offline", notice)
+	b.noFiles()
+	b.tick(end.Add(7*time.Minute + 30*time.Second))
+	b.gone("back and empty", "idle", b.result())
+	b.wantTold("back and empty", notice, "devbox-upload-1: no agent sessions to save | "+
+		"devbox-upload-1 answered: it has no session files, so nothing is lost. The box is being wiped.")
 }
 
 // The retries, their pauses and the notice are in the database: a new server neither asks again
@@ -383,6 +461,9 @@ func TestAStuckBoxDoesNotHoldUpAnother(t *testing.T) {
 			b.rec.WaitJobs()
 			if s := b.state(); s != "deleted" {
 				t.Fatalf("the stuck box is %q at its hard end", s)
+			}
+			if why := b.text(`SELECT delete_reason FROM devbox_instances WHERE id = $1`, b.id); why == "" {
+				t.Fatal("the stuck box's row does not say why it was deleted")
 			}
 			if got := b.told(); len(got) != 1 {
 				t.Fatalf("told %q of the stuck box, want one notice", got)

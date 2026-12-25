@@ -1143,7 +1143,7 @@ func runHost(ctx context.Context) error {
 		}
 		b.Leases = &hostclient.LeaseSync{
 			Dir:         dir,
-			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys, b.Watcher.SessionUploader.Status),
+			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys, b.Watcher.SessionUploader.Status, b.Watcher.SessionUploader.SessionFiles),
 			GitHome:     home,
 			PDWHome:     home, // a key to read-only PDW signs in ~/.config/pdw (pdwtokens)
 		}

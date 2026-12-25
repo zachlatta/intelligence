@@ -507,7 +507,8 @@ The hierarchy is hosts > workspaces > agents:
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   of its PDW session uploader, `pdw_upload_running`, `pdw_upload_last_pass_at` and
-  `pdw_upload_problem`, and of its last session upload, `ran_agent_at`, `final_upload_lead_min`,
+  `pdw_upload_problem`, and of its last session upload, `session_files`,
+  `session_files_at`, `ran_agent_at`, `final_upload_lead_min`,
   `final_upload_started_at`, `final_upload_retry_at`, `sessions_confirmed_at` and
   `session_notice_at` (`deploy/devbox/README.md`, Session uploads),
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,

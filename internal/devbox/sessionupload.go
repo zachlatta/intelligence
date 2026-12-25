@@ -35,6 +35,10 @@ const (
 	// UploadSilence is how long a ready box's uploader may finish no pass before the box says so.
 	UploadSilence = 15 * time.Minute
 
+	// sessionFilesFresh is how long a box's word that it has no session files is good for; it gives
+	// it every minute.
+	sessionFilesFresh = 5 * time.Minute
+
 	uploadsOff = "session uploads are turned off on the server"
 )
 
@@ -44,6 +48,7 @@ type savingBox struct {
 	account                    int64
 	live                       bool // not wiping, deleted or failed
 	readyAt, ranAgentAt        *time.Time
+	saidEmptyAt                *time.Time // when it last said it has no session files, if that was its last word
 	startedAt, retryAt, toldAt *time.Time
 	createdAt, hardEnd         time.Time
 	hourlyUSD, monthlyUSD, cap float64
@@ -52,12 +57,20 @@ type savingBox struct {
 func loadSavingBox(ctx context.Context, tx pgx.Tx, id string) (b savingBox, err error) {
 	err = tx.QueryRow(ctx, `SELECT id::text, host_name, provider, delete_reason, account_id,
 			state NOT IN ('wiping', 'deleting', 'deleted', 'failed'), ready_at, ran_agent_at,
-			final_upload_started_at, final_upload_retry_at, session_notice_at, created_at, hard_expires_at,
+			CASE WHEN session_files = 0 THEN session_files_at END, final_upload_started_at, final_upload_retry_at, session_notice_at, created_at, hard_expires_at,
 			hourly_usd, monthly_usd, spend_cap_usd
 		FROM devbox_instances WHERE id = $1`, id).Scan(&b.id, &b.host, &b.provider, &b.reason, &b.account,
-		&b.live, &b.readyAt, &b.ranAgentAt, &b.startedAt, &b.retryAt, &b.toldAt, &b.createdAt, &b.hardEnd,
+		&b.live, &b.readyAt, &b.ranAgentAt, &b.saidEmptyAt, &b.startedAt, &b.retryAt, &b.toldAt, &b.createdAt, &b.hardEnd,
 		&b.hourlyUSD, &b.monthlyUSD, &b.cap)
 	return b, err
+}
+
+// sessions names what may be lost with b: the server does not know that a box it saw no agent on has any.
+func (b savingBox) sessions() string {
+	if b.ranAgentAt == nil {
+		return "Any agent sessions on " + b.host
+	}
+	return "The agent sessions on " + b.host
 }
 
 // end is when the box must be cancelled: at its hard end, or before the first hour that would cost
@@ -104,12 +117,14 @@ func (r *Reconciler) publishUploadLeadTx(ctx context.Context, tx pgx.Tx) error {
 	return err
 }
 
-// noteAgentsTx marks the ready boxes an agent has run on (ran_agent_at). It is kept because the
-// evidence is not: an archived agent leaves agents, and an evacuated run leaves the box.
+// noteAgentsTx marks the ready boxes an agent is seen to have run on (ran_agent_at): one Paseo ran, or
+// one that only the session files the box reports show (started by hand over SSH). It is kept because
+// the evidence is not: an archived agent leaves agents, and an evacuated run leaves the box.
 func noteAgentsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE devbox_instances d SET ran_agent_at = $1
 		WHERE d.ran_agent_at IS NULL AND d.ready_at IS NOT NULL AND d.state NOT IN ('wiping', 'deleting', 'deleted', 'failed')
-		  AND (EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
+		  AND (d.session_files > 0
+		    OR EXISTS (SELECT 1 FROM agents a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM workflow_run_agents a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM bot_turn_agents a WHERE a.host = d.host_name)
 		    OR EXISTS (SELECT 1 FROM agent_minutes a WHERE a.host = d.host_name)
@@ -119,12 +134,13 @@ func noteAgentsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
 }
 
 // beginTeardownTx starts a box's teardown once its runs have ended or been evacuated. A box that
-// was ever ready and ran an agent first sends its sessions to PDW: its broker leases, and with them
-// the upload key, stay until PDW has confirmed them or no time is left (lastUploadTx). Any other box
-// goes straight to its wipe, and so does one with uploads off, whose owner is told what that loses.
+// was ever ready first sends its sessions to PDW, or says that it has none: its broker leases, and
+// with them the upload key, stay until then or until no time is left (lastUploadTx). A box that was
+// never ready goes straight to its wipe. So does any with uploads off, and its owner is told what
+// that loses unless the box has just said it has no session files.
 // The owner's notices are added to pushes, to be sent once tx commits.
 func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id, hostName, reason string, now time.Time) error {
-	return r.savingStepTx(ctx, tx, pushes, id, now, func(tx pgx.Tx) error {
+	return r.savingStepTx(ctx, tx, pushes, id, reason, now, func(tx pgx.Tx) error {
 		if err := noteAgentsTx(ctx, tx, now); err != nil {
 			return err
 		}
@@ -132,13 +148,16 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 		if err != nil {
 			return err
 		}
-		if !b.live || b.readyAt == nil || b.ranAgentAt == nil {
+		if !b.live || b.readyAt == nil {
 			return startTeardownTx(ctx, tx, id, hostName, reason, now)
 		}
 		if b.reason == "" {
 			b.reason = reason
 		}
 		if !r.SessionUploads {
+			if b.ranAgentAt == nil && b.saidEmptyAt != nil && now.Sub(*b.saidEmptyAt) <= sessionFilesFresh {
+				return startTeardownTx(ctx, tx, id, hostName, reason, now)
+			}
 			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped ("+uploadsOff+")", now)
 		}
 		if err := tx.QueryRow(ctx, `UPDATE devbox_instances
@@ -155,7 +174,7 @@ func (r *Reconciler) beginTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]p
 
 // continueTeardownTx moves on the teardown of a box that waits for its last session upload.
 func (r *Reconciler) continueTeardownTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id string, now time.Time) error {
-	return r.savingStepTx(ctx, tx, pushes, id, now, func(tx pgx.Tx) error {
+	return r.savingStepTx(ctx, tx, pushes, id, "", now, func(tx pgx.Tx) error {
 		b, err := loadSavingBox(ctx, tx, id)
 		if err != nil {
 			return err
@@ -166,7 +185,8 @@ func (r *Reconciler) continueTeardownTx(ctx context.Context, tx pgx.Tx, pushes *
 
 // savingStepTx runs one box's step in a savepoint. A step that fails is logged and undone, so it
 // holds up no other box, and the next tick runs it again; once the box's wipe has to start, it starts.
-func (r *Reconciler) savingStepTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id string, now time.Time, step func(pgx.Tx) error) error {
+// reason is why the teardown began, if the row does not say yet.
+func (r *Reconciler) savingStepTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, id, reason string, now time.Time, step func(pgx.Tx) error) error {
 	sent := len(*pushes)
 	err := pgx.BeginFunc(ctx, tx, step)
 	if err == nil {
@@ -182,8 +202,14 @@ func (r *Reconciler) savingStepTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 		if err != nil {
 			return err
 		}
-		if now.Before(b.end().Add(-r.wipeBudget(r.Providers[b.provider]))) {
+		if !b.live || now.Before(b.end().Add(-r.wipeBudget(r.Providers[b.provider]))) {
 			return nil
+		}
+		if b.reason == "" {
+			b.reason = reason
+		}
+		if b.readyAt == nil {
+			return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
 		}
 		return r.wipeUnsavedTx(ctx, tx, pushes, b, "failed (the server could not ask the box for them)", now)
 	})
@@ -236,6 +262,9 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	outcome := ""
 	switch {
 	case status == hostclient.CommandSucceeded:
+		if b.ranAgentAt == nil && saysNoSessionFiles(raw) {
+			return r.wipeEmptyTx(ctx, tx, pushes, b, now)
+		}
 		outcome = uploadOutcome(raw)
 	case status == hostclient.CommandFailed:
 		outcome = "failed (the box could not run it)"
@@ -291,8 +320,8 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 		return err
 	}
 	return r.tellOnceTx(ctx, tx, pushes, b, b.host+": agent sessions not saved yet",
-		fmt.Sprintf("The agent sessions on %s are not confirmed in PDW: %s. Intelligence keeps trying until %s. After that the box is wiped, and what is not in PDW is lost.",
-			b.host, plainOutcome(outcome), until), now)
+		fmt.Sprintf("%s are not confirmed in PDW: %s. Intelligence keeps trying until %s. After that the box is wiped, and what is not in PDW is lost.",
+			b.sessions(), plainOutcome(outcome), until), now)
 }
 
 // askForSessionsTx queues one try of b's last session upload, which ends by by.
@@ -329,6 +358,24 @@ func (r *Reconciler) wipeSavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushI
 	return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
 }
 
+// wipeEmptyTx starts the wipe of a box that says it has no session files and that no agent was seen
+// on. That is no news, unless its owner was told that something might be lost.
+func (r *Reconciler) wipeEmptyTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, now time.Time) error {
+	if err := recordUploadTx(ctx, tx, b.id, "skipped (the box has no session files)", now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET pdw_upload_problem = '', final_upload_retry_at = NULL WHERE id = $1`, b.id); err != nil {
+		return err
+	}
+	if b.toldAt != nil {
+		if err := r.tellTx(ctx, tx, pushes, b, b.host+": no agent sessions to save",
+			b.host+" answered: it has no session files, so nothing is lost. The box is being wiped.", now); err != nil {
+			return err
+		}
+	}
+	return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
+}
+
 // wipeUnsavedTx records why b's sessions are not confirmed and starts its wipe all the same: there
 // is no time left, or waiting cannot help.
 func (r *Reconciler) wipeUnsavedTx(ctx context.Context, tx pgx.Tx, pushes *[]pushItem, b savingBox, outcome string, now time.Time) error {
@@ -345,8 +392,8 @@ func (r *Reconciler) wipeAnywayTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 		return err
 	}
 	if err := r.tellOnceTx(ctx, tx, pushes, b, b.host+": wiped with agent sessions not in PDW",
-		fmt.Sprintf("The agent sessions on %s are not confirmed in PDW: %s. They can no longer be saved: the box is being wiped now.",
-			b.host, plainOutcome(outcome)), now); err != nil {
+		fmt.Sprintf("%s are not confirmed in PDW: %s. They can no longer be saved: the box is being wiped now.",
+			b.sessions(), plainOutcome(outcome)), now); err != nil {
 		return err
 	}
 	return startTeardownTx(ctx, tx, b.id, b.host, b.reason, now)
@@ -370,6 +417,11 @@ func plainOutcome(outcome string) string {
 		return strings.TrimSuffix(why, ")")
 	}
 	return "the upload " + outcome
+}
+
+func saysNoSessionFiles(raw []byte) bool {
+	var res hostclient.CommandResult
+	return json.Unmarshal(raw, &res) == nil && res.SessionUpload != nil && res.SessionUpload.NoSessionFiles
 }
 
 // uploadOutcome is a box's answer to devbox_upload_sessions in plain words.
