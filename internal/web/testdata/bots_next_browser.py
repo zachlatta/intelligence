@@ -4983,6 +4983,7 @@ def outliner_password(browser):
                 password, box = middle(field), middle(app.box)
                 app.ctx.close()
                 continue
+            expect(app.page.locator("[data-roster] a[href='/bots/chief']:visible").first).to_be_visible()
             app.page.wait_for_timeout(5500)  # nothing of the harness may count as the reader's any more, which a browser holds for 5 s
             press(*row)
             tells("the card asks")
