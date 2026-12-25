@@ -25,13 +25,19 @@ const (
 	// five that fail at once, with their pauses: enough to outlast a PDW deploy or a box's reboot,
 	// for 3% of an eight-hour box.
 	UploadRetryMargin = 15 * time.Minute
-	// The pause after a failed try doubles from uploadRetryFirst to uploadRetryMax. No try starts
-	// with less than uploadRetryFirst left for it.
+	// The pause after a failed try doubles from uploadRetryFirst to uploadRetryMax. No try after a
+	// failed one starts with less than uploadRetryFirst left for it.
 	uploadRetryFirst = time.Minute
 	uploadRetryMax   = 10 * time.Minute
 	// noticeAfterTries is how many tries fail before the owner is told, if there is time for more:
 	// one bad answer that the next try puts right is not news.
 	noticeAfterTries = 2
+	// stopWait is how long the first try waits for the box's agents to stop: a stop takes at least 30
+	// seconds and may take two minutes (hostclient.StopRunAgentsArgs).
+	stopWait = 2*time.Minute + Every
+	// unseenWait is how long after its answer a box may take to report its agents before the try counts
+	// as failed. A connected one reports every 30 seconds.
+	unseenWait = 2 * time.Minute
 	// UploadSilence is how long a ready box's uploader may finish no pass before the box says so.
 	UploadSilence = 15 * time.Minute
 
@@ -42,6 +48,10 @@ const (
 	// Outcomes the server gives an upload that the box did not answer.
 	uploadsOff = hostclient.SessionsSkipped + " (session uploads are turned off on the server)"
 	boxOffline = hostclient.SessionsSkipped + " (the box was offline)"
+	// writtenSince replaces a box's "sent" when stillWritingTx says that it may lack lines.
+	writtenSince = hostclient.SessionsFailed + " (an agent on the box may have written more since)"
+	// unseenSince replaces it when the box has not reported its agents since.
+	unseenSince = hostclient.SessionsFailed + " (the box has not said since what its agents do)"
 )
 
 // savingBox is a devbox_instances row as its teardown sees it while its sessions may need saving.
@@ -54,16 +64,17 @@ type savingBox struct {
 	startedAt, retryAt, toldAt *time.Time
 	createdAt, hardEnd         time.Time
 	hourlyUSD, monthlyUSD, cap float64
+	problem                    string // why its last try failed, as recorded
 }
 
 func loadSavingBox(ctx context.Context, tx pgx.Tx, id string) (b savingBox, err error) {
 	err = tx.QueryRow(ctx, `SELECT id::text, host_name, provider, delete_reason, account_id,
 			state NOT IN ('wiping', 'deleting', 'deleted', 'failed'), ready_at, ran_agent_at,
 			CASE WHEN session_files = 0 THEN session_files_at END, final_upload_started_at, final_upload_retry_at,
-			session_notice_at, created_at, hard_expires_at, hourly_usd, monthly_usd, spend_cap_usd
+			session_notice_at, created_at, hard_expires_at, hourly_usd, monthly_usd, spend_cap_usd, pdw_upload_problem
 		FROM devbox_instances WHERE id = $1`, id).Scan(&b.id, &b.host, &b.provider, &b.reason, &b.account,
 		&b.live, &b.readyAt, &b.ranAgentAt, &b.saidEmptyAt, &b.startedAt, &b.retryAt, &b.toldAt, &b.createdAt, &b.hardEnd,
-		&b.hourlyUSD, &b.monthlyUSD, &b.cap)
+		&b.hourlyUSD, &b.monthlyUSD, &b.cap, &b.problem)
 	return b, err
 }
 
@@ -234,12 +245,13 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 
 	var cmdID, status string
 	var sent bool
-	var expires time.Time
+	var asked, expires time.Time
+	var answered *time.Time
 	var raw []byte
 	tries := 0
-	err := tx.QueryRow(ctx, `SELECT id::text, status, sent_at IS NOT NULL, expires_at, result, count(*) OVER ()::int FROM commands
+	err := tx.QueryRow(ctx, `SELECT id::text, status, sent_at IS NOT NULL, created_at, expires_at, finished_at, result, count(*) OVER ()::int FROM commands
 		WHERE host = $1 AND kind = $2 AND created_at >= $3 ORDER BY created_at DESC LIMIT 1`,
-		b.host, hostclient.DevboxUploadSessionsKind, *b.startedAt).Scan(&cmdID, &status, &sent, &expires, &raw, &tries)
+		b.host, hostclient.DevboxUploadSessionsKind, *b.startedAt).Scan(&cmdID, &status, &sent, &asked, &expires, &answered, &raw, &tries)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -247,15 +259,17 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 		if over {
 			return r.wipeUnsavedTx(ctx, tx, pushes, b, "skipped (no time left before the box's end)", now)
 		}
-		// The agents of runs that just ended or left are still being stopped: the next tick's
-		// upload has their last lines. One that will not stop does not hold it longer than that.
+		// The agents of runs that just ended or left are still being stopped, and an upload asked for
+		// now would lack their last lines and not be confirmed (stillWritingTx). It waits stopWait for them,
+		// but asks anyway once the tick after this one may be too late: most lines are better than none.
+		// Ticks jitter, hence a tick and a half.
 		var stopping bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = ANY($2)
 			AND status IN ('queued', 'sent', 'running') AND expires_at > $3)`, b.host,
 			[]string{hostclient.CancelAgentKind, hostclient.StopRunAgentsKind}, now).Scan(&stopping); err != nil {
 			return err
 		}
-		if stopping && now.Before(b.startedAt.Add(FinalUploadLimit/5)) {
+		if stopping && r.SessionUploads && now.Before(b.startedAt.Add(stopWait)) && !now.Add(Every+Every/2).After(by) {
 			return nil
 		}
 		return r.askForSessionsTx(ctx, tx, pushes, b, by, now)
@@ -264,9 +278,6 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	outcome := ""
 	switch {
 	case status == hostclient.CommandSucceeded:
-		if b.ranAgentAt == nil && saysNoSessionFiles(raw) {
-			return r.wipeEmptyTx(ctx, tx, pushes, b, now)
-		}
 		outcome = uploadOutcome(raw)
 	case status == hostclient.CommandFailed:
 		outcome = "failed (the box could not run it)"
@@ -282,6 +293,27 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 			return err
 		}
 	}
+	empty := status == hostclient.CommandSucceeded && b.ranAgentAt == nil && saysNoSessionFiles(raw)
+	if empty || outcome == hostclient.SessionsSent || strings.HasPrefix(outcome, hostclient.SessionsSent+" ") {
+		writing, seen, err := stillWritingTx(ctx, tx, b.host, asked, answered)
+		switch {
+		case err != nil:
+			return err
+		case !empty && b.retryAt != nil: // it was found wanting before this pause
+			outcome = hostclient.SessionsFailed + " (" + b.problem + ")"
+		case writing:
+			outcome = writtenSince
+		case empty:
+			return r.wipeEmptyTx(ctx, tx, pushes, b, now)
+		case seen:
+			return r.wipeSavedTx(ctx, tx, pushes, b, outcome, now)
+		case r.SessionUploads && !over &&
+			(answered != nil && now.Before(answered.Add(unseenWait)) || now.Add(2*uploadRetryFirst).After(by)):
+			return nil // its next report says, or there is no time for another try
+		default:
+			outcome = unseenSince
+		}
+	}
 	if b.retryAt != nil { // the outcome is recorded: pausing
 		switch {
 		case !r.SessionUploads:
@@ -292,9 +324,6 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 			return nil
 		}
 		return r.askForSessionsTx(ctx, tx, pushes, b, by, now)
-	}
-	if outcome == hostclient.SessionsSent || strings.HasPrefix(outcome, hostclient.SessionsSent+" ") {
-		return r.wipeSavedTx(ctx, tx, pushes, b, outcome, now)
 	}
 
 	next := now.Add(min(uploadRetryFirst<<min(tries-1, 10), uploadRetryMax))
@@ -324,6 +353,26 @@ func (r *Reconciler) lastUploadTx(ctx context.Context, tx pgx.Tx, pushes *[]push
 	return r.tellOnceTx(ctx, tx, pushes, b, b.host+": agent sessions not saved yet",
 		fmt.Sprintf("%s are not confirmed in PDW: %s. Intelligence keeps trying until %s. After that the box is wiped, and what is not in PDW is lost.",
 			b.sessions(), plainOutcome(outcome), until), now)
+}
+
+// stillWritingTx reports whether an agent on host may have written to its session files after an
+// upload was asked for at asked, which then lacks those lines. It may have when, since then:
+//   - a run was left on the box, or an agent there is or was at work;
+//   - a command that stops an agent was unfinished, or one that gives an agent work had reached the box.
+//
+// Without the box's word none of its agents is known to work, so seen says whether it has reported
+// them, connected to its Paseo daemon, since it answered. An agent started by hand over SSH is in none
+// of these: the server does not see it work.
+func stillWritingTx(ctx context.Context, tx pgx.Tx, host string, asked time.Time, answered *time.Time) (writing, seen bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE host = $1 AND status IN `+startedRunStatuses+`)
+		OR EXISTS (SELECT 1 FROM agents WHERE host = $1
+			AND (status IN ('running', 'initializing') OR greatest(updated_at, last_user_message_at) > $2))
+		OR EXISTS (SELECT 1 FROM commands WHERE host = $1 AND coalesce(finished_at, expires_at) > $2
+			AND (kind = ANY($4) OR (kind = ANY($5) AND sent_at IS NOT NULL))),
+		EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND connected AND report_received_at > $3)`,
+		host, asked, answered, []string{hostclient.CancelAgentKind, hostclient.StopRunAgentsKind},
+		[]string{hostclient.SendMessageKind, hostclient.ContinueEmailKind, hostclient.CreateAgentKind, hostclient.CreateWorkspaceKind}).Scan(&writing, &seen)
+	return writing, seen, err
 }
 
 // askForSessionsTx queues one try of b's last session upload, which ends by by.

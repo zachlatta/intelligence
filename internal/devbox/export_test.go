@@ -6,3 +6,5 @@ func (p *RobotProvider) HoldsKey(providerID string) bool {
 	defer p.mu.Unlock()
 	return p.held[providerID] != nil
 }
+
+var StillWritingTx = stillWritingTx

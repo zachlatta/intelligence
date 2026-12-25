@@ -333,6 +333,7 @@ func TestDevboxLastSessionLineReachesPDWEndToEnd(t *testing.T) {
 	raw, _ := json.Marshal(res)
 	set(`UPDATE commands SET status = 'succeeded', sent_at = $2, finished_at = $2, result = $3 WHERE id = $1`, cmd.ID, now, raw)
 	now = now.Add(30 * time.Second)
+	set(`UPDATE hosts SET report_received_at = $1 WHERE name = 'burst-e2e'`, now)
 	tick()
 	if s := state(); s != "deleted" {
 		t.Fatalf("after the upload the box is %q", s)

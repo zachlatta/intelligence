@@ -511,6 +511,9 @@ func TestAHungBranchPushLeavesTimeForTheUpload(t *testing.T) {
 		if s := b.state(); s != "ready" && s != "draining" {
 			t.Fatalf("%s before the hard end the box is %q and was never asked for its sessions", hard.Sub(at), s)
 		}
+		// stopping a run's agents takes at least 30 seconds
+		b.exec(`UPDATE commands SET status = 'succeeded', result = '{"stopRun":{"agents":1,"processes":0}}', finished_at = created_at + interval '31 seconds'
+			WHERE host = $1 AND kind = 'stop_run_agents' AND status = 'queued' AND created_at < $2::timestamptz - interval '31 seconds'`, uploadHost, at)
 		b.tick(at)
 	}
 	if left := hard.Sub(b.now); left > 15*time.Minute || left < 14*time.Minute {
@@ -519,4 +522,5 @@ func TestAHungBranchPushLeavesTimeForTheUpload(t *testing.T) {
 	b.answer(allSent)
 	b.tick(b.now.Add(30 * time.Second))
 	b.gone("saved", "hard_lifetime", "last session upload: sent (3 new lines, 1 session file)")
+	b.wantTold("saved")
 }

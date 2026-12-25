@@ -23,6 +23,8 @@ type uploadBox struct {
 	host string
 	id   string
 	now  time.Time
+	// silent: no box reports its agents before each tick, as each otherwise does.
+	silent bool
 }
 
 const uploadHost = "devbox-upload-1"
@@ -63,6 +65,9 @@ func (b *uploadBox) provision(opts devbox.ProvisionOpts) {
 func (b *uploadBox) tick(at time.Time) {
 	b.t.Helper()
 	b.now = at
+	if !b.silent {
+		b.exec(`UPDATE hosts SET report_received_at = $1 WHERE name IN (SELECT host_name FROM devbox_instances)`, at)
+	}
 	if err := b.rec.Reconcile(b.t.Context()); err != nil {
 		b.t.Fatal(err)
 	}
@@ -192,7 +197,7 @@ func TestCapTeardownUploadsAfterEvacuation(t *testing.T) {
 	}
 }
 
-// A run whose agent never confirms its stop holds the upload one tick, not for good: one sent home
+// A run whose agent never confirms its stop holds the upload while a useful try still fits, not for good: one sent home
 // (cancel_agent), and one no other host can take, which is canceled (stop_run_agents).
 func TestUploadDoesNotWaitLongForAnAgentToStop(t *testing.T) {
 	t.Parallel()
@@ -210,8 +215,14 @@ func TestUploadDoesNotWaitLongForAnAgentToStop(t *testing.T) {
 			if b.uploads() != "0" {
 				t.Fatal("uploaded before the agent stopped")
 			}
-			b.tick(end.Add(30 * time.Second))
-			b.waiting("a tick later")
+			for _, s := range []time.Duration{30, 60} { // the wipe has to start 120 seconds after end
+				b.tick(end.Add(s * time.Second))
+				if b.uploads() != "0" {
+					t.Fatalf("asked after %d seconds, with time left to wait for the stop", s)
+				}
+			}
+			b.tick(end.Add(90 * time.Second))
+			b.waiting("a tick before the wipe")
 		})
 	}
 }

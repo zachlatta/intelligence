@@ -356,6 +356,15 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   - *Only a confirmed upload starts the wipe early.* After anything else the box stays `draining` with
     its leases and is asked again after 1 minute, then 2, 4, 8 and every 10 (`final_upload_retry_at`),
     each try getting up to 2 minutes, the last one starting 2 minutes before the wipe has to.
+  - *It counts only when it began after the writers stopped.* What the box sent is not confirmed
+    when, since that try was asked for, a run was still on the box, an agent there was at work, a
+    command that stops an agent was unfinished or one that gives an agent work had reached the box.
+    It is asked again as after a failed try. Nor is it confirmed before the box, connected to its
+    Paseo daemon, has reported its agents after its answer: that is looked at again each tick, and
+    after two minutes without a word the try has failed too. So an agent that never stops, or a box
+    that does not say, holds the box until the wipe has to start and no longer. The first try waits up
+    to 2.5 minutes for a stop, less where the wipe is near. An agent started by hand over SSH is not
+    seen working: what it writes after the last upload is lost.
   - *The hard end and the spend cap win.* The wipe starts, saved or not, one wipe budget (20 minutes
     on Robot) before `hard_expires_at`, or before the first hour that would cost more than the box's
     spend cap if that is sooner. So a hard-end teardown begins 15 minutes earlier than the wipe needs
