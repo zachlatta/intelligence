@@ -820,6 +820,69 @@ func TestOrphanSweep(t *testing.T) {
 	}
 }
 
+// A sweep's job that finds the lock taken, by another server's tick or another box's teardown, waits
+// for it. Giving up would leave the server on, and billed, until the next sweep 10 minutes later.
+func TestOrphanSweepWaitsForTheLock(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"deleted", "ready"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			ctx := t.Context()
+			fp := devbox.NewFakeProvider("hetzner_auction")
+			fp.Now = func() time.Time { return t0 }
+			rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": fp}, AlertAccountID: f.accountID, Now: fp.Now}
+			f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, ready_at, hard_expires_at)
+				VALUES ($1, 'devbox-orphan', 'hetzner_auction', 'orphan', 0.18, $2, $3, $3, $4)`, f.accountID, state, t0.Add(-9*time.Hour), t0.Add(-time.Hour))
+			fp.InjectOrphan(devbox.ProviderInstance{ProviderInstanceID: "orphan", HostName: "devbox-orphan", IP: "192.0.2.21", CreatedAt: t0.Add(-9 * time.Hour), Managed: true})
+
+			// The lock is taken while the server is wiped, before the job records that.
+			other, err := f.d.Owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = other.Rollback(context.WithoutCancel(ctx)) }()
+			fp.SetWipeHook(func(string) (devbox.WipeResult, error) {
+				_, err := other.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.LockKey)
+				return devbox.WipeResult{Method: devbox.WipeNVMeCrypto, VerifiedAt: t0}, err
+			})
+			swept := make(chan error, 1)
+			go func() {
+				err := rec.SweepOrphansNow(ctx)
+				rec.WaitJobs()
+				swept <- err
+			}()
+			for waiting := 0; waiting == 0; time.Sleep(5 * time.Millisecond) {
+				select {
+				case err := <-swept:
+					active, _ := fp.ListActive(ctx)
+					t.Fatalf("the sweep ended (%v) while the lock was held, and left %+v", err, active)
+				default:
+				}
+				if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'`).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if active, _ := fp.ListActive(ctx); len(active) != 1 {
+				t.Fatalf("the server was cancelled before its wipe was recorded; active %+v", active)
+			}
+			if err := other.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-swept; err != nil {
+				t.Fatal(err)
+			}
+			if active, _ := fp.ListActive(ctx); len(active) != 0 {
+				t.Errorf("still active: %+v", active)
+			}
+			var got, method string
+			if err := f.d.Owner.QueryRow(ctx, `SELECT state, wipe_method FROM devbox_instances WHERE host_name = 'devbox-orphan'`).Scan(&got, &method); err != nil || got != "deleted" || method != devbox.WipeNVMeCrypto {
+				t.Errorf("the row is %s, wiped by %q (%v)", got, method, err)
+			}
+		})
+	}
+}
+
 func TestAdvisoryLockPreventsConcurrentReconcile(t *testing.T) {
 	t.Parallel()
 	f := setup(t)

@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -91,17 +90,11 @@ func (e *Engine) AfterScheduledStarts(ctx context.Context) {
 // a caller that also locks the account (lockWorkflowAccount) does so first. A workflow that is
 // gone is not V2: the start refuses it.
 func workflowIsV2Tx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (bool, error) {
-	var def []byte
-	err := tx.QueryRow(ctx, `SELECT v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-		WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL FOR SHARE OF w`, workflowID, account).Scan(&def)
-	if errors.Is(err, pgx.ErrNoRows) {
+	_, d, deleted, err := lockForStart(ctx, tx, account, workflowID)
+	if errors.Is(err, ErrNotFound) || deleted {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
-	}
-	var d Definition
-	if err := json.Unmarshal(def, &d); err != nil {
 		return false, err
 	}
 	return d.normalized().IsV2(), nil

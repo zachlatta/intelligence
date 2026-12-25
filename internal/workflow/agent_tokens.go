@@ -480,12 +480,13 @@ func checkAgentTokenAsk(req AgentTokenRequest, now time.Time) (int, string, erro
 	return ttl, reason, nil
 }
 
+// lockAgentToken locks the token no more strongly than lockQueue allows: its use waits for a queue.
 func (e *Engine) lockAgentToken(ctx context.Context, tx pgx.Tx, account int64, id string) (AgentToken, error) {
 	if !uuidRe.MatchString(id) {
 		return AgentToken{}, ErrNotFound
 	}
 	return scanAgentToken(tx.QueryRow(ctx, `SELECT `+agentTokenColumns+` FROM agent_approval_tokens
-		WHERE id = $1 AND account_id = $2 FOR UPDATE`, id, account))
+		WHERE id = $1 AND account_id = $2 FOR NO KEY UPDATE`, id, account))
 }
 
 // ApproveAgentToken approves a pending request, as asked or as grant changes it. The token's

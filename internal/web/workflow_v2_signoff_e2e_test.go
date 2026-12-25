@@ -34,6 +34,9 @@ func signoffDefinition(repo, policy string, requireHuman bool) workflow.Definiti
 func (g *v2Rig) startedRun(wf, input string) (string, string) {
 	g.t.Helper()
 	run := g.start(wf, input)
+	// host-a's stream, which nothing here holds open, would have kept it seen: the scheduler places no
+	// run on a host not seen for a minute, and a test can take longer than that to get here.
+	ownerExec(g.t, g.d, `UPDATE hosts SET last_seen = now() WHERE name = 'host-a'`)
 	g.pass()
 	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_create,create_workspace" {
 		g.t.Fatalf("starting %s host-a ran %v", input, kinds)

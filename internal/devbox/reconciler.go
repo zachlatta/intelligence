@@ -1197,11 +1197,12 @@ func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verified
 	return recorded, err
 }
 
+// recordOrphanWipe records an orphan's wipe on its row, and says whether it was the one to. It waits for
+// the lock: nothing takes an orphan up again before the next sweep.
 func (r *Reconciler) recordOrphanWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
 	var recorded bool
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-		var locked bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances

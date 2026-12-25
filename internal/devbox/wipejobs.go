@@ -312,7 +312,10 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 	fctx, cancel := freshCtx(base)
 	defer cancel()
 	if o.hasRow && o.needsWipe {
-		recorded, err := retryLocked(fctx, func() (bool, error) { return r.recordOrphanWipe(fctx, o.rowID, method, verifiedAt) })
+		recorded, err := r.recordOrphanWipe(fctx, o.rowID, method, verifiedAt)
+		if err != nil {
+			log.Printf("devbox orphan record wipe %s: %v; the next sweep tries again", o.rowID, err)
+		}
 		if err != nil || !recorded {
 			return
 		}
@@ -328,34 +331,26 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 		}
 	}
 	if o.hasRow && o.state != "deleted" {
-		_, err := retryLocked(fctx, func() (bool, error) {
-			var done bool
-			err := pgx.BeginFunc(fctx, r.DB, func(tx pgx.Tx) error {
-				var locked bool
-				if err := tx.QueryRow(fctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
-					return err
-				}
-				if err := endHostKeyTx(fctx, tx, 0, o.hostName, "devbox_orphan", r.now()); err != nil {
-					return err
-				}
-				if _, err := subbroker.RevokeHostTx(fctx, tx, o.hostName, "teardown", r.now()); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(fctx, `UPDATE hosts SET draining = true WHERE name = $1`, o.hostName); err != nil {
-					return err
-				}
-				if _, err := tx.Exec(fctx, `UPDATE devbox_instances
-					SET state = 'deleted', deleted_at = $2,
-					    delete_reason = CASE WHEN delete_reason = '' THEN 'orphan' ELSE delete_reason END
-					WHERE id = $1`, o.rowID, r.now()); err != nil {
-					return err
-				}
-				done = true
-				return nil
-			})
-			return done, err
-		})
-		if err != nil {
+		// It waits for the lock, as recordOrphanWipe does: its server is gone, so no sweep comes back to it.
+		if err := pgx.BeginFunc(fctx, r.DB, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(fctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+				return err
+			}
+			if err := endHostKeyTx(fctx, tx, 0, o.hostName, "devbox_orphan", r.now()); err != nil {
+				return err
+			}
+			if _, err := subbroker.RevokeHostTx(fctx, tx, o.hostName, "teardown", r.now()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(fctx, `UPDATE hosts SET draining = true WHERE name = $1`, o.hostName); err != nil {
+				return err
+			}
+			_, err := tx.Exec(fctx, `UPDATE devbox_instances
+				SET state = 'deleted', deleted_at = $2,
+				    delete_reason = CASE WHEN delete_reason = '' THEN 'orphan' ELSE delete_reason END
+				WHERE id = $1`, o.rowID, r.now())
+			return err
+		}); err != nil {
 			log.Printf("devbox orphan mark deleted %s: %v", o.rowID, err)
 		}
 	}

@@ -337,8 +337,9 @@ The hierarchy is hosts > workspaces > agents:
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
   attention; its `waiting_goal*` columns: the goal that waits for the owner's answer, also while
   another runs), `needs_you` (one row for each thing that waits on the owner: Needs you, below),
-  `bot_update_proposal_groups` (each pending change to a bot, with who asks, what changes in plain
-  words and the group of equal changes it is in: Needs you, below),
+  `workflow_proposals_pending` (each workflow proposal that waits, with who asks and the group it is in;
+  `needs_you` and the next both read it), `bot_update_proposal_groups` (each pending change to a bot, with
+  who asks, what changes in plain words and the group of equal changes it is in: Needs you, below),
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
   whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
@@ -3512,7 +3513,7 @@ with it its transcript, so a run keeps the agent's id and its last message (`out
 
 A workflow schedule starts a run of a workflow on a cadence, with the same input each time. The
 server fires it, not a host: every 15 seconds it claims the schedules that are due
-(`FOR UPDATE SKIP LOCKED`, so two servers never fire one slot twice, and a firing's slot is unique
+(`FOR NO KEY UPDATE SKIP LOCKED`, so two servers never fire one slot twice, and a firing's slot is unique
 per schedule) and starts each run as any workflow run starts, through the run queue, placement,
 host capacity and failed run alerts. So a schedule outlives a host, and runs on whichever host the
 workflow (or the schedule's `host`, `auto` for any connected host with the repository) names when
@@ -7283,7 +7284,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   /api/bots`.
 - **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or
   the line "Nothing needs you". The `needs_you` view is the one definition of what does, for the
-  list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page:
+  list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page. Postgres
+  plans it again on each new connection, and the time that takes grows with its plan, so
+  `TestNeedsYouIsQuickToPlan` (`internal/db`) limits the size: read what several kinds of row need once.
 
   | `kind` | what waits | settled by |
   | --- | --- | --- |
