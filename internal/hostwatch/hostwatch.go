@@ -1,5 +1,5 @@
 // Package hostwatch notices a host that stopped reporting and tells the account holder: once when it
-// has been silent for After (10 minutes), once when it reports again, never a repeat while it stays
+// has been silent for After (8 minutes), once when it reports again, never a repeat while it stays
 // down. A host that keeps reporting while its Paseo daemon has been disconnected for After
 // (hosts.disconnected_since) alerts the same way, as a 'daemon' alert. Hosts that go away on purpose
 // raise nothing: one that comes and goes (hosts.intermittent: a laptop that sleeps), an archived one
@@ -27,10 +27,15 @@ import (
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
-// After is how long a host may be silent before it alerts.
-const After = 10 * time.Minute
+// After is how long a host may be silent, or its Paseo daemon disconnected, before it alerts. The
+// check that sees it comes up to Every later and may take checkLimit, and the alert is still out
+// before 10 minutes have passed.
+const After = 8 * time.Minute
 
 const Every = time.Minute
+
+// checkLimit is how long one check may take.
+const checkLimit = 45 * time.Second
 
 // GoneAfter is how long an idle host may have been gone and still count as newly silent. A host
 // nobody missed for longer (switched off for good, just unarchived, or gone since before idle hosts
@@ -84,7 +89,7 @@ func (w *Watcher) Run(ctx context.Context) {
 	tick := time.NewTicker(Every)
 	defer tick.Stop()
 	for {
-		bounded, cancel := context.WithTimeout(ctx, 45*time.Second)
+		bounded, cancel := context.WithTimeout(ctx, checkLimit)
 		err := w.Check(bounded)
 		cancel()
 		if err != nil && ctx.Err() == nil {

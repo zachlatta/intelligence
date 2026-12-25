@@ -101,7 +101,7 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	rec := &recorder{}
-	now := t0.Add(9 * time.Minute)
+	now := t0.Add(7 * time.Minute)
 	w := f.watcher(rec, &now)
 
 	check := func() {
@@ -112,10 +112,10 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	}
 	check()
 	if got := rec.notices(); len(got) != 0 {
-		t.Fatalf("9 minutes is not silent yet: %+v", got)
+		t.Fatalf("7 minutes is not silent yet: %+v", got)
 	}
 
-	now = t0.Add(10*time.Minute + time.Second)
+	now = t0.Add(8*time.Minute + time.Second)
 	check()
 	got := rec.notices()
 	if len(got) != 1 {
@@ -128,7 +128,7 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 			t.Errorf("title %q lacks %q", a.Title, want)
 		}
 	}
-	for _, want := range []string{"10 min", "07:00", "3 runs", "1 running", "1 waiting", "1 queued", "Last recorded: 2 OOM kills up to 06:59", "python3", "ffmpeg"} {
+	for _, want := range []string{"8 min", "07:00", "3 runs", "1 running", "1 waiting", "1 queued", "Last recorded: 2 OOM kills up to 06:59", "python3", "ffmpeg"} {
 		if !strings.Contains(a.Body, want) {
 			t.Errorf("body %q lacks %q", a.Body, want)
 		}

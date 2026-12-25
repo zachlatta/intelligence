@@ -343,7 +343,7 @@ func TestTwoServersSendOnce(t *testing.T) {
 		round()
 	}
 	f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'box-busy'`, clock())
-	for range 10 {
+	for range 8 { // less than hostwatch.After: it is not silent again
 		round()
 	}
 	if got := rec.notices(); len(got) != 2 {

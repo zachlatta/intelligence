@@ -5448,7 +5448,7 @@ sent with the whole `RetryWaitLimit` for room. The run fails only if the host ha
 `workflow.ReconnectWaitLimit` (60 minutes) after the retry was first due
 (`workflow_runs.reconnect_wait_due_at`), saying so. A host alert covers the wait (Silent hosts,
 below): a host that stops reporting alerts as silent, and one that keeps reporting while its Paseo
-daemon stays disconnected alerts as disconnected, both after 10 minutes. A host without retry keys
+daemon stays disconnected alerts as disconnected, both before 10 minutes have passed. A host without retry keys
 still fails the run after `RetryWaitLimit`.
 
 A retry waiting only for capacity (due, its host ready, in the queue) has a **Start retry now**
@@ -8464,7 +8464,8 @@ signed-in browser, or `server` for what the server cancels by itself.
 When a host stops reporting, Intelligence says so, once.
 `internal/hostwatch` checks every minute (one server instance at a time, under a Postgres advisory
 lock). A host is silent when the server has not heard from it (`hosts.last_seen`: a report or a
-ping on its stream) for 10 minutes, counted from no earlier than the server's own start, so a server
+ping on its stream) for 8 minutes (`hostwatch.After`), so that with the check each minute the alert
+is out before 10 have passed, counted from no earlier than the server's own start, so a server
 that was down itself does not alert on every host. A silent host gets one row in
 `host_silence_alerts`: when it was last heard from, the active runs it holds up by kind (`queued`,
 `finding_project`, `starting`, `running`, `waiting`, `parked_signoff` or `stalled`; there may be
@@ -8483,7 +8484,7 @@ gets `recovered_at`.
 A host can also keep reporting while its Paseo daemon is disconnected, so it is not silent, yet no
 run can start or move there. Its reports record since when (`hosts.disconnected_since`, the first
 report saying the daemon is not connected; NULL once connected). A host (by the same rules, and
-not a container-only one, which has no daemon) whose daemon has been disconnected for the same 10 minutes, while it still reports, gets a row of kind
+not a container-only one, which has no daemon) whose daemon has been disconnected for the same 8 minutes, while it still reports, gets a row of kind
 `daemon` (`host_silence_alerts.kind`; silent ones are `silent`), whose `last_seen` is when the daemon
 disconnected, with the same feed row, phone notification and Web Push ("'s Paseo daemon is disconnected",
 tag `host-daemon-<host>`) and one more when it reconnects (`recovered_at` is when the check saw

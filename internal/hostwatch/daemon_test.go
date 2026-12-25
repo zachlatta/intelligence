@@ -32,14 +32,14 @@ func TestDisconnectedDaemonWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	}
 	f.exec(`UPDATE hosts SET connected = false, disconnected_since = $1 WHERE name = 'box-busy'`, t0)
 
-	for _, d := range []time.Duration{time.Minute, 9 * time.Minute} {
+	for _, d := range []time.Duration{time.Minute, 7 * time.Minute} {
 		now = t0.Add(d)
 		report()
 	}
 	if got := rec.notices(); len(got) != 0 {
-		t.Fatalf("9 minutes disconnected alerted: %+v", got)
+		t.Fatalf("7 minutes disconnected alerted: %+v", got)
 	}
-	now = t0.Add(10*time.Minute + time.Second)
+	now = t0.Add(8*time.Minute + time.Second)
 	report()
 	got := rec.notices()
 	if len(got) != 1 {
@@ -50,7 +50,7 @@ func TestDisconnectedDaemonWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	if !strings.Contains(a.Title, "box-busy") || !strings.Contains(a.Title, "Paseo daemon") {
 		t.Errorf("title %q", a.Title)
 	}
-	for _, want := range []string{"10 min", "07:00", "still reporting", "3 runs", "1 running", "1 waiting", "1 queued"} {
+	for _, want := range []string{"8 min", "07:00", "still reporting", "3 runs", "1 running", "1 waiting", "1 queued"} {
 		if !strings.Contains(a.Body, want) {
 			t.Errorf("body %q lacks %q", a.Body, want)
 		}
