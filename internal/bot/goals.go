@@ -1273,6 +1273,9 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 
 // afterGoals is what a queued goal of b waits for.
 func afterGoals(b Bot) string {
+	if b.Status == StatusPaused {
+		return "the bot is resumed, when its turn comes"
+	}
 	if n := b.goalsAtOnce(); n > 1 {
 		return fmt.Sprintf("one of its %d active goals finishes", n)
 	}

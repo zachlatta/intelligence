@@ -273,7 +273,7 @@ func messageURL(b Bot, thread string, msgID int64) string {
 }
 
 // settleGoalTurnTx is settleGoalTx of each goal whose turn t was: its own, or for a chat or routine that made
-// goals itself, each one it checkpointed.
+// goals itself, each one it checkpointed. The caller has the bot's lock when there is one.
 func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, now time.Time) (notified bool, pushes []pending, kick bool, err error) {
 	goals := []string{""}
 	if t.GoalID == nil {
@@ -282,11 +282,6 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			return false, nil, false, err
 		}
 		if goals, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return false, nil, false, err
-		}
-	}
-	if len(goals) > 0 && t.GoalID == nil {
-		if err := lockBot(ctx, tx, b.ID); err != nil {
 			return false, nil, false, err
 		}
 	}

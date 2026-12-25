@@ -778,6 +778,100 @@ func TestATurnThatMadeTwoGoalsSettlesBoth(t *testing.T) {
 	f.wantGoals("scout", "A needs_input, B auditing", "once the chat ended")
 }
 
+// Whoever works on a bot's goals has the bot's lock before anything else that names the bot, so of two at once the
+// second waits for the first and neither for the other: the end of a chat that checkpointed a goal, and a turn
+// that pauses or cancels one.
+func TestTheBotIsLockedBeforeItsGoals(t *testing.T) {
+	t.Parallel()
+	for name, does := range map[string]func(f *engineFixture, chat, goal string) error{
+		"a chat that checkpointed ends": func(f *engineFixture, chat, goal string) error {
+			return f.e.settleTurn(f.ctx, f.ann, chat)
+		},
+		"a turn pauses": func(f *engineFixture, chat, goal string) error {
+			_, err := f.s.HostPauseGoal(f.ctx, f.ann, "host-1", chat, goal, "enough")
+			return err
+		},
+		"a turn cancels": func(f *engineFixture, chat, goal string) error {
+			_, err := f.s.HostCancelGoal(f.ctx, f.ann, "host-1", chat, goal, "enough")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.laneHosts()
+			b := f.busyBot(f.ann, "scout")
+			chat := f.say("scout", "", "Sort the garage, will you?")
+			f.pass()
+			f.run(chat, "agent-chat")
+			g, err := f.s.HostCreateGoal(f.ctx, f.ann, "host-1", chat, CreateGoalInput{Title: "A", Objective: "Sort the garage"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "a chat that checkpointed ends" {
+				if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", chat, CheckpointInput{Decision: GoalDecisionContinue, Progress: "Begun"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.s.Done(f.ctx, f.ann, "host-1", chat, "done"); err != nil {
+					t.Fatal(err)
+				}
+				f.agent("agent-chat", "idle", 1, "I have begun.") // the end posts this: a row that names the bot
+				f.clock.Add(time.Minute)
+			}
+			tx, err := f.d.Owner.Begin(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(f.ctx) }()
+			// holds up who locks the bot, not who only names it
+			if _, err := tx.Exec(f.ctx, `SELECT 1 FROM bots WHERE id = $1 FOR NO KEY UPDATE`, b.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- does(f, chat, g.ID) }()
+			deadline := time.Now().Add(10 * time.Second)
+			for f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("it never waited for the bot")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			for what, q := range map[string]string{
+				"the bot":  `SELECT 1 FROM bots WHERE id = $1 FOR UPDATE NOWAIT`,
+				"its goal": `SELECT 1 FROM bot_goals WHERE bot_id = $1 FOR UPDATE NOWAIT`,
+			} {
+				if err := pgx.BeginFunc(f.ctx, tx, func(sp pgx.Tx) error { _, err := sp.Exec(f.ctx, q, b.ID); return err }); err != nil {
+					t.Errorf("while it waits for the bot it holds %s: %v", what, err)
+				}
+			}
+			if err := tx.Rollback(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A goal given to a paused bot says what it waits for: the bot, which starts no goal until it goes on.
+func TestAQueuedGoalOfAPausedBotWaitsForTheBot(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "scout")
+	f.makeGoals("scout", "A", "B", "C")
+	paused := StatusPaused
+	if _, err := f.s.Update(f.ctx, f.ann, owner, "scout", Patch{Status: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.PostMessage(f.ctx, f.ann, owner, "scout", "", "/goal Water the plants"); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE thread_id = $1 AND author = 'goal-command' AND body LIKE '%(will start automatically after the bot is resumed, when its turn comes)%'`, b.DefaultThreadID); n != 1 {
+		t.Error("the answer does not say that it waits for the bot")
+	}
+}
+
 // The proposal's card says in plain words what the setting does, and the setting survives an undo of a state
 // from a server that did not know it.
 func TestAProposalOfGoalsAtOnce(t *testing.T) {

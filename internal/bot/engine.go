@@ -2308,7 +2308,13 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		if err != nil {
 			return nil, err
 		}
-		if t.GoalID != nil { // before anything that names the bot: two of its goals' rounds may end at once
+		goals := t.GoalID != nil
+		if !goals { // a chat or routine that checkpointed a goal it made
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goal_events WHERE turn_id = $1::uuid AND kind = 'checkpoint')`, t.ID).Scan(&goals); err != nil {
+				return nil, err
+			}
+		}
+		if goals { // before anything that names the bot: two turns that work on its goals may end at once
 			if err := lockBot(ctx, tx, t.BotID); err != nil {
 				return nil, err
 			}
