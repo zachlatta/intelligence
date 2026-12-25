@@ -6,31 +6,46 @@ what is tested, and says so where it is.
 """
 import os
 import re
+import sys
 import tempfile
 import time
-import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
 # Ends once the page has drawn twice: what an event, a scroll or a size did to it is in it by then.
-DRAWN = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+DRAWN = """() => new Promise((done, fail) => {
+    requestAnimationFrame(() => requestAnimationFrame(done));
+    setTimeout(() => fail(new Error('the page has not drawn for 30 s')), 30_000);
+})"""
 
 # Ends once FRAMES frames in a row have what scrolls, the rows of Needs you, the frames and the boxes in the same place, with no
 # transition running. It counts frames, not time: a busy computer draws fewer of them.
 FRAMES = 12
-STILL = """frames => new Promise(done => {
-    const places = () => [scrollY, innerWidth, innerHeight, ...[...document.querySelectorAll('[data-chat], [data-roster] nav, [data-thread], [data-topics], [role=tabpanel], [data-need], [data-post], iframe, textarea, dialog[open], .topbar')]
-        .flatMap(e => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height, e.scrollTop, e.scrollHeight]; })].join();
-    const moves = () => document.getAnimations().some(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity && !a.effect.target?.closest('.dmeter'));
-    let was = '', same = 0;
+STILL = """([frames, limit]) => new Promise((done, fail) => {
+    const moving = '[data-chat], [data-roster] nav, [data-thread], [data-topics], [role=tabpanel], [data-need], [data-post], iframe, textarea, dialog[open], .topbar';
+    const name = e => e.tagName.toLowerCase() + [...e.attributes].filter(a => /^(data-|name$|role$|class$)/.test(a.name)).slice(0, 2).map(a => `[${a.name}="${a.value.slice(0, 40)}"]`).join('');
+    const places = () => new Map([[document.documentElement, [scrollY, innerWidth, innerHeight].join()], ...[...document.querySelectorAll(moving)]
+        .map(e => { const r = e.getBoundingClientRect(); return [e, [r.x, r.y, r.width, r.height, e.scrollTop, e.scrollHeight].join()]; })]);
+    const fades = () => document.getAnimations().filter(a => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity && !a.effect.target?.closest('.dmeter'))
+        .map(a => name(a.effect.target) + ' has a transition');
+    let was = new Map(), same = 0, last = [], over = false;
     const look = () => {
-        const now = places();
-        same = now === was && !moves() ? same + 1 : 0;
+        if (over) return;
+        const now = places(), moved = [...now].filter(([e, at]) => was.get(e) !== at).map(([e, at]) => `${name(e)} from ${was.get(e)} to ${at}`)
+            .concat([...was.keys()].filter(e => !now.has(e)).map(e => name(e) + ' went'), fades());
+        if (moved.length) last = moved;
+        same = moved.length ? 0 : same + 1;
         was = now;
-        same >= frames ? done() : requestAnimationFrame(look);
+        if (same < frames) return requestAnimationFrame(look);
+        over = true;
+        done();
     };
     look();
+    setTimeout(() => { over = true; fail(new Error(`never stood still in ${limit} ms, last: ${last.slice(0, 5).join('; ')}`)); }, limit);
 })"""
+# Far longer than a page takes to come to rest: only what never does is stopped by it.
+LIMIT_MS = 30_000
+
 
 def frame_fits(frame, card, frames=FRAMES):
     """Waits until frame (an app's iframe, as a locator) has the height of card, what is in it, and keeps it."""
@@ -44,8 +59,8 @@ def drawn(page):
 
 
 def still(page, frames=FRAMES):
-    """Waits until nothing in the page moves any more. What was asked of the server is to be waited for before."""
-    page.evaluate(STILL, frames)
+    """Waits until nothing in the page moves any more, and fails with what still does when that never comes. What was asked of the server is to be waited for before."""
+    page.evaluate(STILL, [frames, LIMIT_MS])
 
 
 def eventually(fn, what, seconds=10, page=None):
@@ -63,15 +78,26 @@ def eventually(fn, what, seconds=10, page=None):
             time.sleep(0.05)
 
 
+# Pictures of earlier failures that stay in the usual directory.
+KEPT = 50
+
+
 def pictures(name, contexts):
     """Prints where each open page is and the path of a picture of it, which stays after the test: in BROWSER_FAILURES, else in
     .factory-scratch/browser-failures of the repository, which Git ignores. It never hides the failure it is called for."""
-    print(f"FAILED {name} at {time.strftime('%H:%M:%S')}: {traceback.format_exc(limit=-1).strip().splitlines()[-1]}")
-    out = Path(os.environ.get("BROWSER_FAILURES") or Path(__file__).resolve().parents[3] / ".factory-scratch" / "browser-failures")
+    print(f"FAILED {name} at {time.strftime('%H:%M:%S')}: {type(sys.exc_info()[1]).__name__}: {str(sys.exc_info()[1]).splitlines()[0]}")
+    given = os.environ.get("BROWSER_FAILURES")
+    out = Path(given or Path(__file__).resolve().parents[3] / ".factory-scratch" / "browser-failures")
     try:
         out.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        out = Path(tempfile.mkdtemp(prefix="browser-failures-"))
+        if not os.access(out, os.W_OK | os.X_OK):
+            raise PermissionError(out)
+        if not given:  # the newest ones stay
+            for old in sorted(out.glob("*.png"), key=lambda f: f.stat().st_mtime, reverse=True)[KEPT:]:
+                old.unlink(missing_ok=True)
+    except OSError:  # it cannot be written, or another part cleaned up at the same moment
+        if not os.access(out, os.W_OK | os.X_OK):
+            out = Path(tempfile.mkdtemp(prefix="browser-failures-"))
     n = 0
     for ctx in contexts:
         for page in ctx.pages:

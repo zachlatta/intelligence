@@ -24,7 +24,7 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
-from browser_help import DRAWN, drawn, eventually, pictures, still  # noqa: E402
+from browser_help import DRAWN, LIMIT_MS, drawn, eventually, pictures, still  # noqa: E402
 
 base, cookie_name, cookie_value, part = sys.argv[1:5]
 PIXELS = b"".join(b"\0" + bytes([40, 120, 200]) * 24 for _ in range(16))
@@ -92,14 +92,18 @@ def posts(app, *but):
 READS = ("/api/sql", "/api/bots/[^/]+/read")
 
 
-RESTED = """() => new Promise(done => {
-    let was, since = 0;
+RESTED = """limit => new Promise((done, fail) => {
+    let was, since = 0, before = "", over = false;
     const look = () => {
+        if (over) return;
         const now = [...document.querySelectorAll('[data-need-id], [data-whole-text]')].map(e => e.dataset.needId ?? e.textContent).join('|'), at = performance.now();
-        if (now !== was) [was, since] = [now, at];
-        at - since > 550 ? done() : requestAnimationFrame(look);
+        if (now !== was) [before, was, since] = [was, now, at];
+        if (at - since <= 550) return requestAnimationFrame(look);
+        over = true;
+        done();
     };
     look();
+    setTimeout(() => { over = true; fail(new Error(`the rows of Needs you never rested in ${limit} ms, last from ${String(before).slice(0, 300)} to ${was.slice(0, 300)}`)); }, limit);
 })"""
 
 
@@ -190,7 +194,7 @@ class App:
 
     def rested(self):
         """Waits until the rows of Needs you have been as they are for longer than a tap must wait after they moved (needsyou.tsx, MOVED_MS), by the page's own clock."""
-        self.page.evaluate(RESTED)
+        self.page.evaluate(RESTED, LIMIT_MS)
 
     def styled(self):
         """Waits until the page has its style sheets: the rules of one that did not come cannot be read."""
@@ -3800,7 +3804,7 @@ def search(browser):
             expect(hits).to_have_count(50)
             check(page.evaluate("() => document.querySelector('[data-roster] nav').scrollTop") == 0, f"{label}: typing did not reset list scrollTop to 0")
 
-            # M1 & M3 & M8: Reading an old message + paging newer partway does NOT mark 3 unread messages read,
+            # M1 & M3 & M8: Reading an old message and on from it, but not to the end, does NOT mark 3 unread messages read,
             # and the bottom button stays "Latest" (not "New messages") when nothing new arrived
             box.fill("")
             control("sql", q=f"INSERT INTO bot_reads (account_id, bot_id, last_read_message_id) SELECT account_id, id, (SELECT max(id) FROM bot_messages WHERE bot_id = bots.id) FROM bots WHERE slug = 'chief' ON CONFLICT (account_id, bot_id) DO UPDATE SET last_read_message_id = EXCLUDED.last_read_message_id")
@@ -3811,7 +3815,7 @@ def search(browser):
             expect(hits).to_have_count(1)
             hits.first.locator("a").click()
             expect(app.chat.locator(f"article[data-message-id='{target_id}']")).to_be_in_viewport()
-            # Scroll partway down (loads newer page, still far from bottom): button stays "Latest" (M3) and unread stays 3 (M1)
+            # Scroll partway down, still far from the bottom (all the newer messages are here already, so nothing loads): button stays "Latest" (M3) and unread stays 3 (M1)
             page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop += 600; }")
             app.live()
             expect(app.chat.locator("[data-to-end]")).to_have_text("Latest")
@@ -5127,7 +5131,12 @@ def archived(browser):
         api("DELETE", f"/api/bots/{bot}")
         app.page.goto(f"{base}{ROOT}/{bot}#settings")
         app.page.evaluate("window.samePage = true")
-        press(app.page.locator("[data-workspace]").get_by_role("button", name="Unarchive"))
+        again = app.page.locator("[data-workspace]").get_by_role("button", name="Unarchive")
+        expect(again).to_be_visible()
+        app.still()
+        apart = app.page.locator("[data-workspace] form[aria-label='Bot settings']").bounding_box()["y"] - again.bounding_box()["y"] - again.bounding_box()["height"]
+        check(apart >= 16, f"Unarchive is {apart} px from the settings under it")
+        press(again)
         expect(app.page.locator("[data-workspace]").get_by_role("button", name="Archive")).to_be_visible()
         check(state() == ["scout", "active", False] and routines()[0][:2] == ["Active", "active"], f"from its settings {state()}")
 
