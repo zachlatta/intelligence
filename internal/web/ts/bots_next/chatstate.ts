@@ -14,9 +14,10 @@ import type {
   BotStreamTurn,
 } from "../api/types.gen";
 
-/** A reply a turn posted: the text its live bubble showed then (not to be shown again) and what it did on the way. */
+/** A reply a turn posted: the text its live bubble showed then (not to be shown again) and what it did on the way. Of a turn cut short (cutShort), html is as much of its reply as had come. */
 interface Posted {
   text: string;
+  html?: string;
   steps: BotStreamStep[];
 }
 
@@ -60,6 +61,12 @@ export function emptyThread(): ThreadState {
 
 const RUNNING = new Set(["starting", "running"]);
 const ENDED = new Set(["succeeded", "failed", "canceled"]);
+
+/** cutShort: the turn was stopped or failed after it did something, so what it did stays in the chat, also with no reply. */
+const cutShort = (x: BotStreamTurn): boolean => (x.status === "canceled" || x.status === "failed") && Boolean(x.work);
+
+/** isOver: the turn has ended, so nothing in it runs any more. */
+export const isOver = (x: BotStreamTurn | undefined): boolean => x !== undefined && ENDED.has(x.status);
 
 /** runningTurns are the thread's turns at work now, oldest first. */
 export function runningTurns(t: ThreadState): BotStreamTurn[] {
@@ -172,7 +179,18 @@ const PAST_TURNS = 100;
 
 /** pastTurns are those of turns that are done and say what they did, but for those in newer: a reply keeps that line when its turn is no longer among the newest. */
 export function pastTurns(turns: BotStreamTurn[], newer: ReadonlySet<string> = new Set()): BotStreamTurn[] {
-  return turns.filter((x) => x.status === "succeeded" && x.work && !newer.has(x.id)).slice(0, PAST_TURNS);
+  return turns.filter((x) => ((x.status === "succeeded" && x.work) || cutShort(x)) && !newer.has(x.id)).slice(0, PAST_TURNS);
+}
+
+/** withCut has what each turn that was cut short was showing stay, as a posted reply's does. */
+function withCut(t: ThreadState): ThreadState {
+  let next = t;
+  for (const x of t.turns) {
+    const was = next.live[x.id];
+    if (!was || !cutShort(x)) continue;
+    next = { ...next, live: without(next.live, x.id), posted: { ...next.posted, [x.id]: { text: was.text, html: was.html, steps: was.steps } } };
+  }
+  return next;
 }
 
 /** withEarlier is a with the steps that an activity before it, was, had and it no longer sends. With none of those in both, some between them are not known. */
@@ -214,7 +232,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
       const newest = (data as BotSSEEventMap["turns"]).turns;
       // a turn's end arrives just before its reply: its live bubble waits for that, or for the
       // empty activity that follows, so the reply takes its place without a gap
-      return { ...t, turns: [...newest, ...pastTurns(t.turns, new Set(newest.map((x) => x.id)))], messages: withTurns(t.messages, newest) };
+      return withCut({ ...t, turns: [...newest, ...pastTurns(t.turns, new Set(newest.map((x) => x.id)))], messages: withTurns(t.messages, newest) });
     }
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
@@ -341,6 +359,7 @@ export type ChatItem =
   | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; did?: BotStreamTurn; start?: BotStreamStart; next?: boolean; post?: BotStreamPost }
   | { kind: "out"; key: string; out: OutMessage }
   | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null; to: string }
+  | { kind: "ended"; key: string; turn: BotStreamTurn; steps: BotStreamStep[]; html: string } // cut short, with no reply
   | { kind: "failed"; key: string; turn: BotStreamTurn }
   | { kind: "start"; key: string; start: BotStreamStart }
   | FoldItem;
@@ -444,7 +463,7 @@ function folded(t: ThreadState, items: ChatItem[]): ChatItem[] {
     run = [];
   };
   for (const i of items) {
-    const fold = i.kind === "message" ? i.message.betweenBots && !i.message.cards?.length && !shown.has(i.message.id) : i.kind === "failed" && run.length > 0;
+    const fold = i.kind === "message" ? i.message.betweenBots && !i.message.cards?.length && !shown.has(i.message.id) : (i.kind === "failed" || i.kind === "ended") && run.length > 0;
     if (!fold) close();
     (fold ? run : out).push(i);
   }
@@ -453,7 +472,8 @@ function folded(t: ThreadState, items: ChatItem[]): ChatItem[] {
 }
 
 /**
- * chatItems lays the thread out: its messages; a note after a turn that failed without a reply;
+ * chatItems lays the thread out: its messages; what a turn did that was cut short without a reply, under
+ * the last message it had or, when it had none, at its time; a note after one that failed so;
  * then each live turn's reply; then what waits for its turn, and what is still being sent. A turn
  * that could not start is said with the last message it had, or, for a routine's or goal's that had
  * none, in a row at its time. A message keeps the key it was sent under, and a turn's reply the key
@@ -491,16 +511,21 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   const starts = new Map(t.starts.map((s) => [s.turnId, s]));
   const posts = new Map((t.bot?.posts ?? []).map((p) => [p.id, p])); // as they are now
   const working = t.turns.some((x) => RUNNING.has(x.status));
-  const notices = t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId))
-    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const cut = (turn: BotStreamTurn): ChatItem => {
+    const was = t.posted[turn.id];
+    return { kind: "ended", key: replyKey(turn.id), turn, steps: was?.steps ?? [], html: was?.html ?? "" };
+  };
+  const unanswered = (turn: BotStreamTurn): boolean => cutShort(turn) && !replied.has(turn.id) && turn.outcome !== "replied";
+  const notices = [
+    ...t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId)).map((s) => ({ at: Date.parse(s.createdAt), item: (): ChatItem => ({ kind: "start", key: `start-${s.turnId}`, start: s }) })),
+    // one whose messages are not here is with them
+    ...t.turns.filter((x) => !t.windowed && unanswered(x) && !lastOfTurn.has(x.id) && !x.messageIds?.length).map((x) => ({ at: Date.parse(x.finishedAt || x.createdAt), item: () => cut(x) })),
+  ].filter((x) => !Number.isNaN(x.at)).sort((a, b) => a.at - b.at);
   // one from before what is here comes with the messages around it
   const from = hasOlder(t) ? Date.parse(t.messages[0]?.createdAt ?? "") : 0;
-  while (notices[0] && Date.parse(notices[0].createdAt) < from) notices.shift();
+  while (notices[0] && notices[0].at < from) notices.shift();
   const noticesBefore = (at: number): void => {
-    while (notices[0] && Date.parse(notices[0].createdAt) < at) {
-      const s = notices.shift() as BotStreamStart;
-      items.push({ kind: "start", key: `start-${s.turnId}`, start: s });
-    }
+    while (notices[0] && notices[0].at < at) items.push((notices.shift() as { item: () => ChatItem }).item());
   };
   const lay = (m: BotStreamMessage): void => {
     const reply = m.role === "bot" && m.turnId !== "" && !m.ack && m.id >= t.pagedBefore;
@@ -512,6 +537,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     const post = m.post && (posts.get(m.post.id) ?? m.post);
     items.push({ kind: "message", key, message: m, steps: first ? (t.posted[m.turnId]?.steps ?? []) : [], agentUrl: m.role === "bot" ? (turn?.agentUrl ?? "") : "",
       ...(first && turn && { did: turn }), ...(start && { start }), ...(post && { post }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
+    if (turn && unanswered(turn) && lastOfTurn.get(turn.id) === m.id) items.push(cut(turn));
     if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === m.id) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
   };
   for (const m of read) {

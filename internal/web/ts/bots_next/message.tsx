@@ -194,11 +194,12 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
   </>);
 }
 
-/** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */
+/** BotReply is a bot's reply, live (turn), posted (message) or, with neither, cut short with its turn (did). One for another bot (to) shows only what is being done: it will be folded. */
 function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; earlier: boolean; did?: BotStreamTurn; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
   const { message, turn, steps, did, to, chat, post } = props;
   const html = to ? "" : props.html;
-  const worked = message && did?.startedAt ? Date.parse(message.createdAt) - Date.parse(did.startedAt) : 0;
+  const ended = message?.createdAt ?? did?.finishedAt;
+  const worked = ended && did?.startedAt ? Date.parse(ended) - Date.parse(did.startedAt) : 0;
   return (
     <>
       {(turn || steps.length > 0 || did?.work) && <Work chat={chat} live={turn !== null} turn={turn ?? did} steps={steps} earlier={props.earlier} now={turn ? doingNow(turn, props.doing) : ""} to={to} ms={worked} />}
@@ -210,7 +211,9 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
       )}
       {message ? <Meta m={message} agentUrl={props.agentUrl} /> : (
-        <div className="mt-1 min-h-[1.1rem] text-xs">
+        <div className="mt-1 flex min-h-[1.1rem] gap-2 text-xs text-muted">
+          {did && <span>{did.status === "canceled" ? "Stopped" : "Did not finish"}</span>}
+          {did?.agentUrl && <a data-transcript className="text-muted hover:text-fg hover:underline" href={did.agentUrl} target="_blank" rel="noopener">Transcript</a>}
           {turn?.agentUrl && <a data-live-transcript className="text-muted hover:text-fg hover:underline" href={turn.agentUrl} target="_blank" rel="noopener">Open the live transcript</a>}
         </div>
       )}
@@ -352,7 +355,8 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
   else if (role === "user") body = <UserMessage chat={chat} message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
     start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
-    body = item.kind === "message"
+    body = item.kind === "ended" ? <BotReply chat={chat} message={null} turn={null} did={item.turn} html={item.html} doing="" steps={item.steps} earlier={false} agentUrl="" saved={saved} send={send} />
+      : item.kind === "message"
       ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} earlier={false} did={item.did} agentUrl={item.agentUrl} saved={saved} send={send} find={find} foundAt={foundAt} />
       : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} earlier={item.activity?.earlier === true} to={item.to} agentUrl="" saved={saved} send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
@@ -369,6 +373,7 @@ function sameItem(a: ChatItem, b: ChatItem): boolean {
   if (a.kind === "out" && b.kind === "out") return a.out === b.out;
   if (a.kind === "start" && b.kind === "start") return a.start === b.start;
   if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl && a.turn.status === b.turn.status && a.turn.startedAt === b.turn.startedAt && a.to === b.to;
+  if (a.kind === "ended" && b.kind === "ended") return a.turn.id === b.turn.id && a.turn.status === b.turn.status && a.turn.agentUrl === b.turn.agentUrl && a.html === b.html && sameWork(a.turn.work, b.turn.work) && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
   return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.canRetry === b.turn.canRetry && a.turn.agentUrl === b.turn.agentUrl;
 }
 

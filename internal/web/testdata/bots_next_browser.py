@@ -5541,6 +5541,108 @@ def work_scroll(browser):
         app.done()
 
 
+def work_cut(browser):
+    """A turn that is stopped, or fails without a reply, keeps its work as one that answers does, and what is read there stays put."""
+    chief = main_thread("chief")
+    for screen in [TALL, {}]:
+        n = "phone" if screen else "desktop"
+        app = App(browser, f"{ROOT}/chief", **screen)
+        asked = Asked(app.page)
+        tap = (lambda e: e.tap()) if screen else (lambda e: e.click())
+        top = "e => e.getBoundingClientRect().top"
+        expect(app.row("Two things")).to_have_count(1)
+        for status in ["canceled", "failed"]:
+            for reads in ["within", "end"]:
+                where = f"{n}, {status}, {reads}"
+                app.box.fill(f"Work: {where}")
+                app.chat.get_by_role("button", name="Send").click()
+                mine = app.row(f"Work: {where}")
+                expect(mine).to_have_attribute("data-kind", "message")
+                turn = control("start", thread=chief)
+                bot = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]").filter(has=app.page.locator("[data-doing]"))
+                failed = app.chat.locator(f"[data-turn-failed='{turn}']")
+                steps, summary = bot.locator("[data-step]"), bot.locator("[data-doing] > summary")
+                lines = "\n".join(f"line {i}" for i in range(28))
+                control("write", turn=turn, kind="reasoning", text=THOUGHT)
+                tool(turn, {**EDIT, "unifiedDiff": lines}, name="Edit")
+                tool(turn, {**SHELL, "output": ""}, status="running")
+                expect(steps).to_have_count(3)
+                if reads == "within":  # two steps open, scrolled into the second, over a reply that had begun
+                    control("write", turn=turn, text="\n\n".join(f"Paragraph {i} of a reply that is cut." for i in range(40)))
+                    expect(bot).to_contain_text("Paragraph 39")
+                    for i in range(2):
+                        tap(steps.nth(i).get_by_role("button"))
+                        expect(steps.nth(i).locator("[data-detail=shown]")).to_have_count(1)
+                    steps.nth(1).evaluate("e => { const b = e.closest('[data-chat]'); b.scrollTop += e.getBoundingClientRect().top - b.getBoundingClientRect().top + 150; }")
+                    app.still()
+                    app.mark(steps.nth(1))
+                    y, place = steps.nth(1).evaluate(top), app.scroller("b => b.scrollTop")
+                if status == "canceled" and reads == "end":
+                    tap(app.chat.get_by_role("button", name="Stop"))
+                else:
+                    control("finish", turn=turn, status=status, error="exit status 1" if status == "failed" else "")
+                expect(bot).to_have_attribute("data-kind", "ended")
+                expect(summary).to_contain_text("Changed 1 file and ran 1 command")
+                expect(failed).to_have_count(1 if status == "failed" else 0)
+                if reads == "within":
+                    app.still()
+                    moved = steps.nth(1).evaluate(top) - y
+                    check(abs(moved) < 1 and app.marked(steps.nth(1)), f"{where}: the end moved the reader by {moved}, from {place} to {app.scroller('b => b.scrollTop')}")
+                    expect(steps.locator("[data-detail=shown]")).to_have_count(2)
+                    tap(app.chat.locator("[data-to-end]"))
+                    continue
+                expect(steps).to_have_count(0)
+                if status == "canceled":
+                    expect(bot).to_contain_text("Stopped")
+                    expect(bot.locator("[data-transcript]")).to_have_attribute("href", re.compile("bot-agent-"))
+                else:
+                    expect(failed).to_contain_text("Not answered.")
+                    expect(failed.get_by_role("button", name="Retry")).to_be_visible()
+                    a, b = bot.bounding_box(), failed.bounding_box()
+                    check(a["y"] + a["height"] <= b["y"], f"{where}: the work is not above why it failed: {a}, {b}")
+                shoot(app, f"work-{status}-{n}")
+                for again in [False, True]:
+                    if again:
+                        app.page.reload()
+                        app.page.evaluate("window.samePage = true")
+                        app.live()
+                    expect(summary).to_contain_text("Changed 1 file and ran 1 command")
+                    tap(summary)
+                    expect(steps).to_have_count(3)
+                    expect(steps.first).to_contain_text("Thinking")
+                    was = asked.details
+                    tap(steps.nth(2).get_by_role("button"))
+                    detail = steps.nth(2).locator("[data-detail=shown]")
+                    expect(detail).to_contain_text("Cut off before it finished.")
+                    expect(detail).not_to_contain_text("Still running")
+                    if not again:
+                        shoot(app, f"work-{status}-open-{n}")
+                    app.page.wait_for_timeout(3500)  # nothing may happen: one that runs is read again after 3 s
+                    check(asked.details == was + 1, f"{where}: a call that was cut off was loaded {asked.details - was} times")
+                    tap(steps.nth(0).get_by_role("button"))
+                    expect(steps.nth(0).locator("[data-detail=shown]")).to_contain_text("stays between us")
+                    check(app.page.evaluate(FITS), "the page is wider than the screen")
+
+        # one that answered, with a call cut off
+        app.box.fill(f"Answer on the {n}")
+        app.chat.get_by_role("button", name="Send").click()
+        expect(app.row(f"Answer on the {n}")).to_have_attribute("data-kind", "message")
+        turn = control("start", thread=chief)
+        bot = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        tool(turn, {**SHELL, "output": ""}, status="running")
+        control("reply", turn=turn, text="Answered.")
+        control("finish", turn=turn, status="succeeded")
+        expect(bot.locator("[data-transcript]")).to_have_count(1)
+        tap(bot.locator("[data-doing] > summary"))
+        expect(bot.locator("[data-step]")).to_have_count(1)
+        was = asked.details
+        tap(bot.locator("[data-step] button"))
+        expect(bot.locator("[data-detail=shown]")).to_contain_text("Cut off before it finished.")
+        app.page.wait_for_timeout(3500)  # nothing may happen
+        check(asked.details == was + 1, f"{n}: a finished turn's call was loaded {asked.details - was} times")
+        app.done()
+
+
 def run(parts):
     """run runs the part asked for, a function of parts, in a browser of its own."""
     with sync_playwright() as p:
