@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -75,15 +76,7 @@ func TestAgentTokenActionAndWorkflowSaveDoNotDeadlock(t *testing.T) {
 	t.Parallel()
 	h, d, wf, run := queuedOnAwayHost(t)
 	_, token := issueAgentToken(t, h, keyOf(t, h, "host-1"), `{"scope":"all","actions":["input"],"ttl":"1h"}`)
-	var def workflow.Definition
-	var raw []byte
-	if err := d.Owner.QueryRow(t.Context(), `SELECT definition FROM workflow_versions WHERE workflow_id = $1`, wf).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(raw, &def); err != nil {
-		t.Fatal(err)
-	}
-	def.Steps[0].Instructions = "Build {{input}} again."
+	body := changedWorkflowBody(t, d, wf)
 
 	release := holdRun(t, d.Owner, run, "UPDATE")
 	acted := make(chan *httptest.ResponseRecorder, 1)
@@ -93,7 +86,7 @@ func TestAgentTokenActionAndWorkflowSaveDoNotDeadlock(t *testing.T) {
 	waitForLockWaiters(t, d.Owner, 1) // the action has the queue lock and waits for the run
 	saved := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		saved <- call(t, h, http.MethodPut, "/api/workflows/"+wf, wfBody(t, "Task from Intelligence", def), sameOriginFetch)
+		saved <- call(t, h, http.MethodPut, "/api/workflows/"+wf, body, sameOriginFetch)
 	}()
 	waitForLockWaiters(t, d.Owner, 2) // the save has the workflow and waits for the queue lock
 	release()
@@ -104,6 +97,74 @@ func TestAgentTokenActionAndWorkflowSaveDoNotDeadlock(t *testing.T) {
 	if rec := <-saved; rec.Code != http.StatusOK {
 		t.Errorf("save = %d %s", rec.Code, rec.Body)
 	}
+}
+
+// A follow-up to a run too old to continue first takes the earlier run's host queue lock to look at
+// it, then starts afresh, which takes the workflow. A save has the workflow and waits for that queue
+// lock, so the follow-up must have given it up by then.
+func TestFollowUpAndWorkflowSaveDoNotDeadlock(t *testing.T) {
+	t.Parallel()
+	h, d, wf, run := queuedOnAwayHost(t)
+	ownerExec(t, d, `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() - interval '2 days' WHERE id = $1`, run)
+	body := changedWorkflowBody(t, d, wf)
+
+	release := holdRun(t, d.Owner, run, "UPDATE")
+	followed := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		followed <- call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/follow-up", `{"text":"And the index?"}`, sameOriginFetch)
+	}()
+	waitForLockWaiters(t, d.Owner, 1) // the follow-up has the queue lock and waits for the earlier run
+	saved := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		saved <- call(t, h, http.MethodPut, "/api/workflows/"+wf, body, sameOriginFetch)
+	}()
+	waitForLockWaiters(t, d.Owner, 2) // the save has the workflow and waits for the queue lock
+	release()
+
+	if rec := <-followed; rec.Code != http.StatusCreated {
+		t.Errorf("follow-up = %d %s", rec.Code, rec.Body)
+	}
+	if rec := <-saved; rec.Code != http.StatusOK {
+		t.Errorf("save = %d %s", rec.Code, rec.Body)
+	}
+}
+
+// ContinueEmailTx keeps no queue lock when it declines, whoever's transaction it is in: the email
+// path goes on to start a run in the same one.
+func TestDecliningToContinueARunKeepsNoQueueLock(t *testing.T) {
+	t.Parallel()
+	h, d, _, run := queuedOnAwayHost(t)
+	ownerExec(t, d, `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() - interval '2 days' WHERE id = $1`, run)
+	tx, err := d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+	if _, ok, err := h.srv.wf.ContinueEmailTx(t.Context(), tx, h.acct.ID, run, "And the index?", time.Time{}); err != nil || ok {
+		t.Fatalf("continued = %v, %v; want it declined", ok, err)
+	}
+	var held int
+	if err := tx.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()`).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	if held != 0 {
+		t.Errorf("%d advisory locks still held after declining", held)
+	}
+}
+
+// changedWorkflowBody is a save of workflow wf with its first step changed.
+func changedWorkflowBody(t *testing.T, d dbtest.DB, wf string) string {
+	t.Helper()
+	var def workflow.Definition
+	var raw []byte
+	if err := d.Owner.QueryRow(t.Context(), `SELECT definition FROM workflow_versions WHERE workflow_id = $1`, wf).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &def); err != nil {
+		t.Fatal(err)
+	}
+	def.Steps[0].Instructions = "Build {{input}} again."
+	return wfBody(t, "Task from Intelligence", def)
 }
 
 // A run started while its workflow is being saved waits for the save, then runs the saved version.
