@@ -7500,16 +7500,23 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   and three icons: New chat, Workspace and Settings. The chat starts with the thread's last 100 messages, and scrolling up loads the ones before them, page by page to the first, without moving what you read; Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
   doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
-  replies are prose straight on the page in a centered reading column (code blocks with a Copy
-  button in a row of its own on a touch screen; tables that keep their words whole and scroll
+  replies are prose straight on the page in a centered reading column (code blocks and tables with a Copy
+  button, in a row of its own on a touch screen; tables that keep their words whole and scroll
   sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble
   on the right, what another bot or an agent wrote to the bot is on the left under its sender's name,
   and each has a quiet line
-  under it with its time and, once its turn's agent is known, a Transcript link. A reply's details are
+  under it with its time, once its turn's agent is known a Transcript link, and **Copy**, for the whole
+  message as it was written (Markdown, its details too, each file by its name), which turns into a tick
+  (`ts/bots_next/copy.ts`; a table is copied with tabs between its cells, as a spreadsheet takes it). The line
+  shows on hover and focus, and always on a touch screen. Code whose block names a language, and diffs, are
+  coloured in the browser (`ts/bots_next/highlight.ts`: a few kinds of words, by one regular expression for
+  each family of languages), once the chat has been painted and the page is idle, so it never waits for the
+  colours; code in a reply that is being written keeps them as it grows. A reply's details are
   closed under one line, Details (Details of a reply, above). A reply from a backup
   model has one more ("Answered by the backup model X: Y could not run."). While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, only its changed blocks
-  redrawn. Above it is what the turn does (`ts/bots_next/work.tsx`): a line that says it works and for
+  redrawn, and a block that is new at its end fading in over 0.6 s (`ARRIVE_MS` in `ts/bots_next/html.ts`; not at
+  all with reduced motion). Above it is what the turn does (`ts/bots_next/work.tsx`): a line that says it works and for
   how long, and under that its steps, which come one by one without a tap: its agent's words on the way,
   its thoughts, and each call by a plain name ("Checking the database"), never as a command, a prompt or
   an id (`internal/web/bots_plain.go`). The same call again is one line with a count (×3). The last 5
@@ -7553,9 +7560,11 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   a reply says why in one plain sentence, with **Retry**, which answers the same message again
   (**Resume and retry** while the bot is paused, which resumes it too), and
   the raw error and the transcript under Details. A
-  message's attachments show where its references were: an image as a preview that opens the full
-  image, any other file as its name, which downloads it; the page reads their bytes through
-  `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
+  message's attachments show where its references were: an image as a preview that opens
+  over the chat (`ts/bots_next/lightbox.ts`: a click, the wheel, two taps, two fingers or its buttons zoom; Escape,
+  Back, a tap beside it or **Close** close it, and the chat is where it was), any other file as its name, which downloads it; the page reads their bytes through
+  `/api/sql` (`attachments`), a file's only when it is downloaded. The place of an image says that it
+  loads, or that it did not, with **Retry** and the file itself (`ts/bots_next/pictures.ts`). Standard MCP App invocations
   (`bot_mcp_app_invocations`, captured automatically when a turn calls an MCP tool whose definition
   or result advertises `_meta.ui.resourceUri`) mount inline under bot replies inside a pure native
   MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
@@ -7713,7 +7722,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   alone: `ts/bots_next.css` sets `ui.css`'s own variables on `html.bots-next`, near-black in dark
   mode and white in light, with the phone's status bar (`theme-color`) to match.
   `TestBotsContrast` reads both style sheets and fails when a text falls under its WCAG contrast
-  (main text 15:1, secondary 7:1, the faintest 4.5:1) or a control's border, focus ring or status
+  (main text 15:1, secondary and the colours of code 7:1, the faintest 4.5:1) or a control's border, focus ring or status
   dot under 3:1, in either mode; the `contrast` part of `TestBotsNextBrowser` measures the drawn page.
 - `/bots-next` and everything under it, where the app was tried before it became `/bots`, redirects
   to the same address at `/bots`, its query kept.

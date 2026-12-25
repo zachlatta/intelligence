@@ -4,6 +4,7 @@ Arguments: base URL, session cookie name and value, and the part (a function bel
 /__test/ routes (bots_next_browser_test.go) play the bots' host and a bad connection. Exit 77 skips
 when Playwright or Chromium is unavailable; a failed check exits 1.
 """
+import base64
 import glob
 import json
 import os
@@ -2145,7 +2146,7 @@ MEASURE = """() => {
         const dim = chain(e).reduce((o, x) => o * (x.matches('.breathe') ? 1 : getComputedStyle(x).opacity), 1); // one that breathes, at its brightest
         if (dim < .05) continue;
         const bg = behind(e), color = rgba(getComputedStyle(e).color); color[3] *= dim;
-        text.push([...row(over(color, bg), bg, words.slice(0, 40)), !!e.closest('.prose') && !e.closest('th, blockquote, .code-copy, .bot-attachment')]);
+        text.push([...row(over(color, bg), bg, words.slice(0, 40)), !!e.closest('.prose') && !e.closest('th, blockquote, .code-copy, .bot-attachment, [class^=tok-]')]);
     }
     for (const e of top.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea')) if (seen(e) && e.placeholder) {
         const bg = behind(e); text.push([...row(over(rgba(getComputedStyle(e, '::placeholder').color), bg), bg, e.placeholder), false]);
@@ -3617,7 +3618,7 @@ def saved_posts(browser):
         route.continue_()
     expect(app.chat.locator("[data-updating]")).to_have_count(0)
     expect(decision).to_have_attribute("data-post-status", "dismissed")
-    expect(decision.get_by_role("button")).to_have_count(0)
+    expect(decision.locator("button:not(.copy-message)")).to_have_count(0)
     expect(line).to_have_count(1)
     urgent.get_by_role("button", name="Reply").tap()
     expect(app.chat.locator("[data-answering]")).to_contain_text("The van needs its form today")
@@ -4897,7 +4898,7 @@ def requests(browser):
         post = app.chat.locator("[data-post=decision]").last
         card = post.locator("[data-post-request]")
         expect(card.locator("[data-ask]")).to_contain_text(f"Print the garden signs ({screen})")
-        check(card.locator("button").all_inner_texts() == ["Read", "Reply"], f"buttons: {card.locator('button').all_inner_texts()}")
+        check(card.locator("button:not(.copy-message)").all_inner_texts() == ["Read", "Reply"], f"buttons: {card.locator('button').all_inner_texts()}")
         expect(post.get_by_role("button", name="Dismiss")).to_have_count(0)
         fits("the chat")
         shot("post-before")
@@ -4922,7 +4923,7 @@ def requests(browser):
         check(post.locator("[data-post-request] button").all_inner_texts() == ["Approve", "Not now", "Reply"], "a request shown whole is settled in one tap")
         api("POST", f"/api/workflow-proposals/{labels}/reject", {"reason": "Not now"})
         expect(post.locator("[data-closed]")).to_have_text("Not now")
-        expect(post.locator("button")).to_have_count(0)
+        expect(post.locator("button:not(.copy-message)")).to_have_count(0)
         if size:
             app.chat.get_by_role("link", name="Back").or_(app.chat.get_by_role("button", name="Back")).first.click()
         expect(asks).to_have_count(0, timeout=6000)
@@ -5946,6 +5947,439 @@ def stopped(browser):
         expect(app.chat.locator("[data-stopped]")).to_have_count(1 if name == "desktop" else 2)
         check(app.row(f"photos ({name})").evaluate("a => a.nextElementSibling.dataset.key") == f"stop-{turn}", "the mark is somewhere else")
         shots(app, f"stopped-{name}")
+
+
+def picture(width, height):
+    """A PNG of width by height, with a stripe so that a move of it shows."""
+    rows = b"".join(b"\0" + b"".join(bytes([240, 170, 60] if (x // 40 + y // 40) % 2 else [40, 90, 160]) for x in range(width)) for y in range(height))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in [
+        (b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(rows)), (b"IEND", b"")])
+
+
+def attach(name, data):
+    """Stores a file and answers its reference."""
+    return api("POST", "/api/attachments", {"name": name, "data": base64.b64encode(data).decode()})["reference"]
+
+
+SHARED = "https://files.zachlatta.com/example-harbour.png"  # the one origin whose pictures a message shows; never asked in a test
+# how large the open picture is drawn, and where its middle is
+PLACED = "e => { const r = e.getBoundingClientRect(); return { w: Math.round(r.width), x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; }"
+
+
+def lightbox(browser):
+    """A picture opens over the chat, not in a new tab: zoom, ways to close it, and what shows while it loads or when it does not."""
+    chief = main_thread("chief")
+    ref = attach("harbour.png", picture(1200, 800))
+    for screen in [{}, PHONE]:
+        phone, where = bool(screen), "phone" if screen else "desktop"
+        control("say", thread=chief, text=f"The harbour today.\n\n{ref}\n\n![The harbour from above]({SHARED})\n\nThat is all.")
+        app = App(browser, ROOT, **screen)
+        page, tabs = app.page, []
+        app.ctx.on("page", lambda p: tabs.append(p.url))
+        press = lambda at: at.tap() if phone else at.click()
+
+        # until it is there its place says so; one that does not come says that, with a way to try again and the file itself
+        held, fails = [], [True]
+        page.route("**/api/sql", lambda route: held.append(route) if "FROM attachments" in (route.request.post_data or "") else route.continue_())
+        page.route(SHARED, lambda route: route.abort() if fails[0] else route.fulfill(body=picture(600, 400), content_type="image/png"))
+        page.goto(f"{base}{ROOT}/chief")
+        page.evaluate("window.samePage = true")
+        row = app.row("The harbour today.").last
+        chip = row.locator(".bot-attachment")
+        expect(chip).to_have_attribute("data-picture", "loading")
+        expect(chip).to_contain_text("Loading harbour.png")
+        eventually(lambda: held, "the picture was asked for", page=page)
+        shoot(app, f"picture-loading-{where}")
+        for route in held:
+            route.fulfill(status=500, json={"error": "the example server is away"})
+        expect(chip).to_have_attribute("data-picture", "failed")
+        expect(chip).to_contain_text("harbour.png did not load")
+        for each in [chip.get_by_role("button", name="Retry"), chip.get_by_role("button", name="Download")]:
+            check(not phone or each.bounding_box()["height"] >= 43.5, f"{each} is small on a phone")
+        page.unroute("**/api/sql")
+        shared = row.locator("[data-picture]").nth(1)
+        shared.scroll_into_view_if_needed()
+        expect(shared).to_have_attribute("data-picture", "failed")
+        expect(shared.get_by_role("link", name="Open the file")).to_have_attribute("href", SHARED)
+        check(page.evaluate(FITS), "the page is wider than the screen")
+        shoot(app, f"picture-failed-{where}")
+        fails[0] = False
+        for each in [chip, shared]:
+            press(each.get_by_role("button", name="Retry"))
+            expect(each).to_have_attribute("data-picture", "shown")
+
+        # a chat opened at its end stays there as its pictures come
+        page.goto(f"{base}{ROOT}/chief")
+        page.evaluate("window.samePage = true")
+        for each in [chip, shared]:
+            expect(each).to_have_attribute("data-picture", "shown")
+        app.live()
+        check(app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop") <= 1, "the pictures left the chat short of its end")
+
+        # reading in the middle of the chat, with the picture in view: opening and closing it moves nothing
+        opens = chip.get_by_role("button", name="Open harbour.png")
+        opens.evaluate("e => e.scrollIntoView({ block: 'center' })")  # all of it, or the press itself would scroll to it
+        app.still()
+        view = page.locator("dialog[data-lightbox]")
+        whole = view.locator("img")
+        was = page.evaluate(AT)
+
+        def opened():
+            press(opens)
+            expect(view).to_be_visible()
+            expect(view).to_have_attribute("aria-label", "harbour.png")
+            expect(view).to_have_attribute("data-zoom", "1")
+
+        def closed(how):
+            expect(view).to_have_count(0)
+            app.still()
+            check(page.evaluate(AT) == was, f"{how}: the chat went from {was} to {page.evaluate(AT)}")
+            check(opens.evaluate("e => e === document.activeElement"), f"{how}: the focus is not back on the picture")
+            check(page.url == f"{base}{ROOT}/chief", f"{how}: the page is at {page.url}")
+
+        opened()
+        shoot(app, f"picture-open-{where}")
+        page.keyboard.press("Escape")
+        closed("Escape")
+        opened()
+        press(view.get_by_role("button", name="Close"))
+        closed("Close")
+        opened()
+        page.touchscreen.tap(12, 880) if phone else page.mouse.click(12, 780)
+        closed("a tap beside it")
+        opened()
+        page.go_back()
+        closed("Back")
+
+        # zoom: where the pointer or the fingers are, and back
+        opened()
+        size = page.viewport_size
+        fitted = whole.evaluate(PLACED)
+        check(fitted["w"] <= size["width"] and abs(fitted["x"] - size["width"] / 2) <= 1, f"it opens at {fitted}")
+        zoom = lambda: float(view.get_attribute("data-zoom"))
+        at = (fitted["x"] + 60, fitted["y"] + 30)
+        if phone:
+            tap2 = lambda: (page.touchscreen.tap(*at), page.touchscreen.tap(*at))
+            tap2()
+        else:
+            page.mouse.click(*at)
+        eventually(lambda: zoom() > 1.5, "a closer look")
+        app.still()
+        near = whole.evaluate(PLACED)
+        check(near["w"] > fitted["w"] * 1.5, f"zoomed from {fitted} to {near}")
+        if not phone:
+            check(near["x"] < fitted["x"], f"it did not go closer to where it was pressed: {near}")
+        shoot(app, f"picture-zoomed-{where}")
+        # dragged, it moves, and stays open
+        if phone:
+            cdp = app.ctx.new_cdp_session(page)
+            fingers = lambda kind, *points: cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [{"x": x, "y": y, "id": i} for i, (x, y) in enumerate(points)]})
+            fingers("touchStart", at)
+            fingers("touchMove", (at[0] + 40, at[1]))
+            fingers("touchMove", (at[0] + 80, at[1]))
+            fingers("touchEnd")
+        else:
+            page.mouse.move(*at)
+            page.mouse.down()
+            page.mouse.move(at[0] + 40, at[1], steps=4)
+            page.mouse.up()
+        app.still()
+        check(whole.evaluate(PLACED)["x"] > near["x"] + 20 and zoom() > 1.5, f"dragged from {near} to {whole.evaluate(PLACED)}")
+        if phone:
+            page.wait_for_timeout(400)  # so that these are two taps of their own, not a third and a fourth
+            tap2()
+            eventually(lambda: zoom() == 1, "the whole picture again")
+            fingers("touchStart", (180, 450), (230, 450))
+            for n in range(1, 6):
+                fingers("touchMove", (180 - 14 * n, 450), (230 + 14 * n, 450))
+            fingers("touchEnd")
+            check(2 < zoom() < 6, f"two fingers zoomed to {zoom()}")
+            check(page.evaluate("visualViewport.scale") == 1, "the fingers zoomed the page itself")
+        else:
+            page.mouse.click(*at)
+            eventually(lambda: zoom() == 1, "the whole picture again")
+            page.mouse.wheel(0, -300)
+            eventually(lambda: zoom() > 1.2, "the wheel zooms in")
+            page.mouse.wheel(0, 3000)
+            eventually(lambda: zoom() == 1, "the wheel zooms out, to the whole picture")
+        # and by its buttons, which the keyboard reaches
+        view.get_by_role("button", name="Zoom in").focus()
+        page.keyboard.press("Enter")
+        check(zoom() > 1, "Zoom in did nothing")
+        press(view.get_by_role("button", name="Whole picture"))
+        check(zoom() == 1, "the whole picture does not come back")
+        for name in ["Zoom in", "Zoom out", "Close"]:
+            box = view.get_by_role("button", name=name).bounding_box()
+            check(not phone or min(box["width"], box["height"]) >= 43.5, f"{name} is {box}")
+        page.keyboard.press("Escape")
+        closed("after the zoom")
+
+        # one that a message links to opens the same way
+        shared.get_by_role("button").scroll_into_view_if_needed()
+        press(shared.get_by_role("button", name="Open The harbour from above"))
+        expect(view).to_have_attribute("aria-label", "The harbour from above")
+        page.keyboard.press("Escape")
+        expect(view).to_have_count(0)
+
+        # and so does one the owner sent
+        app.chat.locator("input[type=file]").set_input_files([{"name": "mine.png", "mimeType": "image/png", "buffer": PNG}])
+        press(app.chat.get_by_role("button", name="Send"))
+        mine = app.rows.filter(has=page.get_by_role("button", name="Open mine.png")).last
+        expect(mine).to_have_attribute("data-role", "user")
+        press(mine.get_by_role("button", name="Open mine.png"))
+        expect(view).to_be_visible()
+        # what comes meanwhile is there afterwards, and the picture stays open
+        control("say", thread=chief, text="Said behind the picture")
+        expect(app.row("Said behind the picture").last).to_be_attached()
+        expect(view).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(view).to_have_count(0)
+        check(not tabs, f"new tabs opened: {tabs}")
+        app.done()
+
+
+# the running fades of a live reply's own blocks: which, how long, and from when
+FADES = """a => [...a.querySelectorAll('.prose > *')].map(e => [e.textContent.slice(0, 20), e.getAnimations().map(x => [x.effect.getComputedTiming().duration, x.effect.getComputedTiming().iterations, Math.round(x.currentTime)]), getComputedStyle(e).animationName, getComputedStyle(e).animationDuration])"""
+
+
+def arriving(browser):
+    """A block that is new in a reply fades in; what was there does not fade again, and nothing moves."""
+    chief = main_thread("chief")
+    for screen in [{}, PHONE]:
+        app = App(browser, f"{ROOT}/chief", **screen)
+        expect(app.row("Answer 40.").first).to_be_visible()
+        check(not app.scroller("b => [...b.querySelectorAll('.prose, .prose *')].filter(e => e.getAnimations().length).length"), "what a chat opens with fades in")
+        api("POST", "/api/bots/chief/messages", {"text": "What is left?"})
+        expect(app.row("What is left?").last).to_be_visible()
+        turn = control("start", thread=chief)
+        live = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        expect(live).to_be_visible()
+        said = ["The first thing is the hall."]
+        # every fade that starts, by the words it starts on
+        live.evaluate("""a => { window.fades = []; a.closest('[data-chat]').addEventListener('animationstart', e => { if (e.animationName === 'bots-next-arrive') fades.push(e.target.textContent); }); }""")
+        control("write", turn=turn, text=said[0])
+        first = live.locator(".prose > p").first
+        expect(first).to_have_text(said[0])
+        app.page.wait_for_function("fades.length === 1")
+        app.mark(first)
+        app.still()
+        app.page.evaluate("getSelection().selectAllChildren(document.querySelector('section[data-shown] article[data-kind=live] .prose > p'))")
+        for more in ["The second is the menu.", "The third is the music."]:
+            said.append(more)
+            control("rewrite", turn=turn, text="\n\n".join(said))
+            expect(live).to_contain_text(more)
+            got = live.evaluate(FADES)
+            check(got[-1][1] and got[-1][1][0][0] == 600 and got[-1][1][0][1] == 1, f"the new block does not fade once for 0.6 s: {got}")
+            check(not got[0][1], f"the first block fades again: {got}")
+            app.still()
+        check(app.page.evaluate("fades") == said, f"fades: {app.page.evaluate('fades')}")
+        check(app.marked(first), "the first block was drawn again")
+        check(app.page.evaluate("getSelection().toString()").strip() == said[0], "the selection was lost")
+        check(all(not f[1] for f in live.evaluate(FADES)), "a fade goes on")
+        print("fades" + (" on a phone" if screen else ""), app.page.evaluate("fades"))
+
+        # one that grows while it fades goes on where it was, and does not start over
+        said.append("The fourth")
+        control("rewrite", turn=turn, text="\n\n".join(said))
+        expect(live).to_contain_text("The fourth")
+        app.page.wait_for_timeout(250)  # into its fade, which is what is measured
+        before = live.evaluate("a => +getComputedStyle(a.querySelector('.prose > :last-child')).opacity")
+        said[-1] = "The fourth is the lights."
+        control("rewrite", turn=turn, text="\n\n".join(said))
+        expect(live).to_contain_text("the lights.")
+        after = live.evaluate("a => +getComputedStyle(a.querySelector('.prose > :last-child')).opacity")
+        check(after >= before, f"a block that grew went from {before} back to {after}")
+
+        # scrolled up, what is read stays where it is as blocks come
+        app.still()
+        app.scroller("b => { b.scrollTop -= 700 }")
+        app.still()
+        was = app.page.evaluate(AT)
+        for n in range(5, 9):
+            said.append(f"Thing {n} is small.")
+            control("rewrite", turn=turn, text="\n\n".join(said))
+            expect(live).to_contain_text(f"Thing {n} is small.")
+            check(app.page.evaluate(AT) == was, f"block {n} moved {was} to {app.page.evaluate(AT)}")
+
+        # the reply that is posted takes over with no fade; for who wants no motion there is none at all
+        app.still()
+        app.page.evaluate("fades.length = 0")
+        control("reply", turn=turn, text="\n\n".join(said))
+        control("finish", turn=turn, status="succeeded")
+        expect(live).to_have_attribute("data-kind", "message")
+        app.drawn()
+        check(app.page.evaluate("fades") == [], "the posted reply faded in again")
+        app.done()
+
+        app = App(browser, f"{ROOT}/chief", reduced_motion="reduce", **screen)
+        api("POST", "/api/bots/chief/messages", {"text": "And now?"})
+        turn = control("start", thread=chief)
+        live = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        expect(live).to_contain_text("Thinking…")
+        control("write", turn=turn, text="One.")
+        expect(live).to_contain_text("One.")
+        control("rewrite", turn=turn, text="One.\n\nTwo.")
+        expect(live).to_contain_text("Two.")
+        got = live.evaluate(FADES)
+        check(len(got) == 2 and all(not f[1] and f[2] == "none" for f in got), f"with reduced motion: {got}")
+        check(live.locator(".prose > .arriving").count() >= 1, "the new block was not marked as new, so this proves nothing")
+        print("reduced motion" + (" on a phone" if screen else ""), got)
+        control("finish", turn=turn, status="succeeded")
+        app.done()
+
+
+def copying(browser):
+    """A whole message, a table and code each have a Copy, which ticks once it has worked."""
+    chief = main_thread("chief")
+    ref = attach("menu.txt", b"tea")
+    body = "Two options, with **prices**:\n\n| Option | Price |\n| --- | --- |\n| Tea | $2.00 |\n| `Cocoa` with cream | $3.50 |\n\n- Order by Friday\n\n```sh\norder tea\n```"
+    for screen in [{}, PHONE]:
+        phone, where = bool(screen), "phone" if screen else "desktop"
+        control("say", thread=chief, text=f"{body}\n\n{ref}\n\nDetails\n\nPrices are from {where}.")
+        api("POST", "/api/bots/chief/messages", {"text": f"Copy me,\nboth lines ({where})"})
+        app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"], **screen)
+        clip = lambda: app.page.evaluate("navigator.clipboard.readText()")
+        reply, mine = app.row("Two options").last, app.row("Copy me,").last
+        expect(mine).to_be_visible()
+        seen = lambda e: e.evaluate("e => { let o = 1; for (; e; e = e.parentElement) o *= getComputedStyle(e).opacity; return o; }")
+        for row, want in [(mine, f"Copy me,\nboth lines ({where})"), (reply, f"{body}\n\nmenu.txt\n\nDetails\n\nPrices are from {where}.")]:
+            copy = row.get_by_role("button", name="Copy message")
+            expect(copy).to_have_count(1)
+            copy.scroll_into_view_if_needed()
+            height = row.evaluate("e => e.offsetHeight")
+            if phone:
+                check(seen(copy) == 1, "on touch, Copy does not show by itself")
+                box = copy.evaluate("""e => { const r = e.getBoundingClientRect(), hit = (x, y) => e.contains(document.elementFromPoint(x, y)), x = r.x + r.width / 2, y = r.y + r.height / 2;
+                    let [l, t, b, w] = [0, 0, 0, 0]; while (hit(x - l - 1, y)) l++; while (hit(x + w + 1, y)) w++; while (hit(x, y - t - 1)) t++; while (hit(x, y + b + 1)) b++; return [l + w, t + b]; }""")
+                check(min(box) >= 42, f"a finger has {box} px for Copy")
+                shoot(app, f"copy-message-{where}")
+                copy.tap()
+            else:
+                app.page.mouse.move(5, 5)
+                eventually(lambda: seen(copy) == 0, "Copy is quiet")
+                row.hover()
+                eventually(lambda: seen(copy) == 1, "Copy shows on hover")
+                shoot(app, f"copy-message-{where}")
+                copy.click()
+            done = row.locator("[data-copied]")
+            expect(done).to_have_attribute("aria-label", "Copied")
+            check(clip() == want, f"copied {clip()!r}, not {want!r}")
+            check(row.evaluate("e => e.offsetHeight") == height, "the tick changed the row's height")
+            shoot(app, f"copied-message-{where}")
+            expect(copy).to_have_count(1, timeout=4000)
+
+        table, pre = reply.locator(".prose table"), reply.locator(".prose pre")
+        for what, name, want in [(table, "Copy table", "Option\tPrice\nTea\t$2.00\nCocoa with cream\t$3.50"), (pre, "Copy code", "order tea\n")]:
+            copy = reply.get_by_role("button", name=name)
+            what.scroll_into_view_if_needed()
+            if phone:
+                check(seen(copy) == 1 and copy.bounding_box()["height"] >= 43.5, f"{name} on touch: {copy.bounding_box()}")
+                a, b = copy.bounding_box(), what.locator("th, code").first.bounding_box()
+                check(a["y"] + a["height"] <= b["y"] + 1, f"{name} ({a}) covers what it copies ({b})")
+                copy.tap()
+            else:
+                app.page.mouse.move(5, 5)
+                eventually(lambda: seen(copy) == 0, f"{name} is quiet")
+                what.hover()
+                if what is table:
+                    a, b = copy.bounding_box(), what.locator("th").last.evaluate("e => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().top; }")
+                    check(a["y"] + a["height"] <= b, f"{name} ({a}) covers a heading at {b}")
+                shoot(app, f"{name.lower().replace(' ', '-')}-{where}")
+                copy.click()
+            expect(copy).to_have_text("Copied")
+            expect(copy.locator("svg")).to_be_visible()
+            check(clip() == want, f"copied {clip()!r}, not {want!r}")
+            shoot(app, f"{name.lower().replace(' ', '-')}-done-{where}")
+            expect(copy).to_have_text("Copy", timeout=4000)
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+
+        # by the keyboard; and a clipboard that refuses is not a tick
+        app.page.evaluate("() => { navigator.clipboard.writeText = () => Promise.reject(new Error('no')); }")
+        copy = reply.get_by_role("button", name="Copy message")
+        copy.focus()
+        check(phone or eventually(lambda: seen(copy) == 1, "Copy shows on focus"), "")
+        app.page.keyboard.press("Enter")
+        expect(reply.get_by_role("button", name="Copy failed")).to_have_count(1)
+        expect(reply.locator("[data-copied]")).to_have_count(0)
+        app.done()
+
+
+CODES = {
+    "go": ('// tally counts\nfunc tally(n int) string {\n\treturn "about " + name(n, 12)\n}', {"note": "// tally counts", "key": "func", "str": '"about "', "num": "12", "fn": "tally"}),
+    "python": ('# greet\ndef greet(name):\n    return f"hello {name}", 3', {"note": "# greet", "key": "def", "str": 'f"hello {name}"', "num": "3", "fn": "greet"}),
+    "json": ('{"name": "tea", "price": 2.5, "hot": true}', {"fn": '"name"', "str": '"tea"', "num": "2.5", "key": "true"}),
+}
+PATCH = "diff --git a/menu.txt b/menu.txt\n--- a/menu.txt\n+++ b/menu.txt\n@@ -1,4 +1,4 @@\n tea\n-coffee\n--- milk\n+cocoa\n juice\n"
+
+
+def coloured(browser):
+    """Code and diffs are coloured, after the chat shows, in both themes; the words and the layout stay as they were."""
+    chief = main_thread("chief")
+    text = "\n\n".join(f"```{lang}\n{code}\n```" for lang, (code, _) in CODES.items())
+    control("say", thread=chief, text=f"The change:\n\n```diff\n{PATCH}```\n\n{text}\n\n```\nplain words, 12\n```")
+    seen = {}
+    for scheme in ["dark", "light"]:
+        for screen in [{}, PHONE]:
+            app = App(browser, ROOT, color_scheme=scheme, permissions=["clipboard-read", "clipboard-write"], **screen)
+            where = f"{scheme}-{'phone' if screen else 'desktop'}"
+            # the words are on the screen before any of them is coloured, and nothing moves when they are
+            app.page.add_init_script("""(() => { window.steps = []; const look = () => {
+                const row = [...document.querySelectorAll('section[data-shown] article')].find(a => a.textContent.includes('The change:'));
+                if (row) steps.push([row.querySelectorAll('[class^=tok-]').length, row.offsetHeight]);
+                if (steps.length < 200) requestAnimationFrame(look); }; requestAnimationFrame(look); })()""")
+            app.page.goto(f"{base}{ROOT}/chief")
+            app.page.evaluate("window.samePage = true")
+            row = app.row("The change:").last
+            diff = row.locator("pre code.language-diff")
+            expect(diff.locator(".tok-add")).to_have_text("+cocoa\n")
+            check(diff.locator(".tok-del").all_text_contents() == ["-coffee\n", "--- milk\n"], f"removed: {diff.locator('.tok-del').all_text_contents()}")
+            check(diff.locator(".tok-hunk").all_text_contents() == ["@@ -1,4 +1,4 @@\n"], "the hunk's line")
+            check(len(diff.locator(".tok-meta").all_text_contents()) == 3, f"the diff's head: {diff.locator('.tok-meta').all_text_contents()}")
+            check(diff.evaluate("e => e.textContent") == PATCH, "the diff's words changed")
+            for lang, (code, wants) in CODES.items():
+                at = row.locator(f"pre code.language-{lang}")
+                for kind, words in wants.items():
+                    expect(at.locator(f".tok-{kind}").first).to_have_text(words)
+                check(at.evaluate("e => e.textContent") == code + "\n", f"{lang}: the words changed")
+            check(row.locator("pre").last.locator("[class^=tok-]").count() == 0, "code of no language is coloured")
+            steps = app.page.evaluate("steps")
+            check(steps[0][0] == 0, f"the chat waited for the colours: {steps[:4]}")
+            check(len({h for _, h in steps}) == 1, f"the colours moved the chat: {[s for i, s in enumerate(steps) if not i or s != steps[i - 1]]}")
+            # each kind is told from the others, and all can be read
+            colors = {k: row.locator(f".tok-{k}").first.evaluate("e => getComputedStyle(e).color") for k in ["note", "key", "str", "num", "fn", "add", "del", "hunk", "meta"]}
+            check(len({colors[k] for k in ["note", "key", "str", "num", "fn"]}) == 5 and colors["add"] != colors["del"], f"{where}: {colors}")
+            fills = [row.locator(f".tok-{k}").first.evaluate("e => getComputedStyle(e).backgroundColor") for k in ["add", "del"]]
+            check(len(set(fills)) == 2 and "rgba(0, 0, 0, 0)" not in fills, f"{where}: the lines are not tinted: {fills}")
+            low = [t for t in app.measure()["text"] if t[0] < 4.5]
+            check(not low, f"{where}: too little contrast: {low}")
+            code = [t[0] for t in app.measure()["text"] if t[3] and any(t[3].strip() in w for c, w in [(0, "// tally counts func return tally name + cocoa - coffee")])]
+            check(min(code or [21]) >= 7, f"{where}: the code's least contrast is {min(code)}")
+            seen.setdefault(scheme, colors)
+            check(app.page.evaluate(FITS), "the page is wider than the screen")
+            row.locator("pre").first.scroll_into_view_if_needed()
+            shoot(app, f"code-{where}")
+            # what is copied, or selected, is the words alone
+            button = row.get_by_role("button", name="Copy code").first
+            button.tap() if screen else (row.locator("pre").first.hover(), button.click())
+            expect(button).to_have_text("Copied")
+            check(app.page.evaluate("navigator.clipboard.readText()") == PATCH, "Copy took something else")
+            app.done()
+    check(seen["dark"] != seen["light"], "both themes have the same colours")
+
+    # in a reply that is being written the colours do not come and go
+    api("POST", "/api/bots/chief/messages", {"text": "Write some code"})
+    app = App(browser, f"{ROOT}/chief")
+    turn = control("start", thread=chief)
+    live = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+    expect(live).to_contain_text("Thinking…")
+    control("write", turn=turn, text="The code:\n\n```go\nfunc one() {}\n```")
+    expect(live.locator(".tok-key")).to_have_count(1)
+    live.evaluate("""a => { window.bare = 0; const look = () => { if (a.querySelector('pre') && !a.querySelector('.tok-key')) bare++; requestAnimationFrame(look); }; look(); }""")
+    for n in range(2, 6):
+        control("rewrite", turn=turn, text="The code:\n\n```go\n" + "func one() {}\n" * n + "```")
+        expect(live.locator(".tok-key")).to_have_count(n)
+    check(app.page.evaluate("bare") == 0, "the colours went away while the code grew")
+    app.done()
 
 
 def run(parts):

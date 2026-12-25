@@ -59,9 +59,16 @@ export class Scroller {
       this.remember(); // what they read is gone: hold on to what is there now
       return;
     }
-    const off = this.topOf(el) - (inner ?? this.place).top;
+    const want = (inner ?? this.place).top;
+    const off = this.topOf(el) - want;
     if (Math.abs(off) >= 1) this.moveTo(this.box.scrollTop + off);
     this.remember();
+    // a scroll is in whole pixels and rows are not: what is left over is made up for later, or many rows that come one by one above would add up to a move
+    const left = this.topOf(el) - want;
+    if (Math.abs(left) < 1) {
+      if (this.place) this.place.top -= left;
+      if (this.inner) this.inner.top -= left;
+    }
     if (!this.kept) return;
     this.kept = false;
     if (this.box.scrollHeight - this.box.clientHeight - this.box.scrollTop <= 2) this.setEnd(true);
@@ -175,9 +182,10 @@ export class Scroller {
     // any move up lets go of the end, however small: it means they are reading
     if (top < this.lastTop - 1 && left > 2) this.setEnd(false);
     else if (left <= 2 || (left < END_PX && top > this.lastTop)) this.setEnd(true);
+    const moved = top !== this.lastTop;
     this.lastTop = top;
     this.lastHeight = this.box.scrollHeight;
-    this.remember();
+    if (moved) this.remember(); // else it tells of settle's own scroll, which has noted the place
     this.opts.moved?.(byReader);
   };
 

@@ -1,0 +1,8 @@
+{
+  "id": "bot-chat-pictures-copy-colours",
+  "released": "2026-12-25",
+  "title": "Bot chats: pictures open in place, Copy for everything, coloured code",
+  "summary": "In a bot's chat on /bots, a tap on a picture now opens it over the chat instead of in a new tab. Zoom with a click, the wheel, two taps or two fingers, and close it with Escape, Back or a tap beside it. A picture that does not load says so and has Retry. Every message and every table has a Copy button, which turns into a tick. Code and diffs are coloured, in the light and dark themes. New parts of a reply fade in softly while the bot writes, unless your device asks for less motion.",
+  "media": "bot-chat-pictures-copy-colours.png",
+  "mediaAlt": "A bot's chat on a phone in the dark theme, on a local instance with throwaway data: a small table of drinks with Copy above it, a diff with the removed line in red and the added one in green, a few lines of coloured code, and under the reply its time and a Copy button."
+}

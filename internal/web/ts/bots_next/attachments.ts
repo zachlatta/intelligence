@@ -1,10 +1,11 @@
 // Files in messages: an [attachment:<id>] reference arrives as a .bot-attachment the server made
-// (bots_stream.go botMessageHTML). An image shows its preview, opening the whole image; any other
+// (bots_stream.go botMessageHTML). An image shows in its place, and opens over the chat (pictures.ts); any other
 // file is a button that downloads it, reading its bytes only then. And the files picked to send.
 
 import { querySQLRows, uploadAttachment } from "../api/client";
 import { attachmentDataQuery } from "../bots/logic";
 import type { SendFile } from "./outbox";
+import { failed, loading, show, type Picture } from "./pictures";
 
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_FILES = 8;
@@ -28,24 +29,50 @@ async function readFiles(ids: string[]): Promise<Map<string, Blob>> {
   return out;
 }
 
-function showImage(chip: HTMLElement, name: string, url: string): void {
-  const a = document.createElement("a");
-  a.href = url;
-  a.target = "_blank";
-  a.rel = "noopener";
-  a.title = `Open ${name}`;
+/** showImage shows the image id in chip, from url, its bytes. One not known before keeps its place until it is drawn: a chat at its end that grew shorter for a moment would let go of the end. */
+function showImage(chip: HTMLElement, id: string, name: string, url: string, say: Say, known: boolean): void {
   const img = document.createElement("img");
   img.src = url;
-  img.alt = name;
-  a.append(img);
-  const caption = document.createElement("span");
-  caption.textContent = name;
-  chip.replaceChildren(a, caption);
+  show(chip, img, imageOf(chip, id, name, say, url), known, true);
+}
+
+/** imageOf is what the place of image id needs when it does not load; url is of the bytes that came, if any did. */
+function imageOf(chip: HTMLElement, id: string, name: string, say: Say, url?: string): Picture {
+  return {
+    name,
+    raw: url ?? (() => void download(id, name, say)),
+    retry: () => {
+      previews.delete(id);
+      void loadImages([[id, chip, name]], say);
+    },
+  };
+}
+
+type Waiting = [id: string, chip: HTMLElement, name: string];
+
+async function loadImages(waiting: Waiting[], say: Say): Promise<void> {
+  for (const [, chip, name] of waiting) loading(chip, name);
+  let blobs = new Map<string, Blob>();
+  try {
+    blobs = await readFiles(waiting.map(([id]) => id));
+  } catch {
+    // each says so in its place
+  }
+  for (const [id, chip, name] of waiting) {
+    const blob = blobs.get(id);
+    const url = previews.get(id) ?? (blob && URL.createObjectURL(blob));
+    if (!url) {
+      failed(chip, imageOf(chip, id, name, say));
+      continue;
+    }
+    previews.set(id, url);
+    showImage(chip, id, name, url, say, false);
+  }
 }
 
 /** showFiles makes the attachments within nodes usable. */
-export async function showFiles(nodes: Iterable<Node>, say: Say): Promise<void> {
-  const waiting: [string, HTMLElement, string][] = [];
+export function showFiles(nodes: Iterable<Node>, say: Say): void {
+  const waiting: Waiting[] = [];
   for (const node of nodes) {
     if (!(node instanceof HTMLElement)) continue;
     const chips = [...node.querySelectorAll<HTMLElement>("[data-attachment-id]")];
@@ -55,7 +82,7 @@ export async function showFiles(nodes: Iterable<Node>, say: Say): Promise<void> 
       const name = chip.dataset.name || "file";
       if (IMAGE_TYPES.includes(chip.dataset.mediaType ?? "")) {
         const known = previews.get(id);
-        if (known) showImage(chip, name, known);
+        if (known) showImage(chip, id, name, known, say, true);
         else waiting.push([id, chip, name]);
         continue;
       }
@@ -67,19 +94,7 @@ export async function showFiles(nodes: Iterable<Node>, say: Say): Promise<void> 
       chip.replaceChildren(b);
     }
   }
-  if (!waiting.length) return;
-  try {
-    const blobs = await readFiles(waiting.map(([id]) => id));
-    for (const [id, chip, name] of waiting) {
-      const blob = blobs.get(id);
-      if (!blob) continue;
-      const url = previews.get(id) ?? URL.createObjectURL(blob);
-      previews.set(id, url);
-      showImage(chip, name, url);
-    }
-  } catch {
-    // the names stay
-  }
+  if (waiting.length) void loadImages(waiting, say);
 }
 
 async function download(id: string, name: string, say: Say): Promise<void> {

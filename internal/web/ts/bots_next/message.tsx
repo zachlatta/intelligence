@@ -6,35 +6,47 @@ import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, Bo
 import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
+import { copyButton, copyText, messageText, SAID_MS, tableText } from "./copy";
 import { hitInDetails, splitDetails } from "./details";
+import { colour, colourSoon } from "./highlight";
 import { patchHTML } from "./html";
 import { cardURL, holdsRequest, needKey, requestAlone } from "./needs";
 import { PostRequest } from "./needsyou";
 import { isOutlinerCard, OutlinerCard } from "./outliner_card";
+import { sharedPictures } from "./pictures";
 import { parseRoute } from "./router";
 import { EditWaiting, WaitingControls } from "./waiting";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 import { Work } from "./work";
 
-/** Html shows HTML the server rendered, changing only the blocks that changed. */
-export function Html({ html, className }: { html: string; className?: string }): ReactNode {
+/** Html shows HTML the server rendered, changing only the blocks that changed. A block that is new at its end fades in, and so do the first ones when it arrives: it came while the reader looked on. */
+export function Html({ html, className, arrives = false }: { html: string; className?: string; arrives?: boolean }): ReactNode {
   const ref = useRef<HTMLDivElement>(null);
+  const drawn = useRef(false);
   const engine = useEngine();
   useLayoutEffect(() => {
     if (!ref.current) return;
-    const added = patchHTML(ref.current, html);
-    for (const n of added) if (n instanceof HTMLElement) addCopyButtons(n);
-    void showFiles(added, (text, warn) => engine.say(text, warn));
-  }, [html, engine]);
+    const first = !drawn.current;
+    drawn.current = true;
+    const added = patchHTML(ref.current, html, { dress, soft: arrives ? "all" : "new" });
+    for (const n of added) {
+      if (!(n instanceof HTMLElement)) continue;
+      for (const pre of n.matches("pre") ? [n] : n.querySelectorAll("pre")) {
+        if (first) colourSoon(pre);
+        else colour(pre); // at once: code that is being written keeps its colours as it grows
+      }
+    }
+    showFiles(added, (text, warn) => engine.say(text, warn));
+  }, [html, engine, arrives]);
   return <div ref={ref} className={cx("prose", className)} />;
 }
 
 /** ReplyText is a bot's reply: what it says at once, then one quiet line that opens its details in place. */
-function ReplyText({ html, find, foundAt }: { html: string; find: string; foundAt: number }): ReactNode {
+function ReplyText({ html, arrives, find, foundAt }: { html: string; arrives: boolean; find: string; foundAt: number }): ReactNode {
   const { view, details } = splitDetails(html);
   return (
     <>
-      <Html html={view} className="text-base" />
+      <Html html={view} arrives={arrives} className="text-base" />
       {details && <ReplyDetails html={details} found={find !== "" && hitInDetails(view, find)} foundAt={foundAt} />}
     </>
   );
@@ -56,30 +68,23 @@ function ReplyDetails({ html, found, foundAt }: { html: string; found: boolean; 
   );
 }
 
-function addCopyButtons(root: HTMLElement): void {
-  const blocks = [...root.querySelectorAll<HTMLElement>("pre")];
-  if (root.matches("pre")) blocks.push(root);
-  for (const pre of blocks) {
+/** dress makes a block of a message ready to use: its tables and code can be copied, and its pictures open here. */
+function dress(n: ChildNode): ChildNode {
+  if (!(n instanceof HTMLElement)) return n;
+  const within = document.createElement("div");
+  within.append(n);
+  for (const pre of within.querySelectorAll("pre")) {
     const code = pre.textContent ?? "";
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "code-copy";
-    b.textContent = "Copy";
-    b.setAttribute("aria-label", "Copy code");
-    b.addEventListener("click", () => {
-      navigator.clipboard.writeText(code).then(
-        () => (b.textContent = "Copied"),
-        () => (b.textContent = "Copy failed"),
-      ).finally(() => {
-        b.classList.add("done");
-        setTimeout(() => {
-          b.textContent = "Copy";
-          b.classList.remove("done");
-        }, 1500);
-      });
-    });
-    pre.prepend(b); // on touch it is a row of its own, above the code
+    pre.prepend(copyButton("Copy code", () => code)); // on touch it is a row of its own, above the code
   }
+  for (const table of within.querySelectorAll("table")) {
+    const box = document.createElement("div"); // which stays put as the table scrolls in it
+    box.className = "table-box";
+    table.replaceWith(box);
+    box.append(copyButton("Copy table", () => tableText(table)), table);
+  }
+  sharedPictures(within);
+  return within.firstChild ?? n;
 }
 
 /**
@@ -122,15 +127,34 @@ export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStr
   return <div ref={ref} inert={saved} data-saved-card={saved || undefined} className={cx(saved && "opacity-60")} />;
 }, (a, b) => a.card === b.card && a.saved === b.saved);
 
+/** CopyMessage copies the whole message as it was written, also what is folded in it, and turns into a tick. */
+function CopyMessage({ m }: { m: BotStreamMessage }): ReactNode {
+  const [said, setSaid] = useState<"" | "copied" | "failed">("");
+  useEffect(() => {
+    if (!said) return;
+    const t = setTimeout(() => setSaid(""), SAID_MS);
+    return () => clearTimeout(t);
+  }, [said]);
+  const label = { "": "Copy message", copied: "Copied", failed: "Copy failed" }[said];
+  return (
+    <button type="button" aria-label={label} title={label} data-copied={said === "copied" || undefined}
+      onClick={() => void copyText(messageText(m)).then((ok) => setSaid(ok ? "copied" : "failed"))}
+      className={cx("copy-message inline-flex rounded", said === "copied" ? "text-green" : said === "failed" ? "text-red" : "text-muted hover:text-fg")}>
+      <Icon name={said === "copied" ? "check" : said === "failed" ? "close" : "copy"} size={15} />
+    </button>
+  );
+}
+
 function Meta({ m, agentUrl, next }: { m: BotStreamMessage; agentUrl: string; next?: boolean }): ReactNode {
   const who = m.role === "bot" && m.originClass === "routine" ? "Routine" : "";
   return (
-    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && !next && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100",
+    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted pointer-coarse:min-h-7", !who && !next && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100",
       m.fromOwner && "justify-end")}>
       {who && <span className="font-medium">{who}</span>}
       {next && <span className="font-medium text-fg-2" data-next>Next, after this reply</span>}
       <Time at={m.createdAt} />
       {agentUrl && <a data-transcript className="text-muted hover:text-fg hover:underline" href={agentUrl} target="_blank" rel="noopener">Transcript</a>}
+      {m.html && <CopyMessage m={m} />}
     </div>
   );
 }
@@ -199,13 +223,14 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
 function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; earlier: boolean; did?: BotStreamTurn; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
   const { message, turn, steps, did, to, chat, post } = props;
   const html = to ? "" : props.html;
+  const arrives = useRef(turn !== null && !html); // its first words come while the reader looks on
   const ended = message?.createdAt ?? did?.finishedAt;
   const worked = ended && did?.startedAt ? Date.parse(ended) - Date.parse(did.startedAt) : 0;
   return (
     <>
       {(turn || steps.length > 0 || did?.work) && <Work chat={chat} live={turn !== null} turn={turn ?? did} steps={steps} earlier={props.earlier} now={turn ? doingNow(turn, props.doing) : ""} to={to} ms={worked} />}
       {post && <PostReason post={post} chat={chat} />}
-      {html && <ReplyText html={html} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
+      {html && <ReplyText html={html} arrives={arrives.current} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
       {message?.cards?.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />))}
       {message?.backupModel && (

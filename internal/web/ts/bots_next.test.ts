@@ -9,6 +9,8 @@ import { applyEvent, chatItems, emptyThread, hasNewer, hasOlder, isOpen, lastMes
 import { hitSpeaker, messageSearchQuery, parseSearchRow, searchTerms, snippetSegments } from "./bots_next/search.ts";
 import { answerTo, Engine, type GoalRef } from "./bots_next/engine.ts";
 import { hitInDetails, splitDetails } from "./bots_next/details.ts";
+import { messageText, tableText } from "./bots_next/copy.ts";
+import { colour, tokens } from "./bots_next/highlight.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { Outbox, withFiles, type OutboxDeps } from "./bots_next/outbox.ts";
@@ -640,6 +642,41 @@ test("the workspace's words for a file's origin, a firing and a cadence", () => 
   expect([g.pages, g.soul, g.memory].map((x) => x.map((f) => f.path))).toEqual([["pages/plan.md"], ["SOUL.md"], ["MEMORY.md", "memory/1.md", "notes.txt", "pages/a/b.md"]]);
 });
 
+describe("the colours of code", () => {
+  const kinds = (code: string, name: string): string[] => tokens(code, name).filter(([k]) => k).map(([k, w]) => `${k}:${w.trim()}`);
+
+  test("each language's words", () => {
+    expect(kinds("const a = `x ${1}`; // no", "ts")).toEqual(["key:const", "str:`x ${1}`", "note:// no"]);
+    expect(kinds("func f() error { return nil }", "go")).toEqual(["key:func", "fn:f", "key:error", "key:return", "key:nil"]);
+    expect(kinds("fn f<'a>(x: &'a str) -> char { 'b' }", "rust")).toEqual(["key:fn", "key:str", "str:'b'"]);
+    expect(kinds(`def f():\n  """it's"""\n  return 1 # it's`, "py")).toEqual(["key:def", "fn:f", `str:"""it's"""`, "key:return", "num:1", "note:# it's"]);
+    expect(kinds('for f in *.txt; do cp "$f" $HOME --force; done # all', "bash")).toEqual(["key:for", "key:in", "key:do", 'str:"$f"', "num:$HOME", "fn:--force", "key:done", "note:# all"]);
+    expect(kinds("select 'it''s' FROM t -- x", "sql")).toEqual(["key:select", "str:'it''s'", "key:FROM", "note:-- x"]);
+    expect(kinds('{"a": [1, null]}', "json")).toEqual(['fn:"a"', "num:1", "key:null"]);
+    expect(kinds(`<a href="/x">it's</a><!-- y -->`, "html")).toEqual(["key:<a", "fn:href", 'str:="/x"', "key:>", "key:</a", "key:>", "note:<!-- y -->"]);
+    expect(kinds("a:hover { color: #fff; width: 10px }", "css")).toEqual(["fn:color", "num:#fff", "fn:width", "num:10px"]);
+    expect(kinds("# top\na-b: true\n- c: 'd'", "yaml")).toEqual(["note:# top", "fn:a-b", "key:true", "fn:- c", "str:'d'"]);
+    expect(kinds("# Title\n- a `b`", "markdown")).toEqual(["key:# Title", "num:-", "str:`b`"]);
+    for (const name of ["", "text", "constructor", "__proto__"]) expect(kinds("return 1", name)).toEqual([]);
+  });
+
+  test("a diff's lines, also a removed one that looks like a file's name", () => {
+    const code = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n keep\n--- old\n+++ new\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-1";
+    expect(tokens(code, "diff").map(([k]) => k)).toEqual(["meta", "meta", "meta", "hunk", "", "del", "add", "meta", "meta", "hunk", "del"]);
+    expect(kinds(code, "")).toHaveLength(10);
+    expect(tokens("+ a\n- b", "patch").map(([k]) => k)).toEqual(["add", "del"]);
+  });
+
+  test("the words stay as they were, in any language, and a hard case takes no time", () => {
+    const code = "it's \"open\n\t\\`x\n/* never closed <a b='c\n# d\n'''\n$" + "((((".repeat(5000) + '"\\'.repeat(5000) + " ".repeat(5000);
+    for (const name of ["go", "ts", "rust", "c", "python", "ruby", "sh", "sql", "json", "html", "css", "yaml", "md", "diff", "nonsense"]) {
+      const at = performance.now();
+      expect(tokens(code, name).map(([, w]) => w).join("")).toBe(code);
+      expect([name, performance.now() - at < 500]).toEqual([name, true]);
+    }
+  });
+});
+
 describe("in a page", () => {
   let dom: DomEnv;
   beforeEach(() => {
@@ -656,6 +693,62 @@ describe("in a page", () => {
     expect(el.children[1]).not.toBe(two as Element);
     patchHTML(el, "<p>One</p>");
     expect(el.innerHTML).toBe("<p>One</p>");
+  });
+
+  test("patchHTML fades in only blocks that are new at the end", () => {
+    const el = document.createElement("div");
+    const marked = (): string[] => [...el.querySelectorAll(".arriving")].map((e) => e.textContent ?? "");
+    patchHTML(el, "<p>One</p>", { soft: "new" });
+    expect(marked()).toEqual([]); // what was there from the start
+    patchHTML(el, "<p>One</p><p>Tw</p>", { soft: "new" });
+    expect(marked()).toEqual(["Tw"]);
+    patchHTML(el, "<p>One</p><p>Two</p>", { soft: "new" }); // drawn again as it grows: it goes on with the same fade
+    expect(marked()).toEqual(["Two"]);
+    patchHTML(el, "<p>One!</p><p>Two</p>", { soft: "new" });
+    expect(marked()).toEqual(["Two"]);
+    const live = document.createElement("div");
+    patchHTML(live, "<p>One</p>", { soft: "all" });
+    expect(live.querySelectorAll(".arriving")).toHaveLength(1);
+    const plain = document.createElement("div");
+    patchHTML(plain, "<p>One</p>");
+    patchHTML(plain, "<p>One</p><p>Two</p>");
+    expect(plain.querySelectorAll(".arriving")).toHaveLength(0);
+  });
+
+  test("a block that is dressed is kept as it is, and replaced as one", () => {
+    const el = document.createElement("div");
+    const dress = (n: ChildNode): ChildNode => {
+      const box = document.createElement("div");
+      box.append(n);
+      return box;
+    };
+    patchHTML(el, "<p>One</p><p>Two</p>", { dress });
+    const one = el.children[0];
+    patchHTML(el, "<p>One</p><p>Two!</p>", { dress });
+    expect(el.children[0]).toBe(one as Element);
+    expect(el.innerHTML).toBe("<div><p>One</p></div><div><p>Two!</p></div>");
+  });
+
+  test("a message is copied as it was written, a table with tabs", () => {
+    const id = "11111111-2222-4333-8444-555555555555";
+    const html = `<p>See <span class="bot-attachment" data-attachment-id="${id}" data-name="plan.png">plan.png</span></p>`;
+    expect(messageText({ body: `See **this** [attachment:${id}]\n`, html })).toBe("See **this** plan.png");
+    expect(messageText({ body: `[attachment:${id.replace("1", "9")}]`, html })).toBe("(a file that is not available)");
+    expect(messageText({ body: "", html })).toBe("See plan.png");
+    const el = document.createElement("div");
+    el.innerHTML = "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td><code>x</code> y</td><td>1\n 2</td></tr></tbody></table>";
+    expect(tableText(el.querySelector("table") as unknown as HTMLTableElement)).toBe("A\tB\nx y\t1 2");
+  });
+
+  test("a code block gets its colours once, and keeps its words", () => {
+    const el = document.createElement("div");
+    el.innerHTML = '<pre><code class="language-go">return &lt;x&gt; // y\n</code></pre><pre><code>return 1</code></pre>';
+    const [go, plain] = [...el.children] as [Element, Element];
+    colour(go);
+    colour(go);
+    colour(plain);
+    expect(go.innerHTML).toBe('<code class="language-go"><span class="tok-key">return</span> &lt;x&gt; <span class="tok-note">// y</span>\n</code>');
+    expect(plain.innerHTML).toBe("<code>return 1</code>");
   });
 
   test("the router goes, comes back, and leaves an address opened directly", () => {
@@ -683,7 +776,7 @@ describe("in a page", () => {
     const clamp = (v: number): number => Math.min(Math.max(0, v), Math.max(0, total() - view.height));
     Object.defineProperties(box, {
       clientHeight: { get: () => view.height }, scrollHeight: { get: total },
-      scrollTop: { get: () => (top = clamp(top)), set: (v: number) => (top = clamp(v)) },
+      scrollTop: { configurable: true, get: () => (top = clamp(top)), set: (v: number) => (top = clamp(v)) },
     });
     box.getBoundingClientRect = () => ({ top: 0, height: 100 }) as DOMRect;
     heights.forEach((_, i) => {
@@ -722,6 +815,23 @@ describe("in a page", () => {
     expect(c.box.scrollTop).toBe(640);
     c.s.restore({ end: false, key: "gone", top: 0 });
     expect(c.s.atEnd).toBe(true);
+  });
+
+  test("rows of broken heights that come above one by one do not add up to a move", () => {
+    const c = chat([200, 200, 200, 200]);
+    // a browser scrolls by whole pixels
+    let top = 0;
+    Object.defineProperty(c.box, "scrollTop", { get: () => top, set: (v: number) => (top = Math.max(0, Math.round(v))) });
+    c.scroll(600);
+    c.scroll(450);
+    const at = (): number => (c.box.querySelector('[data-key="k3"]') as HTMLElement).getBoundingClientRect().top;
+    const was = at();
+    for (let n = 0; n < 40; n++) {
+      c.heights[0] = (c.heights[0] ?? 0) + 30.4;
+      c.s.settle();
+      c.box.dispatchEvent(new Event("scroll")); // the browser tells of it later
+      expect(Math.abs(at() - was) <= 1).toBe(true);
+    }
   });
 
   test("opened at a message, it stays there while things load, until the reader moves", () => {

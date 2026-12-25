@@ -106,7 +106,7 @@ describe("a decision about a request", () => {
     show([need()], post());
     expect(texts("[data-post-request]")).toEqual(["Approve", "Not now", "Reply"]);
     expect(container.querySelector("[data-post-request] [data-ask]")?.textContent).toContain("Print the garden signs");
-    expect([...container.querySelectorAll("article button")].map((b) => b.textContent)).not.toContain("Dismiss");
+    expect([...container.querySelectorAll("article button:not(.copy-message)")].map((b) => b.textContent)).not.toContain("Dismiss");
     container.querySelector<HTMLButtonElement>("[data-post-request] [data-approve]")!.click();
     await settle();
     const { url, method, body } = asked.find((a) => a.url.includes("workflow-proposals"))!;
@@ -158,7 +158,7 @@ describe("a decision about a request", () => {
     for (const [outcome, label] of [["approved", "Approved"], ["not_now", "Not now"], ["answered", "Answered"], ["withdrawn", "Withdrawn"], ["expired", "Expired"], ["stale", "Out of date"], ["canceled", "Canceled"]]) {
       show([], post({ status: "withdrawn", request: { kind: "proposal", id: ID, outcome: outcome! } }));
       expect(container.querySelector("article [data-closed]")?.textContent).toBe(label!);
-      expect(container.querySelectorAll("article button, article [data-review]").length).toBe(0);
+      expect(container.querySelectorAll("article button:not(.copy-message), article [data-review]").length).toBe(0);
     }
     show([], post({ status: "withdrawn", request: null }));
     expect(container.querySelector("article [data-closed]")?.textContent).toBe("No longer needed");
@@ -171,7 +171,7 @@ describe("a decision about a request", () => {
 
   test("a decision about no request is as it was", () => {
     show([need({ kind: "decision", id: "p1", action: "answer_post", postId: "", postBotName: "", postText: "", postRequestId: "" })], post({ request: undefined }));
-    expect([...container.querySelectorAll("article button")].map((b) => b.textContent)).toEqual(["Answer", "Dismiss"]);
+    expect([...container.querySelectorAll("article button:not(.copy-message)")].map((b) => b.textContent)).toEqual(["Answer", "Dismiss"]);
     expect(texts("[data-need]")).toEqual(["Answer", "Dismiss"]);
   });
 });

@@ -719,9 +719,9 @@ describe("in a page", () => {
     save(thread([3, 4], { messages: [msg(3, { post: post("place") }), msg(4, { post: post("van", { reason: "urgent" }) })] }));
     begin();
     const el = draw();
-    const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button")].map((b) => [b.textContent ?? "", b.disabled]);
+    const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")].map((b) => [b.textContent ?? "", b.disabled]);
     expect(buttons()).toEqual([["Answer", true], ["Dismiss", true], ["Reply", true]]);
-    for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button")) flushSync(() => b.click());
+    for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")) flushSync(() => b.click());
     await settle();
     expect([posts.filter((p) => p.url.includes("/posts/")), engine.store.get().answering]).toEqual([[], {}]);
     flushSync(() => {
@@ -745,10 +745,10 @@ describe("in a page", () => {
     begin();
     engine.store.set({ needs: { items: [row(1, "decide"), row(2, "preview")], total: 2, recent: 2 } });
     const el = draw();
-    const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button")].map((b) => [b.textContent ?? "", b.disabled]);
+    const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")].map((b) => [b.textContent ?? "", b.disabled]);
     const shownButtons = (disabled: boolean): [string, boolean][] => ["Approve", "Not now", "Reply", "Read", "Reply", "Reply"].map((label) => [label, disabled]);
     expect(buttons()).toEqual(shownButtons(true));
-    for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button")) flushSync(() => b.click());
+    for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")) flushSync(() => b.click());
     await settle();
     expect([posts.filter((p) => p.url.includes("workflow-proposals")), engine.store.get().answering, el.querySelector("[data-whole]")]).toEqual([[], {}, null]);
     flushSync(() => {

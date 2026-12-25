@@ -87,6 +87,7 @@ func TestBotsContrast(t *testing.T) {
 			{"secondary text", []string{"fg-2", "muted"}, surfaces, 7},
 			{"the faintest text", []string{"faint"}, surfaces, 4.5},
 			{"coloured text", []string{"link", "green", "orange", "red"}, surfaces, 4.5},
+			{"the colours of code", []string{"code-note", "code-key", "code-str", "code-num", "code-fn"}, surfaces, 7},
 			{"text on its tint", []string{"green"}, []string{"green-bg"}, 4.5},
 			{"text on its tint", []string{"orange", "fg", "muted"}, []string{"orange-bg"}, 4.5},
 			{"text on its tint", []string{"red", "fg-2", "muted"}, []string{"red-bg"}, 4.5},
