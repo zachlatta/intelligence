@@ -505,6 +505,15 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 			if err != nil {
 				return nil, err
 			}
+			// Not waited for: what works on the turn (its reply, a notice) has it, and needs the bot next. It is
+			// told soon, in another pass, and until then has heard nothing.
+			var free bool
+			if err := tx.QueryRow(ctx, `SELECT true FROM bot_turns WHERE id = $1 FOR UPDATE SKIP LOCKED`, r.ID).Scan(&free); errors.Is(err, pgx.ErrNoRows) {
+				e.wakeIn(time.Second)
+				return nil, nil
+			} else if err != nil {
+				return nil, err
+			}
 			t, err := lockTurn(ctx, tx, r.Account, r.ID)
 			if err != nil || t.Status != TurnRunning || t.Replied || t.Held || t.Outcome != "" {
 				return nil, err

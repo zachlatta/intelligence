@@ -1029,9 +1029,14 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 // behind it and no file attached. It queues the send_message (steer) to the turn's host and
 // returns the turn and that command; "" when m is not steered. The engine follows the command
 // (Engine.steered): undelivered, m is queued for a turn after all. ahead: m goes before what is queued (SendWaitingNow).
+// Then no reply under way that takes it, or one whose turn is locked, is errNoReplyTakes.
 func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, ahead bool, now time.Time) (turn, command string, err error) {
 	if len(ids) > 0 || m.reports || m.aside {
 		return "", "", nil
+	}
+	lock := ` FOR UPDATE OF t`
+	if ahead { // the bot is locked, and what has the turn may need it next: a message that waits can go on waiting
+		lock += ` SKIP LOCKED`
 	}
 	var host, agent string
 	var seen *int64
@@ -1040,8 +1045,11 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
 		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
 		  AND ($2 OR NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued'))
-		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread, ahead).Scan(&turn, &host, &agent, &seen, &noting)
+		ORDER BY t.created_at DESC LIMIT 1`+lock, thread, ahead).Scan(&turn, &host, &agent, &seen, &noting)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if ahead {
+			return "", "", errNoReplyTakes
+		}
 		return "", "", nil
 	}
 	if err != nil {
