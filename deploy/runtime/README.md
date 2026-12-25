@@ -25,7 +25,10 @@ to T2.4). V1 hosts and devboxes are unchanged.
   `scripts/with-test-postgres` runs a private one on the container's loopback, since a run
   container has no Docker; no cluster is made, no service runs, and the server's binaries stay off
   `PATH` in `/usr/lib/postgresql/18/bin`), poppler (`pdftoppm`), a JDK (`java`, `javac`),
-  `rsync`, `zsh`, `shellcheck`, Go, Node, Bun, uv, `claude` (native), `codex` and `paseo` (npm).
+  `rsync`, `zsh`, `shellcheck`, a full browser for repositories' own browser tests (Google
+  Chrome's `.deb`, as `google-chrome` and `chromium`, with its libraries and fonts, since Ubuntu's
+  `chromium-browser` only installs a snap; in a run container, start it with `--no-sandbox
+  --disable-dev-shm-usage`), Go, Node, Bun, uv, `claude` (native), `codex` and `paseo` (npm).
   `agy` has no public pinned download, so the build copies the build host's
   (`RUNTIME_AGY`, else `agy` on `PATH`) and records its sha256 in the manifest and in
   `/usr/share/intelligence-runtime/inputs.sha256`.
@@ -84,7 +87,7 @@ other pins in `RUNTIME_VERSIONS`). In order, it:
 1. assembles a small build context (the Dockerfile, the pins, `rootfs/`, agy, the CA) in
    `.factory-scratch/runtime/context` and builds the image `intelligence-runtime:<version>`;
 2. runs the secret scan on the exported image;
-3. checks `claude`, `codex` and `paseo` report the pinned versions (with no network);
+3. checks `claude`, `codex`, `paseo` and `chromium` report the pinned versions (with no network);
 4. **captures the provider model catalog**: it runs the image, with no network and no login,
    starts its own Paseo daemon and waits for every provider to finish loading
    (`intelligence runtime-image catalog`), and records each provider as hosts report them in

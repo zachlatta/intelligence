@@ -903,11 +903,27 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 	df := readFile(t, "image/Dockerfile")
 	for _, want := range []string{`'run-devbox\x2dsecrets.mount'`, "personal-data-warehouse-agent-sessions-upload.service personal-data-warehouse-agent-sessions-upload.path",
 		"ufw-after.rules >> /etc/ufw/after.rules", "ufw-after6.rules >> /etc/ufw/after6.rules",
-		// what the test suites of repositories on boxes need: a JDK, and the host from a container
-		"openjdk-21-jdk-headless", "ufw allow in on docker0 "} {
+		// what the test suites of repositories on boxes need: a JDK, the host from a container, and a
+		// full browser (Chrome, also as chromium), checked against its pin, its own update source off
+		"openjdk-21-jdk-headless", "ufw allow in on docker0 ",
+		"google-chrome-stable_${CHROME_VERSION}_amd64.deb", `echo "$CHROME_SHA256  /tmp/chrome.deb" | sha256sum -c -`,
+		`repo_add_once="false"`, "ln -s google-chrome-stable /usr/bin/chromium"} {
 		if !strings.Contains(df, want) {
 			t.Errorf("Dockerfile lacks %q", want)
 		}
+	}
+	// the build hands the Dockerfile every pin it declares, or the download has no version
+	build := readFile(t, "image/build")
+	for _, m := range regexp.MustCompile(`(?m)^ARG ([A-Z_]+_(?:VERSION|SHA256))$`).FindAllStringSubmatch(df, -1) {
+		if !regexp.MustCompile(`\b` + m[1] + `\b`).MatchString(build) {
+			t.Errorf("image/build does not pass %s", m[1])
+		}
+	}
+	if !strings.Contains(readFile(t, "rebuild"), "smoke chromium --version") {
+		t.Error("rebuild does not smoke-test chromium")
+	}
+	if !strings.Contains(readFile(t, "README.md"), "`chromium`") {
+		t.Error("README.md does not name the browser")
 	}
 	for _, f := range []string{"image/rootfs/usr/share/devbox/ufw-after.rules", "image/rootfs/usr/share/devbox/ufw-after6.rules"} {
 		rules := readFile(t, f)
