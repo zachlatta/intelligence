@@ -34,12 +34,17 @@ func TestBotCommsCLIRefsAndPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := map[string]string{"HOME": t.TempDir(), "HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile}
+	var errBuf bytes.Buffer
 	run := func(args ...string) (int, string) {
-		var out, errBuf bytes.Buffer
+		var out bytes.Buffer
+		errBuf.Reset()
 		return BotCLI(context.Background(), args, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errBuf, srv.Client()), out.String()
 	}
 	if code, _ := run("comms", "post", "--turn", testTurn, "--topic", "x", "--text", "y", "--ref", "owner_message:12", "--ref", "page:@beta-bot/pages/a, b.md"); code != 0 {
 		t.Fatalf("exit %d", code)
+	}
+	if errBuf.String() != "Written by another bot\n" { // the answer's notice: whom the post did not wake
+		t.Errorf("stderr = %q, want the notice", errBuf.String())
 	}
 	want := []any{map[string]any{"kind": "owner_message", "id": "12"}, map[string]any{"kind": "page", "bot": "beta-bot", "path": "pages/a, b.md"}}
 	if !reflect.DeepEqual(sent["refs"], want) {

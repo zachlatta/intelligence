@@ -169,7 +169,7 @@ type CommsPost struct {
 }
 
 // CommsPosted is what a post did. Notice is what the topic was told of it, when there is something: a wake that
-// was refused, or that joined a message's turn.
+// was refused, or that joined a message's turn, or a name in code marks, which wakes nobody.
 type CommsPosted struct {
 	Topic     Topic        `json:"topic"`
 	Message   TopicMessage `json:"message"`
@@ -478,6 +478,19 @@ func parseMentions(text string) (wake, silent []string) {
 	return wake, silent
 }
 
+// codeMentions are the names text asks to answer (@name) only in code, where a mention is an example and
+// wakes no one.
+func codeMentions(text string) (names []string) {
+	wake, silent := parseMentions(text)
+	for _, m := range mentionRe.FindAllStringSubmatch(strings.Join(codeRe.FindAllString(text, -1), "\n"), -1) {
+		name := strings.TrimRight(strings.ToLower(m[2]), "-")
+		if m[1] == "" && !slices.Contains(wake, name) && !slices.Contains(silent, name) && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // checkRefs is refs with only what their kind takes, or why one is malformed. Whether it names
 // anything real is comms_message_refs' to say, each time it is read.
 func checkRefs(refs []Ref) ([]Ref, error) {
@@ -717,7 +730,11 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 	}
 	wakeNames, silentNames := parseMentions(text)
 	carrier := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(p.Owner)), "@")
-	known, err := commsBots(ctx, tx, account, append(append(slices.Clone(wakeNames), silentNames...), carrier))
+	var inCode []string // a bot's to be told of: nobody else posts for others to act on
+	if from.isBot() {
+		inCode = codeMentions(text)
+	}
+	known, err := commsBots(ctx, tx, account, slices.Concat(wakeNames, silentNames, inCode, []string{carrier}))
 	if err != nil {
 		return out, err
 	}
@@ -740,6 +757,13 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		return list
 	}
 	silent := pick(silentNames)
+	inCode = slices.DeleteFunc(inCode, func(n string) bool { // those that would have been woken, or asked
+		b, ok := known[n]
+		if n == SenderOwner || !ok && n == username {
+			return out.Escalated || p.Escalate
+		}
+		return !ok || b.status != StatusActive || b.id == from.bot.ID
+	})
 	out.Escalated = p.Escalate && from.isBot() // telling the owner silently asks nothing of them
 	wake := pick(wakeNames)
 	crowd := from.isBot() && len(wake) > maxWakesPerPost
@@ -819,8 +843,11 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			}
 		}
 	}
+	if t.status == TopicResolved {
+		inCode = nil
+	}
 	var note int64
-	if out.Notice = notes(refusalNote(out.Wakes, t, full, toPrimary), joinedNote(out.Wakes)); out.Notice != "" {
+	if out.Notice = notes(refusalNote(out.Wakes, t, full, toPrimary), joinedNote(out.Wakes), codeNote(inCode, out)); out.Notice != "" {
 		if note, err = insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem, turn: turnOf(from), body: out.Notice}, now); err != nil {
 			return out, err
 		}
@@ -1062,6 +1089,20 @@ func queueWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 // notes is those of list that say something, as one.
 func notes(list ...string) string {
 	return strings.Join(slices.DeleteFunc(list, func(s string) bool { return s == "" }), " ")
+}
+
+// codeNote is what the topic, and the bot that posted there, are told of the names it has only in code marks, ""
+// for none.
+func codeNote(names []string, out CommsPosted) string {
+	if len(names) == 0 {
+		return ""
+	}
+	list := "@" + strings.Join(names, ", @")
+	woke := "This woke nobody: "
+	if out.Escalated || slices.ContainsFunc(out.Wakes, func(w Wake) bool { return w.Status != WakeRefused }) {
+		woke = "This did not reach " + list + ": "
+	}
+	return woke + list + " stands only in code marks (backticks), where a name is an example. To ask for an answer, post again with the name outside them."
 }
 
 // refusalNote is what the topic is told of the wakes that were refused, "" when none was: a refused

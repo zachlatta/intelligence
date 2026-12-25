@@ -8787,6 +8787,9 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   A bot's `comms post` that mentions one aloud in a sentence which itself says that no answer is needed, or FYI, is posted and wakes as
   any other, and its answer has a `warning` that `@_slug` tells without waking (`comms_loud.go`). Quoted text, code, and a
   sentence that also asks something, sets a condition or tells another bot silently get none.
+- *A name in code marks wakes nobody.* In backticks or a code block, `@slug` and `@owner` are examples. When a bot's post
+  names an active bot or the owner there and nowhere else, its answer says at once `This woke nobody` (`notice`, and on
+  stderr of `comms post`; `This did not reach` when it woke others), and so does one line of Intelligence's in the topic.
 - *One request, one job* (`internal/bot/one_request.go`). A bot that asks another for the same thing in a message and in a
   topic, in one turn and at most 2 minutes apart, wakes it once: the second joins the turn that the first woke, with a link.
   A message joins the topic's turn, which reads both, and whose answer goes to the topic and back to the bot that asked; a

@@ -146,8 +146,16 @@ func botCommsCLI(c agentTokenClient, cmd string, args []string, inContainer bool
 			}
 			list = append(list, ref)
 		}
-		return post("/comms/post", map[string]any{"channel": strings.TrimPrefix(*channel, "#"), "topic": *topic, "text": body, "refs": list,
+		a := c.do(http.MethodPost, base+"/comms/post", "", map[string]any{"channel": strings.TrimPrefix(*channel, "#"), "topic": *topic, "text": body, "refs": list,
 			"escalate": *escalate, "owner": strings.TrimPrefix(*owner, "@")})
+		code := c.printJSON(a)
+		var posted struct {
+			Notice string `json:"notice"`
+		}
+		if code == 0 && json.Unmarshal(a.body, &posted) == nil && posted.Notice != "" {
+			fmt.Fprintln(c.stderr, posted.Notice) // whom it did not wake, where it is not missed
+		}
+		return code
 	case "react":
 		if len(pos) != 2 {
 			return usage(errors.New("comms react needs the message's id and an emoji"))
