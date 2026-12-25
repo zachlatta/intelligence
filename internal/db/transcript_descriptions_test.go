@@ -34,6 +34,7 @@ func TestTheSchemaSaysWhereATranscriptsCommandsAre(t *testing.T) {
 		{"transcripts", "agent_id", []string{"agents.id", "orchestrator_id"}},
 		{"transcripts", "epoch", []string{"replace"}},
 		{"transcripts", "synced_at", []string{"last"}},
+		{"transcripts", "whole_at", []string{"agents.updated_at", "NULL"}},
 		{"transcript_entries", "", []string{"item->'detail'->>'command'", "item->'detail'->>'output'", "text", "tool_call", "host", "agent_id", "seq_start"}},
 		{"transcript_entries", "item", []string{"item->'detail'->>'command'", "item->'detail'->>'output'", "exitCode", "filePath", "item->'error'"}},
 		{"transcript_entries", "text", []string{"empty for a tool call", "item"}},

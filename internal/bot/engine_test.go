@@ -102,6 +102,17 @@ func (f *engineFixture) agent(id, status string, seq int, text string) {
 		f.entry(id, seq, now, map[string]any{"type": "assistant_message", "text": text})
 	}
 	f.report(id, status, &now)
+	if status == "idle" || status == "error" {
+		f.synced(id)
+	}
+}
+
+// synced is host-1's word that all of agent id's transcript is here, as of its status now. A host with an older
+// client never gives it: report and entry alone are such a host.
+func (f *engineFixture) synced(id string) {
+	f.t.Helper()
+	f.exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at, whole_at) SELECT host, id, 'e1', now(), updated_at FROM agents WHERE host = 'host-1' AND id = $1
+		ON CONFLICT (host, agent_id) DO UPDATE SET whole_at = excluded.whole_at`, id)
 }
 
 // report has host-1 report agent id with status, as Paseo last changed it at updated (nil: it does not say).

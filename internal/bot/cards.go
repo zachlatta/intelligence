@@ -619,8 +619,8 @@ func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, ki
 	return err == nil, err
 }
 
-// captureTurnMCPAppsTx scans turn t's transcript_entries (tool_call items since t's
-// transcript_seq) for standard MCP App tool invocations and records them on msgID in
+// captureTurnMCPAppsTx scans turn t's transcript_entries (tool_call items of its own,
+// ownEntry) for standard MCP App tool invocations and records them on msgID in
 // bot_mcp_app_invocations (deduplicated, capped at MaxMCPAppsPerMessage, with presigned
 // embedURLs stripped). Returns true if any new invocation was inserted. msgID 0 records them on the
 // turn alone: a topic's turn has no bot_messages row.
@@ -637,13 +637,8 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 	if t.Host == "" || t.AgentID == "" {
 		return moved, nil
 	}
-	var seq int
-	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
-		return moved, err
-	}
-	rows, err := tx.Query(ctx, `SELECT item FROM transcript_entries
-		WHERE host = $1 AND agent_id = $2 AND seq_start > $3 AND kind = 'tool_call'
-		ORDER BY seq_start ASC`, t.Host, t.AgentID, seq)
+	rows, err := tx.Query(ctx, `SELECT e.item FROM bot_turns t JOIN transcript_entries e ON `+ownEntry+`
+		WHERE t.id = $1 AND e.kind = 'tool_call' ORDER BY e.seq_start`, t.ID)
 	if err != nil {
 		return moved, err
 	}

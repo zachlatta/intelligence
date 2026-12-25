@@ -247,3 +247,47 @@ func TestListWithoutEntryCountsIsListWithoutThem(t *testing.T) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
 	}
 }
+
+// The host's word that a transcript is whole is kept until it is replaced; a batch with no word (from an older host, or
+// of a running agent) leaves it as it was.
+func TestTranscriptKeepsTheHostsWordThatItIsWhole(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	record(t, r, full(), time.Now())
+	wholeAt := func() *time.Time {
+		t.Helper()
+		var at *time.Time
+		if err := dbtest.Reader(t, d, "host-1").QueryRow(ctx, `SELECT whole_at FROM transcripts WHERE agent_id = 'a1'`).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	var older hostclient.TranscriptBatch // as an older host sends it
+	if err := json.Unmarshal([]byte(`{"host":"host-1","agentId":"a1","epoch":"ep1","replace":true,"entries":[]}`), &older); err != nil {
+		t.Fatal(err)
+	}
+	older.Entries = []hostclient.TranscriptEntry{entry(1, 1, userMsg)}
+	storeT(t, r, older)
+	if at := wholeAt(); at != nil {
+		t.Fatalf("whole at %v, with no word", at)
+	}
+	first, second := t1.Add(time.Minute), t1.Add(2*time.Minute)
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", Entries: []hostclient.TranscriptEntry{entry(2, 3, asstMsg)}, WholeAt: &first})
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", Entries: []hostclient.TranscriptEntry{entry(4, 4, toolCall)}})
+	if at := wholeAt(); at == nil || !at.Equal(first) {
+		t.Fatalf("whole at %v, want %v", at, first)
+	}
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", WholeAt: &second}) // the word alone
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep1", WholeAt: &first})  // an older one, late
+	if at := wholeAt(); at == nil || !at.Equal(second) {
+		t.Fatalf("whole at %v, want %v", at, second)
+	}
+	if tr, err := r.Transcript(ctx, "host-1", "a1", 0); err != nil || len(tr.Entries) != 3 {
+		t.Fatalf("the word changed the entries: %+v (%v)", tr, err)
+	}
+	storeT(t, r, hostclient.TranscriptBatch{Host: "host-1", AgentID: "a1", Epoch: "ep2", Replace: true, Entries: []hostclient.TranscriptEntry{entry(1, 1, userMsg)}})
+	if at := wholeAt(); at != nil {
+		t.Fatalf("whole at %v, of the transcript it had before", at)
+	}
+}

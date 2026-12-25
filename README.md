@@ -7417,17 +7417,21 @@ turn settling asks for the next as soon as it is due:
   each as late as it may be, so an idle whose `agents.updated_at` is older than the turn's newest entry
   (`at`; both are the host's clock), or from before a message its transcript does not show yet, ends
   nothing: the turn stays open. The same goes for an `error` or `closed`. The turn then ends a second after
-  the idle and the end of the transcript are both here, so a provider's error, which comes last, is seen.
-  When more may be on its way (the last entry is not text, or is over half a second older than the idle), it waits
-  for it, for at most 30 seconds. A status that never catches up, or has no time, is believed once the host has still
+  the idle and the whole transcript are both here, so a provider's error, which comes last, is seen.
+  An agent's text is sent as it is written, piece by piece, and a first piece looks like a short answer, so
+  only its host can say that this is all: each time it has read a timeline to the end while the agent was not running, it
+  says so with the last batch it sends, or with an empty one (`transcripts.whole_at`, the `agents.updated_at` it was
+  read at). Without that word for the idle the turn ends on (a host with an older client never gives it) the turn waits for it,
+  for at most 30 seconds. An agent's error waits for it in the same way. A status that never catches up, or has no time, is believed once the host has still
   reported it 2 minutes after the turn's last news, so such a turn ends within about 3 minutes. Unless
   the turn kept quiet (`no_change`), its final `assistant_message` written **after** its last
   `intelligence bot reply` call (in transcript order, never host-vs-server clocks) is posted to the
   thread as its reply (outcome `replied`), even when the turn already posted an earlier reply —
   including a turn the agent ended with `intelligence bot done`, which waits until the agent is idle
   and its transcript has caught up (up to 2 minutes) before reading its final answer, notifying, or
-  collecting. Such a turn is over, so when its last entry is not text, or is over half a second older than
-  the idle, it waits only 5 seconds after the later of the idle and the newest entry for a last text.
+  collecting. Such a turn is over, so without its host's word that the transcript is whole it waits only 5 seconds
+  after the later of the idle and the newest entry for a last text; but 30 seconds when its last entry is a text
+  from less than half a second before the idle, which may be a first piece.
   A recorded reply stands at the tool call whose command has `intelligence bot reply` and
   whose output shows its `"id": N`, so output shortened with `head` or `grep` will do, or at any call
   that shows its whole JSON (`internal/hostclient/bot_reply_calls.go`, for both runtimes).
@@ -7444,6 +7448,15 @@ turn settling asks for the next as soon as it is due:
   be at work: only one missing for 5 minutes without a break ends its turn, with the last it said, or as
   failed (`its agent is gone`). Each time it is back the count starts again, as it does when the server
   restarts (it is kept in memory).
+- **An answer that was cut off is put right** (`internal/bot/cut_answer.go`). When the 30 seconds were not enough, what
+  is here is posted, unless it may be the beginning of `NO_REPLY`, `HEARTBEAT_OK` or a provider's error: then nothing is, and
+  the turn's `summary` says that the end of its answer had not come. When the rest comes within 10 minutes, a posted
+  text that is the beginning of it becomes the whole text, once, in place (its `client_message_id` is then
+  `whole-` and its id), with the cards of the whole turn, and an open chat shows it. A post in the main chat made from it changes too. The owner
+  gets no second notice. A bot that got the cut answer gets the whole one as a new message, once, which says that it replaces the
+  last; in a topic, so do the bots it mentions. An answer held back, or taken for a quiet one, is then posted, kept quiet or fails the turn, as it would
+  have been. What a bot sent with `intelligence bot reply`, what the owner wrote and a text that is not the beginning of the whole one are never changed.
+  A container bot's answer cannot be cut: its host sends it in one piece, read from the agent's own timeline once the agent has been idle twice in a row.
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
   last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;
   `DetectProviderError`, which leaves alone a reply that only talks about one), it is never posted as

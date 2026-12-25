@@ -1005,7 +1005,7 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
-		s := &botPageStreamer{a: a, v: v, r: r, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1), cardKeys: map[int64]string{},
+		s := &botPageStreamer{a: a, v: v, r: r, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1), cardKeys: map[int64]string{}, mended: map[int64]bool{},
 			allCards: r.URL.Query().Get("cards") == "all", have: r.URL.Query().Get("have")}
 		defer s.unfollow()
 		s.burst = true
@@ -1163,6 +1163,7 @@ type botPageStreamer struct {
 	stops    []botStreamStop  // the stops last sent
 	changed  int64            // the last change to a message that it knows of (sendChanges)
 	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
+	mended   map[int64]bool   // the messages put right after they were posted that were sent as they are now
 	allCards bool             // ?cards=all: the first refresh sends the recent cards too
 	have     string           // ?have=: what the page kept, for the first refresh of a stream from the start
 	burst    bool             // the first refresh: what it sends goes out together, at its end
@@ -1263,6 +1264,9 @@ func (s *botPageStreamer) refresh(first bool) error {
 			return err
 		}
 	}
+	if err := s.sendMended(); err != nil {
+		return err
+	}
 	for i := range msgs {
 		if msgs[i], err = msgs[i].withRev(); err != nil {
 			return err
@@ -1284,6 +1288,9 @@ func (s *botPageStreamer) refresh(first bool) error {
 	for _, m := range msgs {
 		s.cursor.eventID = m.ID
 		s.cardKeys[m.ID] = cardFingerprint(m.Cards)
+		if m.Role == "bot" && m.ClientMessageID != "" {
+			s.mended[m.ID] = true
+		}
 		if kept[m.ID] != "" {
 			continue
 		}
@@ -1312,6 +1319,43 @@ func cardFingerprint(cards []botStreamCard) string {
 		b.WriteByte(';')
 	}
 	return b.String()
+}
+
+// sendMended sends again the thread's newest messages that the client has and that were put right since (an answer
+// posted cut off: a bot's message has a client_message_id only then). It moves no cursor.
+func (s *botPageStreamer) sendMended() error {
+	if s.cursor.eventID == 0 {
+		return nil
+	}
+	rows, err := s.v.pool.Query(s.ctx, `SELECT id FROM (SELECT id, role, client_message_id FROM bot_messages WHERE thread_id = $1 AND id <= $2 ORDER BY id DESC LIMIT 20) m
+		WHERE role = 'bot' AND client_message_id IS NOT NULL ORDER BY id`, s.ref.Thread, s.cursor.eventID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if s.mended[id] {
+			continue
+		}
+		msgs, err := s.a.readBotMessages(s.ctx, s.r, s.v, s.ref.Thread, id-1, id+1, 1)
+		if err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			if m, err = m.withRev(); err != nil {
+				return err
+			}
+			s.cardKeys[m.ID] = cardFingerprint(m.Cards)
+			if err := s.send("message", "", m); err != nil {
+				return err
+			}
+		}
+		s.mended[id] = true
+	}
+	return nil
 }
 
 // refreshCards checks recent messages in this thread for MCP App invocations captured after the

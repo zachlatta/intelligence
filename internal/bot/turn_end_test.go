@@ -173,6 +173,7 @@ func TestCaseATurnStaysOpenOnAnIdleFromBeforeItsAgentBegan(t *testing.T) {
 			f.entry("agent-1", 6, f.clock.Now(), said(whole))
 			f.clock.Add(100 * time.Millisecond)
 			f.report("agent-1", "idle", f.ago(0))
+			f.synced("agent-1")
 			f.after(0)
 			f.open("before it settled")
 			f.after(time.Second)
@@ -205,6 +206,7 @@ func TestCaseBTurnStaysOpenOnAnIdleFromBeforeItsMessage(t *testing.T) {
 			f.entry("agent-1", 3, f.clock.Now(), said(whole))
 			f.clock.Add(100 * time.Millisecond)
 			f.report("agent-1", "idle", f.ago(0))
+			f.synced("agent-1")
 			f.after(0)
 			f.after(time.Second)
 			f.ended("at its real end", whole)
@@ -268,6 +270,7 @@ func TestCaseCTurnStaysOpenAfterAnEarlyReply(t *testing.T) {
 
 				f.entry("agent-1", 14, f.clock.Now(), said(NoReply))
 				f.report("agent-1", "idle", f.ago(0))
+				f.synced("agent-1")
 				f.after(0)
 				f.open("before it settled")
 				f.after(time.Second)
@@ -297,12 +300,13 @@ func TestATurnDoesNotEndBeforeItsMessageIsInTheTranscript(t *testing.T) {
 	f.entry("agent-1", 3, *f.ago(10 * time.Second), asked(f.start))
 	f.entry("agent-1", 4, f.clock.Now(), said(whole))
 	f.report("agent-1", "idle", f.ago(0))
+	f.synced("agent-1")
 	f.after(0)
 	f.after(time.Second)
 	f.ended("once it answered", whole)
 }
 
-// The idle is new, but the transcript is not all here: the end of the text comes later.
+// The idle is new, but the transcript is not all here, and its host has not said that it is: the end of the text comes later.
 func TestATurnWaitsForTheRestOfItsLastMessage(t *testing.T) {
 	t.Parallel()
 	for name, late := range map[string]bool{"it comes": true, "it never comes": false} {
@@ -326,6 +330,7 @@ func TestATurnWaitsForTheRestOfItsLastMessage(t *testing.T) {
 				return
 			}
 			f.entry("agent-1", 2, *f.ago(15*time.Second + 50*time.Millisecond), said(whole))
+			f.synced("agent-1")
 			f.after(0)
 			f.open("before the text settled")
 			f.after(time.Second)
@@ -334,7 +339,7 @@ func TestATurnWaitsForTheRestOfItsLastMessage(t *testing.T) {
 	}
 }
 
-// A turn that answers and then ends on a tool call ends soon, with that text.
+// A turn that answers and then ends on a tool call ends soon, with that text, also when its host does not say that this is all.
 func TestATurnThatEndsOnAToolCallEndsSoon(t *testing.T) {
 	t.Parallel()
 	for _, p := range endProviders {
@@ -373,6 +378,7 @@ func TestAQuickTurnStillEndsInASecond(t *testing.T) {
 			f.entry("agent-1", 2, f.clock.Now(), said(whole))
 			f.clock.Add(40 * time.Millisecond)
 			f.report("agent-1", "idle", f.ago(0))
+			f.synced("agent-1")
 			f.after(0)
 			f.open("before it settled")
 			f.after(time.Second)
@@ -402,6 +408,7 @@ func TestAQuickTurnWhoseTranscriptComesAfterItsIdleEndsInASecond(t *testing.T) {
 			f.clock.Add(100 * time.Millisecond)
 			f.entry("agent-1", 2, began, asked(f.start))
 			f.entry("agent-1", 3, *f.ago(120 * time.Millisecond), said(whole))
+			f.synced("agent-1")
 			for range 3 { // as the engine asks to look again
 				if d, ok := f.e.nextWake(); ok {
 					f.silence(d)
@@ -435,6 +442,7 @@ func TestARepliedTurnStaysOpenOnAnOldIdle(t *testing.T) {
 	f.open("with an old idle")
 	f.entry("agent-1", 4, f.clock.Now(), said(NoReply))
 	f.report("agent-1", "idle", f.ago(0))
+	f.synced("agent-1")
 	f.after(0)
 	f.after(time.Second)
 	f.ended("at its end", whole)
@@ -476,6 +484,7 @@ func TestATurnStaysOpenForAFollowUpItsTranscriptLacks(t *testing.T) {
 	}
 	f.entry("agent-1", 2, f.clock.Now(), said("Two meetings."))
 	f.report("agent-1", "idle", f.ago(0))
+	f.synced("agent-1")
 	send := f.commands(hostclient.SendMessageKind)[0].ID
 	f.finish(send, hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
 	for range 6 {
@@ -487,6 +496,7 @@ func TestATurnStaysOpenForAFollowUpItsTranscriptLacks(t *testing.T) {
 	f.open("with an idle older than the follow-up")
 	f.entry("agent-1", 4, f.clock.Now(), said(whole))
 	f.report("agent-1", "idle", f.ago(0))
+	f.synced("agent-1")
 	f.after(0)
 	f.after(time.Second)
 	f.ended("with both answered", whole)
@@ -516,6 +526,7 @@ func TestAProviderErrorAtTheEndStillFailsTheTurnInASecond(t *testing.T) {
 			f.entry("agent-1", 1, f.clock.Now(), asked("first"))
 			f.entry("agent-1", 2, f.clock.Now(), said("API Error: Connection lost mid-response. The response above may be incomplete."))
 			f.report("agent-1", status, f.ago(0))
+			f.synced("agent-1")
 			f.after(0)
 			f.after(time.Second)
 			f.failed("a second later", "API Error")
@@ -587,6 +598,7 @@ func TestAnErrorOrCloseFromBeforeTheTurnDoesNotFailIt(t *testing.T) {
 			f.open("with an old " + status)
 
 			f.report("agent-1", status, f.ago(0))
+			f.synced("agent-1")
 			f.after(0)
 			f.after(time.Second)
 			f.failed("its own", why)
@@ -612,6 +624,7 @@ func TestATurnIsNotEndedOnceItsAgentWorksAgain(t *testing.T) {
 			f.entry("agent-1", 1, f.clock.Now(), asked("first"))
 			f.entry("agent-1", 2, f.clock.Now(), said(progress))
 			f.report("agent-1", "idle", f.ago(0))
+			f.synced("agent-1")
 			f.after(0)
 			f.clock.Add(time.Second)
 			change(f)

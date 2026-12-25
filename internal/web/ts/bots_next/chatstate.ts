@@ -141,9 +141,11 @@ export function openEnd(t: ThreadState): ThreadState {
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
   const at = t.messages.findIndex((x) => x.id >= m.id);
-  if (at >= 0 && t.messages[at]?.id === m.id) {
-    if (t.ready || t.messages[at]?.rev === m.rev) return t;
-    return { ...t, messages: t.messages.with(at, m) }; // sent again to a chat that opens: as it is now
+  const have = at >= 0 ? t.messages[at] : undefined;
+  if (have?.id === m.id) {
+    // sent again to a chat that opens: as it is now; to an open one only an answer that was put right since, whole
+    if (have.body === m.body && (t.ready || have.rev === m.rev)) return t;
+    return { ...t, messages: t.messages.with(at, m) };
   }
   const messages = t.messages.slice();
   if (at < 0) messages.push(m);

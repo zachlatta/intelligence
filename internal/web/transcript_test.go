@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -202,5 +205,37 @@ func TestTranscriptPageRendersOnlyItsLatestEntries(t *testing.T) {
 	if tail := get(t, h, "/hosts/host-1/agents/"+agentA1+"/blocks?from="+strconv.Itoa(total-1), nil).Body.String(); !strings.Contains(tail, msg(total)) ||
 		strings.Contains(tail, msg(total-2)) || strings.Contains(tail, "data-before") {
 		t.Error("the live tail changed")
+	}
+}
+
+// A host may be newer than its server: a transcript frame with a field the server does not know, as wholeAt once was,
+// and with no entries, is stored and changes nothing. The frame is written as such a host writes it.
+func TestAStreamTakesATranscriptFrameFromANewerHost(t *testing.T) {
+	t.Parallel()
+	h := reported(t)
+	sendBatch(t, h, batch(true, "ep1", tentry(1, `{"type":"assistant_message","text":"done"}`)))
+	b := openStream(t, h, "host-1")
+	ctx, cancel := context.WithTimeout(t.Context(), streamWait)
+	defer cancel()
+	raw := `{"type":"transcript","id":7,"transcript":{"host":"host-1","agentId":"` + agentA1 + `","epoch":"ep1","replace":false,"entries":null,
+		"wholeAt":"` + t0.Format(time.RFC3339) + `","someLaterField":{"a":1}},"anotherLaterField":true}`
+	if err := b.conn.Write(ctx, websocket.MessageText, []byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		ack, err := hostclient.ReadFrame(ctx, b.conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ack.Type != hostclient.AckFrame {
+			continue
+		}
+		if ack.ID != 7 || ack.Error != "" || ack.Code != "" {
+			t.Fatalf("ack = %+v", ack)
+		}
+		break
+	}
+	if page := get(t, h, "/hosts/host-1/agents/"+agentA1, nil).Body.String(); !strings.Contains(page, ">done<") {
+		t.Error("the transcript lost its entry")
 	}
 }

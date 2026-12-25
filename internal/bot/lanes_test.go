@@ -67,6 +67,7 @@ func (f *engineFixture) end(id string, changed map[string]string, deleted ...str
 	if t.AgentID != "" {
 		now := f.clock.Now()
 		f.report(t.AgentID, "closed", &now)
+		f.synced(t.AgentID) // as it was before it closed
 	}
 	f.clock.Add(2 * time.Second)
 	f.pass()

@@ -86,7 +86,7 @@ func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 		f.exec(`INSERT INTO bot_files (account_id, bot_id, path, content, sha256, origin_class, revision, updated_by) VALUES ($1, $2, $3, $4, $5, 'bot', 1, 'seed')`,
 			f.ann, botID, path, content, sums[path])
 	}
-	f.agent("agent-before", "idle", 1, "")
+	f.report("agent-before", "idle", new(f.clock.Now()))
 	base, _ := json.Marshal(sums)
 	f.exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, replied, outcome, host, agent_id, provider, model, runtime, prompt_rules_hash, base_files, end_files,
 			created_at, started_at, finished_at, settled_at, collected_at)

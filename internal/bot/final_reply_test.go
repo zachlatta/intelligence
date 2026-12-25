@@ -135,7 +135,7 @@ func TestFinalTextAfterBotReplyReachesChatOnBothRuntimesAndBotDone(t *testing.T)
 		if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
 			t.Fatal(err)
 		}
-		f.addAssistantEntry("ag-1", 2, "Invoice #402 is paid in full.")
+		f.agent("ag-1", "idle", 2, "Invoice #402 is paid in full.")
 		f.pass() // inside settle window
 		f.clock.Add(2 * time.Second)
 		f.pass() // settles and posts final text

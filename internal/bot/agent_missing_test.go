@@ -27,8 +27,14 @@ func (f *endFixture) hostReports(daemon bool, status string) {
 	}
 }
 
-func (f *endFixture) away()              { f.t.Helper(); f.hostReports(false, "") }
-func (f *endFixture) back(status string) { f.t.Helper(); f.hostReports(true, status) }
+func (f *endFixture) away() { f.t.Helper(); f.hostReports(false, "") }
+func (f *endFixture) back(status string) {
+	f.t.Helper()
+	f.hostReports(true, status)
+	if status == "idle" {
+		f.synced("agent-1")
+	}
+}
 
 // passes has the engine look every 10 seconds for d, the turn open each time.
 func (f *endFixture) passes(d time.Duration, when string) {
@@ -188,7 +194,7 @@ func TestAnIdleAgentGoneMissingAtTheEndIsWaitedFor(t *testing.T) {
 	f.open("with its host away")
 	f.back("idle")
 	f.after(0)
-	f.after(lateGrace)
+	f.after(time.Second)
 	f.ended("once its host is back", whole)
 }
 

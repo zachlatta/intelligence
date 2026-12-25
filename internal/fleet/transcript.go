@@ -80,6 +80,12 @@ func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptB
 				return err
 			}
 		}
+		if b.WholeAt != nil {
+			if _, err := tx.Exec(ctx, "UPDATE transcripts SET whole_at = greatest(whole_at, $3) WHERE host = $1 AND agent_id = $2",
+				b.Host, b.AgentID, *b.WholeAt); err != nil {
+				return err
+			}
+		}
 		if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, entries, at); err != nil {
 			return err
 		}

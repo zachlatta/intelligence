@@ -23,6 +23,10 @@ type TranscriptBatch struct {
 	Epoch   string            `json:"epoch"`
 	Replace bool              `json:"replace"`
 	Entries []TranscriptEntry `json:"entries"`
+	// WholeAt, on the last batch of a Sync that read the agent's timeline while it was not running, is
+	// the agent's UpdatedAt it was read at: with this batch the server has all of it. Such a batch may
+	// have no entries. An older server ignores the field, and stores an empty batch as no change.
+	WholeAt *time.Time `json:"wholeAt,omitempty"`
 }
 
 // TranscriptEntry is one entry of an agent's projected Paseo timeline, with the daemon's item whole.
@@ -145,7 +149,10 @@ func (s *TranscriptSync) PushStreamEvent(ctx context.Context, ev paseo.TimelineS
 	if !have || cur.Epoch != ev.Epoch {
 		return false, nil
 	}
-	if ev.Seq != cur.LastSeqEnd+1 && !(ev.Seq == cur.LastSeqStart && cur.LastSeqStart > 0) {
+	// The first chunk again of an entry that has more by now (a Sync overtook the pushes that still wait
+	// here) would put that chunk in place of the whole text.
+	again := ev.Seq == cur.LastSeqStart && cur.LastSeqStart > 0 && cur.LastSeqEnd == cur.LastSeqStart
+	if ev.Seq != cur.LastSeqEnd+1 && !again {
 		return false, nil
 	}
 	if s.active == nil {
@@ -406,7 +413,7 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 		if t, ok := s.synced[a.ID]; ok && t.Equal(a.UpdatedAt) && a.Status != "running" && s.syncedStatus[a.ID] == a.Status && !s.streamDirty[a.ID] {
 			continue
 		}
-		err := s.syncAgent(ctx, a.ID, a.Status == "running")
+		err := s.syncAgent(ctx, a)
 		if errors.Is(err, ErrNotYet) {
 			continue // not a failure: its report has not landed; tried again next time
 		}
@@ -426,7 +433,16 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 	return first
 }
 
-func (s *TranscriptSync) syncAgent(ctx context.Context, id string, running bool) error {
+// wholeAt is the time to date the word with that a's timeline, read now, is whole; nil while a may write on.
+func wholeAt(a Agent) *time.Time {
+	if a.Status != "idle" && a.Status != "error" || a.UpdatedAt.IsZero() {
+		return nil
+	}
+	return &a.UpdatedAt
+}
+
+func (s *TranscriptSync) syncAgent(ctx context.Context, a Agent) error {
+	id, running, read := a.ID, a.Status == "running", wholeAt(a)
 	cur, have := s.cursors[id]
 	var after *paseo.Cursor
 	if have && cur.LastSeqStart > 0 {
@@ -443,6 +459,24 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, id string, running bool)
 		return err
 	}
 	whole := !have || after == nil || tl.Reset
+	uploadAll := func() error {
+		all, err := s.Timeline(ctx, id, nil)
+		if err != nil {
+			return err
+		}
+		return s.upload(ctx, id, all, true, read)
+	}
+	// nothingNew still tells the server that it has it all.
+	nothingNew := func() error {
+		if read == nil {
+			return nil
+		}
+		err := s.Send(ctx, TranscriptBatch{Host: s.Host, AgentID: id, Epoch: cur.Epoch, WholeAt: read})
+		if errors.Is(err, ErrResend) {
+			return uploadAll()
+		}
+		return err
+	}
 	if !whole && len(tl.Entries) > 0 {
 		allSent := true
 		for _, e := range tl.Entries {
@@ -453,7 +487,7 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, id string, running bool)
 		}
 		if allSent {
 			delete(s.lastTextSeqStart, id)
-			return nil
+			return nothingNew()
 		}
 	}
 	if !whole && len(tl.Entries) == 1 && tl.Entries[0].SeqStart == cur.LastSeqStart && tl.Entries[0].SeqEnd == cur.LastSeqEnd {
@@ -465,22 +499,19 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, id string, running bool)
 			}
 		}
 		if skip {
-			return nil // nothing new
+			return nothingNew()
 		}
 	}
-	err = s.upload(ctx, id, tl, whole)
+	err = s.upload(ctx, id, tl, whole, read)
 	if errors.Is(err, ErrResend) && !whole {
-		if tl, err = s.Timeline(ctx, id, nil); err != nil {
-			return err
-		}
-		err = s.upload(ctx, id, tl, true)
+		return uploadAll()
 	}
 	return err
 }
 
 // upload sends tl's entries in batches of at most MaxBatch bytes; with whole, the first replaces
-// the server's copy. It records the new cursor.
-func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timeline, whole bool) error {
+// the server's copy. read, when set, goes with the last as its WholeAt. It records the new cursor.
+func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timeline, whole bool, read *time.Time) error {
 	max := s.MaxBatch
 	if max <= 0 {
 		max = 4 << 20
@@ -511,7 +542,7 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 		}
 		batch.Entries, size = append(batch.Entries, te), size+n
 	}
-	if len(batch.Entries) > 0 || batch.Replace {
+	if batch.WholeAt = read; len(batch.Entries) > 0 || batch.Replace || read != nil {
 		if err := flush(); err != nil {
 			return err
 		}

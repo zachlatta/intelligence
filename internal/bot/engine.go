@@ -1634,7 +1634,7 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		e.wakeIn(idlePoll)
 		return e.notIdle(ctx, x)
 	case x.agentStatus == "error":
-		return e.failAgentError(ctx, x.account, x.id, x.idleSince)
+		return e.failAgentError(ctx, x.account, x.id)
 	case x.agentStatus == "closed":
 		// A freshly reopened idle-closed session may still read as "closed" in agents until the
 		// host's next report arrives. Give it steerGrace before treating it as closed mid-turn.
@@ -1685,9 +1685,9 @@ func (e *Engine) notIdle(ctx context.Context, x running) error {
 
 // failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: when its
 // transcript ends in a provider/API error, it records that real error and runs the one-time retry
-// path immediately; otherwise it waits up to Settle for the transcript to arrive before falling
-// back to hostclient.BotAgentErrored.
-func (e *Engine) failAgentError(ctx context.Context, account int64, id string, idleSince *time.Time) error {
+// path as soon as the transcript is whole (or lateGrace is over: the error itself may come in parts);
+// otherwise it waits Settle more before falling back to hostclient.BotAgentErrored.
+func (e *Engine) failAgentError(ctx context.Context, account int64, id string) error {
 	var kick, settled bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		kick, settled = false, false
@@ -1695,29 +1695,39 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string, i
 		if err != nil || !ok || x.agentStatus != "error" || x.stale() {
 			return nil, err // it moved since it was read: the next pass sees how
 		}
+		var msg string
+		var isErr bool
 		if t.AgentID != "" {
 			text, err := lastTurnAssistantMessage(ctx, tx, t)
 			if err != nil {
 				return nil, err
 			}
-			if msg, ok := DetectProviderError(t.Provider, text); ok {
-				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, msg, now)
-				kick, settled = retried, true
-				return addPending(nil, p), err
-			}
+			msg, isErr = DetectProviderError(t.Provider, text)
 		}
-		if settle := e.settle(); settle > 0 {
-			if idleSince == nil {
-				e.wakeIn(settle)
+		wait := e.settle()
+		switch {
+		case !x.whole():
+			wait = lateGrace
+		case isErr:
+			wait = 0
+		}
+		if wait > 0 {
+			if x.idleSince == nil {
+				e.wakeIn(min(wait, idlePoll))
 				_, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = $2 WHERE id = $1 AND status = 'running'`, t.ID, now)
 				return nil, err
 			}
-			if now.Sub(*idleSince) < settle {
-				e.wakeIn(settle - now.Sub(*idleSince))
+			if left := wait - now.Sub(*x.idleSince); left > 0 {
+				e.wakeIn(min(left, idlePoll))
 				return nil, nil
 			}
 		}
 		settled = true
+		if isErr {
+			retried, p, err := providerErrorFailedTx(ctx, tx, account, t, msg, now)
+			kick = retried
+			return addPending(nil, p), err
+		}
 		p, err := failTurnTx(ctx, tx, account, t.ID, hostclient.BotAgentErrored, now)
 		return addPending(nil, p), err
 	})
@@ -1759,7 +1769,7 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		}
 		outcome := t.Outcome
 		if needsFinalCheck(t) {
-			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
+			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, x.whole(), now)
 			if err != nil {
 				return nil, err
 			}
@@ -1881,21 +1891,33 @@ func turnPostedReplyIDsTx(ctx context.Context, tx pgx.Tx, turnID string) (map[in
 // finalTranscriptTextTx is the last text t's agent wrote since the turn began (transcript_seq); once t has
 // replied, only if it was written after all of its replies (hostclient.AnswerAfterReplies), else "".
 func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, error) {
-	rows, err := tx.Query(ctx, `SELECT e.item FROM transcript_entries e JOIN bot_turns t ON t.id = $3
-		WHERE e.host = $1 AND e.agent_id = $2 AND e.seq_start > t.transcript_seq
-		  AND e.kind IN ('assistant_message', 'tool_call')
-		ORDER BY e.seq_start`, t.Host, t.AgentID, t.ID)
+	said, err := turnTranscriptTx(ctx, tx, t)
 	if err != nil {
 		return "", err
+	}
+	return answerAfterRepliesTx(ctx, tx, t, said)
+}
+
+// ownEntry limits transcript entries e to those of turn t: what its agent wrote once a later turn had it is that one's.
+const ownEntry = `e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq
+	AND e.seq_start <= coalesce((SELECT min(n.transcript_seq) FROM bot_turns n WHERE n.host = t.host AND n.agent_id = t.agent_id
+		AND n.started_at > t.started_at AND n.transcript_seq >= t.transcript_seq), 2147483647)`
+
+// turnTranscriptTx is what t's agent wrote since the turn began, and where t's replies stand in it.
+func turnTranscriptTx(ctx context.Context, tx pgx.Tx, t Turn) (hostclient.BotContainerFinish, error) {
+	rows, err := tx.Query(ctx, `SELECT e.item FROM bot_turns t JOIN transcript_entries e ON `+ownEntry+`
+		WHERE t.id = $1 AND e.kind IN ('assistant_message', 'tool_call') ORDER BY e.seq_start`, t.ID)
+	if err != nil {
+		return hostclient.BotContainerFinish{}, err
 	}
 	entries, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (e paseo.TimelineEntry, err error) {
 		err = r.Scan(&e.Item)
 		return e, err
 	})
 	if err != nil {
-		return "", err
+		return hostclient.BotContainerFinish{}, err
 	}
-	return answerAfterRepliesTx(ctx, tx, t, hostclient.SummarizeBotTurn(entries, t.ID))
+	return hostclient.SummarizeBotTurn(entries, t.ID), nil
 }
 
 // answerAfterRepliesTx is the final answer in what t's agent said; once t has replied, only if it was written
@@ -1920,14 +1942,30 @@ type doneAgentState struct {
 	status            string
 	updatedAt, lastAt *time.Time
 	receivedAt        *time.Time
+	wholeAt           *time.Time // transcripts.whole_at
+}
+
+func (st doneAgentState) whole() bool {
+	return isWhole(st.status, st.wholeAt, st.updatedAt, st.lastAt)
+}
+
+// beganLast reports whether the turn's last entry is a text that began just before the idle (idleGap): with no word
+// that it is whole, it may be the first piece of a longer one.
+func (st doneAgentState) beganLast() bool {
+	if !st.endsOnText || st.updatedAt == nil || st.lastAt == nil {
+		return false
+	}
+	gap := st.updatedAt.Sub(*st.lastAt)
+	return gap >= 0 && gap <= idleGap
 }
 
 func doneAgentStateTx(ctx context.Context, tx pgx.Tx, turnID string) (doneAgentState, error) {
 	var st doneAgentState
 	err := tx.QueryRow(ctx, `SELECT a.id IS NOT NULL, coalesce(a.status, ''), a.updated_at,
-			x.at, x.received_at, coalesce(x.kind IN ('assistant_message', 'error'), false)
+			x.at, x.received_at, tr.whole_at, coalesce(x.kind IN ('assistant_message', 'error'), false)
 		FROM bot_turns t
 		LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
+		LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
 		LEFT JOIN LATERAL (
 			SELECT max(e.at) AS at, max(e.received_at) AS received_at,
 			       (array_agg(e.kind ORDER BY e.seq_start DESC))[1] AS kind
@@ -1935,7 +1973,7 @@ func doneAgentStateTx(ctx context.Context, tx pgx.Tx, turnID string) (doneAgentS
 			WHERE e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq
 		) x ON true
 		WHERE t.id = $1`, turnID).Scan(
-		&st.known, &st.status, &st.updatedAt, &st.lastAt, &st.receivedAt, &st.endsOnText)
+		&st.known, &st.status, &st.updatedAt, &st.lastAt, &st.receivedAt, &st.wholeAt, &st.endsOnText)
 	return st, err
 }
 
@@ -1945,14 +1983,20 @@ func doneAgentStateTx(ctx context.Context, tx pgx.Tx, turnID string) (doneAgentS
 // no_change and posts nothing; when t already replied, empty text, NO_REPLY/HEARTBEAT_OK, or text
 // already posted (or part of a posted reply, ignoring spaces and line breaks) posts nothing extra;
 // a reflection's text is its summary and is not posted either; any other final text is posted to t's
-// thread as the bot's reply (outcome replied).
-func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (outcome, providerErr string, err error) {
+// thread as the bot's reply (outcome replied). Unless the transcript is whole, a text that may be the
+// beginning of a quiet word or an error is not posted either: the turn's summary says so (cutOff), and
+// mendCut posts what it turns out to be.
+func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, whole bool, now time.Time) (outcome, providerErr string, err error) {
 	text, err := finalTranscriptTextTx(ctx, tx, t)
 	if err != nil {
 		return "", "", err
 	}
 	if msg, ok := DetectProviderError(t.Provider, text); ok {
 		return "", msg, nil
+	}
+	if !whole && beginsUnposted(text) {
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET summary = concat_ws(E'\n', nullif(summary, ''), $2::text) WHERE id = $1 AND right(summary, length($2::text)) <> $2::text`, t.ID, cutOff)
+		return "", "", err
 	}
 	if t.Kind == KindReflect {
 		outcome, err := keepReflectionTx(ctx, tx, t, text)
@@ -2153,15 +2197,25 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			// agent is idle and its transcript has caught up (up to doneWaitMax) before reading
 			// final text, notifying, or collecting.
 			overLimit := t.FinishedAt != nil && now.Sub(*t.FinishedAt) >= doneWaitMax
+			st, err := doneAgentStateTx(ctx, tx, t.ID)
+			if err != nil {
+				return nil, err
+			}
 			if !overLimit {
-				st, err := doneAgentStateTx(ctx, tx, t.ID)
-				if err != nil {
-					return nil, err
-				}
 				switch {
 				case !st.known || st.status == "error" || st.status == "closed":
-					if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {
-						e.wakeIn(e.settle() - now.Sub(*t.FinishedAt))
+					wait := e.settle()
+					if !st.whole() { // what it says may be cut; with nothing to post there is nothing to cut
+						text, err := finalTranscriptTextTx(ctx, tx, t)
+						if err != nil {
+							return nil, err
+						}
+						if text != "" {
+							wait = lateGrace
+						}
+					}
+					if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < wait {
+						e.wakeIn(min(wait-now.Sub(*t.FinishedAt), idlePoll))
 						return nil, nil
 					}
 				case st.status != "idle":
@@ -2178,7 +2232,8 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 					return nil, nil
 				default:
 					// Agent reports idle: ensure the idle is not stale relative to the turn's newest
-					// transcript entry, then wait for the transcript to catch up (settle or doneGrace).
+					// transcript entry, then wait for the transcript to be whole: settle once it is, else doneGrace,
+					// or lateGrace when its last text may be a first piece.
 					base := now
 					if t.FinishedAt != nil {
 						base = *t.FinishedAt
@@ -2201,10 +2256,10 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 						}
 					}
 					left := latest(*idleSince, st.receivedAt).Add(doneGrace).Sub(now)
-					if st.endsOnText && st.updatedAt != nil && st.lastAt != nil {
-						if gap := st.updatedAt.Sub(*st.lastAt); gap >= 0 && gap <= idleGap {
-							left = min(left, latest(base, st.receivedAt).Add(e.settle()).Sub(now))
-						}
+					if st.whole() {
+						left = min(left, latest(base, st.receivedAt).Add(e.settle()).Sub(now))
+					} else if st.beganLast() {
+						left = max(left, idleSince.Add(lateGrace).Sub(now))
 					}
 					if t.FinishedAt != nil {
 						left = min(left, t.FinishedAt.Add(doneWaitMax).Sub(now))
@@ -2222,7 +2277,7 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 			var o string
 			provErr, failed := DetectProviderError(t.Provider, lastMsg)
 			if !failed {
-				if o, provErr, err = takeFinalAnswer(ctx, tx, account, t, now); err != nil {
+				if o, provErr, err = takeFinalAnswer(ctx, tx, account, t, st.whole(), now); err != nil {
 					return nil, err
 				}
 				failed = provErr != ""
@@ -2299,53 +2354,12 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		if post != nil {
 			goalNotified = true
 		}
-		if !goalNotified && t.NotifyCount == 0 && t.Status == TurnSucceeded {
-			replyTurnID := ""
-			if t.Replied {
-				replyTurnID = t.ID
+		if !goalNotified {
+			p, err := replyNoticeTx(ctx, tx, b, t, now)
+			if err != nil {
+				return nil, err
 			}
-			prevNotified := false
-			if t.RetryOfTurnID != nil {
-				var prevReplied bool
-				var prevCount int
-				if err := tx.QueryRow(ctx, `SELECT replied, notify_count FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied, &prevCount); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return nil, err
-				}
-				prevNotified = prevCount > 0
-				if replyTurnID == "" && prevReplied {
-					replyTurnID = *t.RetryOfTurnID
-				}
-			}
-			if replyTurnID != "" && !prevNotified {
-				hasOwner, err := turnHasOwnerMessageTx(ctx, tx, t.ID)
-				if err != nil {
-					return nil, err
-				}
-				if hasOwner {
-					var replyMsgID int64
-					var body string
-					err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' AND NOT ack ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body)
-					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-						return nil, err
-					}
-					kind, title := "bot_reply", b.Name
-					if t.Kind != "message" {
-						kind = "bot_alert"
-						var name string
-						if t.RoutineID != nil {
-							_ = tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name)
-						}
-						if name != "" {
-							title = b.Name + ": " + name
-						}
-					}
-					p, err := turnNoticeMessageTx(ctx, tx, b, t.ID, t.ThreadID, replyMsgID, kind, title, body, now)
-					if err != nil {
-						return nil, err
-					}
-					out = addPending(out, p)
-				}
-			}
+			out = addPending(out, p)
 		}
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)
 		return out, err
@@ -2354,6 +2368,57 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		e.Kick()
 	}
 	return err
+}
+
+// replyNoticeTx tells the owner of the reply of succeeded turn t (or of the try before it) when they had a
+// message in it and it sent no notice of its own.
+func replyNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pending, error) {
+	if t.NotifyCount > 0 || t.Status != TurnSucceeded {
+		return nil, nil
+	}
+	replyTurnID := ""
+	if t.Replied {
+		replyTurnID = t.ID
+	}
+	prevNotified := false
+	if t.RetryOfTurnID != nil {
+		var prevReplied bool
+		var prevCount int
+		if err := tx.QueryRow(ctx, `SELECT replied, notify_count FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied, &prevCount); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		prevNotified = prevCount > 0
+		if replyTurnID == "" && prevReplied {
+			replyTurnID = *t.RetryOfTurnID
+		}
+	}
+	if replyTurnID != "" && !prevNotified {
+		hasOwner, err := turnHasOwnerMessageTx(ctx, tx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		if hasOwner {
+			var replyMsgID int64
+			var body string
+			err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' AND NOT ack ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			kind, title := "bot_reply", b.Name
+			if t.Kind != "message" {
+				kind = "bot_alert"
+				var name string
+				if t.RoutineID != nil {
+					_ = tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name)
+				}
+				if name != "" {
+					title = b.Name + ": " + name
+				}
+			}
+			return turnNoticeMessageTx(ctx, tx, b, t.ID, t.ThreadID, replyMsgID, kind, title, body, now)
+		}
+	}
+	return nil, nil
 }
 
 // queueCollect queues the sync of finished turn t's workspace: its lane's own folder, or with no

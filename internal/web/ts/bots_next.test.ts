@@ -73,6 +73,17 @@ describe("a thread's state", () => {
     expect(applyEvent(t, "th-1", "message", msg(2))).toBe(t);
   });
 
+  for (const open of [false, true]) {
+    test(`an answer that was put right takes the place of the cut one in a chat that ${open ? "is open" : "opens"}`, () => {
+      let t = emptyThread();
+      for (const m of [msg(1, { body: "The boat", rev: "r1" }), msg(2, { body: "Next" })]) t = applyEvent(t, "th-1", "message", m);
+      if (open) t = applyEvent(t, "th-1", "ready", state());
+      t = applyEvent(t, "th-1", "message", msg(1, { body: "The boathouse is free.", html: "<p>The boathouse is free.</p>", rev: "r2" }));
+      expect(t.messages.map((m) => [m.id, m.body])).toEqual([[1, "The boathouse is free."], [2, "Next"]]);
+      expect(t.messages[0]?.html).toBe("<p>The boathouse is free.</p>");
+    });
+  }
+
   test("a live reply becomes its message in place, though the turn's end arrives first", () => {
     let t = applyEvent(emptyThread(), "th-1", "turns", { turns: [turn("a", "running")] });
     expect(keys(t)).toEqual(["live:turn-a"]);

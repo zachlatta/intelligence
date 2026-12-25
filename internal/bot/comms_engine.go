@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -243,10 +244,25 @@ func replyInTopicTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, text 
 	if err != nil {
 		return CommsPosted{}, err
 	}
-	if len(text) > maxCommsBytes {
-		text = strings.ToValidUTF8(text[:maxCommsBytes-len("\n[cut]")], "") + "\n[cut]"
+	return postTopicTx(ctx, tx, account, commsSender{actor: turnActor(t), bot: b, turn: &t, final: true}, CommsPost{Topic: *t.TopicID, Text: clipTopicText(text)}, now)
+}
+
+// clipTopicText is text cut to what a topic's message holds. The cut makes no mention that text has not: of a name in
+// code whose end is cut away, or of the beginning of a longer name.
+func clipTopicText(text string) string {
+	if len(text) <= maxCommsBytes {
+		return text
 	}
-	return postTopicTx(ctx, tx, account, commsSender{actor: turnActor(t), bot: b, turn: &t, final: true}, CommsPost{Topic: *t.TopicID, Text: text}, now)
+	wake, silent := parseMentions(text)
+	kept := strings.ToValidUTF8(text[:maxCommsBytes-len("\n[cut]")], "")
+	for {
+		w, s := parseMentions(kept)
+		if !slices.ContainsFunc(w, func(n string) bool { return !slices.Contains(wake, n) }) &&
+			!slices.ContainsFunc(s, func(n string) bool { return !slices.Contains(wake, n) && !slices.Contains(silent, n) }) {
+			return kept + "\n[cut]"
+		}
+		kept = kept[:strings.LastIndex(kept, "@")] // there is one, as something is mentioned
+	}
 }
 
 // finalAnswerInTopicTx posts text, which turn t ended with, to its topic, unless it is word for word what the

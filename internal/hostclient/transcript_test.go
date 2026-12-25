@@ -219,8 +219,11 @@ func TestSyncResumesFromTheServersCursorsAfterARestart(t *testing.T) {
 	if len(reads) != 2 || reads[1]["direction"] != "after" {
 		t.Errorf("a restarted sync should continue from the server's cursor: %v", reads)
 	}
-	if n := r.srv.batchCount(); n != before {
-		t.Errorf("a restarted sync with nothing new sent %d batches, want none", n-before)
+	if n := r.srv.batchCount(); n != before+1 {
+		t.Fatalf("a restarted sync with nothing new sent %d batches, want its word alone", n-before)
+	}
+	if b := r.srv.batches[before]; len(b.Entries) != 0 || b.Replace || b.Epoch != "ep1" || b.WholeAt == nil || !b.WholeAt.Equal(t0) {
+		t.Errorf("a restarted sync with nothing new sent %+v, want its word that the server has it all", b)
 	}
 }
 

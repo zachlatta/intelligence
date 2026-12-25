@@ -16,9 +16,9 @@ import (
 // clock, the host's: a status older than what the turn has since had is no news of it. How long to
 // wait is measured on the server's own clock, from when things arrived.
 const (
-	idleGap    = 500 * time.Millisecond // a turn's last entry is this close before its agent's idle; further, more is on its way
-	lateGrace  = 30 * time.Second       // how long an idle agent's turn waits for the end of its transcript
-	doneGrace  = 5 * time.Second        // the same for a turn that ended itself (`intelligence bot done`): it is over, and only a last text may follow
+	idleGap    = 500 * time.Millisecond // a last text that began this close before its agent's idle may be the first piece of a longer one
+	lateGrace  = 30 * time.Second       // how long an idle agent's turn waits for its transcript to be whole
+	doneGrace  = 5 * time.Second        // the same for a turn that ended itself (`intelligence bot done`), unless its last text began within idleGap of the idle
 	staleGrace = 2 * time.Minute        // a status the host still reports this long after the turn's last news is believed, however old
 )
 
@@ -33,7 +33,7 @@ type running struct {
 	updatedAt, lastAt      *time.Time // the host's clock: when the agent's status last changed, and the turn's newest entry
 	reportedAt, receivedAt *time.Time // the server's: when the host's last report, and that entry, came
 	heard                  bool       // every message delivered to the agent for the turn is in its transcript
-	endsOnText             bool       // the turn's last entry is what the agent says, not work after it
+	wholeAt                *time.Time // the host's clock: the status its host had read all of the transcript at (transcripts.whole_at)
 	hostAwaySince          *time.Time // since when the host's reports come without its Paseo daemon, and so without agents
 }
 
@@ -52,9 +52,10 @@ func runningTurns(ctx context.Context, q interface {
 						AND c.status = 'succeeded' AND c.args->>'agentId' = t.agent_id AND c.args->>'behavior' = 'steer') sent
 				WHERE NOT EXISTS (SELECT 1 FROM transcript_entries u WHERE u.host = t.host AND u.agent_id = t.agent_id AND u.kind = 'user_message'
 					AND u.item->>'clientMessageId' = sent.id::text)),
-			coalesce(x.kind IN ('assistant_message', 'error'), false), h.disconnected_since
+			tr.whole_at, h.disconnected_since
 		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id LEFT JOIN hosts h ON h.name = t.host
-		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at, (array_agg(e.kind ORDER BY e.seq_start DESC))[1] AS kind,
+			LEFT JOIN transcripts tr ON tr.host = t.host AND tr.agent_id = t.agent_id
+		LEFT JOIN LATERAL (SELECT max(e.at) AS at, max(e.received_at) AS received_at,
 				bool_or(e.kind = 'assistant_message' AND e.text <> '') AS answered
 			FROM transcript_entries e WHERE e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq) x ON true
 		WHERE t.status = 'running' AND ($1 = '' OR t.id = nullif($1, '')::uuid) ORDER BY t.created_at LIMIT 500`, id)
@@ -64,7 +65,7 @@ func runningTurns(ctx context.Context, q interface {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
 		var x running
 		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt,
-			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.endsOnText, &x.hostAwaySince)
+			&x.updatedAt, &x.lastAt, &x.reportedAt, &x.receivedAt, &x.heard, &x.wholeAt, &x.hostAwaySince)
 	})
 }
 
@@ -154,18 +155,36 @@ func (x running) stale() bool {
 	return old && (x.reportedAt == nil || x.reportedAt.Sub(latest(x.since, x.steeredAt, x.receivedAt)) < staleGrace)
 }
 
-// settleLeft is how much longer x waits, its agent idle, before it ends. With its transcript whole (its
-// last entry is text, from just before the idle) that is settle after both came; else lateGrace.
+// isWhole reports whether a turn's transcript, whose newest entry began at last, has all its agent wrote: its
+// host said at wholeAt that it had read it to the end, the agent no longer running, and that is no older than
+// the agent's status now (updated), nor than that entry. Nothing in the entries themselves tells: a message still
+// on its way in chunks looks like a short one. The timeline of an agent that is closed or gone is read no more,
+// so what counts for it is only that the entry's own end was read.
+func isWhole(status string, wholeAt, updated, last *time.Time) bool {
+	if wholeAt == nil || last != nil && (wholeAt.Before(*last) || updated != nil && updated.Before(*last)) {
+		return false
+	}
+	switch status {
+	case "", "closed":
+		return true
+	}
+	return updated != nil && !wholeAt.Before(*updated)
+}
+
+func (x running) whole() bool {
+	return x.heard && isWhole(x.agentStatus, x.wholeAt, x.updatedAt, x.lastAt)
+}
+
+// settleLeft is how much longer x waits, its agent idle, before it ends. With its transcript known to be
+// whole that is settle after the idle and its newest entry came; else lateGrace.
 func (x running) settleLeft(settle time.Duration, now time.Time) time.Duration {
 	left := x.idleSince.Add(lateGrace).Sub(now)
-	if x.heard && x.endsOnText && x.updatedAt != nil && x.lastAt != nil {
-		if gap := x.updatedAt.Sub(*x.lastAt); gap >= 0 && gap <= idleGap {
-			came := *x.idleSince // no later than this, nor than the host's last report
-			if x.reportedAt != nil && x.reportedAt.Before(came) {
-				came = *x.reportedAt
-			}
-			left = min(left, latest(came, x.receivedAt).Add(settle).Sub(now))
+	if x.whole() {
+		came := *x.idleSince // no later than this, nor than the host's last report
+		if x.reportedAt != nil && x.reportedAt.Before(came) {
+			came = *x.reportedAt
 		}
+		left = min(left, latest(came, x.receivedAt).Add(settle).Sub(now))
 	}
 	return left
 }

@@ -336,8 +336,6 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	chatter2 := agentOf(second)
 	write(worker, "assistant_message", "Round: still checking.")
 	write(chatter2, "assistant_message", "Nothing tomorrow.")
-	// Move chatter2 to idle right after its last words: an idle that comes later than idleGap after
-	// the last words waits lateGrace.
 	r.daemon.MoveAgent(chatter2, "idle")
 	r.wait("both transcripts", func() bool {
 		return stored(chatter2) == strings.Join(want[chatter2], "\n") && stored(worker) == strings.Join(want[worker], "\n")
