@@ -16,6 +16,10 @@ Read `README.md` first.
 - The run that Intelligence says is next to land goes first; everyone else keeps the order they came
   in. The waiting command prints who runs, who is ahead and why: report that, not a guess, and do not
   stop and start it again, which loses your place. `make test-line` prints the line at any time.
+- Keep package tests at `-p 2` or lower. On Linux with delegated systemd user scopes, the
+  package command and its children share 7 GiB with swap disabled. If it hits the limit, narrow
+  the run or, after checking available memory, set `INTELLIGENCE_TEST_PACKAGE_MIB` for that
+  command (README, Test capacity).
 - One package's tests need only one of the host's two lighter slots: `make test-pkg
   PKG=./internal/whatsnew` (the shared warm Postgres, or ephemeral with
   `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), or `scripts/with-test-capacity --package go test ...`. The whole

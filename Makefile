@@ -20,7 +20,7 @@ NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 12 ]; then echo 6; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi)
 GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
 GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
-GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
+GO_TEST_FLAGS = -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
 
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
@@ -99,6 +99,8 @@ lint-go:
 
 # Run one package's tests with the same canonical flags and warm Postgres so cache entries match.
 # It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.
+# Explicit flags take precedence over the package wrapper's GOFLAGS.
+test-pkg: override GO_TEST_P := 2
 test-pkg:
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
 	scripts/with-test-postgres --package env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"

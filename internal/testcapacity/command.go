@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const usage = `usage: testcapacity [--package] command [args...]
@@ -18,6 +20,8 @@ const usage = `usage: testcapacity [--package] command [args...]
 Runs command under this host's test capacity: a full suite, one at a time on the host, or with
 --package one package's tests, which need only one of the two slots. A command that names every
 package (./...) is a full suite either way. --status prints the full-suite line.`
+
+const packageLimitEnv = "INTELLIGENCE_TEST_PACKAGE_MIB"
 
 // Main is the testcapacity command. It returns the exit code: the command's own.
 func Main(args []string, getenv func(string) string, stderr io.Writer) int {
@@ -42,13 +46,23 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
+	single = single && !everyPackage(args)
+	limit := int64(7 * 1024)
+	if value := getenv(packageLimitEnv); single && value != "" {
+		mib, err := strconv.ParseUint(value, 10, 63-20) // bytes must fit in int64
+		if err != nil || mib == 0 {
+			fmt.Fprintf(stderr, "%s must be a positive whole number of MiB\n", packageLimitEnv)
+			return 2
+		}
+		limit = int64(mib)
+	}
 	wd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	hostname, _ := os.Hostname()
-	lease, err := Acquire(ctx, Request{Dir: dir, Package: single && !everyPackage(args), Legacy: LegacyLock(getenv, hostname),
+	lease, err := Acquire(ctx, Request{Dir: dir, Package: single, Legacy: LegacyLock(getenv, hostname),
 		WorkDir: realPath(wd), Command: commandWords(args), Landing: askServer, Out: stderr})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -60,6 +74,26 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = lease.Files
 	cmd.Env = append(os.Environ(), "INTELLIGENCE_TEST_CAPACITY_HELD=1")
+	if single {
+		// Preserve filters (including go env -w settings) and give Go the
+		// same parallelism through arbitrary scripts as through make.
+		flags := getenv("GOFLAGS")
+		if flags == "" {
+			out, _ := exec.CommandContext(ctx, "go", "env", "GOFLAGS").Output()
+			flags = strings.TrimSpace(string(out))
+		}
+		cmd.Env = append(cmd.Env, "GOFLAGS="+strings.TrimSpace(flags+" -p=2"))
+		if code, ok := limitedPackage(ctx, cmd, limit, stderr); ok {
+			return code
+		}
+	}
+	return run(ctx, cmd, stderr, nil)
+}
+
+func run(ctx context.Context, cmd *exec.Cmd, stderr io.Writer, killGroup func()) int {
+	if ctx.Err() != nil {
+		return 1
+	}
 	// The child inherits the lease too, so killing this wrapper does not admit another suite while
 	// that child is still alive. No other suite is signaled.
 	if err := cmd.Start(); err != nil {
@@ -68,10 +102,20 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	var err error
 	select {
 	case <-ctx.Done():
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		err = <-done
+		if killGroup == nil {
+			err = <-done
+		} else {
+			select {
+			case err = <-done:
+			case <-time.After(2 * time.Second):
+				killGroup()
+				err = <-done
+			}
+		}
 	case err = <-done:
 	}
 	var exit *exec.ExitError

@@ -9337,6 +9337,26 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB -p
   6 -parallel 12`) for two at once. A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.
+- **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper also appends
+  `-p=2` to `GOFLAGS` so a direct `scripts/with-test-capacity --package go test ...` or a
+  script starts at most two Go test programs at a time by default. Keep any explicit `-p` at
+  two or less, since command-line flags override `GOFLAGS`. This leaves `-parallel` (tests
+  within one program) alone.
+
+  On Linux with a systemd user manager, `busctl` and delegated cgroup v2 memory control,
+  the command and all its children share **7 GiB of RAM and no swap**. A Go heap target alone
+  misses race detector memory and child processes such as browsers. In three uncached
+  `internal/web` race runs on a 24-core host, adding each run's RAM and swap peaks gave
+  4.81–5.31 GiB. The peaks can occur at different times. The limit leaves about 32% above
+  the largest sum without shifting pressure into swap. A package that exceeds it stops as
+  a group and the wrapper reports why. When a larger test needs room and the host has it,
+  set a positive whole number of MiB, for example
+  `INTELLIGENCE_TEST_PACKAGE_MIB=8192 make test-pkg PKG=./internal/web`.
+
+  The shared warm Postgres and one-shot Docker containers run outside this process tree.
+  A local Postgres started as a child shares the limit. Nested scripts share the outer
+  lease and budget. Without a usable user scope and kernel support (including Macs and
+  ordinary containers), the command still runs under the slot lease without a memory cap.
 - **The line.** Suites go in the order they came. While one waits it prints who runs now, who is ahead
   and why, again whenever that changes; `make test-line` (`scripts/with-test-capacity --status`)
   prints the line at any time. Each command keeps a ticket in the lock directory, locked for as long
