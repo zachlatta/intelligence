@@ -401,6 +401,7 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 	}
 
 	// The last step: the run succeeds and its container goes, after a last checkpoint.
+	g.keepsItsWork(run)
 	if code, msg := g.sockMove(run, orch, `{"move":"done","summary":"checked"}`); code != http.StatusOK {
 		t.Fatalf("%d %s", code, msg)
 	}

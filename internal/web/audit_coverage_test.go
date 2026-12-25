@@ -116,6 +116,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-runs/{id}/retry":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/moves":                   {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/answers":                 {Trail: "audit_events"},
+	"POST /api/workflow-runs/{id}/live-checks":             {Trail: "workflow_run_events"},
+	"POST /api/live-checks/{id}/close":                     {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/answer-resolution":       {Trail: "audit_events"},
 	"POST /api/workflow-runs/{id}/answer-dismissal":        {Trail: "workflow_run_events"},
 	"POST /api/workflow-runs/{id}/secrets":                 {Trail: "workflow_run_events"},

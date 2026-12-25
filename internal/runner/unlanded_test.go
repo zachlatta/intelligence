@@ -1,0 +1,133 @@
+package runner
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+// unlandedRig is a checkout of an origin with branch, where a run works on branch run since start.
+type unlandedRig struct {
+	t              *testing.T
+	origin, dir    string
+	start          time.Time
+	env            []string
+	base, dirOther string
+}
+
+func newUnlandedRig(t *testing.T, base string) *unlandedRig {
+	t.Helper()
+	root := t.TempDir()
+	g := &unlandedRig{t: t, origin: filepath.Join(root, "origin.git"), dir: filepath.Join(root, "run"), dirOther: filepath.Join(root, "other"),
+		start: time.Now().Add(-time.Hour), base: base, env: os.Environ()}
+	gitT(t, root, "init", "-q", "--bare", "-b", base, g.origin)
+	gitT(t, root, "clone", "-q", g.origin, g.dirOther)
+	g.write(g.dirOther, "a.txt", "a\n")
+	gitT(t, g.dirOther, "checkout", "-q", "-B", base)
+	g.commit(g.dirOther, "start")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD:"+base)
+	gitT(t, root, "clone", "-q", g.origin, g.dir)
+	gitT(t, g.dir, "checkout", "-q", "-b", "run")
+	return g
+}
+
+func (g *unlandedRig) write(dir, name, body string) {
+	g.t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+func (g *unlandedRig) commit(dir, msg string, args ...string) string {
+	g.t.Helper()
+	gitT(g.t, dir, "add", ".")
+	gitT(g.t, dir, append([]string{"commit", "-q", "-m", msg, "--date=2026-01-02T03:04:05Z"}, args...)...)
+	return gitT(g.t, dir, "rev-parse", "HEAD")
+}
+
+func (g *unlandedRig) read(count, landed int) Unlanded {
+	g.t.Helper()
+	gitT(g.t, g.dir, "fetch", "-q", "origin")
+	u, err := ReadUnlanded(g.t.Context(), g.env, g.dir, "run", "", g.start)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	if u.Count != count || len(u.Landed) != landed {
+		g.t.Fatalf("read %+v, want %d not landed and %d landed", u, count, landed)
+	}
+	return u
+}
+
+// Who wrote a commit, when, and what it is called are no evidence that its change landed.
+func TestUnlandedGoesByWhatACommitChanges(t *testing.T) {
+	t.Parallel()
+	g := newUnlandedRig(t, "main")
+	g.write(g.dir, "mine.txt", "mine\n")
+	g.commit(g.dir, "same words")
+	g.write(g.dirOther, "theirs.txt", "theirs\n")
+	g.commit(g.dirOther, "same words")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD:main")
+	g.read(1, 0)
+
+	// The same change under other words is the landing, and an amended one is new.
+	gitT(t, g.dirOther, "fetch", "-q", g.dir, "run")
+	gitT(t, g.dirOther, "cherry-pick", "--no-commit", "FETCH_HEAD")
+	g.commit(g.dirOther, "other words", "--author=Someone <someone@example.com>")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD:main")
+	g.read(0, 1)
+	g.write(g.dir, "mine.txt", "mine, amended\n")
+	g.commit(g.dir, "same words", "--amend")
+	g.read(1, 0)
+}
+
+func TestUnlandedTellsTheRunsCommitsFromThoseItRead(t *testing.T) {
+	t.Parallel()
+	g := newUnlandedRig(t, "trunk") // origin's default branch is found whatever it is called
+	gitT(t, g.dir, "remote", "set-head", "origin", "--delete")
+	g.write(g.dirOther, "theirs.txt", "theirs\n")
+	g.commit(g.dirOther, "being written now")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD:theirs")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD~1:trunk")
+	gitT(t, g.dir, "fetch", "-q", "origin")
+	gitT(t, g.dir, "checkout", "-q", "theirs")
+	u, err := ReadUnlanded(t.Context(), g.env, g.dir, "run", "trunk", g.start)
+	if err != nil || u.Count != 0 || len(u.Landed) != 0 || u.BaseRef != "origin/trunk" {
+		t.Fatalf("reading another's branch: %+v %v", u, err)
+	}
+	// A commit of its own on top is its own, also once it left that branch.
+	g.write(g.dir, "fix.txt", "fix\n")
+	fix := g.commit(g.dir, "a fix")
+	gitT(t, g.dir, "checkout", "-q", "run")
+	u, err = ReadUnlanded(t.Context(), g.env, g.dir, "run", "trunk", g.start)
+	if err != nil || !slices.Equal(u.Commits, []string{fix}) {
+		t.Fatalf("a commit on a branch it left: %+v %v", u, err)
+	}
+	// With work, and nothing to say which branch is the base, it does not guess.
+	gitT(t, g.dir, "remote", "set-head", "origin", "--delete") // a fetch sets it again
+	if _, err := ReadUnlanded(t.Context(), g.env, g.dir, "run", "", g.start); err == nil {
+		t.Fatal("read with no base branch")
+	}
+}
+
+func TestUnlandedKnowsADirectPushFromCatchingUp(t *testing.T) {
+	t.Parallel()
+	g := newUnlandedRig(t, "main")
+	g.write(g.dirOther, "theirs.txt", "theirs\n")
+	g.commit(g.dirOther, "theirs")
+	gitT(t, g.dirOther, "push", "-q", "origin", "HEAD:main")
+	gitT(t, g.dir, "pull", "-q", "--rebase", "origin", "main")
+	g.read(0, 0)
+	g.write(g.dir, "mine.txt", "mine\n")
+	mine := g.commit(g.dir, "mine")
+	gitT(t, g.dir, "push", "-q", "origin", "HEAD:main")
+	if u := g.read(0, 1); u.Landed[0] != mine {
+		t.Fatalf("landed %v, want %s", u.Landed, mine)
+	}
+	// A commit and its undoing leave nothing to land.
+	g.write(g.dir, "oops.txt", "oops\n")
+	g.commit(g.dir, "oops")
+	gitT(t, g.dir, "revert", "--no-edit", "HEAD")
+	g.read(0, 1)
+}

@@ -224,6 +224,7 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 
 		// Host-b writes its own session log and completes the run.
 		relB := writeTermClaude(t, hostB.state, run, termSessHostB, termLine3)
+		mustSockMove(t, hostB.state, run, "", `{"move":"landed","nothing":"The work stays in the run."}`)
 		mustSockMove(t, hostB.state, run, "", `{"move":"done","note":"completed on host-b"}`)
 		deliverHost(t, g, "host-b", hostB.w)
 

@@ -160,6 +160,7 @@ func TestV2FactoryTaskEndToEnd(t *testing.T) {
 	if err := g.d.Owner.QueryRow(ctx, `SELECT attested FROM repo_land_requests WHERE run_id = $1`, run).Scan(&attested); err != nil || attested != head {
 		t.Fatalf("the land's attested commit is %q (%v), want the reviewed %s", attested, err, head)
 	}
+	g.seenLive(run)
 	move(orch, `{"move":"next","summary":"landed"}`)
 	if status, _, _ := g.run(run); status != workflow.Succeeded {
 		t.Fatalf("after its land step the run is %s", status)

@@ -23,13 +23,14 @@ import (
 //   - HEAD has no commit origin's base branch lacks (an unchanged run, one that only caught up
 //     with main, one whose work main already has), or the land service landed that HEAD for the
 //     run (repo_land_requests: landed, the commit asked or the commit it landed as, so a land the
-//     service rebased counts).
+//     service rebased counts), or the run named the run that landed it or said why nothing was to
+//     land, at that HEAD (finish.go).
 //
 // Anything else is refused (409), and the run stays where it is: when the host could not read the
 // checkout, to try again; else with what to do (commit, carry on to the land step and land there,
 // land at it, or go back to it after an edit). Nothing is pushed, queued or approved by a refusal,
 // and what the caller says (a summary, a claimed push) is never evidence. Failing, going back, the
-// service's send-backs and a steer are unchanged, and so are V1 runs, runs with no repository and
+// service's send-backs are unchanged (a steer: finish.go), and so are V1 runs, runs with no repository and
 // workflows without a land step.
 func requireDelivery(ctx context.Context, tx pgx.Tx, r run, finishing bool) error {
 	if r.Runtime != RuntimeContainer || r.Repo == "" {
@@ -64,20 +65,18 @@ func requireDelivery(ctx context.Context, tx pgx.Tx, r run, finishing bool) erro
 			fmt.Fprintf(&b, " (a commit after the gates' reviews goes back for them: intelligence workflow back --run %s %s --why "+
 				"'<what changed>')", r.ID, r.Def.Steps[back].ID)
 		}
-		b.WriteString("; remove scratch, or keep it in a path the repository's .gitignore excludes. ")
+		b.WriteString("; undo edits nobody wants, and remove scratch, or keep it in a path the repository's .gitignore excludes. ")
 		writeLandNext(&b, r, land, step)
 		return refuseDelivery(b.String())
 	}
 	if rep.Ahead == 0 {
 		return nil
 	}
-	var delivered bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests WHERE run_id = $1 AND kind = 'land' AND status = 'landed'
-		AND (sha = $2 OR landed_sha = $2))`, r.ID, rep.Head).Scan(&delivered); err != nil {
+	if delivered, err := landDelivered(ctx, tx, r.ID, rep.Head); err != nil || delivered {
 		return err
 	}
-	if delivered {
-		return nil
+	if answer, err := landingAnswerOf(ctx, tx, r.ID); err != nil || answer.covers([]string{rep.Head}) {
+		return err
 	}
 	var earlier string
 	err := tx.QueryRow(ctx, `SELECT sha FROM repo_land_requests WHERE run_id = $1 AND kind = 'land' AND status = 'landed' ORDER BY id DESC LIMIT 1`,
@@ -93,6 +92,13 @@ func requireDelivery(ctx context.Context, tx pgx.Tx, r run, finishing bool) erro
 	b.WriteString(" Nothing was pushed, queued or approved.\n\n")
 	writeLandNext(&b, r, land, step)
 	return refuseDelivery(b.String())
+}
+
+// landDelivered says whether the land service landed head for runID, as it was or rebased.
+func landDelivered(ctx context.Context, tx pgx.Tx, runID, head string) (delivered bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_requests WHERE run_id = $1 AND kind = 'land' AND status = 'landed'
+		AND (sha = $2 OR landed_sha = $2))`, runID, head).Scan(&delivered)
+	return delivered, err
 }
 
 // aheadText is a count of commits past the base branch; a checkpoint's 1 means at least one.
@@ -113,8 +119,7 @@ func writeLandNext(b *strings.Builder, r run, land int, step Step) {
 		fmt.Fprintf(b, "Go back to the land step and land it there: intelligence workflow back --run %s %s --why '<what changed after "+
 			"the land>', then intelligence workflow land --run %s.", r.ID, step.ID, r.ID)
 	}
-	fmt.Fprintf(b, " Never push it yourself. If this work should not be delivered, end the run with intelligence workflow fail "+
-		"--run %s --why '<why>' instead.", r.ID)
+	b.WriteString(" Never push it yourself." + otherWays(r))
 }
 
 // deliveryRefusal is requireDelivery's refusal, so an automatic move can tell it from others.
@@ -134,7 +139,7 @@ func withCheckpointDelivery(ctx context.Context, cp *runner.CheckpointResult) co
 		return ctx
 	}
 	return context.WithValue(ctx, checkpointDeliveryKey{}, RunnerReport{Head: cp.Head, Ahead: cp.Delivery.Ahead,
-		Uncommitted: cp.Delivery.Uncommitted, HasDelivery: true})
+		Uncommitted: cp.Delivery.Uncommitted, HasDelivery: true, Landed: cp.Delivery.Landed})
 }
 
 func checkpointDeliveryFrom(ctx context.Context) RunnerReport {

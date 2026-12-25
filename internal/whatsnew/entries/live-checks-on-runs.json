@@ -1,0 +1,8 @@
+{
+  "id": "live-checks-on-runs",
+  "released": "2026-12-26",
+  "title": "A run's live check has an owner, a due time and a result",
+  "summary": "A run whose code landed now says, before it finishes, how the check of the live change went: done, with what was seen, or still open, with what to check, who does it and by when. A run that only pushed straight to the main branch needs this only when its workflow has a land step. The run's page (/workflow-runs) lists them under Live checks, and you can close an open one there with what you saw and a link. A run also cannot finish while commits it made are not on the main branch, unless it names another run that landed them or says why nothing was to land.",
+  "media": "live-checks-on-runs.png",
+  "mediaAlt": "The Live checks card of a run on a local instance with throwaway data: an open check to watch the first nightly import, its owner and due time and a form to close it, above a finished check with its result and a link to open it."
+}

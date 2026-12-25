@@ -444,7 +444,7 @@ func TestV1LandStepUnchanged(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM repo_land_requests WHERE run_id = $1`, run); n != 0 {
 		t.Fatalf("a V1 run queued %d land requests", n)
 	}
-	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "next", "summary": "landed"}); code != http.StatusOK {
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "landed", "finish": map[string]bool{"noCode": true}}); code != http.StatusOK {
 		t.Fatalf("leaving a V1 land step: %d %s", code, msg)
 	}
 }

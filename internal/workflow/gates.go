@@ -46,6 +46,8 @@ type RunnerReport struct {
 	Ahead       int
 	Uncommitted int
 	HasDelivery bool
+	Committed   int64  // when HEAD was committed, a Unix time; 0 when the host did not say
+	Landed      string // the newest commit made in the checkout that the base branch has as it is
 }
 
 type runnerReportKey struct{}
@@ -58,6 +60,9 @@ func WithRunnerReport(ctx context.Context, rep RunnerReport) context.Context {
 	if rep.Head == "" || rep.Ahead < 0 || rep.Uncommitted < 0 {
 		// The counts are about a HEAD: without one they say nothing.
 		rep.Ahead, rep.Uncommitted, rep.HasDelivery = 0, 0, false
+	}
+	if !commitRe.MatchString(rep.Landed) {
+		rep.Landed = ""
 	}
 	return context.WithValue(ctx, runnerReportKey{}, rep)
 }

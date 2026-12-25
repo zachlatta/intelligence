@@ -60,6 +60,12 @@ func landRig(t *testing.T, n int) (*v2Rig, []landRun) {
 // landRigWith is landRig with main's .intelligence/gates.yaml as given.
 func landRigWith(t *testing.T, n int, gates string) (*v2Rig, []landRun) {
 	t.Helper()
+	return landRigOn(t, n, gates, workflow.Step{ID: workflow.LandStepID, Kind: workflow.KindStep, Title: "Land and deploy", Instructions: "Land it."})
+}
+
+// landRigOn is landRigWith with last as its workflow's second and last step.
+func landRigOn(t *testing.T, n int, gates string, last workflow.Step) (*v2Rig, []landRun) {
+	t.Helper()
 	g := newV2Rig(t)
 	ctx := t.Context()
 	// The fake remote's main gets its checks.
@@ -76,7 +82,7 @@ func landRigWith(t *testing.T, n int, gates string) (*v2Rig, []landRun) {
 	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
 	d.Steps = []workflow.Step{
 		{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Do {{input}}."},
-		{ID: workflow.LandStepID, Kind: workflow.KindStep, Title: "Land and deploy", Instructions: "Land it."},
+		last,
 	}
 	wf := g.workflow("Landing", d)
 	var runs []landRun
@@ -259,6 +265,7 @@ func TestV2LandServiceLandsConcurrentRunsSerially(t *testing.T) {
 		if code, msg := g.sockMove(r.id, r.orch, `{"move":"land"}`); code != http.StatusOK || !strings.HasPrefix(msg, "Landed ") {
 			t.Fatalf("run %d land after landing: %d %s", i, code, msg)
 		}
+		g.seenLive(r.id)
 		if code, msg := g.sockMove(r.id, r.orch, `{"move":"next","summary":"landed"}`); code != http.StatusOK {
 			t.Fatalf("run %d next after landing: %d %s", i, code, msg)
 		}

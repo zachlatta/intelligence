@@ -192,6 +192,7 @@ func TestV2MixedProviderSevenAgentEndToEnd(t *testing.T) {
 
 	moveOK(orch, `{"move":"land"}`)
 	g.deliverUntil("mixed run landed", func() bool { return g.landStatuses()["landed"] == 1 })
+	g.seenLive(run)
 	moveOK(orch, `{"move":"next","summary":"landed"}`)
 	if status, _, _ := g.run(run); status != workflow.Succeeded {
 		t.Fatalf("run status = %s, want succeeded", status)
@@ -400,6 +401,7 @@ func TestV2ArchivedGateHelperEdgeCase(t *testing.T) {
 	g.daemon.SetAgents(roster...)
 	moveOK(orch, `{"move":"land"}`)
 	g.deliverUntil("8-agent run landed", func() bool { return g.landStatuses()["landed"] == 1 })
+	g.seenLive(run)
 	moveOK(orch, `{"move":"next","summary":"landed"}`)
 	g.deliver()
 

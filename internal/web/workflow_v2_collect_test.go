@@ -71,7 +71,8 @@ func TestV2RunEndsCollectTheLastCheckpoint(t *testing.T) {
 			case "done", "stopped":
 				g.workMove(run, `{"move":"next","summary":"built"}`)
 				g.deliver()
-				g.workMove(run, `{"move":"done","summary":"checked"}`)
+				g.keepsItsWork(run)
+				g.accepted(run, "", `{"move":"done","summary":"checked"}`)
 			case "cancel":
 				if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/cancel", `{}`, sameOriginFetch); rec.Code/100 != 2 {
 					t.Fatalf("cancel: %d %s", rec.Code, rec.Body)

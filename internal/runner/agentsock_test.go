@@ -139,6 +139,11 @@ func (e *headEngine) Exec(_ context.Context, _, _, _ string, argv []string) (Exe
 	e.mu.Unlock()
 	if len(argv) > 6 && argv[0] == "git" {
 		switch argv[6] {
+		case "log":
+			if argv[7] == "-1" {
+				return ExecResult{Output: "1700000000\n"}, nil
+			}
+			return ExecResult{Output: e.head + "\tHEAD@{1700000000}\tcheckout: moving from a to b\n"}, nil
 		case "rev-list":
 			return ExecResult{Output: "2\n"}, nil
 		case "status": // a tracked edit, a renamed file (two records) and a new file
@@ -154,7 +159,7 @@ func (e *headEngine) Exec(_ context.Context, _, _, _ string, argv []string) (Exe
 func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 	const runID = "11111111-2222-3333-4444-555555555555"
 	head := strings.Repeat("ab", 20)
-	type hit struct{ move, head, agents, ahead, uncommitted string }
+	type hit struct{ move, head, agents, ahead, uncommitted, committed, landed string }
 	var mu sync.Mutex
 	var hits []hit
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +167,8 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		var body map[string]string
 		_ = json.Unmarshal(b, &body)
 		mu.Lock()
-		hits = append(hits, hit{body["move"], r.Header.Get(HeadHeader), r.Header.Get(AgentsHeader), r.Header.Get(AheadHeader), r.Header.Get(UncommittedHeader)})
+		hits = append(hits, hit{body["move"], r.Header.Get(HeadHeader), r.Header.Get(AgentsHeader), r.Header.Get(AheadHeader), r.Header.Get(UncommittedHeader),
+			r.Header.Get(CommittedHeader), r.Header.Get(LandedHeader)})
 		mu.Unlock()
 		_, _ = io.WriteString(w, `{}`)
 	}))
@@ -180,6 +186,8 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		req.Header.Set(AgentsAllHeader, EncodeRunAgentsAll([]RunAgent{{ID: "forged"}}))
 		req.Header.Set(AheadHeader, "0") // an agent's claim that nothing needs delivering
 		req.Header.Set(UncommittedHeader, "0")
+		req.Header.Set(CommittedHeader, "1")
+		req.Header.Set(LandedHeader, strings.Repeat("0", 40))
 		resp, err := sock.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -190,16 +198,16 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		t.Fatalf("hits %+v", hits)
 	}
 	for _, h := range hits[:2] {
-		if h.head != head || h.agents != "" || h.ahead != "2" || h.uncommitted != "3" {
-			t.Errorf("%s reached the server with head %q agents %q ahead %q uncommitted %q", h.move, h.head, h.agents, h.ahead, h.uncommitted)
+		if h.head != head || h.agents != "" || h.ahead != "2" || h.uncommitted != "3" || h.committed != "1700000000" || h.landed != "" {
+			t.Errorf("reached the server as %+v", h)
 		}
 	}
-	if hits[2].head != "" || hits[2].agents != "" || hits[2].ahead != "" || hits[2].uncommitted != "" {
+	if hits[2].head != "" || hits[2].agents != "" || hits[2].ahead != "" || hits[2].uncommitted != "" || hits[2].committed != "" || hits[2].landed != "" {
 		t.Errorf("status carried %+v", hits[2])
 	}
 	// HEAD with the runner; what lies past origin's default branch with git itself, so a container
 	// whose mounted runner predates the check answers too.
-	if len(eng.argv) != 6 || strings.Join(eng.argv[0], " ") != "intelligence runner head" ||
+	if len(eng.argv) != 10 || strings.Join(eng.argv[0], " ") != "intelligence runner head" ||
 		strings.Join(eng.argv[1], " ") != "git --no-optional-locks -c core.fsmonitor=false -C app rev-list --count HEAD --not refs/remotes/origin/HEAD" ||
 		strings.Join(eng.argv[2], " ") != "git --no-optional-locks -c core.fsmonitor=false -C app status --porcelain=v1 -z --untracked-files=all" {
 		t.Errorf("ran %v", eng.argv)

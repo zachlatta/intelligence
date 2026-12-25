@@ -207,6 +207,7 @@ func TestV2ArchivedWorkersAndAncestryInStepHistory(t *testing.T) {
 		archivedRunAgent("reviewer-fresh", orch),
 		archivedRunAgent("finisher-archived", orch),
 	)
+	g.keepsItsWork(run)
 	if code, msg := g.sockMove(run, orch, `{"move":"done","summary":"finished"}`); code != http.StatusOK {
 		t.Fatalf("done with archived finisher: %d %s", code, msg)
 	}

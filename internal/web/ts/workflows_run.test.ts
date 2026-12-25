@@ -63,6 +63,28 @@ describe("workflows_run.ts", () => {
     expect(replacement.textContent).toBe("Resume again");
     expect(typeof replacement.onclick).toBe("function");
   });
+  test("closing a live check posts what was seen and the link", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+    dom = installDom({
+      url: "https://intelligence.test/workflow-runs/run-1",
+      html: `<body><main data-run-id="run-1"><div id="live"></div><p id="error" hidden></p><div id="run-side">
+        <form data-close-live-check="7"><input name="result" value=" 12 rows came in. "><input name="link" value="https://app.example.com/1"><button>Close check</button></form>
+      </div></main></body>`,
+    });
+    const posts: { url: string; body: string }[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") posts.push({ url, body: String(init.body) });
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    loadTSModule("workflows_run.ts");
+    const form = dom.document.querySelector("[data-close-live-check]") as unknown as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await tick();
+    expect(posts).toEqual([
+      { url: "/api/live-checks/7/close", body: JSON.stringify({ result: "12 rows came in.", link: "https://app.example.com/1" }) },
+    ]);
+  });
   test("prefill: dismissing a drafted reply clears an untouched draft and keeps an edited one", async () => {
     origSetInterval = globalThis.setInterval;
     globalThis.setInterval = (() => 0) as unknown as typeof setInterval;

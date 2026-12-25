@@ -2153,7 +2153,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   child token (secret broker's pdw engine), so no PDW credential enters the container.
 - **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
-  this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
+  this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|live-checks|secrets/fetch)`,
   with the host key added host-side. The host itself answers `/v2/environment/try` (Repository
   environments (V2), Trying a file). A container bot turn's socket forwards only its own turn's
   `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|owner-profile|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
@@ -4284,11 +4284,14 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   agent's `parent` and `archived` flag; missing, malformed, duplicate, contradictory, wrong-version,
   or over-limit `>500` inventories are rejected with 409 without silently truncating),
   `X-Intelligence-Runner-Ahead` (how many commits HEAD has that origin's base
-  branch lacks) and `X-Intelligence-Runner-Uncommitted` (how many uncommitted changes the checkout
-  has, tracked edits and new files Git does not ignore), the last two read with `git` in the
+  branch lacks), `X-Intelligence-Runner-Uncommitted` (how many uncommitted changes the checkout
+  has, tracked edits and new files Git does not ignore), `X-Intelligence-Runner-Committed` (when
+  HEAD was committed, a Unix time) and `X-Intelligence-Runner-Landed` (the newest commit made in the
+  checkout that the base branch has as it is), the last four read with `git` in the
   container, so one started before they were added answers too, and left out when they cannot be
-  read, to each `next`, `skip`, `done`, `back`, `review`, `land` and `base-check` it forwards; it
-  never forwards an agent's own. A gate move without a HEAD is refused (409): make it inside the
+  read or there is none, to each `next`, `skip`, `done`, `back`, `review`, `land`, `base-check`,
+  `landed` and `steer` move and each `live-checks` request it forwards; it never forwards an
+  agent's own. A gate move without a HEAD is refused (409): make it inside the
   container.
 - **Reviews.** The gate's reviewer records its verdict:
   `intelligence workflow review --run <id> pass|fail --summary <text>`, a `gate_attestations` row
@@ -4379,8 +4382,9 @@ themselves (Approved changes and holds).
   land again (from a later step, `back` to the land step first). An automatic sign-off whose
   evidence falls short stays approved and leaves the move to the orchestrator, with the reason. A
   refusal pushes, queues and approves nothing, and a caller's summary or claimed push is no
-  evidence. `fail`, `back`, the service's send-backs, a steer, a workflow without a land step, a
-  run with no repository and V1 runs are unchanged.
+  evidence. `fail`, `back`, the service's send-backs, a workflow without a land step, a
+  run with no repository and V1 runs are unchanged (Finishing has the two answers a run can give
+  instead of landing, and the rule for V1 runs, steers and workflows without a land step).
   `TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork` and
   `TestV2AutomaticSignoffEndsARunOnlyOnItsCheckpointsEvidence` run each case on a local repository
   with the service's real push.
@@ -5915,6 +5919,58 @@ before sending it back only to rebase.
   build step at once with the check's text (and a message to the orchestrator when its checker
   found it); `next` or `skip` from a work step into such a gate is refused until it is rebased, and
   from one such gate into the next sends the run back.
+
+#### Finishing
+
+A run does not end as succeeded (`done`, `next` or `skip` at its last step, a `steer`, an automatic
+sign-off) while its code is unaccounted for (`internal/workflow/finish.go`, `live_checks.go`). A
+refusal (409) changes nothing: the run stays at its step and finishes once it says what is missing.
+Runs with no commits of their own notice nothing.
+
+- **Its own commits.** As it finishes, the CLI reads a V1 run's workspace, wherever it is called from
+  (`runner.ReadUnlanded`), after fetching origin. The run's own commits are those made in that
+  checkout since the run was created, as its reflogs say, and those on the run's branch; commits of a
+  branch it only read are not. The base branch is origin's default, or in a repository with no remote
+  the local `main` or `master`, or else the branch the run's was made from.
+- **They are on the base branch.** A commit has landed when it is there as it is, when a commit there
+  makes the same change (rebased), or when the branch's whole change is there (squashed). Its author,
+  time and subject are no evidence. If commits are left, the run does one of three things: lands
+  them; names their carrier (`intelligence workflow landed --run <id> --by <run id>`: another run, on the
+  same repository, with a push recorded since the last of those commits), which a batch that resolved a
+  conflict needs; or says why nothing was to land (`landed --run <id> --nothing
+  '<why>'`). The answer is kept in `workflow_run_landing_answers` with the commits it was given for,
+  so a later commit needs its own.
+- **Evidence is required.** A finish that brings none, from an old CLI or a bare API call, is refused,
+  and so is one whose workspace is gone or unreadable: that is not a run with no code. Only a
+  workspace and a repository that are no Git checkout, or one with no work in it, are. An answer
+  given while the workspace cannot be read holds only while that is so.
+- **V2 runs** are held to it on what the host reads of the checkout, or for an automatic sign-off its
+  checkpoint. With a land step the delivery check (Land service) decides first; it takes the same two
+  answers for the HEAD they were given at.
+- **Its live check.** A run whose code landed says how the live check went. In any workflow that is a
+  run with a recorded landing, its own or that of a run it named, or with an approved change that is no
+  longer missing. A run that only pushed straight to the base branch, where Git finds its commits with
+  no landing recorded, needs one only when its workflow has a step with the id `land`: other workflows
+  push notes or state, with nothing live to look at. The steps are those of the workflow
+  version the run has, not of a later edit. Done, with what was seen:
+  `intelligence workflow live-check --run <id> --done '<what>' [--link <url>]`. Or open, with who does
+  it and by when (at most 30 days): `live-check --run <id> --open '<what to check>' --owner <bot or
+  person> --by <time, or 24h>`. It is from after the last landing, and of the commits that had landed
+  as it was recorded: a later delivery needs its own. The verified deploy of a V2 run's last land
+  (Deploy verification) is one, while nothing of the run's landed besides.
+- **Closing an open check.** Whoever does it closes it, on any of the account's hosts:
+  `intelligence workflow live-check --close <check id> --result '<what was seen>' [--link <url>]`, or in
+  the browser on the run page, under Live checks. The owner is a name, not a login, so nothing stops
+  another agent; `closed_by` keeps who did. A closed check is never rewritten.
+- **SQL.** `workflow_run_live_checks` has every check; `workflow_live_checks_open` the open ones, with
+  the run, the owner, `due_at` and `overdue`.
+- **Not held to it:** `fail`, `cancel`, and runs that started before the rule
+  (`workflow_runs.finish_rule` is false).
+
+The routes are `POST /api/workflow-runs/{id}/moves` (`{"move":"landed","by"}` or
+`{"move":"landed","nothing"}`), `POST /api/workflow-runs/{id}/live-checks` (`{"done","link"}` or
+`{"open","owner","by"}`, the run's host key) and `POST /api/live-checks/{id}/close`
+(`{"result","link"}`, any of the account's host keys or a signed-in browser).
 
 #### Approved changes and holds
 
@@ -9786,11 +9842,14 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
-  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check"}` and `Authorization: Bearer <the run's host's key>`:
-  `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch) and `check` (how a V1 run's
-  rebased commit stands against the approved one) from the worktree. Answers
+  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check", "by", "nothing", "finish"}` and `Authorization: Bearer <the run's host's key>`:
+  `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch), `check` (how a V1 run's
+  rebased commit stands against the approved one) and `finish` (a V1 run's own commits against its base branch) from the
+  worktree. `landed` takes `by` (the run that landed this one's commits) or `nothing` (why nothing was to land). Answers
   `{"message"}`, what the agent reads next; 400 or 409 (with the reason as the message) for a move
   that cannot be made, 404 for a run not on that host.
+- `POST /api/workflow-runs/{id}/live-checks` and `POST /api/live-checks/{id}/close`: record a run's
+  live check, and close an open one (Its live check, above).
 - `GET /workflows/email`: the mailbox (connect, the account holder's own addresses, disconnect) and
   what each email did.
 - `POST /api/gmail/sign-in` with `{}`: `{"url", "paste"}`, Google's consent page; `paste` when the

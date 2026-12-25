@@ -102,6 +102,7 @@ func (g *signoffRig) main(files map[string]string) {
 type v1Land struct {
 	g              *signoffRig
 	id, orch, work string
+	commits        int
 }
 
 func (g *signoffRig) start(files map[string]string) *v1Land {
@@ -119,8 +120,19 @@ func (g *signoffRig) start(files map[string]string) *v1Land {
 	// The CLI rebases with the checkout's own identity: the image build's host has none.
 	e2eGit(g.t, r.work, "config", "user.name", "Run")
 	e2eGit(g.t, r.work, "config", "user.email", "run@example.com")
+	r.worksIn(r.work)
 	r.commit(files)
 	return r
+}
+
+// worksIn makes dir the run's workspace, as its host reports it.
+func (r *v1Land) worksIn(dir string) {
+	r.g.t.Helper()
+	r.work = dir
+	if _, err := r.g.d.Owner.Exec(r.g.t.Context(), `INSERT INTO workspaces (host, id, directory) VALUES ('host-1', $1, $2)
+		ON CONFLICT (host, id) DO UPDATE SET directory = $2`, "w-"+r.orch, dir); err != nil {
+		r.g.t.Fatal(err)
+	}
 }
 
 func (r *v1Land) commit(files map[string]string) {
@@ -128,8 +140,9 @@ func (r *v1Land) commit(files map[string]string) {
 	for p, body := range files {
 		writeIn(r.g.t, r.work, p, body)
 	}
+	r.commits++
 	e2eGit(r.g.t, r.work, "add", ".")
-	e2eGit(r.g.t, r.work, "commit", "-q", "-m", "the run's change")
+	e2eGit(r.g.t, r.work, "commit", "-q", "-m", fmt.Sprintf("%s, change %d", r.orch, r.commits))
 }
 
 func (r *v1Land) cli(agent string, args ...string) (int, string) {

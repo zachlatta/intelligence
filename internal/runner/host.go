@@ -160,12 +160,14 @@ type CheckpointResult struct {
 type Delivery struct {
 	Ahead       int `json:"ahead"`
 	Uncommitted int `json:"uncommitted"`
+	// Landed is the newest commit the run made that the base branch has as it is ("" for none).
+	Landed string `json:"landed,omitempty"`
 }
 
 // deliveryOf is the Delivery a checkpoint's meta shows: its bundle holds HEAD's commits that
 // origin's base branch lacks, its diff the uncommitted changes (ignored files left out).
 func deliveryOf(meta Meta) *Delivery {
-	d := &Delivery{}
+	d := &Delivery{Landed: meta.Landed}
 	if meta.Bundle != nil {
 		d.Ahead = 1
 	}

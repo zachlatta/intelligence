@@ -171,7 +171,7 @@ func TestRunEndWakesRunWaitingOnIt(t *testing.T) {
 
 			switch outcome {
 			case workflow.Succeeded:
-				if code, msg := moveAny(t, h, key, holder, map[string]any{"move": "done", "summary": "Finished without another landing"}); code != http.StatusOK {
+				if code, msg := moveAny(t, h, key, holder, map[string]any{"move": "done", "summary": "Finished without another landing", "finish": map[string]bool{"noCode": true}}); code != http.StatusOK {
 					t.Fatalf("done: %d %s", code, msg)
 				}
 			case workflow.Failed:

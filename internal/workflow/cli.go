@@ -85,6 +85,17 @@ The agents of a workflow run move it with these, on the run's host:
   landed    --run <id> --range <base>..<pushed>
                                        after this run pushed to the base branch itself (not through land), in its worktree:
                                        tells the other live runs on the repository what landed, so their builders rebase now
+  landed    --run <id> --by <run id> | --nothing '<why>'
+                                       for commits this run made and did not push: the run that landed them (its landing
+                                       must be recorded), or why nothing was to land. A run cannot finish while it has
+                                       commits its base branch lacks and neither is said
+  live-check --run <id> --done '<what was seen>' [--link <url>]
+  live-check --run <id> --open '<what to check>' --owner <bot or person> --by <RFC3339 or duration>
+                                       how the landed change does live: a run whose code landed finishes only after one of these
+                                       (one that only pushed straight to its base branch, only if its workflow has a land step)
+  live-check --close <check id> --result '<what was seen>' [--link <url>]
+                                       close an open check, of any run, from any of the account's hosts. Open ones:
+                                       intelligence sql 'SELECT * FROM workflow_live_checks_open ORDER BY due_at'
   steer     --run <id> --into <run id> --note <file>|- [--deliverable <link or name>]
                                        hand this request to the live run on the same deliverable; finishes this run
 
@@ -104,7 +115,7 @@ The agents of a workflow run move it with these, on the run's host:
   answer-proposal --proposal <id> --question <id> --note <file>|- [--reopen]
                                       post a dispatched question's Markdown answer
 
-Free-text flags (--summary, --why, --now, --reason, --not-needed, --text) take literal text, @<file>, or - for standard input.
+Free-text flags (--summary, --why, --now, --reason, --not-needed, --nothing, --done, --open, --result, --text) take literal text, @<file>, or - for standard input.
 Text with $, backticks or ! goes in single quotes or through - or @<file>, because double quotes let the shell eat $569.
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).
 To read runs, their events, steps and agents, use read-only SQL: intelligence sql -h.`
@@ -130,6 +141,10 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		}
 	} else if len(args) > 0 && args[0] == "answer" {
 		path, body, warnings, err = parseAnswerCLI(args[1:], stdin)
+	} else if len(args) > 0 && args[0] == "live-check" {
+		path, body, warnings, err = parseLiveCheckCLI(args[1:], stdin, func(run string) *FinishReport {
+			return repoFinish(ctx, run, false, getenv, client)
+		})
 	} else if len(args) > 0 && args[0] == "input" {
 		path, body, warnings, err = parseInputCLI(args[1:], stdin)
 		if err == nil && agentSock(getenv) != "" {
@@ -154,7 +169,10 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 				err = errors.New("base-check runs in the run's worktree: a git checkout whose origin has its base branch")
 			}
 		}
-		if err == nil && m.Move == "landed" {
+		if err == nil && (m.Move == "done" || m.Move == "next" || m.Move == "skip" || m.Move == "steer" || m.By != "" || m.Nothing != "") {
+			m.Finish = repoFinish(ctx, run, m.Move == "next" || m.Move == "skip", getenv, client)
+		}
+		if err == nil && m.Landed != nil {
 			m.Landed, err = repoLandReport(ctx, getenv("PWD"), m.Landed)
 		}
 		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip") {
@@ -533,6 +551,8 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
 	fs.StringVar(&m.Test, "test", "", "land: the test command of a repository that declares no checks")
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
+	fs.StringVar(&m.By, "by", "", "landed: the run that landed this run's commits")
+	fs.StringVar(&m.Nothing, "nothing", "", "landed: why nothing was to land")
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
 	fs.Var(secretFlag{&secretFlags, true}, "multiline-secret", "ask: request a multi-line secret (a PEM key); repeatable")
@@ -556,7 +576,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	for _, f := range []struct {
 		name string
 		dst  *string
-	}{{"--summary", &m.Summary}, {"--why", &m.Why}, {"--now", &m.Now}} {
+	}{{"--summary", &m.Summary}, {"--why", &m.Why}, {"--now", &m.Now}, {"--nothing", &m.Nothing}} {
 		if err := text.resolve(f.name, f.dst); err != nil {
 			return m, "", nil, err
 		}
@@ -612,9 +632,17 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 			_, err = blockedByLine(m.BlockedBy, m.Why)
 		}
 	case "landed":
+		m.By, m.Nothing = strings.TrimSpace(m.By), strings.TrimSpace(m.Nothing)
+		if *landedRange == "" && (m.By != "") != (m.Nothing != "") {
+			break
+		}
+		if m.By != "" || m.Nothing != "" {
+			err = errors.New("landed takes one of --range, --by and --nothing")
+			break
+		}
 		base, pushed, ok := strings.Cut(*landedRange, "..")
 		if !ok || base == "" || pushed == "" || strings.Contains(pushed, "..") {
-			err = errors.New("landed needs --range <base branch's commit before the push>..<the pushed commit>")
+			err = errors.New("landed needs --range <base branch's commit before the push>..<the pushed commit>, --by <run id> or --nothing '<why>'")
 			break
 		}
 		m.Landed = &LandReport{Base: base, Landed: pushed}
@@ -654,6 +682,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	}
 	if err == nil && *landedRange != "" && m.Move != "landed" {
 		err = errors.New("--range goes with landed")
+	}
+	if err == nil && (m.By != "" || m.Nothing != "") && m.Move != "landed" {
+		err = errors.New("--by and --nothing go with landed")
 	}
 	if err == nil && len(pos) > 0 && m.Move != "project" && m.Move != "back" && m.Move != "suggest" && m.Move != "claim" && m.Move != "review" {
 		err = fmt.Errorf("%s takes no argument %q", m.Move, pos[0])

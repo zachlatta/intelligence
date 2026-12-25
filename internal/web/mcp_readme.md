@@ -42,6 +42,8 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Each run's first checked answer, own or through runs it steered to | `workflow_run_answer_status` (answered_at, answered_via, resolution) |
 | Expected requests overdue without a checked answer (excludes canceled, not-needed, legacy) | `workflow_runs_unanswered` (includes has_unchecked_sends, steered_to) |
 | Runs that owed an answer and ended failed or canceled without one, not retried or settled (the Needs you list) | `workflow_runs_ended_unanswered` (nothing_ran: no agent started) |
+| Live checks still owed after a landing: what, who and by when | `workflow_live_checks_open` (`overdue`); every check and its result: `workflow_run_live_checks` |
+| What a run said of commits it did not land itself | `workflow_run_landing_answers` |
 | Deliverables a run claimed before changing or publishing them | `workflow_run_claims` |
 | Run events, agents, step durations | `workflow_run_events`, `workflow_run_agents`, `workflow_run_step_times` |
 | Who sent a run's input: an MCP token or an API key | `workflow_run_events.mcp_token_id`, `api_key_id` (kind `input`) |

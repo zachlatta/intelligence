@@ -174,12 +174,16 @@ func stepRules(d Definition, i int, v Vars) string {
 	case baseCheckGate(d, i):
 		rules = "\n\n" + v.fill(BaseCheckRule)
 	case d.Steps[i].ID == LandStepID && !d.IsV2(): // a V2 run's land service reports its lands
-		rules = "\n\n" + v.fill(LandApprovalRule) + "\n\n" + v.fill(LandReportRule) + "\n\n" + v.fill(LandingPlaceRule)
+		rules = "\n\n" + v.fill(LandApprovalRule) + "\n\n" + v.fill(LandReportRule) + "\n\n" + v.fill(LandingPlaceRule) + "\n\n" +
+			v.fill(LandedElsewhereRule) + "\n\n" + v.fill(LiveCheckRule)
 	case d.Steps[i].Kind == KindSignoff:
 		rules = "\n\n" + v.fill(SignoffHoldRule)
 	}
 	if d.IsV2() {
 		rules += v2StepRules(d, i, v)
+		if d.Steps[i].ID == LandStepID && v.Repo != "" {
+			rules += "\n\n" + v.fill(LiveCheckRule)
+		}
 	}
 	return rules
 }
@@ -420,6 +424,9 @@ func noticeText(n landNotice, shown string) (what, text string) {
 // landed records the push r made to its base branch itself (a V1 run; a V2 run's land service
 // tells the other runs itself). MoveRun tells the other live runs once it commits.
 func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if m.By != "" || m.Nothing != "" {
+		return e.answerLanding(ctx, tx, r, m)
+	}
 	l := m.Landed
 	switch {
 	case r.Runtime == RuntimeContainer:
@@ -455,15 +462,18 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 			if err := e.event(ctx, tx, r, "land_unchecked", ptr(r.Step), nil, warn); err != nil {
 				return "", err
 			}
-			return "Recorded: " + text + ". Warning (land_unchecked): " + warn, nil
+			return "Recorded: " + text + ". Warning (land_unchecked): " + warn + liveCheckNext(r), nil
 		}
 	}
-	return "Recorded: " + text + ".", nil
+	return "Recorded: " + text + "." + liveCheckNext(r), nil
 }
 
 // reportText is the text a move's land report, base check, change and land check carry, which MoveRun validates.
 func reportText(m Move) string {
-	var parts []string
+	parts := []string{m.By, m.Nothing}
+	if m.Finish != nil {
+		parts = append(parts, m.Finish.Error, m.Finish.BaseRef)
+	}
 	if m.Landed != nil {
 		parts = append(parts, m.Landed.Base, m.Landed.Landed)
 		parts = append(parts, m.Landed.Renamed...)
@@ -584,17 +594,7 @@ func repoBaseCheck(ctx context.Context, dir string) *runner.BaseCheck {
 	if top == "" {
 		return nil
 	}
-	branch := "main"
-	if ref, err := exec.CommandContext(ctx, "git", "-C", top, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output(); err == nil {
-		if b := strings.TrimPrefix(strings.TrimSpace(string(ref)), "refs/remotes/origin/"); runner.ValidBranch(b) {
-			branch = b
-		}
-	}
-	fctx, cancel := context.WithTimeout(ctx, baseFetchTimeout)
-	defer cancel()
-	// A fetch that fails leaves the last one: the check then reads what it can.
-	_ = exec.CommandContext(fctx, "git", "-C", top, "fetch", "--quiet", "--no-tags", "origin",
-		"+refs/heads/"+branch+":refs/remotes/origin/"+branch).Run()
+	branch := fetchOrigin(ctx, top)
 	c, err := runner.CheckBase(ctx, os.Environ(), top, "HEAD", "origin/"+branch)
 	if err != nil {
 		return nil

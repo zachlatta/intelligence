@@ -592,6 +592,7 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 	if aerr == nil && uerr == nil {
 		rep.Ahead, rep.Uncommitted, rep.HasDelivery = ahead, uncommitted, true
 	}
+	rep.Committed, rep.Landed = runnerLanding(r)
 	ctx = workflow.WithRunnerReport(ctx, rep)
 	msg, err := a.wf.MoveRun(ctx, host, r.PathValue("id"), m)
 	if err == nil && m.Move != "summarize" { // labeling a run must not start it or another queued run
@@ -1823,6 +1824,11 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		liveChecks, err := readLiveChecks(ctx, v.pool, id, cfg.Now())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		var waitTarget workflow.RunWaitTarget
 		if run.Status == workflow.Waiting || run.Status == workflow.ParkedSignoff {
 			waitTarget, err = workflow.EvaluateRunWaitTarget(ctx, v.pool, run.ID, cfg.Now())
@@ -1841,7 +1847,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
 			"DevboxTeardownAt": devboxTeardownAt, "DevboxTeardownIn": devboxTeardownIn,
-			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "ActiveStandingInputs": activeStanding, "Embed": embedded(w, r)})
+			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "ActiveStandingInputs": activeStanding, "LiveChecks": liveChecks, "Embed": embedded(w, r)})
 	}
 }
 
@@ -2051,6 +2057,10 @@ func (e runEvent) Line() string {
 			return e.Text
 		}
 		return "Canceled"
+	case "live_check":
+		return "Live check. " + e.Text
+	case "landed_by", "nothing_to_land":
+		return linkRuns(e.Text)
 	case "claim":
 		return "Claimed " + e.Text
 	case "model_override":

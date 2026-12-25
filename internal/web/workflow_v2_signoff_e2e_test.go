@@ -358,6 +358,7 @@ func TestV2AsyncSignoffAutoApprovalEndingRunWakesWaiter(t *testing.T) {
 	waiter, _ := g.startedRun(wf, "wait on holder")
 
 	g.commit(work, "docs.txt", "small doc update\n")
+	g.keepsItsWork(holder)
 	g.workMove(holder, `{"move":"next","summary":"updated docs"}`)
 	if code, body := g.moveCode(waiter, `{"move":"status","now":"Waiting on holder sign-off","waitingOn":"`+holder+`"}`); code != http.StatusOK {
 		t.Fatalf("waiter status: %d %s", code, body)

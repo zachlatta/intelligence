@@ -683,6 +683,13 @@
   <div class="standing-text">{{.Text}}</div>
   <div class="standing-foot"><span class="meta mono">{{short .ID}}</span><button type="button" class="btn sm ghost" data-withdraw-standing="{{.ID}}">Withdraw</button></div>
 </li>{{end}}</ul></div></section>{{end}}
+{{if .LiveChecks}}<section class="card side-card" id="run-live-checks"><div class="card-head"><h2>Live checks</h2><span class="meta grow">does what landed work live</span></div><div class="card-body"><ul class="live-checks">{{range .LiveChecks}}<li id="live-check-{{.ID}}">
+  {{if .ClosedAt}}<div><span class="badge green">Done</span>{{with .What}} {{.}}{{end}}</div>
+  <div class="live-result">{{.Result}}</div>
+  <div class="meta">{{with .Link}}<a href="{{.}}" rel="noopener noreferrer">Open the result</a> · {{end}}{{at .ClosedAt "short"}} by {{.ClosedBy}}</div>
+  {{else}}<div><span class="badge{{if .Overdue}} orange{{end}}">{{if .Overdue}}Overdue{{else}}Open{{end}}</span> {{.What}}</div>
+  <div class="meta">{{.Owner}} · by {{at .DueAt "short"}}</div>
+  {{if not $.Embed}}<form class="live-close" data-close-live-check="{{.ID}}"><input name="result" required maxlength="4000" aria-label="What was seen" placeholder="What was seen"><input name="link" type="url" maxlength="2000" aria-label="Link to the result (optional)" placeholder="Link (optional)"><button class="btn sm">Close check</button></form>{{end}}{{end}}</li>{{end}}</ul></div></section>{{end}}
 {{if .Run.Answers}}<section class="card"><div class="card-head"><h2>Answers sent</h2></div><div class="card-body"><ul class="events">{{range .Run.Answers}}<li><b>{{.Channel}}</b> · message <code>{{.MessageID}}</code> · thread <code>{{.ThreadID}}</code> · {{at .SentAt "full"}} · {{if .Checked}}checked{{else}}unchecked{{end}}</li>{{end}}</ul></div></section>{{end}}
 {{with .StartedBySchedule}}<section class="card"><div class="card-head"><h2>Started by a schedule</h2><span class="grow"></span><a class="btn sm ghost" href="/schedules">All schedules</a></div><div class="card-body"><p><a href="/schedules/{{.ID}}">{{.Name}}</a> <span class="meta">{{.When}}</span></p></div></section>{{end}}
 {{if .VoiceMemos}}<section class="card"><div class="card-head"><h2>Voice memo that started this run</h2><span class="grow"></span><a class="btn sm ghost" href="/workflows/voice-memos">All voice memos</a></div><div class="card-body">{{template "voice-memo-rows" .VoiceMemos}}</div></section>{{end}}

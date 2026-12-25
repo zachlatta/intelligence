@@ -130,6 +130,22 @@ function bind(): void {
     };
   });
 
+  document.querySelectorAll<HTMLFormElement>("[data-close-live-check]").forEach((form) => {
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const value = (name: string) => form.querySelector<HTMLInputElement>(`[name=${name}]`)?.value.trim() ?? "";
+      const btn = form.querySelector("button");
+      if (btn) btn.disabled = true;
+      try {
+        await post(`/api/live-checks/${form.dataset.closeLiveCheck ?? ""}/close`, { result: value("result"), link: value("link") });
+        void refresh(true);
+      } catch (e) {
+        err(e instanceof Error ? e.message : String(e));
+        if (btn) btn.disabled = false;
+      }
+    };
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-delete-secret]").forEach((btn) => {
     btn.onclick = async () => {
       if (!confirm("Delete this secret? Agents on the run's host can no longer fetch it.")) return;

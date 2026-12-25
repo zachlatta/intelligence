@@ -1735,6 +1735,11 @@ type Move struct {
 	Recheck bool `json:"recheck,omitempty"`
 	// landed: the push to the base branch a V1 run made itself, read by the CLI in its worktree
 	Landed *LandReport `json:"landed,omitempty"`
+	// landed, for commits this run did not push: By, the run that did, or Nothing, why none was to land
+	By      string `json:"by,omitempty"`
+	Nothing string `json:"nothing,omitempty"`
+	// done, next, skip, steer, landed: the run's own commits against its base branch, read by the CLI (finish.go)
+	Finish *FinishReport `json:"finish,omitempty"`
 	// base-check, next, skip: how the worktree's branch stands against origin's default branch, read
 	// by the CLI after fetching it; nil outside a git checkout
 	Base *runner.BaseCheck `json:"base,omitempty"`
@@ -2176,6 +2181,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	case "base-check":
 		return e.baseCheck(ctx, tx, r, m)
 	case "steer":
+		if err := e.requireFinish(ctx, tx, r, m, true); err != nil {
+			return "", err
+		}
 		if err := e.steer(ctx, tx, r, &m); err != nil {
 			return "", err
 		}
@@ -2237,6 +2245,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		// A V2 run with a land step does not end, or leave that step, with work the land service
 		// has not delivered (delivery.go).
 		if err := requireDelivery(ctx, tx, r, m.Move == "done" || r.Step >= last); err != nil {
+			return "", err
+		}
+		if err := e.requireFinish(ctx, tx, r, m, m.Move == "done" || r.Step >= last); err != nil {
 			return "", err
 		}
 		text := m.Summary

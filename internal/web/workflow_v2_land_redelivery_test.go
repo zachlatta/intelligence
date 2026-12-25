@@ -251,6 +251,7 @@ func TestV2LandRecoversFromUncertainThroughEquivalent(t *testing.T) {
 	}
 	e2eGit(t, a.work, "fetch", "-q", "origin")
 	e2eGit(t, a.work, "reset", "-q", "--hard", "origin/main")
+	g.seenLive(a.id)
 	if code, out := g.sockMove(a.id, a.orch, `{"move":"next","summary":"landed"}`); code != http.StatusOK {
 		t.Fatalf("next after the reset: %d %s", code, out)
 	}

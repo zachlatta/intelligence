@@ -77,6 +77,7 @@ func TestAHeldApprovalWaitsOnTheOtherRunThenLands(t *testing.T) {
 				if status, _ := r.step(); status != workflow.Waiting || r.hold() != "waiting" {
 					t.Fatalf("the land ended a hold on the watch (run %s, hold %s)", status, r.hold())
 				}
+				other.must(other.orch, "live-check", "--run", other.id, "--done", "the page shows the new line")
 				other.must(other.orch, "next", "--summary", "watched")
 			}
 			r.at("signoff")

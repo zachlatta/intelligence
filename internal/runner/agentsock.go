@@ -26,9 +26,9 @@ import (
 const gitCredentialRoute = "/v2/git-credential"
 
 // runAgentRoute is a server route an agent in the run's container may call through its socket, for
-// its own run only: moves, suggestions, answers, secret fetches and the end of the schedule that
-// started it (scheduleEndAction).
-var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|secrets/fetch|schedule/end)$`)
+// its own run only: moves, suggestions, answers, live checks, secret fetches and the end of the
+// schedule that started it (scheduleEndAction).
+var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|live-checks|secrets/fetch|schedule/end)$`)
 
 // scheduleEndAction is a run's request to end the schedule that started it. It alone of the run
 // routes goes with the run's credential and container, which the server binds it to.
@@ -72,6 +72,10 @@ const (
 	// check rests on them.
 	AheadHeader       = "X-Intelligence-Runner-Ahead"
 	UncommittedHeader = "X-Intelligence-Runner-Uncommitted"
+	// CommittedHeader is when HEAD was committed (a Unix time), and LandedHeader the newest commit
+	// made in the checkout that the base branch has as it is, absent when there is none.
+	CommittedHeader = "X-Intelligence-Runner-Committed"
+	LandedHeader    = "X-Intelligence-Runner-Landed"
 )
 
 const RunAgentsInventoryVersion = 1
@@ -101,7 +105,7 @@ const (
 // stampedMoves are the moves the socket adds HEAD and the run's agents to (and syncs changed
 // session metadata before forwarding). base-check is included so a stale base-check sending a
 // gate back preserves gate-step agent history and session attribution on the gate step.
-var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true, "land": true, "base-check": true}
+var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true, "land": true, "base-check": true, "landed": true, "steer": true}
 
 func movesStamped(body []byte) bool {
 	var m struct {
@@ -284,7 +288,7 @@ func DecodeRunnerAgentHeaders(legacyVals, allVals []string) ([]RunAgent, bool) {
 // cannot say or the full inventory is invalid or over-limit), read within a few seconds. It
 // returns the raw validated roster so the caller can reuse it for pre-transition session metadata
 // sync without a second daemon read.
-func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agentsVisible, agentsAll, ahead, uncommitted string, roster []paseo.Agent) {
+func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agentsVisible, agentsAll string, held map[string]string, roster []paseo.Agent) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if r.st.Repo != "" && m.cfg.Engine != nil {
@@ -294,7 +298,7 @@ func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agentsVisible
 			}
 		}
 		if head != "" {
-			ahead, uncommitted = m.deliveryReport(ctx, r)
+			held = m.deliveryReport(ctx, r)
 		}
 	}
 	if c, err := m.Paseo(ctx, r.st.RunID); err == nil {
@@ -312,18 +316,20 @@ func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agentsVisible
 			}
 		}
 	}
-	return head, agentsVisible, agentsAll, ahead, uncommitted, roster
+	return head, agentsVisible, agentsAll, held, roster
 }
 
 // deliveryReport reads, with git in the run's container (so a container started before this was
 // added answers too), how many commits HEAD has that origin's base branch lacks and how many
-// uncommitted changes the checkout has, untracked files Git ignores left out. Each is "" when it
-// could not be read.
-func (m *Manager) deliveryReport(ctx context.Context, r *run) (ahead, uncommitted string) {
+// uncommitted changes the checkout has, untracked files Git ignores left out, when HEAD was
+// committed and what the run made that the base branch has, by header. Each is "" when it could not
+// be read.
+func (m *Manager) deliveryReport(ctx context.Context, r *run) map[string]string {
 	_, name, err := CloneURL(r.st.Repo)
 	if err != nil {
-		return "", ""
+		return nil
 	}
+	var ahead, uncommitted string
 	base := "refs/remotes/origin/HEAD"
 	if r.st.Base != "" {
 		base = "refs/remotes/origin/" + r.st.Base
@@ -347,7 +353,15 @@ func (m *Manager) deliveryReport(ctx context.Context, r *run) (ahead, uncommitte
 		}
 		uncommitted = strconv.Itoa(n)
 	}
-	return ahead, uncommitted
+	committed, _ := gitIn("log", "-1", "--format=%ct", "HEAD")
+	return map[string]string{AheadHeader: ahead, UncommittedHeader: uncommitted, CommittedHeader: strings.TrimSpace(committed),
+		LandedHeader: newestLanded(func(args ...string) (string, error) {
+			out, ok := gitIn(args...)
+			if !ok {
+				return "", errors.New("git failed in the run's container")
+			}
+			return strings.TrimSpace(out), nil
+		}, base)}
 }
 
 // agentProxy serves one run container's agent socket. The container never holds the host key or
@@ -432,6 +446,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if m[2] == "moves" {
 			stamp = movesStamped(b)
 		}
+		stamp = stamp || m[2] == "live-checks"
 		if m[2] == scheduleEndAction {
 			withRoot, withContainer = true, true
 		}
@@ -463,7 +478,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if stamp {
 		// What the run's HEAD, agents and undelivered work are, from the host, never from the agent:
 		// the server's gate attestations, reviewer checks and delivery check rest on them.
-		head, agentsVisible, agentsAll, ahead, uncommitted, roster := p.m.runnerReport(r.Context(), p.r)
+		head, agentsVisible, agentsAll, held, roster := p.m.runnerReport(r.Context(), p.r)
 		if len(roster) > 0 {
 			// Best-effort pre-transition session metadata sync from the same validated roster so a
 			// short-lived worker first appears on the right step before the move or review lands.
@@ -472,11 +487,10 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if head != "" {
 			req.Header.Set(HeadHeader, head)
 		}
-		if ahead != "" {
-			req.Header.Set(AheadHeader, ahead)
-		}
-		if uncommitted != "" {
-			req.Header.Set(UncommittedHeader, uncommitted)
+		for h, v := range held {
+			if v != "" {
+				req.Header.Set(h, v)
+			}
 		}
 		if agentsVisible != "" {
 			req.Header.Set(AgentsHeader, agentsVisible)

@@ -635,6 +635,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/moves", a.moveRun)
 	mux.HandleFunc("POST /api/workflow-runs/{id}/answers", a.recordRunAnswer)
 	mux.HandleFunc("POST /api/workflow-runs/{id}/answer-resolution", a.recordRunAnswerResolution)
+	mux.HandleFunc("POST /api/workflow-runs/{id}/live-checks", a.recordLiveCheck)
+	mux.HandleFunc("POST /api/live-checks/{id}/close", a.closeLiveCheck)
 	mux.HandleFunc("POST /api/workflow-runs/{id}/answer-dismissal", a.write(a.dismissRunAnswer))
 	mux.HandleFunc("GET /workflows", a.page(func(v viewer) http.HandlerFunc { return workflowsPage(cfg, v) }))
 	mux.HandleFunc("GET /bots", a.page(a.botsNextPage))

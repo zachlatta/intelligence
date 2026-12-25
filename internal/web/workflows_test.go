@@ -33,9 +33,18 @@ func catalogWith(rep hostclient.Report, provider string) hostclient.Report {
 }
 
 // move is what `intelligence workflow` sends, with host's key.
+// Its workspace holds no code, as the CLI would say of it when the move may end the run.
 func move(t *testing.T, h http.Handler, key, run string, m map[string]string) (int, string) {
 	t.Helper()
-	body, _ := json.Marshal(m)
+	sent := map[string]any{}
+	for k, v := range m {
+		sent[k] = v
+	}
+	switch m["move"] {
+	case "done", "next", "skip", "steer":
+		sent["finish"] = map[string]bool{"noCode": true}
+	}
+	body, _ := json.Marshal(sent)
 	rec := call(t, anon(h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", string(body), map[string]string{"Authorization": "Bearer " + key})
 	var out struct {
 		Message string `json:"message"`

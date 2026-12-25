@@ -1185,6 +1185,23 @@
         }
       };
     });
+    document.querySelectorAll("[data-close-live-check]").forEach((form) => {
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const value = (name) => form.querySelector(`[name=${name}]`)?.value.trim() ?? "";
+        const btn = form.querySelector("button");
+        if (btn)
+          btn.disabled = true;
+        try {
+          await post(`/api/live-checks/${form.dataset.closeLiveCheck ?? ""}/close`, { result: value("result"), link: value("link") });
+          refresh(true);
+        } catch (e) {
+          err(e instanceof Error ? e.message : String(e));
+          if (btn)
+            btn.disabled = false;
+        }
+      };
+    });
     document.querySelectorAll("[data-delete-secret]").forEach((btn) => {
       btn.onclick = async () => {
         if (!confirm("Delete this secret? Agents on the run's host can no longer fetch it."))

@@ -150,6 +150,8 @@ type Meta struct {
 	// Change is what the run would land (its commits and uncommitted work) since its merge base with
 	// BaseCommit, as a V2 sign-off classifies it; nil when there is no base commit to compare with.
 	Change *signoff.Diff `json:"change,omitempty"`
+	// Landed is the newest commit made in the checkout that BaseCommit has as it is.
+	Landed string `json:"landed,omitempty"`
 }
 
 // File is one checkpoint file's size and SHA-256.
@@ -749,6 +751,7 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string, 
 		if bc, err := git(ctx, env, repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+m.Base); err == nil {
 			m.BaseCommit = bc
 			since = []string{"--not", bc}
+			m.Landed = newestLanded(func(args ...string) (string, error) { return git(ctx, env, repo, args...) }, bc)
 		}
 	}
 	count, err := git(ctx, env, repo, append([]string{"rev-list", "--count", "HEAD"}, since...)...)

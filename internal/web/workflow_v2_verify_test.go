@@ -183,6 +183,7 @@ func TestV2DeployVerificationTimesOutAndReports(t *testing.T) {
 	if code, msg := g.sockMove(r.id, r.orch, `{"move":"land"}`); code != http.StatusOK || !strings.Contains(msg, "failed verification") {
 		t.Fatalf("land after the failure: %d %s", code, msg)
 	}
+	g.seenLive(r.id)
 	if code, msg := g.sockMove(r.id, r.orch, `{"move":"next","summary":"reported"}`); code != http.StatusOK {
 		t.Fatalf("next after reporting: %d %s", code, msg)
 	}

@@ -110,7 +110,7 @@ func depCompleteRun(t *testing.T, eng *workflow.Engine, d dbtest.DB, host, runID
 	if err := eng.CommandUpdated(ctx, cmdID); err != nil {
 		t.Fatalf("CommandUpdated: %v", err)
 	}
-	if _, err := eng.MoveRun(ctx, host, runID, workflow.Move{Move: "done", Summary: doneSummary}); err != nil {
+	if _, err := eng.MoveRun(ctx, host, runID, workflow.Move{Move: "done", Summary: doneSummary, Finish: &workflow.FinishReport{NoCode: true}}); err != nil {
 		t.Fatalf("MoveRun done: %v", err)
 	}
 }

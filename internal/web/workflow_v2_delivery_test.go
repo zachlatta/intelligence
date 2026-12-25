@@ -64,8 +64,7 @@ func (g *v2Rig) accepted(run, agent, body string) string {
 // is pushed, queued or approved by it; nor does a caller's summary claiming a push count. Once the
 // service lands it (a real push to the local repository), the run finishes. An edit after a land
 // needs landing again; a land the service rebased counts for the commit asked; and an unchanged
-// run, a run that only caught up with main, a run that fails or goes back, and a workflow without
-// a land step end as before.
+// run, a run that only caught up with main, and a run that fails or goes back end as before.
 func TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork(t *testing.T) {
 	t.Parallel()
 	g, runs := landRig(t, 6)
@@ -135,6 +134,7 @@ func TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork(t *testing.T) {
 		g.refused(early.id, early.orch, body, 1, "not delivered", "1 uncommitted change", "intelligence workflow land --run "+early.id)
 	}
 	e2eGit(t, early.work, "checkout", "--", "report.md")
+	g.seenLive(early.id)
 	g.accepted(early.id, early.orch, `{"move":"next","summary":"landed"}`)
 	if status, _, _ := g.run(early.id); status != workflow.Succeeded {
 		t.Fatalf("after its land the run is %s", status)
@@ -173,6 +173,7 @@ func TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork(t *testing.T) {
 	if got := g.remoteGit("show", "main:edit.md"); got != "two" {
 		t.Fatalf("main's edit.md is %q", got)
 	}
+	g.seenLive(edit.id)
 	g.accepted(edit.id, edit.orch, `{"move":"next","summary":"landed both"}`)
 	if status, _, _ := g.run(edit.id); status != workflow.Succeeded {
 		t.Fatalf("after its second land the edit run is %s", status)
@@ -230,6 +231,7 @@ func TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork(t *testing.T) {
 	g.refused(noReport.id, noReport.orch, `{"move":"next","summary":"landed"}`, 1, "not delivered", "intelligence workflow land --run "+noReport.id)
 	g.accepted(noReport.id, noReport.orch, `{"move":"land"}`)
 	g.deliverUntil("the second version landed", func() bool { return g.landStatuses()["landed"] == 5 })
+	g.seenLive(noReport.id)
 	g.accepted(noReport.id, noReport.orch, `{"move":"next","summary":"landed"}`)
 	if status, _, _ := g.run(noReport.id); status != workflow.Succeeded {
 		t.Fatalf("the landed run is %s", status)
@@ -238,7 +240,7 @@ func TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork(t *testing.T) {
 		t.Fatalf("main's other.md is %q", got)
 	}
 
-	// A deliberate workflow without a land step ends with its new commit, as before.
+	// A deliberate workflow without a land step ends with its new commit once it says it stays there.
 	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
 	d.Steps = []workflow.Step{{ID: "build", Kind: workflow.KindStep, Title: "Write the report", Instructions: "Write {{input}}."}}
 	g.deliver() // the finished runs' container removals
@@ -253,6 +255,8 @@ func TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork(t *testing.T) {
 	}
 	g.daemon.SetAgents(agents...)
 	g.commit(work, "report.md", "# Kept in the run\n")
+	g.refused(run, orch, `{"move":"done","summary":"wrote the report"}`, 0, "not on the base branch", "--nothing '<why>'")
+	g.keepsItsWork(run)
 	g.accepted(run, orch, `{"move":"done","summary":"wrote the report"}`)
 	if status, _, _ := g.run(run); status != workflow.Succeeded {
 		t.Fatalf("the run without a land step is %s", status)
@@ -276,7 +280,7 @@ func TestV2AutomaticSignoffEndsARunOnlyOnItsCheckpointsEvidence(t *testing.T) {
 	type started struct{ id, orch, work string }
 	var runs []started
 	var agents []map[string]any
-	for _, input := range []string{"a clean report", "an edited report"} {
+	for _, input := range []string{"a clean report", "an edited report", "an unchecked report"} {
 		g.deliver()
 		id, work := g.startedRun(wf, input)
 		var orch string
@@ -289,12 +293,15 @@ func TestV2AutomaticSignoffEndsARunOnlyOnItsCheckpointsEvidence(t *testing.T) {
 		g.daemon.SetAgents(agents...)
 	}
 	for i, r := range runs {
-		name := []string{"clean.md", "edited.md"}[i]
+		name := []string{"clean.md", "edited.md", "unchecked.md"}[i]
 		g.commit(r.work, name, "# Report\n")
 		g.accepted(r.id, r.orch, `{"move":"next","summary":"wrote it"}`)
 		g.deliver()
 		g.accepted(r.id, r.orch, `{"move":"land"}`)
 		g.deliverUntil("the run landed", func() bool { return g.landStatuses()["landed"] == i+1 })
+		if i == 0 {
+			g.seenLive(r.id)
+		}
 		g.accepted(r.id, r.orch, `{"move":"next","summary":"landed"}`) // into the sign-off; its checkpoint is queued
 		if i == 1 {
 			// Edited after the land, before the sign-off's checkpoint reads the checkout.
@@ -303,13 +310,22 @@ func TestV2AutomaticSignoffEndsARunOnlyOnItsCheckpointsEvidence(t *testing.T) {
 		g.deliver() // the checkpoint, and the decision it leads to
 	}
 
-	clean, edited := runs[0], runs[1]
+	clean, edited, unchecked := runs[0], runs[1], runs[2]
 	if status, _, _ := g.run(clean.id); status != workflow.Succeeded {
 		t.Fatalf("the clean run is %s after its automatic sign-off", status)
 	}
 	if status, _, step := g.run(edited.id); status != workflow.Running || step != 2 {
 		t.Fatalf("the edited run is %s at step %d, want running at its sign-off", status, step)
 	}
+	// One that landed and says nothing of its live check is approved and stays too.
+	if status, _, step := g.run(unchecked.id); status != workflow.Running || step != 2 {
+		t.Fatalf("the unchecked run is %s at step %d, want running at its sign-off", status, step)
+	}
+	if msg := g.lastMessageTo(unchecked.orch, "%live check%"); !strings.Contains(msg, "stays approved") || !strings.Contains(msg, "live-check --run "+unchecked.id) {
+		t.Fatalf("the unchecked run's orchestrator was told:\n%s", msg)
+	}
+	g.seenLive(unchecked.id)
+	g.accepted(unchecked.id, unchecked.orch, `{"move":"next","summary":"checked"}`)
 	var decision string
 	if err := g.d.Owner.QueryRow(t.Context(), `SELECT decision FROM signoff_reviews WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, edited.id).Scan(&decision); err != nil || decision != "auto" {
 		t.Fatalf("the edited run's sign-off is %q (%v), want approved automatically", decision, err)
@@ -317,8 +333,10 @@ func TestV2AutomaticSignoffEndsARunOnlyOnItsCheckpointsEvidence(t *testing.T) {
 	if msg := g.lastMessageTo(edited.orch, "%uncommitted%"); !strings.Contains(msg, "stays approved") || !strings.Contains(msg, "intelligence workflow next --run "+edited.id) {
 		t.Fatalf("the orchestrator was told:\n%s", msg)
 	}
-	// Its orchestrator commits nothing more: it drops the edit and moves on itself.
+	// Its orchestrator commits nothing more: it drops the edit, records its live check and moves on itself.
 	e2eGit(t, edited.work, "checkout", "--", "edited.md")
+	g.refused(edited.id, edited.orch, `{"move":"next","summary":"dropped the stray edit"}`, 2, "live check")
+	g.seenLive(edited.id)
 	g.accepted(edited.id, edited.orch, `{"move":"next","summary":"dropped the stray edit"}`)
 	if status, _, _ := g.run(edited.id); status != workflow.Succeeded {
 		t.Fatalf("the edited run is %s", status)
