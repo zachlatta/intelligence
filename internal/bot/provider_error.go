@@ -20,7 +20,8 @@ const maxProviderErrorLen = 1000
 
 // Provider/API error patterns observed in recorded transcripts across antigravity, claude and codex.
 // Each matches only the provider/CLI's own error shape (status code, reset phrasing, or known CLI
-// error sentence) so replies that merely talk about errors are never misclassified.
+// error sentence) so replies that merely talk about errors are never misclassified. How each begins is in
+// errorBeginnings too (cut_answer.go).
 var (
 	// Antigravity (agy) warning-prefixed provider/executor errors (standalone or appended at end).
 	antigravityWarnRe = regexp.MustCompile(

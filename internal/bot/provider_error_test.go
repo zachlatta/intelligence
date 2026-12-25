@@ -31,6 +31,10 @@ func TestDetectProviderErrorShapes(t *testing.T) {
 		{"claude sleep mid-response", "claude", "API Error: Your computer went to sleep mid-response. The response above may be incomplete."},
 		{"claude overloaded 529", "claude", `API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`},
 		{"claude auth 401", "claude", `API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}} · Please run /login`},
+		{"claude rate limit 429", "claude", "API Error: 429 Too Many Requests"},
+		{"claude server error 500", "claude", "API Error: 500 Internal Server Error"},
+		{"claude unavailable 503", "claude", "API Error: 503 Service Unavailable"},
+		{"claude cannot connect", "claude", "API Error: Unable to connect to API"},
 		{"claude oauth expired", "claude", "Failed to authenticate: OAuth session expired and could not be refreshed"},
 		{"claude not logged in", "claude", "Not logged in · Please run /login"},
 		{"claude credit balance", "claude", "Credit balance is too low"},
@@ -49,6 +53,15 @@ func TestDetectProviderErrorShapes(t *testing.T) {
 			msg, ok := DetectProviderError(c.provider, c.text)
 			if !ok || msg == "" {
 				t.Fatalf("DetectProviderError(%q, %q) = (%q, %v); want match", c.provider, c.text, msg, ok)
+			}
+			if c.name == "antigravity trailing warning" {
+				return // it begins as an answer
+			}
+			text := strings.TrimSpace(c.text)
+			for i := range text { // errorBeginnings has every shape
+				if _, ok := DetectProviderError(c.provider, text[:i]); i > 0 && !ok && !beginsUnposted(text[:i]) {
+					t.Errorf("the beginning %q would be posted", text[:i])
+				}
 			}
 		})
 	}

@@ -25,9 +25,12 @@ const (
 // beginning of a word for keeping quiet or of a provider's error, or, after a reply, were in it already. mendCut takes it away.
 const cutOff = "The end of its answer had not come when the turn ended."
 
-// errorBeginnings are how the provider errors that DetectProviderError knows begin.
+// errorBeginnings are how the provider errors that DetectProviderError knows begin; the long ones are those it knows only
+// by words further on than beginsError allows for.
 var errorBeginnings = func() []string {
-	list := []string{systemErrorPrefix, "API Error: ", "Failed to authenticate", "Invalid API key", "Not logged in", "OAuth token revoked", "OAuth token has expired",
+	list := []string{systemErrorPrefix, "API Error: ", "API Error: 429 Too Many Requests", "API Error: 500 Internal Server Error", "API Error: 503 Service Unavailable",
+		"API Error: Your computer went to sleep mid-response", "API Error: Unable to connect to API",
+		"Failed to authenticate", "Invalid API key", "Not logged in", "Not logged in · Please run /login", "OAuth token revoked", "OAuth token has expired",
 		"Credit balance is too low", "Prompt is too long", "You've hit your limit", "You've hit your usage limit",
 		"stream error: unexpected status ", "unexpected status ", "stream disconnected before completion:",
 		"You exceeded your current quota", "Your access token could not be refreshed",
