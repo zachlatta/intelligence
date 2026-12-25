@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Fail setup after migration, then after configuring the limit. In both
-// cases the one real command must still inherit the caller's cgroup.
+// Even the last setup step can fail. The one real command must still
+// inherit the caller's cgroup and lease, and return its own exit code.
 func TestPackageLateFallback(t *testing.T) {
 	requireDelegation(t)
 	original, err := os.ReadFile("/proc/self/cgroup")
@@ -22,7 +22,7 @@ func TestPackageLateFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, where := range []string{"moved", "clone3"} {
+	for _, where := range []string{"moved", "clone3", "tmpdir"} {
 		t.Run(where, func(t *testing.T) {
 			h := newHost(t)
 			// Block the first mkdir, or let it proceed and make the
@@ -46,7 +46,12 @@ for i in $(seq 1 200); do
 done
 exit 1
 `, 0755)
-			argv := []string{os.Args[0], "--package", "cat", "/proc/self/cgroup"}
+			argv := []string{os.Args[0], "--package", "sh", "-ec", `
+cat /proc/self/cgroup
+test "$INTELLIGENCE_TEST_CAPACITY_HELD" = 1
+test /proc/self/fd/3 -ef "$INTELLIGENCE_TEST_CAPACITY_DIR"/intelligence-heavy-test-*.lock
+test /proc/self/fd/4 -ef "$INTELLIGENCE_TEST_CAPACITY_DIR"/intelligence-test-line.package.run.*.json
+exit 17`}
 			trace := filepath.Join(h.logs, "trace")
 			if where == "clone3" {
 				if _, err := exec.LookPath("strace"); err != nil {
@@ -59,9 +64,12 @@ exit 1
 			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 			cmd.Env = append(os.Environ(), helperEnv+"="+asCommand, "PATH="+h.bin+":"+os.Getenv("PATH"), "BUS="+bus, "LOG="+h.logs, "WHERE="+where,
 				"INTELLIGENCE_TEST_CAPACITY_HELD=", "INTELLIGENCE_TEST_CAPACITY_DIR="+h.locks)
+			if where == "tmpdir" {
+				cmd.Env = append(cmd.Env, "TMPDIR="+filepath.Join(h.logs, "missing"))
+			}
 			out, err := cmd.Output()
-			if err != nil {
-				t.Fatal(err)
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 17 {
+				t.Fatalf("want exit 17, got %v, output %q", err, out)
 			}
 			b, err := os.ReadFile(filepath.Join(h.logs, "scope"))
 			if err != nil {

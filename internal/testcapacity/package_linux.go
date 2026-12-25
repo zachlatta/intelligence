@@ -133,17 +133,16 @@ func packageWorker(ctx context.Context, args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "cannot run within the package memory limit of %d MiB: %v\n", mib, err)
 		return 1
 	}
+	root, err := os.MkdirTemp("", "test-package-")
+	if err != nil {
+		return refuse()
+	}
 	reply.Close()
 	// Acquire gives a package exactly these two descriptors. The job
 	// receives them at the same positions as on the ordinary launch path.
 	cmd := exec.Command(args[1], args[2:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{os.NewFile(4, "slot"), os.NewFile(5, "ticket")}
-	root, err := os.MkdirTemp("", "test-package-")
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 	cleanup := filepath.Join(filepath.Dir(group.Name()), "cleanup")
 	cmd.Env = append(os.Environ(), "INTELLIGENCE_TEST_PG_ROOT="+root, "INTELLIGENCE_TEST_PG_CLEANUP="+cleanup)
 	cmd.SysProcAttr = attr
