@@ -129,8 +129,8 @@ func diedAwayTx(ctx context.Context, tx pgx.Tx, id, why string, now time.Time) (
 	return why, err
 }
 
-// newRoutineHostTx checks the host that routine r is given (or none), and has what waits of it tried there.
-func newRoutineHostTx(ctx context.Context, tx pgx.Tx, r Routine) error {
+// checkNewRoutineHostTx checks the new host against the bot's settings and holds them until the edit commits.
+func checkNewRoutineHostTx(ctx context.Context, tx pgx.Tx, r Routine) error {
 	var account int64 // the lock holds until the routine is saved: its bot takes no repository meanwhile
 	if err := tx.QueryRow(ctx, `SELECT account_id FROM bots WHERE id = $1 FOR SHARE`, r.BotID).Scan(&account); err != nil {
 		return err
@@ -139,10 +139,7 @@ func newRoutineHostTx(ctx context.Context, tx pgx.Tx, r Routine) error {
 	if err != nil {
 		return err
 	}
-	if err := checkRoutineHost(ctx, tx, b, r.Host); err != nil {
-		return err
-	}
-	return retryOnNewHostTx(ctx, tx, r.ID)
+	return checkRoutineHost(ctx, tx, b, r.Host)
 }
 
 // ranAwayTx: a host ran the turn or gate of routine id, so it can run there again.

@@ -499,6 +499,68 @@ func TestARoutineWhoseHostIsOffSaysSo(t *testing.T) {
 	}
 }
 
+// A whole batch waiting on one computer must leave room for work here and in another account.
+func TestOfflineRoutinesLeaveDispatchRoom(t *testing.T) {
+	t.Parallel()
+	f := watched(t, ways["one turn at a time"])
+	for i := range engineBatch - 1 {
+		f.repeats(fmt.Sprint("Check ", i), "1h", attic, "")
+	}
+	once := f.once("watcher", "Reminder", 12*time.Minute, "")
+	if _, err := f.s.UpdateRoutine(f.ctx, f.ann, owner, "watcher", once.ID, RoutineSpec{Host: str(attic)}); err != nil {
+		t.Fatal(err)
+	}
+	f.die(attic)
+	f.clock.Add(time.Hour)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM bot_turns t JOIN bot_routine_firings x ON x.turn_id = t.id
+		WHERE t.status = 'queued' AND t.start_delayed_since = $1 AND t.error LIKE '%attic-box is not connected%'
+			AND x.reason LIKE '%attic-box is not connected%'`, f.clock.Now()); n != engineBatch {
+		t.Fatalf("%d runs say why they wait, want %d", n, engineBatch)
+	}
+	if r := f.routine(once.ID); r.Status != RoutineActive || !strings.Contains(r.StatusReason, "attic-box is not connected") {
+		t.Fatalf("one-time routine = %s %q", r.Status, r.StatusReason)
+	}
+
+	home := f.repeats("Inbox", "10m", "", "")
+	f.host(f.bob, "host-2")
+	f.bot(f.bob, "helper")
+	other, err := f.s.CreateRoutine(f.ctx, f.bob, owner, "helper", RoutineSpec{Name: str("Notes"), Instructions: str("Read."), Every: str("10m")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(10 * time.Minute)
+	f.pass()
+	for id, want := range map[string]string{home.ID: "host-1", other.ID: "host-2"} {
+		if c, _, ok := f.started(f.routineTurn(id)); !ok || c.Host != want {
+			t.Errorf("newly due run on %q, want %q on the first pass", c.Host, want)
+		}
+	}
+	if len(f.push.msgs) != 1 || !strings.Contains(f.push.msgs[0].Body, "attic-box") {
+		t.Fatalf("want one outage alert, got %+v", f.push.msgs)
+	}
+
+	// The computer reports again without Paseo. Refresh the reason without resetting the wait.
+	f.comeBack(attic)
+	f.exec(`UPDATE hosts SET connected = false WHERE name = $1`, attic)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status = 'queued' AND start_delayed_since = $1
+		AND error LIKE '%Paseo does not run%'`, *once.RunAt); n != engineBatch {
+		t.Errorf("%d runs have the new reason and original wait, want %d", n, engineBatch)
+	}
+	f.clock.Add(2 * time.Minute)
+	f.pass()
+	f.wasExpired(once)
+	if len(f.push.msgs) != 1 {
+		t.Errorf("repeated outage alert: %+v", f.push.msgs)
+	}
+	f.exec(`UPDATE hosts SET connected = true WHERE name = $1`, attic)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting' AND away AND host = $1`, attic); n != 1 {
+		t.Errorf("%d away starts on reconnect, want one immediately", n)
+	}
+}
+
 // A run whose computer died under it does not hold the routine's owner in the dark either.
 func TestARunWhoseHostDiedIsTold(t *testing.T) {
 	t.Parallel()
@@ -675,6 +737,47 @@ func TestWhichHostARoutineMayHave(t *testing.T) {
 	set("")
 	if n := f.count(`SELECT count(*) FROM bot_routines WHERE host IS NULL`); n != 1 {
 		t.Error("a cleared host is not NULL")
+	}
+}
+
+func TestChangingRoutineHostWhileWaiting(t *testing.T) {
+	t.Parallel()
+	for name, edit := range map[string]RoutineSpec{
+		"clear and pause":     {Host: str(""), Status: str(RoutinePaused)},
+		"move and reschedule": {Host: str("spare-box"), Every: str("2h")},
+		"move only":           {Host: str("spare-box")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := watched(t, ways["one turn at a time"])
+			f.host(f.ann, "spare-box")
+			f.laneHosts()
+			r := f.repeats("Boiler", "30m", attic, "")
+			f.die(attic)
+			f.clock.Add(30 * time.Minute)
+			f.pass()
+			id := f.routineTurn(r.ID)
+			f.clock.Add(alertAfter)
+			f.pass()
+			if f.count(`SELECT count(*) FROM bot_turns WHERE id = $1 AND status = 'queued' AND start_delayed_since IS NOT NULL AND start_failures = 0`, id) != 1 {
+				t.Fatal("expected a run waiting for its computer without a failed start")
+			}
+			if _, err := f.s.UpdateRoutine(f.ctx, f.ann, owner, "watcher", r.ID, edit); err != nil {
+				t.Fatal(err)
+			}
+			if f.count(`SELECT count(*) FROM bot_routines WHERE id = $1 AND host_alerted_at IS NOT NULL`, r.ID) != 0 {
+				t.Error("kept the old computer's outage alert")
+			}
+			f.pass()
+			turn, _ := f.turn(id)
+			if edit.Status != nil || edit.Every != nil {
+				if turn.Status != TurnCanceled || turn.Host != "" {
+					t.Errorf("waiting run = %s on %q, want canceled without a start", turn.Status, turn.Host)
+				}
+			} else if turn.Status != TurnStarting || turn.Host != "spare-box" {
+				t.Errorf("waiting run = %s on %q, want starting on the new computer immediately", turn.Status, turn.Host)
+			}
+		})
 	}
 }
 

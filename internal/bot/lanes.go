@@ -179,18 +179,21 @@ func turnRank(t, b string) string {
 }
 
 // dispatchSQL is the turns that dispatch starts, in their order: at most $1, as of $2, where a bot with no
-// max_turns runs $3 at once.
+// max_turns runs $3 at once. A run already waiting on an offline computer takes only a spare
+// place in the batch, to refresh its reason. Its first try and its first pass back keep their rank.
 func dispatchSQL() string {
 	return `SELECT q.id::text, q.account_id FROM (
 			SELECT DISTINCT ON (t.bot_id, t.lane_id) t.id, t.account_id, t.created_at,
 				` + turnRank("t", "b") + ` AS rank,
+				t.start_delayed_since IS NOT NULL AND EXISTS (SELECT 1 FROM bot_routines r
+					WHERE r.id = t.routine_id AND r.host <> b.host AND host_off(r.host, $2) <> '') AS waiting_for_host,
 				(t.kind = 'comms' OR ` + hasPlace("t", "b", "coalesce(b.max_turns, $3::int)") + `) AS place FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 			WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
 			  AND coalesce(CASE WHEN t.kind = 'comms' THEN t.topic_due_at ELSE t.start_retry_at END, $2) <= $2
 			  AND (t.kind <> 'comms' OR NOT ` + topicWaits("coalesce(b.max_turns, $3::int)", "$2") + `)
 			  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.lane_id = t.lane_id AND ` + blocksNextTurn("$2") + `)
 			ORDER BY t.bot_id, t.lane_id, CASE WHEN b.owner_main THEN ` + turnRank("t", "b") + ` END, t.created_at, t.id) q
-		WHERE q.place ORDER BY q.rank, q.created_at, q.id LIMIT $1`
+		WHERE q.place ORDER BY q.waiting_for_host, q.rank, q.created_at, q.id LIMIT $1`
 }
 
 // dispatch starts the next queued turn of each free lane of each active bot, in turnRank's order, while

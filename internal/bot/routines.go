@@ -462,7 +462,7 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 		return err
 	}
 	if r.Host != was {
-		if err := newRoutineHostTx(ctx, tx, *r); err != nil {
+		if err := checkNewRoutineHostTx(ctx, tx, *r); err != nil {
 			return err
 		}
 	}
@@ -476,7 +476,13 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 		return err
 	}
 	if r.Status == RoutinePaused || spec.hasCadence() {
-		return dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, now)
+		// A host change clears start_delayed_since, which may be the only sign a run is waiting.
+		if err := dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, now); err != nil {
+			return err
+		}
+	}
+	if r.Host != was {
+		return retryOnNewHostTx(ctx, tx, r.ID)
 	}
 	return nil
 }
