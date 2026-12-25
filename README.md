@@ -7305,6 +7305,14 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     - An opening from the device counts in `page_loads` too, with next to no wait for the server; and
       since the browser asks the server for the page all the same (navigation preload), it costs the
       server one page that nobody reads.
+  - *Every active bot's main chat is saved ahead* (`ts/bots_next/ahead.ts`), so that one not opened on this
+    device yet opens from it too. Once the open chat is ready and the page idle, the app reads the chats that
+    are missing, or whose bot has a newer message than when they were saved, one at a time and of each only
+    what is not here (`?have=`). It stops while a chat opens, and does nothing on a hidden page, for a
+    reader who saves data, or before the server has said whose page it is; the same chat is read again after a
+    minute at the soonest. Reading a stream marks nothing as read. The limits are those of the copy (1.5 MB and
+    15 chats): a chat saved ahead has at most a fifteenth of the room, with its newest messages if it has more,
+    takes no other's place, and is the first to go when a chat the reader opens needs it.
   - `/bots` opens without a connection: `sw.js` serves the static page, and the app shows the bot
     list and the last chats read from the browser's storage (`ts/bots_next/offline_cache.ts`),
     marked Offline with when they were saved and with nothing shown as live. `sw.js` does so when

@@ -59,6 +59,7 @@ interface ThreadMeta {
   accessedAt: number;
   bytes: number;
   messages?: number[]; // the ids of what is saved; an older version did not say
+  asOf?: string; // when its bot's newest message came, as the bot list said when this was saved
 }
 
 interface CacheMeta {
@@ -196,7 +197,7 @@ export class OfflineCache {
   private readonly debounceMs: number;
   private readonly now: () => number;
   private pendingRoster: { accountId: string; roster: BotRosterRow[] } | null = null;
-  private readonly pendingThreads = new Map<string, { accountId: string; botId: string; thread: ThreadState }>();
+  private readonly pendingThreads = new Map<string, { accountId: string; botId: string; thread: ThreadState; asOf: string }>();
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private idleHandle: number | undefined;
   private disabled = false;
@@ -222,7 +223,7 @@ export class OfflineCache {
       const t = record(raw);
       if (!t || !texts(t, "threadId", "botId")) return [];
       return [{ threadId: String(t.threadId), botId: String(t.botId), accessedAt: Number(t.accessedAt) || 0, bytes: Number(t.bytes) || 0,
-        ...(Array.isArray(t.messages) && { messages: t.messages.filter((id) => typeof id === "number") }) }];
+        ...(typeof t.asOf === "string" && { asOf: t.asOf }), ...(Array.isArray(t.messages) && { messages: t.messages.filter((id) => typeof id === "number") }) }];
     });
     return { accountId: m.accountId, savedAt: typeof m.savedAt === "string" ? m.savedAt : "", roster: m.roster as BotRosterRow[], threads };
   }
@@ -258,9 +259,9 @@ export class OfflineCache {
   }
 
   /** scheduleThread coalesces thread writes and runs them when idle (or on flush). Never saves a historical window. */
-  scheduleThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
+  scheduleThread(accountId: string, botId: string, threadId: string, thread: ThreadState, asOf = ""): void {
     if (this.disabled || !accountId || !threadId || !thread.ready || thread.windowed) return;
-    this.pendingThreads.set(threadId, { accountId, botId, thread });
+    this.pendingThreads.set(threadId, { accountId, botId, thread, asOf });
     this.scheduleFlush();
   }
 
@@ -301,7 +302,7 @@ export class OfflineCache {
       const entries = [...this.pendingThreads.entries()];
       this.pendingThreads.clear();
       for (const [threadId, item] of entries) {
-        this.saveThread(item.accountId, item.botId, threadId, item.thread);
+        this.saveThread(item.accountId, item.botId, threadId, item.thread, item.asOf);
       }
     }
   }
@@ -320,7 +321,7 @@ export class OfflineCache {
     this.writeMeta(meta);
   }
 
-  saveThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
+  saveThread(accountId: string, botId: string, threadId: string, thread: ThreadState, asOf = ""): void {
     if (this.disabled || !accountId || !threadId || !thread.ready || thread.windowed) return;
     const meta = this.ensureAccount(accountId);
     const clean = sanitizeThread(thread);
@@ -328,7 +329,7 @@ export class OfflineCache {
     if (bytes > this.maxBytes) return;
 
     const rest = meta.threads.filter((t) => t.threadId !== threadId);
-    rest.push({ threadId, botId, accessedAt: this.now(), bytes, messages: clean.messages.map((m) => m.id) });
+    rest.push({ threadId, botId, accessedAt: this.now(), bytes, messages: clean.messages.map((m) => m.id), asOf });
     rest.sort((a, b) => a.accessedAt - b.accessedAt); // oldest first for LRU eviction
 
     let total = rest.reduce((sum, t) => sum + t.bytes, 0);
@@ -343,6 +344,37 @@ export class OfflineCache {
     if (!wroteThread) return;
     meta.threads = rest;
     this.writeMeta(meta);
+  }
+
+  /** lacks says whether a chat is not saved, or not as it is since asOf, and there is room to save it ahead (saveAhead). */
+  lacks(accountId: string, threadId: string, asOf: string): boolean {
+    const meta = this.readMeta();
+    if (this.disabled || !accountId || !asOf || (meta && meta.accountId !== accountId)) return false;
+    const saved = meta?.threads.find((t) => t.threadId === threadId);
+    if (saved) return saved.asOf !== asOf;
+    const threads = meta?.threads ?? [];
+    return threads.length < this.maxThreads && threads.reduce((sum, t) => sum + t.bytes, this.maxBytes / this.maxThreads) <= this.maxBytes;
+  }
+
+  /**
+   * saveAhead saves a chat the reader has not asked for, in the room there is: it takes no other chat's
+   * place, and is the first to go when one the reader opens needs it. When it has more than its share, its
+   * newest messages are saved. It answers whether any were.
+   */
+  saveAhead(accountId: string, botId: string, threadId: string, thread: ThreadState, asOf: string): boolean {
+    if (!accountId || !thread.ready || thread.windowed || !this.lacks(accountId, threadId, asOf)) return false;
+    const meta = this.ensureAccount(accountId);
+    const was = meta.threads.find((t) => t.threadId === threadId);
+    const others = meta.threads.filter((t) => t !== was);
+    const room = Math.min(this.maxBytes - others.reduce((sum, t) => sum + t.bytes, 0), Math.max(this.maxBytes / this.maxThreads, was?.bytes ?? 0));
+    const clean = sanitizeThread(thread);
+    let left = room - JSON.stringify({ ...clean, messages: [] }).length;
+    const from = clean.messages.findLastIndex((m) => (left -= JSON.stringify(m).length + 1) < 0) + 1;
+    const some = sanitizeThread({ ...clean, messages: clean.messages.slice(from) });
+    if (!some.messages.length || this.store.write(THREAD_PREFIX + threadId, some) === false) return false;
+    meta.threads = [...others, { threadId, botId, accessedAt: was?.accessedAt ?? 0, bytes: JSON.stringify(some).length, messages: some.messages.map((m) => m.id), asOf }];
+    this.writeMeta(meta);
+    return true;
   }
 
   /** load is all that is saved; at, the chat an address names, has it only with that chat, and is null without it. */

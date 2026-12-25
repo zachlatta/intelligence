@@ -30,6 +30,7 @@ import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
 import { applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
+import { Ahead } from "./ahead";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
 import { needKey, type Need } from "./needs";
@@ -187,6 +188,7 @@ export class Engine {
   private readonly tab: Tab;
   private bots: Set<string>; // the signed-in account's, when the page loaded
   private readonly cache: OfflineCache;
+  private readonly ahead: Ahead;
   private accountId: string;
   private streamDown: boolean;
   private needsBootHydration: boolean;
@@ -221,6 +223,13 @@ export class Engine {
     this.cache = new OfflineCache(local);
     this.accountId = deps.boot.account || deps.offlineSnapshot?.accountId || "";
     this.openings = new Openings(local, this.accountId);
+    this.ahead = new Ahead({
+      cache: this.cache,
+      account: () => (this.confirmed ? this.accountId : ""),
+      bots: () => this.store.get().roster,
+      open: () => this.chat?.threadId ?? "",
+      free: () => this.heard && !this.streamDown && !this.chat?.catching,
+    });
     this.streamDown = Boolean(deps.offlineSnapshot);
     this.stale = Boolean(deps.stale) || Boolean(deps.offlineSnapshot);
     this.confirmed = !deps.offlineSnapshot;
@@ -376,11 +385,12 @@ export class Engine {
     this.badge();
     this.readdress();
     this.routed(); // the bot shown may be new here
+    this.ahead.soon();
   }
 
   /** save keeps a live chat on this device, to open from next time. */
   private save(botId: string, threadId: string, t: ThreadState): void {
-    if (this.accountId && this.confirmed) this.cache.scheduleThread(this.accountId, botId, threadId, t);
+    if (this.accountId && this.confirmed) this.cache.scheduleThread(this.accountId, botId, threadId, t, this.store.get().roster.find((b) => b.id === botId)?.lastMessageAt ?? "");
   }
 
   /** vanish takes all that is shown off the page, which is about to go: it is not this reader's to see. */
@@ -412,6 +422,7 @@ export class Engine {
 
   stop(): void {
     this.openings.stop();
+    this.ahead.close();
     for (const fn of this.cleanups.splice(0)) fn();
     clearTimeout(this.offlineTimer);
     clearTimeout(this.toastTimer);
@@ -498,7 +509,11 @@ export class Engine {
     this.jump(null);
     this.resumeFrom = 0;
     this.places.save();
-    if (!threadId) return;
+    this.ahead.hold();
+    if (!threadId) {
+      this.ahead.soon();
+      return;
+    }
     // Opening a chat normally (not via ?message=) or for a message past a stale historical window
     // must leave that window so notifications for new messages open the live chat.
     const prev = this.store.get().threads[threadId];
@@ -592,6 +607,7 @@ export class Engine {
     let next = applyEvent(was, threadId, name, data, chat.copy);
     if (name === "ready") {
       chat.catching = false;
+      this.ahead.soon();
       chat.held = false; // what it was held back for may have been left meanwhile
       if (this.store.get().declined[threadId] === "") {
         this.store.set({ declined: { ...this.store.get().declined, [threadId]: asks(next, threadId) } });
@@ -992,6 +1008,7 @@ export class Engine {
   private awake(): void {
     if (document.visibilityState !== "visible") {
       this.openings.end("hidden");
+      this.ahead.hold();
       this.places.save();
       this.cache.flush();
       if (this.chat && this.awayUntil !== Infinity) this.chat.awayId = 0;
@@ -1003,6 +1020,7 @@ export class Engine {
     if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
     if (returning) this.outbox.flush(true, { abortInFlight: true, minAgeMs: 1500 });
     this.markRead();
+    this.ahead.soon();
   }
 
   reconnect(): void {
