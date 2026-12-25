@@ -2308,6 +2308,11 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 		if err != nil {
 			return nil, err
 		}
+		if t.GoalID != nil { // before anything that names the bot: two of its goals' rounds may end at once
+			if err := lockBot(ctx, tx, t.BotID); err != nil {
+				return nil, err
+			}
+		}
 		var runtime, collect, lane string
 		var ownFolder bool
 		var settled, idleSince *time.Time

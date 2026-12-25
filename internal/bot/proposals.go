@@ -70,6 +70,7 @@ type BotSnapshot struct {
 	ReflectEnabled    *bool `json:"reflectEnabled,omitempty"`
 	ReflectEveryHours int   `json:"reflectEveryHours,omitempty"`
 	TurnLimitMinutes  *int  `json:"turnLimitMinutes,omitempty"` // 0: the default
+	MaxGoals          *int  `json:"maxGoals,omitempty"`         // 0 for the default
 }
 
 // ProposalPatch is the payload of a bot_update proposal: any Patch fields plus optional file
@@ -88,7 +89,7 @@ func (p ProposalPatch) empty() bool {
 		p.Runtime == nil && p.Host == nil && p.Repo == nil && p.RepoURL == nil &&
 		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.TurnLimitMinutes == nil && p.OwnerMain == nil && p.CommsWakesEnabled == nil && p.KeepHost == nil &&
 		p.AllowEmergencyNotices == nil &&
-		p.ReflectEnabled == nil && p.ReflectEveryHours == nil &&
+		p.ReflectEnabled == nil && p.ReflectEveryHours == nil && p.MaxGoals == nil &&
 		len(p.Files) == 0 && len(p.DeleteFiles) == 0
 }
 
@@ -158,7 +159,7 @@ func snapshotFromBot(b Bot, deleted bool, files map[string]string) BotSnapshot {
 		QuietHours:            quiet,
 		Deleted:               deleted,
 	}
-	snap.ReflectEnabled, snap.ReflectEveryHours, snap.TurnLimitMinutes = &b.ReflectEnabled, b.ReflectEveryHours, &b.TurnLimitMinutes
+	snap.ReflectEnabled, snap.ReflectEveryHours, snap.TurnLimitMinutes, snap.MaxGoals = &b.ReflectEnabled, b.ReflectEveryHours, &b.TurnLimitMinutes, &b.MaxGoals
 	if !b.UpdatedAt.IsZero() {
 		u := b.UpdatedAt.UTC()
 		snap.UpdatedAt = &u
@@ -208,7 +209,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled,
-		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &b.KeepHost, &b.TurnLimitMinutes, &deleted)
+		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &b.KeepHost, &b.TurnLimitMinutes, &b.MaxGoals, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -299,7 +300,7 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 			Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 			BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: strings.TrimSpace(spec.Repo), RepoURL: strings.TrimSpace(spec.RepoURL),
-			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, TurnLimitMinutes: spec.TurnLimitMinutes, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
+			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, TurnLimitMinutes: spec.TurnLimitMinutes, MaxGoals: spec.MaxGoals, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
 			AllowEmergencyNotices: spec.AllowEmergencyNotices, ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
 		b.reflect(spec.ReflectEnabled, spec.ReflectEveryHours)
 		if b.MaxTurns == 0 {
@@ -456,6 +457,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if p.TurnLimitMinutes != nil {
 			next.TurnLimitMinutes = *p.TurnLimitMinutes
 		}
+		if p.MaxGoals != nil {
+			next.MaxGoals = *p.MaxGoals
+		}
 		if p.OwnerMain != nil {
 			next.OwnerMain = *p.OwnerMain
 		}
@@ -525,9 +529,9 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 	}
 	quietJSON, _ := json.Marshal(quiet)
 	var legacy, reflects bool
-	var every, limit int
+	var every, limit, goals int
 	var shape, color string
-	if err := tx.QueryRow(ctx, `SELECT legacy_prompt, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, coalesce(turn_limit_minutes, 0) FROM bots WHERE id = $1`, id).Scan(&legacy, &reflects, &every, &shape, &color, &limit); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT legacy_prompt, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, coalesce(turn_limit_minutes, 0), coalesce(max_goals, 0) FROM bots WHERE id = $1`, id).Scan(&legacy, &reflects, &every, &shape, &color, &limit, &goals); err != nil {
 		return err
 	}
 	if s.LegacyPrompt != nil {
@@ -545,13 +549,16 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 	if s.TurnLimitMinutes != nil {
 		limit = *s.TurnLimitMinutes
 	}
+	if s.MaxGoals != nil {
+		goals = *s.MaxGoals
+	}
 	return saveSettings(ctx, tx, Bot{ID: id, Name: s.Name, Role: s.Role, Primary: s.Primary, Status: s.Status, Provider: s.Provider,
 		Model: s.Model, Thinking: s.Thinking, BGProvider: s.BGProvider, BGModel: s.BGModel, BGThinking: s.BGThinking, Runtime: s.Runtime,
 		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji, AvatarShape: shape, AvatarColor: color,
 		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns, OwnerMain: s.OwnerMain,
 		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel, LegacyPrompt: legacy,
 		AllowEmergencyNotices: s.AllowEmergencyNotices,
-		ReflectEnabled:        reflects, ReflectEveryHours: cmp.Or(s.ReflectEveryHours, every), TurnLimitMinutes: limit}, now)
+		ReflectEnabled:        reflects, ReflectEveryHours: cmp.Or(s.ReflectEveryHours, every), TurnLimitMinutes: limit, MaxGoals: goals}, now)
 }
 
 // ApplyProposalTx applies an approved bot_create, bot_update, bot_delete or bot_unarchive proposal atomically.
@@ -577,9 +584,9 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21,
-				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, $27, nullif($28, 0), $29, $30, coalesce($31, ''), coalesce($32, ''), $33, nullif($34::int, 0))
+				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, $27, nullif($28, 0), $29, $30, coalesce($31, ''), coalesce($32, ''), $33, nullif($34::int, 0), nullif($35::int, 0))
 			RETURNING id::text`,
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,
@@ -587,7 +594,7 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel, proposed.LegacyPrompt != nil && *proposed.LegacyPrompt,
 			proposed.AllowEmergencyNotices, proposed.MaxTurns,
 			proposed.ReflectEnabled == nil || *proposed.ReflectEnabled, cmp.Or(proposed.ReflectEveryHours, DefaultReflectEveryHours),
-			proposed.AvatarShape, proposed.AvatarColor, proposed.OwnerMain, proposed.TurnLimitMinutes).Scan(&id)
+			proposed.AvatarShape, proposed.AvatarColor, proposed.OwnerMain, proposed.TurnLimitMinutes, proposed.MaxGoals).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return "", nil, false, toWorkflowErr(conflict("this account already has a bot named %s", proposed.Slug))

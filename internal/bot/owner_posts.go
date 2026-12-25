@@ -532,7 +532,7 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status, reason
 				return err
 			}
 			if waits {
-				if _, err := pauseGoalTx(ctx, tx, account, b.ID, p.GoalID, "the owner dismissed its question", "owner", s.now()); err != nil {
+				if _, err := pauseGoalTx(ctx, tx, account, b.ID, "", p.GoalID, "the owner dismissed its question", "owner", s.now()); err != nil {
 					return err
 				}
 			}

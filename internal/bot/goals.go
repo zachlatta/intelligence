@@ -303,8 +303,8 @@ func enqueueGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, g Goal, ac
 }
 
 // answerGoalTx gives goal g, which waits for the owner, their message m, and the goal goes on with
-// it: at once in a round of its own, or, while another goal of the bot runs, first in line after that
-// one, in the round enqueueGoalTurnTx makes then.
+// it: at once in a round of its own, or, while the bot runs as many goals as it may, first in line after
+// those, in the round enqueueGoalTurnTx makes then.
 func answerGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, m *Message, now time.Time) error {
 	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET goal_id = $2::uuid WHERE id = $1`, m.ID, g.ID); err != nil {
 		return err
@@ -312,15 +312,14 @@ func answerGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, 
 	if err := goalAnsweredTx(ctx, tx, g.ID, *m, now); err != nil {
 		return err
 	}
-	running, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing')
-		ORDER BY updated_at DESC LIMIT 1`, b.ID))
-	if err != nil && !errors.Is(err, ErrNotFound) {
+	running, err := runningGoalsTx(ctx, tx, b.ID)
+	if err != nil {
 		return err
 	}
-	waits := err == nil
+	waits := len(running) >= b.goalsAtOnce()
 	status, summary := GoalActive, "owner replied"
 	if waits {
-		status, summary = GoalQueued, "owner replied; waits for goal "+running.ID[:8]
+		status, summary = GoalQueued, "owner replied; waits for goal "+eachGoal(running, " or ", func(r Goal) string { return r.ID[:8] })
 	}
 	maxRounds := g.MaxRounds
 	if g.RoundCount >= maxRounds && maxRounds < MaxGoalMaxRounds { // as resumeGoalTx: it can go on
@@ -334,7 +333,8 @@ func answerGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, 
 		return err
 	}
 	if waits {
-		return postGoalNoticeMessageTx(ctx, tx, account, g, "", fmt.Sprintf("Got it. This goal goes on with your answer as soon as **%s** is done.", linkText(running.Title)), now.Add(time.Millisecond))
+		return postGoalNoticeMessageTx(ctx, tx, account, g, "", fmt.Sprintf("Got it. This goal goes on with your answer as soon as %s is done.",
+			eachGoal(running, " or ", func(r Goal) string { return "**" + linkText(r.Title) + "**" })), now.Add(time.Millisecond))
 	}
 	round := g.RoundCount + 1
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, goal_id, goal_round, goal_phase, created_by, created_at)
@@ -349,15 +349,39 @@ func answerGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, 
 	return err
 }
 
-// promoteNextGoalTx promotes the oldest queued goal of botID to active if no active/auditing goal
-// exists, one that waits with the owner's answer first.
-func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (*Goal, error) {
-	var hasRunning bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, botID).Scan(&hasRunning); err != nil {
+// runningGoalsTx is botID's active and auditing goals, the oldest first.
+func runningGoalsTx(ctx context.Context, tx pgx.Tx, botID string) ([]Goal, error) {
+	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing') ORDER BY created_at, id`, botID)
+	if err != nil {
 		return nil, err
 	}
-	if hasRunning {
-		return nil, nil
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Goal, error) { return scanGoal(r) })
+}
+
+// eachGoal is what say says of each of goals, with sep between.
+func eachGoal(goals []Goal, sep string, say func(Goal) string) string {
+	out := make([]string, len(goals))
+	for i, g := range goals {
+		out[i] = say(g)
+	}
+	return strings.Join(out, sep)
+}
+
+// goalNames are goals by id and title.
+func goalNames(goals []Goal) string {
+	return eachGoal(goals, "; ", func(g Goal) string { return g.ID[:8] + ": " + g.Title })
+}
+
+// promoteNextGoalTx promotes the oldest queued goal of botID to active if the bot runs fewer goals than it
+// may, one that waits with the owner's answer first. The caller has the bot's lock.
+func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (*Goal, error) {
+	b, err := loadBotAny(ctx, tx, account, botID)
+	if err != nil {
+		return nil, err
+	}
+	running, err := runningGoalsTx(ctx, tx, botID)
+	if err != nil || len(running) >= b.goalsAtOnce() {
+		return nil, err
 	}
 	g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals g
 		WHERE account_id = $1 AND bot_id = $2::uuid AND status = 'queued'
@@ -377,10 +401,6 @@ func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID stri
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "promoted", "", true, "", "Promoted from queue to active", now); err != nil {
 		return nil, err
 	}
-	b, err := loadBotAny(ctx, tx, account, botID)
-	if err != nil {
-		return nil, err
-	}
 	what := "Started"
 	if g.RoundCount > 0 {
 		what = "Resumed"
@@ -389,6 +409,17 @@ func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID stri
 		return nil, err
 	}
 	return &g, nil
+}
+
+// promoteGoalsTx promotes as many goals as promoteNextGoalTx finds room for, and answers how many.
+func promoteGoalsTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (n int, err error) {
+	for {
+		g, err := promoteNextGoalTx(ctx, tx, account, botID, now)
+		if err != nil || g == nil {
+			return n, err
+		}
+		n++
+	}
 }
 
 // openGoalThreadTx makes a goal's thread, titled as it is, and unless the caller posts it (opened),
@@ -465,13 +496,19 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 	if in.Start != nil {
 		start = *in.Start
 	}
-	var hasRunning bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, b.ID).Scan(&hasRunning); err != nil {
+	// those that wait go first
+	if start && b.Status == StatusActive {
+		if _, err := promoteGoalsTx(ctx, tx, account, b.ID, now); err != nil {
+			return Goal{}, err
+		}
+	}
+	running, err := runningGoalsTx(ctx, tx, b.ID)
+	if err != nil {
 		return Goal{}, err
 	}
 	status := GoalQueued
 	var nextAfter *time.Time
-	if start && !hasRunning {
+	if start && len(running) < b.goalsAtOnce() {
 		status = GoalActive
 		if in.SourceTurnID != "" && in.CreatedBy != GoalCreatedByDelegate {
 			t := now.Add(goalSelfCreateGap)
@@ -712,18 +749,40 @@ func cancelQueuedGoalTurnsTx(ctx context.Context, tx pgx.Tx, goalID, actorName s
 	return err
 }
 
-func resolveDefaultGoalForActionTx(ctx context.Context, tx pgx.Tx, account int64, botID string, statuses []string) (Goal, error) {
-	return scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
+// resolveDefaultGoalForActionTx is the goal of botID meant by who names none: one in statuses that works in
+// thread (a goal's own; "" for none), else a running one, else the last to change. Between two running goals
+// it does not guess.
+func resolveDefaultGoalForActionTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, statuses []string) (Goal, error) {
+	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
 		WHERE account_id = $1 AND bot_id = $2::uuid AND status = ANY($3)
-		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, updated_at DESC
-		LIMIT 1 FOR UPDATE`, account, botID, statuses))
+		ORDER BY thread_id::text = $4 DESC, CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, updated_at DESC
+		LIMIT 2 FOR UPDATE`, account, botID, statuses, thread)
+	if err != nil {
+		return Goal{}, err
+	}
+	goals, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Goal, error) { return scanGoal(r) })
+	if err != nil {
+		return Goal{}, err
+	}
+	if len(goals) == 0 {
+		return Goal{}, ErrNotFound
+	}
+	runs := func(g Goal) bool { return g.Status == GoalActive || g.Status == GoalAuditing }
+	if len(goals) == 2 && runs(goals[0]) && runs(goals[1]) && (goals[0].ThreadID == thread) == (goals[1].ThreadID == thread) {
+		running, err := runningGoalsTx(ctx, tx, botID)
+		if err != nil {
+			return Goal{}, err
+		}
+		return Goal{}, conflict("%d goals run: say which by its id (%s)", len(running), goalNames(running))
+	}
+	return goals[0], nil
 }
 
-func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
 	var g Goal
 	var err error
 	if strings.TrimSpace(idOrPrefix) == "" {
-		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalActive, GoalAuditing, GoalNeedsInput, GoalQueued})
+		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, thread, []string{GoalActive, GoalAuditing, GoalNeedsInput, GoalQueued})
 	} else {
 		g, err = resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
 	}
@@ -759,7 +818,7 @@ func (s *Store) PauseGoal(ctx context.Context, account int64, actor Actor, botRe
 		if err != nil {
 			return err
 		}
-		if out, err = pauseGoalTx(ctx, tx, account, b.ID, idOrPrefix, reason, actor.Name, s.now()); err != nil {
+		if out, err = pauseGoalTx(ctx, tx, account, b.ID, "", idOrPrefix, reason, actor.Name, s.now()); err != nil {
 			return err
 		}
 		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
@@ -767,11 +826,14 @@ func (s *Store) PauseGoal(ctx context.Context, account int64, actor Actor, botRe
 	return out, err
 }
 
-func resumeGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix string, preempt bool, actorName string, now time.Time) (Goal, error) {
+func resumeGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix string, preempt bool, actorName string, now time.Time) (Goal, error) {
+	if err := lockBot(ctx, tx, botID); err != nil { // a bot's own turn has not
+		return Goal{}, err
+	}
 	var g Goal
 	var err error
 	if strings.TrimSpace(idOrPrefix) == "" {
-		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalNeedsInput, GoalPaused, GoalQueued})
+		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, thread, []string{GoalNeedsInput, GoalPaused, GoalQueued})
 	} else {
 		g, err = resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
 	}
@@ -783,15 +845,23 @@ func resumeGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPref
 	default:
 		return Goal{}, conflict("goal %s is %s, not paused, needs_input or queued", g.ID[:8], g.Status)
 	}
-	running, rerr := resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalActive, GoalAuditing})
-	if rerr != nil && !errors.Is(rerr, ErrNotFound) {
-		return Goal{}, rerr
+	b, err := loadBotAny(ctx, tx, account, botID)
+	if err != nil {
+		return Goal{}, err
 	}
-	if rerr == nil && running.ID != g.ID {
-		if !preempt {
-			return Goal{}, conflict("bot already has a running goal (%s: %s); pause it first or resume with preempt", running.ID[:8], running.Title)
+	running, err := runningGoalsTx(ctx, tx, botID)
+	if err != nil {
+		return Goal{}, err
+	}
+	places := b.goalsAtOnce()
+	if len(running) >= places && !preempt {
+		if len(running) == 1 {
+			return Goal{}, conflict("bot already has a running goal (%s: %s); pause it first or resume with preempt", running[0].ID[:8], running[0].Title)
 		}
-		if _, err := pauseGoalTx(ctx, tx, account, botID, running.ID, "preempted by "+g.ID[:8], actorName, now); err != nil {
+		return Goal{}, conflict("bot already runs %d goals (%s); pause one first or resume with preempt", len(running), goalNames(running))
+	}
+	for ; len(running) >= places; running = running[:len(running)-1] { // the newest gives way
+		if _, err := pauseGoalTx(ctx, tx, account, botID, "", running[len(running)-1].ID, "preempted by "+g.ID[:8], actorName, now); err != nil {
 			return Goal{}, err
 		}
 	}
@@ -824,7 +894,7 @@ func (s *Store) ResumeGoal(ctx context.Context, account int64, actor Actor, botR
 		if err != nil {
 			return err
 		}
-		if out, err = resumeGoalTx(ctx, tx, account, b.ID, idOrPrefix, preempt, actor.Name, s.now()); err != nil {
+		if out, err = resumeGoalTx(ctx, tx, account, b.ID, "", idOrPrefix, preempt, actor.Name, s.now()); err != nil {
 			return err
 		}
 		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
@@ -832,11 +902,11 @@ func (s *Store) ResumeGoal(ctx context.Context, account int64, actor Actor, botR
 	return out, err
 }
 
-func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, thread, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
 	var g Goal
 	var err error
 	if strings.TrimSpace(idOrPrefix) == "" {
-		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalActive, GoalAuditing, GoalNeedsInput, GoalPaused, GoalQueued})
+		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, thread, []string{GoalActive, GoalAuditing, GoalNeedsInput, GoalPaused, GoalQueued})
 	} else {
 		g, err = resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
 	}
@@ -859,6 +929,9 @@ func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPref
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "canceled", "", true, reason, "Canceled: "+reason, now); err != nil {
 		return Goal{}, err
 	}
+	if err := lockBot(ctx, tx, botID); err != nil {
+		return Goal{}, err
+	}
 	if _, err := promoteNextGoalTx(ctx, tx, account, botID, now); err != nil {
 		return Goal{}, err
 	}
@@ -873,7 +946,7 @@ func (s *Store) CancelGoal(ctx context.Context, account int64, actor Actor, botR
 		if err != nil {
 			return err
 		}
-		if out, err = cancelGoalTx(ctx, tx, account, b.ID, idOrPrefix, reason, actor.Name, s.now()); err != nil {
+		if out, err = cancelGoalTx(ctx, tx, account, b.ID, "", idOrPrefix, reason, actor.Name, s.now()); err != nil {
 			return err
 		}
 		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
@@ -943,7 +1016,7 @@ func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, 
 	var p *pending
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		if out, err = pauseGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now); err != nil {
+		if out, err = pauseGoalTx(ctx, tx, account, t.BotID, t.ThreadID, cmp.Or(strings.TrimSpace(idOrPrefix), roundOf(*t)), reason, "turn:"+t.ID, now); err != nil {
 			return err
 		}
 		p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalPaused, reason, now)
@@ -960,7 +1033,7 @@ func (s *Store) HostResumeGoal(ctx context.Context, account int64, host, turnID,
 	var out Goal
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		out, err = resumeGoalTx(ctx, tx, account, t.BotID, idOrPrefix, preempt, "turn:"+t.ID, now)
+		out, err = resumeGoalTx(ctx, tx, account, t.BotID, t.ThreadID, idOrPrefix, preempt, "turn:"+t.ID, now)
 		return err
 	})
 	return out, err
@@ -972,7 +1045,7 @@ func (s *Store) HostCancelGoal(ctx context.Context, account int64, host, turnID,
 	var p *pending
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		if out, err = cancelGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now); err != nil {
+		if out, err = cancelGoalTx(ctx, tx, account, t.BotID, t.ThreadID, cmp.Or(strings.TrimSpace(idOrPrefix), roundOf(*t)), reason, "turn:"+t.ID, now); err != nil {
 			return err
 		}
 		p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalCanceled, reason, now)
@@ -1016,7 +1089,7 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		case t.GoalID != nil && *t.GoalID != "":
 			g, gerr = resolveGoalTx(ctx, tx, account, t.BotID, *t.GoalID, true)
 		default:
-			g, gerr = resolveDefaultGoalForActionTx(ctx, tx, account, t.BotID, []string{GoalActive, GoalAuditing})
+			g, gerr = turnsOwnGoalTx(ctx, tx, account, *t)
 		}
 		if gerr != nil {
 			return gerr
@@ -1050,6 +1123,34 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		return publish(ctx, tx, account, t.BotID)
 	})
 	return out, err
+}
+
+// roundOf is the goal whose round t is, or "".
+func roundOf(t Turn) string {
+	if t.GoalID == nil {
+		return ""
+	}
+	return *t.GoalID
+}
+
+// turnsOwnGoalTx is the running goal that turn t, no goal's round, checkpoints when it names none: the one it
+// made, else the one of its thread, else the only one.
+func turnsOwnGoalTx(ctx context.Context, tx pgx.Tx, account int64, t Turn) (Goal, error) {
+	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE bot_id = $1::uuid AND source_turn_id = $2::uuid AND status IN ('active', 'auditing')
+		ORDER BY created_at, id FOR UPDATE`, t.BotID, t.ID)
+	if err != nil {
+		return Goal{}, err
+	}
+	made, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Goal, error) { return scanGoal(r) })
+	switch {
+	case err != nil:
+		return Goal{}, err
+	case len(made) == 1:
+		return made[0], nil
+	case len(made) > 1:
+		return Goal{}, conflict("this turn made %d goals: say which with its id (%s)", len(made), goalNames(made))
+	}
+	return resolveDefaultGoalForActionTx(ctx, tx, account, t.BotID, t.ThreadID, []string{GoalActive, GoalAuditing})
 }
 
 // mayCheckpoint refuses turn t a checkpoint of goal g that is another turn's to make: a goal's
@@ -1094,6 +1195,10 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 		arg = strings.TrimSpace(strings.TrimPrefix(rest, fields[0]))
 	}
 	var reply string
+	own := "" // the thread, when it may be a goal's own
+	if thread != b.DefaultThreadID {
+		own = thread
+	}
 	switch sub {
 	case "", "status":
 		var err error
@@ -1106,21 +1211,21 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 			return Message{}, true, err
 		}
 	case "pause":
-		g, err := pauseGoalTx(ctx, tx, account, b.ID, arg, "paused via /goal", actor.Name, now)
+		g, err := pauseGoalTx(ctx, tx, account, b.ID, own, arg, "paused via /goal", actor.Name, now)
 		if err != nil {
 			reply = "Could not pause goal: " + err.Error()
 		} else {
 			reply = fmt.Sprintf("Paused goal `%s` — **%s** (Round %d/%d).", g.ID[:8], g.Title, g.RoundCount, g.MaxRounds)
 		}
 	case "resume":
-		g, err := resumeGoalTx(ctx, tx, account, b.ID, arg, false, actor.Name, now)
+		g, err := resumeGoalTx(ctx, tx, account, b.ID, own, arg, false, actor.Name, now)
 		if err != nil {
 			reply = "Could not resume goal: " + err.Error()
 		} else {
 			reply = fmt.Sprintf("Resumed goal `%s` — **%s** (Round %d/%d). Queuing next round.", g.ID[:8], g.Title, g.RoundCount, g.MaxRounds)
 		}
 	case "cancel":
-		g, err := cancelGoalTx(ctx, tx, account, b.ID, arg, "canceled via /goal", actor.Name, now)
+		g, err := cancelGoalTx(ctx, tx, account, b.ID, own, arg, "canceled via /goal", actor.Name, now)
 		if err != nil {
 			reply = "Could not cancel goal: " + err.Error()
 		} else {
@@ -1136,8 +1241,8 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 		if err != nil {
 			reply = "Could not create goal: " + err.Error()
 		} else if g.Status == GoalQueued {
-			reply = fmt.Sprintf("Queued goal `%s` — **%s** (will start automatically after the active goal finishes). It works in [its own thread](%s).",
-				g.ID[:8], g.Title, threadURL(b, g.ThreadID))
+			reply = fmt.Sprintf("Queued goal `%s` — **%s** (will start automatically after %s). It works in [its own thread](%s).",
+				g.ID[:8], g.Title, afterGoals(b), threadURL(b, g.ThreadID))
 		} else {
 			reply = fmt.Sprintf("Started goal `%s` — **%s** (max %d rounds). Starting Round 1 in [its own thread](%s)%s",
 				g.ID[:8], g.Title, g.MaxRounds, threadURL(b, g.ThreadID), chatDuringGoal(b))
@@ -1158,6 +1263,14 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 		return Message{}, true, err
 	}
 	return userMsg, true, nil
+}
+
+// afterGoals is what a queued goal of b waits for.
+func afterGoals(b Bot) string {
+	if n := b.goalsAtOnce(); n > 1 {
+		return fmt.Sprintf("one of its %d active goals finishes", n)
+	}
+	return "the active goal finishes"
 }
 
 func formatDurationShort(ms int64) string {

@@ -215,6 +215,8 @@ type Bot struct {
 	Repo         string `json:"repo"`
 	RepoURL      string `json:"repoUrl"`
 	NotifyPolicy string `json:"notifyPolicy"`
+	// MaxGoals is how many of its goals run at once (bots.max_goals); 0 for DefaultMaxGoals.
+	MaxGoals int `json:"maxGoals"`
 	// MaxTurns is how many of its turns run at once, one place always chat's; 0 for
 	// DefaultMaxTurns. 1 is one turn at a time, each in the bot's main folder.
 	MaxTurns int `json:"maxTurns"`
@@ -252,7 +254,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
 	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.legacy_prompt, b.owner_main,
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), ''), b.comms_wakes_enabled, b.allow_emergency_notices,
-	b.reflect_enabled, b.reflect_every_hours, b.last_reflected_at, b.avatar_shape, b.avatar_color, b.keep_host, coalesce(b.turn_limit_minutes, 0)`
+	b.reflect_enabled, b.reflect_every_hours, b.last_reflected_at, b.avatar_shape, b.avatar_color, b.keep_host, coalesce(b.turn_limit_minutes, 0), coalesce(b.max_goals, 0)`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -261,7 +263,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled, &b.AllowEmergencyNotices,
-		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &b.KeepHost, &b.TurnLimitMinutes)
+		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &b.KeepHost, &b.TurnLimitMinutes, &b.MaxGoals)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -351,6 +353,7 @@ type Spec struct {
 	NotifyPolicy          string      `json:"notifyPolicy"`
 	OwnerMain             *bool       `json:"ownerMain,omitempty"` // its main chat is only the owner and the bot, from the start; nil: on unless its turns share one checkout
 	AllowEmergencyNotices bool        `json:"allowEmergencyNotices"`
+	MaxGoals              int         `json:"maxGoals,omitempty"`         // 0 for the default (2)
 	MaxTurns              int         `json:"maxTurns,omitempty"`         // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
 	TurnLimitMinutes      int         `json:"turnLimitMinutes,omitempty"` // 15 to 240; 0 for the default (20)
 	QuietHours            *QuietHours `json:"quietHours"`
@@ -385,6 +388,7 @@ type Patch struct {
 	Repo                  *string     `json:"repo"`
 	RepoURL               *string     `json:"repoUrl"`
 	NotifyPolicy          *string     `json:"notifyPolicy"`
+	MaxGoals              *int        `json:"maxGoals"`              // 1 to 5; 0 for the default
 	MaxTurns              *int        `json:"maxTurns"`              // 0 for the default
 	TurnLimitMinutes      *int        `json:"turnLimitMinutes"`      // 15 to 240; 0 for the default (20)
 	OwnerMain             *bool       `json:"ownerMain"`             // its main chat is only the owner and the bot
@@ -588,6 +592,9 @@ func normalize(b *Bot, quiet QuietHours) error {
 	if err := checkTurnLimit("turnLimitMinutes", b.TurnLimitMinutes); err != nil {
 		return err
 	}
+	if b.MaxGoals < 0 || b.MaxGoals > maxMaxGoals {
+		return bad("maxGoals is 1 to %d goals at once, or 0 for the default (%d)", maxMaxGoals, DefaultMaxGoals)
+	}
 	if b.ReflectEveryHours < 1 || b.ReflectEveryHours > maxReflectEveryHours {
 		return bad("reflectEveryHours is 1 to %d hours, not %d; to stop it reflecting, set reflectEnabled to false", maxReflectEveryHours, b.ReflectEveryHours)
 	}
@@ -646,7 +653,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: strings.TrimSpace(spec.Repo), RepoURL: strings.TrimSpace(spec.RepoURL),
-		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, TurnLimitMinutes: spec.TurnLimitMinutes, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
+		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, TurnLimitMinutes: spec.TurnLimitMinutes, MaxGoals: spec.MaxGoals, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
 		ReflectEnabled: true, ReflectEveryHours: DefaultReflectEveryHours}
 	b.reflect(spec.ReflectEnabled, spec.ReflectEveryHours)
 	if b.MaxTurns == 0 {
@@ -713,13 +720,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0), $30, $31, $32, $33, $34, nullif($35, 0))
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0), $30, $31, $32, $33, $34, nullif($35, 0), nullif($36, 0))
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.OwnerMain, b.TurnLimitMinutes).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.OwnerMain, b.TurnLimitMinutes, b.MaxGoals).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -781,7 +788,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
 			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
 			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26, allow_emergency_notices = $27, reflect_enabled = $28, reflect_every_hours = $29, avatar_shape = $30, avatar_color = $31,
-			turn_limit_minutes = nullif($32, 0),
+			turn_limit_minutes = nullif($32, 0), max_goals = nullif($33, 0),
 			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
 				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
 			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
@@ -789,7 +796,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 		WHERE id = $1`,
 		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
 		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
-		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.TurnLimitMinutes)
+		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.TurnLimitMinutes, b.MaxGoals)
 	if err != nil {
 		return err
 	}
@@ -848,6 +855,9 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		}
 		if p.TurnLimitMinutes != nil {
 			b.TurnLimitMinutes = *p.TurnLimitMinutes
+		}
+		if p.MaxGoals != nil {
+			b.MaxGoals = *p.MaxGoals
 		}
 		if p.QuietHours != nil {
 			quiet = *p.QuietHours

@@ -39,6 +39,33 @@ const laneCollectWindow = "7 days"
 // errFolderBusy: the turn's host has only the bot's main folder for it, and another turn has it.
 var errFolderBusy = errors.New("the bot's folder is in use")
 
+// DefaultMaxGoals is how many goals of a bot with bots.max_goals IS NULL run at once, and maxMaxGoals the most
+// a bot may be set to. The migration that made the column has both.
+const (
+	DefaultMaxGoals = 2
+	maxMaxGoals     = 5
+)
+
+// goalsAtOnce is how many of b's goals run (active or auditing) at once, the others queued: bot_goal_limit in
+// SQL, which the database holds. Goals that shared a checkout would each find the other's half-done work in it.
+func (b Bot) goalsAtOnce() int {
+	if b.sharesCheckout() {
+		return 1
+	}
+	if b.MaxGoals > 0 {
+		return b.MaxGoals
+	}
+	return DefaultMaxGoals
+}
+
+// goalPlaces is how many of b's goal rounds can be at work at once: the places hasPlace leaves them.
+func (b Bot) goalPlaces() int {
+	if b.oneAtATime() {
+		return 1
+	}
+	return max(b.turnsAtOnce()-1, 1)
+}
+
 // turnsAtOnce is how many of b's turns run at once, one place always chat's.
 func (b Bot) turnsAtOnce() int {
 	if b.MaxTurns > 0 {

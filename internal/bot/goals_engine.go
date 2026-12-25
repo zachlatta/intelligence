@@ -11,7 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// advanceGoals promotes the oldest queued goal for any active bot with no running goal, and
+// advanceGoals promotes the oldest queued goals of any active bot that runs fewer goals than it may (and puts
+// back in the queue what runs past that, once its round is over), and
 // enqueues the next goal turn for any active/auditing goal whose thread is idle and whose
 // next_round_after has passed (calling wakeIn when one is due soon). A goal the bot made itself
 // waits for the turn that made it, which may still be at work on it.
@@ -21,11 +22,11 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	now := e.Store.now()
-	// 1. Promote oldest queued goal for active bots without an active/auditing goal.
+	// 1. Promote the oldest queued goals of active bots that run fewer than they may.
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT g.bot_id::text, g.account_id
 		FROM bot_goals g JOIN bots b ON b.id = g.bot_id
 		WHERE g.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM bot_goals r WHERE r.bot_id = g.bot_id AND r.status IN ('active', 'auditing'))
+		  AND (SELECT count(*) FROM bot_goals r WHERE r.bot_id = g.bot_id AND r.status IN ('active', 'auditing')) < bot_goal_limit(b)
 		LIMIT $1`, engineBatch)
 	if err != nil {
 		return err
@@ -46,8 +47,8 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 			if err := lockBot(ctx, tx, ref.botID); err != nil {
 				return nil, err
 			}
-			g, err := promoteNextGoalTx(ctx, tx, ref.account, ref.botID, now)
-			if err != nil || g == nil {
+			n, err := promoteGoalsTx(ctx, tx, ref.account, ref.botID, now)
+			if err != nil || n == 0 {
 				return nil, err
 			}
 			return nil, publish(ctx, tx, ref.account, ref.botID)
@@ -56,12 +57,16 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 		}
 	}
 
+	errs = append(errs, e.requeueGoals(ctx))
+
 	// 2. Schedule next round for active/auditing goals whose thread has no queued/active/unsettled turn
-	// (another's turn that waits to be tried again holds no goal up).
+	// (another's turn that waits to be tried again holds no goal up), the goal that has waited longest since
+	// its last round first.
 	grows, err := e.Store.DB.Query(ctx, `SELECT g.id::text, g.account_id, g.bot_id::text, g.next_round_after
 		FROM bot_goals g JOIN bots b ON b.id = g.bot_id
 		WHERE g.status IN ('active', 'auditing') AND b.status = 'active' AND b.deleted_at IS NULL
 		  AND NOT `+goalBusy("$2")+`
+		ORDER BY (SELECT max(r.created_at) FROM bot_turns r WHERE r.goal_id = g.id) NULLS FIRST, g.created_at, g.id
 		LIMIT $1`, engineBatch, now)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -104,6 +109,9 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 			if err := tx.QueryRow(ctx, `SELECT `+goalBusy("$2")+` FROM bot_goals g WHERE g.id = $1::uuid`, g.ID, now).Scan(&busy); err != nil || busy {
 				return nil, err
 			}
+			if wait, err := e.goalWaitsTurn(ctx, tx, b, g, now); err != nil || wait {
+				return nil, err
+			}
 			if _, err := enqueueGoalTurnTx(ctx, tx, c.account, g, "goal-engine", now); err != nil {
 				return nil, err
 			}
@@ -114,6 +122,89 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("schedule goal %s: %w", c.goalID, err))
 		}
+	}
+	return errors.Join(errs...)
+}
+
+// goalWaitsTurn reports whether goal g's next round stays unmade while the bot's other goals take their turns.
+// Goals at work share the places the bot has for them (goalPlaces): a round is queued only once one is free.
+// When there are more goals than places, a round also waits goalRoundGap after another goal's, as after one of
+// its own: without that pause a goal's round would always be next, and what runs only while no work of the bot's
+// is due (a topic in Channels, a reflection) would wait until the goals are done.
+func (e *Engine) goalWaitsTurn(ctx context.Context, tx pgx.Tx, b Bot, g Goal, now time.Time) (bool, error) {
+	var running, busy int
+	var last *time.Time
+	held := "a.status IN ('starting', 'running')"
+	if b.oneAtATime() {
+		held = blocksNextTurn("$3")
+	}
+	if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM bot_goals r WHERE r.bot_id = $1 AND r.status IN ('active', 'auditing')),
+			count(*) FILTER (WHERE a.status = 'queued' AND (a.start_retry_at IS NULL OR a.start_retry_at <= $3) OR `+held+`),
+			max(greatest(a.finished_at, a.settled_at))
+		FROM bot_turns a WHERE a.bot_id = $1 AND a.goal_id <> $2::uuid`, b.ID, g.ID, now).Scan(&running, &busy, &last); err != nil {
+		return false, err
+	}
+	places := b.goalPlaces()
+	if busy >= places {
+		return true, nil
+	}
+	if running > places && last != nil && last.Add(goalRoundGap).After(now) {
+		e.wakeIn(last.Add(goalRoundGap).Sub(now))
+		return true, nil
+	}
+	return false, nil
+}
+
+// requeueGoals puts back in the queue the goals that run past what their bot may run at once: its setting was
+// lowered, or its turns share a checkout now. Each first ends the round it is in. One in its last round, the
+// audit, stays before others, and an older goal before a newer.
+func (e *Engine) requeueGoals(ctx context.Context) error {
+	rows, err := e.Store.DB.Query(ctx, `SELECT b.id::text, b.account_id FROM bots b WHERE b.status = 'active' AND b.deleted_at IS NULL
+		AND (SELECT count(*) FROM bot_goals r WHERE r.bot_id = b.id AND r.status IN ('active', 'auditing')) > bot_goal_limit(b) LIMIT $1`, engineBatch)
+	if err != nil {
+		return err
+	}
+	type over struct {
+		Bot     string
+		Account int64
+	}
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[over])
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, o := range list {
+		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			b, err := loadBot(ctx, tx, o.Account, o.Bot, true)
+			if err != nil {
+				return nil, err
+			}
+			rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals g WHERE id IN (SELECT r.id FROM bot_goals r WHERE r.bot_id = $1 AND r.status IN ('active', 'auditing')
+				ORDER BY r.status = 'auditing' DESC, r.created_at, r.id OFFSET $2) AND NOT `+goalBusy("$3")+` FOR UPDATE`, b.ID, b.goalsAtOnce(), now)
+			if err != nil {
+				return nil, err
+			}
+			back, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Goal, error) { return scanGoal(r) })
+			if err != nil || len(back) == 0 {
+				return nil, err
+			}
+			why := fmt.Sprintf("this bot works on %d goals at once now", b.goalsAtOnce())
+			if b.goalsAtOnce() == 1 {
+				why = "this bot works on one goal at a time now"
+			}
+			for _, g := range back {
+				if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'queued', next_round_after = NULL, updated_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
+					return nil, err
+				}
+				if err := insertGoalEventTx(ctx, tx, b.Account, g.ID, b.ID, "", g.RoundCount, "paused", "", true, "goal_limit", "Back in the queue: "+why, now); err != nil {
+					return nil, err
+				}
+				if err := postGoalNoticeMessageTx(ctx, tx, b.Account, g, "", "Back in the queue: "+why+". This goal goes on by itself when it is its turn.", now); err != nil {
+					return nil, err
+				}
+			}
+			return nil, publish(ctx, tx, b.Account, b.ID)
+		}))
 	}
 	return errors.Join(errs...)
 }
@@ -180,11 +271,39 @@ func messageURL(b Bot, thread string, msgID int64) string {
 	return fmt.Sprintf("%s?message=%d", u, msgID)
 }
 
-// settleGoalTurnTx applies the goal state machine when a goal turn (or a turn that recorded a
-// goal checkpoint after self-creating a goal) finishes. notified is true only when settleGoalTurnTx
+// settleGoalTurnTx is settleGoalTx of each goal whose turn t was: its own, or for a chat or routine that made
+// goals itself, each one it checkpointed.
+func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, now time.Time) (notified bool, pushes []pending, kick bool, err error) {
+	goals := []string{""}
+	if t.GoalID == nil {
+		rows, err := tx.Query(ctx, `SELECT goal_id::text FROM bot_goal_events WHERE turn_id = $1::uuid AND kind = 'checkpoint' GROUP BY goal_id ORDER BY min(id)`, t.ID)
+		if err != nil {
+			return false, nil, false, err
+		}
+		if goals, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return false, nil, false, err
+		}
+	}
+	if len(goals) > 0 && t.GoalID == nil {
+		if err := lockBot(ctx, tx, b.ID); err != nil {
+			return false, nil, false, err
+		}
+	}
+	for _, g := range goals {
+		told, p, k, err := e.settleGoalTx(ctx, tx, account, b, t, g, now)
+		if err != nil {
+			return false, nil, false, err
+		}
+		notified, pushes, kick = notified || told, append(pushes, p...), kick || k
+	}
+	return notified, pushes, kick, nil
+}
+
+// settleGoalTx applies the goal state machine when a goal turn (or a turn that recorded a
+// goal checkpoint after self-creating a goal) finishes; of names that goal, "" the turn's own. notified is true only when settleGoalTx
 // already emitted its own goal alert (auto-pause, complete, or needs_input), so settleTurn skips
 // a duplicate reply notice in those cases while still notifying of replies to the owner.
-func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, now time.Time) (notified bool, pushes []pending, kick bool, err error) {
+func (e *Engine) settleGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, of string, now time.Time) (notified bool, pushes []pending, kick bool, err error) {
 	goalID := ""
 	if t.GoalID != nil && *t.GoalID != "" {
 		goalID = *t.GoalID
@@ -194,8 +313,8 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 	var cpMadeProgress bool
 	hasCheckpoint := false
 	err = tx.QueryRow(ctx, `SELECT goal_id::text, decision, made_progress, reason, summary
-		FROM bot_goal_events WHERE turn_id = $1::uuid AND kind = 'checkpoint'
-		ORDER BY id DESC LIMIT 1`, t.ID).Scan(&cpGoalID, &decision, &cpMadeProgress, &cpReason, &cpSummary)
+		FROM bot_goal_events WHERE turn_id = $1::uuid AND kind = 'checkpoint' AND $2 IN ('', goal_id::text)
+		ORDER BY id DESC LIMIT 1`, t.ID, of).Scan(&cpGoalID, &decision, &cpMadeProgress, &cpReason, &cpSummary)
 	switch {
 	case err == nil:
 		hasCheckpoint = true
