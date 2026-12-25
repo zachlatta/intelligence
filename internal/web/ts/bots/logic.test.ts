@@ -97,7 +97,7 @@ describe("logic", () => {
       gateCommand: " test -s q ", overlapPolicy: "", modelClass: "", maxConsecutiveFailures: "0", isolatedSession: true, postsToMain: true, host: "attic-box" };
     const cron = routineSpec({ ...base, cadence: "cron" }, "Europe/Paris");
     expect(cron).toEqual({ name: "Sweep", instructions: "Check.", gateCommand: "test -s q", overlapPolicy: "skip", modelClass: "background",
-      isolatedSession: true, postsToMain: true, maxConsecutiveFailures: 0, cron: "0 7 * * *", tz: "Europe/Paris" });
+      isolatedSession: true, postsToMain: true, host: "attic-box", maxConsecutiveFailures: 0, cron: "0 7 * * *", tz: "Europe/Paris" });
     const every = routineSpec({ ...base, cadence: "every" });
     expect(every.every).toBe("1h");
     expect(every.cron).toBeUndefined();

@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-routine-computer",
+    "released": "2026-12-25",
+    "title": "Run a bot's routine on another computer than the bot",
+    "summary": "A bot's routine can now have a computer of its own: choose Computer in its form in the bot's Routines tab on /bots (or --host in the bot command line). Its gate and its runs go there, and do not wait for the bot's other work, so a check still runs when the bot's usual computer is dead. If that computer is not connected, the routine waits, says so and since when, and you get a notice after 10 minutes; it never moves to another by itself. Every routine you have stays where it is.",
+    "media": "bot-routine-computer.png",
+    "mediaAlt": "The Routines tab of Example Bot on a local instance with throwaway data: Check the boiler runs every 30 minutes on attic-box, and says that attic-box is not connected and since when; Tidy the notes runs on the bot's own computer."
+  },
+  {
     "id": "approval-cards-whole-at-once",
     "released": "2026-12-25",
     "title": "Approve from a bot's chat without tapping Read first",

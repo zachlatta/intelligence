@@ -277,6 +277,43 @@ func TestBotRoutineTooLateAfterAPI(t *testing.T) {
 	}
 }
 
+// A routine takes a computer of its own over the API, only one that will do, answers with it, and loses it when given "".
+// Nothing says one for a routine that was given none.
+func TestBotRoutineHostAPI(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	keyOf(t, h, "attic-box")
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, connected, bot_lanes) VALUES ('attic-box', now() - interval '1 hour', true, true)
+		ON CONFLICT (name) DO UPDATE SET last_seen = excluded.last_seen, bot_lanes = true`); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"test-bot","name":"Test Bot","provider":"claude","model":"claude-opus-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	const routines = "/api/bots/test-bot/routines"
+	if rec := call(t, h, http.MethodPost, routines, `{"name":"a","instructions":"x","every":"1h","host":"nowhere"}`, sameOriginFetch); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "nowhere") {
+		t.Errorf("an unknown host = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPost, routines, `{"name":"plain","instructions":"x","every":"1h"}`, sameOriginFetch); rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), `"host`) {
+		t.Errorf("a routine with none = %d %s", rec.Code, rec.Body)
+	}
+	rec := call(t, h, http.MethodPost, routines, `{"name":"a","instructions":"x","every":"1h","host":"attic-box"}`, sameOriginFetch)
+	var r bot.Routine
+	decodeBotBody(t, rec.Body.Bytes(), &r)
+	if rec.Code != http.StatusCreated || r.Host != "attic-box" {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body)
+	}
+	if code, res := sqlPost(t, h, q(`SELECT host, host_off LIKE 'its computer attic-box is not connected (last seen %' FROM bot_routine_status WHERE name = 'a'`)); code != http.StatusOK || res.Rows[0][0] != "attic-box" || res.Rows[0][1] != true {
+		t.Fatalf("read back = %d %+v", code, res.Rows)
+	}
+	if rec := call(t, h, http.MethodPut, "/api/bots/test-bot", `{"repo":"/srv/app"}`, sameOriginFetch); rec.Code != http.StatusConflict {
+		t.Errorf("a repository beside it = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPut, routines+"/"+r.ID, `{"host":""}`, sameOriginFetch); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"host`) {
+		t.Errorf("cleared = %d %s", rec.Code, rec.Body)
+	}
+}
+
 // TestBotTokensNeedScopeAll: a token granted only for a repository, a workflow, selected
 // workflows or a run reaches no bot, whatever its actions: each attempt is refused (403) and
 // audited, and nothing changes.

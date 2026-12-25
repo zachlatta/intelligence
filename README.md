@@ -6430,6 +6430,34 @@ thread nor a routine holds up the main chat. The rules:
 - *One at a time all the same* for a bot with a `repo` or `repo_url` on the `paseo` runtime, whose
   turns would edit one checkout, and on a host whose client is older than lanes (`hosts.bot_lanes`
   false), where every turn has the main folder.
+- *A routine on another computer* is counted apart (below).
+
+**A routine on another computer than its bot** (`internal/bot/routine_host.go`, `bot_routines.host`), so that a
+check still runs when the bot's own computer is dead. Its gate and its turns run on that host; empty, as every
+routine is until someone says otherwise, is the bot's own. Set it as **Computer** in the Routines tab's form, with `host` in
+the API, or with `--host` of `intelligence bot routine create|update`; `--host ""` clears it. It takes an
+enrolled, always-on host of the account that gives lanes a folder (not one archived, `ephemeral` or
+`intermittent`), and a bot on the `paseo` runtime with no repository attached; while a routine has one, the bot takes
+neither a repository nor the container runtime (409). Such a turn is *away* (`bot_turns.away`):
+
+- It waits for its own routine's turns, and for another away turn: one of a bot's is away at a time
+  (the unique index `bot_turns_one_away`). It waits for nothing else, and nothing else waits for it, also with one turn at
+  a time. It takes none of the places of `max_turns`. So a turn stuck on a dead computer (it ends after 2 hours) holds back
+  only what runs there.
+- It always has its lane's own folder, gets the bot's files as they are when it starts, and what it changed is merged as
+  any lane's is.
+- While its computer is not connected (no report for a minute) its run stays `queued`, holds no place, and starts once
+  that is back. It never moves by itself. The run's `error`, the firing's `reason`, `bot_routine_status.host_off`, `bot
+  routine ls` (`hostOff`) and the Routines tab say which computer, and since when. After 10 minutes the owner gets one urgent
+  `bot_alert` that names the routine and the computer (`bot_routines.host_alerted_at`), also when the alert of the bot's own
+  outage is out; the next comes only after it has run there again.
+- A run that was given up on and comes back to life with its computer can post nothing more, and one whose start is
+  answered for only after the routine ran again is stopped.
+- Naming the bot's own host is an ordinary routine, pinned: it counts with the bot's other turns.
+
+A server from before this runs such a routine on the bot's own host, and leaves its `host` as it is for when this
+one is back. An away turn at work then counts as the bot's own there until it ends, and the older server does not fetch
+its files (*Deploying and going back*, step 2).
 
 `bot_thread_status` has each thread with its own live activity (its turn, what waits behind it, the
 routines posting to it and its goal), and `bot_status.active_turns` counts a bot's turns at work, a
@@ -6786,7 +6814,7 @@ turn settling asks for the next as soon as it is due:
   waits until the last one is settled and its workspace sync has landed, so it never rewrites the
   lane's folder before what the last agent wrote there is read back. Its
   runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`,
-  else on an always-on host of the account (connected, not archived, draining, ephemeral or
+  (a routine's, on the routine's own, if it has one: Lanes, above), else on an always-on host of the account (connected, not archived, draining, ephemeral or
   `intermittent`) that can run its model: the host of its lane's warm agent first (for a lane's
   first turn, of the bot's last succeeded turn), then by name. No such host connected: it stays
   queued; some connected, but none that can run the model: the turn cannot start (below), saying so.
@@ -7159,7 +7187,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); with a token, the headers `X-Intelligence-Host-Key` and `X-Intelligence-Bot-Turn` show the turn it is sent from, and `answerNote` in the answer says why nothing will come back; `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
-| `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `tooLateAfter` with `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above) |
+| `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `tooLateAfter` with `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above, `host`: Lanes, above) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
 | `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
 | `POST /api/bots/{id}/routines/{rid}/test-gate` `{}` | owner, token `launch`/`input` | 200 the gate test (Testing a gate, above) |
