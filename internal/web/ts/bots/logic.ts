@@ -28,6 +28,8 @@ export function splitModel(v: string): { provider: string; model: string } {
 export interface BotFormValues {
   name: string;
   emoji: string;
+  avatarShape?: string; // its character, as chosen
+  avatarColor?: string;
   slug?: string;
   role: string;
   template?: string;
@@ -62,6 +64,11 @@ function quietHours(v: BotFormValues, browserTz: string): BotQuietHours {
   return { start: v.quietStart, end: v.quietEnd, tz: v.quietTz.trim() || browserTz };
 }
 
+/** sharesCheckout: a bot's turns work in one checkout on its host, so its main chat cannot be apart from its other work (bot.sharesCheckout). */
+export function sharesCheckout(v: Pick<BotFormValues, "runtime" | "repo" | "repoUrl">): boolean {
+  return (v.runtime || "paseo") === "paseo" && !!((v.repo ?? "").trim() || (v.repoUrl ?? "").trim());
+}
+
 /** botSpec is the New bot form as POST /api/bots's body. */
 export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
   const fg = splitModel(v.model);
@@ -93,6 +100,9 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     quietHours: quietHours(v, browserTz),
     files: {},
   };
+  if (v.avatarShape) spec.avatarShape = v.avatarShape;
+  if (v.avatarColor) spec.avatarColor = v.avatarColor;
+  if (v.ownerMain && !sharesCheckout(v)) spec.ownerMain = true;
   const turns = (v.maxTurns ?? "").trim();
   if (turns !== "") spec.maxTurns = Number(turns);
   return spec;

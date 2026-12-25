@@ -14,7 +14,7 @@ import { formatOfflineUpdated } from "./offline_cache";
 import { OutlinerPlaces } from "./outliner_card";
 import { useRows } from "./rows";
 import { Scroller } from "./scroll";
-import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
+import { AnswerButton, Avatar, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
 import { Elapsed } from "./work";
 import { livingPagesQuery, useQuery } from "./workspace_data";
 
@@ -390,6 +390,7 @@ function Header({ bot, threadId, thread: chat }: { bot: BotRosterRow; threadId: 
   return (
     <header className="flex min-h-[52px] pointer-coarse:min-h-14 shrink-0 items-center gap-1 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:pl-4">
       <IconButton icon="back" label="Back to Bots" className="md:hidden" onClick={() => engine.router.go({})} />
+      <span className="mr-1.5 inline-flex max-md:-ml-1"><Avatar bot={bot} size="sm" offline={!known} /></span>
       <div className="relative flex min-h-11 min-w-0 flex-1 flex-col justify-center">
         <ThreadMenu bot={bot} threadId={threadId} half={live !== null} />
         {live && <LiveLog bot={bot} threadId={threadId} live={live} />}
@@ -442,7 +443,7 @@ function LiveLog({ bot, threadId, live }: { bot: BotRosterRow; threadId: string;
         className="absolute inset-x-0 -bottom-1 top-1/2 rounded-lg pointer-coarse:-bottom-1.5" />
       {open && (
         <div role="region" aria-label="Live activity" data-live-log
-          className="absolute -left-1 top-[calc(100%+6px)] z-20 w-80 max-w-[calc(100vw-4.5rem)] rounded-2xl border border-solid border-line-strong bg-panel p-3 text-[13px] shadow-md">
+          className="absolute -left-1 max-md:-left-10 top-[calc(100%+6px)] z-20 w-80 max-w-[calc(100vw-4.5rem)] rounded-2xl border border-solid border-line-strong bg-panel p-3 text-[13px] shadow-md">
           <div className="flex items-center gap-2 text-muted">
             <span className="breathe size-2 shrink-0 rounded-full bg-green" />
             <span className="min-w-0 flex-1 font-semibold text-fg wrap-anywhere">{text}</span>
@@ -495,7 +496,7 @@ function ThreadMenu({ bot, threadId, half }: { bot: BotRosterRow; threadId: stri
         <span className={cx("inline-flex text-muted transition-transform", open && "rotate-180")}><Icon name="chevron" size={15} /></span>
       </div>
       {open && (
-        <div className="absolute -left-1 top-[calc(100%+6px)] z-20 max-h-[min(28rem,70dvh)] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border border-solid border-line-strong bg-panel p-1.5 shadow-md" data-thread-menu>
+        <div className="absolute -left-1 max-md:-left-10 top-[calc(100%+6px)] z-20 max-h-[min(28rem,70dvh)] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border border-solid border-line-strong bg-panel p-1.5 shadow-md" data-thread-menu>
           <div className="px-2.5 pb-1 pt-1.5 text-[11.5px] font-medium text-muted">Threads</div>
           {threads.map((t) => (
             <Link key={t.id} to={{ bot: ref, thread: t.main ? "" : t.id }} current={t.id === threadId} onGo={close} className={cx(POP_ITEM, t.id === threadId && "font-semibold")}>

@@ -35,7 +35,7 @@ function memory(): KeyValue & { data: Map<string, string> } {
 }
 
 const bot = (slug: string, id = `bot-${slug}`): BotRosterRow => ({
-  id, slug, name: slug[0]!.toUpperCase() + slug.slice(1), avatar: slug[0]!.toUpperCase(), tone: 0, role: "helper",
+  id, slug, name: slug[0]!.toUpperCase() + slug.slice(1), avatar: slug[0]!.toUpperCase(), tone: 0, avatarShape: "", avatarColor: "", role: "helper",
   status: "active", archived: false, primary: false, label: "Idle", unread: 0, preview: "", lastMessageRole: "",
   lastMessageAt: null, fromOwner: false, sender: "", waiting: null, waitingGoals: 0, goalTitle: "", goalStatus: "",
   openGoals: 0, model: "claude/claude-opus-5-6", modelIsGroup: false, host: "host-1", defaultThreadId: `th-${slug}`,

@@ -576,6 +576,11 @@ func TestNotificationStreamHydratesBotAvatarFields(t *testing.T) {
 		t.Fatalf("live bot avatar = (%q, %v), want (🧭, %d) (raw: %s)", botEv.BotEmoji, botEv.AvatarTone, wantTone, evFrame.Data)
 	}
 
+	// Its character is what /bots draws, from its slug as none was chosen; the Android app's MascotTest pins the same.
+	if botEv.AvatarShape != "cloud" || botEv.AvatarColor != "coral" {
+		t.Fatalf("live bot character = %q %q", botEv.AvatarShape, botEv.AvatarColor)
+	}
+
 	// 2. Non-bot workflow notification omits botEmoji and avatarTone.
 	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
 		Kind:              "workflow_ask",
@@ -589,7 +594,7 @@ func TestNotificationStreamHydratesBotAvatarFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	wfFrame := readSSEEvent(t, br, 5*time.Second)
-	if strings.Contains(wfFrame.Data, "botEmoji") || strings.Contains(wfFrame.Data, "avatarTone") {
+	if strings.Contains(wfFrame.Data, "botEmoji") || strings.Contains(wfFrame.Data, "avatarTone") || strings.Contains(wfFrame.Data, "avatarShape") {
 		t.Fatalf("non-bot event unexpectedly carried bot avatar fields: %s", wfFrame.Data)
 	}
 
@@ -621,7 +626,7 @@ func TestNotificationStreamHydratesBotAvatarFields(t *testing.T) {
 			break
 		}
 	}
-	if replayedBot == nil || replayedBot.BotEmoji != "🧭" || replayedBot.AvatarTone == nil || *replayedBot.AvatarTone != wantTone {
+	if replayedBot == nil || replayedBot.AvatarShape != "cloud" || replayedBot.AvatarColor != "coral" || replayedBot.BotEmoji != "🧭" || replayedBot.AvatarTone == nil || *replayedBot.AvatarTone != wantTone {
 		t.Fatalf("unread_replay bot avatar = %+v, want emoji=🧭 tone=%d", replayedBot, wantTone)
 	}
 }

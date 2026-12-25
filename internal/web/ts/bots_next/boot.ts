@@ -17,7 +17,7 @@ const NEED: Required<Omit<NeedsYouRow, "exposureRevision">> = {
 };
 const PRESET: Required<BotsNextPreset> = { key: "", label: "", template: "", emoji: "", role: "" };
 const BOT: Required<BotRosterRow> = {
-  id: "", slug: "", name: "", avatar: "", tone: 0, role: "", status: "", archived: false, primary: false, label: "", unread: 0, preview: "",
+  id: "", slug: "", name: "", avatar: "", tone: 0, avatarShape: "", avatarColor: "", role: "", status: "", archived: false, primary: false, label: "", unread: 0, preview: "",
   lastMessageRole: "", lastMessageAt: null, fromOwner: false, sender: "", goalTitle: "", goalStatus: "", openGoals: 0, waiting: null, waitingGoals: 0,
   model: "", modelIsGroup: false, host: "", defaultThreadId: "",
 };

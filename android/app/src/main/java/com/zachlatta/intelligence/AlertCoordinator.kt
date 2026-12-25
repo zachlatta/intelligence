@@ -712,6 +712,8 @@ class AlertCoordinator(
             actions = event.actions,
             botEmoji = event.botEmoji,
             avatarTone = event.avatarTone,
+            avatarShape = event.avatarShape,
+            avatarColor = event.avatarColor,
         )
 
     private companion object {

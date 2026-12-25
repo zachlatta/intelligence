@@ -1,11 +1,13 @@
 // Small shared pieces: the engine's context, icons, avatars, times, links and dialogs.
 
-import { createContext, useContext, useEffect, useRef, type MouseEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { BotRosterRow } from "../api/types.gen";
 import { flushSync } from "react-dom";
 import { inboxTime } from "../bots/logic";
 import { Engine, type AppState, type GoalRef } from "./engine";
 import { routeURL, type Route } from "./router";
+import { BotMascot, type Mood } from "./mascot";
+import { lookOf } from "./mascot_shapes";
 import { useStore } from "./store";
 import { touchOnly } from "./viewport";
 
@@ -60,16 +62,38 @@ export function IconButton(props: { icon: keyof typeof PATHS; label: string; onC
   );
 }
 
+const CHEER_MS = 1200;
+
+/** useCheer is true for a moment after said changes: the bot wrote something. */
+function useCheer(said: string): boolean {
+  const [cheer, setCheer] = useState(false);
+  const was = useRef(said);
+  useEffect(() => {
+    if (said === was.current) return;
+    was.current = said;
+    if (!said) return;
+    setCheer(true);
+    const timer = setTimeout(() => setCheer(false), CHEER_MS);
+    return () => clearTimeout(timer);
+  }, [said]);
+  return cheer;
+}
+
+/** Avatar is a bot's character and, but for the smallest, what it is and does: the primary's star, working, queued. */
 export function Avatar({ bot, size = "md", offline = false }: { bot: BotRosterRow; size?: "sm" | "md" | "lg"; offline?: boolean }): ReactNode {
-  const dims = { sm: "size-6 text-xs", md: "size-[42px] text-xl", lg: "size-[72px] text-[34px]" }[size];
+  const small = size === "sm";
+  const working = !offline && bot.label === "Running";
+  const cheer = useCheer(bot.lastMessageRole === "bot" ? (bot.lastMessageAt ?? "") : "");
+  const asleep = bot.archived || bot.status === "paused" || (offline && !small);
+  const mood: Mood = asleep ? "paused" : working ? "thinking" : cheer && !small ? "happy" : "idle";
   return (
-    <span className="relative inline-flex shrink-0" aria-hidden="true">
-      <span className={cx("avatar inline-flex items-center justify-center rounded-full font-semibold leading-none text-white", `tone-${bot.tone}`, dims)}>{bot.avatar}</span>
-      {bot.primary && size !== "sm" && (
-        <span title="Primary bot" className="absolute -bottom-0.5 -right-0.5 inline-flex size-[17px] items-center justify-center rounded-full bg-orange text-[10px] leading-none text-panel ring-2 ring-subtle">★</span>
+    <span className="avatar relative inline-flex shrink-0" aria-hidden="true">
+      <BotMascot look={lookOf(bot)} seed={bot.slug} mood={mood} size={{ sm: 24, md: 42, lg: 72 }[size]} />
+      {bot.primary && !small && (
+        <span title="Primary bot" className="mascot-star absolute -bottom-0.5 -right-0.5 inline-flex size-[17px] items-center justify-center rounded-full text-[10px] leading-none ring-2 ring-subtle">★</span>
       )}
-      {!offline && bot.label === "Running" && <span title="Working" className="breathe absolute right-0 top-0 size-2.5 rounded-full bg-green ring-2 ring-subtle" />}
-      {!offline && bot.label === "Queued" && <span title="Queued" className="absolute right-0 top-0 size-2.5 rounded-full bg-faint ring-2 ring-subtle" />}
+      {!small && working && <span title="Working" className="breathe absolute right-0 top-0 size-2.5 rounded-full bg-green ring-2 ring-subtle" />}
+      {!small && !offline && bot.label === "Queued" && <span title="Queued" className="absolute right-0 top-0 size-2.5 rounded-full bg-faint ring-2 ring-subtle" />}
     </span>
   );
 }

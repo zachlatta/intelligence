@@ -8,6 +8,8 @@ import { botSummaries, botWords, longChange, NO_REASON, type LongChange } from "
 import type { BotRosterRow, NeedsYouBotChange, NeedsYouBotMember, NeedsYouBotUpdate } from "../api/types.gen";
 import { Engine } from "./engine";
 import { useShownCards, WeeklyClosures } from "./history";
+import { BotMascot } from "./mascot";
+import { lookOf } from "./mascot_shapes";
 import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
@@ -251,11 +253,13 @@ function NeedAdvice({ need: n }: { need: Need }): ReactNode {
   );
 }
 
-/** Small avatar circle matching the roster's bot picture and tone colour. */
-function MiniAvatar({ avatar, tone }: { avatar: string; tone: number }): ReactNode {
+/** MiniAvatar is the bot as the roster draws it; of one that is not there, its emoji or first letter. */
+function MiniAvatar({ slug, avatar, tone }: { slug: string; avatar: string; tone: number }): ReactNode {
+  const bot = useApp((s) => s.roster.find((b) => b.slug === slug));
+  if (bot) return <BotMascot look={lookOf(bot)} seed={slug} size={20} className="avatar" />;
   return (
     <span aria-hidden="true"
-      className={cx("avatar inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold leading-none text-white", `tone-${tone}`)}>
+      className={cx("avatar avatar-glyph inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold leading-none text-white", `tone-${tone}`)}>
       {avatar}
     </span>
   );
@@ -591,7 +595,7 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
           <div data-bot-pills className="flex flex-wrap gap-1.5 pt-0.5">
             {members.map((m) => (
               <span key={m.proposalId} className="inline-flex items-center gap-1.5 rounded-full border border-solid border-line bg-bg py-0.5 pl-1 pr-2 text-[12.5px] font-medium text-fg">
-                <MiniAvatar avatar={m.avatar} tone={m.tone} />
+                <MiniAvatar slug={m.botSlug} avatar={m.avatar} tone={m.tone} />
                 <span className="wrap-anywhere">{m.botName}</span>
               </span>
             ))}
@@ -628,12 +632,12 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
                         <label className="m-0 flex min-w-0 flex-1 cursor-pointer items-center gap-2 font-semibold text-fg">
                           <input type="checkbox" checked={ticked} disabled={busy} onChange={() => toggleMember(m.proposalId)}
                             className="size-4 shrink-0 accent-accent" />
-                          <MiniAvatar avatar={m.avatar} tone={m.tone} />
+                          <MiniAvatar slug={m.botSlug} avatar={m.avatar} tone={m.tone} />
                           <span className="wrap-anywhere">{m.botName}</span>
                         </label>
                       ) : (
                         <span className="flex min-w-0 flex-1 items-center gap-2 font-semibold text-fg">
-                          <MiniAvatar avatar={m.avatar} tone={m.tone} />
+                          <MiniAvatar slug={m.botSlug} avatar={m.avatar} tone={m.tone} />
                           <span className="wrap-anywhere">{m.botName}</span>
                         </span>
                       )}
@@ -706,7 +710,7 @@ function BotGroupOutcomeView({ outcome, onUndo, onDismiss }: {
         {outcome.items.map((it) => (
           <li key={it.member.proposalId} data-outcome-member={it.member.proposalId} data-outcome-status={it.status}
             className="flex flex-wrap items-center gap-2 rounded-[10px] border border-solid border-line bg-bg px-2.5 py-1.5">
-            <MiniAvatar avatar={it.member.avatar} tone={it.member.tone} />
+            <MiniAvatar slug={it.member.botSlug} avatar={it.member.avatar} tone={it.member.tone} />
             <span className="font-semibold text-fg wrap-anywhere">{it.member.botName}</span>
             <span className={cx("ml-auto text-[12px] font-semibold wrap-anywhere",
               it.status === "approved" && "text-green",

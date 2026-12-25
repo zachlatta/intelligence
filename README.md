@@ -396,8 +396,9 @@ The hierarchy is hosts > workspaces > agents:
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
   Kotlin Android app in `android/` (v6 / 1.5), which shows bot notices as Android conversation
-  bubbles (one per bot, with the bot's name and emoji/tone picture hydrated from `bots` as optional
-  `botEmoji` and `avatarTone` JSON fields that older clients ignore) and standard Android
+  bubbles (one per bot, with the bot's name and character hydrated from `bots` as optional
+  `avatarShape` and `avatarColor` JSON fields, always filled in, that older clients ignore: those draw
+  `botEmoji` on `avatarTone`) and standard Android
   notifications for workflow asks and other non-bot notices. `notification_event_reads` (a view) is
   the bot notices the account has read on any device: the notice's own message (`message_id`, or
   what the turn `turn_id` posts after it) is read, not just another chat of the bot. The stream
@@ -3042,7 +3043,7 @@ proposals only Zach approves):
 ```
 
 `bot_update`, `bot_delete` and `bot_unarchive` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
-RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
+RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji, avatarShape, avatarColor,
 role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
 repoUrl, notifyPolicy, quietHours, maxTurns, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
@@ -7536,7 +7537,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `reflectEnabled` and `reflectEveryHours`: Reflection, above) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
@@ -7598,8 +7599,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `bot_status`, read like a messaging
   inbox: the primary bot first (a gold ★ on its avatar; on a phone, a large avatar at the top of
   the inbox that opens its chat, with the same second line as any row), then the active ones, the one with the newest message first;
-  paused and archived ones fold below. Each row shows only its avatar (`bots.emoji`, at most 16
-  characters, or its name's first letter, on a colour kept from its slug; a pulsing dot while any of its
+  paused and archived ones fold below. Each row shows only its avatar (its character, next; a pulsing dot while any of its
   threads works), name, when its newest message came (`last_message_at`, as "Just now", "2m",
   "Yesterday" or a weekday, in the reader's own days), that message's first line
   with something to read (`last_message_preview`, which skips blank lines, code fences, rules,
@@ -7625,13 +7625,21 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   What's New note stays off the Bots pages (`data-quiet-whatsnew`; the switcher keeps its dot).
   The **Bots** menu item, and the page switcher
   beside the proposals count, show on every page how many things need you (`needs_you`, without those
-  over 7 days old), or, when none does, how many bots have unread messages. On an open `/bots` the count follows the roster's stream. New bot opens a form: a preset (Blank, Chief of staff,
+  over 7 days old), or, when none does, how many bots have unread messages. On an open `/bots` the count follows the roster's stream. New bot opens a page of its own (full screen on a phone): the bot's name, its character, large and as
+  picked, the 14 shapes and the 11 colours; a name is all it needs. The rest is under **Advanced**: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
-  an emoji and a role; then the slug (from the name), host, foreground and background models
+  an emoji and a role; then whether the main chat is only yours (on, unless the bot works in one checkout), the slug (from the name), host, foreground and background models
   (each a model group from `model_groups`, S Tier, once Frontier Models, preselected for the
   foreground, and an optional fixed `provider/model` offered from `provider_models`; with both, **Use first** says which
   runs first and which is the backup; a background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
-  /api/bots`.
+  /api/bots`. **Edit look**, in a bot's Settings, opens the same page for its name, character, role and emoji.
+- **A bot's character** (`bots_next/mascot.tsx`) is one of 14 shapes in one of 11 colours, with eyes that blink
+  and look about, look from side to side while the bot works, smile when it writes and close while it is
+  paused; nothing moves for a reader who asked for less motion. `bots.avatar_shape` and `avatar_color` hold what
+  was chosen (any other value is refused). Empty, as for each bot from before, it comes from the bot's slug, and the primary bot's is a white orb:
+  `bot.Look` says which, for the roster's data and the notification stream, and `lookOf` in the browser and
+  `Mascot.lookOf` in the Android app say the same (`TestCharactersAreTheSameEverywhere`). `bots.emoji` (at most 16
+  characters) stays for what draws no character, as an older Android app.
 - **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or
   the line "Nothing needs you". The `needs_you` view is the one definition of what does, for the
   list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page. Postgres

@@ -130,6 +130,18 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	add("Bot slug", a.Slug, b.Slug)
 	add("Bot name", a.Name, b.Name)
 	add("Emoji", a.Emoji, b.Emoji)
+	look := func(chosen *string) string {
+		if chosen == nil || *chosen == "" {
+			return "from its slug"
+		}
+		return *chosen
+	}
+	if a.AvatarShape != nil || b.AvatarShape != nil {
+		add("Shape", look(a.AvatarShape), look(b.AvatarShape))
+	}
+	if a.AvatarColor != nil || b.AvatarColor != nil {
+		add("Colour", look(a.AvatarColor), look(b.AvatarColor))
+	}
 	add("Role", a.Role, b.Role)
 	if a.Primary != b.Primary {
 		add("Primary", strconv.FormatBool(a.Primary), strconv.FormatBool(b.Primary))

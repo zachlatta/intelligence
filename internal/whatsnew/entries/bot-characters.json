@@ -1,0 +1,8 @@
+{
+  "id": "bot-characters",
+  "released": "2026-12-25",
+  "title": "Give each bot a character",
+  "summary": "Every bot on /bots now has a character: one of 14 shapes in one of 11 colours, with eyes that blink, look about while it works and close while it is paused. Your bots have one already, picked from their names, and the primary bot is a white orb with a gold star. New bot opens a page of its own where you name the bot and pick its shape and colour, with everything else under Advanced. To change a bot's character later, open its Settings and tap Edit look. It holds still if your device asks for less motion.",
+  "media": "bot-characters.gif",
+  "mediaAlt": "The Create new Bot page on a phone, on a local instance with throwaway data: a bot is named Petal, and its large character changes from a pill to a cloud, a heart and a flower, and then from green to teal, violet and pink, as each is picked."
+}

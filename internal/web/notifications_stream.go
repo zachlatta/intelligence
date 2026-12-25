@@ -150,7 +150,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 		flushUnreadReplay := func(upToID int64) error {
 			since := a.cfg.Now().Add(-notificationReadWindow)
 			rows, err := v.pool.Query(ctx, `SELECT latest.id, latest.kind, latest.conversation_id, latest.conversation_title, latest.title, latest.body, latest.url, latest.tag, latest.urgency, latest.alert_level, latest.created_at, latest.actions,
-					coalesce(b.emoji, ''), coalesce(b.slug, '')
+					coalesce(b.emoji, ''), coalesce(b.slug, ''), coalesce(b.avatar_shape, ''), coalesce(b.avatar_color, ''), coalesce(b.is_primary, false)
 				FROM (
 					SELECT DISTINCT ON (ev.conversation_id, ev.urgency, ev.alert_level)
 					       ev.id, ev.kind, ev.conversation_id, ev.conversation_title, ev.title, ev.body, ev.url, ev.tag, ev.urgency, ev.alert_level, ev.created_at, ev.actions
@@ -175,15 +175,11 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			var events []webpush.NotificationEvent
 			for rows.Next() {
 				var ev webpush.NotificationEvent
-				var botEmoji, botSlug string
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &botEmoji, &botSlug); err != nil {
+				var b botRow
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &b.Emoji, &b.Slug, &b.AvatarShape, &b.AvatarColor, &b.Primary); err != nil {
 					return err
 				}
-				if botSlug != "" {
-					ev.BotEmoji = botEmoji
-					tone := botToneForSlug(botSlug)
-					ev.AvatarTone = &tone
-				}
+				b.picture(&ev)
 				events = append(events, ev)
 			}
 			if err := rows.Err(); err != nil {
@@ -201,7 +197,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 
 		flushNew := func() error {
 			rows, err := v.pool.Query(ctx, `SELECT e.id, e.kind, e.conversation_id, e.conversation_title, e.title, e.body, e.url, e.tag, e.urgency, e.alert_level, e.created_at, e.actions,
-					coalesce(b.emoji, ''), coalesce(b.slug, '')
+					coalesce(b.emoji, ''), coalesce(b.slug, ''), coalesce(b.avatar_shape, ''), coalesce(b.avatar_color, ''), coalesce(b.is_primary, false)
 				FROM notification_events e
 				LEFT JOIN bots b ON e.conversation_id = 'bot-' || b.id::text
 				WHERE e.id > $1 AND e.card_closed_at IS NULL
@@ -214,15 +210,11 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			var events []webpush.NotificationEvent
 			for rows.Next() {
 				var ev webpush.NotificationEvent
-				var botEmoji, botSlug string
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &botEmoji, &botSlug); err != nil {
+				var b botRow
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions, &b.Emoji, &b.Slug, &b.AvatarShape, &b.AvatarColor, &b.Primary); err != nil {
 					return err
 				}
-				if botSlug != "" {
-					ev.BotEmoji = botEmoji
-					tone := botToneForSlug(botSlug)
-					ev.AvatarTone = &tone
-				}
+				b.picture(&ev)
 				events = append(events, ev)
 			}
 			if err := rows.Err(); err != nil {
@@ -286,4 +278,14 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			}
 		}
 	}
+}
+
+// picture puts b's picture on a notice about it, for the Android app; a notice of no bot has none.
+func (b botRow) picture(ev *webpush.NotificationEvent) {
+	if b.Slug == "" {
+		return
+	}
+	tone := b.Tone()
+	ev.BotEmoji, ev.AvatarTone = b.Emoji, &tone
+	ev.AvatarShape, ev.AvatarColor = b.Look()
 }

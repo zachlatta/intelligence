@@ -54,6 +54,7 @@ type botRow struct {
 	PreferModel                         bool
 	QueuedTurns, UnreadCount, OpenGoals int64
 	WaitingGoals                        int64
+	AvatarShape, AvatarColor            string // as chosen; Look has the rest
 	DeletedAt, LastMessageAt            *time.Time
 }
 
@@ -65,7 +66,7 @@ const botRowColumns = `id::text, slug, name, emoji, role, status, provider, mode
 	is_primary, CASE WHEN owner_main THEN main_queued_turns ELSE queued_turns END, unread_count, open_goals,
 	deleted_at, last_message_at, coalesce(last_message_from_owner, false), coalesce(last_message_sender, ''), waiting_goals,
 	CASE WHEN EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.goal_id = waiting_goal_id AND p.status IN ('waiting', 'posted', 'dismissed')) THEN ''
-		ELSE coalesce(waiting_goal_id::text, '') END, coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model`
+		ELSE coalesce(waiting_goal_id::text, '') END, coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model, avatar_shape, avatar_color`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
@@ -73,14 +74,19 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 		&b.ActiveTurnStatus, &b.LastMessageRole, &b.LastMessagePreview,
 		&b.ActiveGoalTitle, &b.ActiveGoalStatus, &b.Primary, &b.QueuedTurns, &b.UnreadCount, &b.OpenGoals,
 		&b.DeletedAt, &b.LastMessageAt, &b.LastMessageFromOwner, &b.LastMessageSender, &b.WaitingGoals,
-		&b.WaitingGoalID, &b.WaitingGoalTitle, &b.WaitingGoalThread, &b.WaitingQuestion, &b.PreferModel)
+		&b.WaitingGoalID, &b.WaitingGoalTitle, &b.WaitingGoalThread, &b.WaitingQuestion, &b.PreferModel, &b.AvatarShape, &b.AvatarColor)
 	return b, err
 }
 
 // Label is what it is doing, in a word (botTurnLabel).
 func (b botRow) Label() string { return botTurnLabel(b.Status, b.ActiveTurnStatus, b.QueuedTurns) }
 
-// Avatar is its emoji, or its name's first letter.
+// Look is its character: the shape and colour the pages draw (bot.Look).
+func (b botRow) Look() (shape, color string) {
+	return bot.Look(b.AvatarShape, b.AvatarColor, b.Slug, b.Primary)
+}
+
+// Avatar is its emoji, or its name's first letter: for what draws no character.
 func (b botRow) Avatar() string {
 	if b.Emoji != "" {
 		return b.Emoji

@@ -125,7 +125,7 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
   .tone-2 { --tone: linear-gradient(140deg, #0f9a8a, #4fc7ae); } .tone-3 { --tone: linear-gradient(140deg, #d93b63, #f2809a); }
   .tone-4 { --tone: linear-gradient(140deg, #ee6a1a, #fdaa5e); } .tone-5 { --tone: linear-gradient(140deg, #2b9a62, #66c592); }
   .tone-6 { --tone: linear-gradient(140deg, #c43c94, #e27fc7); } .tone-7 { --tone: linear-gradient(140deg, #3d5fd9, #8aa2ff); }
-  .avatar { background: var(--tone, var(--muted)); }
+  .avatar-glyph { background: var(--tone, var(--muted)); }
 
   /* A light goes over the step that runs, by its place alone, so that nothing is laid out or drawn again for it. */
   .sweep { --light: rgba(255, 255, 255, .75); position: relative; overflow: hidden; }
@@ -261,3 +261,4 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
 @keyframes bots-next-sweep { 70%, 100% { transform: translateX(100%); } }
 @keyframes bots-next-jump-mark { 0%, 55% { background: var(--orange-bg); box-shadow: 0 0 0 2px var(--orange-line), 0 0 0 6px var(--orange-bg); } 100% { background: transparent; box-shadow: 0 0 0 0 transparent; } }
 @media (prefers-reduced-motion: reduce) { #bots-next :is(.breathe, .jump-highlight, .arriving, .picture-place > span) { animation: none; } #bots-next .sweep::after { display: none; animation: none; } #bots-next .lightbox-stage img { transition: none; } }
+@import "./bots_next/mascot.css";

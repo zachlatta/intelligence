@@ -36,16 +36,20 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       (--model-group <group> | --provider <p> --model <m> [--thinking <t>])
       [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
       [--prefer-model] [--bg-prefer-model]
-      [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
+      [--shape <shape>] [--color <color>] [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>]
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main]
       [--reflect=true|false] [--reflect-every <hours>]                               (needs create; primary also needs bot_edit)
+      A bot is drawn as a character with eyes. --shape is one of orb, cloud, squircle, spark, clover, heart, flower,
+      drop, pill, tri, house, burst, hex or flake;
+      --color one of white, earth, coral, orange, amber, emerald, teal, blue, violet, pink or slate.
+      Without them (or with "") they come from its slug; the primary bot is a white orb.
       New bots default to 2 parallel turns (1 always reserved for chat); pass --max-turns 1 for one turn at a time.
       A model group (its token, name or id: read model_groups) gives each new session the group's best
       eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
       for the background). The background (routines) follows the foreground unless given its own.
-  intelligence bot update <bot> [--name <name>] [--emoji <emoji>] [--role <text>] [--primary=true|false]
+  intelligence bot update <bot> [--name <name>] [--shape <shape>] [--color <color>] [--emoji <emoji>] [--role <text>] [--primary=true|false]
       [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
@@ -269,6 +273,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	title, body, urgency := str("title"), str("body"), str("urgency")
 	path, content, expect, query, prefix := str("path"), str("content"), str("expect"), str("query"), str("prefix")
 	slug, name, emoji, role, tmpl := str("slug"), str("name"), str("emoji"), str("role"), str("template")
+	shape, color := str("shape"), str("color")
 	provider, model, thinking := str("provider"), str("model"), str("thinking")
 	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
 	modelGroup, bgModelGroup := str("model-group"), str("bg-model-group")
@@ -414,6 +419,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		spec := map[string]any{"slug": *slug, "name": *name, "emoji": *emoji, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
 			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
+		if *shape != "" {
+			spec["avatarShape"] = *shape
+		}
+		if *color != "" {
+			spec["avatarColor"] = *color
+		}
 		setGiven(spec, visited)
 		if visited["max-turns"] {
 			spec["maxTurns"] = *maxTurns
@@ -423,7 +434,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	buildUpdatePatch := func() map[string]any {
 		patch := map[string]any{}
 		for flagName, pair := range map[string]struct{ key, val string }{
-			"name": {"name", *name}, "emoji": {"emoji", *emoji}, "role": {"role", *role},
+			"name": {"name", *name}, "emoji": {"emoji", *emoji}, "shape": {"avatarShape", *shape}, "color": {"avatarColor", *color}, "role": {"role", *role},
 			"status": {"status", *routineStatus}, "provider": {"provider", *provider},
 			"model": {"model", *model}, "thinking": {"thinking", *thinking},
 			"bg-provider": {"bgProvider", *bgProvider}, "bg-model": {"bgModel", *bgModel},

@@ -341,7 +341,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
 
 describe("OfflineCache", () => {
   const bot = (id: string, over: Partial<BotRosterRow> = {}): BotRosterRow => ({
-    id, slug: id, name: id, avatar: "H", tone: 0, role: "Helper", status: "active", archived: false,
+    id, slug: id, name: id, avatar: "H", tone: 0, avatarShape: "", avatarColor: "", role: "Helper", status: "active", archived: false,
     primary: false, label: "Running", unread: 2, preview: "Latest note", lastMessageRole: "bot",
     lastMessageAt: "2026-12-22T10:10:00Z", fromOwner: false, sender: id, goalTitle: "Active goal",
     goalStatus: "active", openGoals: 1, waiting: null, waitingGoals: 0, model: "claude/example",

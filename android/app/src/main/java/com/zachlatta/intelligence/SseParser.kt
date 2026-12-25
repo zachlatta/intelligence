@@ -29,6 +29,9 @@ data class NotificationEvent(
     /** Optional bot picture metadata hydrated from /bots for conversation bubbles. */
     val botEmoji: String = "",
     val avatarTone: Int? = null,
+    /** The bot's character (Mascot); empty from a server older than characters. */
+    val avatarShape: String = "",
+    val avatarColor: String = "",
 )
 
 /**
@@ -142,6 +145,8 @@ class SseParser {
                     actions = parseActions(obj.optJSONArray("actions")),
                     botEmoji = obj.optString("botEmoji", "").trim(),
                     avatarTone = avatarTone,
+                    avatarShape = obj.optString("avatarShape", "").trim(),
+                    avatarColor = obj.optString("avatarColor", "").trim(),
                 )
             } catch (_: Exception) {
                 null

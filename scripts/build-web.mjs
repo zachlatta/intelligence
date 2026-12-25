@@ -105,8 +105,12 @@ async function appStyles(app) {
   const compiler = await compile(readFileSync(join(srcDir, app + ".css"), "utf8"), {
     base: root,
     loadStylesheet: async (id, base) => {
+      if (id.startsWith(`./${app}/`) && /^[a-z_]+\.css$/.test(id.slice(app.length + 3))) { // a part of the app's own sheet
+        const path = join(srcDir, id);
+        return { path, base, content: readFileSync(path, "utf8") };
+      }
       const rest = id.startsWith("tailwindcss/") ? id.slice("tailwindcss/".length) : "";
-      if (!/^[a-z]+\.css$/.test(rest)) throw new Error(`${app}.css imports ${id}: only tailwindcss/*.css may be`);
+      if (!/^[a-z]+\.css$/.test(rest)) throw new Error(`${app}.css imports ${id}: only tailwindcss/*.css and ./${app}/*.css may be`);
       const path = join(root, "node_modules", "tailwindcss", rest);
       return { path, base, content: readFileSync(path, "utf8") };
     },

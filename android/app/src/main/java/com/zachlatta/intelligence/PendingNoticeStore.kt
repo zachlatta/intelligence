@@ -48,6 +48,8 @@ data class PendingNotice(
     val actions: List<NotificationAction> = emptyList(),
     val botEmoji: String = "",
     val avatarTone: Int? = null,
+    val avatarShape: String = "",
+    val avatarColor: String = "",
 ) {
     fun toEvent(): NotificationEvent = NotificationEvent(
         id = eventId,
@@ -64,6 +66,8 @@ data class PendingNotice(
         actions = actions,
         botEmoji = botEmoji,
         avatarTone = avatarTone,
+        avatarShape = avatarShape,
+        avatarColor = avatarColor,
     )
 
     fun effectiveTimeMs(): Long = if (createdAtMs > 0L) createdAtMs else receivedAtMs
@@ -257,6 +261,8 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
                         } else {
                             null
                         },
+                        avatarShape = o.optString("avatarShape", ""),
+                        avatarColor = o.optString("avatarColor", ""),
                     ),
                 )
             }
@@ -285,6 +291,8 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
                 put("awaitingMorningAlarm", n.awaitingMorningAlarm)
                 if (n.botEmoji.isNotEmpty()) put("botEmoji", n.botEmoji)
                 if (n.avatarTone != null) put("avatarTone", n.avatarTone)
+                if (n.avatarShape.isNotEmpty()) put("avatarShape", n.avatarShape)
+                if (n.avatarColor.isNotEmpty()) put("avatarColor", n.avatarColor)
                 if (n.actions.isNotEmpty()) {
                     val acts = JSONArray()
                     for (a in n.actions) {

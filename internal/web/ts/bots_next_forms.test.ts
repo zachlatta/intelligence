@@ -4,7 +4,8 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { BotRosterRow } from "./api/types.gen.ts";
 import { Engine } from "./bots_next/engine.ts";
-import { NewBot, Settings } from "./bots_next/forms.tsx";
+import { Settings } from "./bots_next/forms.tsx";
+import { NewBot } from "./bots_next/studio.tsx";
 import { EngineContext } from "./bots_next/ui.tsx";
 import { MODELS_QUERY, refresh, resetQueriesForTest } from "./bots_next/workspace_data.ts";
 import { installDom } from "./testutil/dom.ts";
@@ -12,7 +13,7 @@ import { installDom } from "./testutil/dom.ts";
 beforeEach(() => resetQueriesForTest());
 afterEach(() => resetQueriesForTest());
 
-test("Save settings and Create bot wait for the models: a form without its model fields would clear them", async () => {
+test("Save settings and Create wait for the models: a form without its model fields would clear them", async () => {
   const dom = installDom({ html: "<main></main>", url: "https://intelligence.test/bots" });
   const realFetch = globalThis.fetch;
   const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
@@ -40,7 +41,7 @@ test("Save settings and Create bot wait for the models: a form without its model
   models();
   await refresh();
   await settle();
-  expect([send(), host.querySelectorAll("[name=model]").length]).toEqual([[false, false], 2]);
+  expect([send(), host.querySelectorAll("[name=model]").length]).toEqual([[false, true], 2]); // a new bot has no name yet
   // Settings shows what the bot has, or saving anything else would change it.
   expect(["ownerMain", "legacyPrompt", "commsWakes", "allowEmergencyNotices"].map((n) => host.querySelector<HTMLInputElement>(`[name=${n}]`)?.checked)).toEqual([false, false, false, true]);
   flushSync(() => root.unmount());

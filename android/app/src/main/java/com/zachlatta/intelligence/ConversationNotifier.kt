@@ -1121,6 +1121,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         val sentTimeLabel: String,
         val botEmoji: String,
         val avatarTone: Int?,
+        val avatarShape: String,
+        val avatarColor: String,
         val eventIds: LongArray,
         val actions: List<NotificationAction>,
     ) {
@@ -1140,6 +1142,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
                 actions = actions,
                 botEmoji = botEmoji,
                 avatarTone = avatarTone,
+                avatarShape = avatarShape,
+                avatarColor = avatarColor,
             )
         }
     }
@@ -1165,6 +1169,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             put("sentTimeLabel", sentTimeLabel)
             if (event.botEmoji.isNotEmpty()) put("botEmoji", event.botEmoji)
             if (event.avatarTone != null) put("avatarTone", event.avatarTone)
+            if (event.avatarShape.isNotEmpty()) put("avatarShape", event.avatarShape)
+            if (event.avatarColor.isNotEmpty()) put("avatarColor", event.avatarColor)
             val ids = JSONArray()
             for (id in eventIds) ids.put(id)
             put("eventIds", ids)
@@ -1238,6 +1244,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
                 } else {
                     null
                 },
+                avatarShape = obj.optString("avatarShape", ""),
+                avatarColor = obj.optString("avatarColor", ""),
                 eventIds = ids,
                 actions = SseParser.parseActions(obj.optJSONArray("actions")),
             )

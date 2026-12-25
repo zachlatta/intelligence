@@ -163,8 +163,9 @@ func TestBotStatusSaysWhatItSaid(t *testing.T) {
 							t.Errorf("%s: %s reads %v.%s = %v, was %v", step, name, old[i]["slug"], col, got, want)
 						}
 					}
-					if len(old[i]) != len(now[i]) {
-						t.Errorf("%s: %d columns, was %d", step, len(now[i]), len(old[i]))
+					// and what a bot's character looks like, which it has said since
+					if len(old[i])+2 != len(now[i]) || now[i]["avatar_shape"] != "" || now[i]["avatar_color"] != "" {
+						t.Errorf("%s: %d columns, was %d: %v", step, len(now[i]), len(old[i]), now[i])
 					}
 				}
 				return nil

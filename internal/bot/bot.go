@@ -174,21 +174,24 @@ func Token(tokenID, agentID string) Actor {
 
 // Bot is a live bots row with its default thread; DefaultThreadID is where messages without a thread go.
 type Bot struct {
-	ID         string `json:"id"`
-	Account    int64  `json:"-"`
-	Slug       string `json:"slug"`
-	Name       string `json:"name"`
-	Emoji      string `json:"emoji"`
-	Role       string `json:"role"`
-	Primary    bool   `json:"primary"`
-	Template   string `json:"template"`
-	Status     string `json:"status"`
-	Provider   string `json:"provider"`
-	Model      string `json:"model"`
-	Thinking   string `json:"thinking"`
-	BGProvider string `json:"bgProvider"`
-	BGModel    string `json:"bgModel"`
-	BGThinking string `json:"bgThinking"`
+	ID      string `json:"id"`
+	Account int64  `json:"-"`
+	Slug    string `json:"slug"`
+	Name    string `json:"name"`
+	Emoji   string `json:"emoji"`
+	// AvatarShape and AvatarColor are its character as chosen, "" for what comes from its slug (Look).
+	AvatarShape string `json:"avatarShape"`
+	AvatarColor string `json:"avatarColor"`
+	Role        string `json:"role"`
+	Primary     bool   `json:"primary"`
+	Template    string `json:"template"`
+	Status      string `json:"status"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	Thinking    string `json:"thinking"`
+	BGProvider  string `json:"bgProvider"`
+	BGModel     string `json:"bgModel"`
+	BGThinking  string `json:"bgThinking"`
 	// ModelGroupID is the model group (model_groups) its foreground turns take their model from,
 	// chosen as a session starts and kept while it can run; "" for the fixed Provider/Model, which is
 	// otherwise the fallback.
@@ -243,7 +246,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
 	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.legacy_prompt, b.owner_main,
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), ''), b.comms_wakes_enabled, b.allow_emergency_notices,
-	b.reflect_enabled, b.reflect_every_hours, b.last_reflected_at`
+	b.reflect_enabled, b.reflect_every_hours, b.last_reflected_at, b.avatar_shape, b.avatar_color`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -252,7 +255,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled, &b.AllowEmergencyNotices,
-		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt)
+		&b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -310,18 +313,21 @@ func PublishEvent(ctx context.Context, tx pgx.Tx, account int64, botID string) e
 
 // Spec is a new bot (POST /api/bots).
 type Spec struct {
-	Slug       string `json:"slug"`
-	Name       string `json:"name"`
-	Emoji      string `json:"emoji"`
-	Role       string `json:"role"`
-	Primary    bool   `json:"primary"`
-	Template   string `json:"template"`
-	Provider   string `json:"provider"`
-	Model      string `json:"model"`
-	Thinking   string `json:"thinking"`
-	BGProvider string `json:"bgProvider"`
-	BGModel    string `json:"bgModel"`
-	BGThinking string `json:"bgThinking"`
+	Slug  string `json:"slug"`
+	Name  string `json:"name"`
+	Emoji string `json:"emoji"`
+	// AvatarShape and AvatarColor are its character, of AvatarShapes and AvatarColors; "" is picked from its slug.
+	AvatarShape string `json:"avatarShape,omitempty"`
+	AvatarColor string `json:"avatarColor,omitempty"`
+	Role        string `json:"role"`
+	Primary     bool   `json:"primary"`
+	Template    string `json:"template"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	Thinking    string `json:"thinking"`
+	BGProvider  string `json:"bgProvider"`
+	BGModel     string `json:"bgModel"`
+	BGThinking  string `json:"bgThinking"`
 	// ModelGroup is a model group (its token, name or id) the foreground turns take their model
 	// from; Provider/Model may then be empty, or stay as the fallback. With PreferModel it is the
 	// other way round: Provider/Model run whenever they can, and the group is the backup.
@@ -338,7 +344,8 @@ type Spec struct {
 	RepoURL               string      `json:"repoUrl"`
 	NotifyPolicy          string      `json:"notifyPolicy"`
 	AllowEmergencyNotices bool        `json:"allowEmergencyNotices"`
-	MaxTurns              int         `json:"maxTurns,omitempty"` // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
+	OwnerMain             bool        `json:"ownerMain,omitempty"` // its main chat is only the owner and the bot, from the start
+	MaxTurns              int         `json:"maxTurns,omitempty"`  // 0 defaults to NewBotDefaultMaxTurns (2) for new bots; 1 for one turn at a time
 	QuietHours            *QuietHours `json:"quietHours"`
 	// ReflectEnabled is true and ReflectEveryHours 24 unless given (reflect.go).
 	ReflectEnabled    *bool             `json:"reflectEnabled,omitempty"`
@@ -350,6 +357,8 @@ type Spec struct {
 type Patch struct {
 	Name                  *string     `json:"name"`
 	Emoji                 *string     `json:"emoji"`
+	AvatarShape           *string     `json:"avatarShape"` // its character; "" for the one from its slug
+	AvatarColor           *string     `json:"avatarColor"`
 	Role                  *string     `json:"role"`
 	Primary               *bool       `json:"primary"`
 	Status                *string     `json:"status"`
@@ -519,6 +528,9 @@ func normalize(b *Bot, quiet QuietHours) error {
 	if strings.ContainsFunc(b.Emoji, unicode.IsControl) {
 		return bad("emoji must be one line")
 	}
+	if err := checkLook(b); err != nil {
+		return err
+	}
 	b.Role = strings.TrimSpace(b.Role)
 	if utf8.RuneCountInString(b.Role) > maxRoleRunes || strings.ContainsRune(b.Role, 0) {
 		return bad("role is longer than %d characters", maxRoleRunes)
@@ -618,7 +630,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	if !slices.Contains(Templates, tmpl) {
 		return Bot{}, bad("template is %s, not %q", strings.Join(Templates, ", "), tmpl)
 	}
-	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
+	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, OwnerMain: spec.OwnerMain, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
 		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
@@ -683,13 +695,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0), $30, $31)
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28, nullif($29, 0), $30, $31, $32, $33, $34)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices, b.MaxTurns, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor, b.OwnerMain).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -712,6 +724,9 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
 			VALUES ($1, $2, 'Main', true, $3, $4)`, account, id, actor.Name, now); err != nil {
+			return err
+		}
+		if err := switchSidesTx(ctx, tx, id, false, b.OwnerMain, now); err != nil {
 			return err
 		}
 		for _, f := range seeds {
@@ -747,7 +762,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
 			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
 			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
-			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26, allow_emergency_notices = $27, reflect_enabled = $28, reflect_every_hours = $29,
+			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26, allow_emergency_notices = $27, reflect_enabled = $28, reflect_every_hours = $29, avatar_shape = $30, avatar_color = $31,
 			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
 				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
 			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
@@ -755,7 +770,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 		WHERE id = $1`,
 		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
 		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
-		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices, b.ReflectEnabled, b.ReflectEveryHours)
+		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices, b.ReflectEnabled, b.ReflectEveryHours, b.AvatarShape, b.AvatarColor)
 	if err != nil {
 		return err
 	}
@@ -785,6 +800,8 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		}
 		set(&b.Name, p.Name)
 		set(&b.Emoji, p.Emoji)
+		set(&b.AvatarShape, p.AvatarShape)
+		set(&b.AvatarColor, p.AvatarColor)
 		set(&b.Role, p.Role)
 		set(&b.Status, p.Status)
 		set(&b.Provider, p.Provider)

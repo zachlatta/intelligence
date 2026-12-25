@@ -3,10 +3,13 @@ package web
 import (
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/bot"
 )
 
 // cssColors reads the hex colours a rule sets: the first `selector {` in css after from
@@ -58,6 +61,14 @@ func contrastRatio(t *testing.T, a, b string) float64 {
 	return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
 }
 
+// edgeOf is the colour at a character's edge: its own, but for the white one, which has a line around it.
+func edgeOf(c map[string]string, color string) string {
+	if color == "white" {
+		return c["mascot-edge"]
+	}
+	return c["mascot-"+color]
+}
+
 // TestBotsContrast computes the contrast of what the Bots pages draw with, from the style sheets
 // they load (ui.css, then bots_next.css over it), in both modes and on every surface each colour
 // sits on. browsertest/testdata/bots_next_browser.py's "contrast" part measures the drawn page itself.
@@ -65,11 +76,19 @@ func TestBotsContrast(t *testing.T) {
 	t.Parallel()
 	const darkMode = "@media (prefers-color-scheme: dark)"
 	shared, own := string(uiCSS), string(botsNextCSS)
+	characters, err := os.ReadFile("ts/bots_next/mascot.css")
+	if err != nil || !strings.Contains(own, "--mascot-eye:") {
+		t.Fatalf("bots_next.css has none of mascot.css (%v)", err)
+	}
 	for _, mode := range []string{"light", "dark"} {
 		c := cssColors(t, shared, "", ":root")
 		layers := []map[string]string{cssColors(t, own, "", "html.bots-next")}
 		if mode == "dark" {
 			layers = []map[string]string{cssColors(t, shared, darkMode, ":root"), layers[0], cssColors(t, own, darkMode, "html.bots-next")}
+		}
+		layers = append(layers, cssColors(t, string(characters), "", ".bots-next-body"))
+		if mode == "dark" {
+			layers = append(layers, cssColors(t, string(characters), darkMode, ".bots-next-body"))
 		}
 		for _, layer := range layers {
 			for name, value := range layer {
@@ -108,6 +127,20 @@ func TestBotsContrast(t *testing.T) {
 				}
 				t.Logf("%s: %s: --%s %s on %s (at least %g)", mode, check.what, fg, c[fg], strings.Join(said, ", "), check.min)
 			}
+		}
+		// a bot's character: its shape on the page (white on a light page by the edge around it), its eyes on it
+		for _, color := range bot.AvatarColors {
+			for _, on := range surfaces {
+				if got := max(contrastRatio(t, c["mascot-"+color], c[on]), contrastRatio(t, edgeOf(c, color), c[on])); got < 3 {
+					t.Errorf("%s: a %s character (%s) on --%s is %.2f:1, want at least 3:1", mode, color, c["mascot-"+color], on, got)
+				}
+			}
+			if got := contrastRatio(t, c["mascot-eye"], c["mascot-"+color]); got < 3.5 {
+				t.Errorf("%s: eyes on a %s character are %.2f:1, want at least 3.5:1", mode, color, got)
+			}
+		}
+		if got := contrastRatio(t, c["mascot-eye"], c["mascot-star"]); got < 4.5 {
+			t.Errorf("%s: the primary bot's star is %.2f:1", mode, got)
 		}
 		if mode == "dark" && luminance(t, c["bg"]) > 0.004 {
 			t.Errorf("the dark background is %s: not near black", c["bg"])

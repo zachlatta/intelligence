@@ -824,7 +824,7 @@ def phone(browser):
     expect(app.row("Two things")).to_have_count(1)
     app.chat.get_by_role("button", name="Back to Bots").tap()
     app.page.get_by_role("button", name="New bot").tap()
-    expect(app.page.get_by_role("dialog", name="New bot")).to_be_visible()
+    expect(app.page.get_by_role("dialog", name="Create new Bot")).to_be_visible()
     check(not app.page.evaluate(SMALL), f"small targets in New bot: {app.page.evaluate(SMALL)}")
     check(chief, "no thread")
     app.done()
@@ -1034,18 +1034,16 @@ def workspace(browser):
 
 def creating(browser):
     app = App(browser, f"{ROOT}?new=1", calm=True)
-    form = app.page.get_by_role("dialog", name="New bot")
+    form = app.page.get_by_role("dialog", name="Create new Bot")
     check(form.get_by_label("Primary bot").count() == 0, "there is a primary already")
     # a starting point fills in the emoji and the role
+    form.get_by_text("Advanced", exact=True).click()
     form.get_by_role("button", name="🧭 Chief of staff").click()
-    form.get_by_text("Advanced settings").click()
     check(form.get_by_label("Emoji").input_value() == "🧭" and "my week" in form.get_by_label("What should this bot do?").input_value(), "the starting point filled in nothing")
-    form.get_by_text("Advanced settings").click()
     form.get_by_role("button", name="🤖 Blank").click()
     check(form.get_by_label("What should this bot do?").input_value() == "", "Blank kept the other's role")
     form.get_by_label("Name", exact=True).fill("Example Gardener")
     form.get_by_label("What should this bot do?").fill("Waters the example plants.")
-    form.get_by_text("Advanced settings").click()
     slug = form.get_by_label(re.compile("^Slug"))
     expect(slug).to_have_value("example-gardener")
     slug.fill("gardener")
@@ -1055,7 +1053,7 @@ def creating(browser):
     check(group.evaluate("s => s.selectedOptions[0].textContent") == "S Tier", f"S Tier is not chosen: {group.inner_text()}")
     expect(form.get_by_label(re.compile("^Turns at once"))).to_have_value("2")
     form.get_by_label("Emoji").fill("🌱")
-    form.get_by_role("button", name="Create bot").click()
+    form.get_by_role("button", name="Create", exact=True).click()
     expect(form).to_have_count(0)
     expect(app.chat.get_by_role("heading", name="Gardener")).to_be_visible()
     check(app.page.url == base + ROOT + "/gardener", f"at {app.page.url}")
@@ -1064,7 +1062,7 @@ def creating(browser):
     # taken: the form stays and says so
     app.page.get_by_role("button", name="New bot").click()
     form.get_by_label("Name", exact=True).fill("Gardener")
-    form.get_by_role("button", name="Create bot").click()
+    form.get_by_role("button", name="Create", exact=True).click()
     expect(form.get_by_role("alert")).to_be_visible()
     app.page.keyboard.press("Escape")
     expect(form).to_have_count(0)
@@ -1101,6 +1099,84 @@ def creating(browser):
     app.chat.get_by_role("button", name="Bot settings").click()
     app.page.get_by_role("button", name="Archive", exact=True).click()
     expect(app.page.get_by_text("Archived (2)")).to_be_visible()
+    app.done()
+
+
+CHARACTER = """el => { const svg = el.matches('svg') ? el : el.querySelector('svg.mascot'); const b = svg.getBoundingClientRect();
+  return { shape: svg.dataset.mascot, color: svg.dataset.color, mood: svg.dataset.mood, size: Math.round(b.width), top: b.top, bottom: b.bottom,
+    fill: getComputedStyle(svg.querySelector('.mascot-shape')).fill, moves: svg.getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length }; }"""
+
+
+def studio(browser):
+    """Making a bot is choosing its character: it changes as it is chosen, fits a phone with its keyboard open, and is then everywhere the bot is."""
+    for screen in [{**SMALL_PHONE, "color_scheme": "light"}, {**SMALL_PHONE, "color_scheme": "dark"}, {"color_scheme": "light"}]:
+        app = App(browser, f"{ROOT}?new=1", **screen)
+        form = app.page.get_by_role("dialog", name="Create new Bot")
+        hero = form.locator(".studio-hero")
+        create = form.get_by_role("button", name="Create", exact=True)
+        expect(hero.locator("svg.mascot")).to_be_visible()
+        check(hero.evaluate(CHARACTER)["size"] == 132 and hero.evaluate(CHARACTER)["moves"] > 0, f"the character is not large and alive: {hero.evaluate(CHARACTER)}")
+        check(form.get_by_role("radiogroup", name="Shape").get_by_role("radio").count() == 14 and form.get_by_role("radiogroup", name="Colour").get_by_role("radio").count() == 11, "not 14 shapes and 11 colours")
+        rows = form.get_by_role("radiogroup", name="Colour").evaluate("el => new Set([...el.querySelectorAll('label')].map((l) => Math.round(l.getBoundingClientRect().top))).size")
+        check(rows == 2, f"the colours are in {rows} rows")
+        expect(create).to_be_disabled()
+        form.get_by_role("radio", name="Flower").check(force=True)
+        form.get_by_role("radio", name="pink").check(force=True)
+        now = hero.evaluate(CHARACTER)
+        check((now["shape"], now["color"]) == ("flower", "pink"), f"picked a pink flower, and it is {now}")
+        tints = form.get_by_role("radiogroup", name="Shape").evaluate("el => [...new Set([...el.querySelectorAll('.mascot-shape')].map((p) => getComputedStyle(p).fill))]")
+        check(tints == [now["fill"]], f"the shapes are {tints}, and the character {now['fill']}")
+        # the arrow keys choose too
+        form.get_by_role("radio", name="Flower").focus()
+        app.page.keyboard.press("ArrowRight")
+        check(hero.evaluate(CHARACTER)["shape"] != "flower", "an arrow key chose no other shape")
+        form.get_by_role("radio", name="Flower").check(force=True)
+        name = form.get_by_role("textbox", name="Name", exact=True)
+        name.fill("Example Petal")
+        expect(create).to_be_enabled()
+        wide = form.evaluate("el => Math.max(...[el, ...el.querySelectorAll('*')].filter((e) => getComputedStyle(e).overflowY === 'auto').map((e) => e.scrollWidth - e.clientWidth))")
+        check(wide <= 0, f"the page is {wide} px too wide")
+        if "has_touch" in screen:
+            check(not app.page.evaluate(SMALL), f"small targets: {app.page.evaluate(SMALL)}")
+            # its keyboard open: the character makes room, and name, shapes and button are all in reach
+            app.page.set_viewport_size({"width": 390, "height": 500})
+            name.focus()
+            eventually(lambda: hero.evaluate(CHARACTER)["size"] == 44, "the character made room for the keyboard")
+            for what in [name, create, form.get_by_role("radio", name="Flower")]:
+                expect(what).to_be_in_viewport(ratio=.9)
+            app.page.set_viewport_size(screen["viewport"])
+            eventually(lambda: hero.evaluate(CHARACTER)["size"] == 132, "the character grew again")
+        app.done()
+
+    # made, it has its character in the roster, over its chat, and on the server
+    app = App(browser, f"{ROOT}?new=1", calm=True, reduced_motion="reduce")
+    form = app.page.get_by_role("dialog", name="Create new Bot")
+    form.get_by_role("textbox", name="Name", exact=True).fill("Example Petal")
+    form.get_by_role("radio", name="Flower").check(force=True)
+    form.get_by_role("radio", name="pink").check(force=True)
+    form.get_by_role("button", name="Create", exact=True).click()
+    expect(form).to_have_count(0)
+    row = sql("SELECT avatar_shape, avatar_color, max_turns, owner_main FROM bots WHERE slug = 'example-petal'")[0]
+    check(list(row) == ["flower", "pink", 2, True], f"made {row}")
+    for where in [app.roster("example-petal"), app.chat]:
+        got = where.locator("svg.mascot").first.evaluate(CHARACTER)
+        check((got["shape"], got["color"]) == ("flower", "pink"), f"the bot looks like {got}")
+        check(got["moves"] == 0, f"{got['moves']} parts of it move for a reader who asked for less motion")
+    # and is given another
+    app.page.goto(f"{base}{ROOT}/example-petal#settings")
+    app.page.evaluate("window.samePage = true")
+    app.page.get_by_role("button", name="Edit look").click()
+    edit = app.page.get_by_role("dialog", name="Edit Bot")
+    expect(edit.get_by_role("radio", name="Flower")).to_be_checked()
+    edit.get_by_role("radio", name="Clover").check(force=True)
+    edit.get_by_role("textbox", name="Name", exact=True).fill("Example Clover")
+    edit.get_by_role("button", name="Save", exact=True).click()
+    expect(edit).to_have_count(0)
+    eventually(lambda: list(sql("SELECT name, avatar_shape, avatar_color FROM bots WHERE slug = 'example-petal'")[0]) == ["Example Clover", "clover", "pink"], "the change saved")
+    eventually(lambda: app.roster("example-petal").locator("svg.mascot").first.evaluate(CHARACTER)["shape"] == "clover", "the roster shows it")
+    # a bot at work thinks, one paused sleeps
+    api("PUT", "/api/bots/example-petal", {"status": "paused"})
+    eventually(lambda: app.roster("example-petal").locator("svg.mascot").first.evaluate(CHARACTER)["mood"] == "paused", "a paused bot sleeps")
     app.done()
 
 
@@ -2419,7 +2495,8 @@ def contrast(browser):
             print(where, f"search ring {low:.2f}")
             look("the search box")
             app.page.get_by_role("button", name="New bot").first.click()
-            expect(app.page.get_by_role("dialog", name="New bot")).to_be_visible()
+            expect(app.page.get_by_role("dialog", name="Create new Bot")).to_be_visible()
+            app.page.get_by_role("dialog", name="Create new Bot").get_by_text("Advanced", exact=True).click()
             look("New bot")
             app.done()
     # the notice of a broken login, which is above every page
@@ -2473,7 +2550,7 @@ def addresses(browser):
         elif what == "tab":
             expect(app.page.locator("[data-workspace]").get_by_role("tab", name=text)).to_have_attribute("aria-selected", "true")
         elif what == "form":
-            expect(app.page.get_by_role("dialog", name="New bot")).to_be_visible()
+            expect(app.page.get_by_role("dialog", name="Create new Bot")).to_be_visible()
         else:
             expect(app.page.locator("[data-roster]")).to_be_visible()
 
@@ -4117,7 +4194,7 @@ def stored(browser):
             expect(app.roster("scout")).to_be_visible()
             # what the old page lacks was fetched
             app.page.get_by_role("button", name="New bot").first.click()
-            expect(app.page.get_by_role("dialog", name="New bot").get_by_text("Chief of staff").first).to_be_attached()
+            expect(app.page.get_by_role("dialog", name="Create new Bot").get_by_text("Chief of staff").first).to_be_attached()
         else:
             expect(app.rows).not_to_have_count(0)
             if "message=" in path:
@@ -4291,7 +4368,7 @@ def device(browser):
     expect(app.page.locator("#nav-menu").get_by_role("link", name="Workflows")).to_be_visible()
     app.page.keyboard.press("Escape")
     app.page.get_by_role("button", name="New bot").first.tap()
-    expect(app.page.get_by_role("dialog", name="New bot").get_by_text("Chief of staff").first).to_be_attached()
+    expect(app.page.get_by_role("dialog", name="Create new Bot").get_by_text("Chief of staff").first).to_be_attached()
 
     # what is not a saved chat comes from the server: its page has the data in it
     from_server = lambda: app.page.evaluate("Boolean(document.getElementById('bots-next-data'))")

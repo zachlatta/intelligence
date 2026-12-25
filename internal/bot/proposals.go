@@ -19,10 +19,13 @@ import (
 // proposed_state, after_state, undo_state) for bot_create, bot_update, bot_delete and
 // bot_unarchive proposals.
 type BotSnapshot struct {
-	ID                    string            `json:"id,omitempty"`
-	Slug                  string            `json:"slug"`
-	Name                  string            `json:"name"`
-	Emoji                 string            `json:"emoji,omitempty"`
+	ID    string `json:"id,omitempty"`
+	Slug  string `json:"slug"`
+	Name  string `json:"name"`
+	Emoji string `json:"emoji,omitempty"`
+	// nil in a snapshot from before bots had a character: the bot keeps what it has
+	AvatarShape           *string           `json:"avatarShape,omitempty"`
+	AvatarColor           *string           `json:"avatarColor,omitempty"`
 	Role                  string            `json:"role,omitempty"`
 	Primary               bool              `json:"primary"`
 	Template              string            `json:"template,omitempty"`
@@ -77,7 +80,7 @@ type ProposalPatch struct {
 }
 
 func (p ProposalPatch) empty() bool {
-	return p.Name == nil && p.Emoji == nil && p.Role == nil && p.Primary == nil && p.Status == nil &&
+	return p.Name == nil && p.Emoji == nil && p.AvatarShape == nil && p.AvatarColor == nil && p.Role == nil && p.Primary == nil && p.Status == nil &&
 		p.Provider == nil && p.Model == nil && p.Thinking == nil &&
 		p.BGProvider == nil && p.BGModel == nil && p.BGThinking == nil &&
 		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil && p.LegacyPrompt == nil &&
@@ -124,6 +127,8 @@ func snapshotFromBot(b Bot, deleted bool, files map[string]string) BotSnapshot {
 		Slug:                  b.Slug,
 		Name:                  b.Name,
 		Emoji:                 b.Emoji,
+		AvatarShape:           &b.AvatarShape,
+		AvatarColor:           &b.AvatarColor,
 		Role:                  b.Role,
 		Primary:               b.Primary,
 		Template:              b.Template,
@@ -202,7 +207,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled,
-		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &deleted)
+		&b.AllowEmergencyNotices, &b.ReflectEnabled, &b.ReflectEveryHours, &b.LastReflectedAt, &b.AvatarShape, &b.AvatarColor, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -290,7 +295,7 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if exists {
 			return "", nil, nil, toWorkflowErr(conflict("this account already has a bot named %s", slug))
 		}
-		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
+		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, AvatarShape: spec.AvatarShape, AvatarColor: spec.AvatarColor, OwnerMain: spec.OwnerMain, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 			Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 			BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
 			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), MaxTurns: spec.MaxTurns, PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt,
@@ -415,6 +420,8 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		set(&next.Name, p.Name)
 		set(&next.Emoji, p.Emoji)
+		set(&next.AvatarShape, p.AvatarShape)
+		set(&next.AvatarColor, p.AvatarColor)
 		set(&next.Role, p.Role)
 		set(&next.Status, p.Status)
 		set(&next.Provider, p.Provider)
@@ -507,7 +514,8 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 	quietJSON, _ := json.Marshal(quiet)
 	var legacy, reflects bool
 	var every int
-	if err := tx.QueryRow(ctx, `SELECT legacy_prompt, reflect_enabled, reflect_every_hours FROM bots WHERE id = $1`, id).Scan(&legacy, &reflects, &every); err != nil {
+	var shape, color string
+	if err := tx.QueryRow(ctx, `SELECT legacy_prompt, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color FROM bots WHERE id = $1`, id).Scan(&legacy, &reflects, &every, &shape, &color); err != nil {
 		return err
 	}
 	if s.LegacyPrompt != nil {
@@ -516,9 +524,15 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 	if s.ReflectEnabled != nil {
 		reflects = *s.ReflectEnabled
 	}
+	if s.AvatarShape != nil {
+		shape = *s.AvatarShape
+	}
+	if s.AvatarColor != nil {
+		color = *s.AvatarColor
+	}
 	return saveSettings(ctx, tx, Bot{ID: id, Name: s.Name, Role: s.Role, Primary: s.Primary, Status: s.Status, Provider: s.Provider,
 		Model: s.Model, Thinking: s.Thinking, BGProvider: s.BGProvider, BGModel: s.BGModel, BGThinking: s.BGThinking, Runtime: s.Runtime,
-		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji,
+		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji, AvatarShape: shape, AvatarColor: color,
 		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns, OwnerMain: s.OwnerMain,
 		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel, LegacyPrompt: legacy,
 		AllowEmergencyNotices: s.AllowEmergencyNotices,
@@ -548,16 +562,17 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21,
-				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, $27, nullif($28, 0), $29, $30)
+				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, $27, nullif($28, 0), $29, $30, coalesce($31, ''), coalesce($32, ''), $33)
 			RETURNING id::text`,
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,
 			proposed.Runtime, proposed.Host, proposed.Repo, proposed.RepoURL, proposed.NotifyPolicy, quietJSON,
 			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel, proposed.LegacyPrompt != nil && *proposed.LegacyPrompt,
 			proposed.AllowEmergencyNotices, proposed.MaxTurns,
-			proposed.ReflectEnabled == nil || *proposed.ReflectEnabled, cmp.Or(proposed.ReflectEveryHours, DefaultReflectEveryHours)).Scan(&id)
+			proposed.ReflectEnabled == nil || *proposed.ReflectEnabled, cmp.Or(proposed.ReflectEveryHours, DefaultReflectEveryHours),
+			proposed.AvatarShape, proposed.AvatarColor, proposed.OwnerMain).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return "", nil, false, toWorkflowErr(conflict("this account already has a bot named %s", proposed.Slug))
@@ -568,6 +583,9 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
 			VALUES ($1, $2, 'Main', true, $3, $4)`, account, id, actorName, now); err != nil {
+			return "", nil, false, err
+		}
+		if err := switchSidesTx(ctx, tx, id, false, proposed.OwnerMain, now); err != nil {
 			return "", nil, false, err
 		}
 		for _, f := range templateFiles(tmpl, proposed.Name, proposed.Role) {

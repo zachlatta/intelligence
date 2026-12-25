@@ -101,8 +101,10 @@ type botRosterRow struct {
 	ID              string     `json:"id"`
 	Slug            string     `json:"slug"`
 	Name            string     `json:"name"`
-	Avatar          string     `json:"avatar"` // its emoji, or its name's first letter
-	Tone            int        `json:"tone"`   // its avatar's colour (botTones)
+	Avatar          string     `json:"avatar"`      // its emoji, or its name's first letter
+	Tone            int        `json:"tone"`        // its avatar's colour (botTones)
+	AvatarShape     string     `json:"avatarShape"` // its character, chosen or from its slug (bot.Look)
+	AvatarColor     string     `json:"avatarColor"`
 	Role            string     `json:"role"`
 	Status          string     `json:"status"` // active, paused or archived
 	Archived        bool       `json:"archived"`
@@ -165,8 +167,9 @@ func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
 	out := botRoster{Bots: []botRosterRow{}}
 	for _, group := range [][]botRow{active, paused, archived} {
 		for _, b := range group {
+			shape, color := b.Look()
 			row := botRosterRow{
-				ID: b.ID, Slug: b.Slug, Name: b.Name, Avatar: b.Avatar(), Tone: b.Tone(), Role: b.Role, Status: b.Status,
+				ID: b.ID, Slug: b.Slug, Name: b.Name, Avatar: b.Avatar(), Tone: b.Tone(), AvatarShape: shape, AvatarColor: color, Role: b.Role, Status: b.Status,
 				Archived: b.Archived(), Primary: b.Primary, Label: b.Label(), Unread: b.UnreadCount, Preview: b.PreviewText(),
 				LastMessageRole: b.LastMessageRole, GoalTitle: b.ActiveGoalTitle, GoalStatus: b.ActiveGoalStatus, OpenGoals: b.OpenGoals,
 				FromOwner: b.LastMessageFromOwner, Sender: b.LastMessageSender, WaitingGoals: b.WaitingGoals,

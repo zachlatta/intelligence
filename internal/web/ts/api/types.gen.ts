@@ -227,6 +227,8 @@ export interface BotSpec {
   slug: string;
   name: string;
   emoji: string;
+  avatarShape?: string;
+  avatarColor?: string;
   role: string;
   primary: boolean;
   template: string;
@@ -247,6 +249,7 @@ export interface BotSpec {
   repoUrl: string;
   notifyPolicy: string;
   allowEmergencyNotices: boolean;
+  ownerMain?: boolean;
   maxTurns?: number;
   quietHours?: BotQuietHours | null;
   reflectEnabled?: boolean | null;
@@ -257,6 +260,8 @@ export interface BotSpec {
 export interface BotPatch {
   name?: string | null;
   emoji?: string | null;
+  avatarShape?: string | null;
+  avatarColor?: string | null;
   role?: string | null;
   primary?: boolean | null;
   status?: string | null;
@@ -290,6 +295,8 @@ export interface Bot {
   slug: string;
   name: string;
   emoji: string;
+  avatarShape: string;
+  avatarColor: string;
   role: string;
   primary: boolean;
   template: string;
@@ -518,6 +525,8 @@ export interface BotRosterRow {
   name: string;
   avatar: string;
   tone: number;
+  avatarShape: string;
+  avatarColor: string;
   role: string;
   status: string;
   archived: boolean;
