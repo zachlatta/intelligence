@@ -9,7 +9,9 @@
 //   - Unpaced or stale meters (stale > 15m, elapsed, missing resets_at, or unknown
 //     window_seconds <= 0 such as non-weekly/non-5h Antigravity buckets) have no usage_pace row
 //     (Pace == nil on the Plans page) and are ineligible ("Meter unknown or stale") in
-//     model_group_candidates.
+//     model_group_candidates, except that a stale meter alone leaves a healthy login eligible as a
+//     last resort ("Stale meter fallback") for 2 hours, while its last reading was well over the
+//     reserve and its window has not reset.
 //   - A Claude login in a cswap standby slot reports status="standby", switchable=true
 //     ("Needs login switch"); a non-cswap claude_cli host reports switchable=false
 //     ("Inactive login").

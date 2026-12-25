@@ -421,10 +421,10 @@ func (e *Engine) suggestModelFor(ctx context.Context, tx pgx.Tx, r run, step int
 	if chosen != nil {
 		p := chosen["provider"].(string)
 		inline = inlineChoice(chosen)
-		msg = routeChoice(chosen) + ". Launch settings: " + launchSettings(chosen) + ". Ranked by available quota and time to reset; plan " + chosen["login"].(string) + "; meter read " + chosen["last_observed"].(string) + ". Use these settings over generic model lists unless the task explicitly names another model."
+		msg = routeChoice(chosen) + ". Launch settings: " + launchSettings(chosen) + ". Ranked by available quota and time to reset; plan " + chosen["login"].(string) + "; " + meterRead(chosen) + ". Use these settings over generic model lists unless the task explicitly names another model."
 		if role != "" {
-			msg = fmt.Sprintf("The %s starts on %s, suggested by %s. Ranked by available quota and time to reset; plan %s; meter read %s.",
-				roleWords(role), routeChoice(chosen), token, candidateString(chosen, "login"), candidateString(chosen, "last_observed"))
+			msg = fmt.Sprintf("The %s starts on %s, suggested by %s. Ranked by available quota and time to reset; plan %s; %s.",
+				roleWords(role), routeChoice(chosen), token, candidateString(chosen, "login"), meterRead(chosen))
 		}
 		provider = p
 		login = chosen["login"]

@@ -187,8 +187,8 @@ func (e *Engine) SuggestGroupModelTx(ctx context.Context, tx pgx.Tx, account int
 			choice.Thinking = candidateString(chosen, "thinking")
 			choice.Login = candidateString(chosen, "login")
 			choice.Launch = launchSettings(chosen)
-			choice.Message = fmt.Sprintf("%s on %s, plan %s. Launch settings: %s. Ranked by available quota and time to reset; meter read %s.",
-				routeChoice(chosen), choice.Host, choice.Login, choice.Launch, candidateString(chosen, "last_observed"))
+			choice.Message = fmt.Sprintf("%s on %s, plan %s. Launch settings: %s. Ranked by available quota and time to reset; %s.",
+				routeChoice(chosen), choice.Host, choice.Login, choice.Launch, meterRead(chosen))
 			provider, login, window = choice.Provider, choice.Login, chosen["long_window"]
 		} else {
 			choice.Message = noEligibleModel(choice.Token, host, candidates, exclude)
@@ -224,6 +224,20 @@ func noEligibleModel(token, host string, candidates []json.RawMessage, exclude [
 		return msg + ": the group has no members a host reports. Add members in Plans → Model groups."
 	}
 	var reasons []string
+	for _, m := range memberReasons(candidates, exclude) {
+		reasons = append(reasons, fmt.Sprintf("%s on %s (%s): %s", m.route, m.login, m.host, m.why))
+		if len(reasons) == 3 {
+			break
+		}
+	}
+	return msg + ": " + strings.Join(reasons, "; ") + ". Ask again in a few minutes; quota returns as windows reset."
+}
+
+// memberReason is why one candidate of a group (its provider/model, login and host) cannot be suggested.
+type memberReason struct{ route, login, host, why string }
+
+func memberReasons(candidates []json.RawMessage, exclude []string) []memberReason {
+	var out []memberReason
 	for _, raw := range candidates {
 		var c map[string]any
 		if json.Unmarshal(raw, &c) != nil {
@@ -235,10 +249,17 @@ func noEligibleModel(token, host string, candidates []json.RawMessage, exclude [
 		} else if why == "" {
 			why = "Not eligible"
 		}
-		reasons = append(reasons, fmt.Sprintf("%s on %s (%s): %s", candidateRoute(c), candidateString(c, "login"), candidateString(c, "host"), why))
-		if len(reasons) == 3 {
-			break
-		}
+		out = append(out, memberReason{candidateRoute(c), candidateString(c, "login"), candidateString(c, "host"), why})
 	}
-	return msg + ": " + strings.Join(reasons, "; ") + ". Ask again in a few minutes; quota returns as windows reset."
+	return out
+}
+
+// meterRead says when an eligible candidate's meter was read, and that it is a fallback when the
+// group had only that old reading to go on.
+func meterRead(c map[string]any) string {
+	s := "meter read " + candidateString(c, "last_observed")
+	if why := candidateString(c, "reason"); why != "" {
+		s += " (" + strings.ToLower(why[:1]) + why[1:] + ": no newer reading, so its quota may be lower now)"
+	}
+	return s
 }

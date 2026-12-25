@@ -532,7 +532,7 @@ func TestModelGroupRankingAndWorkflowExpansion(t *testing.T) {
 		t.Fatalf("cross-account write: %d %s", rec.Code, rec.Body)
 	}
 	for _, tc := range []struct{ change, reason string }{
-		{`UPDATE usage_readings SET resets_at=now()+interval '1 day',last_observed=now()-interval '16 minutes'`, "Meter unknown or stale"},
+		{`UPDATE usage_readings SET resets_at=now()+interval '1 day',last_observed=now()-interval '121 minutes'`, "Meter unknown or stale"},
 		{`UPDATE usage_readings SET last_observed=now(),used_pct=100`, "Quota reserve"},
 		{`UPDATE model_group_members SET eligible_until=now()-interval '1 minute'`, "Plan ended"},
 		{`UPDATE model_group_members SET enabled=false`, "Disabled"},
