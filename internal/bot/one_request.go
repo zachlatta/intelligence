@@ -113,11 +113,14 @@ func joinTopicWakeTx(ctx context.Context, tx pgx.Tx, b Bot, m Message, now time.
 }
 
 // joinMessageWakeTx has the turn that a message of from's turn to b woke take from's post in t too, when both
-// ask for the same: b is told of the post there, with a link, and not woken in the topic. w is then that wake,
-// and note what the topic is told; false when there is no such turn. It locks b, as a message to it does, and
-// comes after the topic's lock and before any of b's turns.
+// ask for the same: b is told of the post there, with a link, and not woken in the topic. w is then that wake;
+// false when there is no such turn. It locks b against a message to it under way, after the topic and before any of
+// b's turns, but not its key: b's own post holds that (sender_bot_id), and may be waking from's bot just now.
 func joinMessageWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender, t lockedTopic, target wakeTarget, w *Wake, now time.Time) (bool, error) {
-	b, err := loadBot(ctx, tx, account, target.id, true)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM bots WHERE id = $1 FOR NO KEY UPDATE`, target.id); err != nil {
+		return false, err
+	}
+	b, err := loadBot(ctx, tx, account, target.id, false)
 	if err != nil {
 		return false, err
 	}

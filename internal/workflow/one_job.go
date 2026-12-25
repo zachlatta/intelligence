@@ -51,7 +51,8 @@ func (j ownJob) String() string {
 	return what
 }
 
-// ownJobsTx is what turn's bot did lately and does now, newest first. What a turn was asked by, its origins,
+// ownJobsTx is what turn's bot did lately and does now: what is for the same request first, so that no number of
+// others hides it, and then the newest. What a turn was asked by, its origins,
 // are the turns that sent it its messages or posted what woke it, and the messages it works for or was shown.
 func ownJobsTx(ctx context.Context, tx pgx.Tx, account int64, turn string, now time.Time) ([]ownJob, error) {
 	rows, err := tx.Query(ctx, `WITH me AS (SELECT * FROM bot_turns WHERE id = $1::uuid AND account_id = $2),
@@ -73,8 +74,8 @@ func ownJobsTx(ctx context.Context, tx pgx.Tx, account int64, turn string, now t
 			UNION SELECT id, 'message:' || asked_message_id FROM turns
 			UNION SELECT p.id, 'message:' || (x ->> 'id') FROM posts p, jsonb_array_elements(p.refs) x WHERE x ->> 'kind' = 'owner_message')
 		SELECT j.action, j.ref, j.title, j.at, j.turn = $1::uuid,
-			j.turn <> $1::uuid AND EXISTS (SELECT 1 FROM origins a JOIN origins b ON b.origin = a.origin WHERE a.turn = $1::uuid AND b.turn = j.turn)
-		FROM jobs j ORDER BY j.at DESC, j.ref LIMIT 20`, turn, account, now.Add(-ownJobsFor), now)
+			j.turn <> $1::uuid AND EXISTS (SELECT 1 FROM origins a JOIN origins b ON b.origin = a.origin WHERE a.turn = $1::uuid AND b.turn = j.turn) AS same
+		FROM jobs j ORDER BY same DESC, j.at DESC, j.ref LIMIT 20`, turn, account, now.Add(-ownJobsFor), now)
 	if err != nil {
 		return nil, err
 	}

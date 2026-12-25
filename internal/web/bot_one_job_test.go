@@ -156,3 +156,18 @@ func TestABotsOwnLaunchesHoldNothingBack(t *testing.T) {
 	f.launches(routine, `{"input":"Check one"}`, "k4", http.StatusCreated)
 	f.launches(routine, `{"input":"Check two"}`, "k5", http.StatusCreated)
 }
+
+// Many newer launches do not hide the one for the same request: it still holds the next back.
+func TestManyNewerLaunchesDoNotHideTheSameRequest(t *testing.T) {
+	t.Parallel()
+	f := newJobFixture(t)
+	sender := f.sender("alpha-bot")
+	mine, twin := f.asked(sender, "running"), f.asked(sender, "running")
+	f.launches(mine, `{"input":"Fix the docs","separateJob":true}`, "k1", http.StatusCreated)
+	f.id(`WITH more AS (INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed, bot_turn_id)
+		SELECT u.token_id, u.account_id, u.run_id, 'input', u.agent_id, now() + interval '1 second', true, u.bot_turn_id
+		FROM agent_approval_token_uses u, generate_series(1, 25) WHERE u.action = 'launch' RETURNING 1) SELECT count(*)::text FROM more`)
+	if said := f.launches(mine, `{"input":"Fix the docs"}`, "k2", http.StatusConflict); !strings.Contains(said, twin) {
+		t.Errorf("the refusal does not name turn %s: %s", twin, said)
+	}
+}

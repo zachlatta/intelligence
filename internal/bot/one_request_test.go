@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -257,5 +258,30 @@ func TestTwoRequestsStillWakeTwoTurns(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Two bots that post for each other at once, in two topics, do not wait for each other: a post under way holds its
+// sender's row as a foreign key does, and that keeps no other post from waking the sender.
+func TestABotIsWokenWhileItsOwnPostIsUnderWay(t *testing.T) {
+	t.Parallel()
+	f := commsFixture(t)
+	from := f.working("alpha-bot")
+	tx, err := f.d.Owner.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(f.ctx) }()
+	if _, err := tx.Exec(f.ctx, `SELECT 1 FROM bots WHERE slug = 'beta-bot' FOR KEY SHARE`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	p, err := f.s.HostPostTopic(ctx, f.ann, "host-1", from, CommsPost{Channel: "general", Topic: "Feed is late", Text: feedPost})
+	if err != nil {
+		t.Fatalf("the post waits for the other bot's: %v", err)
+	}
+	if len(p.Wakes) != 1 || p.Wakes[0].Status != WakeQueued {
+		t.Errorf("wakes = %+v", p.Wakes)
 	}
 }
