@@ -7294,8 +7294,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     gone with the copy). Every other address goes to the server. The app says nothing of being offline
     unless the request fails, or 15 s pass without a word from the server.
     - *Whose it is*: until the server has said whose page it is, nothing is saved, and no draft or unsent
-      message is dropped or sent (`Engine.mine`): a message written meanwhile goes out right after. Signed out, the chat goes from the page and the device at once and sign-in
-      shows; for another account, the copy is dropped and the server's page loads.
+      message is dropped or sent (`Engine.mine`): a message written meanwhile goes out right after. Signed
+      out, the chat goes from the page and the device at once and sign-in shows; for another account, the
+      copy is dropped and the server's page loads.
     - *The static page* is `GET /bots-shell` (`internal/web/bots_shell.go`): what `GET /bots` sends, without
       anything of an account in it. It names its scripts and style sheets by their content
       (`/bots_next.js?shell=<hash>`), and the server answers such an address with that content or a 404,
@@ -7328,7 +7329,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     removed is right, as without a copy, and a hundred long messages are not sent again (560 KB, most of the
     two seconds that a chat with a copy took to be live on a phone). A message with a card or a post is
     always sent again.
-    The newest rows of a chat are drawn first, and those above them a few at a time after that (`ts/bots_next/rows.ts`). Until then nothing is marked read, no answer is taken from the copy
+    Until the live chat has replaced the copy, nothing is marked read, no answer is taken from the copy
     about what waits, its cards (approvals) and posts (**Answer**, **Dismiss**) are drawn dimmed
     and cannot be used, and there is no Stop:
     only the box works. Each card is then drawn anew from the live data, so one answered meanwhile
@@ -7336,6 +7337,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     in the old part of the chat which **Latest** or a sent message leaves is only held: it keeps its
     frame, and what was typed in it (`Engine.jumpToLatest`). A reader who scrolled in the copy is not moved. A copy that an older version
     saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.
+  - The newest rows of a chat are drawn first, and those above them a few at a time after that
+    (`ts/bots_next/rows.ts`).
   - *How long chats take to open* (`ts/bots_next/openings.ts`, `POST /api/bot-chat-openings`,
     `bot_chat_openings`). Each time a chat comes on screen is one row, also when a living page over it
     is closed. `opened` is `load` (a page loaded at the chat, timed from the navigation's start) or
