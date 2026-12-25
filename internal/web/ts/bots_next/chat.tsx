@@ -33,10 +33,8 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const thread = useApp((s) => s.threads[threadId]) ?? NO_THREAD;
   const offlineUpdated = useApp((s) => s.offlineUpdated);
   const offlineSnapshot = offlineUpdated !== "";
-  const gone = useApp((s) => {
-    const list = s.threadLists[botId];
-    return list !== undefined && !list.some((t) => t.id === threadId);
-  });
+  // only a list asked for with this thread can lack it because it is gone: an older one lacks a thread made since
+  const gone = useApp((s) => s.listedFor[botId] === threadId && !s.threadLists[botId]?.some((t) => t.id === threadId));
   const jump = useApp((s) => (s.jump?.threadId === threadId ? s.jump : null));
   const outbox = useApp((s) => s.outbox.filter((m) => m.threadId === threadId));
   const items = useMemo(() => chatItems(thread, outbox), [thread, outbox]);

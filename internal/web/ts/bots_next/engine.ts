@@ -90,6 +90,7 @@ export interface AppState {
   settled: Record<string, true>; // rows of it settled here (needKey), until the server has said so too
   threads: Record<string, ThreadState>; // chats seen this visit, by thread
   threadLists: Record<string, ThreadRow[]>; // by bot
+  listedFor: Record<string, string>; // by bot: the thread its list was asked for with, listed if it is there
   panes: { botId: string; threadId: string }[]; // chats kept on the page, the one shown last
   outbox: readonly OutMessage[];
   answering: Record<string, GoalRef>; // the goal picked for each thread's box to answer (answerTo)
@@ -271,6 +272,7 @@ export class Engine {
       settled: {},
       threads: deps.offlineSnapshot?.threads ?? {},
       threadLists: {},
+      listedFor: {},
       panes: [],
       outbox: this.outbox.all(),
       answering: {},
@@ -1097,7 +1099,8 @@ export class Engine {
       const rows = await querySQLRows(threadsQuery(botId, shown), { redirectOnUnauthorized: true });
       if (ask < (this.threadsShown[botId] ?? 0)) return; // a later answer is already in
       this.threadsShown[botId] = ask;
-      this.store.set({ threadLists: { ...this.store.get().threadLists, [botId]: rows.map(threadRow) } });
+      const { threadLists, listedFor } = this.store.get();
+      this.store.set({ threadLists: { ...threadLists, [botId]: rows.map(threadRow) }, listedFor: { ...listedFor, [botId]: shown } });
     } catch {
       // the menu keeps what it had
     }
