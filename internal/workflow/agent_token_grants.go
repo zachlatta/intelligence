@@ -24,10 +24,25 @@ import (
 // default, and it joins no token's launch grant.
 
 // AgentTokenLaunchRequest is what an agent launches: the run's input and, optionally, the repository it
-// works in (a matched project's explicit choice, as on the Workflows page).
+// works in (a matched project's explicit choice, as on the Workflows page) and the runs of the
+// account it starts after (as POST /api/workflow-runs takes them, see dependencies.go).
 type AgentTokenLaunchRequest struct {
-	Input string `json:"input"`
-	Repo  string `json:"repo,omitempty"`
+	Input               string   `json:"input"`
+	Repo                string   `json:"repo,omitempty"`
+	DependsOn           []string `json:"dependsOn,omitempty"`
+	DependencyCondition string   `json:"dependencyCondition,omitempty"`
+}
+
+// requestHash is what an idempotency key stands for: the launch, what it waits for included, in
+// whatever order that was named. With no dependencies it is as it was before there were any.
+func (req AgentTokenLaunchRequest) requestHash(workflowID, repo, condition string) string {
+	parts := []string{workflowID, req.Input, repo}
+	if len(req.DependsOn) > 0 {
+		deps := slices.Clone(req.DependsOn)
+		slices.Sort(deps)
+		parts = append(append(parts, condition), slices.Compact(deps)...)
+	}
+	return agentTokenRequestHash(parts...)
 }
 
 // AgentTokenCreateRequest is a new workflow an agent makes: its name, description and definition.
@@ -191,7 +206,9 @@ func isIdempotencyRace(err error) bool {
 // once per idempotency key idem (required): a retry with the same key and request returns the
 // first run. It checks under the token's row lock that the token is live, carries launch and
 // selects the workflow, and that the run's repository is one the human approved; the run starts
-// as a run started on the Workflows page does. Every attempt is recorded in
+// as a run started on the Workflows page does, or waits first for the runs req.DependsOn names (full
+// ids). Those give the launch no more than it has without them: the checks are the same, now, and
+// one that could never start since such a run already failed is refused. Every attempt is recorded in
 // agent_approval_token_uses, never with the token.
 func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflowID string, req AgentTokenLaunchRequest, idem, agentID string) (AgentTokenResult, error) {
 	agentID = cleanAgentID(agentID)
@@ -240,16 +257,24 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			return refuse(forbidden("this agent approval token launches only in %s, not %s", strings.Join(t.LaunchRepos, ", "), repo))
 		}
 	}
-	hash := agentTokenRequestHash(workflowID, input, repo)
+	condition, err := normalizeDependencyCondition(req.DependencyCondition)
+	if err != nil {
+		return refuse(err)
+	}
+	if len(req.DependsOn) == 0 && strings.TrimSpace(req.DependencyCondition) != "" {
+		return refuse(bad("dependencyCondition goes with dependsOn: name the runs to wait for"))
+	}
+	hash := req.requestHash(workflowID, repo, condition)
 	if out, ok, err := agentTokenReplay(ctx, e.p, t.ID, AgentTokenLaunch, idem, hash); err != nil || ok {
 		if err != nil {
 			return refuse(err)
 		}
 		return out, nil
 	}
-	ctx, err := e.prepareVerifiedTree(ctx, t.Account, workflowID, input, "")
-	if err != nil {
-		return refuse(err)
+	if len(req.DependsOn) == 0 { // a dependent run's project is checked when it is released
+		if ctx, err = e.prepareVerifiedTree(ctx, t.Account, workflowID, input, ""); err != nil {
+			return refuse(err)
+		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var out AgentTokenResult
@@ -280,9 +305,28 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if err != nil {
 			return err
 		}
-		runID, err := e.startRunWithDepsAndSecretsTx(withOwnerBot(ctx, ownerBotID, ownerBotSlug), tx, cur.Account, workflowID, input, "", repo, time.Time{}, nil, nil)
+		var deps []resolvedDep
+		if len(req.DependsOn) > 0 {
+			if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
+				return err
+			}
+			if deps, err = resolveDependencies(ctx, tx, cur.Account, req.DependsOn, condition); err != nil {
+				return err
+			}
+		}
+		runID, err := e.startRunWithDepsAndSecretsTx(withOwnerBot(ctx, ownerBotID, ownerBotSlug), tx, cur.Account, workflowID, input, "", repo, time.Time{}, deps, nil)
 		if err != nil {
 			return err
+		}
+		if len(deps) > 0 {
+			ev, err := evaluateRunDependenciesTx(ctx, tx, runID)
+			if err != nil {
+				return err
+			}
+			if len(ev.blocked) > 0 {
+				return conflict("no run was started: it would wait for the success of a run that is already over. %s. "+
+					"Launch it with --after-condition on_any_finish if it should run all the same, or after another run", oneLine(formatBlockedDepsReason(ev.blocked)))
+			}
 		}
 		if len(cur.LaunchRepos) > 0 {
 			var runRepo, repoURL, requested string
@@ -292,6 +336,9 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			have := runAgentTokenRepo(runRepo, repoURL)
 			if have == "" {
 				have = runAgentTokenRepo(requested, "")
+			}
+			if have == "" && len(deps) > 0 { // known only when it is released, which no one checks against the token
+				return forbidden("this agent approval token launches only in %s, and this run's repository would be chosen only once it starts: name it (repo), or launch it when the runs before it have ended", strings.Join(cur.LaunchRepos, ", "))
 			}
 			if have == "" {
 				return forbidden("this agent approval token launches only in %s: name the repository (repo)", strings.Join(cur.LaunchRepos, ", "))
@@ -327,6 +374,9 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 	}
 	if !out.Replayed {
 		e.sendFailureAlertsBestEffort(ctx)
+		if len(req.DependsOn) > 0 {
+			e.reconcileDependenciesBestEffort(ctx) // what it waits for may be over by now
+		}
 		flushPushes()
 	}
 	return out, nil

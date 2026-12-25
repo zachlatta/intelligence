@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"strconv"
@@ -305,13 +307,106 @@ func (a *app) agentTokenWhoami(t workflow.AgentToken) http.HandlerFunc {
 	}
 }
 
-// agentTokenLaunch: POST /api/agent-token/workflows/{id}/runs {"input", "repo"?} with the token
-// and an Idempotency-Key header: 201 {"runId", "workflowId", "replayed": false, "message"}, or 200
-// with the first run for a retry with the same key.
+// maxLaunchDependencies bounds the runs one launch with an agent token may wait for.
+const maxLaunchDependencies = 50
+
+// resolveLaunchDependencies has req name the runs it waits for by their full ids, each given as an id
+// or a prefix of one. It answers what it refuses, and says whether there was nothing to refuse: a
+// run of another account reads as one that does not exist.
+func (a *app) resolveLaunchDependencies(w http.ResponseWriter, r *http.Request, account int64, req *workflow.AgentTokenLaunchRequest) bool {
+	if len(req.DependsOn) > maxLaunchDependencies {
+		workflowMessage(w, http.StatusBadRequest, fmt.Sprintf("a run waits for at most %d runs", maxLaunchDependencies))
+		return false
+	}
+	for i, ref := range req.DependsOn {
+		ref = strings.ToLower(strings.TrimSpace(ref))
+		if !runPrefixRe.MatchString(ref) {
+			workflowMessage(w, http.StatusNotFound, "no such run to wait for: want a workflow run id or a prefix of one")
+			return false
+		}
+		id, err := a.resolveRunRef(r.Context(), account, ref)
+		switch {
+		case errors.Is(err, errNoRunMatch):
+			workflowMessage(w, http.StatusNotFound, err.Error())
+			return false
+		case errors.Is(err, errAmbiguousRunRef):
+			workflowMessage(w, http.StatusBadRequest, err.Error())
+			return false
+		case err != nil:
+			workflowResult(w, "", err)
+			return false
+		}
+		req.DependsOn[i] = id
+	}
+	return true
+}
+
+// launchWait is a run that a launched one waits for, as a launch answers it.
+type launchWait struct {
+	RunID     string `json:"runId"`
+	Title     string `json:"title"`
+	Status    string `json:"status"`
+	Condition string `json:"condition"`
+	State     string `json:"state"`
+}
+
+// launchWaitText says what a launched run with status waits for; "" for one with no dependencies.
+// told is whether a bot launched it, which hears of it when it is blocked.
+func launchWaitText(status string, waits []launchWait, told bool) string {
+	if len(waits) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	switch status {
+	case workflow.WaitingDependency:
+		b.WriteString("\nIt waits for (waiting_dependency):")
+	case workflow.DependencyBlocked:
+		b.WriteString("\nIt is blocked (dependency_blocked) and does not start by itself. It waits for:")
+	default:
+		b.WriteString("\nThere is nothing left to wait for, so it is " + strings.ReplaceAll(status, "_", " ") + ". It was to start after:")
+	}
+	for _, d := range waits {
+		ends := "to succeed"
+		if d.Condition == workflow.DependencyOnAnyFinish {
+			ends = "to finish, however it ends"
+		}
+		title := strings.Join(strings.Fields(d.Title), " ")
+		fmt.Fprintf(&b, "\n- run %s (%q, %s) %s (%s)", d.RunID, title, d.Status, ends, d.Condition)
+	}
+	if status == workflow.WaitingDependency {
+		b.WriteString("\nIt takes no room on a host until then, and starts by itself: do not wait for that in your turn, or wake up to start it.")
+		if told {
+			b.WriteString(" If it is blocked, since a run it needs did not succeed, you are told in this thread.")
+		}
+	}
+	return b.String()
+}
+
+// launchWaits is run's status now and the runs it depends on.
+func (a *app) launchWaits(ctx context.Context, account int64, run string) (string, []launchWait, error) {
+	var status string
+	if err := a.cfg.DB.QueryRow(ctx, "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", run, account).Scan(&status); err != nil {
+		return "", nil, err
+	}
+	upstream, _, err := readRunDependencies(ctx, a.cfg.DB, run)
+	var waits []launchWait
+	for _, d := range upstream {
+		waits = append(waits, launchWait{RunID: d.ID, Title: d.Title, Status: d.Status, Condition: d.Condition, State: d.State})
+	}
+	return status, waits, err
+}
+
+// agentTokenLaunch: POST /api/agent-token/workflows/{id}/runs {"input", "repo"?, "dependsOn"?,
+// "dependencyCondition"?} with the token and an Idempotency-Key header: 201 {"runId", "workflowId",
+// "replayed": false, "status", "dependsOn"?, "message"}, or 200 with the first run for a retry with the
+// same key. dependsOn names runs of the account, by id or prefix, that it starts after.
 func (a *app) agentTokenLaunch(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req workflow.AgentTokenLaunchRequest
 		if !decodeWorkflowJSON(w, r, &req) {
+			return
+		}
+		if !a.resolveLaunchDependencies(w, r, t.Account, &req) {
 			return
 		}
 		out, err := a.wf.LaunchWithAgentToken(r.Context(), t, r.PathValue("id"), req, r.Header.Get("Idempotency-Key"), r.Header.Get(workflow.AgentHeader))
@@ -324,10 +419,22 @@ func (a *app) agentTokenLaunch(t workflow.AgentToken) http.HandlerFunc {
 			msg = "This launch already started run " + out.RunID + " (same Idempotency-Key); no new run."
 			code = http.StatusOK
 		}
+		answer := map[string]any{"runId": out.RunID, "workflowId": out.WorkflowID, "replayed": out.Replayed,
+			"runURL": requestOrigin(a.cfg, r) + "/workflow-runs/" + out.RunID}
+		status, waits, err := a.launchWaits(r.Context(), t.Account, out.RunID)
+		if err != nil { // the run is there all the same: say so, not that the launch failed
+			log.Printf("launched run %s: read what it waits for: %v", out.RunID, err)
+		} else {
+			answer["status"] = status
+			if len(waits) > 0 {
+				answer["dependsOn"] = waits
+			}
+			msg += launchWaitText(status, waits, t.BotID != "")
+		}
+		answer["message"] = msg
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(map[string]any{"runId": out.RunID, "workflowId": out.WorkflowID, "replayed": out.Replayed,
-			"runURL": requestOrigin(a.cfg, r) + "/workflow-runs/" + out.RunID, "message": msg})
+		_ = json.NewEncoder(w).Encode(answer)
 	}
 }
 

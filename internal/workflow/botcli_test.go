@@ -236,6 +236,9 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"runs", "cancel", "--turn", testTurn, "--run", "0123abcd", "--why", "Superseded."}, "", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/cancel", "Bearer test-host-key", map[string]any{"text": "Superseded."}},
 		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--repo", "/w/app", "--idempotency-key", "docs-1"},
 			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key", map[string]any{"input": "Fix the docs", "repo": "/w/app"}},
+		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--after", "0123ABCD", "--after", testWorkflow, "--after-condition", "on_any_finish"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key",
+			map[string]any{"dependsOn": []any{"0123abcd", testWorkflow}, "dependencyCondition": "on_any_finish"}},
 	}
 	for _, c := range cases {
 		before := len(calls())
@@ -308,6 +311,11 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{"runs", "merge", "--turn", testTurn, "--run", "0123abcd"},
 		{"runs", "launch", "--turn", testTurn, "--workflow", "nope", "--input", "x"},
 		{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow},
+		// an empty --after (an unset variable, say) must not start the run at once
+		{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "x", "--after", ""},
+		{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "x", "--after", "../x"},
+		{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "x", "--after-condition", "on_any_finish"},
+		{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "x", "--after", "0123abcd", "--after-condition", "whenever"},
 		{"session", "request", "--turn", testTurn},
 		{"session", "claim", "--turn", testTurn},
 	} {
@@ -317,6 +325,16 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 	}
 	if len(calls()) != before {
 		t.Errorf("refused commands reached the server: %+v", calls()[before:])
+	}
+}
+
+// The help says how a bot lines runs up.
+func TestBotCLIHelpNamesAfter(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"--after <run id or prefix>", "--after-condition on_success|on_any_finish"} {
+		if !strings.Contains(BotCLIUsage, want) {
+			t.Errorf("the help lacks %q", want)
+		}
 	}
 }
 

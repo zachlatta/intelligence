@@ -490,8 +490,42 @@ func (e *Engine) markRunDependencyBlockedTx(ctx context.Context, tx pgx.Tx, r ru
 	if err := e.recordDependencyAlertTx(ctx, tx, r, reason); err != nil {
 		return err
 	}
+	if err := e.tellBotBlockedTx(ctx, tx, r, reason); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
 	return err
+}
+
+// tellBotBlockedTx tells the bot that owns r, in the thread of the turn that launched it, that r is
+// blocked and what it can do, so it need not watch the runs it lined up. A run is blocked only once,
+// and this is in the transaction that blocks it, so the bot is told once.
+func (e *Engine) tellBotBlockedTx(ctx context.Context, tx pgx.Tx, r run, reason string) error {
+	if e.BotProposals == nil {
+		return nil // a server without bots
+	}
+	var botID, turnID string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(r.owner_bot_id::text, ''), coalesce((SELECT u.bot_turn_id::text FROM agent_approval_token_uses u
+			WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = $2 AND u.allowed ORDER BY u.id LIMIT 1), '')
+		FROM workflow_runs r WHERE r.id = $1`, r.ID, AgentTokenLaunch).Scan(&botID, &turnID); err != nil {
+		return err
+	}
+	if botID == "" {
+		botID, _ = ownerBotFrom(ctx) // blocked as it is made, before its owner is written
+	}
+	if botID == "" {
+		return nil
+	}
+	return e.BotProposals.TellAdviceTx(ctx, tx, r.Account, botID, turnID, botBlockedText(r, reason))
+}
+
+func botBlockedText(r run, reason string) string {
+	return fmt.Sprintf("Your run %[1]s (“%[2]s”) is blocked: what it waited for did not succeed. It will not start by itself any more, "+
+		"also not when the run before it is retried.\n\n%[3]s\n\n"+
+		"Look at why. Then, if the work still makes sense, launch it anew with `intelligence bot runs launch`: with `--after` the run that does the failed work again, "+
+		"or with no `--after` if it does not need that work. Cancel this one with `intelligence bot runs cancel --run %[1]s --why <why>`; runs lined up after it are then blocked too, and you are told of each. "+
+		"Only Zach can start it as it is, with Start anyway on its page. This message is from Intelligence, and it comes once.",
+		r.ID, clipRunes(oneLine(runLabel(r)), 200), oneLine(reason))
 }
 
 // extractRequestedRepoPrefix extracts a leading "Repo: <path>" line from task input, if present.

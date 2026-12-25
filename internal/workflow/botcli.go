@@ -173,7 +173,10 @@ approval link, and once they approve it every later turn of this bot manages run
       approve [--hold 'land after run <id> lands' or "land after run <id>'s watch ends"]: the run waits for that run, then
       lands. A hold is never a time. An approval stays good when main moves: never send a run back only to rebase.
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
-      [--idempotency-key <key>]
+      [--after <run id or prefix>]... [--after-condition on_success|on_any_finish] [--idempotency-key <key>]
+      --after lines it up: it starts by itself once each run named has succeeded (on_any_finish: has ended, however),
+      and takes no room on a host until then. So launch a whole chain in one turn and end it: never wait, or set a
+      wake-up, to start the next. When a run it needs fails, you are told once that it is blocked, and what you can do.
   intelligence bot proposals approve --turn <id> --proposal <id or prefix>
   intelligence bot proposals reject|withdraw --turn <id> --proposal <id or prefix> --why <text>|@<file>|-
   intelligence bot proposals edit --turn <id> --proposal <id or prefix> [--summary <text>|@<file>|-]
@@ -305,6 +308,16 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	var wfs, launchRepos listFlag
 	fs.Var(&wfs, "workflow", "")
 	fs.Var(&launchRepos, "launch-repo", "")
+	var after []string
+	fs.Func("after", "", func(v string) error { // one that is empty is refused: the run would start at once
+		v = strings.ToLower(strings.TrimSpace(v))
+		if !botRunRefRe.MatchString(v) {
+			return errors.New("want a run's id or a prefix of it")
+		}
+		after = append(after, v)
+		return nil
+	})
+	afterCondition := str("after-condition")
 	isolated := fs.Bool("isolated", false, "")
 	maxFailures := fs.Int("max-failures", -1, "")
 	botFlag := str("bot")
@@ -990,7 +1003,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if err != nil {
 				return usage(err)
 			}
-			return c.print(c.retrying(p, "", key, map[string]string{"input": in, "repo": *repo}))
+			if _, err := normalizeDependencyCondition(*afterCondition); err != nil {
+				return usage(err)
+			}
+			if len(after) == 0 && visited["after-condition"] {
+				return usage(errors.New("--after-condition goes with --after <run id or prefix>"))
+			}
+			return c.print(c.retrying(p, "", key, AgentTokenLaunchRequest{Input: in, Repo: *repo, DependsOn: after, DependencyCondition: *afterCondition}))
 		}
 		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel or launch", sub))
 	case "proposals":

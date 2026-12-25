@@ -4542,7 +4542,8 @@ in the same repository on the same host at the same time wait on one `read_git_f
 sent at most `workflow.OutlineReadsPerHost` (2) at once, and each waits up to 30 seconds, the
 read's own limit on the host. A dependency that fails, is
 canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
-run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`); its
+run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`), and, for a
+bot-owned run, a message to its bot (Bots: Agent sessions); its
 page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
 show the dependency graph.
 
@@ -5249,8 +5250,9 @@ selected its repository yet is covered by no repo scope.
    the agent and token, not Zach.
    `intelligence agent-token launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]
    [--idempotency-key <key>]` (`POST /api/agent-token/workflows/{id}/runs` with `{"input",
-   "repo"?}` and an `Idempotency-Key` header: 201 `{"runId", "runURL", "replayed": false}`, 200 for
-   a retry) starts a run (Launch, above); the CLI makes a key and retries a send that failed with
+   "repo"?, "dependsOn"?, "dependencyCondition"?}` and an `Idempotency-Key` header: 201 `{"runId",
+   "runURL", "replayed": false, "status", "dependsOn"?}`, 200 for
+   a retry; `dependsOn` as a bot's `--after`, Bots: Agent sessions) starts a run (Launch, above); the CLI makes a key and retries a send that failed with
    it. `intelligence agent-token create <file>|- [--idempotency-key <key>]` (`POST
    /api/agent-token/workflows`: 201 `{"workflowId", "workflowURL"}`) makes a workflow (Create, above).
    `intelligence agent-token proposal approve|reject|edit|withdraw --proposal <id> [--why
@@ -7221,7 +7223,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/comms/{op}` | the turn's host, for a bot let into Channels (403 otherwise) | `channels` `{}`, `topics` `{"channel"?, "status"?}`, `read` `{"topic"}`, `post` `{"channel"?, "topic", "text", "refs"?, "escalate"?, "owner"?}` (201 with `wakes`), `react` `{"message", "emoji", "remove"?}`, `resolve` `{"topic", "decision"?}` |
 | `GET /api/bot-turns/{id}/peer-page` (`?bot=&path=`), `POST` `{"bot", "path"}` | the turn's host, for a bot let into Channels (403 otherwise) | 200 a `pages/*.md` of another bot of the account; 403 for any other file of it |
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
-| `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
+| `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry), or line it up after other runs (`dependsOn`, ids or prefixes: Agent sessions, below) |
 
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
 `ts/bots_next.css`): one React app at every address below, read through the account's read-only
@@ -7693,7 +7695,7 @@ grants, across turns, with no token to keep:
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
   approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why ...]` and `intelligence bot runs launch
-  --workflow <id> --input ... [--repo <r>]`, plus `intelligence bot proposals
+  --workflow <id> --input ... [--repo <r>] [--after <run>]...`, plus `intelligence bot proposals
   approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
   and privileged-proposal guards, rate limits, `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
@@ -7701,6 +7703,21 @@ grants, across turns, with no token to keep:
   is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
   `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
   `intelligence bot session status` says what it allows and until when.
+- **Lining runs up.** `intelligence bot runs launch ... --after <run id or prefix>` (again for each
+  more run) `[--after-condition on_success|on_any_finish]` makes a run that starts by itself after
+  others, so a bot launches a chain in one turn and ends it: it neither waits in a turn nor wakes up to
+  start the next. It is `dependsOn` and `dependencyCondition` of the launch route, and the same
+  dependencies as any run's (Dependencies, above). The answer (`status`, `dependsOn` with each run's
+  `title`, `status`, `condition` and `state`, and `message`, which the command prints) says what the run
+  waits for, as its page does. The session must cover the run it launches, and all its checks are made at
+  launch, its launch repositories included; a run that waits then starts as a queued one does, also
+  when the session has ended since. It may wait for any run of the bot's own account, which the bot may
+  read, and for at most 50. A run elsewhere answers as one that does not exist (404). A launch
+  after a run that already failed or was canceled is refused under `on_success` (409), and so is an
+  idempotency key used again with other dependencies. A new run cannot make a cycle: nothing waits for it yet.
+  When the run before it does not succeed, the run is `dependency_blocked` for good, and its bot is
+  told once, in the thread that launched it (`tellBotBlockedTx`, in the transaction that blocks it), why, and
+  that it can launch the work anew or cancel the run; the owner is alerted as for any blocked run.
 - **Reading runs.** Reads stay SQL, with no read endpoint for bots, so how a bot finds runs
   depends on its runtime, and its prompt says which (`readingRuns` in `internal/bot/prompt.go`).
   A V1 (`paseo`) bot's turn runs on its host and reads runs with `intelligence sql` (for example
@@ -9166,7 +9183,7 @@ origin (another site's request is refused with 403), and those with a body must 
   (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
   `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel` `{"text", "hold"?}`, `POST
   /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
-  /api/agent-token/workflows/{id}/runs` `{"input", "repo"?}` with an `Idempotency-Key` header
+  /api/agent-token/workflows/{id}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
   (Agent approval tokens, above). `GET /agent-tokens`: the page; `?token=<id>` adds and opens that token.
 - `POST /api/workflow-runs/replies` with `{"replies": [{"runId", "text"}]}` (1 to 50 different
