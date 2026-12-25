@@ -3429,8 +3429,12 @@ def typed_card(browser):
             expect(app.chat.locator("[data-newer], [data-to-end]").first).to_be_attached()
             frame = app.chat.locator("iframe.mcp-app-frame")
             expect(frame).to_have_count(1)
-            frame.evaluate("f => f.scrollIntoView({ block: 'center' })")
             card = app.chat.frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame")
+
+            def reached():  # the chat may still be on its way to the message it was opened at; a card's panel loads near the screen
+                frame.evaluate("f => f.scrollIntoView({ block: 'center' })")
+                return card.get_by_text("Narrow or add note").count() == 1
+            eventually(reached, "the card's panel loads once it is on screen", 20)
             card.get_by_text("Narrow or add note").tap()
             card.get_by_label("Note").fill("Only for the example notes")
             check(app.chat.locator(f"article[data-message-id='{was}']").count() == 0, f"{what}: the newest message is in the window already")

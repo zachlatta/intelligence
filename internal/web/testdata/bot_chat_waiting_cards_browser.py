@@ -101,16 +101,18 @@ class Chat:
     def card(self, i):
         frame = self.page.locator("iframe.mcp-app-frame").nth(i)
         frame.wait_for(timeout=15000)
-        frame.scroll_into_view_if_needed()
         inside = self.page.frame_locator("iframe.mcp-app-frame").nth(i)
-        try:
-            inside.locator(".card-summary, .decided-line").first.wait_for(timeout=15000)
-        except Exception:
+        for _ in range(60):  # the chat may move while it settles: scroll to the card again, as a reader would
+            frame.scroll_into_view_if_needed()
+            if inside.locator(".card-summary, .decided-line").count():
+                break
+            self.page.wait_for_timeout(500)
+        else:
             print(f"card {i} was not drawn: {frame.bounding_box()} {frame.get_attribute('src')}", self.page.evaluate("""i => {
                 const d = document.querySelectorAll('iframe.mcp-app-frame')[i].contentDocument;
                 return [d?.URL, d?.readyState, d?.body?.innerText.slice(0, 300)];
             }""", i), "asked for:", self.asked[-12:])
-            raise
+            sys.exit(1)
         return frame, inside, inside.frame_locator("iframe.embed-frame")
 
     def tap(self, locator):
@@ -133,7 +135,7 @@ def shows_all(chat, i, card, where):
     frame, inside, panel = chat.card(i)
     approve, not_now = panel.get_by_role("button", name="Approve"), panel.get_by_role("button", name="Not now")
     try:
-        approve.wait_for(timeout=6000)
+        approve.wait_for(timeout=15000)
         not_now.wait_for(timeout=2000)
     except Exception:
         buttons = inside.get_by_role("button").all_inner_texts()
