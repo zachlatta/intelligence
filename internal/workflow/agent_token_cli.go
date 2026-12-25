@@ -94,7 +94,9 @@ run more input, launching selected workflows, creating new ones, and approving, 
 editing, or withdrawing proposals in scope. A token never approves a proposal its own agent or
 bot filed or edited, never approves proposals that create or change a workflow, schedule, secret,
 or token unless Zach separately grants proposal-approve-privileged, never issues secrets,
-approves tokens, or answers a run waiting on secrets: those stay with Zach in Intelligence.
+approves tokens, or answers a run waiting on secrets or one whose ask is blocked by credential,
+money, destructive or security: those stay with Zach in Intelligence. Text that looks like a secret is
+stored encrypted as one, not sent as text, and the answer then says so.
 
 The token comes from INTELLIGENCE_AGENT_TOKEN, --token-file <path>, --token <request id>, or the
 only token saved in ~/.config/intelligence/agent-tokens. --run takes a prefix of the id. What you

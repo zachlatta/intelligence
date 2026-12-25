@@ -381,7 +381,8 @@ func (e *Engine) askAgain(ctx context.Context, tx pgx.Tx, r run, change int64, w
 		SELECT account_id, run_id, step, $2, sha, base, patch, $3 FROM signoff_changes WHERE id = $1`, change, ask, e.Now()); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2, updated_at = $3 WHERE id = $1`, r.ID, note, e.Now()); err != nil {
+	// holdApproval cleared the reason with the ask it answered; what was Zach's alone is so again.
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2, ask_blocked_by = $4, updated_at = $3 WHERE id = $1`, r.ID, note, e.Now(), ownerOnlyReasonIn(note)); err != nil {
 		return err
 	}
 	if err := e.refreshActivity(ctx, tx, r); err != nil {

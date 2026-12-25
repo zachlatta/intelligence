@@ -198,11 +198,11 @@ func agentTokenText(action, scope string, session bool) string {
 	}
 	switch action {
 	case workflow.AgentTokenApprove:
-		return "Approves a sign-off step of " + runs + " in your place, so the run goes on. It can have the run land after another one. It cannot approve one that asks you for secrets or a credential."
+		return "Approves a sign-off step of " + runs + " in your place, so the run goes on. It can have the run land after another one. It cannot approve one that asks you for secrets or a credential, or about money, something destructive or security."
 	case workflow.AgentTokenDeny:
-		return "Refuses a question or sign-off from " + runs + ". The run is told not to do what it asked. It cannot refuse one that asks you for secrets or a credential."
+		return "Refuses a question or sign-off from " + runs + ". The run is told not to do what it asked. It cannot refuse one that asks you for secrets or a credential, or about money, something destructive or security."
 	case workflow.AgentTokenInput:
-		s := "Answers questions from " + runs + " and sends it more instructions while it works. It cannot answer when a run asks you for secrets or a credential. It cannot approve a sign-off that needs your explicit approval, but at an ordinary sign-off step the run may take its answer as the go-ahead."
+		s := "Answers questions from " + runs + " and sends it more instructions while it works. It cannot answer when a run asks you for secrets or a credential, or about money, something destructive or security. It cannot approve a sign-off that needs your explicit approval, but at an ordinary sign-off step the run may take its answer as the go-ahead."
 		if all && !session {
 			s += " It also reaches every bot. It can " + botPowers(action) + "."
 		}

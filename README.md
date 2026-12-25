@@ -5100,8 +5100,18 @@ selected its repository yet is covered by no repo scope.
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
    token inputs per run per hour, 409). `approve` takes `--hold 'land after run <id> lands'` or
-   `--hold "land after run <id>'s watch ends"` (Approved changes and holds). A run waiting on secrets is
-   answered only by Zach, on its page or in its sign-off card (409).
+   `--hold "land after run <id>'s watch ends"` (Approved changes and holds). A run waiting on secrets, or
+   on an ask with `--blocked-by credential`, `money`, `destructive` or `security` (also one asked ahead,
+   carried by a later ask, or asked again after a hold broke), is answered only by Zach, on its page or
+   in its sign-off card: a token's approve, deny and reply are all refused (409), because each would end
+   the ask before Zach saw it. A bot's session is a token too. `input` stays allowed while such an ask
+   made ahead is open: it answers nothing, and the ask stays open.
+   Text that looks like a secret (`LooksLikeSecretReply`) is stored encrypted as the run's `Credential`
+   and the run gets only how to fetch it. The answer (`{"message", "runId", "status",
+   "storedAsSecret"}`) then has `storedAsSecret` true and a warning in `message`, which the CLIs print,
+   so the sender knows the words did not arrive as text; neither repeats them. A path is no secret: one
+   with two or more slashes, or one folder and a file with a common extension whose names are plain
+   words, numbers, dates or hex (`docs/plan-2026.md`).
    `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
    `canceled`, its `cancel` event says who and why, no notice is sent and its branch stays.
@@ -7422,7 +7432,8 @@ grants, across turns, with no token to keep:
   list, waiting-on-you counts, and ask or sign-off notifications, though Zach can still view and
   answer it on the run page. Asks with `--blocked-by credential`, `money`, `destructive`, or
   `security`, asks requesting secrets, and asks the bot explicitly escalates (`intelligence bot
-  runs escalate`) still go to Zach. As a safety fallback so no run is ever lost, a bot-owned run
+  runs escalate`) still go to Zach, and the first two kinds refuse the bot's own answer (409).
+  As a safety fallback so no run is ever lost, a bot-owned run
   returns to Zach's Needs you list (saying which bot has not answered) if it has waited more than
   12 hours, or if its bot is deleted, paused, or has no active session that can answer the run.
   The `workflow_run_wait_status` view says for every run who it waits on now (`waiting_on`), whether

@@ -2420,6 +2420,8 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			}
 			if OwnerOnlyBlockedBy(prevBlocked) {
 				askBlocked = strings.ToLower(strings.TrimSpace(prevBlocked))
+			} else if reason := ownerOnlyReasonIn(ahead.Note); reason != "" {
+				askBlocked = reason
 			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET ask_blocked_by = $2, escalated_to_owner = false, escalated_reason = '' WHERE id = $1`, r.ID, askBlocked); err != nil {
@@ -2747,7 +2749,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; email replies cannot answer or approve sign-off")
 		}
 	}
-	if recorded == "" && e.SecretBox != nil && LooksLikeSecretReply(text) {
+	if recorded == "" && e.sealsReply(text) {
 		secretMsg, err := e.storePlainReplyAsSecret(ctx, tx, r, actor, strings.TrimSpace(text))
 		if err != nil {
 			return err
