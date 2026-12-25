@@ -6504,7 +6504,8 @@ When should it go out?
 - *The question* asks which of several: it begins with which, or its last part with that, what, when, where, who or how. Under one that
   asks for a yes ("OK to ...?", "Should I ...?") a list is mostly what the yes is to, so it has buttons only when
   every answer is itself a yes or no. No list has any with an answer that says approve, deny, reject or sign off.
-- *Buttons show only when a bot writes so.* Its own files can tell it to.
+- *Buttons show only when a bot writes so.* A line of its prompt says how, and never to do it for an approval or a
+  purchase (`ownerReplyRules` in `internal/bot/prompt.go`); a bot with `legacy_prompt` does not have it. Its own files can tell it too.
 - *What shows*: the answers, as plain text, in a panel above the box, while that question is the last word in the
   thread. It goes once the owner or the bot writes anything, and is not in a saved copy of the chat, where the
   question may be answered already. The stream sends them as `choices` of the message.
