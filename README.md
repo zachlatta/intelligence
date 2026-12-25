@@ -285,7 +285,9 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_schedules.revision` is the schedule's version and
   `workflow_schedule_firings.schedule_revision` the one a slot fired;
   `workflow_schedule_end_requests` has every V2 run's request to end its schedule, granted or
-  refused. Workflow schedules, below.
+  refused. `workflow_schedule_periods` has each stretch a schedule spent paused, waiting for approval,
+  active or ended, and the view `workflow_schedule_slots` every slot of the last 30 days with what
+  came of it and why it did not run. Workflow schedules, below.
 - `workflows` (`variant_of`: the workflow a model variant follows, Model variants below), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
   for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
@@ -3562,6 +3564,44 @@ names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces
 only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
 signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
 schedules.
+
+#### Slots that did not run
+
+The view `workflow_schedule_slots` lists every slot each schedule was to run at in the last 30 days,
+with its `outcome`, the `cause` when it did not run or started over a minute late, the `reason` in
+words, and from when to when and by whom (`gap_from`, `gap_until`, `gap_by`, `gap_until_by`). So
+whether every slot of the last week ran on time or says why not is one query:
+
+```sql
+SELECT outcome, cause, count(*) FROM workflow_schedule_slots
+WHERE slot > now() - interval '7 days' GROUP BY 1, 2 ORDER BY 1, 2
+```
+
+| `cause` | The slot |
+| --- | --- |
+| empty | started on time |
+| `paused` | passed while the schedule was paused, or was due and not fired yet when it was |
+| `waiting_for_approval` | passed while a schedule made or changed with a host key waited for a browser |
+| `ended` | passed between an end and a resume (a schedule that stays ended has no later slots) |
+| `changed` | was dropped by an edit: the new cadence does not have it, or the edit passed over it |
+| `server_down` | came due while the server was not firing: it was `missed`, or `started` late |
+| `overlap`, `refused` | reached, and `skipped` or `refused`, as its firing says |
+| `not_fired_yet` | is due now |
+| `not_recorded` | did not run, and nothing recorded says why |
+
+- **Recording.** Triggers write it, so whichever server version or statement changes a schedule is
+  recorded, in the same transaction, and the scheduler is as it was: when a schedule fires and what
+  it starts do not depend on it. A row of `workflow_schedule_periods` is one stretch in one state on
+  one cadence, so a pause is one row however many slots it covers, and a firing adds none. When
+  several slots came due at once, the newest one's firing stands for them all, from its `first_slot`.
+- **Bound.** A schedule keeps its newest 500 periods. Past that the oldest become one `unrecorded`
+  period, whose slots are still listed: those that did not run, as `not_recorded`.
+- **Before the record.** Nothing is made up for slots from before it: one with no firing is
+  `not_recorded`, unless the schedule's own row proves why (it is still paused, or still waits). Who
+  paused it is named only when nothing changed the schedule since.
+- **Slots.** The database works them out as the scheduler does (`workflow_schedule_cadence_slots`),
+  through clock changes too; a test compares the two. For other days than the last 30,
+  `SELECT * FROM workflow_schedule_slots_between(<from>, <until>)`.
 
 #### Ending from a run
 
