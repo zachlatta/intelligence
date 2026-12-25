@@ -2040,11 +2040,22 @@ type BotTurnFinish struct {
 }
 
 // FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
-// message and where its replies stand, or Error), with the turn's run credential.
+// message and where its replies stand, or Error), with the turn's run credential. A server older than
+// ReplyIDs and RepliesBefore refuses them with a 400, so finish is then sent once more without them.
 func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTurnFinish) error {
 	r := m.get(turnID)
 	if r == nil || r.st.BotID == "" {
 		return ErrNoRun
 	}
-	return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", finish, nil)
+	post := func() error {
+		return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", finish, nil)
+	}
+	err := post()
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || (len(finish.ReplyIDs) == 0 && finish.RepliesBefore == 0) {
+		return err
+	}
+	m.cfg.Logf("runner: bot turn %s: finishing it again without its reply ids: %v", turnID, err)
+	finish.ReplyIDs, finish.RepliesBefore = nil, 0
+	return post()
 }

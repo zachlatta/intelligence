@@ -7557,7 +7557,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
   (`repliesBefore`). The server keeps only the ids it recorded for the turn (a host's older client sends
-  none, so nothing is posted after a reply) and posts the final answer unless the turn kept quiet, the
+  none, so nothing is posted after a reply; a host that gets a 400, as from an older server, sends
+  `finish` once more without the two fields) and posts the final answer unless the turn kept quiet, the
   answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn posted
   (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,
