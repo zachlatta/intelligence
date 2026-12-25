@@ -113,22 +113,24 @@ func (s *Store) RemoveWaiting(ctx context.Context, account int64, actor Actor, r
 // that its host then does not deliver waits again (Engine.steered).
 func (s *Store) SendWaitingNow(ctx context.Context, account int64, actor Actor, ref string, id int64) (Message, error) {
 	return s.changeWaiting(ctx, account, actor, ref, id, func(tx pgx.Tx, b Bot, m *Message, now time.Time) error {
-		files := attachmentIDs(m.Body)
-		turn, command, err := steerTx(ctx, tx, account, b, m.ThreadID, *m, files, true, now)
-		if err != nil {
-			return err
+		if len(attachmentIDs(m.Body)) > 0 {
+			return refuseWaiting(WaitingNotNow, *m, "A message with files cannot join a reply under way. It goes next.")
 		}
-		if turn == "" {
-			why := WaitsForFiles
-			if len(files) == 0 {
-				if why, err = WhyNotNow(ctx, tx, m.ThreadID); err != nil {
-					return err
-				}
-				if why == "" {
-					why = "The bot could not be reached just now. This message goes next."
-				}
+		turn, command, err := steerTx(ctx, tx, account, b, m.ThreadID, *m, nil, true, now)
+		switch {
+		case errors.Is(err, errNoReplyTakes):
+			why, err := WhyNotNow(ctx, tx, m.ThreadID)
+			if err != nil {
+				return err
+			}
+			if why == "" { // it takes messages, but something has its turn for a moment, such as a word it posts
+				why = "The bot is busy for a moment. Try again, or leave it: it goes next."
 			}
 			return refuseWaiting(WaitingNotNow, *m, why)
+		case err != nil:
+			return err
+		case turn == "": // its computer's queue refused it
+			return refuseWaiting(WaitingNotNow, *m, "The bot could not be reached just now. This message goes next.")
 		}
 		left := m.TurnID
 		m.TurnID = turn
@@ -159,13 +161,11 @@ func unheardTx(ctx context.Context, tx pgx.Tx, b Bot, m Message) error {
 	return nil
 }
 
-// WaitsForFiles is why a message with a file cannot join a reply under way.
-const WaitsForFiles = "A message with files cannot join a reply under way. It goes next."
+// errNoReplyTakes: no reply under way takes the message, or its turn is locked by something else right now.
+var errNoReplyTakes = errors.New("no reply under way takes this message")
 
 // WhyNotNow is why the reply under way in thread cannot take a message now, in words for the owner; "" when it can.
-func WhyNotNow(ctx context.Context, q interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}, thread string) (string, error) {
+func WhyNotNow(ctx context.Context, q querier, thread string) (string, error) {
 	var kind, status, runtime, agent string
 	var answered, reports bool
 	err := q.QueryRow(ctx, `SELECT t.kind, t.status, t.runtime, coalesce(a.status, ''), t.replied OR t.reply_held_at IS NOT NULL OR t.outcome <> '', t.reports
@@ -208,12 +208,21 @@ func (s *Store) changeWaiting(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		m = Message{ID: id, BotID: b.ID}
-		var bound bool
-		err = tx.QueryRow(ctx, `SELECT thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), coalesce(client_message_id, ''), created_at,
+		// Looked at first, and locked only while it waits. A turn at work, whose reply has it, and a message on its way
+		// into a reply, which goes back to the queue when that fails, may be locked by what needs the bot next. While
+		// the bot is locked a queued turn does not start, but it may be canceled until it is locked too.
+		var bound, waits bool
+		look := func(lock string) error {
+			m = Message{ID: id, BotID: b.ID}
+			return tx.QueryRow(ctx, `SELECT thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), coalesce(client_message_id, ''), created_at,
+				steer_command_id IS NULL AND EXISTS (SELECT 1 FROM bot_turns t WHERE t.id = m.turn_id AND t.status = 'queued' AND t.kind = 'message' AND t.retry_of_turn_id IS NULL),
 				goal_id IS NOT NULL OR EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.answer_message_id = m.id) OR EXISTS (SELECT 1 FROM bot_messages c WHERE c.copy_of_message_id = m.id)
-			FROM bot_messages m WHERE id = $1 AND bot_id = $2 AND account_id = $3 AND role = 'user' AND origin_class = 'owner' FOR UPDATE`, id, b.ID, account).
-			Scan(&m.ThreadID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.TurnID, &m.ClientID, &m.CreatedAt, &bound)
+			FROM bot_messages m WHERE id = $1 AND bot_id = $2 AND account_id = $3 AND role = 'user' AND origin_class = 'owner'`+lock, id, b.ID, account).
+				Scan(&m.ThreadID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.TurnID, &m.ClientID, &m.CreatedAt, &waits, &bound)
+		}
+		if err = look(""); err == nil && waits && !bound {
+			err = look(" FOR UPDATE")
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return &Error{Status: 404, Msg: "This message is not here any more."}
 		}
@@ -223,9 +232,8 @@ func (s *Store) changeWaiting(ctx context.Context, account int64, actor Actor, r
 		if bound {
 			return refuseWaiting(WaitingAnswers, m, "This message is an answer that has been passed on, so it cannot be changed.")
 		}
-		waits := false
-		if m.TurnID != "" {
-			if err := tx.QueryRow(ctx, `SELECT status = 'queued' AND kind = 'message' AND retry_of_turn_id IS NULL FROM bot_turns WHERE id = $1 FOR UPDATE`, m.TurnID).Scan(&waits); err != nil {
+		if waits {
+			if err := tx.QueryRow(ctx, `SELECT status = 'queued' FROM bot_turns WHERE id = $1 FOR UPDATE`, m.TurnID).Scan(&waits); err != nil {
 				return err
 			}
 		}

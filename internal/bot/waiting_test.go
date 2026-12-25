@@ -3,9 +3,13 @@ package bot
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -332,5 +336,130 @@ func TestAWaitingMessageThatBackgroundWorkHasHeard(t *testing.T) {
 	f.agent("agent-main", "running", 0, "")
 	if sent, err := f.s.SendWaitingNow(f.ctx, f.ann, owner, "helper", m.ID); err != nil || sent.TurnID != first.TurnID || sent.Body != "Cancel all the flowers" {
 		t.Errorf("send now = %+v %v", sent, err)
+	}
+}
+
+// A reply has its turn's lock, and then needs its bot's (its message names the bot). So telling background work, and
+// changing or sending now a message that waits, which have the bot's, do not wait for a turn at work: the two would
+// wait for each other. The turn that is busy is told in the next pass.
+func TestAReplyMeetsWhatLocksItsBot(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		turn func(main, bg string) string // the one that replies
+		meet func(f *engineFixture, main, waits Message) error
+	}{
+		"the background is told": {func(_, bg string) string { return bg }, func(f *engineFixture, _, _ Message) error { return f.e.tellRunning(f.ctx) }},
+		"its message is removed": {func(main, _ string) string { return main }, func(f *engineFixture, main, _ Message) error {
+			if err := f.s.RemoveWaiting(f.ctx, f.ann, owner, "helper", main.ID); Status(err) != 409 {
+				return fmt.Errorf("removed from under its reply: %w", err)
+			}
+			return nil
+		}},
+		"another is sent now": {func(main, _ string) string { return main }, func(f *engineFixture, _, waits Message) error {
+			f.agent("agent-main", "running", 0, "")
+			if _, err := f.s.SendWaitingNow(f.ctx, f.ann, owner, "helper", waits.ID); Status(err) != 409 || !strings.Contains(err.Error(), "Try again") {
+				return fmt.Errorf("sent into a reply being posted: %w", err)
+			}
+			return nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.onBot("helper", "Helper")
+			first := f.post1("helper", owner, NewMessage{Text: "Hello"})
+			f.pass()
+			f.run(first.TurnID, "agent-main")
+			f.agent("agent-main", "idle", 0, "") // takes no follow-up now
+			bg := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "Order the flowers"}).TurnID
+			f.pass()
+			f.run(bg, "agent-bg")
+			m := f.post1("helper", owner, NewMessage{Text: "Cancel the flowers"})
+			met := make(chan error, 1)
+			err := pgx.BeginFunc(f.ctx, f.s.DB, func(tx pgx.Tx) error {
+				turn, err := lockTurn(f.ctx, tx, f.ann, c.turn(first.TurnID, bg))
+				if err != nil {
+					return err
+				}
+				go func() { met <- c.meet(f, first, m) }()
+				for len(met) == 0 && f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+					time.Sleep(time.Millisecond) // until it is through, or waits
+				}
+				_, err = postReplyTx(f.ctx, tx, turn, "One moment.", true, f.s.now()) // an ack: the turn works on
+				return err
+			})
+			if other := <-met; err != nil || other != nil {
+				t.Fatalf("reply: %v; the other: %v", err, other)
+			}
+			if name != "the background is told" {
+				return
+			}
+			// nobody has heard the owner yet, so an edit holds, and the next pass tells the new words
+			if n := len(f.commands(hostclient.SendMessageKind)); n != 0 {
+				t.Fatalf("%d notes to a busy turn", n)
+			}
+			if _, err := f.s.EditWaiting(f.ctx, f.ann, owner, "helper", m.ID, m.Body, "Keep the flowers"); err != nil {
+				t.Fatal(err)
+			}
+			if _, soon := f.e.nextWake(); !soon {
+				t.Error("no pass is due soon")
+			}
+			f.pass()
+			told := f.commands(hostclient.SendMessageKind)
+			if len(told) != 1 || !strings.Contains(string(told[0].Args), "Keep the flowers") || strings.Contains(string(told[0].Args), "Cancel the flowers") {
+				t.Fatalf("the next pass told %+v", told)
+			}
+			_, err = f.s.EditWaiting(f.ctx, f.ann, owner, "helper", m.ID, "Keep the flowers", "Sell the flowers")
+			if r := waitingReason(t, err); r != WaitingHeard {
+				t.Errorf("told, and then: %s", r)
+			}
+		})
+	}
+}
+
+// A message whose delivery into a reply failed is queued again (Engine.steered): that has the message's lock, and then
+// needs the bot. A change to the message, from a page that is behind, has the bot's, and does not wait for the message.
+func TestAFailedDeliveryMeetsAChange(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	running, _ := f.startChat("chief", "Ping", "agent-1")
+	f.agent("agent-1", "running", 0, "")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Water the ferns")
+	if err != nil || m.TurnID != running.TurnID {
+		t.Fatalf("it was not sent into the reply: %+v %v", m, err)
+	}
+	met := make(chan error, 1)
+	err = pgx.BeginFunc(f.ctx, f.s.DB, func(tx pgx.Tx) error { // the steps of Engine.steered
+		if _, err := tx.Exec(f.ctx, `SELECT 1 FROM bot_messages WHERE id = $1 AND steered_at IS NULL FOR UPDATE`, m.ID); err != nil {
+			return err
+		}
+		go func() { met <- f.s.RemoveWaiting(f.ctx, f.ann, owner, "chief", m.ID) }()
+		for len(met) == 0 && f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+			time.Sleep(time.Millisecond) // until it is through, or waits
+		}
+		turn, err := queueMessageTurn(f.ctx, tx, f.ann, m.BotID, m.ThreadID, m.ID, m.Author, nil, false, false, f.s.now())
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(f.ctx, `UPDATE bot_messages SET turn_id = $2, steer_command_id = NULL WHERE id = $1`, m.ID, turn)
+		return err
+	})
+	if other := <-met; err != nil || waitingReason(t, other) != WaitingTaken {
+		t.Fatalf("queued again: %v; removed: %v", err, other)
+	}
+	if err := f.s.RemoveWaiting(f.ctx, f.ann, owner, "chief", m.ID); err != nil {
+		t.Errorf("once it waits again: %v", err)
+	}
+}
+
+// Only a busy turn is said to be worth another try: what its computer's queue refuses, it refuses again.
+func TestSendNowThatIsRefusedIsNotSaidToBeBusy(t *testing.T) {
+	t.Parallel()
+	f, _, first, _ := waitingFixture(t)
+	f.exec(`ALTER TABLE commands ADD CONSTRAINT test_refuses CHECK (kind <> 'send_message') NOT VALID`)
+	_, err := f.s.SendWaitingNow(f.ctx, f.ann, owner, "chief", first.ID)
+	if r := waitingReason(t, err); r != WaitingNotNow || strings.Contains(err.Error(), "Try again") || !strings.Contains(err.Error(), "goes next") {
+		t.Errorf("%s: %v", r, err)
 	}
 }
