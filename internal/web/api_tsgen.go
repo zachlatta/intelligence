@@ -139,6 +139,11 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "BotStreamStart", goType: reflect.TypeFor[botStreamStart]()},
 	{tsName: "BotStreamStarts", goType: reflect.TypeFor[botStreamStarts]()},
 	{tsName: "BotStreamActivity", goType: reflect.TypeFor[botStreamActivity]()},
+	{tsName: "BotStreamRemoved", goType: reflect.TypeFor[botStreamRemoved]()},
+	{tsName: "BotStreamStop", goType: reflect.TypeFor[botStreamStop]()},
+	{tsName: "BotStreamStops", goType: reflect.TypeFor[botStreamStops]()},
+	{tsName: "BotWaitingEditRequest", goType: reflect.TypeFor[botWaitingEditRequest]()},
+	{tsName: "BotWaitingRefusal", goType: reflect.TypeFor[botWaitingRefusal]()},
 	{tsName: "BotStreamStep", goType: reflect.TypeFor[botStreamStep]()},
 
 	// Burst devbox proposal & management APIs
@@ -182,6 +187,9 @@ var apiSSEStreams = []tsSSEStreamSpec{
 			{eventName: "history", dataType: "BotStreamHistory"},
 			{eventName: "kept", dataType: "BotStreamKept"},
 			{eventName: "message", dataType: "BotStreamMessage"},
+			{eventName: "edited", dataType: "BotStreamMessage"},
+			{eventName: "removed", dataType: "BotStreamRemoved"},
+			{eventName: "stops", dataType: "BotStreamStops"},
 			{eventName: "cards", dataType: "BotStreamMessageCards"},
 			{eventName: "activity", dataType: "BotStreamActivity"},
 			{eventName: "ready", dataType: "BotStreamState"},

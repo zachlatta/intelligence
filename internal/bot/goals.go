@@ -1077,7 +1077,7 @@ func mayCheckpoint(ctx context.Context, tx pgx.Tx, t Turn, g Goal) error {
 // handled is false if text is not a `/goal` slash command.
 func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, actor Actor, text string, now time.Time) (Message, bool, error) {
 	trimmed := strings.TrimSpace(text)
-	if trimmed != "/goal" && !strings.HasPrefix(trimmed, "/goal ") && !strings.HasPrefix(trimmed, "/goal\n") {
+	if !isGoalCommand(text) {
 		return Message{}, false, nil
 	}
 	userMsg := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: actor.Origin, Author: actor.Name, Body: text, CreatedAt: now}

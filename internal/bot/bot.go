@@ -1025,8 +1025,8 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 // agent is working (running) and that has neither replied nor ended itself, with no turn queued
 // behind it and no file attached. It queues the send_message (steer) to the turn's host and
 // returns the turn and that command; "" when m is not steered. The engine follows the command
-// (Engine.steered): undelivered, m is queued for a turn after all.
-func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, now time.Time) (turn, command string, err error) {
+// (Engine.steered): undelivered, m is queued for a turn after all. ahead: m goes before what is queued (SendWaitingNow).
+func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, ahead bool, now time.Time) (turn, command string, err error) {
 	if len(ids) > 0 || m.reports || m.aside {
 		return "", "", nil
 	}
@@ -1036,8 +1036,8 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id, t.main_seen_id, t.note_command_id IS NOT NULL FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
 		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
-		  AND NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued')
-		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread).Scan(&turn, &host, &agent, &seen, &noting)
+		  AND ($2 OR NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued'))
+		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread, ahead).Scan(&turn, &host, &agent, &seen, &noting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", nil
 	}
@@ -1080,7 +1080,7 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		return "", "", nil
 	}
 	if tells && !noting { // as tellRunning: undelivered, the next turn is told (Engine.noted)
-		_, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = $3 WHERE id = $1`, turn, d.CommandID, m.ID)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = greatest(main_seen_id, $3) WHERE id = $1`, turn, d.CommandID, m.ID)
 	}
 	return turn, d.CommandID, err
 }
@@ -1163,12 +1163,23 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 			sent, err := clientMessage(ctx, tx, b.ID, clientID)
 			switch {
 			case err == nil && (sent.Body != text || sent.ThreadID != thread):
-				return conflict("another message was already sent with this clientMessageId")
+				if edited, err := editedTx(ctx, tx, account, sent.ID); err != nil {
+					return err
+				} else if !edited || sent.ThreadID != thread {
+					return conflict("another message was already sent with this clientMessageId")
+				}
+				out = sent // sent before, and edited since (EditWaiting)
+				return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
 			case err == nil:
 				out = sent
 				return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
 			case !errors.Is(err, ErrNotFound):
 				return err
+			}
+			if gone, err := removedClientTx(ctx, tx, account, b.ID, clientID); err != nil {
+				return err
+			} else if gone { // a try whose answer was lost: it does not come back
+				return conflict("this message was sent, and then removed before the bot started on it")
 			}
 		}
 		goalID := strings.TrimSpace(in.GoalID)
@@ -1306,7 +1317,7 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out M
 			return Message{}, err
 		}
 	}
-	turn, steer, err := steerTx(ctx, tx, account, b, thread, out, ids, now)
+	turn, steer, err := steerTx(ctx, tx, account, b, thread, out, ids, false, now)
 	if err != nil {
 		return Message{}, err
 	}
