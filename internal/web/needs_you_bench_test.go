@@ -75,6 +75,18 @@ UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = 'Example err
 DELETE FROM bot_messages m USING bot_turns t WHERE t.id = m.turn_id AND t.status = 'failed' AND m.role = 'bot';
 ANALYZE;`
 
+// homeBenchBots makes it 20 bots and 20,000 messages.
+const homeBenchBots = `
+INSERT INTO bots (account_id, slug, name, role, provider, model, bg_provider, bg_model, created_by)
+SELECT a.id, 'more-' || n, 'More ' || n, 'Example bot', 'claude', 'm', 'claude', 'm', 'seed' FROM accounts a, generate_series(1, 7) n;
+INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by) SELECT account_id, id, '', true, 'seed' FROM bots WHERE slug LIKE 'more-%';
+INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+SELECT t.account_id, t.bot_id, t.id, CASE WHEN n % 2 = 1 THEN 'user' ELSE 'bot' END, CASE WHEN n % 2 = 1 THEN 'owner' ELSE 'bot' END, 'seed', repeat('Example words. ', 40), now() - interval '1 day' + n * interval '1 second'
+FROM generate_series(1, 3000) n, bot_threads t JOIN bots b ON b.id = t.bot_id WHERE b.slug LIKE 'more-%' ORDER BY n, t.id LIMIT 20000 - (SELECT count(*) FROM bot_messages);
+UPDATE bot_threads t SET last_message_at = (SELECT max(created_at) FROM bot_messages m WHERE m.thread_id = t.id);
+INSERT INTO bot_reads (account_id, bot_id, last_read_message_id) SELECT account_id, bot_id, max(id) FROM bot_messages GROUP BY 1, 2;
+ANALYZE;`
+
 // serverRole has tx read as the server's own role does: the tables' owner, whom no row policy
 // limits, but no superuser. (The test database's own is one.)
 const serverRole = `CREATE ROLE bench_server NOSUPERUSER BYPASSRLS;
@@ -82,7 +94,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO bench_server;
 SET LOCAL ROLE bench_server`
 
 // TestBotsHomeSpeed says how long GET /bots and what its stream reads take with homeBenchSeed, and
-// with homeBenchLarge as well: the median and 95th percentile of 200 of each, or
+// with homeBenchLarge and homeBenchBots as well: the median and 95th percentile of 200 of each, or
 // of what fits in 5 seconds. The page and its stream
 // read as the account's role, whose rows policies choose; the list is also timed as the server's own.
 // BOTS_HOME_SPEED=1 scripts/with-test-postgres go test -count=1 -v -run TestBotsHomeSpeed ./internal/web
@@ -97,7 +109,7 @@ func TestBotsHomeSpeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, size := range []struct{ name, seed string }{{"40 asks", homeBenchSeed}, {"40 asks and years of use", homeBenchLarge}} {
+	for _, size := range []struct{ name, seed string }{{"40 asks", homeBenchSeed}, {"40 asks and years of use", homeBenchLarge}, {"20 bots, 20,000 messages", homeBenchBots}} {
 		if _, err := d.Owner.Exec(t.Context(), size.seed); err != nil {
 			t.Fatal(err)
 		}
@@ -121,6 +133,18 @@ func TestBotsHomeSpeed(t *testing.T) {
 			bytes = rec.Body.Len()
 		})
 		t.Logf("%s: GET /bots: %d bytes", size.name, bytes)
+		measure("GET /bots/{slug}", func() {
+			if rec := get(t, h, "/bots/bench-1", nil); rec.Code != http.StatusOK {
+				t.Fatal(rec.Code)
+			}
+		})
+		for what, q := range map[string]string{"bot_status": `SELECT * FROM bot_status`, "bot_status, one bot": `SELECT * FROM bot_status WHERE slug = 'bench-1'`} {
+			measure(what, func() {
+				if _, err := pool.Exec(t.Context(), q); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 		// who asked is looked up for each row it lists, never for every proposal there ever was
 		measure("GET /workflow-proposals", func() {
 			if rec := get(t, h, "/workflow-proposals", nil); rec.Code != http.StatusOK {

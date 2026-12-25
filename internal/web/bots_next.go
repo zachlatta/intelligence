@@ -308,7 +308,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 		fail := func(err error) { http.Error(w, err.Error(), http.StatusInternalServerError) }
 		data := map[string]any{"Title": "Bots", "Dictation": dictationPath(a.cfg)}
 		if ref := r.PathValue("slug"); ref != "" {
-			b, ok, err := loadBotRow(ctx, v.pool, ref)
+			botID, name, ok, err := findBot(ctx, v.pool, ref)
 			if err != nil {
 				fail(err)
 				return
@@ -317,9 +317,9 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 				http.NotFound(w, r)
 				return
 			}
-			data["Title"] = b.Name
+			data["Title"] = name
 			if thread := r.URL.Query().Get("thread"); thread != "" {
-				_, ok, err := resolveBotThread(ctx, v, b.ID, thread)
+				_, ok, err := resolveBotThread(ctx, v, botID, thread)
 				if err != nil {
 					fail(err)
 					return
@@ -330,7 +330,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 				}
 			}
 			if name := r.PathValue("name"); name != "" {
-				f, ok, err := readLivingPage(ctx, v.pool, b.ID, name)
+				f, ok, err := readLivingPage(ctx, v.pool, botID, name)
 				if err != nil {
 					fail(err)
 					return
@@ -339,7 +339,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 					http.NotFound(w, r)
 					return
 				}
-				data["Title"], data["BotID"], data["Name"], data["File"] = name, b.ID, name, f
+				data["Title"], data["BotID"], data["Name"], data["File"] = name, botID, name, f
 				data["UpdatedAt"] = f.UpdatedAt.UTC().Format(time.RFC3339)
 			}
 		}

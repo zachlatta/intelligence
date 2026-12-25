@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"html/template"
 	"regexp"
@@ -119,18 +120,15 @@ func (b botRow) GroupFirst() bool { return b.ModelGroup != "" && !b.PreferModel 
 // Archived: deleted, kept for its history.
 func (b botRow) Archived() bool { return b.DeletedAt != nil }
 
-func readBotRows(ctx context.Context, p *pgxpool.Pool, where string, args ...any) ([]botRow, error) {
-	rows, err := p.Query(ctx, `SELECT `+botRowColumns+` FROM bot_status `+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, scanBotRow)
-}
-
 // loadBotRoster splits the account's bots (read through its own role) into active, paused and
 // archived groups, primary first within active.
 func loadBotRoster(ctx context.Context, p *pgxpool.Pool) (active, paused, archived []botRow, err error) {
-	all, err := readBotRows(ctx, p, `ORDER BY deleted_at IS NOT NULL, is_primary DESC, coalesce(last_message_at, created_at) DESC, lower(name), slug`)
+	rows, err := p.Query(ctx, `SELECT `+botRowColumns+` FROM bot_status
+		ORDER BY deleted_at IS NOT NULL, is_primary DESC, coalesce(last_message_at, created_at) DESC, lower(name), slug`)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	all, err := pgx.CollectRows(rows, scanBotRow)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -178,20 +176,17 @@ func originLabel(origin string) string {
 	return origin
 }
 
-// loadBotRow is the account's bot ref names: a live bot's slug, or any bot's id.
-func loadBotRow(ctx context.Context, p *pgxpool.Pool, ref string) (botRow, bool, error) {
-	var where string
-	switch {
-	case botIDRe.MatchString(ref):
-		where = `WHERE id = $1::uuid`
-	case botSlugRe.MatchString(ref):
-		where = `WHERE slug = $1 AND deleted_at IS NULL`
-	default:
-		return botRow{}, false, nil
+// findBot is the id and name of the account's bot ref names: a live bot's slug, or any bot's id.
+func findBot(ctx context.Context, p *pgxpool.Pool, ref string) (id, name string, ok bool, err error) {
+	where := `slug = $1 AND deleted_at IS NULL`
+	if botIDRe.MatchString(ref) {
+		where = `id = $1::uuid`
+	} else if !botSlugRe.MatchString(ref) {
+		return "", "", false, nil
 	}
-	rows, err := readBotRows(ctx, p, where+` LIMIT 1`, ref)
-	if err != nil || len(rows) == 0 {
-		return botRow{}, false, err
+	err = p.QueryRow(ctx, `SELECT id::text, name FROM bots WHERE `+where, ref).Scan(&id, &name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", false, nil
 	}
-	return rows[0], true, nil
+	return id, name, err == nil, err
 }

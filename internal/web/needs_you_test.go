@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -758,5 +760,36 @@ func TestAskersAreToldOfDecisions(t *testing.T) {
 	// Its own withdrawal is no news to it.
 	if n := needsValue[int](t, d, `SELECT count(*) FROM agent_approval_tokens WHERE asker_told_at IS NULL AND status <> 'pending'`); n != 0 {
 		t.Errorf("%d decisions were left untold", n)
+	}
+}
+
+// The list is planned once for each connection, not each time it is read: its view is large, and planning it
+// took twice as long as running it.
+func TestNeedsYouIsPlannedOnce(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ts := h.(*testServer)
+	reader, err := ts.store.Reader(t.Context(), ts.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := reader.Config()
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for range 3 {
+		if _, err := readNeedsYou(t.Context(), pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var generic, custom int
+	if err := pool.QueryRow(t.Context(), `SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE statement = $1`, needsYouQuery).Scan(&generic, &custom); err != nil {
+		t.Fatal(err)
+	}
+	if generic != 3 || custom != 0 {
+		t.Errorf("read 3 times: a plan kept was used %d times and one made anew %d times", generic, custom)
 	}
 }

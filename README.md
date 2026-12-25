@@ -7044,7 +7044,10 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
 `ts/bots_next.css`): one React app at every address below, read through the account's read-only
 role and writing only through the routes above. The server sends one shell with the roster in it,
-and the app moves between its addresses without loading a page. `ts/bots/logic.ts` (request bodies,
+and the app moves between its addresses without loading a page. `bot_status` looks up each bot's newest
+message, so the roster takes as long with 20,000 messages as with none, and the list of what needs you has
+no parameter, so that Postgres plans its large view once for each connection (`needsYouQuery`);
+`TestBotsHomeSpeed` times both. `ts/bots/logic.ts` (request bodies,
 SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
 
 - `/bots` (`?new=1`: with the New bot form), Bots in the page switcher (⌘8): the roster from
