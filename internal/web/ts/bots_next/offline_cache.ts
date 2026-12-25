@@ -151,8 +151,12 @@ function completeMessage(raw: unknown): BotStreamMessage | null {
     return card !== null && texts(card, "id", "server", "resourceUri", "appUrl");
   }) as BotStreamCard[];
   const text = (k: string): string => (typeof m[k] === "string" ? m[k] : "");
+  const post = completePost(m.post);
+  const copyOf = isRef(m.copyOf) ? m.copyOf : undefined;
+  // one that is not all that was sent is not said to be had (haveOf)
+  const whole = cards.length === (Array.isArray(m.cards) ? m.cards.length : 0) && Boolean(post) === Boolean(m.post) && Boolean(copyOf) === Boolean(m.copyOf);
   return { ...(m as unknown as BotStreamMessage), originClass: text("originClass"), author: text("author"), sender: text("sender"), body: text("body"), turnId: text("turnId"),
-    fromOwner: typeof m.fromOwner === "boolean" ? m.fromOwner : m.role === "user", cards, post: completePost(m.post), copyOf: isRef(m.copyOf) ? m.copyOf : undefined };
+    fromOwner: typeof m.fromOwner === "boolean" ? m.fromOwner : m.role === "user", cards, post, copyOf, rev: whole && typeof m.rev === "string" ? m.rev : undefined };
 }
 
 /**

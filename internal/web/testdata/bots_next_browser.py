@@ -2168,7 +2168,7 @@ def reply_details(browser):
         if older:
             app.page.goto(base + "/workflows")  # no Bots page is here to save it again
             changed = app.page.evaluate("""() => Object.keys(localStorage).filter(k => k.includes('cache:thread:')).filter(k => {
-                const was = localStorage.getItem(k), now = was.replaceAll('<div data-details><p>Details</p>', '<p>Details</p>');
+                const was = localStorage.getItem(k), now = was.replaceAll('<div data-details><p>Details</p>', '<p>Details</p>').replaceAll(/,"rev":"[^"]*"/g, '');
                 localStorage.setItem(k, now);
                 return was !== now;
             }).length""")
@@ -4231,6 +4231,40 @@ def deployed(browser):
     expect(app.rows).not_to_have_count(0)
     check(version() == ["4", "4"] and len(loads) == 2, f"opened with {version()} after {loads}")
     check(app.box.input_value() == "another half", "the draft")
+    check(not app.errors, f"page errors: {app.errors}")
+    app.ctx.close()
+
+
+def newest_first(browser):
+    """A chat of 100 long messages draws its newest rows first and the rest after, without moving what is read."""
+    scout = main_thread("scout")
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, 'bot', 'bot', 'seed', 'Report ' || n || E'.\n\n' || repeat(E'- A line of the example report that goes on for a while.\n', 25), now() + n * interval '1 second' - interval '1 hour'
+        FROM bot_threads, generate_series(1, 100) n WHERE id = '{scout}' ORDER BY n""")
+    api("POST", "/api/bots/scout/read")
+    app = App(browser, f"{ROOT}/chief", **PHONE)
+    expect(app.row("Answer 40.")).to_have_count(1)
+    for saved in (False, True):
+        app.page.goto(base + ROOT)
+        # what is on screen from the first row on, frame by frame; a third of a second in, the reader scrolls up a little
+        app.page.evaluate("""up => { window.frames = []; const look = () => {
+            const b = document.querySelector('section[data-shown] [data-chat]'), rows = b ? b.querySelectorAll('article') : [];
+            if (rows.length) {
+                const box = b.getBoundingClientRect(), low = [...rows].find(r => r.getBoundingClientRect().bottom > box.top + 200);
+                window.frames.push([rows.length, low.dataset.messageId, Math.round(low.getBoundingClientRect().top - box.top)]);
+                if (window.frames.length === 2) b.scrollTop -= up;
+            }
+            if (window.frames.at(-1)?.[0] !== 100) requestAnimationFrame(look); else setTimeout(() => { window.whole = true; }, 300); };
+            requestAnimationFrame(look); }""", 300 if saved else 0)
+        app.roster("scout").locator("a").tap()
+        app.page.wait_for_function("window.whole")
+        frames = app.page.evaluate("window.frames")
+        check(frames[0][0] < 40, f"drew {frames[0][0]} rows first")
+        where = {tuple(f[1:]) for f in frames[3:]}
+        check(len({m for m, _ in where}) == 1 and max(y for _, y in where) - min(y for _, y in where) <= 1, f"what is read moved while the rest was drawn: {where}")
+        app.page.wait_for_timeout(2700)  # saved
+    app.page.locator("section[data-shown] [data-to-end]").tap()
+    expect(app.row("Report 100.")).to_be_in_viewport()
     check(not app.errors, f"page errors: {app.errors}")
     app.ctx.close()
 

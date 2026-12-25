@@ -879,6 +879,7 @@ export interface BotStreamMessage {
   waitedUntil?: string | null;
   cards?: BotStreamCard[];
   createdAt: string;
+  rev?: string;
 }
 
 export interface BotStreamMessageCards {
@@ -891,6 +892,10 @@ export interface BotStreamHistory {
   lastId: number;
   unreadId: number;
   latestId?: number;
+}
+
+export interface BotStreamKept {
+  ids: number[];
 }
 
 export interface BotStreamTurn {
@@ -1204,6 +1209,7 @@ export interface BotSSEEventMap {
   turns: BotStreamTurns;
   starts: BotStreamStarts;
   history: BotStreamHistory;
+  kept: BotStreamKept;
   message: BotStreamMessage;
   cards: BotStreamMessageCards;
   activity: BotStreamActivity;
@@ -1215,6 +1221,7 @@ export type BotSSEEvent =
   | { type: "turns"; data: BotStreamTurns; lastEventId: string }
   | { type: "starts"; data: BotStreamStarts; lastEventId: string }
   | { type: "history"; data: BotStreamHistory; lastEventId: string }
+  | { type: "kept"; data: BotStreamKept; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
   | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
   | { type: "activity"; data: BotStreamActivity; lastEventId: string }

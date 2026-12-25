@@ -12,6 +12,7 @@ import { goalStats, goalStatus } from "./goals";
 import { Elapsed, FoldRow, Row } from "./message";
 import { formatOfflineUpdated } from "./offline_cache";
 import { OutlinerPlaces } from "./outliner_card";
+import { useRows } from "./rows";
 import { Scroller } from "./scroll";
 import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
 import { livingPagesQuery, useQuery } from "./workspace_data";
@@ -46,7 +47,9 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const [news, setNews] = useState(false);
   const newest = items.findLast((i) => i.kind !== "start")?.key;
   const lastMessage = lastMessageId(thread);
-  const more = hasOlder(thread);
+  const place = engine.places.get(threadId);
+  const { rows, from } = useRows(items, thread.open.id, place.end ? 0 : (place.id ?? 1));
+  const more = hasOlder(thread) && from === 0; // what is here is drawn first
   const moreNewer = hasNewer(thread);
   const { open, older, newer } = thread;
   const [unfolded, setUnfolded] = useState<ReadonlySet<number>>(new Set()); // a message in each fold the reader opened
@@ -177,7 +180,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     } else {
       scroller.current?.settle();
     }
-  }, [items, unfolded, lastMessage, here, open, more, older, engine, threadId]);
+  }, [items, from, unfolded, lastMessage, here, open, more, older, engine, threadId]);
   const drawn = shown && (thread.ready || (here && lastMessage > 0));
   useLayoutEffect(() => {
     if (drawn) engine.drawn(threadId);
@@ -230,7 +233,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   if (!bot || !chat) return null;
   const row = (i: Exclude<ChatItem, FoldItem>, key?: string): ReactNode => {
     const id = i.kind === "message" ? i.message.id : 0;
-    return <Row key={key} chat={chat} item={i} saved={thread.updating === true} highlighted={id > 0 && highlighted === id} find={id > 0 && linked === id ? find : ""} foundAt={id > 0 && linked === id ? open.n : 0}
+    return <Row key={key} chat={chat} item={i} saved={thread.updating === true && i.kind === "message" && Boolean(i.post || i.message.cards?.length)} highlighted={id > 0 && highlighted === id} find={id > 0 && linked === id ? find : ""} foundAt={id > 0 && linked === id ? open.n : 0}
       send={sendFromCard} retry={retry} retryLabel={retryLabel} />;
   };
   const main = threadId === bot.defaultThreadId;
@@ -255,9 +258,9 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
       <div className="relative min-h-0 flex-1">
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>
-          <div ref={content} role="log" aria-live="polite" className={cx("mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6", (more || thread.pagedBefore > 0) && "justify-end")}>
+          <div ref={content} role="log" aria-live={from ? "off" : "polite"} className={cx("mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6", (more || from > 0 || thread.pagedBefore > 0) && "justify-end")}>
             {more && thread.ready && <Older failed={older === "failed"} waits={older === "" && filled.current >= FILL_PAGES} retry={() => void engine.loadOlder(botId, threadId)} load={goUp} />}
-            <OutlinerPlaces messages={thread.messages}>{items.map((item) => (
+            <OutlinerPlaces messages={thread.messages}>{rows.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
                 {item.kind !== "fold" ? row(item) : (

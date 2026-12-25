@@ -28,7 +28,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, haveOf, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
@@ -122,7 +122,7 @@ const OLDER_MS = 20_000;
 /** A message gone to whose answer was cut off is asked for once more after this: a phone that changes networks drops what it was asking. */
 const AGAIN_MS = 500;
 
-const CHAT_EVENTS = ["bot", "turns", "starts", "history", "message", "cards", "activity", "ready"] as const;
+const CHAT_EVENTS = ["bot", "turns", "starts", "history", "kept", "message", "cards", "activity", "ready"] as const;
 
 export interface EngineDeps {
   boot: BotsNextBoot;
@@ -170,6 +170,7 @@ interface Chat {
   shownLink: number; // the message a link names, once the saved copy was opened at it
   moved: boolean; // the reader has scrolled in the saved copy, or sent something
   lacksPlace: boolean; // the saved copy does not go back to where the reader was
+  copy: BotStreamMessage[]; // the saved copy that the stream was told the page has
   goes: number; // counts where the reader asked to go: an answer to an earlier one is dropped
 }
 
@@ -505,7 +506,7 @@ export class Engine {
       this.store.set({ threads: { ...this.store.get().threads, [threadId]: emptyThread() } });
     }
     this.unread.add(botId);
-    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false, goes: 0 };
+    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false, copy: [], goes: 0 };
     this.chat = chat;
     this.showCached(chat);
     if (linked && chat.shownLink !== linked) this.jump({ threadId, id: linked, failed: false });
@@ -531,8 +532,9 @@ export class Engine {
   }
 
   /**
-   * showCached shows a chat's saved copy at once, until its stream has sent what there is. The stream
-   * is asked for the chat as if there were no copy, so what replaces it is whole and never out of date;
+   * showCached shows a chat's saved copy at once, until its stream has sent what there is. The stream is
+   * told what is in the copy (haveOf) and sends the rest, and says which of the copy is still so: what
+   * replaces it is as whole, and as new, as if there were no copy;
    * until then nothing counts as read (markRead).
    */
   private showCached(chat: Chat): void {
@@ -568,8 +570,13 @@ export class Engine {
     const last = t.windowed ? Math.max(t.lastId, lastMessageId(t)) : lastMessageId(t);
     const after = this.resumeFrom > 0 ? Math.min(this.resumeFrom, last) : last;
     this.resumeFrom = 0;
-    if (this.chat) this.chat.catching = true;
     const q = new URLSearchParams({ thread: threadId });
+    if (this.chat) {
+      this.chat.catching = true;
+      this.chat.copy = cur?.updating && after <= 0 ? cur.messages : [];
+      const have = cur && this.chat.copy.length ? haveOf(cur) : "";
+      if (have) q.set("have", have);
+    }
     if (after > 0) {
       q.set("after_event_id", String(after));
       q.set("cards", "all"); // cards captured while away
@@ -582,7 +589,7 @@ export class Engine {
     if (!chat) return;
     const replacing = chat.replacingTail;
     const was = replacing ? (chat.opening ?? emptyThread()) : this.threadOf(threadId);
-    let next = applyEvent(was, threadId, name, data);
+    let next = applyEvent(was, threadId, name, data, chat.copy);
     if (name === "ready") {
       chat.catching = false;
       chat.held = false; // what it was held back for may have been left meanwhile

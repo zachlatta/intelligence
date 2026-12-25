@@ -7314,7 +7314,13 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
   - A chat not yet seen this visit shows its saved copy at once, under **Updating…**, and its box
     works, while its stream sends the chat as it is now, which then replaces the copy in one go
-    (`Engine.showCached`). Until then nothing is marked read, no answer is taken from the copy
+    (`Engine.showCached`). The app tells the stream which messages it has and as what (`?have=<id>.<rev>,…`,
+    `haveOf`; `rev` is a hash of all that the server said of a message), and the stream answers which of them are still
+    among the newest and unchanged (`kept`) and sends the others. So one that was edited, came late or was
+    removed is right, as without a copy, and a hundred long messages are not sent again (560 KB, most of the
+    two seconds that a chat with a copy took to be live on a phone). A message with a card or a post is
+    always sent again.
+    The newest rows of a chat are drawn first, and those above them a few at a time after that (`ts/bots_next/rows.ts`). Until then nothing is marked read, no answer is taken from the copy
     about what waits, its cards (approvals) and posts (**Answer**, **Dismiss**) are drawn dimmed
     and cannot be used, and there is no Stop:
     only the box works. Each card is then drawn anew from the live data, so one answered meanwhile
@@ -7369,7 +7375,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   (`fleet.BotsTopic`), `needs` (the Needs you list) first and whenever it changes (looked at every 3
   seconds too, as not every ask or decision has a topic), then `ready`, and a `ping` at each keepalive interval, so a page that slept
   can tell its connection died.
-- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?before_event_id=`, `?around_event_id=`, `?newer_than=`, `?cards=all`: also the cards of
+- `GET /api/bots/{id}/stream` (`?thread=`, `?have=`, `?after_event_id=`, `?before_event_id=`, `?around_event_id=`, `?newer_than=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
   status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every

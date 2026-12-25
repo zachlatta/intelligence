@@ -3,6 +3,8 @@ package web
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,6 +161,40 @@ type botStreamMessage struct {
 	WaitedUntil *time.Time      `json:"waitedUntil,omitempty" tstype:"string | null"`
 	Cards       []botStreamCard `json:"cards,omitempty"`
 	CreatedAt   time.Time       `json:"createdAt" tstype:"string"`
+	// Rev stands for all of the above: a page that kept the message says it back (?have=), and is sent the
+	// message again when it says anything else by now.
+	Rev string `json:"rev,omitempty"`
+}
+
+// withRev is m with its Rev.
+func (m botStreamMessage) withRev() (botStreamMessage, error) {
+	m.Rev = ""
+	b, err := json.Marshal(m)
+	if err != nil {
+		return m, err
+	}
+	sum := sha256.Sum256(b)
+	m.Rev = base64.RawURLEncoding.EncodeToString(sum[:9])
+	return m, nil
+}
+
+// botStreamKept is "kept", before the messages of a stream asked for with ?have=: which of those the page has
+// are the thread's newest ones and as they were. It is sent the others of the newest, and keeps no more than these.
+type botStreamKept struct {
+	IDs []int64 `json:"ids"`
+}
+
+// parseHave reads ?have=: the messages a page kept, each "<id>.<rev>", with commas between. What it cannot
+// read, the page is taken not to have.
+func parseHave(raw string) map[int64]string {
+	have := map[int64]string{}
+	for one := range strings.SplitSeq(raw, ",") {
+		id, rev, _ := strings.Cut(one, ".")
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil && rev != "" {
+			have[n] = rev
+		}
+	}
+	return have
 }
 
 // botStreamHistory is "history": where the thread's messages begin and end, so a page knows
@@ -699,6 +735,9 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //     (botStreamHistory), before the messages and whenever it changes;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
 //     botStreamTail, or those after ?after_event_id= or Last-Event-ID;
+//   - kept, before them, for a page that shows a copy it saved and says which messages are in it
+//     (?have=, parseHave): those of the newest that are still what it has, which are not sent again
+//     (botStreamKept). So what it then shows is as whole and as new as if it had none, and arrives sooner;
 //   - activity: the running turn's live reply and what its agent is doing, in plain words
 //     (botStreamActivity), whenever they change, and an empty one when the turn ends. The agent's
 //     transcript, prompt and commands included, is on its own page (agentUrl), never here;
@@ -773,12 +812,14 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 
 		s := &botPageStreamer{a: a, v: v, r: r, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1), cardKeys: map[int64]string{},
-			allCards: r.URL.Query().Get("cards") == "all"}
+			allCards: r.URL.Query().Get("cards") == "all", have: r.URL.Query().Get("have")}
 		defer s.unfollow()
+		s.burst = true
 		if err := s.refresh(true); err != nil {
 			s.fail(err)
 			return
 		}
+		s.burst = false
 		if err := s.send("ready", "", s.state); err != nil {
 			return
 		}
@@ -902,6 +943,8 @@ type botPageStreamer struct {
 	starts   string           // the starts last sent, as JSON
 	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
 	allCards bool             // ?cards=all: the first refresh sends the recent cards too
+	have     string           // ?have=: what the page kept, for the first refresh of a stream from the start
+	burst    bool             // the first refresh: what it sends goes out together, at its end
 
 	// the running turn's agent it follows: its host's agents topic, and its transcript
 	host, agent string
@@ -916,8 +959,17 @@ type botPageStreamer struct {
 }
 
 func (s *botPageStreamer) send(event, id string, payload any) error {
-	return writeSSE(s.w, s.flusher, event, id, payload)
+	var flusher http.Flusher = s.flusher
+	if s.burst {
+		flusher = noFlush{}
+	}
+	return writeSSE(s.w, flusher, event, id, payload)
 }
+
+// noFlush leaves what was written to go out with what follows it.
+type noFlush struct{}
+
+func (noFlush) Flush() {}
 
 func (s *botPageStreamer) fail(err error) {
 	if !errors.Is(err, context.Canceled) {
@@ -977,9 +1029,30 @@ func (s *botPageStreamer) refresh(first bool) error {
 			return err
 		}
 	}
+	for i := range msgs {
+		if msgs[i], err = msgs[i].withRev(); err != nil {
+			return err
+		}
+	}
+	kept := map[int64]string{}
+	if first && s.have != "" && limit == botStreamTail {
+		have, ids := parseHave(s.have), []int64{}
+		for _, m := range msgs {
+			if have[m.ID] == m.Rev {
+				kept[m.ID] = m.Rev
+				ids = append(ids, m.ID)
+			}
+		}
+		if err := s.send("kept", "", botStreamKept{IDs: ids}); err != nil {
+			return err
+		}
+	}
 	for _, m := range msgs {
 		s.cursor.eventID = m.ID
 		s.cardKeys[m.ID] = cardFingerprint(m.Cards)
+		if kept[m.ID] != "" {
+			continue
+		}
 		if err := s.send("message", s.cursor.encode(), m); err != nil {
 			return err
 		}
