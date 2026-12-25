@@ -4031,7 +4031,7 @@ def jumps(browser):
 
 
 PHONE = {"viewport": {"width": 412, "height": 915}, "has_touch": True, "is_mobile": True}
-BOOT = "() => JSON.parse(document.getElementById('bots-next-data').textContent)"
+BOOT = "() => JSON.parse(document.getElementById('bots-next-data')?.textContent ?? '{}')"
 # the message at the top of what is read, and where it is
 AT = """() => {
     const b = document.querySelector('section[data-shown] [data-chat]'), top = b.getBoundingClientRect().top;
@@ -4052,7 +4052,7 @@ def store_old(app, path):
     with app.page.expect_navigation(url=base + path):  # at once: a page of the app that stays open keeps its chats again
         forget_kept(app, f"location.href = {json.dumps(path)}")
     control("oldpages")
-    got = app.page.evaluate("JSON.parse(document.getElementById('bots-next-data')?.textContent ?? '{}').version ?? 'from the device'")
+    got = app.page.evaluate(BOOT).get("version", "missing version")
     check(got == "older", f"{path}: the page to keep is not the older one, but {got}")
 
 
@@ -4094,7 +4094,9 @@ def stored(browser):
         forget_kept(app)
         app.errors.clear()
         app.page.go_back()
-        check("needs" not in app.page.evaluate(BOOT), f"{path}: the page is not the stored one")
+        boot = app.page.evaluate(BOOT)
+        check(boot.get("version") == "older" and "needs" not in boot,
+              f"{path}: the page is not the stored one after Back (version {boot.get('version')!r}, needs present: {'needs' in boot})")
         app.page.evaluate("window.samePage = true")
         expect(app.page.locator("#bots-next > *").first).to_be_attached()
         app.still()
