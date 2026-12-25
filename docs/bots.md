@@ -1227,6 +1227,38 @@ turn settling asks for the next as soon as it is due:
     before the trigger were filled the same way, but for those of a comms topic where another bot had
     already started a turn: routes were per lane then, so their token may be the other bot's.
 
+- **PDW identity on Paseo** (`hostclient.BotPDW`, `hostclient.PeerAgent`). For a bot named in
+  `HOST_GATEWAY_BOT_PDW` (default: none), the host points its agents' pdw CLI at the relay
+  (`PDW_API_URL` `http://<relay>/bot/<id>/pdw`, the id as above, with the relay's placeholder for a
+  token), so what the bot proposes has `requested_by_principal` `bot:<slug>` in PDW, as a container
+  bot's does, and a grant to one bot is of no use to another.
+  - *Who is calling* is the kernel's word, so no agent holds a secret that its env, Paseo's files or
+    its transcript would show: the relay finds the connection's process in `/proc` and reads
+    `PASEO_AGENT_ID` from it and every parent up to the Paseo daemon. They must all name one agent.
+    A process that names two, or that left the daemon's tree (detached, or in a Paseo terminal), is
+    no agent's.
+  - *The token.* For that agent the host asks `POST /api/v2/bot-turns/{id}/gateway-tokens` with
+    `routes` `["pdw"]` and `agent_id`. The server gives a token that is PDW's alone, and only for
+    the turn's own agent (`bot_turns.agent_id`): 403 for another's, which the relay passes on, and
+    425 until the host has reported the turn's agent, for which the relay waits up to 8 seconds. The
+    call then goes through the gateway's `/pdw/` and the secret broker as any other.
+  - *What cannot be attributed* goes to PDW with the host's own pdw login, as every bot's calls did
+    before, and so with no principal: a person reviews what it proposes. That is a bot not named, a
+    process that is no agent's, a turn that has ended, a body over 1 MiB, commands beside the tools
+    API, or a server, gateway or broker that cannot be reached. It happens only before anything was
+    sent (the gateway marks such refusals `X-Intelligence-Not-Sent`), so no call is made twice, and
+    the host logs `has no principal` with the reason. A request for an approval token is refused
+    (503) instead: granted to the host it would not cover the bot. A command that carries a
+    credential of its own (an approval token) keeps it.
+  - *Its limits.* Agents on a Paseo host run as one user, who can read the host key and the host's
+    own pdw login. This keeps bots acting as themselves apart; it does not stop code that sets out
+    to use the host key. A container bot has no such key. Sub-agents a bot starts with `paseo run`,
+    routine gates and PDW reached as an MCP connector use the host's login, with no principal.
+  - *Turning a bot on* starts its next turn in a new session (its env changed). First let PDW's
+    issuer assert `bot:<slug>`, and bind to it what PDW already granted the bot through the host's
+    login: grants with no principal do not cover a proposal that has one. Turning it off takes
+    effect at the host client's restart, for agents already running too.
+
 **V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):
 `runner.Manager`, keyed by the turn's id, so `ir-<turn12>-g0`), never in a directory on the host:
@@ -1263,8 +1295,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   (all PDW tools; PDW's own review gate and auto-approval policies still govern mutations),
   enforced by the broker (`PDWAllows`), and only while the turn is `starting` or `running` and the
   bot is not archived. Its PDW child is
-  `intelligence-run-bot-<turn>-0`, labelled `workflow_id` `bot-<bot id>`, and asserts principal
-  `bot:<bot id>`; an issuer that refuses that principal mints the child without one.
+  `intelligence-bot-<turn>` and asserts `bot:<slug>` (secret broker's pdw engine, in `docs/runtime-and-security.md`); an issuer
+  that may not assert that principal mints the child without one.
 - **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text

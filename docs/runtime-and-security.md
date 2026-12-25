@@ -563,18 +563,25 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
 - **Bot turns** get full PDW `write` access (every tool on PDW's tools API, with no per-bot
   capability allowlist), while PDW's own review gate and auto-approval policies still govern
-  mutations. `read` and `write` keep what they always reached.
+  mutations. A bot may also ask for a temporary approval token and read, claim or withdraw that
+  request (`/api/approval-token-requests`), so PDW binds the grant to the bot; it never decides one.
+  A Paseo bot turn has no run credential: its `igt_` names the turn and the broker takes that as
+  the root (PDW identity on Paseo, in `docs/bots.md`). `read` and `write` keep what they always reached.
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
-  let the issuer assert it, the child is minted without one and its proposals go to review). The token lives in the broker's memory only; the child is a
+  let the issuer assert it, the child is minted without one and its proposals go to review). A bot
+  turn's is named `intelligence-bot-<turn>`, labelled `bot_id` (the bot's slug), `turn_id` and
+  `host`, and asserts `bot:<slug>`, minted without it in the same way. PDW takes no mix of the two
+  shapes. A new bot may take an archived one's slug, and with it what PDW still grants that
+  principal: revoke an archived bot's grants in PDW. The token lives in the broker's memory only; the child is a
   `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.
 - **Agents never see an expiry.** The broker replaces the child ten minutes before its end, or
   once it has gone 25 minutes unused (PDW's idle clock is a minute coarse), and at once when the
   gateway reports PDW refused it (`rejected_credential_id`, then retry). A broker that restarts
   mints a new child and retires the one it no longer holds.
 - **Revocation.** A replaced or expired child, and every child of a revoked run credential (the
-  cascade), is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
+  cascade) or of a Paseo bot turn that ended, is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
   doubling, at most 10 minutes) while PDW or the issuer fails, and settled `already_expired` once
   past its own expiry, when PDW refuses it anyway. Revoking the issuer in PDW kills every child.
 

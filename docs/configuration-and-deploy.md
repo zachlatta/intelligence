@@ -348,6 +348,10 @@ Host (in `~/.config/intelligence/host.env`):
   each new token starts with the whole budget and cap again.
 - `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
   leased logins) while the relay keeps serving the agents already pointed at it; default `on`.
+- `HOST_GATEWAY_BOT_PDW`: the Paseo bots whose PDW calls carry their own principal (Bots, PDW
+  identity on Paseo, in `docs/bots.md`): `off` (default), `on` for every bot, or bot ids separated by commas.
+  Linux only. It needs the gateway's secret broker with its pdw engine, and PDW's issuer allowed to
+  assert each `bot:<slug>`.
 - `HOST_RUNNER`: `on` lets this host run V2 run containers (Run containers (V2), above: the
   `run_container_*` commands); default `off`, and the host refuses them. It needs Docker and nft,
   and a Docker login that can pull the private runtime image (`deploy/runtime/registry-login`).
