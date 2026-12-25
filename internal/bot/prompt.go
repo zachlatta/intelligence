@@ -707,9 +707,9 @@ func skillRules(bt Bot, tr Turn) string {
 	}
 	return "- **Shared skills** (fleet-wide: tools, APIs/hosts/repos, all-agent rules): " +
 		"PDW (`skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write`, `skills__skill_delete`), " +
-		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`.\n" +
+		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <reason>`.\n" +
 		"- **Individual skills** & files (yours alone): procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
-		"(YAML `name`/`description`, companion files too), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
+		"(YAML `name`/`description`, companion files), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
 		"state `MEMORY.md`+`memory/YYYY-MM-DD.md`, trackers `pages/<slug>.md`, `state/*.json`."
 }
 
@@ -756,14 +756,14 @@ const (
 )
 
 // ownerReplyRules says how long a reply to the owner is, and what of it goes in its details (SplitDetails).
-const ownerReplyRules = `- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing
-  next, as a question one word can answer.
-- At most 60 words, as a rule one to three sentences. The rest goes after a line with only ` + "`Details`" + `: they tap to open
-  it. A draft to approve or a list they asked for stays before it, at any length.
+const ownerReplyRules = `- They read on a phone, fast. The first sentence answers. If you need something, ask one thing next,
+  for one word, or one tap: a which/when question, then 2-9 answers from ` + "`1.`" + `, last; never approvals/purchases.
+- At most 60 words, as a rule one to three sentences. The rest goes after a line with only ` + "`Details`" + `.
+  A draft to approve or a list they asked for stays before it, at any length.
 - Before that line, never only after it: your mistakes, who can wrongly get in or is locked out, what is unsafe or
-  broken, and any question. After it: what you checked and could not, timing, small risks, what is unconfirmed, what
+  broken, any question. After it: what you checked and could not, timing, small risks, what is unconfirmed, what
   you changed unasked, what else waits on them, links to more. Nowhere: what went well, your plans, what you did not do.
-- Plain words: no internal or settings names, run ids or command names; a request's first line says what changes for the owner.`
+- Plain words: no internal or settings names, run ids or command names; a request's first line says what changes.`
 
 // legacyOwnerReplyRules is the exact text ownerReplyRules replaced, kept for bots with LegacyPrompt enabled.
 const legacyOwnerReplyRules = `- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing

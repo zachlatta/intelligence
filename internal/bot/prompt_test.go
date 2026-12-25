@@ -100,6 +100,7 @@ func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
 		}
 		for _, want := range []string{
 			"The first sentence answers", "ask one thing next", "one word",
+			"or one tap: a which/when question, then 2-9 answers from `1.`, last; never approvals/purchases",
 			"At most 60 words, as a rule one to three sentences", "The rest goes after a line with only `Details`",
 			"A draft to approve or a list they asked for stays before it, at any length",
 			"run ids", "command names", "settings names", "first line says what changes", "what you did not do", "https://",
