@@ -120,6 +120,9 @@ type botStreamState struct {
 	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread, those that wait for the owner first; activeGoal is the first of this thread, or in the main chat of all
 	OpenGoals        int             `json:"openGoals"`
 	WorkingThreads   []string        `json:"workingThreads"`
+	// NotNow is why the reply under way here cannot take a message that waits, in words for the owner; empty
+	// when it can, and while none waits.
+	NotNow string `json:"notNow,omitempty"`
 	// With bots.owner_main its main chat is only the owner and the bot: Background is the rest of its work.
 	OwnerMain  bool                 `json:"ownerMain,omitempty"`
 	Background *botStreamBackground `json:"background,omitempty"`
@@ -161,7 +164,10 @@ type botStreamMessage struct {
 	// started, or ended without a start. Null while it waits. What the bot posted before then came first.
 	WaitedUntil *time.Time      `json:"waitedUntil,omitempty" tstype:"string | null"`
 	Cards       []botStreamCard `json:"cards,omitempty"`
-	CreatedAt   time.Time       `json:"createdAt" tstype:"string"`
+	// Choices are the answers that a bot's question offers (botChoices), which the chat shows as buttons while
+	// it is the last word there. Never those of a message with a card or a request, which have buttons of their own.
+	Choices   []string  `json:"choices,omitempty"`
+	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 	// Rev stands for all of the above: a page that kept the message says it back (?have=), and is sent the
 	// message again when it says anything else by now.
 	Rev string `json:"rev,omitempty"`
@@ -547,6 +553,11 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	}
 	st.QueuedTurns = int(queued)
 	st.OpenGoals = int(openGoals)
+	if queued > 0 && st.ActiveTurnID != "" {
+		if st.NotNow, err = bot.WhyNotNow(ctx, v.pool, ref.Thread); err != nil {
+			return st, err
+		}
+	}
 	st.Label = botTurnLabel(st.Status, st.ActiveTurnStatus, queued)
 	if st.Host != "" && st.AgentID != "" {
 		st.AgentURL = "/hosts/" + st.Host + "/agents/" + st.AgentID
@@ -766,6 +777,9 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 		if cards := cardsByMsg[msgs[i].ID]; len(cards) > 0 {
 			msgs[i].Cards = cards
 		}
+		if m := &msgs[i]; m.Role == "bot" && !m.toBots && !m.Ack && len(m.Cards) == 0 && (m.Post == nil || m.Post.Request == nil && m.Post.Status == "posted") {
+			m.Choices = botChoices(m.Body)
+		}
 	}
 	return msgs, nil
 }
@@ -890,6 +904,7 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //   - starts: the thread's turns that could not start, being retried or given up on
 //     (botStreamStarts), first and whenever they change;
 //   - turns: its newest turns (botStreamTurns), first and whenever they change;
+//   - stops: its turns that the owner stopped (botStreamStops), first and whenever they change;
 //   - history: where the thread's messages begin and end, and its unread ones begin
 //     (botStreamHistory), before the messages and whenever it changes;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
@@ -897,6 +912,8 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //   - kept, before them, for a page that shows a copy it saved and says which messages are in it
 //     (?have=, parseHave): those of the newest that are still what it has, which are not sent again
 //     (botStreamKept). So what it then shows is as whole and as new as if it had none, and arrives sooner;
+//   - edited, removed: a message sent before that the owner changed (botStreamMessage) or removed
+//     (botStreamRemoved) while it waited; to a stream that resumes, also those of while it was away;
 //   - activity: the running turn's live reply and what its agent is doing, in plain words
 //     (botStreamActivity), whenever they change, and an empty one when the turn ends. The agent's
 //     transcript, prompt and commands included, is on its own page (agentUrl), never here;
@@ -1132,6 +1149,8 @@ type botPageStreamer struct {
 	turns    []botStreamTurn
 	history  botStreamHistory
 	starts   string           // the starts last sent, as JSON
+	stops    []botStreamStop  // the stops last sent
+	changed  int64            // the last change to a message that it knows of (sendChanges)
 	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
 	allCards bool             // ?cards=all: the first refresh sends the recent cards too
 	have     string           // ?have=: what the page kept, for the first refresh of a stream from the start
@@ -1190,6 +1209,19 @@ func (s *botPageStreamer) refresh(first bool) error {
 		if err := s.send("starts", "", botStreamStarts{Starts: starts}); err != nil {
 			return err
 		}
+	}
+	stops, err := readBotStops(s)
+	if err != nil {
+		return err
+	}
+	if first || !slices.Equal(stops, s.stops) {
+		s.stops = stops
+		if err := s.send("stops", "", botStreamStops{Stops: stops}); err != nil {
+			return err
+		}
+	}
+	if err := s.sendChanges(first); err != nil {
+		return err
 	}
 	turns, err := readBotTurns(s.ctx, s.v, s.ref.Thread, 10)
 	if err != nil {
@@ -1315,7 +1347,7 @@ func sameBotStreamState(a, b botStreamState) bool {
 	if a.BotID != b.BotID || a.Slug != b.Slug || a.ThreadID != b.ThreadID || a.Status != b.Status ||
 		a.Label != b.Label || a.QueuedTurns != b.QueuedTurns || a.ActiveTurnID != b.ActiveTurnID ||
 		a.ActiveTurnStatus != b.ActiveTurnStatus || a.Host != b.Host || a.AgentID != b.AgentID ||
-		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals ||
+		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals || a.NotNow != b.NotNow ||
 		!slices.Equal(a.WorkingThreads, b.WorkingThreads) || a.OwnerMain != b.OwnerMain || !reflect.DeepEqual(a.Background, b.Background) || !reflect.DeepEqual(a.Posts, b.Posts) {
 		return false
 	}

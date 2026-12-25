@@ -772,6 +772,7 @@ export interface BotStreamState {
   goals?: BotStreamGoal[];
   openGoals: number;
   workingThreads: string[];
+  notNow?: string;
   ownerMain?: boolean;
   background?: BotStreamBackground | null;
   posts?: BotStreamPost[];
@@ -883,6 +884,7 @@ export interface BotStreamMessage {
   copyOf?: BotStreamRef | null;
   waitedUntil?: string | null;
   cards?: BotStreamCard[];
+  choices?: string[];
   createdAt: string;
   rev?: string;
 }
@@ -952,6 +954,33 @@ export interface BotStreamActivity {
   doing: string;
   steps: BotStreamStep[];
   earlier?: boolean;
+}
+
+export interface BotStreamRemoved {
+  id: number;
+  clientMessageId?: string;
+}
+
+export interface BotStreamStop {
+  turnId: string;
+  messageId: number;
+  began: boolean;
+  at: string;
+}
+
+export interface BotStreamStops {
+  stops: BotStreamStop[];
+}
+
+export interface BotWaitingEditRequest {
+  text: string;
+  expectText: string;
+}
+
+export interface BotWaitingRefusal {
+  message: string;
+  reason: string;
+  current?: BotStreamMessage | null;
 }
 
 export interface BotStreamStep {
@@ -1237,6 +1266,9 @@ export interface BotSSEEventMap {
   history: BotStreamHistory;
   kept: BotStreamKept;
   message: BotStreamMessage;
+  edited: BotStreamMessage;
+  removed: BotStreamRemoved;
+  stops: BotStreamStops;
   cards: BotStreamMessageCards;
   activity: BotStreamActivity;
   work: BotStreamDid;
@@ -1250,6 +1282,9 @@ export type BotSSEEvent =
   | { type: "history"; data: BotStreamHistory; lastEventId: string }
   | { type: "kept"; data: BotStreamKept; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
+  | { type: "edited"; data: BotStreamMessage; lastEventId: string }
+  | { type: "removed"; data: BotStreamRemoved; lastEventId: string }
+  | { type: "stops"; data: BotStreamStops; lastEventId: string }
   | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
   | { type: "activity"; data: BotStreamActivity; lastEventId: string }
   | { type: "work"; data: BotStreamDid; lastEventId: string }

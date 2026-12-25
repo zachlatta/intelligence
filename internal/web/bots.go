@@ -37,6 +37,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/unarchive", a.botCaller(bot.ActionBotUnarchive, a.unarchiveBot))
 	mux.HandleFunc("POST /api/bots/{id}/threads", a.botCaller(bot.ActionBotThread, a.createBotThread))
 	mux.HandleFunc("POST /api/bots/{id}/messages", a.botCaller(bot.ActionBotMessage, a.postBotMessage))
+	a.botWaitingRoutes(mux)
 	mux.HandleFunc("PUT /api/bots/{id}/files", a.botCaller(bot.ActionBotFilePut, a.putBotFile))
 	mux.HandleFunc("DELETE /api/bots/{id}/files", a.botCaller(bot.ActionBotFileDelete, a.deleteBotFile))
 	mux.HandleFunc("POST /api/bots/{id}/routines", a.botCaller(bot.ActionBotRoutineCreate, a.createBotRoutine))
