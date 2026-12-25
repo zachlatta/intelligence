@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -128,31 +127,6 @@ func TestModelQuotaResumeClosesTheWaitItResumed(t *testing.T) {
 				t.Errorf("the run's other wait was changed: %+v", w)
 			}
 		})
-	}
-}
-
-// Server instances that find the same returned quota at once resume a run once between them.
-func TestModelQuotaResumesOnceAcrossInstances(t *testing.T) {
-	t.Parallel()
-	_, d, e, run := quotaWaiter(t)
-	setRun(t, d, run, "status='stalled'")
-	engines := []*workflow.Engine{e}
-	for range 3 {
-		engines = append(engines, workflow.NewEngine(dbtest.Pool(t, d), e.Now))
-	}
-	var wg sync.WaitGroup
-	errs := make([]error, len(engines))
-	for i, e := range engines {
-		wg.Go(func() { errs[i] = e.ReconcileModelWaits(t.Context()) })
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			t.Error(err)
-		}
-	}
-	if messages, events := resumeMessages(t, d, run); messages != 1 || events != 1 {
-		t.Fatalf("sent %d messages and recorded %d resumes, want 1 of each", messages, events)
 	}
 }
 

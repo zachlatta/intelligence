@@ -3826,8 +3826,9 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
 - **Model groups.** A V2 run's agents use the gateway's logins, so its model suggestions never ask
   its host to switch login (`switch_login`): the host's own agents keep theirs. A wait for a model
   group's quota (`workflow_model_waits`) stays open through `waiting_gateway`, `waiting_quota` and
-  `waiting_budget`, and when the group has an eligible model again and the run is `running` with
-  its container `ready`, the orchestrator in that container gets one message to go on. A project
+  `waiting_budget`, and when the group has an eligible model again and the run is `running`,
+  `stalled` or `waiting_quota` with its container `ready`, the orchestrator in that container gets
+  one message to go on and the run is `running`. A project
   finder or orchestrator on a model group is given its model when its container is ready; with none
   eligible the run waits there (`starting` or `finding_project`, with a `model_wait` event) and that
   agent starts within a minute of quota's return.
@@ -5693,14 +5694,16 @@ Direct edits and proposal approvals validate group tokens before saving a workfl
 **When a meter goes quiet** (no reading for 15 minutes, `usage_current.stale`), its login stays
 eligible for up to 2 hours as a last resort: `reason` is `Stale meter fallback` with `eligible`
 true, and its `score` is 200 lower, so every candidate with a fresh meter ranks first. The
-suggestion says it goes by an old reading, and `last_observed` (the time it and Plans give) is that of
-the oldest limiting window. Every window that limits the model (its own, both of
-Fable's weeks, the pool's shorter ones) must have been read in those 2 hours, not have reached its
-reset, and have had more left than the reserve plus 10 points, and never 15% or less. The login must be in use on
-the host (none is switched to on an old reading) and healthy: no open login incident of it, or of an
-unknown login of its provider, on any of the account's hosts, its sign-in not ended, and its broker login, if any, `active` and not cooling at
-the gateway. Otherwise the reason stays what it is for a stale meter: `Meter unknown or stale`, `Fable or
-shared weekly meter unknown or stale` or `Short-window quota unavailable`. Each of those windows, the short
+suggestion says it goes by an old reading, and `last_observed` (the time it and Plans give) is that
+of the oldest limiting window. Every window that limits the model (its own, both of Fable's weeks,
+the pool's shorter ones) must have been read in those 2 hours, not have reached its reset, and have
+had more left than the reserve plus 10 points, and never 15% or less. The login must be in use on
+the host (none is switched to on an old reading, but a fallback does not wait for a better login the
+host holds: it is handed out while the switch to that one is asked for as above) and healthy: no
+open login incident of it, or of an unknown login of its provider, on any of the account's hosts,
+its sign-in not ended, and its broker login, if any, `active` and not cooling at the gateway.
+Otherwise the reason stays what it is for a stale meter: `Meter unknown or stale`, `Fable or shared
+weekly meter unknown or stale` or `Short-window quota unavailable`. Each of those windows, the short
 ones too, is charged for every suggestion made since its own reading that spends it, for any host or
 model, at its own rate (2 points of a 5-hour window, half a point of a week). Once that brings one
 down to the reserve the login is refused (`Quota reserved for recent suggestions`). The charge is an
@@ -5752,21 +5755,21 @@ run event, opens no model-quota wait and never queues a login switch.
 When no member of a requested model group is eligible, the run enters a model-quota wait state
 (`workflow_model_waits`, `activity_waiting_on = 'model quota'`) instead of asking the account owner
 or stalling. Intelligence checks every minute and resumes the orchestrator automatically with a
-fresh suggestion once an eligible model returns, also when the run has since stalled, paused itself or
-been refused by the gateway (`waiting_quota`): it is `running` again. A V2 run's container must be
-ready. The wait row it resumed gets `resolved_reason` `resumed` and the message's `command_id`. A report from the run's host does not hold this up,
-however long it takes to store: reports lock the runs they capture `FOR KEY SHARE`, and the
-watchdogs lock a run `FOR NO KEY UPDATE`, which only a transaction changing that run conflicts with
-(whatever ends a run takes `FOR UPDATE`, which waits for the report). A run that such a transaction
-holds is tried again in the same pass, which waits up to 10 seconds in all for running runs and as
-long again for parked ones; if it is still held, the server logs it and checks again 5 seconds
-later. A wait (like each suggestion, in
-`workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model
-never ends it. Runs already parked on a model-only ask, V1 or V2, resume the
-same way with their ask resolved (`ask_resolved`). If a host stays blocked on model quota for 30 minutes,
-Intelligence opens at most one host-level alert (`model_quota_alerts`, deduplicated per account and
-host) and sends one phone notification listing the waiting runs and why each member of their groups
-could not be used at the last check (up to six), through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
+fresh suggestion once an eligible model returns, also when the run has since stalled, paused itself
+or been refused by the gateway (`waiting_quota`): it is `running` again. A V2 run's container must
+be ready. The wait row it resumed gets `resolved_reason` `resumed` and the message's `command_id`. A
+report from the run's host does not hold this up, however long it takes to store: reports lock the
+runs they capture `FOR KEY SHARE`, and the watchdogs lock a run `FOR NO KEY UPDATE`, which only a
+transaction changing that run conflicts with (whatever ends a run takes `FOR UPDATE`, which waits
+for the report). A run that such a transaction holds is tried again in the same pass, which waits up
+to 10 seconds in all for running runs and as long again for parked ones; if it is still held, the
+server logs it and checks again 5 seconds later. A wait (like each suggestion, in
+`workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model never
+ends it. Runs already parked on a model-only ask, V1 or V2, resume the same way with their ask
+resolved (`ask_resolved`). If a host stays blocked on model quota for 30 minutes, Intelligence opens
+at most one host-level alert (`model_quota_alerts`, deduplicated per account and host) and sends one
+phone notification listing the waiting runs and why each member of their groups could not be used at
+the last check (up to six), through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
 `PDW_INTELLIGENCE_ACCOUNT`'s hosts).
 
 The starting workflow spreads frontier work across the subscribed Claude Opus 5.6 and Codex plans.

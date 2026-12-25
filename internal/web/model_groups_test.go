@@ -774,6 +774,12 @@ func TestModelGroupSwitchesToAHeldLogin(t *testing.T) {
 	if msg := suggest(); !strings.Contains(msg, "on two") || switches() != 2 {
 		t.Fatalf("far ahead: %s, %v switches", msg, switches())
 	}
+	// When its meter goes quiet it serves as a fallback, while the switch to a fresh login is asked for.
+	exec(`UPDATE commands SET created_at=created_at-interval '16 minutes' WHERE kind='switch_login'`)
+	exec(`UPDATE usage_readings SET used_pct=30, last_observed=now()-interval '20 minutes' WHERE account='two'`)
+	if msg := suggest(); !strings.Contains(msg, "on two") || !strings.Contains(msg, "stale meter fallback") || switches() != 3 {
+		t.Fatalf("quiet active login: %s, %v switches", msg, switches())
+	}
 }
 
 // model-groups.js is served like the other embedded scripts: revalidated by an ETag of its content.

@@ -82,11 +82,12 @@ func (e *Engine) openModelWaitFor(ctx context.Context, tx pgx.Tx, r run, step in
 	return err
 }
 
-// resolveModelWait closes any open model-quota wait on r. Returns true if an open wait was closed.
-func (e *Engine) resolveModelWait(ctx context.Context, tx pgx.Tx, runID, reason string, commandID *string) (bool, error) {
+// resolveModelWait closes any open model-quota wait on run runID, for a reason other than a resume
+// (closeModelWait). Returns true if an open wait was closed.
+func (e *Engine) resolveModelWait(ctx context.Context, tx pgx.Tx, runID, reason string) (bool, error) {
 	tag, err := tx.Exec(ctx, `UPDATE workflow_model_waits
-		SET resolved_at = $2, resolved_reason = $3, command_id = COALESCE($4::uuid, command_id)
-		WHERE run_id = $1 AND resolved_at IS NULL`, runID, e.Now(), reason, commandID)
+		SET resolved_at = $2, resolved_reason = $3
+		WHERE run_id = $1 AND resolved_at IS NULL`, runID, e.Now(), reason)
 	if err != nil {
 		return false, err
 	}

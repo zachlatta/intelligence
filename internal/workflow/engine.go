@@ -2082,7 +2082,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			if status == Canceled {
 				waitStatus = "canceled"
 			}
-			if _, err := e.resolveModelWait(ctx, tx, r.ID, waitStatus, nil); err != nil {
+			if _, err := e.resolveModelWait(ctx, tx, r.ID, waitStatus); err != nil {
 				return err
 			}
 			if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
@@ -2230,7 +2230,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return "", err
 			}
 		}
-		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
+		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved"); err != nil {
 			return "", err
 		}
 		if landsAt(r.Def, r.Step+1) {
@@ -2293,7 +2293,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err := e.event(ctx, tx, r, "back", ptr(r.Step), ptr(to), m.Why); err != nil {
 			return "", err
 		}
-		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
+		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved"); err != nil {
 			return "", err
 		}
 		if landsAt(r.Def, to) {
@@ -3370,7 +3370,7 @@ func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason strin
 			}
 		}
 	}
-	if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled", nil); err != nil {
+	if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled"); err != nil {
 		return err
 	}
 	if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {

@@ -445,7 +445,7 @@ func (e *Engine) suggestModelFor(ctx context.Context, tx pgx.Tx, r run, step int
 			return modelSuggestion{}, err
 		}
 	} else if chosen != nil {
-		resolved, err := e.resolveModelWait(ctx, tx, r.ID, "suggested", nil)
+		resolved, err := e.resolveModelWait(ctx, tx, r.ID, "suggested")
 		if err != nil {
 			return modelSuggestion{}, err
 		}
