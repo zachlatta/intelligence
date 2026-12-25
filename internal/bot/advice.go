@@ -34,6 +34,7 @@ type Advice struct {
 	Verdict   string    `json:"verdict"`
 	Reason    string    `json:"reason"`
 	AboutSelf bool      `json:"aboutSelf,omitempty"`
+	Also      []string  `json:"also,omitempty"` // the other proposals of its group (bot_update_proposal_groups) that it goes for
 	AdvisedAt time.Time `json:"advisedAt"`
 }
 
@@ -120,7 +121,8 @@ func resolveAdviceTarget(ctx context.Context, tx pgx.Tx, account int64, primaryB
 // Advise records or replaces the primary bot's opinion on an open proposal or permission request
 // in workflow_prefill_entries, pinned to revision. Only the account's live primary bot may call
 // it, never on its own requests. Re-submitting identical advice (same revision, verdict, reason)
-// is an idempotent no-op so asker_told_at is preserved and the asker is not told twice.
+// is an idempotent no-op so asker_told_at is preserved and the asker is not told twice. Advice on a
+// proposal goes for the others of its group as well (Advice.Also, adviceGoesForTx).
 func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID string, revision int, verdict, reason string) (Advice, error) {
 	reqID = strings.ToLower(strings.TrimSpace(reqID))
 	if !uuidRe.MatchString(reqID) {
@@ -158,83 +160,128 @@ func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID s
 			return err
 		}
 
-		// If the active pending entry is already identical advice from this primary bot, keep it
-		// in place (preserving asker_told_at so TellAskers does not notify the asker twice).
-		var existingID, existingVerdict, existingNote, existingBotID string
-		var existingRev int
-		var existingAt time.Time
-		col := "proposal_id"
-		if kind == "permission" {
-			col = "token_id"
-		}
-		err = tx.QueryRow(ctx, `SELECT id::text, recommendation, note, coalesce(bot_id::text, ''), revision, updated_at
-			FROM workflow_prefill_entries
-			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL
-			ORDER BY created_at DESC, id DESC LIMIT 1`, account, kind, reqID).Scan(
-			&existingID, &existingVerdict, &existingNote, &existingBotID, &existingRev, &existingAt)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if err == nil && existingBotID == b.ID && existingRev == revision && existingVerdict == normVerdict && existingNote == cleanReason {
-			out = Advice{
-				ID:        existingID,
-				Kind:      kind,
-				RequestID: reqID,
-				Revision:  revision,
-				BotID:     b.ID,
-				BotName:   b.Name,
-				TurnID:    t.ID,
-				Verdict:   normVerdict,
-				Reason:    cleanReason,
-				AboutSelf: aboutSelf,
-				AdvisedAt: existingAt.UTC(),
-			}
-			return nil
-		}
-
-		// Supersede ONLY prior primary-bot advice on this request; preserve any other agent's
-		// suggested edits (bot_id IS NULL) so advice and prefills never erase each other.
-		if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
-			SET status = 'superseded', updated_at = $4
-			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL`,
-			account, kind, reqID, now); err != nil {
-			return err
-		}
-
-		var propID, tokID *string
+		out = Advice{Kind: kind, RequestID: reqID, Revision: revision, BotID: b.ID, BotName: b.Name, TurnID: t.ID,
+			Verdict: normVerdict, Reason: cleanReason, AboutSelf: aboutSelf}
+		var others []adviceTarget
+		givenOn := "" // apart
 		if kind == "proposal" {
-			propID = &reqID
-		} else {
-			tokID = &reqID
+			var group bool
+			if group, others, err = adviceGoesForTx(ctx, tx, account, b.ID, reqID); err != nil {
+				return err
+			}
+			if group {
+				givenOn = reqID
+			}
 		}
-		var newID string
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_prefill_entries
-				(account_id, proposal_id, token_id, run_id, target_kind, ask_event_id, recommendation, note, created_by, revision, bot_id, turn_id, status, created_at, updated_at)
-			VALUES ($1, $2::uuid, $3::uuid, NULL, $4, 0, $5, $6, $7, $8, $9::uuid, $10::uuid, 'pending', $11, $11)
-			RETURNING id::text`,
-			account, propID, tokID, kind, normVerdict, cleanReason, "bot:"+b.Slug, revision, b.ID, t.ID, now).Scan(&newID); err != nil {
+		if err := adviseTx(ctx, tx, account, b, &out, givenOn, now); err != nil {
 			return err
 		}
-		out = Advice{
-			ID:        newID,
-			Kind:      kind,
-			RequestID: reqID,
-			Revision:  revision,
-			BotID:     b.ID,
-			BotName:   b.Name,
-			TurnID:    t.ID,
-			Verdict:   normVerdict,
-			Reason:    cleanReason,
-			AboutSelf: aboutSelf,
-			AdvisedAt: now.UTC(),
+		for _, o := range others {
+			one := out
+			one.RequestID, one.Revision = o.ID, o.Revision
+			if err := adviseTx(ctx, tx, account, b, &one, reqID, now); err != nil {
+				return err
+			}
+			out.Also = append(out.Also, o.ID)
 		}
 		return publish(ctx, tx, account, b.ID)
 	})
 	return out, err
 }
 
+// adviceTarget is an open proposal, at the revision it has.
+type adviceTarget struct {
+	ID       string
+	Revision int
+}
+
+// adviceGoesForTx says whether advice on id is for its group (bot_update_proposal_groups), and locks the others
+// of the group that it goes for: those that followed the last advice on id, and those with none. It is for id
+// apart when what the primary bot said of it last, at this revision, was, or was given on another. One of the
+// others that was advised on apart keeps that, and so do one whose advice was taken back and one being decided now.
+func adviceGoesForTx(ctx context.Context, tx pgx.Tx, account int64, primary, id string) (bool, []adviceTarget, error) {
+	var group bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_update_proposal_groups WHERE account_id = $1 AND proposal_id = $2::uuid)
+		AND coalesce((SELECT f.given_on IS NOT DISTINCT FROM f.proposal_id FROM workflow_prefill_entries f JOIN workflow_proposals p ON p.id = f.proposal_id
+			WHERE f.proposal_id = $2::uuid AND f.bot_id = $3::uuid AND f.revision = p.revision
+			ORDER BY f.status = 'pending' DESC, f.created_at DESC, f.id DESC LIMIT 1), true)`, account, id, primary).Scan(&group); err != nil || !group {
+		return false, nil, err
+	}
+	const entry = `SELECT 1 FROM workflow_prefill_entries f WHERE f.bot_id = $3::uuid AND f.proposal_id = m.proposal_id`
+	rows, err := tx.Query(ctx, `SELECT m.proposal_id::text FROM bot_update_proposal_groups l
+		JOIN bot_update_proposal_groups m ON m.account_id = l.account_id AND m.group_key = l.group_key AND m.proposal_id <> l.proposal_id
+		WHERE l.account_id = $1 AND l.proposal_id = $2::uuid
+		  AND (EXISTS (`+entry+` AND f.status = 'pending' AND f.given_on = $2::uuid)
+		       OR m.advice_verdict = '' AND NOT EXISTS (`+entry+` AND f.status = 'withdrawn' AND f.revision = m.revision AND f.given_on IS DISTINCT FROM $2::uuid))`,
+		account, id, primary)
+	if err != nil {
+		return false, nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return true, nil, err
+	}
+	rows, err = tx.Query(ctx, `SELECT id::text, revision FROM workflow_proposals WHERE id = ANY($1::uuid[]) AND status = 'pending'
+		ORDER BY id FOR UPDATE SKIP LOCKED`, ids)
+	if err != nil {
+		return false, nil, err
+	}
+	others, err := pgx.CollectRows(rows, pgx.RowToStructByPos[adviceTarget])
+	return true, others, err
+}
+
+// adviseTx records a, b's advice on one open request, given on proposal givenOn for its group, or on it apart ("").
+func adviseTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, a *Advice, givenOn string, now time.Time) error {
+	// If the active pending entry is already identical advice from this primary bot, keep it
+	// in place (preserving asker_told_at so TellAskers does not notify the asker twice).
+	var existingID, existingVerdict, existingNote, existingBotID, existingGivenOn string
+	var existingRev int
+	var existingAt time.Time
+	col := "proposal_id"
+	if a.Kind == "permission" {
+		col = "token_id"
+	}
+	err := tx.QueryRow(ctx, `SELECT id::text, recommendation, note, coalesce(bot_id::text, ''), revision, updated_at, coalesce(given_on::text, '')
+		FROM workflow_prefill_entries
+		WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL
+		ORDER BY created_at DESC, id DESC LIMIT 1`, account, a.Kind, a.RequestID).Scan(
+		&existingID, &existingVerdict, &existingNote, &existingBotID, &existingRev, &existingAt, &existingGivenOn)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil && existingBotID == b.ID && existingRev == a.Revision && existingVerdict == a.Verdict && existingNote == a.Reason {
+		a.ID, a.AdvisedAt = existingID, existingAt.UTC()
+		if existingGivenOn != givenOn { // the same words, now said of this one apart, or of the group
+			_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET given_on = nullif($2, '')::uuid WHERE id = $1::uuid`, existingID, givenOn)
+		}
+		return err
+	}
+
+	// Supersede ONLY prior primary-bot advice on this request; preserve any other agent's
+	// suggested edits (bot_id IS NULL) so advice and prefills never erase each other.
+	if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
+		SET status = 'superseded', updated_at = $4
+		WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL`,
+		account, a.Kind, a.RequestID, now); err != nil {
+		return err
+	}
+
+	var propID, tokID *string
+	if a.Kind == "proposal" {
+		propID = &a.RequestID
+	} else {
+		tokID = &a.RequestID
+	}
+	a.AdvisedAt = now.UTC()
+	return tx.QueryRow(ctx, `INSERT INTO workflow_prefill_entries
+			(account_id, proposal_id, token_id, run_id, target_kind, ask_event_id, recommendation, note, created_by, revision, bot_id, turn_id, status, created_at, updated_at, given_on)
+		VALUES ($1, $2::uuid, $3::uuid, NULL, $4, 0, $5, $6, $7, $8, $9::uuid, $10::uuid, 'pending', $11, $11, nullif($12, '')::uuid)
+		RETURNING id::text`,
+		account, propID, tokID, a.Kind, a.Verdict, a.Reason, "bot:"+b.Slug, a.Revision, b.ID, a.TurnID, now, givenOn).Scan(&a.ID)
+}
+
 // WithdrawAdvice withdraws the primary bot's active advice on an open proposal or permission
-// request matching revision.
+// request matching revision, and with it what others of the proposal's group had from there.
 func (s *Store) WithdrawAdvice(ctx context.Context, account int64, host, turnID, reqID string, revision int) error {
 	reqID = strings.ToLower(strings.TrimSpace(reqID))
 	if !uuidRe.MatchString(reqID) {
@@ -261,7 +308,7 @@ func (s *Store) WithdrawAdvice(ctx context.Context, account int64, host, turnID,
 		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
 			SET status = 'withdrawn', updated_at = $4
-			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL`,
+			WHERE account_id = $1 AND target_kind = $2 AND (`+col+` = $3::uuid OR given_on = $3::uuid) AND status = 'pending' AND bot_id IS NOT NULL`,
 			account, kind, reqID, now); err != nil {
 			return err
 		}

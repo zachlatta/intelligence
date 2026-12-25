@@ -212,6 +212,8 @@ type AgentProcs struct {
 	Processes int
 	Mem       uint64
 	CPUTicks  uint64 // 1/100 s on Linux
+	// WaitsForTests: one of them waits for the host's full-suite lock (AgentWalker.TestLine).
+	WaitsForTests bool
 }
 
 // AgentWalker finds each Paseo agent's processes: every process whose environment names it
@@ -219,6 +221,8 @@ type AgentProcs struct {
 type AgentWalker struct {
 	Proc     string // default /proc (Linux)
 	PageSize uint64 // default the system's (Linux)
+	// TestLine returns the processes waiting for the host's full-suite lock; nil for none.
+	TestLine func() map[int]bool
 
 	prev         map[int]procTicks
 	darwinBuf    []byte
@@ -238,6 +242,10 @@ func (w *AgentWalker) walkLinux() map[string]AgentProcs {
 	page := w.PageSize
 	if page == 0 {
 		page = uint64(os.Getpagesize())
+	}
+	var line map[int]bool
+	if w.TestLine != nil {
+		line = w.TestLine()
 	}
 	entries, _ := os.ReadDir(root)
 	out := map[string]AgentProcs{}
@@ -259,6 +267,7 @@ func (w *AgentWalker) walkLinux() map[string]AgentProcs {
 		a := out[id]
 		a.Processes++
 		a.Mem += procMem(dir, page)
+		a.WaitsForTests = a.WaitsForTests || line[pid]
 		if text, ok := readString(filepath.Join(dir, "stat")); ok {
 			if t, ok := parseProcStat(text); ok {
 				next[pid] = t

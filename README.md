@@ -483,6 +483,10 @@ The hierarchy is hosts > workspaces > agents:
 - Approved changes and holds: `signoff_changes` (what each sign-off ask showed, its approval and its
   hold), `land_checks` (each commit about to land against the approved change) and the view
   `land_approvals` (the approval each run lands on).
+- Who is next to land: `landing_places` (the run of each repository whose full test suite goes first
+  on its host, since when, when the place runs out, and why it ended: at most one unreleased row per
+  repository) and the view `landing_place_directories` (the checkouts of the runs that hold one now,
+  which the test command reads: Test capacity).
 - The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
   to land a commit: the lease's repository key, the step, the commit and the run's newest attested
   commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
@@ -2810,6 +2814,14 @@ access stay ended. A `bot_unarchive` proposal names an archived bot, by its slug
 bot had it; its card says what comes back and what does not, it goes stale once the bot changed, and
 `"bot": {"slug": "scout-2"}` brings the bot back under another slug when a live bot has its own.
 
+A `bot_update` for several bots names them in `botIds` (1 to 100 ids or slugs) in place of `botId` or
+`botSlug`: the same change with one summary, one proposal for each bot, all of them or none (the refusal
+names the bot it is about). It takes no `baseUpdatedAt` or `replacesId`. The response adds
+`"proposals": [{"bot", "id", "approvalURL"}]`; its own `id` and `approvalURL` are the first one's, whose page shows
+every bot of its group. Bots that the change takes from different values are different groups, so more than
+one card. On a host: `intelligence bot propose update <bot>,<bot>,... --summary <text> [fields]`. The MCP
+`propose_mutation` tool takes `botIds` too; its card in the chat is of the first bot's proposal alone.
+
 The response is `201 {"id", "approvalURL"}`. `POST /api/workflow-proposals/{id}/withdraw` with
 `{"reason":"Why this is no longer needed"}` and the same host's bearer key withdraws a pending
 proposal. The reason is required and remains visible on its review page. Optional `proposedBy`
@@ -3265,7 +3277,8 @@ while primary-bot advice is active, only the primary bot's opinion is shown (nev
 while any suggested edits from another agent's prefill remain usable. Advice is superseded automatically
 when a proposal changes revision or a request is decided; `not_now` advice is also delivered once to the
 asker via `TellAskers` without resuming any waiting goal. `WakePrimaryBotForAdvice` (in `RunStallWatchdog`)
-coalesces newly opened unadvised requests into one quiet wake for the primary bot, retrying up to 3 times
+coalesces newly opened unadvised requests into one quiet wake for the primary bot (a group of equal bot
+changes is one of them: Needs you, below), retrying up to 3 times
 with a 5-minute backoff if a wake ends without advising (and never re-waking after a deliberate withdrawal).
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
@@ -5766,11 +5779,11 @@ should the new run's peak meet the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks 
 the runs going), `WORKFLOW_QUEUE_LOAD_PER_CPU` (1.5), or `WORKFLOW_QUEUE_MIN_DISK_FREE` (default
 `10GiB`; `0` or `off` turns it off: the host's freshest root filesystem or capacity `DiskOf` free
 space must stay at or above this floor, otherwise runs queue with `"<host> is low on disk: 1.8 GiB
-free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back to back, and a burst
-starts as many as fit: at 10% CPU, 7 of 10 runs started at once (about 80%), and the rest queue
-until the host has made them and a newer minute shows their load. The reason says it in plain words: “host-1 is near
-capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%)”, or “over
-100%” when the projection is past all of it.
+free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back
+to back, as many as fit, and the rest queue until the host has made them and a newer minute shows
+their load. The reason says it in plain words: “host-1 is near capacity: CPU 70% now, about 90%
+with 1 run starting and this one (queues at 85%)”, or “over 100%” when the projection is past all
+of it.
 
 Memory estimates use continuous p85 of successful runs' concurrent-agent peaks, floored at
 1 GiB, without a multiplier; within the fourteen-day window each group with at least five
@@ -5861,6 +5874,51 @@ Project selection is recorded before a capacity wait. `queued_at_creation` disti
 initial submission from a run that already started finding its project and later requeued;
 its initial Started event is only shown as Submitted for an initial queue.
 
+**Many runs at once.** A run takes from a few minutes to more than half an hour to reach its peak,
+so runs that arrive together while a host looks free all grow later, together. The limits above see
+that too late. Three more checks for **heavy** starts (`internal/workflow/burst.go`) are for that.
+**They are off by default**, since they also make normal runs wait longer:
+`WORKFLOW_QUEUE_HEAVY_START_CHECKS=on` turns them on, for every host, when the server starts. While
+off they hold nobody, and the server's log says of each run that starts past them which one would
+have held it and why (`workflow admission: … decision=would_hold`). A run is heavy when it needs
+more than a light run's 1.5 GiB, no schedule started it and its workflow is not measured light
+(below). Scheduled, light and measured-light runs never wait at these checks, nor behind a run that
+only these checks keep waiting; neither do runs that skip the queue.
+
+- **The two largest peaks.** Its own peak must fit beside the two largest peaks still to come, not
+  only the largest, under `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%). A peak counts until its run ends,
+  however long ago it started. Two is measured: the memory of all the runs going grows about as much
+  in a quarter of an hour with many runs going as with a few, and the two largest peaks nearly always
+  cover it, the largest alone two times in three. Keeping every peak free would leave a calm host
+  half empty.
+- **One at a time.** While another heavy run has started and no minute shows it yet, the next waits
+  (“heavy runs start one at a time, each once a minute's measurement shows the one before it”),
+  unless every run could be at its peak at once with memory below `WORKFLOW_QUEUE_MEM_PCT` (80%).
+- **Not while the host is short of memory.** A minute is tight when programs waited for memory in 10%
+  or more of its worst ten seconds (`host_minutes.psi_mem_some`; not on macOS), or when swap in use
+  grew by 8% of the host's memory within five minutes. Two tight minutes within five hold heavy
+  starts, and five minutes in a row without one release them, so a single spike neither closes nor
+  opens the queue. How full swap is does not count: pages swapped out long ago stay out.
+
+With no run going, none of the three holds a run: waiting would free nothing. They hold only starts,
+and never stop, park or slow down a run that is going.
+
+**Runs that wait give their room back**, with those checks on or off. These keep no room for a peak
+to come; the memory they do use is in the measured minute and still counts:
+
+- a run waiting on Zach, or parked for a sign-off (`waiting`, `parked_signoff`);
+- a run that waits on another live run (`status --waiting-on <run id>`; any other text after
+  `--waiting-on` keeps its room). Its agents are left as they are. When the other run ends or lands,
+  Intelligence wakes it: with room it is told at once and goes on, counted as starting; without, it
+  goes back in the host's queue as an answered run does (tier 5, or 3 when it is landing; its page
+  says “Woken by the run it waited on”), and is told once it has room. One whose host does not show
+  it idle, or that has a command in the line for the full-suite lock, is only told, never queued:
+  what it has going on goes on. So is one a schedule started;
+- runs whose commands wait for the host's full-suite lock (Test capacity, below). One suite runs at
+  a time, so all of those in the line keep room for one peak, the largest of theirs. The host reads
+  the line itself and reports it (`agent_minutes.waits_for_tests`, Linux hosts); nothing is guessed
+  from what an agent writes.
+
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over
 the minutes they were measured in, and the workflow's estimate is the p95 (`p95_cores`) across its
@@ -5929,7 +5987,8 @@ below).
 A run also queues while an earlier run in its host's queue can start now (it goes first), or while
 an earlier run would have room but for the runs that started after it: the queue then holds for that
 run (“2 runs queued on host-1 ahead of it; the queue holds for "…", which needs the room runs
-started after it are using”), so lighter runs cannot keep a heavy one waiting for ever; it starts
+started after it are using”; one that only the checks of heavy starts keep waiting holds only other
+heavy runs), so lighter runs cannot keep a heavy one waiting for ever; it starts
 when they end. Otherwise a run that fits starts ahead of earlier runs that the runs older than them
 are holding (a heavy run that cannot fit beside another heavy run): until 2026-11-16 the queue was
 strictly in order, and one heavy run at its head held seven runs needing 1 GiB each for hours. A
@@ -5974,8 +6033,8 @@ else from `created_at`):
 3. `approved_signoff`, `landing` or `watch`: runs whose sign-off was approved, that are landing, or
    whose change landed.
 4. `scheduled`: runs a schedule started.
-5. `resumed`: runs that began and are back in the queue (answered, home from a devbox, or a
-   start retry once an agent or workspace of theirs exists).
+5. `resumed`: runs that began and are back in the queue (answered, woken by the run they waited on,
+   home from a devbox, or a start retry once an agent or workspace of theirs exists).
 6. `normal`: new runs.
 
 Tiers 3 to 6 all start only with room on the host (above). `workflow_run_queue_priority` adds each
@@ -7085,6 +7144,18 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   group, the group's row has its words and says which bot they are about (`needs_you.post_request_id`);
   the post in the chat opens that one request on its page. In another app's chat the card's Approve is
   for its one bot, and it says so.
+- **A group is asked, posted and answered once.** The primary bot is asked of a group by one id, with its
+  bots named, and what it says of that id goes for all of them (`workflow_prefill_entries.given_on`), also for
+  one filed later; advice it gives on one bot's change after that is that one's alone (`given_on` is NULL), and
+  taking the group's back takes it from all that had it from there. With no advice left but such a one's, it is
+  asked of a bot filed later. A bot's decision that links to several of a group (whose asker the
+  server verified) is about the group, and while it has one open a second one is that same post, with no new
+  notice (the answer says so). A goal whose turn did so waits for that post (`bot_owner_posts.goal_turn_id`) and
+  goes on with the decision; the owner's words in answer go to it and to the thread that asked first. A post is
+  one goal's: another goal that waits has its own, which stays behind that one and closes with the decision too. If the one it stands for expires or goes out of date, it is about the next that it links
+  to and that still waits; it closes when the owner decides the one it stands for. Whoever asked hears of what was decided
+  the same way in one message that names each bot and proposal, after the last of a batch, and of `not_now`
+  advice in one too. `bot_update_group_key(<proposal id>)` is the group of a decided one.
 - **Askers hear the decision** (`internal/workflow/askers.go`), so the owner need not write "Done". A
   goal's answer, a run's input and a sign-off always went to the one that asked. When the owner
   decides a proposal or a permission, or another bot or agent decides a proposal with its session or
@@ -8001,7 +8072,7 @@ The image build runs the suite again in the Dockerfile's `test` stage, on Alpine
 `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
 runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
 deploys. CI runs that stage as its own job (`docker build --target test .`, which `make test-docker`
-runs under the host-wide test lease), so such a failure fails the branch. The stage bind-mounts
+runs under the host's full-suite lock), so such a failure fails the branch. The stage bind-mounts
 the Go toolchain, the module cache and the source, each from a stage of its own (`go`, `modules`,
 `source`), rather than copying them. Its throwaway Postgres is tuned like
 `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
@@ -8066,8 +8137,21 @@ pools across tests. Between tests, `dbtest` verifies a schema/trigger/function/i
 fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables with
 `DELETE` + `setval` on each slot's own reset connection, where `session_replication_role = replica`
 skips the FK cascade triggers (dropping and recreating any slot whose DDL, role, or seeded rows
-changed). Nothing in a reset is DDL, so the tests' backends keep their cached plans. On startup, `dbtest` automatically garbage-collects idle templates, slots, and roles
-left by stale migration hashes while sparing any hash holding an advisory lock or active connection.
+changed). Nothing in a reset is DDL, so the tests' backends keep their cached plans. Before it
+makes a database, `dbtest` drops what other migration versions no longer use: each slot no process
+holds (under the slot's own lock, so nobody claims it meanwhile), and a version's template and roles
+once none of its slots is held. So the warm container never fills up with what other runs left.
+The slots in use can still want more than its 4 GB: a full suite holds up to 72 (about 28 MB each),
+and each test run beside it one per test at once, on whatever migrations its branch has. So `dbtest`
+asks the server how much of its disk is free, and makes a database only while 512 MB stay free (an
+eighth of a smaller disk), for what the running tests and the write-ahead log still write. It looks
+and takes the room in one step, one process at a time on the server: it leaves a promise there (an
+advisory lock) that counts as a whole database for the others until its own is on the disk. Without
+that room, or when Postgres says its disk is full (SQLSTATE 53100), it drops every slot nobody
+holds, of its own version too, and otherwise the test waits: for a slot another test of its process
+gives back, or for another run to end. A run without any slot needs only half the reserve, so each
+one gets on. After five minutes the test fails and says how much was free. Checkouts older than this
+do not wait, and can still fill the disk.
 
 Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
 server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`
@@ -8952,32 +9036,69 @@ that still holds the files; the server cannot recover them from a path alone.
 
 ## Test capacity
 
-`make test` holds one of two host-wide leases for its entire suite, including `go vet`, `make lint`,
-and Postgres (`scripts/with-test-postgres`). Direct `scripts/with-test-postgres` calls use the same
-lease; nested calls share it. To run a full suite against an existing test database, use `make test`
-with `TEST_DATABASE_URL` set, or `scripts/with-test-capacity go test -race -timeout=30m ./...`.
-Reviewers use these leased entry points too. The entire web package is heavy; run
-`scripts/with-test-capacity go test -race -timeout=30m ./internal/web` for it.
-To run one package's tests with race detection against the shared warm Postgres (or a one-shot
-container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), use `make test-pkg PKG=./internal/whatsnew`.
-This also holds a host-wide lease.
-Narrow tests with `-run` can run directly during iteration. `make test` bounds concurrency and Go
-heap (`GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12`) so two concurrent leases stay within a safe
-memory envelope, and sets a 30-minute package timeout so a slow shared host does not hit Go's
-ten-minute default.
+One full test suite runs at a time on a host, and the run that is next to land goes first.
+`make test`, `make test-full` and `make test-docker` take the lock themselves
+(`scripts/with-test-capacity`, `internal/testcapacity`), for the whole suite, `go vet`, `make lint`
+and Postgres included, so nobody has to remember a `flock` and nobody should add one.
 
-`scripts/with-test-capacity` uses standard-library Go advisory file locks in `/var/lock`, shared
-across users and worktrees. Existing files open without `O_CREATE`, so Linux
-`protected_regular` does not reject another user's lease in the shared sticky directory.
-Missing files use exclusive creation and readable permissions. It prints **waiting for test capacity (2 host-wide slots)** while
-blocked, then **test capacity acquired**. These messages are visible in terminal output and
-agent transcripts. The wrapper and suite inherit the lock descriptor; exiting or crashing releases
-it when the last holder exits. It never evicts another suite. Lock files must not be deleted while
-suites run. These local process leases are independent of workflow admission and application state.
-They supplement the existing CPU, memory and load admission limits; they do not alter those
-thresholds, FIFO reservations or startup retry limits, and do not start an admission-waiting run.
-Test subprocesses inherit the agent environment, so normal host resource reports still charge
-their work to that agent and admission continues to observe that load.
+- **What takes the full-suite lock.** Everything run through `scripts/with-test-capacity <command>`
+  or `scripts/with-test-postgres <command>`, unless it says `--package`. A suite run against an
+  existing database (`TEST_DATABASE_URL`) and a custom one
+  (`scripts/with-test-capacity go test -race -timeout=30m ./...`) take it the same way.
+- **What shares the two lighter slots.** One package's tests: `make test-pkg PKG=./internal/web`
+  (against the shared warm Postgres, or a one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`),
+  `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`. They are short and use
+  a fraction of a suite's memory, and holding them behind a full suite would stop everybody's work
+  for its length. A command that names every package (`./...`) is a full suite whatever it says. A running
+  suite takes one of the two slots, so a host runs one suite and one package, or two packages, never
+  three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB -p
+  6 -parallel 12`) for two at once. A suite that has the lock and lacks a slot gets the next one,
+  ahead of the packages in line. Narrow tests with `-run` can run directly.
+- **The line.** Suites go in the order they came. While one waits it prints who runs now, who is ahead
+  and why, again whenever that changes; `make test-line` (`scripts/with-test-capacity --status`)
+  prints the line at any time. Each command keeps a ticket in the lock directory, locked for as long
+  as it lives, so a dead one's counts for nothing. It never stops a suite that runs.
+- **The landing run goes first.** Its suite runs before every waiting one, and again when it failed
+  and runs again: it keeps its place, not the lock, so an idle host never waits for it. Which run is
+  landing comes from the server, not from the command: the server gives each repository's landing
+  place to one run (`landing_places`; `internal/workflow/landing_place.go`), one at its land step,
+  whose sign-off stands and is not held for another run, that runs and waits for nothing. A run
+  without a standing approval never gets it, also one whose workflow has no sign-off or skipped it. Of
+  several, it is the one that most of the others say they wait on, then the one approved first. The
+  place is over when the run reports its push (`landed`), leaves the land step, is held, has no
+  standing approval any more, says it waits on another run (`status --waiting-on <run id>`), fails,
+  is canceled or finishes, or stalls; and it runs out by itself 45 minutes after the run's last move
+  or status report, so a landing run that dies holds nobody up. The command reads
+  `landing_place_directories` with `intelligence sql` and puts first the suite that runs in the
+  landing run's own checkout, which no other run's does.
+  It asks when several suites wait, every 10 seconds, and adds what the server said to its ticket.
+  Every waiting command orders the line by the newest answer in any ticket, not by its own, so they
+  agree on who is next even when only some of them can ask.
+- **Without the server** (no answer in 5 seconds, no `intelligence` command, an older server, CI)
+  for every command in the line, suites run in the plain order they came, and the line says why. The
+  last answer stands for 5 minutes while a command that has it is in the line, since a deploy
+  restarts the server.
+- **The changeover.** Agents used to wrap suites by hand in `flock /tmp/<host>-full-suite.lock`. A
+  suite takes that lock too (`INTELLIGENCE_TEST_LEGACY_LOCK` names another, `off` none), so a
+  checkout without this command and one with it exclude each other. Inside such a wrapper the
+  command sees that the wrapper around it holds the old lock, by the descriptor it inherited or, on Linux,
+  by the lock's holder being its ancestor, and does not wait for itself; it says to leave the
+  wrapper out. A suite still wrapped by hand has its turn from the old lock, in that lock's order:
+  the landing run cannot pass it. An old checkout's `make test` with no wrapper takes only a slot, as before.
+
+The locks are standard-library Go advisory file locks (`flock`) in `/var/lock`, shared across users
+and worktrees: `intelligence-full-suite.lock` and the slots `intelligence-heavy-test-0.lock` and
+`-1.lock`. Existing files open without `O_CREATE`, so Linux `protected_regular` does not reject
+another user's lease in the shared sticky directory. Missing files use exclusive creation and
+readable permissions. The command prints **test capacity acquired** when it starts. The wrapper and
+its suite inherit the lock descriptors, so a killed wrapper frees the lock only when its test
+processes are gone. Lock files must not be deleted while suites run. These local process leases are
+independent of workflow admission and application state. They supplement the existing CPU, memory
+and load admission limits; they do not alter those thresholds, FIFO reservations or startup retry
+limits, and do not start an admission-waiting run. The queue does read who waits in the line: those
+runs keep room for one peak between them (The run queue, above). Test subprocesses inherit the agent environment,
+so normal host resource reports still charge their work to that agent and admission continues to
+observe that load.
 
 Every checkout must use this entry point to participate. Direct unwrapped `go test` calls and
 container builds with separate filesystems cannot share a host-local lock. For another operating
@@ -8985,8 +9106,8 @@ system or container, provision one shared, readable lock directory and set
 `INTELLIGENCE_TEST_CAPACITY_DIR` consistently for every runner, mounting it into containers if
 needed. The directory must already exist. Inside a V2 run container (`INTELLIGENCE_RUNNER_IO` set),
 whose root is read-only and whose own CPU and memory limits bound its suites, the leases default to
-the container's temp directory. `INTELLIGENCE_TEST_CAPACITY_HELD` is an internal marker
-for nested entry points; do not set it yourself.
+the container's temp directory, and there is no old lock. `INTELLIGENCE_TEST_CAPACITY_HELD` is an
+internal marker for nested entry points, which share the lease around them; do not set it yourself.
 
 ## Configuration
 
@@ -9228,6 +9349,9 @@ Server:
   `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
   a host it may have been meant for before the queue re-places it, once, on another eligible host
   with room (a Go duration; default `30m`; `0` or `off` turns it off).
+  `WORKFLOW_QUEUE_HEAVY_START_CHECKS`: `on` (or `1`) holds heavy runs that come together to three
+  more checks (Many runs at once, above); default `off` (or `0`), which only logs what they would
+  have held.
 
 The version is stamped at build (`-X main.buildCommit`, from Coolify's `SOURCE_COMMIT` build
 argument); else `SOURCE_COMMIT` at run time, else Go's VCS stamp, else `dev`.

@@ -365,6 +365,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.schedules.Run(cfg.Context, cfg.WorkflowScheduleInterval) // workflow schedules: fires their due slots
 		go a.botEngine.Run(cfg.Context, cfg.BotInterval)              // bots: routines, turns and their reconciliation
 		go a.wf.RunStartRetries(cfg.Context)
+		go a.wf.RunLandingPlaces(cfg.Context)
 		go a.wf.RunStallWatchdog(cfg.Context)
 		go a.wf.RunInterruptionRecovery(cfg.Context)
 		go a.wf.RunModelQuotaWatcher(cfg.Context)

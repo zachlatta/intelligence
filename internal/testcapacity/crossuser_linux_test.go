@@ -75,7 +75,7 @@ func TestCapacityCrossUserChild(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	lease, err := Acquire(ctx, "/proc/self/fd/4", nil)
+	lease, err := acquire(ctx, "/proc/self/fd/4", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,27 +11,46 @@ import (
 	"time"
 )
 
+// acquire takes a single package's lease in dir; waiting is called with each report of the wait.
+func acquire(ctx context.Context, dir string, waiting func()) (*Lease, error) {
+	return Acquire(ctx, Request{Dir: dir, Package: true, Out: reports(waiting)})
+}
+
+type reports func()
+
+func (r reports) Write(b []byte) (int, error) {
+	if r != nil {
+		r()
+	}
+	return len(b), nil
+}
+
 func TestCapacityIsSharedAndReleased(t *testing.T) {
 	synctest.Test(t, testCapacityIsSharedAndReleased)
 }
 
 func testCapacityIsSharedAndReleased(t *testing.T) {
 	dir := t.TempDir()
-	first, err := Acquire(context.Background(), dir, nil)
+	first, err := acquire(context.Background(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := Acquire(context.Background(), dir, nil)
+	second, err := acquire(context.Background(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waited := make(chan struct{}, 1)
-	acquired := make(chan *os.File, 1)
+	acquired := make(chan *Lease, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	go func() {
-		f, err := Acquire(ctx, dir, func() { waited <- struct{}{} })
+		f, err := acquire(ctx, dir, func() {
+			select {
+			case waited <- struct{}{}:
+			default:
+			}
+		})
 		if err == nil {
 			acquired <- f
 		}
@@ -56,14 +75,14 @@ func testCapacityIsSharedAndReleased(t *testing.T) {
 	}
 	// A second caller using an absolute path shares the same host-local lock files.
 	abs, _ := filepath.Abs(dir)
-	second, err = Acquire(ctx, abs, nil)
+	second, err = acquire(ctx, abs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
 	canceled, stop := context.WithCancel(ctx)
 	stop()
-	if f, err := Acquire(canceled, dir, nil); err == nil {
+	if f, err := acquire(canceled, dir, nil); err == nil {
 		f.Close()
 		t.Fatal("canceled waiter acquired capacity")
 	}
@@ -71,18 +90,18 @@ func testCapacityIsSharedAndReleased(t *testing.T) {
 
 func TestLeaseSurvivesWrapperExitAndReleasesAfterChildExit(t *testing.T) {
 	dir := t.TempDir()
-	first, err := Acquire(context.Background(), dir, nil)
+	first, err := acquire(context.Background(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	lease, err := Acquire(context.Background(), dir, nil)
+	lease, err := acquire(context.Background(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	child := exec.Command(os.Args[0], "-test.run=^TestLeaseChild$")
 	child.Env = append(os.Environ(), "TEST_CAPACITY_CHILD=1")
-	child.ExtraFiles = []*os.File{lease}
+	child.ExtraFiles = lease.Files
 	stdout, err := child.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +122,7 @@ func TestLeaseSurvivesWrapperExitAndReleasesAfterChildExit(t *testing.T) {
 	lease.Close() // the wrapper can exit without releasing its child's lease
 	ctx, cancel := context.WithCancel(t.Context())
 	waited := false
-	if f, err := Acquire(ctx, dir, func() { waited = true; cancel() }); err == nil {
+	if f, err := acquire(ctx, dir, func() { waited = true; cancel() }); err == nil {
 		f.Close()
 		t.Fatal("lease lost while child alive")
 	}
@@ -115,7 +134,7 @@ func TestLeaseSurvivesWrapperExitAndReleasesAfterChildExit(t *testing.T) {
 	child.Wait()
 	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	f, err := Acquire(ctx, dir, nil)
+	f, err := acquire(ctx, dir, nil)
 	if err != nil {
 		t.Fatal("crashed child leaked lease:", err)
 	}

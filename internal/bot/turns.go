@@ -578,6 +578,10 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			if err := publish(ctx, tx, account, b.ID); err != nil {
 				return err
 			}
+			if p.Again {
+				out.Reason = "you asked the owner about this group of bot changes already, in that post: one goes for all of them, and nothing more was sent"
+				return nil
+			}
 			if p.Status == PostWaiting {
 				out.Reason = "an earlier decision is still open: this one is posted, and told, once that is answered"
 				return nil
