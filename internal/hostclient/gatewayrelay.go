@@ -10,8 +10,6 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -253,8 +251,8 @@ type botTurnTokenEntry struct {
 
 // BotGatewayTokens keeps each active Paseo bot turn's gateway token in memory so the host's loopback
 // GatewayRelay can inject the current turn's igt_ even when a warm Paseo agent is reused across
-// turns. It keeps one per bot folder (botLane.key): a lane's under the lane's id, the main folder's
-// under the bot's, so turns running at once never send each other's. botID below is that id.
+// turns. It keeps one per bot folder, under botLane.key, so turns running at once never send
+// each other's. botID below is that key.
 type BotGatewayTokens struct {
 	Spec    GatewayTokenSpec
 	Mint    func(ctx context.Context, turnID string, spec GatewayTokenSpec) (token string, expires time.Time, err error)
@@ -325,17 +323,9 @@ func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, err
 	}
 	e := b.entries[botID]
 	if e == nil && b.BotsDir != "" {
-		files := []string{filepath.Join(b.BotsDir, botID, botTurnFile)}
-		if lanes, err := filepath.Glob(filepath.Join(b.BotsDir, "*", botLanesDir, botID, botTurnFile)); err == nil {
-			files = append(files, lanes...)
-		}
-		for _, f := range files {
-			raw, err := os.ReadFile(f)
-			if tid := strings.TrimSpace(string(raw)); err == nil && botUUIDRe.MatchString(tid) {
-				e = &botTurnTokenEntry{turnID: tid}
-				b.entries[botID] = e
-				break
-			}
+		if turn := turnOnDisk(b.BotsDir, botID); turn != "" {
+			e = &botTurnTokenEntry{turnID: turn}
+			b.entries[botID] = e
 		}
 	}
 	if e == nil || e.turnID == "" {

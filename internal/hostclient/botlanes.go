@@ -1,7 +1,6 @@
 package hostclient
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,9 +31,53 @@ const (
 // botLane is a command's folder: its lane's, or with none the bot's main one.
 type botLane struct{ bot, lane string }
 
-// key is what the relay's route and gateway token for its turn are kept under: the lane's id in the
-// place of the bot's, which Paseo, the relay and the provider wrapper of any version take.
-func (l botLane) key() string { return cmp.Or(l.lane, l.bot) }
+// key is what the relay's route and gateway token for its turn are kept under: the bot's id in its
+// main folder, else a UUID made of the bot's and the lane's, since bots at work in one comms topic
+// have the topic as their lane. It is a UUID in the place of the bot's, which Paseo, the relay and the
+// provider wrapper of any version take.
+func (l botLane) key() string {
+	if l.lane == "" {
+		return l.bot
+	}
+	h := sha256Hex(l.bot + "/" + l.lane)
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// turnOnDisk is the turn the .turn files under botsDir name for a relay route's key, "" for none. An
+// agent started before key named the bot has its lane's id alone as its route, which is followed only
+// while one bot has that lane.
+func turnOnDisk(botsDir, key string) string {
+	read := func(elem ...string) string {
+		raw, err := os.ReadFile(filepath.Join(append(append([]string{botsDir}, elem...), botTurnFile)...))
+		if turn := strings.TrimSpace(string(raw)); err == nil && botUUIDRe.MatchString(turn) {
+			return turn
+		}
+		return ""
+	}
+	if turn := read(key); turn != "" {
+		return turn
+	}
+	dirs, err := filepath.Glob(filepath.Join(botsDir, "*", botLanesDir, "*"))
+	if err != nil {
+		return ""
+	}
+	var byLane []string
+	for _, dir := range dirs {
+		l := botLane{filepath.Base(filepath.Dir(filepath.Dir(dir))), filepath.Base(dir)}
+		if l.key() == key {
+			return read(l.bot, botLanesDir, l.lane)
+		}
+		if l.lane == key {
+			if turn := read(l.bot, botLanesDir, l.lane); turn != "" {
+				byLane = append(byLane, turn)
+			}
+		}
+	}
+	if len(byLane) == 1 {
+		return byLane[0]
+	}
+	return ""
+}
 
 func checkBotLane(kind, id string) error {
 	if id != "" && !botUUIDRe.MatchString(id) {

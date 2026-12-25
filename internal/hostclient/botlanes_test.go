@@ -96,6 +96,7 @@ func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {
 	w := gatewayBotWatcher(t, d)
 	main := filepath.Join(w.BotsDir, testBotID)
 	lane := filepath.Join(main, "threads", testLane)
+	laneKey := botLane{testBotID, testLane}.key()
 
 	if _, err := startTurn(t, w, botStartArgs(t, map[string]string{"MEMORY.md": "main\n"}, nil)); err != nil {
 		t.Fatal(err)
@@ -105,7 +106,7 @@ func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct{ dir, memory, turn, relay string }{{main, "main\n", testTurnID, testBotID}, {lane, "lane\n", testLaneTurn, testLane}} {
+	for _, c := range []struct{ dir, memory, turn, relay string }{{main, "main\n", testTurnID, testBotID}, {lane, "lane\n", testLaneTurn, laneKey}} {
 		if st, err := os.Lstat(c.dir); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
 			t.Errorf("%s: %v (%v)", c.dir, st, err)
 		}
@@ -130,7 +131,7 @@ func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {
 	if err := paseo.CheckEnv(env); err != nil {
 		t.Errorf("Paseo refuses the turn's env: %v", err)
 	}
-	for k, want := range map[string]string{"ANTHROPIC_BASE_URL": "http://127.0.0.1:13128/bot/" + testLane + "/anthropic",
+	for k, want := range map[string]string{"ANTHROPIC_BASE_URL": "http://127.0.0.1:13128/bot/" + laneKey + "/anthropic",
 		"INTELLIGENCE_BOT_ID": testBotID, "INTELLIGENCE_BOT_TURN_ID": testLaneTurn, "INTELLIGENCE_BOT_DIR": lane} {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q", k, env[k], want)
@@ -145,7 +146,7 @@ func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {
 	}
 	// What the provider wrapper routes: the lane's agents by the lane, never by the bot.
 	eventually(t, w, "both agents", func(PaseoStatus) bool { return len(w.BotWorkspaces()) == 2 })
-	if got := w.BotWorkspaces()[res.WorkspaceID]; got != testLane {
+	if got := w.BotWorkspaces()[res.WorkspaceID]; got != laneKey {
 		t.Errorf("the wrapper's route for the lane's workspace = %q, want the lane", got)
 	}
 	// The lane's edit syncs from its folder, and the main chat's folder is not looked at.
@@ -156,9 +157,10 @@ func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {
 	if err != nil || len(got.BotFiles.Changed) != 1 || got.BotFiles.Changed[0].Content != "lane, edited\n" || len(got.BotFiles.Deleted) != 0 {
 		t.Fatalf("collect = %+v (%v)", got.BotFiles, err)
 	}
-	// After the host client restarts, each route still finds its own turn, and an unknown one none.
+	// After the host client restarts, each route still finds its own turn (an agent started before
+	// lanes' routes named their bot too, by the lane alone), and an unknown one none.
 	fresh := turnTokens(w.BotsDir)
-	for id, turn := range map[string]string{testBotID: testTurnID, testLane: testLaneTurn} {
+	for id, turn := range map[string]string{testBotID: testTurnID, laneKey: testLaneTurn, testLane: testLaneTurn} {
 		if tok, err := fresh.Token(context.Background(), id); err != nil || tok != "igt_"+turn {
 			t.Errorf("after a restart, %s: %q (%v)", id, tok, err)
 		}
@@ -433,7 +435,8 @@ func TestABotsAgentEnvNamesItsRelayRoute(t *testing.T) {
 	t.Parallel()
 	d := daemon(t)
 	w := gatewayBotWatcher(t, d)
-	for i, c := range []struct{ provider, want string }{{"claude", ""}, {"codex", testLane}, {"antigravity", testLane}} {
+	key := botLane{testBotID, testLane}.key()
+	for i, c := range []struct{ provider, want string }{{"claude", ""}, {"codex", key}, {"antigravity", key}} {
 		if _, err := startTurn(t, w, botStartArgs(t, nil, map[string]any{"laneId": testLane, "turnId": testLaneTurn, "provider": c.provider})); err != nil {
 			t.Fatalf("%s: %v", c.provider, err)
 		}
@@ -470,5 +473,38 @@ func TestAFailedBotTurnMintIsLoggedOnce(t *testing.T) {
 	}
 	if len(logs) != 1 || !strings.Contains(logs[0], testLaneTurn) || !strings.Contains(logs[0], "503") {
 		t.Fatalf("logs = %q", logs)
+	}
+}
+
+// Bots at work in one comms topic share its lane id. Each keeps a relay route and turn token of its
+// own, while they run at once and after the host client restarts. The route older agents were given,
+// the lane id alone, names no one of them, so it is nobody's turn rather than a guess.
+func TestTwoBotsInOneLaneKeepTheirOwnTurnsToken(t *testing.T) {
+	t.Parallel()
+	const otherBot = "44444444-2222-4333-8444-555555555555"
+	d := daemon(t)
+	w := gatewayBotWatcher(t, d)
+	turns := map[string]string{testBotID: testLaneTurn, otherBot: testLaneTurn2}
+	for _, bot := range []string{testBotID, otherBot} {
+		if _, err := startTurn(t, w, botStartArgs(t, nil, map[string]any{"botId": bot, "turnId": turns[bot], "laneId": testLane})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqs := d.Requests("agent.create.request")
+	if len(reqs) != 2 {
+		t.Fatalf("agent creates = %d", len(reqs))
+	}
+	fresh := turnTokens(w.BotsDir)
+	for i, bot := range []string{testBotID, otherBot} {
+		base, _ := reqs[i]["env"].(map[string]any)["ANTHROPIC_BASE_URL"].(string)
+		route := strings.TrimSuffix(strings.TrimPrefix(base, "http://127.0.0.1:13128/bot/"), "/anthropic")
+		for name, tokens := range map[string]*BotGatewayTokens{"running": w.BotGateway, "restarted": fresh} {
+			if tok, err := tokens.Token(context.Background(), route); err != nil || tok != "igt_"+turns[bot] {
+				t.Errorf("%s: route %s of bot %s has token %q (%v), want its own turn's", name, route, bot, tok, err)
+			}
+		}
+	}
+	if tok, err := fresh.Token(context.Background(), testLane); err == nil {
+		t.Errorf("the shared lane id alone got %q", tok)
 	}
 }

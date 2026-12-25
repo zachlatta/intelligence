@@ -22,10 +22,15 @@ CREATE TRIGGER gateway_requests_bot_turn BEFORE INSERT ON gateway_requests
     FOR EACH ROW WHEN (NEW.bot_turn_id IS NULL AND NEW.run_id IS NULL AND NEW.credential_id IS NOT NULL)
     EXECUTE FUNCTION gateway_requests_bot_turn();
 
+-- Bots answering in one comms topic share its lane_id, and shared one relay route by it, so once
+-- another bot had started a turn there a request may carry that bot's token. The rows already written
+-- like that stay unattributed rather than guessed; hosts now keep a route per bot and lane.
 UPDATE gateway_requests g
    SET bot_id = t.bot_id, bot_turn_id = t.id, routine_id = t.routine_id
   FROM derived_credentials d
   LEFT JOIN run_credentials r ON r.id = d.run_credential_id
   JOIN bot_turns t ON t.id = coalesce(r.bot_turn_id, d.bot_turn_id)
  WHERE d.id = g.credential_id AND t.account_id = g.account_id
-   AND g.bot_turn_id IS NULL AND g.run_id IS NULL;
+   AND g.bot_turn_id IS NULL AND g.run_id IS NULL
+   AND NOT EXISTS (SELECT 1 FROM bot_turns o
+        WHERE o.lane_id = t.lane_id AND o.bot_id <> t.bot_id AND o.started_at <= g.started_at);

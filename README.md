@@ -8410,8 +8410,9 @@ turn settling asks for the next as soon as it is due:
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent makes
   its model calls through the host's loopback relay, on a path of its lane: `/bot/<id>/anthropic`
   (Claude Code, in the agent's own env), `/bot/<id>/openai/backend-api/codex` (Codex) and
-  `/bot/<id>/google` (Antigravity). The id is the lane's, or the bot's in its main folder, so turns at
-  work at once never share a token. The relay strips `/bot/<id>` before forwarding and swaps in a
+  `/bot/<id>/google` (Antigravity). The id is the bot's in its main folder, else one made of the
+  bot's and the lane's (bots answering in one comms topic share a lane), so turns at work at once
+  never share a token. The relay strips `/bot/<id>` before forwarding and swaps in a
   turn-scoped `igt_` minted with the host key at `POST /api/v2/bot-turns/{id}/gateway-tokens`
   (`derived_credentials.bot_turn_id`), updating the active turn on every `bot_turn_start` so warm
   reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`.
@@ -8435,7 +8436,9 @@ turn settling asks for the next as soon as it is due:
     for a revoked bot token the relay clears it and retries once with that second token.
   - `gateway_requests` takes its `bot_id`, `bot_turn_id` and `routine_id` from the token that made the
     request (`credential_id`, trigger `gateway_requests_bot_turn`) when the gateway did not write
-    them, so `bot_llm_usage` fills even while the deployed gateway predates bot attribution.
+    them, so `bot_llm_usage` fills even while the deployed gateway predates bot attribution. Rows from
+    before the trigger were filled the same way, but for those of a comms topic where another bot had
+    already started a turn: routes were per lane then, so their token may be the other bot's.
 
 **V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):

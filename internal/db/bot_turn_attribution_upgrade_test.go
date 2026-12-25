@@ -63,6 +63,28 @@ func TestGatewayRequestsTakeTheirBotTurnFromTheirToken(t *testing.T) {
 		wants[old("")] = want{}
 	}
 	write()
+	// Two bots answering in one topic shared a lane, and with it one relay route: once the second had a
+	// turn there, a request's token may be the other's. Those rows stay unattributed; the first bot's
+	// from before then do not.
+	beta := row(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model, runtime)
+		VALUES (1, 'bot-beta', 'Bot Beta', 'claude', 'm', 'claude', 'm', 'paseo') RETURNING id::text`)
+	betaThread := row(`INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES (1, $1, true) RETURNING id::text`, beta)
+	shared := func(bot, thread, ago string) string {
+		return row(`INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind, status, host, runtime, own_folder, started_at)
+			VALUES (1, $1, $2, '99999999-2222-4333-8444-555555555555', 'comms', 'running', 'host-1', 'paseo', true, now() - $3::text::interval) RETURNING id::text`, bot, thread, ago)
+	}
+	first, second := shared(bot, thread, "10 minutes"), shared(beta, betaThread, "5 minutes")
+	firstTok, secondTok := token("d", first, ""), token("e", second, "")
+	at := func(cred, ago string) string {
+		id := old(cred)
+		if _, err := d.Owner.Exec(ctx, `UPDATE gateway_requests SET started_at = now() - $2::text::interval WHERE id = $1::bigint`, id, ago); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	wants[at(firstTok, "7 minutes")] = want{bot, first, ""}
+	wants[at(firstTok, "3 minutes")] = want{}
+	wants[at(secondTok, "3 minutes")] = want{}
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
