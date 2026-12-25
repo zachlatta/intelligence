@@ -1,0 +1,8 @@
+{
+  "id": "bot-keeps-promises",
+  "released": "2026-12-27",
+  "title": "Bots come back when they say they will",
+  "summary": "When a bot tells you in its chat (/bots) that it will come back later, it can now set the time with Intelligence. If it has sent nothing more about your message by then, it is woken to tell you how things stand. If nothing comes in another 10 minutes, you get one ordinary notice, after quiet hours. You no longer have to ask for the status.",
+  "media": "bot-keeps-promises.png",
+  "mediaAlt": "A bot's chat on a local instance with throwaway data: the bot says that it will come back in 2 hours, and then does, with how far it is and what it waits for."
+}

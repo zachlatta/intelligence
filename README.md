@@ -359,7 +359,7 @@ The hierarchy is hosts > workspaces > agents:
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
   whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
-  `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
+  `bot_followups` (each bot's promises to come back to the owner: Bots, Kept promises, below); `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
   `bot_comms_settings`, with the views `comms_topic_status`, `comms_channel_status` and
   `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
@@ -7442,6 +7442,7 @@ why, and how to use details. The second try is posted, whatever its length.
 
 - *What counts*: words in view, but for quoted lines (`>`) and blocks of code, which drafts come in. A
   long list the owner asked for is sent back once, and posted when the bot sends it again as it is.
+  A reply that promises to come back (`--later`: Kept promises, below) is posted at once, whatever its length, with its promise.
 - *No reply is lost, or waits for more than that one try*: the first is kept in `bot_turns.held_reply`
   (`reply_held_at` says when it was sent back). It is posted when the turn ends, however it does, with no
   second try (the trigger `bot_turn_post_held_reply`, so whichever server ends it), or after two minutes. Until
@@ -8301,7 +8302,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/alert-keys` `{"deviceName", "ttlDays"? or "expiresAt"?}` | owner only | 201 the device alert key, its `key` shown this once (90 days when neither is given, at most 365; Device alert keys, above) |
 | `POST /api/bots/{id}/alert-keys/{keyId}/revoke` `{}` | owner only | 200 `{"id", "revoked"}`; 404 when the bot has no such live key |
 | `POST /api/bot-alerts` `{"id", "title", "body"?, "urgency"}` | a device alert key (`ibak_`) only | 201 the alert recorded for the key's bot, 200 when `id` was sent before, 409 when the bot's notify policy or quiet hours hold it back, 429 with `Retry-After` past the key's limits (Device alert keys, above) |
-| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above); with `"ack": true`, posts a short word of what it is checking, or the part it has already checked, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
+| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?, "later"?}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above); with `"ack": true`, posts a short word of what it is checking, or the part it has already checked, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer; with `later` (`45m`, `2h` or an RFC 3339 time), a promise to come back about the owner's message by then (Kept promises, below), and 409 in a turn that has none of theirs |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
@@ -8764,6 +8765,23 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   answers the same way with that message and up to 25 on each side of it, and
   `?newer_than=<message id>` with the 50 messages after that one. `?work=<turn id>` answers with `work`,
   the lines of all that turn of the thread did (`steps`, as in `activity`, at most the last 500), and `ready`, and ends.
+
+**Kept promises** (`internal/bot/followups.go`; migration `20261227T1956_bot_followups.sql`). A bot that
+tells the owner it will come back later says so to the server as well, with `intelligence bot reply --later <time>`
+(from now, as `45m` or `2h`, or an RFC 3339 time; from a minute to 30 days ahead; only in a turn that has a message of the
+owner's, 409 otherwise). The server never takes a promise from the words of a reply. It holds it in `bot_followups`, tied to the owner's message
+and to the reply that made it, one open for each message: a newer one about the same message replaces it. Being in the database, it outlives a restart.
+
+- *Kept.* Only what the owner can see closes it (`closed_by`): the first thing the bot says after the promise about that message, where it
+  was sent or in the main chat, and no `--ack` (`answer`). It is `run` when the turn that was told of the end of a run for the message says it, and
+  `goal` when a goal for it does, by its end, its pause or its question. The end of a run that the bot keeps to itself, a turn that fails,
+  a goal that the owner paused or that another bot looks at first, and a run or a goal that goes on close nothing: the bot said when it would
+  come back. Nor does the text that the turn which promised ends with, which is posted after its reply: a last remark is not what was promised.
+- *Due.* With nothing by then, the bot is woken once (`woken_at`), told of the message and its promise. With `owner_main` that is a turn of
+  its background, whose answer is posted in the main chat.
+- *Broken.* With still nothing 10 minutes later the owner gets one ordinary notice (`alerted_at`, `alerted`), which waits for the end of
+  the bot's quiet hours, and is not sent if the bot has answered by then. A notify policy that lets no ordinary notice through sends none (`dropped`, as when the bot is archived).
+- *Going back.* The table only adds: a server from before it leaves the open promises as they are, and the next one that knows them goes on with them.
 
 **Channels** (`internal/bot/comms.go`, `comms_engine.go`; `internal/web/bots_comms.go`;
 `ts/bots_next/channels.tsx`; migration `20261224T0146_bot_comms.sql`). The account's bots and owner

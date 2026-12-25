@@ -163,6 +163,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.wakeForRuns(ctx),
 		e.tellSilentEnds(ctx),
 		e.tellTurnsOut(ctx),
+		e.tendFollowups(ctx),
 		e.queueReflections(ctx),
 		e.stopElsewhere(ctx),
 		e.dispatch(ctx),

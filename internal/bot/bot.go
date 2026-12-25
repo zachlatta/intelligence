@@ -1020,7 +1020,7 @@ type Message struct {
 	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (Post)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 	// AnswerNote tells an agent that sent it with a token, and wants an answer, why none will come back (Post),
-	// and a bot that it joined the turn its post in a topic woke (joinTopicWakeTx).
+	// and a bot that it joined the turn its post in a topic woke (joinTopicWakeTx), or until when its promise is kept (promiseTx).
 	AnswerNote string `json:"answerNote,omitempty"`
 
 	// How it is bound to others (bot_messages has each, and its comments say what it is; 0, "" and false

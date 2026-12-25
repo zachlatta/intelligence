@@ -83,7 +83,7 @@ var promptsBeforeChannels = map[string]string{
 const finalNote = " It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + "."
 
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the
-// prompt it got before Channels, but for ackPrompt and finalNote, and its sessions carry on (the same rules hash).
+// prompt it got before Channels, but for ackPrompt, laterPrompt and finalNote, and its sessions carry on (the same rules hash).
 func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 	t.Parallel()
 	for name, in := range promptCases() {
@@ -98,7 +98,7 @@ func TestAPromptWithoutTopicWakesIsWhatItWasBeforeChannels(t *testing.T) {
 		if n := strings.Count(turn, finalNote); n != asked {
 			t.Errorf("%s: told %d times that its final answer is posted after a reply too, want %d", name, n, asked)
 		}
-		turn = strings.Replace(strings.Replace(turn, ackPrompt, "", 1), finalNote, "", 1)
+		turn = strings.NewReplacer(ackPrompt, "", laterPrompt, "", finalNote, "").Replace(turn) // TestThePromptSaysHowToPromise
 		sum := sha256.Sum256([]byte(system + "\x00" + turn + "\x00" + SharedRulesHash(in.Bot)))
 		if got := hex.EncodeToString(sum[:]); got != promptsBeforeChannels[name] {
 			t.Errorf("%s: %q: %q,", name, name, got)

@@ -253,7 +253,7 @@ func turnActor(t Turn) Actor {
 // replied so the agent's final transcript message is not posted again; in a topic's turn, to the topic.
 // One that is too long for the owner is sent back once instead (tooLongTx), but not a topic's.
 func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
-	return s.reply(ctx, account, host, turnID, text, false)
+	return s.reply(ctx, account, host, turnID, text, false, "")
 }
 
 // AckReply posts a short word of what the turn is checking or, once per request at most, before a step that will
@@ -265,10 +265,10 @@ func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text str
 // has not replied, so the owner's follow-ups still steer into it, its final answer is still posted and told to the
 // owner, and failing after it is failing to answer. A topic's turn has none.
 func (s *Store) AckReply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
-	return s.reply(ctx, account, host, turnID, text, true)
+	return s.reply(ctx, account, host, turnID, text, true, "")
 }
 
-func (s *Store) reply(ctx context.Context, account int64, host, turnID, text string, ack bool) (Message, error) {
+func (s *Store) reply(ctx context.Context, account int64, host, turnID, text string, ack bool, later string) (Message, error) {
 	text, err := checkBody(text)
 	if err != nil {
 		return Message{}, err
@@ -276,6 +276,16 @@ func (s *Store) reply(ctx context.Context, account int64, host, turnID, text str
 	var out Message
 	var refusal error
 	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var due time.Time
+		if later != "" {
+			var err error
+			if err = mayPromise(*t); err == nil {
+				due, err = followupTime(later, now)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if t.Kind == KindComms {
 			if ack { // the topic would take it for what the bot said
 				return conflict("a topic's turn posts no ack: go on, and answer in the topic")
@@ -285,15 +295,19 @@ func (s *Store) reply(ctx context.Context, account int64, host, turnID, text str
 			out = Message{ID: posted.Message.ID, BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
 			return err
 		}
-		if !ack { // a short word of what it is checking is no answer to send back
+		// A short word of what it is checking is no answer to send back, and a reply that promises is posted as it is:
+		// kept back, and posted for the bot later (postHeld), it would have lost its promise.
+		if !ack && later == "" {
 			var err error
 			if refusal, err = s.tooLongTx(ctx, tx, *t, text, now); err != nil || refusal != nil {
 				return err
 			}
 		}
 		var err error
-		out, err = postReplyTx(ctx, tx, *t, text, ack, now)
-		return err
+		if out, err = postReplyTx(ctx, tx, *t, text, ack, now); err != nil || later == "" {
+			return err
+		}
+		return promiseTx(ctx, tx, *t, &out, due, now)
 	})
 	if err == nil && refusal != nil {
 		return Message{}, refusal

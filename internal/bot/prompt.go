@@ -497,6 +497,9 @@ approved (yours alone, across turns); never ask for create.
 		if !bt.LegacyPrompt && hasOwnerMessage(in.Messages) {
 			t.WriteString(ackPrompt)
 		}
+		if !bt.LegacyPrompt && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginOwner }) {
+			t.WriteString(laterPrompt)
+		}
 		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.")
 		if !bt.LegacyPrompt {
 			t.WriteString(" It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + ".")
@@ -594,6 +597,10 @@ func (in PromptInput) retryNote() string {
 	b.WriteString("The earlier try may have already taken actions before it failed. Check your thread history, files, and external state before taking any external or real-world action so you do not duplicate work.\n")
 	return b.String()
 }
+
+// laterPrompt is told on a turn that may promise (mayPromise): one with a message the owner sent there, not a copy
+// of theirs, but to a bot with LegacyPrompt.
+const laterPrompt = "\nIf your answer promises to come back later, post it with `intelligence bot reply --later <2h, or an RFC 3339 time> --text <text>`: you are woken then if you have sent nothing more about it.\n"
 
 // ackPrompt is told on a turn with a message of the owner's, but to a bot with LegacyPrompt.
 const ackPrompt = "\nIf this will take >20s of tool work (research, multi-step queries, launching a run), send a quick 1-line `intelligence bot reply --ack --text \"<what you're checking>\"` first (it does not replace your final answer; if it is refused, just go on); keep quick answers to one short reply (<30s). " +

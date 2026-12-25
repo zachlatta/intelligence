@@ -59,6 +59,9 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, botID, actorName, now); err != nil {
 		return nil, err
 	}
+	if err := dropFollowupsTx(ctx, tx, botID, now); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'canceled', pause_reason = $3, next_round_after = NULL, updated_at = $2
 		WHERE bot_id = $1 AND status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')`, botID, now, archivedNote); err != nil {
 		return nil, err

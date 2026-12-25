@@ -653,12 +653,13 @@ func (a *app) dismissBotPost(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// botTurnReply: POST /api/bot-turns/{id}/reply {"text", "ack"?}: 201 the bot's message.
+// botTurnReply: POST /api/bot-turns/{id}/reply {"text", "ack"? or "later"?}: 201 the bot's message.
 func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Text string `json:"text"`
-			Ack  bool   `json:"ack"`
+			Text  string  `json:"text"`
+			Ack   bool    `json:"ack"`
+			Later *string `json:"later"` // when the bot promises to come back (bot.ReplyLater)
 		}
 		if !decodeBot(w, r, &req) {
 			return
@@ -667,9 +668,15 @@ func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc 
 			m   bot.Message
 			err error
 		)
-		if req.Ack {
+		switch {
+		case req.Ack && req.Later != nil:
+			workflowMessage(w, http.StatusBadRequest, "an ack promises nothing: give later with the reply itself")
+			return
+		case req.Later != nil:
+			m, err = a.bots.ReplyLater(r.Context(), acct.ID, host, r.PathValue("id"), req.Text, *req.Later)
+		case req.Ack:
 			m, err = a.bots.AckReply(r.Context(), acct.ID, host, r.PathValue("id"), req.Text)
-		} else {
+		default:
 			m, err = a.bots.Reply(r.Context(), acct.ID, host, r.PathValue("id"), req.Text)
 		}
 		if err != nil {

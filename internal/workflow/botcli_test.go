@@ -201,7 +201,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"routine", "rm", "--turn", testTurn, testTurn},
 			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "delete", "id": testTurn}},
 		{[]string{"reply", "--turn", testTurn, "--text", "Done."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Done."}},
-		{[]string{"reply", "--turn", testTurn, "--ack", "--text", "Checking now."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Checking now.", "ack": true}},
+		{[]string{"reply", "--turn", testTurn, "--ack", "--text", "Checking now."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Checking now.", "ack": true, "later": nil}},
+		{[]string{"reply", "--turn", testTurn, "--later", "2h", "--text", "Back by noon."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Back by noon.", "later": "2h", "ack": nil}},
 		{[]string{"advise", "--turn", testTurn, "--id", testWorkflow, "--revision", "2", "--verdict", "approve", "--reason", "Looks safe and bounded."},
 			"", "POST", "/api/bot-turns/" + testTurn + "/advise", "Bearer test-host-key", map[string]any{"id": testWorkflow, "revision": 2.0, "verdict": "approve", "reason": "Looks safe and bounded."}},
 		{[]string{"advise", "--turn", testTurn, testWorkflow, "--verdict", "look_first", "--reason", "Check the target repo first."},
@@ -346,6 +347,9 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 	}
 	if code, _, _ := run("", "reply", "--turn", "not-a-turn", "--text", "x"); code != 2 {
 		t.Errorf("reply with a bad turn: exit %d, want 2", code)
+	}
+	if code, _, _ := run("", "reply", "--turn", testTurn, "--ack", "--later", "2h", "--text", "x"); code != 2 {
+		t.Errorf("an ack that promises: exit %d, want 2", code)
 	}
 	if code, _, errOut := run("", "reply", "--turn", testTurn, "--text", ""); code != 2 {
 		t.Errorf("reply without text: exit %d (%s), want 2", code, errOut)

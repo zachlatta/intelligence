@@ -124,7 +124,7 @@ include --reason saying which request of the owner's this belongs to, and make t
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
-  intelligence bot reply [--ack] --turn <id> --text <text>|@<file>|-
+  intelligence bot reply [--ack | --later <time>] --turn <id> --text <text>|@<file>|-
       --ack posts a short progress acknowledgment without replacing your final answer or blocking follow-up steering.
       Send the part of the answer you have already checked with it too, before a step that will likely take over 20 s:
       once per request at most, in at most 60 words, only facts that no later step should change, and what you are still
@@ -132,6 +132,10 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       first. Then finish all the checks: your final answer is still complete, but does not repeat that part at length.
       If a later check does change it, say so first. After only an ack or this part, never end with NO_REPLY: the full
       answer is still owed.
+      --later promises the owner to come back about their message by then: 45m, 2h, or an RFC 3339 time, from a minute to
+      30 days from now, and only in a turn with a message of theirs. If you have sent nothing more about it by then you are
+      woken, once; if nothing comes in 10 more minutes, they are told. A newer --later about the same message replaces it.
+      Such a reply is never sent back for its length.
       What is under a line with only "Details" is closed in the owner's chat until they tap that line; their phone's
       notice has only what is above it. A first answer to the owner with more than 60 words above it is sent back
       once (exit 1, saying why): send it again, shorter or as it is, and it is posted. A bot with legacyPrompt is never sent one back.
@@ -373,6 +377,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
 	ack := fs.Bool("ack", false, "")
+	later := str("later")
 	preempt := fs.Bool("preempt", false, "")
 	separateJob := fs.Bool("separate-job", false, "")
 	jsonOut := fs.Bool("json", false, "")
@@ -930,6 +935,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		req := map[string]any{"text": msg}
 		if *ack {
 			req["ack"] = true
+		}
+		if visited["later"] {
+			if *ack {
+				return usage(errors.New("--ack promises nothing: give --later with the reply itself"))
+			}
+			req["later"] = *later
 		}
 		return withKey("/reply", req)
 	case "advise":
