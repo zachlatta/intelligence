@@ -915,6 +915,7 @@ export interface BotStreamTurn {
   createdAt: string;
   startedAt?: string | null;
   finishedAt?: string | null;
+  work?: BotStreamWork | null;
 }
 
 export interface BotStreamTurns {
@@ -945,13 +946,33 @@ export interface BotStreamActivity {
   html: string;
   doing: string;
   steps: BotStreamStep[];
+  earlier?: boolean;
 }
 
 export interface BotStreamStep {
   seq: number;
+  end?: number;
+  n?: number;
   text: string;
-  said: boolean;
-  status: string;
+  said?: boolean;
+  thinking?: boolean;
+  status?: string;
+}
+
+export interface BotStreamWork {
+  files?: number;
+  commands?: number;
+  reads?: number;
+  searches?: number;
+  pages?: number;
+  other?: number;
+  thoughts?: number;
+}
+
+export interface BotStreamDid {
+  turnId: string;
+  steps: BotStreamStep[];
+  earlier?: boolean;
 }
 
 export interface DevboxRepoSpec {
@@ -1213,6 +1234,7 @@ export interface BotSSEEventMap {
   message: BotStreamMessage;
   cards: BotStreamMessageCards;
   activity: BotStreamActivity;
+  work: BotStreamDid;
   ready: BotStreamState;
 }
 
@@ -1225,6 +1247,7 @@ export type BotSSEEvent =
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
   | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
   | { type: "activity"; data: BotStreamActivity; lastEventId: string }
+  | { type: "work"; data: BotStreamDid; lastEventId: string }
   | { type: "ready"; data: BotStreamState; lastEventId: string };
 
 export interface BotRosterSSEEventMap {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"math"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -224,6 +225,9 @@ type botStreamTurn struct {
 	CreatedAt   time.Time  `json:"createdAt" tstype:"string"`
 	StartedAt   *time.Time `json:"startedAt" tstype:"string | null"`
 	FinishedAt  *time.Time `json:"finishedAt" tstype:"string | null"`
+	// Work is what it came to in numbers, once it replied or ended: the line its steps fold to. Nil when it
+	// did nothing but answer.
+	Work *botStreamWork `json:"work,omitempty"`
 }
 
 // botStreamTurns is "turns": the thread's newest turns, newest first, whenever they change.
@@ -234,8 +238,9 @@ type botStreamTurns struct {
 // botStreamActivity is "activity": what the running turn's agent is doing, for the chat's live
 // reply. Text is the reply it is writing: its newest assistant_message since the turn began, unless
 // it is a short word on the way to its next step. HTML is that rendered (raw HTML shown as text).
-// Doing says what it is doing in plain words, and Steps are those lines so far, oldest first. Sent
-// when it changes; once the turn ends, an empty one (TurnID "") clears the live reply.
+// Doing says what it is doing in plain words, and Steps are the last of those lines so far, oldest first
+// (Earlier: there are more before them, which ?work= has). Sent when it changes; once the turn ends, an
+// empty one (TurnID "") clears the live reply.
 type botStreamActivity struct {
 	TurnID  string          `json:"turnId"`
 	AgentID string          `json:"agentId"`
@@ -243,14 +248,39 @@ type botStreamActivity struct {
 	HTML    string          `json:"html"`
 	Doing   string          `json:"doing"`
 	Steps   []botStreamStep `json:"steps"`
+	Earlier bool            `json:"earlier,omitempty"`
 }
 
-// botStreamStep is one line of what a running turn did, for a reader: no command, prompt or id.
+// botStreamStep is one line of what a turn did, for a reader: no command, prompt or id, and of a thought
+// only how it begins. What was run, what that answered and the whole thought are in transcript_entries, from
+// Seq to End, which the app reads through /api/sql when the line is opened.
 type botStreamStep struct {
-	Seq    int    `json:"seq"`
-	Text   string `json:"text"`
-	Said   bool   `json:"said"`   // the agent's own words, not a step's name
-	Status string `json:"status"` // a step's: running, completed, failed, ...
+	Seq      int    `json:"seq"`
+	End      int    `json:"end,omitempty"` // the last of the N calls, the same by name, that the line stands for
+	N        int    `json:"n,omitempty"`
+	Text     string `json:"text"`
+	Said     bool   `json:"said,omitempty"`     // the agent's own words, not a step's name
+	Thinking bool   `json:"thinking,omitempty"` // a thought: its first words, or none
+	Status   string `json:"status,omitempty"`   // a step's: running, completed, failed, ...; a thought's while it is the newest: running
+}
+
+// botStreamWork counts what a turn did, as its folded line says it.
+type botStreamWork struct {
+	Files    int `json:"files,omitempty"` // changed or written, each once
+	Commands int `json:"commands,omitempty"`
+	Reads    int `json:"reads,omitempty"`
+	Searches int `json:"searches,omitempty"`
+	Pages    int `json:"pages,omitempty"` // of the web
+	Other    int `json:"other,omitempty"` // any other tool
+	Thoughts int `json:"thoughts,omitempty"`
+}
+
+// botStreamDid is "work", the answer to ?work=<turn id>: the lines of all a turn did, oldest first, as many
+// as botWorkSteps.
+type botStreamDid struct {
+	TurnID  string          `json:"turnId"`
+	Steps   []botStreamStep `json:"steps"`
+	Earlier bool            `json:"earlier,omitempty"`
 }
 
 // Live activity limits.
@@ -258,6 +288,9 @@ const (
 	botActivitySteps = 12       // lines an activity lists
 	botActivityText  = 32 << 10 // bytes of the reply being written it sends
 	botActivityScan  = 200      // newest transcript entries it reads
+	botWorkSteps     = 500      // lines ?work= lists
+	botWorkScan      = 3000     // newest transcript entries of a turn it reads, and that are counted
+	botThoughtRunes  = 90       // of how a thought begins
 	botRemarkRunes   = 280      // a longer text, or one of several paragraphs, is a reply, not a remark
 )
 
@@ -267,30 +300,36 @@ func botRemark(text string) bool {
 	return utf8.RuneCountInString(text) <= botRemarkRunes && !strings.Contains(text, "\n\n")
 }
 
-// readBotActivity is what agent on host has done since seq floor (the turn's first entry), for turn; toBots:
-// that turn answers other bots, not the owner.
-func readBotActivity(ctx context.Context, v viewer, host, agent string, floor int, turn string, toBots bool) (botStreamActivity, error) {
-	act := botStreamActivity{TurnID: turn, AgentID: agent, Steps: []botStreamStep{}}
-	// of a tool call only what names it: its output can be large
-	rows, err := v.pool.Query(ctx, `SELECT seq_start, kind, CASE WHEN kind = 'assistant_message' THEN text ELSE '' END,
-			CASE WHEN kind = 'tool_call' THEN jsonb_build_object('name', item->'name', 'status', item->'status', 'detail',
-				jsonb_build_object('type', item->'detail'->'type', 'command', left(item->'detail'->>'command', 4000), 'filePath', item->'detail'->'filePath')) END
-		FROM transcript_entries
-		WHERE host = $1 AND agent_id = $2 AND seq_start >= $3 AND kind IN ('assistant_message', 'tool_call')
-		ORDER BY seq_start DESC LIMIT $4`, host, agent, floor, botActivityScan)
-	if err != nil {
-		return act, err
-	}
+// botEntriesSQL reads one transcript's entries as scanBotSteps wants them, newest first: of a tool call only
+// what names it, as its output can be large, and of a thought how it begins.
+const botEntriesSQL = `SELECT seq_start, kind, CASE kind WHEN 'assistant_message' THEN text WHEN 'reasoning' THEN left(text, 1000) ELSE '' END,
+		CASE WHEN kind = 'tool_call' THEN jsonb_build_object('name', item->'name', 'status', item->'status', 'detail',
+			jsonb_build_object('type', item->'detail'->'type', 'command', left(item->'detail'->>'command', 4000), 'filePath', item->'detail'->'filePath')) END
+	FROM transcript_entries
+	WHERE host = $1 AND agent_id = $2 AND seq_start >= $3 AND seq_start <= $4 AND kind IN ('assistant_message', 'tool_call', 'reasoning')
+	ORDER BY seq_start DESC LIMIT $5`
+
+// botSteps is what scanBotSteps makes of a turn's entries.
+type botSteps struct {
+	Lines []botStreamStep // newest first
+	Text  string          // the reply being written, or written
+	Since bool            // a step came after it
+	Words string          // the newest words on the way
+	Step  string          // the newest step's name
+}
+
+// scanBotSteps reads botEntriesSQL's rows. A thought is a line of its own, and never the reply, its words or a
+// step's name.
+func scanBotSteps(rows pgx.Rows) (botSteps, error) {
 	defer rows.Close()
-	var steps []botStreamStep // newest first
-	newest, words, step := true, "", ""
-	since := false // a step came after the newest text
+	var out botSteps
+	latest, newest := true, true // of all entries, and of the texts
 	for rows.Next() {
 		var seq int
 		var kind, text string
 		var item []byte
 		if err := rows.Scan(&seq, &kind, &text, &item); err != nil {
-			return act, err
+			return out, err
 		}
 		if kind == "tool_call" {
 			tv := parseTool(fleet.Entry{TranscriptEntry: hostclient.TranscriptEntry{Item: item}})
@@ -301,46 +340,86 @@ func readBotActivity(ctx context.Context, v viewer, host, agent string, floor in
 			if tv.Type == "plain_text" || it.Name == "ToolSearch" { // the harness's own
 				continue
 			}
+			latest = false
 			line := botStepName(tv, it.Name)
-			step = cmp.Or(step, line)
-			if n := len(steps); n > 0 && !steps[n-1].Said && steps[n-1].Text == line {
-				steps[n-1].Seq = seq // the same again: one line, that keeps its first seq as more come
-			} else {
-				steps = append(steps, botStreamStep{Seq: seq, Text: line, Status: tv.Status})
-			}
+			out.Step = cmp.Or(out.Step, line)
+			out.Lines = joinBotStep(out.Lines, botStreamStep{Seq: seq, Text: line, Status: tv.Status})
 			continue
 		}
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
+		isLatest := latest
+		latest = false
+		if kind == "reasoning" {
+			thought := botStreamStep{Seq: seq, Text: botClip(botWords(text), botThoughtRunes), Thinking: true}
+			if isLatest {
+				thought.Status = "running"
+			}
+			out.Lines = append(out.Lines, thought)
+			continue
+		}
 		said := botWords(text)
-		writing := newest && said != "" && (step == "" || !botRemark(text))
+		writing := newest && said != "" && (out.Step == "" || !botRemark(text))
 		if newest {
-			newest, since = false, step != ""
+			newest, out.Since = false, out.Step != ""
 		}
 		if writing {
-			act.Text = text
+			out.Text = text
 			continue
 		}
 		if said != "" {
-			words = cmp.Or(words, said)
-			steps = append(steps, botStreamStep{Seq: seq, Text: said, Said: true})
+			out.Words = cmp.Or(out.Words, said)
+			out.Lines = append(out.Lines, botStreamStep{Seq: seq, Text: said, Said: true})
 		}
 	}
-	if err := rows.Err(); err != nil {
+	return out, rows.Err()
+}
+
+// joinBotStep adds a tool call to lines, newest first. The same again is one line, that keeps its first seq as
+// more come.
+func joinBotStep(lines []botStreamStep, s botStreamStep) []botStreamStep {
+	if len(lines) == 0 {
+		return append(lines, s)
+	}
+	last := &lines[len(lines)-1]
+	if last.Said || last.Thinking || last.Text != s.Text {
+		return append(lines, s)
+	}
+	last.End, last.N = cmp.Or(last.End, last.Seq), max(last.N, 1)+1
+	last.Seq = s.Seq
+	return lines
+}
+
+// lastBotSteps is the last n of lines (newest first), oldest first, and whether there are more before them.
+func lastBotSteps(lines []botStreamStep, n int) (steps []botStreamStep, earlier bool) {
+	steps = append([]botStreamStep{}, lines[:min(len(lines), n)]...)
+	slices.Reverse(steps)
+	return steps, len(lines) > n
+}
+
+// readBotActivity is what agent on host has done since seq floor (the turn's first entry), for turn; toBots:
+// that turn answers other bots, not the owner.
+func readBotActivity(ctx context.Context, v viewer, host, agent string, floor int, turn string, toBots bool) (botStreamActivity, error) {
+	act := botStreamActivity{TurnID: turn, AgentID: agent, Steps: []botStreamStep{}}
+	rows, err := v.pool.Query(ctx, botEntriesSQL, host, agent, floor, math.MaxInt32, botActivityScan)
+	if err != nil {
 		return act, err
 	}
+	did, err := scanBotSteps(rows)
+	if err != nil {
+		return act, err
+	}
+	act.Text = did.Text
 	switch {
-	case act.Text != "" && since:
-		act.Doing = step
+	case act.Text != "" && did.Since:
+		act.Doing = did.Step
 	case act.Text != "":
 		act.Doing = "Writing its reply"
 	default:
-		act.Doing = cmp.Or(words, step)
+		act.Doing = cmp.Or(did.Words, did.Step)
 	}
-	steps = steps[:min(len(steps), botActivitySteps)]
-	slices.Reverse(steps)
-	act.Steps = append(act.Steps, steps...)
+	act.Steps, act.Earlier = lastBotSteps(did.Lines, botActivitySteps)
 	if len(act.Text) > botActivityText {
 		act.Text = strings.ToValidUTF8(act.Text[len(act.Text)-botActivityText:], "") // the end is what is new
 	}
@@ -351,6 +430,71 @@ func readBotActivity(ctx context.Context, v viewer, host, agent string, floor in
 		}
 	}
 	return act, nil
+}
+
+// botTurnEndSQL is the last entry of turn t's agent that is t's: the next turn it ran began after that.
+const botTurnEndSQL = `coalesce((SELECT min(n.transcript_seq) FROM bot_turns n WHERE n.host = t.host AND n.agent_id = t.agent_id AND n.agent_id <> ''
+	AND n.transcript_seq > t.transcript_seq), 2147483647)`
+
+// readBotDid is all that turn of ref's thread did; ok is false when it is none of that thread's.
+func readBotDid(ctx context.Context, v viewer, ref botRef, turn string) (did botStreamDid, ok bool, err error) {
+	did = botStreamDid{TurnID: turn, Steps: []botStreamStep{}}
+	var host, agent string
+	var after, end int
+	err = v.pool.QueryRow(ctx, `SELECT t.host, t.agent_id, t.transcript_seq, `+botTurnEndSQL+` FROM bot_turns t WHERE t.id = $1::uuid AND t.thread_id = $2::uuid`,
+		turn, ref.Thread).Scan(&host, &agent, &after, &end)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return did, false, nil
+	}
+	if err != nil || agent == "" {
+		return did, err == nil, err
+	}
+	rows, err := v.pool.Query(ctx, botEntriesSQL, host, agent, max(after+1, 0), end, botWorkScan)
+	if err != nil {
+		return did, false, err
+	}
+	steps, err := scanBotSteps(rows)
+	if err != nil {
+		return did, false, err
+	}
+	did.Steps, did.Earlier = lastBotSteps(steps.Lines, botWorkSteps)
+	return did, true, nil
+}
+
+// readBotWork counts what each of turns that replied or ended did, by turn. What a call is comes from its
+// tool's name where that says it: the rest of an entry can be large, and is read only for the others and for
+// which file was changed.
+func readBotWork(ctx context.Context, v viewer, turns []string) (map[string]*botStreamWork, error) {
+	out := map[string]*botStreamWork{}
+	rows, err := v.pool.Query(ctx, `SELECT t.id::text,
+			count(DISTINCT coalesce(nullif(x.path, ''), x.seq::text)) FILTER (WHERE x.type IN ('edit', 'write')), count(*) FILTER (WHERE x.type = 'shell'),
+			count(*) FILTER (WHERE x.type = 'read'), count(*) FILTER (WHERE x.type = 'search'), count(*) FILTER (WHERE x.type = 'fetch'),
+			count(*) FILTER (WHERE x.type NOT IN ('edit', 'write', 'shell', 'read', 'search', 'fetch', 'plain_text', 'plan', 'thought')), count(*) FILTER (WHERE x.type = 'thought')
+		FROM (SELECT t.*, `+botTurnEndSQL+` AS last_seq FROM bot_turns t
+			WHERE t.id = ANY($1::uuid[]) AND t.agent_id <> '' AND (t.replied OR t.finished_at IS NOT NULL)) t
+		CROSS JOIN LATERAL (SELECT c.seq_start AS seq, c.type, CASE WHEN c.type IN ('edit', 'write') THEN c.item->'detail'->>'filePath' END AS path
+			FROM (SELECT e.seq_start, e.item, CASE WHEN e.kind = 'reasoning' THEN 'thought' WHEN e.tool IN ('Bash', 'bash', 'shell', 'exec_command', 'run_command') THEN 'shell'
+					WHEN e.tool IN ('Read', 'read', 'read_file', 'view_file') THEN 'read' ELSE coalesce(e.item->'detail'->>'type', '') END AS type
+				FROM transcript_entries e
+				WHERE e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > t.transcript_seq AND e.seq_start <= t.last_seq
+					AND (e.kind = 'tool_call' AND e.tool NOT IN ('ToolSearch', 'TodoWrite', 'update_plan', 'update_steps') OR e.kind = 'reasoning' AND btrim(e.text, E' \n\t') <> '')
+				ORDER BY e.seq_start DESC LIMIT $2) c) x
+		GROUP BY t.id`, turns, botWorkScan)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var w botStreamWork
+		if err := rows.Scan(&id, &w.Files, &w.Commands, &w.Reads, &w.Searches, &w.Pages, &w.Other, &w.Thoughts); err != nil {
+			return nil, err
+		}
+		if w != (botStreamWork{}) {
+			out[id] = &w
+		}
+	}
+	return out, rows.Err()
 }
 
 // botRef is the bot (and thread) a bot stream follows.
@@ -697,7 +841,7 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamTurn, error) {
+	turns, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamTurn, error) {
 		var t botStreamTurn
 		var ran bool
 		if err := r.Scan(&t.ID, &t.Kind, &t.Status, &t.Outcome, &t.Error, &t.Summary, &t.RoutineName, &t.Host, &t.AgentID, &t.CreatedAt, &t.StartedAt, &t.FinishedAt, &ran, &t.CanRetry, &t.MessageIDs); err != nil {
@@ -720,6 +864,21 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 		}
 		return t, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(turns))
+	for _, t := range turns {
+		ids = append(ids, t.ID)
+	}
+	work, err := readBotWork(ctx, v, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range turns {
+		turns[i].Work = work[turns[i].ID]
+	}
+	return turns, nil
 }
 
 // botPageStream is GET /api/bots/{id}/stream (?thread=): Server-Sent Events that keep a bot's
@@ -752,6 +911,9 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 // and the stream ends. ?around_event_id=<message id> answers the same way with that message and up to
 // botStreamAround on each side of it, and ?newer_than=<message id> with the botStreamPage messages
 // after that one.
+//
+// ?work=<turn id> answers with work: the lines of all that one of the thread's turns did (botStreamDid),
+// then ready, and the stream ends.
 func (a *app) botPageStream(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cursor, err := parseStreamCursor(r)
@@ -799,6 +961,10 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 				return
 			}
 			a.botNewerMessages(w, r, flusher, v, ref, after)
+			return
+		}
+		if turn := r.URL.Query().Get("work"); turn != "" {
+			a.botTurnWork(w, r, flusher, v, ref, turn)
 			return
 		}
 		// Subscribe before the first reads, so no change between a read and the wait is missed.
@@ -901,6 +1067,31 @@ func (a *app) botNewerMessages(w http.ResponseWriter, r *http.Request, flusher h
 		return
 	}
 	a.writeBotMessagePage(w, r, flusher, v, ref, msgs)
+}
+
+// botTurnWork answers botPageStream's ?work=.
+func (a *app) botTurnWork(w http.ResponseWriter, r *http.Request, flusher http.Flusher, v viewer, ref botRef, turn string) {
+	if !botIDRe.MatchString(turn) {
+		http.Error(w, "work must be a turn's id", http.StatusBadRequest)
+		return
+	}
+	did, ok, err := readBotDid(r.Context(), v, ref, turn)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if writeSSE(w, flusher, "work", "", did) != nil {
+		return
+	}
+	_ = writeSSE(w, flusher, "ready", "", botStreamBeat{At: a.cfg.Now().UnixMilli()})
 }
 
 func (a *app) writeBotMessagePage(w http.ResponseWriter, r *http.Request, flusher http.Flusher, v viewer, ref botRef, msgs []botStreamMessage) {
@@ -1116,7 +1307,7 @@ func (s *botPageStreamer) refreshCards(first bool) error {
 func sameBotTurn(a, b botStreamTurn) bool {
 	return a.ID == b.ID && a.Status == b.Status && a.Outcome == b.Outcome && a.Error == b.Error && a.AgentID == b.AgentID &&
 		a.Summary == b.Summary && (a.FinishedAt == nil) == (b.FinishedAt == nil) && (a.StartedAt == nil) == (b.StartedAt == nil) &&
-		a.CanRetry == b.CanRetry && slices.Equal(a.MessageIDs, b.MessageIDs)
+		a.CanRetry == b.CanRetry && slices.Equal(a.MessageIDs, b.MessageIDs) && reflect.DeepEqual(a.Work, b.Work)
 }
 
 func sameBotStreamState(a, b botStreamState) bool {
@@ -1217,7 +1408,7 @@ func (s *botPageStreamer) sendActivity() error {
 	if act.Text == "" && len(act.Steps) == 0 {
 		return s.clearActivity()
 	}
-	if s.activity != nil && s.activity.TurnID == act.TurnID && s.activity.Text == act.Text && s.activity.Doing == act.Doing && slices.Equal(s.activity.Steps, act.Steps) {
+	if s.activity != nil && s.activity.TurnID == act.TurnID && s.activity.Text == act.Text && s.activity.Doing == act.Doing && s.activity.Earlier == act.Earlier && slices.Equal(s.activity.Steps, act.Steps) {
 		return nil
 	}
 	s.activity = &act

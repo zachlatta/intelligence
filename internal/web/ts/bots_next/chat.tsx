@@ -9,12 +9,13 @@ import { Composer } from "./composer";
 import { copyWithDetails } from "./details";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
-import { Elapsed, FoldRow, Row } from "./message";
+import { FoldRow, Row } from "./message";
 import { formatOfflineUpdated } from "./offline_cache";
 import { OutlinerPlaces } from "./outliner_card";
 import { useRows } from "./rows";
 import { Scroller } from "./scroll";
 import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
+import { Elapsed } from "./work";
 import { livingPagesQuery, useQuery } from "./workspace_data";
 
 const NO_THREAD = emptyThread();

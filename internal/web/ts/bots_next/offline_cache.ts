@@ -2,10 +2,10 @@
 // Stored in localStorage under cache:*; cleared on sign-out and whenever another account signs in.
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
-import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamPostRequest, BotStreamRef, BotStreamState } from "../api/types.gen";
+import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamPostRequest, BotStreamRef, BotStreamState, BotStreamTurn } from "../api/types.gen";
 import { SHELL_CACHE } from "../lib/offline_clear";
 import { completeBoot } from "./boot";
-import { emptyThread, type ThreadState } from "./chatstate";
+import { emptyThread, pastTurns, type ThreadState } from "./chatstate";
 import type { KeyValue } from "./memory";
 
 const META_KEY = "cache:meta";
@@ -99,13 +99,14 @@ function withoutBackground({ background: _, ...bot }: BotStreamState): BotStream
   return bot;
 }
 
-/** sanitizeThread keeps recent messages only and drops all live turns/streaming state. */
+/** sanitizeThread keeps recent messages, and what their turns did, and drops all live turns/streaming state. */
 export function sanitizeThread(t: ThreadState): ThreadState {
   const messages = t.messages.slice(-MAX_CACHED_MESSAGES);
+  const answered = new Set(messages.flatMap((m) => (m.role === "bot" ? [m.turnId] : [])));
   return {
     ready: true,
     messages,
-    turns: [],
+    turns: pastTurns(t.turns).filter((x) => answered.has(x.id)),
     starts: [],
     bot: t.bot ? { ...withoutBackground(t.bot), activeTurnId: "", activeTurnStatus: "", queuedTurns: 0, workingThreads: [], goals: [] } : null,
     live: {},
@@ -160,6 +161,12 @@ function completeMessage(raw: unknown): BotStreamMessage | null {
     fromOwner: typeof m.fromOwner === "boolean" ? m.fromOwner : m.role === "user", cards, post, copyOf, rev: whole && typeof m.rev === "string" ? m.rev : undefined };
 }
 
+/** isTurn: v can be shown as a turn that is done, for the line that says what it did. */
+const isTurn = (v: unknown): v is BotStreamTurn => {
+  const r = record(v);
+  return r !== null && texts(r, "id", "status", "host", "agentId", "agentUrl", "createdAt") && record(r.work) !== null;
+};
+
 /**
  * completeThread is a saved chat made whole. The version that saved it may be older than this script,
  * so nothing in it is trusted to be there. Of its messages it has those after the last one that cannot
@@ -177,7 +184,7 @@ function completeThread(raw: unknown): ThreadState | null {
   }
   const saved = record(t.bot);
   const bot = saved && { ...(saved as unknown as BotStreamState), posts: (Array.isArray(saved.posts) ? saved.posts : []).flatMap((p) => completePost(p) ?? []) };
-  return { ...sanitizeThread({ ...emptyThread(), messages, bot }), ready: false, updating: true };
+  return { ...sanitizeThread({ ...emptyThread(), messages, bot, turns: Array.isArray(t.turns) ? t.turns.filter(isTurn) : [] }), ready: false, updating: true };
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });

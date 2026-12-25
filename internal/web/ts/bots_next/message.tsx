@@ -2,8 +2,7 @@
 // under one key, as are a live reply and the reply it becomes, so each changes in place.
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamTurn } from "../api/types.gen";
-import { elapsed } from "../bots/logic";
+import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamTurn, BotStreamWork } from "../api/types.gen";
 import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
@@ -14,6 +13,7 @@ import { PostRequest } from "./needsyou";
 import { isOutlinerCard, OutlinerCard } from "./outliner_card";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
+import { Work } from "./work";
 
 /** Html shows HTML the server rendered, changing only the blocks that changed. */
 export function Html({ html, className }: { html: string; className?: string }): ReactNode {
@@ -121,43 +121,6 @@ export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStr
   return <div ref={ref} inert={saved} data-saved-card={saved || undefined} className={cx(saved && "opacity-60")} />;
 }, (a, b) => a.card === b.card && a.saved === b.saved);
 
-/** Elapsed is how long ago since was, as it goes on. */
-export function Elapsed({ since }: { since: string }): ReactNode {
-  const [now, setNow] = useState(Date.now);
-  const ms = Math.max(0, now - Date.parse(since));
-  const soon = ms < 60_000;
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), soon ? 1000 : 10_000);
-    return () => clearInterval(tick);
-  }, [soon]);
-  return <span className="shrink-0 tabular-nums" aria-live="off" data-elapsed>· {elapsed(ms)}</span>;
-}
-
-/** Doing is one line: what the turn is doing now and for how long, or how long it worked. A tap shows the lines before it. */
-function Doing({ text, steps, turn, open, onToggle }: { text: string; steps: BotStreamStep[]; turn: BotStreamTurn | null; open: boolean; onToggle: (open: boolean) => void }): ReactNode {
-  const engine = useEngine();
-  const line = (
-    <>
-      <span className={cx("inline-flex", turn !== null && "breathe")}><Icon name="tool" size={14} /></span>
-      <span className="truncate" data-doing-now>{text}</span>
-      {turn?.startedAt && <Elapsed since={turn.startedAt} />}
-    </>
-  );
-  const row = "tap -ml-2 inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1";
-  if (!steps.length) return <div className="mb-2 text-[13px] text-muted" data-doing><div className={row}>{line}</div></div>;
-  return (
-    <details className="group/steps mb-2 text-[13px] text-muted" open={open} onToggle={(e) => onToggle(e.currentTarget.open)} data-doing>
-      <summary className={cx(row, "hover:bg-raised")} onClick={() => engine.haptics.play("tick")}>
-        {line}
-        <span className="inline-flex transition-transform group-open/steps:rotate-180"><Icon name="chevron" size={14} /></span>
-      </summary>
-      <ul className="ml-1 mt-1 grid gap-1 border-0 border-l border-solid border-line pl-3">
-        {steps.map((s) => <li key={s.seq} className={cx("text-[12.5px] wrap-anywhere", s.said && "text-fg-2")}>{s.text}</li>)}
-      </ul>
-    </details>
-  );
-}
-
 function Meta({ m, agentUrl, next }: { m: BotStreamMessage; agentUrl: string; next?: boolean }): ReactNode {
   const who = m.role === "bot" && m.originClass === "routine" ? "Routine" : "";
   return (
@@ -232,16 +195,13 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
 }
 
 /** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */
-function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
-  const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
-  const { message, turn, steps, startedAt, to, chat, post } = props;
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; earlier: boolean; did?: BotStreamTurn; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
+  const { message, turn, steps, did, to, chat, post } = props;
   const html = to ? "" : props.html;
-  const now = turn ? doingNow(turn, props.doing) : "";
-  const worked = message && startedAt ? Date.parse(message.createdAt) - Date.parse(startedAt) : 0;
-  const text = turn ? (to ? `Answering ${to}: ${now}` : now) : worked >= 1000 ? `Worked for ${elapsed(worked)}` : "What it did";
+  const worked = message && did?.startedAt ? Date.parse(message.createdAt) - Date.parse(did.startedAt) : 0;
   return (
     <>
-      {(turn || steps.length > 0) && <Doing text={text} steps={steps} turn={turn} open={open} onToggle={setOpen} />}
+      {(turn || steps.length > 0 || did?.work) && <Work chat={chat} live={turn !== null} turn={turn ?? did} steps={steps} earlier={props.earlier} now={turn ? doingNow(turn, props.doing) : ""} to={to} ms={worked} />}
       {post && <PostReason post={post} chat={chat} />}
       {html && <ReplyText html={html} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
@@ -393,8 +353,8 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
     start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
     body = item.kind === "message"
-      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} saved={saved} send={send} find={find} foundAt={foundAt} />
-      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" saved={saved} send={send} />;
+      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} earlier={false} did={item.did} agentUrl={item.agentUrl} saved={saved} send={send} find={find} foundAt={foundAt} />
+      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} earlier={item.activity?.earlier === true} to={item.to} agentUrl="" saved={saved} send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
     <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-post={item.kind === "message" ? item.post?.reason : undefined} data-post-status={item.kind === "message" ? item.post?.status : undefined} data-highlighted={highlighted || undefined}
@@ -405,9 +365,13 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
 }, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.find === b.find && a.foundAt === b.foundAt && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
-  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.post === b.post && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.post === b.post && a.did?.id === b.did?.id && a.did?.status === b.did?.status && sameWork(a.did?.work, b.did?.work) && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
   if (a.kind === "out" && b.kind === "out") return a.out === b.out;
   if (a.kind === "start" && b.kind === "start") return a.start === b.start;
   if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl && a.turn.status === b.turn.status && a.turn.startedAt === b.turn.startedAt && a.to === b.to;
   return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.canRetry === b.turn.canRetry && a.turn.agentUrl === b.turn.agentUrl;
+}
+
+function sameWork(a: BotStreamWork | null | undefined, b: BotStreamWork | null | undefined): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }

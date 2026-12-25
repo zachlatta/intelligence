@@ -7305,10 +7305,23 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   closed under one line, Details (Details of a reply, above). A reply from a backup
   model has one more ("Answered by the backup model X: Y could not run."). While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, only its changed blocks
-  redrawn, under one line of what it is doing and for how long: its agent's last words on the way,
-  else the step in plain words ("Checking the database · 12s"), never a command, a prompt or an id
-  (`internal/web/bots_plain.go`). A tap shows the lines before it; the live transcript, linked under
-  it, has everything. The posted reply takes over its row. A message sent meanwhile waits below the
+  redrawn. Above it is what the turn does (`ts/bots_next/work.tsx`): a line that says it works and for
+  how long, and under that its steps, which come one by one without a tap: its agent's words on the way,
+  its thoughts, and each call by a plain name ("Checking the database"), never as a command, a prompt or
+  an id (`internal/web/bots_plain.go`). The same call again is one line with a count (×3). The last 5
+  steps show, and **Earlier steps** has the ones before them. A light goes over the step that runs, and
+  stays off for a reader who asks for less motion. A tap on the line folds the steps, and it then says what
+  the turn does now. A thought is one quiet line with its first words; it is never in the reply, the
+  header or a notice. **A tap opens a step in place**: a command with its output, a file with the change
+  made to it, a search with what it found, or the whole thought. Nothing of that is loaded before the tap;
+  the page then reads that step's rows of `transcript_entries` through `/api/sql`
+  (`ts/bots_next/work_data.ts`). It shows 30 lines of each text at first (at most 4,000 characters), **Show
+  more** reads up to 60,000 characters, and past that a link opens the full transcript. One that does not load has
+  **Try again**. Once the turn is done its steps fold to one line of what it did, such as "Changed 2 files
+  and ran 3 commands · 14s" ("Thought for 9s" when it only thought); a tap loads all its steps, up to the
+  last 500. They stay open when the reader opened one of them, or is scrolled to the middle of them. The line is
+  there for the thread's 10 newest turns when a chat loads, and in the copy of the chat saved on the
+  device. The live transcript, linked under a live reply, has everything. The posted reply takes over its row. A message sent meanwhile waits below the
   live reply, marked "Next, after this reply", and the mark goes when its turn starts.
   What bots and agents write to the bot, and its replies to them, fold into one line with who, about
   what and how many messages; a tap opens it in place. A reply that speaks to the owner or asks them
@@ -7507,7 +7520,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
   status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every
   thread of the bot with a turn at work), `turns` (the thread's newest 10, each with its `messageIds` and, when it failed without a reply, a plain `failure` and
-  whether the retry route takes it, `canRetry`),
+  whether the retry route takes it, `canRetry`; one that replied or ended has `work`, how many files it changed, commands it ran and so on),
   `starts` (its turns that could not start and have not since: why,
   whether each is being retried and when, and whether the retry route takes it), `history` (`firstId` and `lastId`, the thread's very first and newest messages, `unreadId`, its
   first unread one or 0, and `latestId`, the bot's newest message), `message` (each message, oldest first,
@@ -7516,14 +7529,16 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
   collection), `activity` (the running turn's live reply: its agent's newest `assistant_message`
   since the turn began, `text` and rendered `html`; `doing`, what it does now; and `steps`, its last
-  12 lines, each `text` with its `seq` and `status`, `said` when the agent wrote it; all in plain
-  words, with no command, prompt or tool output; an empty one once the turn
+  12 lines (`earlier`: there are more), each `text` with its `seq` and `status`, `said` when the agent wrote it, `thinking` when it is
+  how a thought begins, and `n` and `end` when it stands for that many calls, up to that `seq`; all in plain
+  words, with no command, prompt, tool output or whole thought; an empty one once the turn
   ends), then `ready`, then the same as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
   transcript, subscribed before each read, and resumes from `Last-Event-ID`.
   `?before_event_id=<message id>` answers with `history`, the 50 messages before that one (with
   `?after_event_id=`, all after it, at most 1,000) and `ready`, and ends. `?around_event_id=<message id>`
   answers the same way with that message and up to 25 on each side of it, and
-  `?newer_than=<message id>` with the 50 messages after that one.
+  `?newer_than=<message id>` with the 50 messages after that one. `?work=<turn id>` answers with `work`,
+  the lines of all that turn of the thread did (`steps`, as in `activity`, at most the last 500), and `ready`, and ends.
 
 **Channels** (`internal/bot/comms.go`, `comms_engine.go`; `internal/web/bots_comms.go`;
 `ts/bots_next/channels.tsx`; migration `20261224T0146_bot_comms.sql`). The account's bots and owner

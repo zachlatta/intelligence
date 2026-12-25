@@ -412,7 +412,14 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		}
 		item := demoText(cmp.Or(v("kind"), "assistant_message"), v("text"))
 		if strings.HasSuffix(action, "tool") {
-			item = demoTool("Bash", v("status"), map[string]any{"type": "shell", "command": v("text")})
+			detail := map[string]any{"type": "shell", "command": v("text")}
+			if raw := v("detail"); raw != "" { // any other call, or what a command answered
+				detail = map[string]any{}
+				if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+					return "", err
+				}
+			}
+			item = demoTool(cmp.Or(v("name"), "Bash"), v("status"), detail)
 		}
 		var err error
 		if strings.HasPrefix(action, "re") {
@@ -502,7 +509,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "newest_first", "ahead", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived", "work", "work_scroll"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

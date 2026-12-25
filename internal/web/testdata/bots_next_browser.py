@@ -373,8 +373,10 @@ def streaming(browser):
     # what it does is said in plain words, never as the command
     control("tool", turn=turn, text="git status", status="running")
     steps = live.locator("details[data-doing]")
-    expect(steps.locator("summary")).to_contain_text("Checking the code")
+    expect(steps.locator("[data-step]")).to_have_text(["Checking the code"])
     steps.locator("summary").click()
+    expect(steps.locator("summary")).to_contain_text("Checking the code")
+    steps.locator("summary").click()  # opened by hand, it stays open
     expect(live.get_by_role("link", name="Open the live transcript")).to_be_visible()
     control("retool", turn=turn, text="git status", status="completed")
     control("write", turn=turn, text="The notes are **drafted**.")
@@ -1800,15 +1802,18 @@ def following(browser):
         for text in ["cat MEMORY.md", "intelligence sql 'SELECT 1'"]:
             control("tool", turn=turn, text=text, status="completed")
         doing = live.locator("[data-doing]")
-        now = doing.locator("summary")
-        expect(now).to_contain_text("Checking the database")
+        now, lines = doing.locator("summary"), doing.locator("[data-step]")
+        expect(lines).to_have_text(["Reading its notes", "Checking the database"])
+        expect(now).to_contain_text("Working")
         expect(now.locator("[data-elapsed]")).to_have_text(re.compile(r"\d+s"))
         control("write", turn=turn, text="Counting the example seeds first.")
         control("tool", turn=turn, text="intelligence sql 'SELECT 2'", status="running")
+        expect(lines).to_have_count(4)
+        now.click()  # folded, its line says what it does now
         expect(now).to_contain_text("Counting the example seeds first.")
         check(now.bounding_box()["height"] <= 48, "what it does is more than a line")
         now.click()
-        expect(doing.locator("li").first).to_have_text("Reading its notes")
+        expect(lines.first).to_have_text("Reading its notes")
         seen = app.chat.inner_text()
         check(not re.search(r"SELECT|MEMORY|Secret prompt|--- Turn", seen), f"a command or the prompt shows: {seen[-500:]}")
         expect(live.locator("[data-live-transcript]")).to_have_attribute("href", re.compile("bot-agent-"))
@@ -5279,6 +5284,261 @@ def archived(browser):
         check(not app.errors, f"page errors: {app.errors}")
         app.ctx.close()
         other.done()
+
+
+THOUGHT = "First I should look at the example dates.\n\nThe middle of this thought stays between us.\n\n" + "\n".join(f"Weighing option {n}." for n in range(1, 20))
+SHELL = {"type": "shell", "command": "go test ./example/... -run TestDates", "output": "ok  example/dates  0.31s\nok  example/notes  0.12s", "exitCode": 0}
+EDIT = {"type": "edit", "filePath": "docs/launch.md", "unifiedDiff": "@@ -1,2 +1,2 @@\n # Example launch\n-Date: to be decided\n+Date: 12 May"}
+# whether the light moves over a step: its animation's name, and how far it is at two moments
+SWEEP = """async (e) => { const at = () => getComputedStyle(e, '::after').transform, name = getComputedStyle(e, '::after').animationName, a = at();
+    await new Promise(r => setTimeout(r, 250)); return [name, a !== at()]; }"""
+
+
+def tool(turn, detail, name="Bash", status="completed", action="tool"):
+    control(action, turn=turn, name=name, status=status, detail=json.dumps(detail))
+
+
+class Asked:
+    """What the page asks the server for of a turn's work: the details of its steps, and the list of them."""
+
+    def __init__(self, page):
+        self.details = self.lists = 0
+        page.on("request", self.see)
+
+    def see(self, r):
+        self.details += r.url.endswith("/api/sql") and "transcript_entries" in (r.post_data or "")
+        self.lists += "work=" in r.url
+
+
+def work(browser):
+    """What a bot does builds up in the chat, each step and thought opens in place, and it folds to a line that says what was done."""
+    chief = main_thread("chief")
+    for scheme, screen in [("dark", TALL), ("light", {})]:
+        n = "phone" if screen else "desktop"
+        app = App(browser, f"{ROOT}/chief", color_scheme=scheme, **screen)
+        asked = Asked(app.page)
+        tap = (lambda e: e.tap()) if screen else (lambda e: e.click())
+        expect(app.row("Two things")).to_have_count(1)
+
+        def contrast(what):
+            low = [t for t in app.measure()["text"] if t[0] < 4.5]
+            check(not low, f"{n}, {what}: too little contrast: {low[:8]}")
+        app.box.fill(f"Set the {n} date")
+        app.chat.get_by_role("button", name="Send").click()
+        expect(app.row(f"Set the {n} date")).to_have_attribute("data-kind", "message")
+        turn = control("start", thread=chief)
+        bot = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        steps, summary = bot.locator("[data-step]"), bot.locator("[data-doing] > summary")
+
+        # each step comes by itself, and the light is on the one that runs
+        control("write", turn=turn, kind="reasoning", text=THOUGHT)
+        expect(steps).to_have_count(1)
+        expect(steps.last).to_contain_text("First I should look at the example dates.")
+        expect(steps.last.locator(".sweep")).to_have_count(1)
+        tool(turn, {**SHELL, "output": ""}, status="running")
+        expect(steps).to_have_count(2)
+        expect(steps.last).to_have_text("Running tests")
+        expect(bot.locator(".sweep")).to_have_count(1)
+        got = steps.last.locator(".sweep").evaluate(SWEEP)
+        check(got == ["bots-next-sweep", True], f"{n}: the light does not move over the step that runs: {got}")
+        app.page.emulate_media(reduced_motion="reduce")
+        got = steps.last.locator(".sweep").evaluate(SWEEP)
+        check(got == ["none", False], f"{n}: the light moves for a reader who wants less motion: {got}")
+        app.page.emulate_media(reduced_motion="no-preference")
+        shoot(app, f"work-live-{n}-{scheme}")
+        tool(turn, SHELL, action="retool")
+        expect(steps.last.locator(".sweep")).to_have_count(0)
+        tool(turn, EDIT, name="Edit")
+        tool(turn, {**EDIT, "filePath": "docs/plan.md"}, name="Edit")
+        expect(steps).to_have_count(3)
+        expect(steps.last).to_have_text("Changing a file×2")
+        seen = bot.inner_text()
+        check(not re.search("go test|docs/|to be decided|stays between us", seen), f"{n}: more than a step's name shows before a tap: {seen}")
+        check(asked.details == asked.lists == 0, f"{n}: {asked.details} details and {asked.lists} lists were loaded before a tap")
+        for i in range(3):
+            check(not screen or steps.nth(i).get_by_role("button").bounding_box()["height"] >= 43.5, "a step is too small for a finger")
+
+        # a step opens in place: it says it loads, then what was run and what that said; one that does not come can be asked for again
+        held = []
+        app.page.route("**/api/sql", lambda route: held.append(route) if "transcript_entries" in (route.request.post_data or "") else route.fallback())
+        tap(steps.nth(1).get_by_role("button"))
+        expect(steps.nth(1).locator("[data-detail=loading]")).to_be_visible()
+        eventually(lambda: app.page.evaluate("1") and held, "the tap asked for the step's detail")
+        held.pop().abort("connectionreset")
+        expect(steps.nth(1).locator("[data-detail=failed]")).to_contain_text("did not load")
+        check(asked.details == 1, f"{n}: one tap asked {asked.details} times")
+        app.page.unroute("**/api/sql")
+        tap(steps.nth(1).get_by_role("button", name="Try again"))
+        detail = steps.nth(1).locator("[data-detail=shown]")
+        expect(detail).to_contain_text("go test ./example/... -run TestDates")
+        expect(detail).to_contain_text("ok  example/dates  0.31s")
+        tap(steps.nth(2).get_by_role("button"))
+        diff = steps.nth(2).locator("[data-detail=shown]")
+        expect(diff).to_contain_text("docs/launch.md")
+        expect(diff).to_contain_text("docs/plan.md")
+        expect(diff.locator("[data-diff=add]").first).to_have_text("+Date: 12 May")
+        expect(diff.locator("[data-diff=del]").first).to_have_text("-Date: to be decided")
+        shoot(app, f"work-open-{n}-{scheme}")
+        contrast("open steps")
+        tap(steps.nth(2).get_by_role("button"))
+        expect(diff).to_have_count(0)
+        tap(steps.nth(1).get_by_role("button").first)
+
+        # a thought is one quiet line, and opens to all of it
+        thought = steps.nth(0)
+        line = thought.get_by_role("button").first
+        check(line.bounding_box()["height"] <= 48, f"{n}: a thought is more than a line")
+        was = asked.details
+        tap(line)
+        expect(thought.locator("[data-detail=shown]")).to_contain_text("The middle of this thought stays between us.")
+        check(asked.details == was + 1, f"{n}: the thought was loaded {asked.details - was} times")
+        reads = "e => { const s = getComputedStyle(e); return [s.color, parseFloat(s.fontSize)]; }"
+        words = thought.locator("[data-detail=shown] pre").first.evaluate(reads)
+        shoot(app, f"work-thought-{n}-{scheme}")
+        contrast("an open thought")
+        tap(line)
+
+        # a huge output is cut, with more on a tap, and the transcript for the rest
+        tool(turn, {"type": "shell", "command": "make example", "output": "\n".join(f"line {i} of the example build" for i in range(1, 9001))})
+        expect(steps).to_have_count(4)
+        tap(steps.nth(3).get_by_role("button").first)
+        huge = steps.nth(3).locator("[data-detail=shown]")
+        expect(huge).to_contain_text("line 20 of the example build")
+        check("line 60 of" not in huge.inner_text(), f"{n}: a huge output is shown whole")
+        tap(huge.get_by_role("button", name="Show more"))
+        expect(huge).to_contain_text("line 400 of the example build")
+        check("line 9000 of" not in huge.inner_text(), f"{n}: a huge output is shown whole")
+        expect(huge.get_by_role("link", name="full transcript")).to_have_attribute("href", re.compile("bot-agent-"))
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        tap(steps.nth(3).get_by_role("button").first)
+        tap(summary)  # folded by hand, it says what goes on; and opens again
+        expect(steps).to_have_count(0)
+        expect(summary).to_contain_text("Building the code")
+        tap(summary)
+        expect(steps).to_have_count(4)
+        app.page.reload()  # a page that comes later has the same, and nothing by hand
+        app.page.evaluate("window.samePage = true")
+        expect(steps).to_have_count(4)
+
+        # once it is done, one line says what was done; the thought is in neither the reply nor what is told of it
+        control("sql", q=f"UPDATE bot_turns SET started_at = now() - interval '14 seconds' WHERE id = '{turn}'")
+        control("write", turn=turn, text=f"The {n} date is set.")
+        expect(bot.locator(":scope > .prose")).to_have_text(f"The {n} date is set.")
+        expect(bot.locator(".sweep")).to_have_count(1)
+        loud = bot.locator(":scope > .prose").evaluate(reads)
+        check(words[0] != loud[0] and words[1] < loud[1], f"{n}: a thought {words} is as loud as the reply {loud}")
+        control("reply", turn=turn, text=f"The {n} date is set.")
+        control("finish", turn=turn, status="succeeded")
+        expect(bot).to_have_attribute("data-kind", "message")
+        expect(summary).to_have_text(re.compile(r"^Changed 2 files and ran 2 commands · 1[4-9]s$"))
+        expect(steps).to_have_count(0)
+        expect(bot.locator(".sweep")).to_have_count(0)
+        expect(bot.locator(":scope > .prose")).to_have_text(f"The {n} date is set.")
+        shoot(app, f"work-done-{n}-{scheme}")
+        told = json.dumps(sql(f"SELECT m.body, t.summary FROM bot_messages m JOIN bot_turns t ON t.id = m.turn_id WHERE t.id = '{turn}'"))
+        check("thought" not in told and "First I should" not in told, f"{n}: the thought was told: {told}")
+        expect(app.roster("chief").locator("[data-preview]")).not_to_contain_text("First I should")
+        app.page.reload()
+        app.page.evaluate("window.samePage = true")
+        expect(summary).to_have_text(re.compile(r"^Changed 2 files and ran 2 commands · 1[4-9]s$"))
+        was = (asked.details, asked.lists)
+        check(app.page.locator("[data-step]").count() == 0, f"{n}: a finished turn is open")
+        app.page.wait_for_timeout(300)
+        check((asked.details, asked.lists) == was, f"{n}: a finished turn was loaded before a tap")
+        tap(summary)
+        expect(steps).to_have_count(4)
+        tap(steps.nth(0).get_by_role("button").first)
+        expect(steps.nth(0).locator("[data-detail=shown]")).to_contain_text("Weighing option 19.")
+        check((asked.details, asked.lists) == (was[0] + 1, was[1] + 1), f"{n}: opened with {asked.details - was[0]} details and {asked.lists - was[1]} lists")
+        app.done()
+
+
+def work_scroll(browser):
+    """Neither steps that come, nor one that opens, nor the work that folds at its end, moves what a reader who scrolled up reads."""
+    chief = main_thread("chief")
+    for screen in [TALL, {}]:
+        n = "phone" if screen else "desktop"
+        app = App(browser, f"{ROOT}/chief", **screen)
+        tap = (lambda e: e.tap()) if screen else (lambda e: e.click())
+        expect(app.row("Two things")).to_have_count(1)
+        app.box.fill(f"Work on the {n} notes")
+        app.chat.get_by_role("button", name="Send").click()
+        expect(app.row(f"Work on the {n} notes")).to_have_attribute("data-kind", "message")
+        turn = control("start", thread=chief)
+        bot = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        steps = bot.locator("[data-step]")
+        for i in range(3):
+            tool(turn, SHELL)
+            control("write", turn=turn, kind="reasoning", text=f"Thought {i} on the example. " + "It goes on. " * 200)
+        expect(steps).to_have_count(5)  # the last few; the ones before them are a tap away
+        gap = "b => b.scrollHeight - b.clientHeight - b.scrollTop"
+        check(app.scroller(gap) <= 2, f"{n}: a reader at the end does not follow the steps")
+        tap(bot.get_by_role("button", name="Earlier steps"))
+        expect(steps).to_have_count(6)
+
+        # scrolled up a little, with the steps in view
+        app.scroller("b => { b.scrollTop -= 60 }")
+        app.page.wait_for_timeout(200)
+        top = "e => e.getBoundingClientRect().top"
+        mine = app.row(f"Work on the {n} notes")
+        at, place = mine.evaluate(top), app.scroller("b => b.scrollTop")
+        for i in range(4):
+            tool(turn, EDIT, name="Edit")
+            control("write", turn=turn, kind="reasoning", text=f"Later thought {i}.")
+            expect(bot).to_contain_text(f"Later thought {i}.")
+            check(mine.evaluate(top) == at and app.scroller("b => b.scrollTop") == place, f"{n}: a step that came moved the reader")
+
+        # a step that opens stays where it was tapped, while it loads and once it is there
+        row = steps.nth(3).get_by_role("button").first
+        app.page.route("**/api/sql", lambda route: (time.sleep(.3), route.continue_()))
+        y = row.evaluate(top)
+        tap(row)
+        expect(steps.nth(3).locator("[data-detail]")).to_have_count(1)
+        moved = [row.evaluate(top) - y]
+        expect(steps.nth(3).locator("[data-detail=shown]")).to_contain_text("It goes on.")
+        moved.append(row.evaluate(top) - y)
+        tool(turn, SHELL)
+        expect(steps).to_have_count(15)
+        moved.append(row.evaluate(top) - y)
+        check(max(map(abs, moved)) < 1, f"{n}: the step that was opened moved by {moved}")
+        app.page.unroute("**/api/sql")
+
+        # reading further up, the turn ends and its work folds
+        old = app.row("Answer 36.")
+        old.evaluate("e => e.scrollIntoView({ block: 'start' })")
+        app.page.wait_for_timeout(200)
+        y = old.evaluate(top)
+        control("reply", turn=turn, text=f"The {n} notes are done.")
+        control("finish", turn=turn, status="succeeded")
+        expect(bot).to_have_attribute("data-kind", "message")
+        expect(bot.locator("[data-doing] > summary")).to_contain_text("Changed 1 file and ran 4 commands")
+        check(abs(old.evaluate(top) - y) < 1, f"{n}: the turn's end moved the reader")
+
+        # with nothing opened the work folds, unless the reader is in the middle of it
+        for where in ["above", "within"]:
+            app.box.fill(f"Then {where} on the {n}")
+            app.chat.get_by_role("button", name="Send").click()
+            expect(app.row(f"Then {where} on the {n}")).to_have_attribute("data-kind", "message")
+            turn = control("start", thread=chief)
+            bot = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+            for i in range(2):
+                tool(turn, SHELL)
+                tool(turn, EDIT, name="Edit")
+            steps = bot.locator("[data-step]")
+            expect(steps).to_have_count(4)
+            control("write", turn=turn, text="\n\n".join(f"Paragraph {i} of a long reply." for i in range(60)))
+            expect(bot).to_contain_text("Paragraph 59")
+            read = old if where == "above" else steps.nth(2)
+            read.evaluate("e => e.scrollIntoView({ block: 'start' })")
+            app.still()
+            y = read.evaluate(top)
+            control("reply", turn=turn, text="\n\n".join(f"Paragraph {i} of a long reply." for i in range(60)))
+            control("finish", turn=turn, status="succeeded")
+            expect(bot).to_have_attribute("data-kind", "message")
+            expect(bot.locator("[data-doing] > summary")).to_contain_text("Changed 1 file and ran 2 commands")
+            expect(steps).to_have_count(0 if where == "above" else 4)
+            check(abs(read.evaluate(top) - y) < 1, f"{n}: the turn's end moved the reader {where} it by {read.evaluate(top) - y}")
+        app.done()
 
 
 def run(parts):
