@@ -643,11 +643,11 @@ func TestWhichHostARoutineMayHave(t *testing.T) {
 	for host, says := range map[string]string{"bobs-box": "not an enrolled host", "nowhere": "not an enrolled host", "old-box": "archived", "burst-box": "temporary", "lap-box": "comes and goes", "plain-box": "update Intelligence there"} {
 		refused(host, says)
 	}
-	for set, says := range map[string]string{`repo = '/srv/app'`: "repository attached", `repo = '', runtime = 'container'`: "containers"} {
+	for set, says := range map[string]string{`repo = '/srv/app', runtime = 'paseo'`: "repository attached", `repo = '', runtime = 'container'`: "containers"} {
 		f.exec(`UPDATE bots SET ` + set)
 		refused(attic, says)
 	}
-	f.exec(`UPDATE bots SET runtime = 'paseo'`)
+	f.exec(`UPDATE bots SET repo = '', runtime = 'paseo'`)
 	if n := f.count(`SELECT count(*) FROM bot_routines WHERE host IS NOT NULL`); n != 0 {
 		t.Fatal("a refused host was kept")
 	}
@@ -1069,14 +1069,11 @@ func TestWithNoRoutineOnAnotherHostNothingChanges(t *testing.T) {
 		if len(now) > 1 {
 			some++
 		}
-		for _, id := range now { // the check under the lock agrees with the list, for the first of each bot
+		if len(now) > 0 { // the check under the lock agrees with the list, for its first
+			id := now[0]
 			var bot, lane string
-			var first bool
 			if err := f.d.Owner.QueryRow(f.ctx, `SELECT bot_id::text, lane_id::text FROM bot_turns WHERE id = $1`, id).Scan(&bot, &lane); err != nil {
 				t.Fatal(err)
-			}
-			if first = id == now[0]; !first {
-				continue
 			}
 			err := pgx.BeginFunc(f.ctx, f.d.Owner, func(tx pgx.Tx) error {
 				b, err := loadBotAny(f.ctx, tx, f.ann, bot)
