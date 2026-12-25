@@ -177,7 +177,7 @@ type needsYou struct {
 
 // needsYouQuery reads the list. It has no parameter, the limit neither: Postgres then plans it once for each
 // connection, where one with a parameter it plans anew at first, and maybe always. The view is large, and
-// planning it takes twice as long as running it.
+// planning it takes longer than running it.
 var needsYouQuery = `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, 2000), action, revision,
 		asked_at, older, advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot, more_waiting, link,
 		coalesce(post_id::text, ''), post_bot_name, post_title, left(post_body, 4000),
