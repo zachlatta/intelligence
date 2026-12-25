@@ -5832,7 +5832,9 @@ to 10 seconds in all for running runs and as long again for parked ones; if it i
 server logs it and checks again 5 seconds later. A wait (like each suggestion, in
 `workflow_model_suggestions.exclude`) keeps the routes the step excluded, so an excluded model never
 ends it. Runs already parked on a model-only ask, V1 or V2, resume the same way with their ask
-resolved (`ask_resolved`). If a host stays blocked on model quota for 30 minutes, Intelligence opens
+resolved (`ask_resolved`). An ask only the owner may answer (blocked by money, destructive, security or
+credential, or with a secret still asked for), or one that carries such an ask, keeps waiting for the
+answer whatever the quota. If a host stays blocked on model quota for 30 minutes, Intelligence opens
 at most one host-level alert (`model_quota_alerts`, deduplicated per account and host) and sends one
 phone notification listing the waiting runs and why each member of their groups could not be used at
 the last check (up to six), through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for

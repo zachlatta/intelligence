@@ -359,6 +359,13 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind == KindSignoff {
 				return nil
 			}
+			// An ask that is Zach's alone, or carries one, waits for him whatever the quota.
+			if by, err := ownerOnlyAsk(ctx, tx, r); err != nil || by != "" {
+				return err
+			}
+			if secrets, err := pendingSecretNames(ctx, tx, r.ID); err != nil || len(secrets) > 0 {
+				return err
+			}
 			var note string
 			if err := tx.QueryRow(ctx, `SELECT note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&note); err != nil {
 				return err
