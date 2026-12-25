@@ -4,11 +4,17 @@
 -- 1. Takes a login whose meter is stale as a last resort (reason 'Stale meter fallback', eligible,
 --    scored below every candidate with a fresh meter) while each window that limits the model was
 --    read in the last 2 hours, has not reset since, and had more than the reserve + 10 points left
---    then (never 15 or less). The login must be in use on the host and healthy: no open incident on
---    any of the account's hosts, and its broker login, if any, active and not cooling.
+--    then (never 15 or less). The login must be in use on the host and healthy: no open incident of
+--    it, or of an unknown login of its provider, on any of the account's hosts, and its broker
+--    login, if any, active and not cooling. Each of those windows is charged for the suggestions
+--    made since its own reading, at its own rate, and the fallback ends once one is down to the
+--    reserve. That is an estimate: work that asked no group for its model, and work already under
+--    way at the reading, is not charged, and a suggestion can cost more than its charge. For a
+--    fallback, last_observed is the oldest of those windows' readings.
 -- 2. Counts an enabled, active broker login on a connected host routed through the gateway however
 --    late that host's usage read is. A disconnected host, and any other login, keeps the 15 minutes.
--- 3. Charges a pool for the suggestions of the last 2 hours, not 1, that its reading cannot show.
+-- 3. Charges a pool (penalty) for the suggestions since its long window's reading for up to 2 hours,
+--    not 1: as long as a fallback may rest on that reading.
 CREATE OR REPLACE VIEW model_group_candidates WITH (security_invoker = true) AS
 WITH cur AS MATERIALIZED (
  SELECT u.*,
@@ -24,7 +30,7 @@ WITH cur AS MATERIALIZED (
                     AND (s.long_window=m.long_window OR
                          (m.provider='claude' AND m.long_window IN ('7d','fable/7d')
                           AND s.long_window IN ('7d','fable/7d')))
-                    -- As long as a fallback may use an old reading, so all it cannot show is charged.
+                    -- As long as a fallback may rest on an old reading.
                     AND s.created_at > now() - interval '2 hours'
                     -- A later reading shows much of the spend of earlier suggestions.
                     AND s.created_at > coalesce((SELECT min(u.last_observed) FROM cur u
@@ -41,7 +47,9 @@ WITH cur AS MATERIALIZED (
  FROM model_group_members m
 ), inputs AS (
  SELECT m.*, g.token, g.name AS group_name, g.revision, h.name AS host,
-        c.remaining_pct, c.last_observed, c.resets_at,
+        c.remaining_pct,
+        CASE WHEN fallback.used THEN windows.oldest ELSE c.last_observed END AS last_observed,
+        c.resets_at,
         expected.pct AS expected_remaining_pct,
         -- An eligible score is above -95 (over the reserve left, at most 100 expected) and at most
         -- 100, so 200 off puts every fallback below every candidate with a fresh meter.
@@ -71,7 +79,8 @@ WITH cur AS MATERIALIZED (
                                OR scoped.remaining_pct IS NULL OR (scoped.stale AND NOT fallback.used) OR scoped.resets_at IS NULL) THEN 'Fable or shared weekly meter unknown or stale'
           WHEN headroom.remaining_pct <= model_group_reserve_pct() THEN 'Quota reserve'
           WHEN windows.short_blocked OR (windows.short_stale AND NOT fallback.used) THEN 'Short-window quota unavailable'
-          WHEN headroom.remaining_pct - m.penalty <= model_group_reserve_pct() THEN 'Quota reserved for recent suggestions'
+          WHEN headroom.remaining_pct - m.penalty <= model_group_reserve_pct()
+            OR charged.least_left <= model_group_reserve_pct() THEN 'Quota reserved for recent suggestions'
           WHEN NOT standing.active THEN 'Needs login switch'
           WHEN fallback.used THEN 'Stale meter fallback'
           ELSE '' END AS reason
@@ -137,7 +146,8 @@ WITH cur AS MATERIALIZED (
  ) standing
  -- The windows that limit the member: its own, both of Fable's weeks, and the pool's shorter ones.
  CROSS JOIN LATERAL (
-   SELECT coalesce(bool_or(w.stale), false) AS stale,
+   SELECT array_agg(w.window_id) AS ids, min(w.last_observed) AS oldest,
+          coalesce(bool_or(w.stale), false) AS stale,
           coalesce(bool_and(w.fallback_ok), false) AS fallback_ok,
           coalesce(bool_or(w.short AND (w.remaining_pct IS NULL OR w.resets_at IS NULL
                                         OR w.remaining_pct<=model_group_reserve_pct())), false) AS short_blocked,
@@ -158,8 +168,21 @@ WITH cur AS MATERIALIZED (
                    WHERE b.account_id=m.account_id AND b.provider=m.provider AND b.login=m.login
                      AND (b.status<>'active' OR b.login_expires_at <= now() OR st.cooling_until > now()))
    AND NOT EXISTS (SELECT 1 FROM login_incidents li JOIN host_keys ik ON ik.host=li.host AND ik.account_id=m.account_id
-                   WHERE li.provider=m.provider AND li.login=m.login AND li.resolved_at IS NULL) AS used
+                   WHERE li.provider=m.provider AND li.login IN (m.login, '') AND li.resolved_at IS NULL) AS used
  ) fallback
+ -- What a fallback has left in its tightest window: each one's last reading less the suggestions
+ -- made since it that spend it, at penalty's rates. A window with no pool in its name is spent by
+ -- every model of the login; Claude's plain and Fable windows are charged for each other's.
+ CROSS JOIN LATERAL (SELECT CASE WHEN fallback.used THEN (
+   SELECT min(w.remaining_pct - coalesce(greatest(0.5, 36000.0 / nullif(w.window_seconds, 0)), 2) * (
+            SELECT count(*) FROM workflow_model_suggestions s
+            WHERE s.account_id=m.account_id AND s.provider=m.provider AND s.login=m.login
+              AND s.created_at > w.last_observed
+              AND (w.window_id NOT LIKE '%/%'
+                   OR regexp_replace(s.long_window,'[^/]+$','')=regexp_replace(w.window_id,'[^/]+$','')
+                   OR (m.provider='claude' AND w.window_id LIKE 'fable/%' AND s.long_window NOT LIKE '%/%'))))
+   FROM cur w WHERE w.provider=m.provider AND w.account=m.login AND w.window_id=ANY(windows.ids)
+ ) END AS least_left) charged
 )
 SELECT *, reason IN ('', 'Stale meter fallback') AS eligible, reason='Needs login switch' AS needs_switch
 FROM inputs;

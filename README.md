@@ -5693,12 +5693,18 @@ Direct edits and proposal approvals validate group tokens before saving a workfl
 **When a meter goes quiet** (no reading for 15 minutes, `usage_current.stale`), its login stays
 eligible for up to 2 hours as a last resort: `reason` is `Stale meter fallback` with `eligible`
 true, and its `score` is 200 lower, so every candidate with a fresh meter ranks first. The
-suggestion says it goes by an old reading. Every window that limits the model (its own, both of
+suggestion says it goes by an old reading, and `last_observed` (the time it and Plans give) is that of
+the oldest limiting window. Every window that limits the model (its own, both of
 Fable's weeks, the pool's shorter ones) must have been read in those 2 hours, not have reached its
 reset, and have had more left than the reserve plus 10 points, and never 15% or less. The login must be in use on
-the host (none is switched to on an old reading) and healthy: no open login incident on any of the
-account's hosts, its sign-in not ended, and its broker login, if any, `active` and not cooling at
-the gateway. Otherwise the reason stays `Meter unknown or stale`.
+the host (none is switched to on an old reading) and healthy: no open login incident of it, or of an
+unknown login of its provider, on any of the account's hosts, its sign-in not ended, and its broker login, if any, `active` and not cooling at
+the gateway. Otherwise the reason stays `Meter unknown or stale`. Each of those windows, the short
+ones too, is charged for every suggestion made since its own reading that spends it, for any host or
+model, at its own rate (2 points of a 5-hour window, half a point of a week). Once that brings one
+down to the reserve the login is refused (`Quota reserved for recent suggestions`). The charge is an
+estimate: it misses work that asked no group for its model (people's own sessions, a bot's preferred
+model) and work already under way at the reading, and a suggestion can cost more than its charge.
 
 A connected host routed through the gateway keeps the account's enabled, `active` broker logins
 however late its own usage read is: the gateway calls with them and meters them, for the host's own

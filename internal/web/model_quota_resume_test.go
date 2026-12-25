@@ -351,4 +351,17 @@ func TestStaleMeterFallbackSuggestionSaysSo(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"eligible":true`) || !strings.Contains(rec.Body.String(), says) {
 		t.Fatalf("suggestion outside a run: %d %s", rec.Code, rec.Body)
 	}
+	// With a fresh week and an old short window, the time given is the old one's.
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE usage_readings SET last_observed=now()`); err != nil {
+		t.Fatal(err)
+	}
+	var read string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+		VALUES('claude','one','5h',18000,10,now()+interval '1 hour',now()-interval '40 minutes',now()-interval '40 minutes') RETURNING to_jsonb(last_observed)#>>'{}'`).Scan(&read); err != nil {
+		t.Fatal(err)
+	}
+	rec = call(t, h, "POST", "/api/model-suggestions", `{"group":"`+token+`","host":"host-1"}`, sameOriginFetch)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "meter read "+read+" "+says) {
+		t.Fatalf("suggestion on a short window read at %s: %d %s", read, rec.Code, rec.Body)
+	}
 }

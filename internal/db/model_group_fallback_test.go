@@ -3,6 +3,7 @@ package db_test
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -214,6 +215,116 @@ func TestStaleMeterFallbackRanksBelowTheWorstFreshCandidate(t *testing.T) {
 		if r.Login == "stale@example.com" && r.Reason != "Quota reserved for recent suggestions" {
 			t.Fatalf("22 suggestions since the last reading: eligible=%t reason=%q", r.Eligible, r.Reason)
 		}
+	}
+}
+
+// A fallback charges each window that limits the model, at its own rate, for every suggestion made
+// since that window's own reading, whichever host or model it was for. It ends once any of them is
+// down to the reserve, and says when the oldest of those windows was read.
+func TestStaleMeterFallbackChargesEachWindow(t *testing.T) {
+	t.Parallel()
+	const reserved = "Quota reserved for recent suggestions"
+	type window struct {
+		id       string
+		used, at int // percent, minutes ago
+	}
+	for _, c := range []struct {
+		name, model string
+		windows     []window
+		spent       string // the long_window of the suggestions
+		n, at       int    // how many, minutes ago
+		want        string
+		read        int // minutes ago, as last_observed says
+	}{
+		{"short stale, week fresh: over the reserve", "", []window{{"7d", 20, 1}, {"5h", 83, 110}}, "7d", 5, 30, fallbackReason, 110},
+		{"short stale, week fresh: at the reserve", "", []window{{"7d", 20, 1}, {"5h", 83, 110}}, "7d", 6, 30, reserved, 110},
+		{"short stale, week fresh: far past it", "", []window{{"7d", 20, 1}, {"5h", 83, 110}}, "7d", 190, 30, reserved, 110},
+		{"both stale: the short window goes first", "", []window{{"7d", 20, 110}, {"5h", 83, 100}}, "7d", 6, 30, reserved, 110},
+		{"both stale: over the reserve", "", []window{{"7d", 20, 110}, {"5h", 83, 100}}, "7d", 5, 30, fallbackReason, 110},
+		{"both stale: the week goes first", "", []window{{"7d", 84, 110}, {"5h", 0, 20}}, "7d", 22, 30, reserved, 110},
+		{"week stale, short fresh: over the reserve", "", []window{{"7d", 84, 110}, {"5h", 0, 1}}, "7d", 21, 30, fallbackReason, 110},
+		{"week stale, short fresh: at the reserve", "", []window{{"7d", 84, 110}, {"5h", 0, 1}}, "7d", 22, 30, reserved, 110},
+		{"week stale, short fresh and spent since", "", []window{{"7d", 20, 110}, {"5h", 83, 10}}, "7d", 6, 5, reserved, 110},
+		{"made before the short window's reading", "", []window{{"7d", 20, 1}, {"5h", 83, 20}}, "7d", 40, 30, fallbackReason, 20},
+		{"another model of the login", "", []window{{"7d", 20, 1}, {"5h", 83, 110}}, "fable/7d", 6, 30, reserved, 110},
+		{"another pool of the login", "", []window{{"a/7d", 20, 1}, {"a/5h", 83, 110}}, "b/7d", 40, 30, fallbackReason, 110},
+		{"the model's own pool", "", []window{{"a/7d", 20, 1}, {"a/5h", 83, 110}}, "a/7d", 6, 30, reserved, 110},
+		{"fable: the shared week", "claude-fable-5-2", []window{{"fable/7d", 0, 1}, {"7d", 84, 110}}, "7d", 22, 30, reserved, 110},
+		{"all fresh: only the long window is charged", "", []window{{"7d", 20, 10}, {"5h", 83, 10}}, "7d", 40, 5, freshReason, 10},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			tx, exec := frozen(t)
+			model := c.model
+			if model == "" {
+				model = "claude-opus-5-5"
+			}
+			const login = "user@example.com"
+			exec(`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES ('claude',$1,now(),now())`, login)
+			exec(`INSERT INTO broker_provider_logins(account_id,provider,login,sealed,status,enabled,access_expires_at,enrolled_at,updated_at)
+				VALUES (1,'claude',$1,'\x00','active',true,now()+interval '1 hour',now(),now())`, login)
+			exec(`INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
+				SELECT 1,id,0,'claude',$1,'',$2,$3 FROM model_groups`, model, login, c.windows[0].id)
+			for _, w := range c.windows {
+				seconds := 604800
+				if strings.HasSuffix(w.id, "5h") {
+					seconds = 18000
+				}
+				exec(`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+					VALUES ('claude',$1,$2,$3,$4,now()+interval '1 hour',now()-make_interval(mins=>$5),now()-make_interval(mins=>$5))`, login, w.id, seconds, w.used, w.at)
+			}
+			exec(`INSERT INTO workflow_model_suggestions(account_id,group_id,token,revision,provider,login,long_window,snapshot,message,created_at,requested_by,host)
+				SELECT 1,id,token,1,'claude',$1,$2,'{}','',now()-make_interval(mins=>$3),'session','elsewhere' FROM model_groups, generate_series(1,$4::int)`, login, c.spent, c.at, c.n)
+			var reason string
+			var eligible bool
+			var read int
+			if err := tx.QueryRow(ctx, `SELECT reason, eligible, (extract(epoch FROM now()-last_observed)/60)::int FROM model_group_candidates WHERE host='ann-host'`).
+				Scan(&reason, &eligible, &read); err != nil {
+				t.Fatal(err)
+			}
+			if reason != c.want || eligible != (c.want != reserved) || read != c.read {
+				t.Fatalf("eligible=%t reason=%q read %d min ago, want reason %q read %d min ago", eligible, reason, read, c.want, c.read)
+			}
+		})
+	}
+}
+
+// An incident whose login is not known may be of any login of its provider: it ends the provider's
+// fallbacks on every host of the account, and no fresh candidate.
+func TestStaleMeterFallbackStopsForAnIncidentOfAnUnknownLogin(t *testing.T) {
+	t.Parallel()
+	tx, exec := frozen(t)
+	exec(`INSERT INTO host_keys(host,account_id,key_hash,created_at) VALUES ('ann-other',1,'k',now())`)
+	exec(`INSERT INTO hosts(name,last_seen) VALUES ('ann-other',now())`)
+	for i, l := range []struct{ login, age string }{{"quiet@example.com", "1 hour"}, {"fresh@example.com", "1 minute"}} {
+		exec(`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES ('claude',$1,now(),now())`, l.login)
+		exec(`INSERT INTO broker_provider_logins(account_id,provider,login,sealed,status,enabled,access_expires_at,enrolled_at,updated_at)
+			VALUES (1,'claude',$1,'\x00','active',true,now()+interval '1 hour',now(),now())`, l.login)
+		exec(`INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
+			SELECT 1,id,$1,'claude','claude-opus-5-5','',$2,'7d' FROM model_groups`, i, l.login)
+		exec(`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
+			VALUES ('claude',$1,'7d',604800,20,now()+interval '3 days',now()-$2::interval,now()-$2::interval)`, l.login, l.age)
+	}
+	reasons := func() map[string]string {
+		out := map[string]string{}
+		for _, r := range candidateRows(t, tx) {
+			if r.Host == "ann-host" {
+				out[r.Login] = r.Reason
+			}
+		}
+		return out
+	}
+	incident := func(host, provider string) {
+		exec(`INSERT INTO login_incidents(host,provider,login,reason,source,opened_at,last_seen_at) VALUES ($1,$2,'','login_expired','transcript',now(),now())`, host, provider)
+	}
+	incident("bob-host", "claude")
+	incident("ann-other", "codex")
+	if got := reasons(); got["quiet@example.com"] != fallbackReason {
+		t.Fatalf("another account's or provider's incident: %v", got)
+	}
+	incident("ann-other", "claude")
+	if got := reasons(); got["quiet@example.com"] != staleReason || got["fresh@example.com"] != freshReason {
+		t.Fatalf("an incident of an unknown login: %v", got)
 	}
 }
 
