@@ -3084,7 +3084,8 @@ def instant(browser):
             before()
         reads.clear()
         slow[0] = True
-        return app.page.evaluate("""() => new Promise(done => {
+        control("lag", ms=3000)
+        got, own = processor(app, lambda: app.page.evaluate("""() => new Promise(done => {
             const at = performance.now();
             let loading = false;
             document.querySelector('[data-hero] a').click();
@@ -3096,7 +3097,10 @@ def instant(browser):
                 else requestAnimationFrame(look);
             };
             look();
-        })""")
+        })"""))
+        got["at once"] = at_once(app, "a saved copy", got["ms"], own, got["loading"], 3000)
+        control("lag", ms=0)
+        return got
 
     def release():
         app.until(lambda: held, "the stream was asked for")
@@ -3107,7 +3111,7 @@ def instant(browser):
         expect(app.chat.locator("[data-updating]")).to_have_count(0)
 
     got = visit(lambda: control("say", thread=chief, text="Said while away"))
-    check(got["ms"] < 500 and not got["loading"], f"the saved copy: {got}")
+    check(got["at once"] and not got["loading"], f"the saved copy: {got}")
     print("saved copy shown in", got)
     expect(status()).to_have_text("Updating…")
     expect(app.row("Answer 40.")).to_be_visible()
@@ -3154,7 +3158,7 @@ def instant(browser):
         }
     }"""
     got = visit(lambda: app.page.evaluate(older))
-    check(got["ms"] < 500 and not got["loading"], f"the older copy: {got}")
+    check(got["at once"] and not got["loading"], f"the older copy: {got}")
     expect(status()).to_have_text("Updating…")
     expect(app.row("Answer 40.")).to_have_count(1)
     release()
@@ -3275,7 +3279,7 @@ def saved_cards(browser):
 # it can be past, and the browser's own times of what it painted. That moment is a timer set in the next frame: it runs after
 # any set in the frame itself, which is what the app takes its time in, however busy the machine is.
 LOOK = """() => {
-    const look = window.look = { tap: 0, from: '', shown: 0, shownBy: 0, live: 0, liveBy: 0, events: [], lcp: 0 };
+    const look = window.look = { tap: 0, from: '', loading: false, shown: 0, shownBy: 0, live: 0, liveBy: 0, events: [], lcp: 0 };
     const pane = () => document.querySelector('section[data-shown]')?.dataset.pane ?? '';
     let taps = 0;
     const went = e => { if (e.isTrusted) Object.assign(look, { tap: e.timeStamp, from: pane(), shown: 0, shownBy: 0, live: 0, liveBy: 0 }), taps++; };
@@ -3290,6 +3294,7 @@ LOOK = """() => {
     const frame = () => {
         const chat = document.querySelector('section[data-shown]'), at = performance.now();
         const there = chat && pane() !== look.from && (chat.querySelector('article[data-message-id]') || chat.textContent.includes('No messages in this thread yet'));
+        if (!look.shown && chat?.textContent.includes('Loading…')) look.loading = true;
         if (there && !look.shown) mark('shown', at);
         if (there && !look.live && !chat.querySelector('[data-updating]')) mark('live', at);
         requestAnimationFrame(frame);
@@ -4168,6 +4173,39 @@ def dropped(browser):
     app.ctx.close()
 
 
+# A chat that is on the device opens in less than this, in ms.
+AT_ONCE = 500
+
+
+def processor(app, does):
+    """What does() gives, and the ms of processor time that the page's main thread took for it: other programs on the computer add nothing to that."""
+    cdp = app.ctx.new_cdp_session(app.page)
+    cdp.send("Performance.enable", {"timeDomain": "threadTicks"})  # counts from here, or from the new process that a load begins
+    got = does()
+    took = {m["name"]: m["value"] for m in cdp.send("Performance.getMetrics")["metrics"]}["TaskDuration"] * 1000
+    cdp.detach()
+    return got, took
+
+
+def starved(app):
+    """How many times longer than its processor time a fixed piece of work takes in the page now: 1 on a computer that has nothing else to do."""
+    clock, own = processor(app, lambda: app.page.evaluate("() => { const at = performance.now(); let x = 0; for (let i = 0; i < 1.5e8; i++) x = (x + i) | 0; return performance.now() - at + 0 * x; }"))
+    return max(1, clock / own)
+
+
+def at_once(app, what, ms, own, loading, answers):
+    """Whether a chat on the device was shown at once: ms by the clock is under AT_ONCE. On a computer too busy for that it may be more
+    only if nothing but the computer was slow. So the page's own processor time (own) is under AT_ONCE; no answer to what it asked
+    could have come before (answers: the ms for which the test's server holds each); it never said Loading; and it took no longer
+    than the computer is slower now, or a page that merely waits would pass."""
+    if ms < AT_ONCE:
+        return True
+    times = starved(app)
+    ok = own < AT_ONCE and ms < answers and not loading and ms / times < AT_ONCE
+    print(f"BUSY COMPUTER {what}: {ms:.0f} ms by the clock, {own:.0f} ms of processor time, the computer {times:.1f} times slower, answers held {answers} ms, Loading shown: {loading}: {'at once' if ok else 'TOO SLOW'}")
+    return ok
+
+
 def ask(app, path):
     """Opens path anew, and answers what showed: ms from the navigation's start until a message was painted, and whether an offline notice ever was."""
     app.page.goto(base + path, wait_until="commit")
@@ -4176,17 +4214,19 @@ def ask(app, path):
     return app.page.evaluate("window.look")
 
 
-def soon(app, path):
-    """The fastest of up to three openings of path, in ms: a busy host can make any one of them late."""
+def soon(app, path, answers):
+    """The first of up to three openings of path that is at once, in ms: a busy host can make any one of them late. answers is for how many ms the test's server holds each answer."""
     took = []
-    while len(took) < 3 and (not took or min(took) >= 500):
+    while len(took) < 3:
         app.page.goto("about:blank")
         if took:  # what the opening before asked for has the browser's six connections until it is answered: the next would wait for those, not only for the server
             quiet = lambda: not control("held") and not app.page.wait_for_timeout(200) and not control("held")  # what waited for a connection in the browser comes as soon as one is free
             eventually(quiet, "all that the opening before asked for has ended", 60)
-        took.append(ask(app, path)["shownBy"])
-    check(min(took) < 500, f"{path} took {took} ms")
-    return min(took)
+        look, own = processor(app, lambda: ask(app, path))
+        took.append(look["shownBy"])
+        if at_once(app, path, took[-1], own, look["loading"], answers):
+            return took[-1]
+    check(False, f"{path} took {took} ms")
 
 
 def device(browser):
@@ -4212,7 +4252,7 @@ def device(browser):
     control("say", thread=chief, text="Said meanwhile")
     control("lag", ms=10000)
     began = time.monotonic()
-    print(f"shown after {soon(app, f'{ROOT}/chief'):.0f} ms with the server 10 s away")
+    print(f"shown after {soon(app, f'{ROOT}/chief', 10000):.0f} ms with the server 10 s away")
     app.box.fill("Written before the server answered")
     app.chat.get_by_role("button", name="Send").tap()
     app.box.fill("half a thought")
@@ -4253,7 +4293,7 @@ def device(browser):
     # offline, it says so at once, and what is written waits
     app.live()
     app.ctx.set_offline(True)
-    soon(app, f"{ROOT}/chief")
+    soon(app, f"{ROOT}/chief", float("inf"))  # there is no connection
     expect(app.chat.locator("[data-offline-banner]")).to_contain_text("Offline. Last updated", timeout=1000)
     check(app.box.input_value() == "half a thought", "the draft is kept offline")
     app.box.fill("Written offline")
@@ -4430,7 +4470,9 @@ def ahead(browser):
     check(int(unread()) == 4, f"{unread()} unread in Scout")
     # opened for the first time, it shows at once and with no wait for its stream
     app.page.add_init_script(f"({LOOK})()")
-    soon(app, f"{ROOT}/scout")
+    control("lag", ms=3000)
+    soon(app, f"{ROOT}/scout", 3000)
+    control("lag", ms=0)
     expect(app.row("And a third")).to_be_visible()
     eventually(lambda: int(unread()) == 0, "read once it is live")
     eventually(lambda: sql("SELECT opened, source FROM bot_chat_openings ORDER BY id DESC LIMIT 1") == [["load", "saved"]], "recorded as a load from a saved copy")

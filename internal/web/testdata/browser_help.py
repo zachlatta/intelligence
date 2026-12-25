@@ -12,6 +12,57 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+try:
+    from playwright.sync_api import Browser, BrowserContext, Page
+    from playwright.sync_api import Error as PlaywrightError
+except Exception:
+    Browser = None  # each test says so itself, and is skipped
+
+# When a network interface of the computer comes or goes, as with every container that starts or ends, Chromium drops all requests
+# under way with this error, and has no switch against it. It says nothing of the page that is tested.
+NETWORK_CHANGED = "net::ERR_NETWORK_CHANGED"
+network_changes = []  # when it was seen, and on what
+offline = set()  # the contexts that a test has in offline mode
+
+
+def network_changed(what):
+    network_changes.append(f"{time.strftime('%H:%M:%S')} {what}")
+
+
+def loads_again(load):
+    """A load that the test itself starts is done once more after exactly that error, and says so. Nothing else is tried again, and
+    not this either in offline mode: then a load that fails is what is tested."""
+    def loaded(page, *args, **kwargs):
+        try:
+            return load(page, *args, **kwargs)
+        except PlaywrightError as err:
+            if NETWORK_CHANGED not in str(err) or page.context in offline:
+                raise
+            network_changed(f"a load by the test, now done once more: {str(err).splitlines()[0]}")
+            print("NETWORK CHANGED", network_changes[-1])
+            return load(page, *args, **kwargs)
+    return loaded
+
+
+def notes_offline(set_offline):
+    def noted(ctx, off):
+        (offline.add if off else offline.discard)(ctx)
+        return set_offline(ctx, off)
+    return noted
+
+
+def listens(new_context):
+    def made(browser, **kwargs):
+        ctx = new_context(browser, **kwargs)
+        ctx.on("requestfailed", lambda r: network_changed(f"{r.method} {r.url}") if NETWORK_CHANGED in (r.failure or "") else None)
+        return ctx
+    return made
+
+
+if Browser:
+    Page.goto, Page.reload = loads_again(Page.goto), loads_again(Page.reload)
+    Browser.new_context, BrowserContext.set_offline = listens(Browser.new_context), notes_offline(BrowserContext.set_offline)
+
 # Ends once the page has drawn twice: what an event, a scroll or a size did to it is in it by then.
 DRAWN = """() => new Promise((done, fail) => {
     requestAnimationFrame(() => requestAnimationFrame(done));
@@ -86,6 +137,9 @@ def pictures(name, contexts):
     """Prints where each open page is and the path of a picture of it, which stays after the test: in BROWSER_FAILURES, else in
     .factory-scratch/browser-failures of the repository, which Git ignores. It never hides the failure it is called for."""
     print(f"FAILED {name} at {time.strftime('%H:%M:%S')}: {type(sys.exc_info()[1]).__name__}: {str(sys.exc_info()[1]).splitlines()[0]}")
+    if network_changes:
+        print(f"THE COMPUTER'S NETWORK CHANGED during this part, {len(network_changes)} requests were dropped by the browser for it. The failure may be only that:")
+        print("\n".join(network_changes[-10:]))
     given = os.environ.get("BROWSER_FAILURES")
     out = Path(given or Path(__file__).resolve().parents[3] / ".factory-scratch" / "browser-failures")
     try:

@@ -8224,7 +8224,11 @@ interval that is being measured, and say which in a comment. When a part fails, 
 server's last requests and log lines, and the path of a screenshot of each open page (`PICTURE`), kept in
 `.factory-scratch/browser-failures/` with up to 50 earlier ones, or in the directory in
 `BROWSER_FAILURES`; if that cannot be written, in a temporary one. A page that never settles fails its part
-after 30 s, with what still moved.
+after 30 s, with what still moved. Two effects of the machine are recognized and printed, which
+shows with `-v` or when the part fails. `NETWORK CHANGED`: Chromium dropped a load that the test started
+because a network interface came or went, as with every container that starts or ends, and it is done
+once more. `BUSY COMPUTER`: a saved chat took over 500 ms by the clock, and counts only if the page's
+own processor time, and everything else in `at_once`, says that the machine was slow and not the page.
 The race suite starts long packages first and includes every package matched by `./...`.
 
 The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
