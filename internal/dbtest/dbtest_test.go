@@ -359,9 +359,9 @@ func TestResetWaitsForAWriteStillInFlight(t *testing.T) {
 	})
 }
 
-// TestGCStaleHashesDropsIdleAndSparesActive verifies that gcStaleHashes drops template/slot
-// databases and roles belonging to idle stale migration hashes while sparing hashes that hold
-// a slot advisory lock or have an active connection.
+// TestGCStaleHashesDropsIdleAndSparesActive verifies that dropStaleVersions drops template/slot
+// databases and roles belonging to idle stale migration hashes while sparing those that hold a
+// slot advisory lock.
 func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 	t.Parallel()
 	base := os.Getenv("TEST_DATABASE_URL")
@@ -376,8 +376,8 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 	defer admin.Close(ctx)
 
 	// Two synthetic 12-hex-char hashes distinct from db.MigrationHash().
-	idleHash := "deadbeef0001"
-	busyHash := "deadbeef0002"
+	idleHash := inventedHash()
+	busyHash := inventedHash()
 	if idleHash == db.MigrationHash() || busyHash == db.MigrationHash() {
 		t.Fatal("synthetic test hash collided with MigrationHash")
 	}
@@ -407,7 +407,10 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create idle and busy stale hash DBs + roles.
+	// Create idle and busy stale hash DBs + roles, with other tests' cleanups kept out until all exist.
+	if _, err := admin.Exec(ctx, "SELECT pg_advisory_lock($1)", gcLockKey); err != nil {
+		t.Fatal(err)
+	}
 	for _, sql := range []string{
 		"CREATE DATABASE tmpl_" + idleHash,
 		"CREATE DATABASE s_" + idleHash + "_0",
@@ -422,8 +425,9 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 		}
 	}
 
-	if _, err := gcStaleHashesLocked(ctx, admin, db.MigrationHash(), true); err != nil {
-		t.Fatalf("gcStaleHashesLocked: %v", err)
+	dropStaleVersions(ctx, admin, db.MigrationHash())
+	if _, err := admin.Exec(ctx, "SELECT pg_advisory_unlock($1)", gcLockKey); err != nil {
+		t.Fatal(err)
 	}
 
 	dbExists := func(name string) bool {

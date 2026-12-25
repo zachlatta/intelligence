@@ -376,7 +376,8 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 		t.Fatalf("default limits = %+v, %v", c.QueueLimits, err)
 	}
 	set := map[string]string{"WORKFLOW_QUEUE_CPU_PCT": "70", "WORKFLOW_QUEUE_MEM_PCT": "off", "WORKFLOW_QUEUE_LOAD_PER_CPU": "2.5",
-		"WORKFLOW_QUEUE_MEM_PEAK_PCT": "90", "WORKFLOW_QUEUE_MEM_PEAKS": "2", "WORKFLOW_QUEUE_MIN_DISK_FREE": "15GiB", "WORKFLOW_QUEUE_REPLACE_AFTER": "45m"}
+		"WORKFLOW_QUEUE_MEM_PEAK_PCT": "90", "WORKFLOW_QUEUE_MEM_PEAKS": "2", "WORKFLOW_QUEUE_MIN_DISK_FREE": "15GiB", "WORKFLOW_QUEUE_REPLACE_AFTER": "45m",
+		"WORKFLOW_QUEUE_HEAVY_START_CHECKS": "on"}
 	for k, v := range base {
 		set[k] = v
 	}
@@ -384,7 +385,7 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l := c.QueueLimits; l.CPUPct != 70 || l.MemPct != 0 || l.LoadPerCPU != 2.5 || l.MemPeakPct != 90 || l.MemPeaks != 2 || l.MinDiskFreeBytes != 15<<30 || l.ReplaceAfter != 45*time.Minute {
+	if l := c.QueueLimits; l.CPUPct != 70 || l.MemPct != 0 || l.LoadPerCPU != 2.5 || l.MemPeakPct != 90 || l.MemPeaks != 2 || l.MinDiskFreeBytes != 15<<30 || l.ReplaceAfter != 45*time.Minute || !l.HeavyStartChecks {
 		t.Errorf("limits = %+v", l)
 	}
 	if l := workflow.DefaultLimits(); l.MinDiskFreeBytes != 10<<30 {
@@ -396,6 +397,9 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 	if l := workflow.DefaultLimits(); l.ReplaceAfter != 30*time.Minute {
 		t.Errorf("default re-place wait = %s, want 30m", l.ReplaceAfter)
 	}
+	if workflow.DefaultLimits().HeavyStartChecks {
+		t.Error("the checks of heavy starts are on by default, want them off")
+	}
 	off := map[string]string{"WORKFLOW_QUEUE_REPLACE_AFTER": "off", "WORKFLOW_QUEUE_MIN_DISK_FREE": "off"}
 	for k, v := range base {
 		off[k] = v
@@ -403,8 +407,19 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 	if c, err := serverConfig(env(off)); err != nil || c.QueueLimits.ReplaceAfter != 0 || c.QueueLimits.MinDiskFreeBytes != 0 {
 		t.Errorf("off limits: replace=%s disk=%d, %v; want 0", c.QueueLimits.ReplaceAfter, c.QueueLimits.MinDiskFreeBytes, err)
 	}
+	for v, want := range map[string]bool{"": false, "0": false, "off": false, "1": true, "on": true} {
+		one := map[string]string{"WORKFLOW_QUEUE_HEAVY_START_CHECKS": v}
+		for k, v := range base {
+			one[k] = v
+		}
+		wantLimits := workflow.DefaultLimits()
+		wantLimits.HeavyStartChecks = want
+		if c, err := serverConfig(env(one)); err != nil || c.QueueLimits != wantLimits {
+			t.Errorf("heavy start checks %q: limits = %+v, %v; want only the checks set, to %v", v, c.QueueLimits, err, want)
+		}
+	}
 	for k, v := range map[string]string{"WORKFLOW_QUEUE_CPU_PCT": "lots", "WORKFLOW_QUEUE_MEM_PEAKS": "1.5", "WORKFLOW_QUEUE_MEM_PEAK_PCT": "-1",
-		"WORKFLOW_QUEUE_MIN_DISK_FREE": "10", "WORKFLOW_QUEUE_REPLACE_AFTER": "soon"} {
+		"WORKFLOW_QUEUE_MIN_DISK_FREE": "10", "WORKFLOW_QUEUE_REPLACE_AFTER": "soon", "WORKFLOW_QUEUE_HEAVY_START_CHECKS": "maybe"} {
 		bad := map[string]string{k: v}
 		for k, v := range base {
 			bad[k] = v

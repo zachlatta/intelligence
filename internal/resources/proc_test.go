@@ -3,6 +3,7 @@ package resources
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -84,6 +85,32 @@ func TestLinuxSample(t *testing.T) {
 	write(t, proc, "stat", "cpu  143 0 100 825 0 0 0 32 0 0\n")
 	if s := r.Sample(time.Unix(105, 0)); s.CPUPct == nil || *s.CPUPct != 75 || s.CPUStealPct == nil || *s.CPUStealPct != 32 {
 		t.Errorf("second sample CPU = %v, steal = %v", s.CPUPct, s.CPUStealPct)
+	}
+}
+
+func TestAnAgentWaitsForTestsWhileAProcessOfItsIsInTheLine(t *testing.T) {
+	t.Parallel()
+	line := map[int]bool{201: true, 999: true} // 999 is no agent's
+	c := &Collector{Walker: &AgentWalker{Proc: fakeProc(t), PageSize: 4096, TestLine: func() map[int]bool { return line }}}
+	waits := func(minute time.Time) string {
+		var ids []string
+		for _, a := range c.finish(minute, nil, nil).Agents {
+			if a.WaitsForTests {
+				ids = append(ids, a.AgentID)
+			}
+		}
+		return strings.Join(ids, " ")
+	}
+	c.addWalk(m0, c.Walker.Walk())
+	if got := waits(m0); got != "a1" {
+		t.Errorf("waiting: %q, want a1, whose process 201 is in the line", got)
+	}
+	// It got the lock before the minute ended: the last walk says.
+	c.addWalk(m0.Add(time.Minute), c.Walker.Walk())
+	line = nil
+	c.addWalk(m0.Add(time.Minute+15*time.Second), c.Walker.Walk())
+	if got := waits(m0.Add(time.Minute)); got != "" {
+		t.Errorf("waiting: %q after the line emptied", got)
 	}
 }
 

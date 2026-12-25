@@ -57,7 +57,7 @@ RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
     su postgres -c "LD_PRELOAD=/usr/lib/libjemalloc.so.2 pg_ctl -D /run/pgtest/data -w start >/dev/null -o '-k /run/pgtest \
       -c listen_addresses=127.0.0.1 -c max_connections=2000 \
       -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
-      -c wal_level=minimal -c max_wal_senders=0 -c checkpoint_timeout=1h -c max_wal_size=2GB \
+      -c wal_level=minimal -c max_wal_senders=0 -c checkpoint_timeout=1h -c max_wal_size=256MB \
       -c autovacuum=off -c jit=off -c shared_buffers=256MB -c scram_iterations=1 \
       -c dynamic_shared_memory_type=mmap'"; \
     ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; mkdir -p /out/host; pids=""; \

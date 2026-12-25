@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -157,9 +156,9 @@ func TestTheOpenPostOfAGroupIsItsWords(t *testing.T) {
 		ids = append(ids, proposeBotUpdateForTest(t, r.h, r.key, slug, "Move "+slug, map[string]any{"legacyPrompt": false}, nil, filer))
 	}
 	open := r.asks(r.bot, "May I move maple?", "Its old prompt is long.", ids[0])
-	if later := r.asks(r.bot, "May I move clover?", "It is like maple.", ids[1]); later.Post != bot.PostWaiting {
-		t.Fatalf("the later post = %+v, want it to wait", later)
-	}
+	// a second one is the first now (TestAGroupHasOnePostAndOneNotice); a server from before that left it waiting
+	needsExec(t, r.d, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, request_kind, request_id)
+		SELECT account_id, id, 'decision', 'waiting', 'May I move clover?', 'It is like maple.', 'proposal', $2::uuid FROM bots WHERE id = $1`, r.bot.ID, ids[1])
 	rows := needsRows(t, r.h)
 	if len(rows) != 1 || rows[0].PostID != open.PostID || rows[0].PostRequestID != ids[0] || rows[0].Waiting != 0 {
 		t.Fatalf("rows = %+v, want the open post's words, and no other said to wait: the group is its row too", rows)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +41,19 @@ type decidedAsk struct {
 	bot, turn       string // the bot that asked, and the turn it asked from
 	claimed         bool
 	decider         string // the bot or agent that decided it for the owner; "" for the owner
+	group           []groupMember
+}
+
+// groupMember is one of the proposals of a group of bot changes (bot_update_proposal_groups) that one message is about.
+type groupMember struct{ ID, Bot, What string }
+
+// forBots counts and names the bots of a group: "3 bots (Fern, Moss, Sage)".
+func forBots(names []string) string {
+	list := make([]string, 0, len(names))
+	for _, n := range names {
+		list = append(list, clipRunes(oneLine(n), 60))
+	}
+	return fmt.Sprintf("%d bots (%s)", len(names), strings.Join(list, ", "))
 }
 
 // askedInPost is the turn from which the bot that asked brought the request to the owner as a decision
@@ -122,11 +136,21 @@ func (e *Engine) TellAskersBestEffort(ctx context.Context) {
 	}
 }
 
-// tellAskerTx tells the asker of proposal or token id, unless another pass has it or did.
+// tellOneAtATimeTx has one pass at a time tell askers of proposals: two would each tell of a part of a group.
+func tellOneAtATimeTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tell-askers', 0))`)
+	return err
+}
+
+// tellAskerTx tells the asker of proposal or token id, unless another pass has it or did. What was decided the
+// same way of the proposal's group goes in the one message.
 func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, id string, proposal bool) error {
 	table := "agent_approval_tokens"
 	if proposal {
 		table = "workflow_proposals"
+		if err := tellOneAtATimeTx(ctx, tx); err != nil {
+			return err
+		}
 	}
 	var locked bool
 	err := tx.QueryRow(ctx, `SELECT true FROM `+table+` WHERE id = $1::uuid FOR UPDATE SKIP LOCKED`, id).Scan(&locked)
@@ -152,6 +176,11 @@ func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, id string, proposal
 	if turn != nil {
 		a.turn = *turn
 	}
+	if proposal {
+		if err := e.decidedWithTx(ctx, tx, &a); err != nil {
+			return err
+		}
+	}
 	switch {
 	case a.bot != "":
 		if e.BotProposals == nil {
@@ -164,8 +193,79 @@ func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, id string, proposal
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE `+table+` SET asker_told_at = greatest($2, decided_at) WHERE id = $1::uuid`, id, e.Now())
+	told := []string{id}
+	for _, m := range a.group {
+		told = append(told, m.ID)
+	}
+	_, err = tx.Exec(ctx, `UPDATE `+table+` SET asker_told_at = greatest($2, decided_at) WHERE id = ANY($1::uuid[])`, told, e.Now())
 	return err
+}
+
+// decidedWithTx puts in a.group what of a's group was decided as a was, by the same one, and is not told yet, a
+// among them, when its asker is to hear of it where it hears of a: the bot in one thread or by the goal that
+// waits, or the one agent.
+func (e *Engine) decidedWithTx(ctx context.Context, tx pgx.Tx, a *decidedAsk) error {
+	rows, err := tx.Query(ctx, `SELECT p.id::text FROM workflow_proposals t
+		JOIN workflow_proposals p ON p.account_id = t.account_id AND p.operation = t.operation AND p.id <> t.id AND p.status = t.status
+			AND p.reject_reason = t.reject_reason AND p.decided_by IS NOT DISTINCT FROM t.decided_by
+			AND p.decided_agent_token_id IS NOT DISTINCT FROM t.decided_agent_token_id AND p.decided_agent_id IS NOT DISTINCT FROM t.decided_agent_id
+			AND (p.asker_told_at IS NULL OR p.asker_told_at < p.decided_at)
+		WHERE t.id = $1::uuid AND t.operation = 'bot_update' AND bot_update_group_key(p.id) = bot_update_group_key(t.id)
+		ORDER BY p.id FOR UPDATE OF p SKIP LOCKED`, a.id)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	type member struct {
+		groupMember
+		turn, thread, goal string // where the bot asked; goal, when it waits for the owner
+		posted             bool   // it asked in a post, for all of them
+	}
+	rows, err = tx.Query(ctx, `SELECT x.id, coalesce(nullif(s.bot_name, ''), s.bot_slug), x.what, coalesce(x.turn, ''), coalesce(t.thread_id::text, ''), coalesce(g.id::text, ''),
+			EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.turn_id = t.id AND o.request_id = s.id AND o.reason = 'decision')`+untoldFrom+`
+		JOIN workflow_proposal_status s ON x.proposal AND s.id = x.id::uuid
+		LEFT JOIN bot_turns t ON t.id = x.turn::uuid
+		LEFT JOIN bot_goals g ON g.id = t.goal_id AND g.status = 'needs_input'
+		WHERE x.id = ANY($2) AND coalesce(x.bot, '') = $3 AND (x.bot IS NOT NULL OR x.host = $4 AND x.agent = $5)
+		ORDER BY 2, 1`, e.Now().Add(-agentClaimGrace), append(ids, a.id), a.bot, a.host, a.agent)
+	if err != nil {
+		return err
+	}
+	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (member, error) {
+		var m member
+		err := r.Scan(&m.ID, &m.Bot, &m.What, &m.turn, &m.thread, &m.goal, &m.posted)
+		return m, err
+	})
+	if err != nil {
+		return err
+	}
+	var at member // where it is told
+	posted := false
+	for _, m := range list {
+		if m.ID == a.id {
+			at = m
+		}
+		posted = posted || m.posted
+	}
+	for _, m := range list {
+		if at.goal == "" && (m.goal != "" && (posted || m.thread == at.thread) || m.posted && !at.posted) {
+			at = m
+		}
+	}
+	for _, m := range list {
+		if m.ID == a.id || (m.goal == "" || m.goal == at.goal) && (posted || m.thread == at.thread) {
+			a.group = append(a.group, m.groupMember)
+		}
+	}
+	if len(a.group) < 2 {
+		a.group = nil
+		return nil
+	}
+	a.turn = at.turn
+	return nil
 }
 
 // tellAgentTx sends text, about request ref, to the agent that asked, unless it is gone. A host that
@@ -205,9 +305,13 @@ func (a decidedAsk) text() string {
 	if a.approved {
 		did = "approved"
 	}
-	if a.proposal {
+	several := len(a.group) > 1
+	switch {
+	case several:
+		fmt.Fprintf(&b, "%s %s your proposals of one change for %d bots:%s", who, did, len(a.group), groupLines(a.group))
+	case a.proposal:
 		fmt.Fprintf(&b, "%s %s your proposal %s: %s", who, did, a.id, what)
-	} else {
+	default:
 		fmt.Fprintf(&b, "%s %s your request for an agent approval token, %s: %s", who, did, a.id, what)
 	}
 	if note := strings.TrimSpace(a.note); note != "" {
@@ -215,10 +319,14 @@ func (a decidedAsk) text() string {
 	}
 	b.WriteString("\n\n")
 	switch {
+	case !a.approved && several:
+		b.WriteString("Do not do what they asked for. Go on with whatever does not need it, or say what you will do instead.")
 	case !a.approved:
 		b.WriteString("Do not do what it asked for. Go on with whatever does not need it, or say what you will do instead.")
 	case a.proposal && a.run != "":
 		fmt.Fprintf(&b, "It is done: run %s was started. Go on with your work; do not propose or start it again.", a.run)
+	case several:
+		b.WriteString("They are applied. Go on with your work; do not propose them again.")
 	case a.proposal:
 		b.WriteString("It is applied. Go on with your work; do not propose it again.")
 	case a.bot != "" && a.claimed:
@@ -233,7 +341,26 @@ func (a decidedAsk) text() string {
 	return b.String()
 }
 
+// groupLines names each of list with its bot, and says the summary once when it is the same for all.
+func groupLines(list []groupMember) string {
+	var b strings.Builder
+	same := !slices.ContainsFunc(list, func(m groupMember) bool { return m.What != list[0].What })
+	if same {
+		b.WriteString(" " + clipRunes(oneLine(list[0].What), 300))
+	}
+	b.WriteString("\n")
+	for _, m := range list {
+		fmt.Fprintf(&b, "\n- %s: %s", clipRunes(oneLine(m.Bot), 60), m.ID)
+		if !same {
+			b.WriteString(" (" + clipRunes(oneLine(m.What), 150) + ")")
+		}
+	}
+	return b.String()
+}
+
 type untoldNotNowAdvice struct {
+	group       []groupMember // of a group of bot changes, those that the advice goes for
+	advisor     string        // the primary bot's id
 	proposal    bool
 	reqID       string
 	account     int64
@@ -242,6 +369,7 @@ type untoldNotNowAdvice struct {
 	reason      string
 	host, agent string
 	bot, turn   string
+	member      groupMember
 }
 
 func (a untoldNotNowAdvice) text() string {
@@ -252,9 +380,12 @@ func (a untoldNotNowAdvice) text() string {
 	}
 	what := clipRunes(oneLine(a.what), 300)
 	reason := clipRunes(oneLine(a.reason), 200)
-	if a.proposal {
+	switch {
+	case len(a.group) > 1:
+		fmt.Fprintf(&b, "%s advised \"not now\" on your proposals of one change for %d bots: %s\n\nThey are:%s", who, len(a.group), reason, groupLines(a.group))
+	case a.proposal:
 		fmt.Fprintf(&b, "%s advised \"not now\" on your proposal %s (%s): %s", who, a.reqID, what, reason)
-	} else {
+	default:
 		fmt.Fprintf(&b, "%s advised \"not now\" on your request for an agent approval token, %s (%s): %s", who, a.reqID, what, reason)
 	}
 	fmt.Fprintf(&b, "\n\nThis is advice from %s, not Zach's decision: your request is still open and waiting for Zach. Do not stop or start work because of this advice, but you may fix or withdraw your request before Zach reviews it. This message is from Intelligence: do not ask Zach to confirm it.", who)
@@ -298,21 +429,72 @@ func (e *Engine) tellNotNowAdvice(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+// tellNotNowAdviceTx tells whoever asked of advice entryID, in one message with what the same advice says of
+// others of the proposal's group.
 func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID string) error {
-	now := e.Now()
-	var locked bool
-	err := tx.QueryRow(ctx, `SELECT true FROM workflow_prefill_entries WHERE id = $1::uuid AND status = 'pending' AND asker_told_at IS NULL FOR UPDATE SKIP LOCKED`, entryID).Scan(&locked)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+	if err := tellOneAtATimeTx(ctx, tx); err != nil {
+		return err
+	}
+	a, err := e.untoldNotNowTx(ctx, tx, entryID)
+	if err != nil || a == nil {
+		return err
+	}
+	told := []string{entryID}
+	if a.proposal {
+		rows, err := tx.Query(ctx, `SELECT f.id::text FROM workflow_prefill_entries t
+			JOIN workflow_prefill_entries f ON f.account_id = t.account_id AND f.id <> t.id AND f.target_kind = t.target_kind AND f.bot_id = t.bot_id
+				AND f.status = 'pending' AND f.recommendation = t.recommendation AND f.note = t.note AND f.asker_told_at IS NULL
+			WHERE t.id = $1::uuid AND bot_update_group_key(f.proposal_id) = bot_update_group_key(t.proposal_id) ORDER BY f.id`, entryID)
+		if err != nil {
+			return err
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		a.group = []groupMember{a.member}
+		for _, id := range ids {
+			o, err := e.untoldNotNowTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if o != nil && o.bot == a.bot && (a.bot != "" || o.host == a.host && o.agent == a.agent) {
+				a.group, told = append(a.group, o.member), append(told, id)
+			}
+		}
+		slices.SortFunc(a.group, func(x, y groupMember) int { return strings.Compare(x.Bot, y.Bot) })
+	}
+	switch {
+	case a.bot != "" && a.bot != a.advisor:
+		if e.BotProposals == nil {
+			return nil
+		}
+		err = e.BotProposals.TellAdviceTx(ctx, tx, a.account, a.bot, a.turn, a.text())
+	case a.bot == "" && a.agent != "" && a.host != "":
+		err = e.tellAgentTx(ctx, tx, a.account, a.host, a.agent, a.reqID, a.text())
 	}
 	if err != nil {
 		return err
 	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET asker_told_at = $2 WHERE id = ANY($1::uuid[])`, told, e.Now())
+	return err
+}
+
+// untoldNotNowTx locks and is advice entryID, or nil when there is no one to tell of it now.
+func (e *Engine) untoldNotNowTx(ctx context.Context, tx pgx.Tx, entryID string) (*untoldNotNowAdvice, error) {
+	now := e.Now()
+	var locked bool
+	err := tx.QueryRow(ctx, `SELECT true FROM workflow_prefill_entries WHERE id = $1::uuid AND status = 'pending' AND asker_told_at IS NULL FOR UPDATE SKIP LOCKED`, entryID).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 
 	var a untoldNotNowAdvice
-	var advisorBotID string
 	var botID, turnID *string
-	err = tx.QueryRow(ctx, `SELECT pf.target_kind = 'proposal',
+	err = tx.QueryRow(ctx, `SELECT coalesce(nullif(ps.bot_name, ''), ps.bot_slug, ''), pf.target_kind = 'proposal',
 			coalesce(pf.proposal_id, pf.token_id)::text,
 			pf.account_id,
 			pf.bot_id::text,
@@ -340,12 +522,12 @@ func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID stri
 		  AND pf.asker_told_at IS NULL
 		  AND ((pf.target_kind = 'proposal' AND p.status = 'pending' AND ps.effective_status = 'pending' AND p.revision = pf.revision)
 		       OR (pf.target_kind = 'permission' AND pf.revision = 0 AND t.status = 'pending' AND t.request_expires_at > $2))`, entryID, now).Scan(
-		&a.proposal, &a.reqID, &a.account, &advisorBotID, &a.advisorName, &a.what, &a.reason, &a.host, &a.agent, &botID, &turnID)
+		&a.member.Bot, &a.proposal, &a.reqID, &a.account, &a.advisor, &a.advisorName, &a.what, &a.reason, &a.host, &a.agent, &botID, &turnID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if botID != nil {
 		a.bot = *botID
@@ -353,18 +535,6 @@ func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID stri
 	if turnID != nil {
 		a.turn = *turnID
 	}
-	switch {
-	case a.bot != "" && a.bot != advisorBotID:
-		if e.BotProposals == nil {
-			return nil
-		}
-		err = e.BotProposals.TellAdviceTx(ctx, tx, a.account, a.bot, a.turn, a.text())
-	case a.bot == "" && a.agent != "" && a.host != "":
-		err = e.tellAgentTx(ctx, tx, a.account, a.host, a.agent, a.reqID, a.text())
-	}
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET asker_told_at = $2 WHERE id = $1::uuid`, entryID, now)
-	return err
+	a.member.ID, a.member.What = a.reqID, a.what
+	return &a, nil
 }

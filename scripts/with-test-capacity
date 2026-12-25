@@ -1,7 +1,13 @@
 #!/bin/sh
-# Nested test entry points share the lease held by their supervising process.
+# Runs a test command under this host's test capacity (README, Test capacity):
+#   scripts/with-test-capacity <command>             a full suite, one at a time on the host
+#   scripts/with-test-capacity --package <command>   one package's tests: one of the two slots
+#   scripts/with-test-capacity --status              who runs, who waits and why
+# Never wrap it in a flock of your own. Nested test entry points share the lease held by their
+# supervising process.
 set -eu
 if [ "${INTELLIGENCE_TEST_CAPACITY_HELD:-}" = 1 ]; then
+    if [ "${1:-}" = --package ]; then shift; fi
     exec "$@"
 fi
 exec go run ./cmd/testcapacity "$@"

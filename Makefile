@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-checks test-race test-full test-pkg whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-checks test-race test-full test-pkg test-line whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -6,13 +6,13 @@
 # per binary.
 #
 # Memory bounds (GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12) keep -race TSan shadow memory and
-# Go heaps bounded for two concurrent host-wide leases (scripts/with-test-capacity). Measured on
+# Go heaps bounded for the host's two slots, one full suite at most (scripts/with-test-capacity). Measured on
 # a 16-core host for cold `go test -race -count=1 ./...`:
 #   unbounded (-p 8 -parallel 16):                    1785 MiB peak Go RSS
 #   GOGC=50 GOMEMLIMIT=384MiB -p 8 -parallel 16:      1465 MiB peak Go RSS
 #   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
-# Combined with the shared warm Postgres container (~1.6 GiB, bounded by dbtest stale-hash GC),
-# two concurrent suites stay around ~4.2 GiB total RSS.
+# The shared warm Postgres container adds about 2.1 GiB of databases on tmpfs for a suite's 72 slots;
+# dbtest drops what other migration versions left before it makes more.
 # When checks overlap, budget one package per two CPUs, up to six. Each package
 # can run many database tests at once. Small CI runners keep serial checks
 # and one package per CPU. Cap per-package parallelism at twelve.
@@ -31,7 +31,7 @@ LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # scripts/with-test-postgres reuses a warm tmpfs Postgres 18 on 127.0.0.1:15432 (stable URL so
-# Go's test cache hits for unchanged DB packages).
+# Go's test cache hits for unchanged DB packages). It takes the host's full-suite lock itself.
 test:
 	scripts/with-test-capacity $(MAKE) -j$(TEST_JOBS) test-suite
 
@@ -98,9 +98,14 @@ lint-go:
 	go vet -vettool="$$($(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./...
 
 # Run one package's tests with the same canonical flags and warm Postgres so cache entries match.
+# It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.
 test-pkg:
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
-	scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
+	scripts/with-test-postgres --package env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
+
+# Who runs a full suite on this host, who waits, in what order and why.
+test-line:
+	@scripts/with-test-capacity --status
 
 # Capture a What's New demo from a local instance with throwaway data (TestWhatsNewShot): the server
 # on its own test database, signed in, host-1 reporting, plus the rows in SEED (a SQL file), with
@@ -108,7 +113,7 @@ test-pkg:
 # under 1.5 MiB. SELECTOR crops to one element; WIDTH and HEIGHT size the viewport (1000x760).
 whatsnew-shot:
 	@test -n "$(PAGE)" && test -n "$(OUT)" || { echo "usage: make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png [SELECTOR='#id'] [FILL='words'] [CLICK='#id'] [SEED=rows.sql] [WIDTH=1000] [HEIGHT=760] [SCHEME=light|dark] [TOUCH=1]"; exit 1; }
-	scripts/with-test-postgres env WHATSNEW_SHOT_PAGE='$(PAGE)' WHATSNEW_SHOT_OUT='$(abspath $(OUT))' \
+	scripts/with-test-postgres --package env WHATSNEW_SHOT_PAGE='$(PAGE)' WHATSNEW_SHOT_OUT='$(abspath $(OUT))' \
 		WHATSNEW_SHOT_SELECTOR='$(SELECTOR)' WHATSNEW_SHOT_FILL='$(FILL)' WHATSNEW_SHOT_CLICK='$(CLICK)' WHATSNEW_SHOT_SEED='$(if $(SEED),$(abspath $(SEED)))' \
 		WHATSNEW_SHOT_SCHEME='$(SCHEME)' WHATSNEW_SHOT_TOUCH='$(TOUCH)' \
 		WHATSNEW_SHOT_WIDTH='$(WIDTH)' WHATSNEW_SHOT_HEIGHT='$(HEIGHT)' \
@@ -186,7 +191,7 @@ docker:
 
 # The image build's test stage on its own: the whole suite on Alpine, with BusyBox's sha256sum, sed,
 # grep, tar and find, against a throwaway Postgres, as the production image build runs it. CI runs
-# the same docker build; here it takes the host-wide test lease like make test.
+# the same docker build; here it takes the host's full-suite lock like make test.
 test-docker:
 	scripts/with-test-capacity docker build --target test .
 

@@ -63,6 +63,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/sshaccess"
 	"github.com/zachlatta/intelligence/internal/streams"
 	"github.com/zachlatta/intelligence/internal/subbroker"
+	"github.com/zachlatta/intelligence/internal/testcapacity"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/usage"
 	"github.com/zachlatta/intelligence/internal/voicememo"
@@ -225,7 +226,8 @@ type serverSettings struct {
 	// for beside a new run's own. WORKFLOW_QUEUE_MIN_DISK_FREE (default 10GiB; 0 or "off" turns it
 	// off): minimum free disk space required on a host. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m;
 	// 0 or "off" turns it off): how long a run waits queued on a named host before the queue re-places it, once, on
-	// another eligible host with room.
+	// another eligible host with room. WORKFLOW_QUEUE_HEAVY_START_CHECKS ("on" or 1; default off):
+	// whether heavy runs that come together are held to the checks of internal/workflow/burst.go.
 	QueueLimits workflow.Limits
 	// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT enable Web Push notifications for the PWA;
 	// unset turns Web Push off gracefully.
@@ -656,6 +658,13 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 			return l, fmt.Errorf("WORKFLOW_QUEUE_REPLACE_AFTER %q: want a duration such as 30m, 0 or off", v)
 		}
 		l.ReplaceAfter = d
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_HEAVY_START_CHECKS")); v {
+	case "", "off", "0":
+	case "on", "1":
+		l.HeavyStartChecks = true
+	default:
+		return l, fmt.Errorf("WORKFLOW_QUEUE_HEAVY_START_CHECKS %q: want on or off", v)
 	}
 	return l, nil
 }
@@ -1140,7 +1149,7 @@ func runHost(ctx context.Context) error {
 	}
 	b.Resources = &resources.Collector{
 		Reader:           &resources.Reader{Home: home},
-		Walker:           &resources.AgentWalker{},
+		Walker:           &resources.AgentWalker{TestLine: func() map[int]bool { return testcapacity.WaitingForSuite(testcapacity.Dir(os.Getenv)) }},
 		ProbeSocket:      probeSocket,
 		ProbeUnsupported: probeUnsupported,
 	}

@@ -126,6 +126,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_update", "botId": "chief", "summary": "Switch model"}},
 		{[]string{"propose", "update", "chief", "--max-turns", "3", "--summary", "Chat while it works"},
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_update", "botId": "chief", "summary": "Chat while it works"}},
+		{[]string{"propose", "update", "chief,ops,scout", "--max-turns", "3", "--summary", "Chat while they work"},
+			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_update", "botIds": []any{"chief", "ops", "scout"}, "botId": nil, "summary": "Chat while they work"}},
 		{[]string{"propose", "update", "chief", "--allow-emergency", "--summary", "Allow emergency notices"},
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_update", "botId": "chief", "summary": "Allow emergency notices"}},
 		{[]string{"propose", "delete", "chief", "--summary", "Archive chief"},
@@ -497,6 +499,26 @@ func TestBotCLIOfTwoTurnsAtOnce(t *testing.T) {
 	}
 	if n := len(verbs); got[testTurn] != n || got[laneTurn] != 3*n || got[earlier] != n {
 		t.Errorf("commands per turn = %v", got)
+	}
+}
+
+func TestBotCLIProposeForSeveralBotsRefusesWhatIsUnclear(t *testing.T) {
+	t.Parallel()
+	calls, getenv, srv := botCLIServer(t)
+	for says, args := range map[string][]string{
+		"chief,,ops": {"chief,,ops", "--max-turns", "3"},
+		"no spaces":  {"chief,", "ops", "--max-turns", "3"},
+		"one bot":    {"chief,ops", "--max-turns", "3", "--base-updated-at", "2026-01-02T03:04:05Z"},
+		"field flag": {"chief,ops"},
+	} {
+		var out, errBuf bytes.Buffer
+		args = append([]string{"propose", "update", "--summary", "Tidy up"}, args...)
+		if code := BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, srv.Client()); code == 0 || !strings.Contains(errBuf.String(), says) {
+			t.Errorf("%v = %d %q, want a refusal that says %q", args, code, errBuf.String(), says)
+		}
+	}
+	if n := len(calls()); n != 0 {
+		t.Errorf("%d calls were made", n)
 	}
 }
 
