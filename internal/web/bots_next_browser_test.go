@@ -3,6 +3,7 @@ package web
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
@@ -50,6 +52,8 @@ type botsNextDemo struct {
 	refuse      atomic.Int64 // posted messages to answer 400, refused
 	unavailable atomic.Int64 // posted messages to answer 503, server restarting
 	lose        atomic.Int64 // posted messages to handle and then drop the connection of
+	lag         atomic.Int64 // ms each request waits before it is handled
+	deployed    atomic.Int64 // the version of the app's script and styles now; 0: as they are
 }
 
 const botsNextAgents = 12
@@ -143,6 +147,14 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if demo.down.Load() {
 		panic(http.ErrAbortHandler)
 	}
+	select {
+	case <-time.After(time.Duration(demo.lag.Load()) * time.Millisecond):
+	case <-r.Context().Done():
+		return
+	}
+	if v := demo.deployed.Load(); v > 0 && demo.serveDeployed(w, r, v) {
+		return
+	}
 	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {
 		select {
 		case <-time.After(time.Duration(demo.slow.Load()) * time.Millisecond):
@@ -177,6 +189,42 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		demo.hitsMu.Unlock()
 	}
 	anon(demo.h).ServeHTTP(w, r)
+}
+
+// serveDeployed answers for the app's script, styles and static page as a server would that has another version
+// of them, which says so in the page: it has other hashes, and only its own.
+func (demo *botsNextDemo) serveDeployed(w http.ResponseWriter, r *http.Request, version int64) bool {
+	added := map[string]string{
+		"/bots_next.js":  fmt.Sprintf(";document.documentElement.dataset.js = '%d';", version),
+		"/bots_next.css": fmt.Sprintf("html { --css: %d; }", version),
+	}
+	hash := func(name string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(name+added[name])))[:16] }
+	if r.URL.Path != "/bots-shell" && added[r.URL.Path] == "" {
+		return false
+	}
+	want := r.URL.Query().Get(shellQuery)
+	if want != "" && want != hash(r.URL.Path) {
+		http.Error(w, "another version of this file is served now", http.StatusNotFound)
+		return true
+	}
+	rec := httptest.NewRecorder()
+	plain := r.Clone(r.Context())
+	plain.Header.Del("Accept-Encoding")
+	plain.Header.Del("If-None-Match")
+	plain.URL.RawQuery = ""
+	anon(demo.h).ServeHTTP(rec, plain)
+	body := rec.Body.String()
+	if r.URL.Path == "/bots-shell" {
+		for name := range added {
+			body = regexp.MustCompile(regexp.QuoteMeta(name)+`\?shell=[0-9a-f]+`).ReplaceAllString(body, name+"?shell="+hash(name))
+		}
+	} else {
+		body += added[r.URL.Path]
+	}
+	w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(body))
+	return true
 }
 
 var bootScript = regexp.MustCompile(`(<script type="application/json" id="bots-next-data">)(.*?)(</script>)`)
@@ -263,6 +311,19 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	case "up":
 		demo.down.Store(false)
 		return "", nil
+	case "lag": // how long each request waits
+		demo.lag.Store(number("ms"))
+		return "", nil
+	case "deploy": // another version of the app is served from now on
+		demo.deployed.Store(number("version"))
+		return "", nil
+	case "other": // another account signs in: its session cookie
+		acct, err := demo.ts.store.Create(ctx, "other", "a long enough password")
+		if err != nil {
+			return "", err
+		}
+		token, _, err := demo.ts.store.StartSession(ctx, acct, accounts.SessionMetadata{})
+		return token, err
 	case "oldpages": // whether Bots pages are an older version's
 		demo.oldPages.Store(v("on") != "")
 		return "", nil
@@ -394,7 +455,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "about", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "reply_details", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "instant", "openings", "saved_cards", "typed_card", "saved_posts", "live", "search", "jumps", "stored", "dropped", "device", "deployed", "broken", "owner_main", "requests", "outliner", "outliner_password", "archived"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

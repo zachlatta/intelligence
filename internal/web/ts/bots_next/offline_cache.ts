@@ -14,16 +14,43 @@ const DEFAULT_MAX_BYTES = 1_500_000;
 const DEFAULT_MAX_THREADS = 15;
 const MAX_CACHED_MESSAGES = 100;
 const DEFAULT_DEBOUNCE_MS = 2500;
-// sw.js, which cannot import, names these two as well (sw.test.ts compares them)
-export const SHELL_ASSETS = ["/ui.css", "/bots_next.css", "/bots_next.js", "/localtime.js"];
-export const OFFLINE_COPY_MARKER = "/__offline_has_copy";
+/** SAVED_CHATS is where the service worker reads which chats are saved. sw.js, which cannot import, names it too. */
+export const SAVED_CHATS = "/__offline_has_copy";
 
-export function setOfflineCopyMarker(hasCopy: boolean): void {
-  if (typeof caches === "undefined") return;
-  void caches.open(SHELL_CACHE).then(async (c) => {
-    if (hasCopy) await c.put(OFFLINE_COPY_MARKER, new Response("1"));
-    else await c.delete(OFFLINE_COPY_MARKER);
+/** SavedChat is a saved chat as an address names it: its bot by any of bots, and thread, or none when it is the main one. */
+export interface SavedChat {
+  bots: string[];
+  thread: string;
+  main: boolean;
+  messages: number[]; // the ids of what is saved of it
+}
+
+let telling: Promise<void> = Promise.resolve(); // one at a time, so the last word is the last written
+
+/**
+ * tellSavedChats tells the service worker which chats are saved on this device, so that it opens those from
+ * here at once; null: nothing is. It holds ids and short names alone, and goes with what is saved.
+ */
+export function tellSavedChats(chats: SavedChat[] | null): Promise<void> {
+  if (typeof caches === "undefined") return Promise.resolve();
+  telling = telling.then(async () => {
+    const c = await caches.open(SHELL_CACHE);
+    if (chats) await c.put(SAVED_CHATS, new Response(JSON.stringify({ chats }), { headers: { "Content-Type": "application/json" } }));
+    else await c.delete(SAVED_CHATS);
   }).catch(() => {});
+  return telling;
+}
+
+/**
+ * fromServer loads this address again, from the server: the service worker is told first that nothing is saved
+ * here, so it does not answer with the saved copy again. Should it not hear that, the bot list does, which
+ * always comes from the server.
+ */
+export async function fromServer(): Promise<void> {
+  await tellSavedChats(null);
+  const told = typeof caches === "undefined" || !(await caches.match(SAVED_CHATS).catch(() => undefined));
+  if (told) location.reload();
+  else location.replace("/bots");
 }
 
 interface ThreadMeta {
@@ -31,6 +58,7 @@ interface ThreadMeta {
   botId: string;
   accessedAt: number;
   bytes: number;
+  messages?: number[]; // the ids of what is saved; an older version did not say
 }
 
 interface CacheMeta {
@@ -189,9 +217,25 @@ export class OfflineCache {
     const threads = (Array.isArray(m.threads) ? m.threads : []).flatMap((raw): ThreadMeta[] => {
       const t = record(raw);
       if (!t || !texts(t, "threadId", "botId")) return [];
-      return [{ threadId: String(t.threadId), botId: String(t.botId), accessedAt: Number(t.accessedAt) || 0, bytes: Number(t.bytes) || 0 }];
+      return [{ threadId: String(t.threadId), botId: String(t.botId), accessedAt: Number(t.accessedAt) || 0, bytes: Number(t.bytes) || 0,
+        ...(Array.isArray(t.messages) && { messages: t.messages.filter((id) => typeof id === "number") }) }];
     });
     return { accountId: m.accountId, savedAt: typeof m.savedAt === "string" ? m.savedAt : "", roster: m.roster as BotRosterRow[], threads };
+  }
+
+  /** writeMeta keeps meta, and tells the service worker what of it is there to open. */
+  private writeMeta(meta: CacheMeta): void {
+    meta.savedAt = new Date(this.now()).toISOString();
+    if (this.store.write(META_KEY, meta) === false) {
+      void tellSavedChats(null);
+      return;
+    }
+    const chats = meta.threads.flatMap((t): SavedChat[] => {
+      const bot = meta.roster.find((b) => b.id === t.botId);
+      if (!bot || t.messages?.length === 0) return [];
+      return [{ bots: bot.archived ? [bot.id] : [bot.slug, bot.id], thread: t.threadId, main: bot.defaultThreadId === t.threadId, messages: t.messages ?? [] }];
+    });
+    void tellSavedChats(chats);
   }
 
   /** ensureAccount wipes any cached data belonging to another account immediately. */
@@ -269,9 +313,7 @@ export class OfflineCache {
     }
     meta.roster = roster.map(sanitizeRosterRow);
     meta.threads = kept;
-    meta.savedAt = new Date(this.now()).toISOString();
-    const ok = this.store.write(META_KEY, meta) !== false;
-    setOfflineCopyMarker(ok);
+    this.writeMeta(meta);
   }
 
   saveThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
@@ -282,7 +324,7 @@ export class OfflineCache {
     if (bytes > this.maxBytes) return;
 
     const rest = meta.threads.filter((t) => t.threadId !== threadId);
-    rest.push({ threadId, botId, accessedAt: this.now(), bytes });
+    rest.push({ threadId, botId, accessedAt: this.now(), bytes, messages: clean.messages.map((m) => m.id) });
     rest.sort((a, b) => a.accessedAt - b.accessedAt); // oldest first for LRU eviction
 
     let total = rest.reduce((sum, t) => sum + t.bytes, 0);
@@ -296,19 +338,22 @@ export class OfflineCache {
     const wroteThread = this.store.write(THREAD_PREFIX + threadId, clean) !== false;
     if (!wroteThread) return;
     meta.threads = rest;
-    meta.savedAt = new Date(this.now()).toISOString();
-    const ok = this.store.write(META_KEY, meta) !== false;
-    setOfflineCopyMarker(ok);
+    this.writeMeta(meta);
   }
 
-  load(): OfflineSnapshot | null {
+  /** load is all that is saved; at, the chat an address names, has it only with that chat, and is null without it. */
+  load(at?: { bot: string; thread: string }): OfflineSnapshot | null {
     const meta = this.readMeta();
     if (!meta) return null;
     const threads: Record<string, ThreadState> = {};
+    const bot = at && (meta.roster.find((b) => !b.archived && b.slug === at.bot) ?? meta.roster.find((b) => b.id === at.bot));
+    const only = at && (at.thread || bot?.defaultThreadId);
     for (const entry of meta.threads) {
+      if (at && (entry.threadId !== only || entry.botId !== bot?.id)) continue;
       const t = completeThread(this.store.read(THREAD_PREFIX + entry.threadId));
-      if (t) threads[entry.threadId] = t;
+      if (t && (!at || t.messages.length)) threads[entry.threadId] = t;
     }
+    if (at && !Object.keys(threads).length) return null;
     return {
       accountId: meta.accountId,
       savedAt: meta.savedAt,
@@ -340,17 +385,19 @@ export class OfflineCache {
     for (const k of this.store.keys("cache:")) {
       this.store.write(k, null);
     }
-    setOfflineCopyMarker(false);
+    void tellSavedChats(null);
   }
 }
 
-/** warmOfflineShell caches the 4 static Bots shell assets on idle so online loads pay 0 ms SW overhead. */
+/** warmOfflineShell has the service worker keep the static Bots page (sw.js), once the page is idle. */
 export function warmOfflineShell(): () => void {
-  if (typeof caches === "undefined") return () => {};
+  const workers = navigator.serviceWorker;
+  if (!workers) return () => {};
   let canceled = false;
   const run = (): void => {
-    if (canceled) return;
-    void caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_ASSETS)).catch(() => {});
+    void workers.ready.then((r) => {
+      if (!canceled) r.active?.postMessage({ type: "shell" });
+    }).catch(() => {});
   };
   if (typeof globalThis.requestIdleCallback === "function") {
     const id = globalThis.requestIdleCallback(run, { timeout: 2000 });

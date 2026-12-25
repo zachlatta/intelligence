@@ -3,6 +3,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { reportPageError } from "../api/client";
 import type { PageErrorReport } from "../api/types.gen";
+import { fromServer } from "./offline_cache";
 
 const RETRY_MS = 1000; // by then the streams have sent what is new
 const AGAIN_MS = 60_000; // it tries by itself once in this long
@@ -58,7 +59,7 @@ export class Guard extends Component<{ version: () => string; children: ReactNod
     if (!this.state.failed) return this.props.children;
     return (
       <div role="alert" data-broken className="flex h-full items-center justify-center gap-3 bg-bg p-4 text-fg">
-        Bots could not be shown. <button type="button" className="btn" onClick={() => location.reload()}>Reload</button>
+        Bots could not be shown. <button type="button" className="btn" onClick={() => void fromServer()}>Reload</button>
       </div>
     );
   }

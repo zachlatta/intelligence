@@ -440,6 +440,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /manifest.webmanifest", manifestAsset)
 	mux.HandleFunc("GET /sw.js", serviceWorkerScript)
 	mux.HandleFunc("GET /pwa.js", pwaScript)
+	mux.HandleFunc("GET /bots-shell", botsShell(cfg))
 	mux.HandleFunc("GET /icon.svg", iconSVGAsset)
 	mux.HandleFunc("GET /icon-192.png", icon192Asset)
 	mux.HandleFunc("GET /icon-512.png", icon512Asset)

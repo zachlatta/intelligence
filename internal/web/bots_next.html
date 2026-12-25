@@ -13,9 +13,10 @@
 </head>
 <body class="bots-next-body" data-quiet-whatsnew>
 {{template "top" "/bots"}}
-<div id="bots-next"></div>
+{{if .Shell}}<div id="bots-next" data-offline-shell="1"></div>
+{{else}}<div id="bots-next"></div>
 <script type="application/json" id="bots-next-data">{{.Boot}}</script>
-{{with .File}}<template id="bots-next-page" data-bot="{{$.BotID}}" data-name="{{$.Name}}" data-path="{{.Path}}" data-revision="{{.Revision}}" data-updated-at="{{$.UpdatedAt}}" data-updated-by="{{.UpdatedBy}}" data-origin="{{.OriginLabel}}" data-untrusted="{{eq .Origin "external_untrusted"}}">{{.HTML}}</template>
+{{end}}{{with .File}}<template id="bots-next-page" data-bot="{{$.BotID}}" data-name="{{$.Name}}" data-path="{{.Path}}" data-revision="{{.Revision}}" data-updated-at="{{$.UpdatedAt}}" data-updated-by="{{.UpdatedBy}}" data-origin="{{.OriginLabel}}" data-untrusted="{{eq .Origin "external_untrusted"}}">{{.HTML}}</template>
 {{end}}{{with .About}}<template id="bots-next-about">{{.HTML}}</template>
 {{end}}</body>
 </html>

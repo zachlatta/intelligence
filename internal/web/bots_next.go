@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,8 +50,8 @@ var (
 // takes it.
 func zippedAsset(name, contentType string, body []byte) http.HandlerFunc {
 	plain := asset(name, contentType, body)
-	sum := sha256.Sum256(body)
-	etag := `"` + hex.EncodeToString(sum[:8]) + `-gzip"`
+	hash := assetHash(name, body)
+	etag := `"` + hash + `-gzip"`
 	zipped := sync.OnceValue(func() []byte {
 		var b bytes.Buffer
 		zw, err := gzip.NewWriterLevel(&b, gzip.BestCompression)
@@ -74,9 +72,12 @@ func zippedAsset(name, contentType string, body []byte) http.HandlerFunc {
 			plain(w, r)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-cache")
+		if shellAsset(w, r, hash) {
+			return
+		}
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("ETag", etag)
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(zipped()))
 	}

@@ -8,7 +8,8 @@ import { completeBoot } from "./bots_next/boot";
 import { Engine } from "./bots_next/engine";
 import { Failed, Guard } from "./bots_next/guard";
 import { browserStore } from "./bots_next/memory";
-import { OfflineCache, setOfflineCopyMarker } from "./bots_next/offline_cache";
+import { fromServer, OfflineCache, tellSavedChats } from "./bots_next/offline_cache";
+import { parseRoute } from "./bots_next/router";
 import { followTop, followViewport } from "./bots_next/viewport";
 
 const root = document.getElementById("bots-next");
@@ -41,10 +42,14 @@ if (root && !root.dataset.offlineShell) {
   const { boot, complete } = completeBoot(pageData());
   mount(root, () => new Engine({ boot, stale: !complete }));
 } else if (root) {
-  const snap = new OfflineCache(browserStore(() => localStorage)).load();
-  if (!snap) {
+  // sw.js answered with the static page: "saved" when the chat asked for is on this device, else as the server is away
+  const online = root.dataset.offlineShell === "saved" && navigator.onLine;
+  const snap = new OfflineCache(browserStore(() => localStorage)).load(online ? parseRoute(location) : undefined);
+  if (!snap && online) {
+    void fromServer(); // it is not saved any more
+  } else if (!snap) {
     // No saved copy on this device: clear any stale copy marker and auto-reload as soon as /bots answers.
-    setOfflineCopyMarker(false);
+    void tellSavedChats(null);
     root.textContent = "Offline — Intelligence could not reach the server.";
     root.style.padding = "1.5rem";
     let checking = false;
@@ -75,6 +80,6 @@ if (root && !root.dataset.offlineShell) {
       dictation: "",
       pingMs: 30_000,
     };
-    mount(root, () => new Engine({ boot, offlineSnapshot: snap }));
+    mount(root, () => new Engine({ boot, offlineSnapshot: snap, online }));
   }
 }

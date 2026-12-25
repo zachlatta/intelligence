@@ -7286,7 +7286,26 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.
-  - `/bots` opens without a connection: `sw.js` serves a static shell, and the app shows the bot
+  - *A chat saved on the device opens from the device*, without waiting for the server. The service
+    worker (`sw.js`) answers its address at once with the static Bots page, the app shows the saved
+    chat, and the live bots, settings (`Engine.hydrateBoot`) and chat are fetched behind it. The worker
+    does so only for `/bots/{slug}` (`?thread=`, and `?message=` when that message is saved too), by the
+    list of saved chats that the app keeps beside the static page (`tellSavedChats`: ids and short names,
+    gone with the copy). Every other address goes to the server. The app says nothing of being offline
+    unless the request fails, or 15 s pass without a word from the server.
+    - *Whose it is*: until the server has said whose page it is, nothing is saved and no draft or unsent
+      message is dropped. Signed out, the chat goes from the page and the device at once and sign-in
+      shows; for another account, the copy is dropped and the server's page loads.
+    - *The static page* is `GET /bots-shell` (`internal/web/bots_shell.go`): what `GET /bots` sends, without
+      anything of an account in it. It names its scripts and style sheets by their content
+      (`/bots_next.js?shell=<hash>`), and the server answers such an address with that content or a 404,
+      so a page kept on a device never runs with files of another version. The worker brings it up to date
+      each time a chat opens from the device, so a deploy shows the next time, and stores the page only
+      after all its files. No signed-in page and no API answer is ever kept.
+    - An opening from the device counts in `page_loads` too, with next to no wait for the server; and
+      since the browser asks the server for the page all the same (navigation preload), it costs the
+      server one page that nobody reads.
+  - `/bots` opens without a connection: `sw.js` serves the static page, and the app shows the bot
     list and the last chats read from the browser's storage (`ts/bots_next/offline_cache.ts`),
     marked Offline with when they were saved and with nothing shown as live. `sw.js` does so when
     the server cannot be reached, when a proxy answers for it (a 404 or 5xx without the app's
@@ -8394,13 +8413,15 @@ goes ahead as before.
 ## Routes
 
 Every page and read route needs a signed-in account and shows only its own hosts: a page sends a
-browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`,
+browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`, `/bots-shell`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),
   `GET /api/bots/{id}/stream` and `GET /api/bots/stream`: the bot pages and their live streams (Bots, Pages, above).
+- `GET /bots-shell`: the static Bots page that the service worker keeps on a device, the same for everyone
+  and open without sign-in; `?shell=<hash>` on a script or style sheet asks for that content of it, else 404 (Bots, Pages, above).
 - `GET /bots/channels`, `/bots/channels/{channel}`, `/bots/channels/{channel}/{topic}`, `GET /api/comms/stream`
   (`?topic=<id>`) and `/api/comms/...`: Channels, its live stream and its writes (Bots, Channels, above).
 - `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,

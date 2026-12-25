@@ -34,7 +34,7 @@ import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
 import { needKey, type Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue, type ScrollPlace } from "./memory";
-import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
+import { fromServer, OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
 import { Openings, tapTime } from "./openings";
 import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
 import { indexedDBFileStore } from "./outbox_files";
@@ -105,6 +105,8 @@ export interface AppState {
 /** Chats kept on the page: switching back to one is instant, and its MCP Apps are not loaded again. */
 const PANES = 5;
 const OFFLINE_AFTER_MS = 4000;
+/** A page opened from this device says that it is offline once the server has said nothing at all for this long. */
+const SILENT_MS = 15_000;
 const TOAST_MS = 6000;
 /** One with a button leaves time to reach it; it also waits while it is pointed at or used (holdToast). */
 const TOAST_ACTION_MS = 20_000;
@@ -129,6 +131,7 @@ export interface EngineDeps {
   locks?: Locks;
   fileStore?: OutboxFileStore;
   offlineSnapshot?: OfflineSnapshot;
+  online?: boolean; // the snapshot was opened to be quick, not for want of a connection
   stale?: boolean; // the page is of an older version: boot has defaults for what it lacked (boot.ts)
 }
 
@@ -187,6 +190,9 @@ export class Engine {
   private streamDown: boolean;
   private needsBootHydration: boolean;
   private stale: boolean; // its bots are not known to be all, so no words are dropped for want of theirs
+  private confirmed: boolean; // the server has said whose page this is; until then nothing is saved for later
+  private fromDevice: OfflineSnapshot | null; // what the page was opened with from this device, until the server is heard
+  private heard = false; // the roster's stream has sent the bots
   private roster: Live | null = null;
   private chat: Chat | null = null;
   private linkedTo = 0; // the message the address names, once gone to
@@ -215,8 +221,10 @@ export class Engine {
     this.accountId = deps.boot.account || deps.offlineSnapshot?.accountId || "";
     this.openings = new Openings(local, this.accountId);
     this.streamDown = Boolean(deps.offlineSnapshot);
-    this.stale = Boolean(deps.stale);
-    this.needsBootHydration = Boolean(deps.offlineSnapshot) || this.stale;
+    this.stale = Boolean(deps.stale) || Boolean(deps.offlineSnapshot);
+    this.confirmed = !deps.offlineSnapshot;
+    this.fromDevice = (deps.online && deps.offlineSnapshot) || null;
+    this.needsBootHydration = this.stale;
     this.drafts = new Drafts(
       this.tab.entries<Draft>("draft"),
       () => this.say("Storage is full — your draft is not saved on this device if you close the app.", true),
@@ -256,8 +264,8 @@ export class Engine {
       answering: {},
       declined: {},
       runAnswerDrafts: {},
-      offline: Boolean(deps.offlineSnapshot),
-      offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
+      offline: Boolean(deps.offlineSnapshot) && !deps.online,
+      offlineUpdated: deps.online ? "" : (deps.offlineSnapshot?.savedAt ?? ""),
       bootRev: 0,
       toast: null,
       jump: null,
@@ -271,11 +279,8 @@ export class Engine {
       events: ["roster", "needs", "ready", "ping"],
       on: {
         roster: ({ bots }) => {
-          this.store.set({ roster: bots });
-          if (this.accountId) this.cache.scheduleRoster(this.accountId, bots);
-          this.badge();
-          this.readdress();
-          this.routed(); // the bot shown may be new here
+          this.heard = true;
+          this.listed(bots);
         },
         needs: (needs) => {
           this.store.set({ needs });
@@ -287,7 +292,10 @@ export class Engine {
       failing: () => void this.checkSignedIn(),
       maxWaitMs: () => (document.visibilityState === "visible" && this.outbox.hasWaiting() ? 5000 : 15_000),
     });
-    this.cleanups.push(subscribeOfflineClear(() => this.cache.disable()));
+    this.cleanups.push(subscribeOfflineClear(() => {
+      this.cache.disable();
+      if (!this.confirmed) this.vanish(); // nobody has said yet that these are the reader's
+    }));
     this.listen(document, "visibilitychange", () => this.awake());
     this.listen(window, "focus", () => {
       this.outbox.flush(true, { abortInFlight: true, minAgeMs: 1500 });
@@ -309,15 +317,18 @@ export class Engine {
       this.cache.flush();
       this.tab.hidden();
     });
-    if (!this.store.get().offlineUpdated) {
-      this.cleanups.push(warmOfflineShell());
-    }
+    if (this.confirmed) this.cleanups.push(warmOfflineShell()); // else sw.js has seen to it, or cannot
     if (navigator.serviceWorker) this.listen(navigator.serviceWorker, "message", (e) => this.asked(e as MessageEvent));
     const watch = setInterval(() => this.checkAlive(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
     setTimeout(() => this.openings.send());
-    if (!this.stale) void this.adopt().catch(() => {}); // it stays where it is, for the next tab
+    if (this.fromDevice) {
+      const silent = setTimeout(() => this.unreachable(), SILENT_MS);
+      this.cleanups.push(() => clearTimeout(silent));
+      void this.hydrateBoot();
+    }
+    if (!this.stale || !this.confirmed) void this.adopt().catch(() => {}); // it stays where it is, for the next tab
   }
 
   /** asked goes where sw.js says a tapped notification leads, and answers once there; it cannot to a bot it does not know. */
@@ -357,14 +368,41 @@ export class Engine {
     this.drafts.keepBots(this.bots);
   }
 
-  /** adopt takes over what tabs that are closed had not sent, and the drafts in them. */
+  /** listed: these are the account's bots now. */
+  private listed(roster: BotRosterRow[], needs = this.store.get().needs): void {
+    this.store.set({ roster, needs });
+    if (this.accountId && this.confirmed) this.cache.scheduleRoster(this.accountId, roster);
+    this.badge();
+    this.readdress();
+    this.routed(); // the bot shown may be new here
+  }
+
+  /** save keeps a live chat on this device, to open from next time. */
+  private save(botId: string, threadId: string, t: ThreadState): void {
+    if (this.accountId && this.confirmed) this.cache.scheduleThread(this.accountId, botId, threadId, t);
+  }
+
+  /** vanish takes all that is shown off the page, which is about to go: it is not this reader's to see. */
+  private vanish(): void {
+    document.getElementById("bots-next")?.style.setProperty("visibility", "hidden");
+  }
+
+  /** unreachable: the server the page was opened without waiting for cannot be reached, so it says what it is: a copy. */
+  private unreachable(): void {
+    if (!this.fromDevice) return;
+    this.store.set({ offline: true, offlineUpdated: this.fromDevice.savedAt });
+    this.fromDevice = null;
+  }
+
+  /** adopt takes over what tabs that are closed had not sent, and the drafts in them. What is for a bot that is not known stays there while the bots may not be all. */
   private async adopt(): Promise<void> {
     await this.tab.adopt<OutMessage>("out", (_, m) => {
-      if (this.bots.has(m.botId)) this.outbox.adopt(m);
+      if (!this.bots.has(m.botId)) return !this.stale;
+      this.outbox.adopt(m);
       return true;
     });
     await this.tab.adopt<Draft>("draft", (threadId, d) => {
-      if (!this.bots.has(d.botId)) return true;
+      if (!this.bots.has(d.botId)) return !this.stale;
       const taken = this.drafts.adopt(threadId, d);
       if (taken) window.dispatchEvent(new CustomEvent("bots-next:draft", { detail: { threadId } }));
       return taken;
@@ -560,7 +598,7 @@ export class Engine {
         const cur = this.store.get().threads[threadId] ?? emptyThread();
         next = { ...next, open: openEnd(cur).open };
         this.publish(threadId, next);
-        if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
+        if (next.ready && !next.windowed) this.save(botId, threadId, next);
         return;
       }
       const reach = this.openingAt(chat, next);
@@ -579,9 +617,7 @@ export class Engine {
       next = this.opened(chat, next, true);
     }
     this.publish(threadId, next);
-    if (this.accountId && next.ready && !next.windowed && (name === "ready" || name === "message")) {
-      this.cache.scheduleThread(this.accountId, botId, threadId, next);
-    }
+    if (next.ready && !next.windowed && (name === "ready" || name === "message")) this.save(botId, threadId, next);
     if (name === "ready") this.markRead();
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
@@ -676,9 +712,7 @@ export class Engine {
         this.pagingNewer.delete(threadId);
         const updated = withNewer(this.threadOf(threadId), after, messages, lastId);
         this.publish(threadId, updated);
-        if (!updated.windowed && this.accountId && updated.ready) {
-          this.cache.scheduleThread(this.accountId, botId, threadId, updated);
-        }
+        if (!updated.windowed && updated.ready) this.save(botId, threadId, updated);
       },
       () => {
         this.pagingNewer.delete(threadId);
@@ -859,6 +893,7 @@ export class Engine {
       this.offlineTimer = undefined;
       const reconnected = this.streamDown;
       this.streamDown = false;
+      this.fromDevice = null;
       const s = this.store.get();
       if (s.offline || s.offlineUpdated) this.store.set({ offline: false, offlineUpdated: "" });
       if (reconnected) {
@@ -869,20 +904,25 @@ export class Engine {
       return;
     }
     this.streamDown = true;
-    this.offlineTimer ??= setTimeout(() => this.store.set({ offline: true }), OFFLINE_AFTER_MS);
+    this.offlineTimer ??= setTimeout(() => (this.fromDevice ? this.unreachable() : this.store.set({ offline: true })), OFFLINE_AFTER_MS);
   }
 
-  /** hydrateBoot fetches full boot config (presets, dictation) once an app opened offline, or from an older page, is connected. */
+  /**
+   * hydrateBoot fetches what the server's page says (whose it is, the bots, presets, dictation): for an app
+   * opened from this device behind what it shows, or once connected, and for one of an older page once connected.
+   */
   private async hydrateBoot(): Promise<void> {
     this.needsBootHydration = false;
     try {
       const res = await fetch("/bots", { credentials: "same-origin", cache: "no-store" });
       if (res.status === 401 || new URL(res.url, location.origin).pathname === "/login") {
-        void clearOfflineData();
-        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+        this.vanish();
+        await clearOfflineData();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
         return;
       }
       if (!res.ok) {
+        if (!res.headers.get("X-Intelligence-App")) this.unreachable(); // a proxy, for a server that is away
         this.needsBootHydration = true;
         return;
       }
@@ -894,6 +934,13 @@ export class Engine {
         return;
       }
       const { boot: next, complete } = completeBoot(JSON.parse(raw));
+      if (next.account && this.accountId && next.account !== this.accountId) {
+        // another account signed in on this device: what is saved, and shown, is not theirs
+        this.vanish();
+        await clearOfflineData();
+        await fromServer();
+        return;
+      }
       this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs, outliner: next.outliner };
       if (this.stale && complete) {
         this.stale = false;
@@ -906,8 +953,15 @@ export class Engine {
         }
         void this.adopt().catch(() => {});
       }
+      if (!this.confirmed) {
+        this.confirmed = true;
+        this.fromDevice = null;
+        if (!this.heard) this.listed(next.roster.bots, next.needs);
+        const t = this.chat && this.store.get().threads[this.chat.threadId];
+        if (this.chat && t?.ready && !t.windowed) this.save(this.chat.botId, this.chat.threadId, t); // it came first
+      }
       this.store.set({ bootRev: this.store.get().bootRev + 1 });
-      if (next.dictation && !window.dictation && !document.querySelector('script[src="/dictation.js"]')) {
+      if (next.dictation && !window.dictation && !document.querySelector('script[src^="/dictation.js"]')) {
         const script = document.createElement("script");
         script.src = "/dictation.js";
         script.onload = () => this.store.set({ bootRev: this.store.get().bootRev + 1 });
@@ -915,6 +969,7 @@ export class Engine {
       }
       this.cleanups.push(warmOfflineShell());
     } catch {
+      this.unreachable();
       this.needsBootHydration = true;
     }
   }

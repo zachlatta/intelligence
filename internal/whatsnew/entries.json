@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-chats-open-from-device",
+    "released": "2026-12-25",
+    "title": "Bot chats open at once, also on a slow connection",
+    "summary": "A bot's chat on /bots that this phone or browser has saved now opens from the device in well under half a second, even while the server is slow or the connection is waking up. It says Updating… until the live chat has replaced it, and you can write meanwhile. The main chats of your active bots are saved ahead, quietly, so most open this way the first time too. Offline, it still says so. Signing out clears everything saved.",
+    "media": "bot-chats-open-from-device.png",
+    "mediaAlt": "A bot's chat on a phone-sized local instance with throwaway data: Alpha Bot's answer on what is left before the example launch, a request to ask for photos by Friday, and the box to write in."
+  },
+  {
     "id": "orchestrator-model-groups",
     "released": "2026-12-24",
     "title": "Orchestrators, project finders and schedules can use a model group",
