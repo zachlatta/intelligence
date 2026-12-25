@@ -88,12 +88,17 @@ include --reason saying which request of the owner's this belongs to, and make t
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
-      [--max-failures <n>] [--status active|paused] [--posts-to-main]    (needs create; --posts-to-main also bot_edit)
+      [--max-failures <n>] [--status active|paused] [--posts-to-main] [--host <host>]    (needs create; --posts-to-main also bot_edit)
       From --too-late-after on, one that has not run (its bot could not start, say) never does: it ends, and its bot
       is woken to decide whether anything still needs doing.
       With the bot's --owner-main, a routine's posts go to its background; --posts-to-main sends them to the main
       chat, for the owner to read.
       A routine runs in a session of its own unless --isolated=false shares the bot's chat session.
+      --host runs it, and its gate, on another computer than its bot: one of the account's that is always on. The
+      bot's other turns and this one do not wait for each other, so it still runs when the bot's computer is dead.
+      While its own is not connected it waits, and says so: it never moves to another. The bot can have no repository.
+  intelligence bot routine update <bot> <routine id> [the options of create]           (needs bot_edit)
+      Changes only what is given; --host "" puts it back on its bot's computer.
   intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
   intelligence bot routine test-gate <bot> <routine id>                                (needs launch or input)
   intelligence bot routine test-gate <bot> --gate <command>                            (needs create)
@@ -141,12 +146,12 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot routine create --turn <id> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
-      [--max-failures <n>] [--status active|paused]  (its own session unless --isolated=false)
+      [--max-failures <n>] [--status active|paused] [--host <host>]  (its own session unless --isolated=false)
   intelligence bot routine update --turn <id> <routine id> [--name <name>] [--instructions <text>|@<file>|-]
       [--cron '<expr>' | --every <duration> | --at <RFC 3339>] [--tz <zone>] [--gate <command>]
       [--too-late-after <RFC 3339>, or "" for none]
       [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground] [--max-failures <n>]
-      [--status active|paused]
+      [--status active|paused] [--host <host>, or "" for the bot's own]
   intelligence bot routine pause|resume|rm --turn <id> <routine id>
   intelligence bot comms channels | topics [--channel <slug>] [--status open|waiting_owner|resolved|all] | read <topic-id>
   intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--owner <slug>]
@@ -452,7 +457,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return code
 		}
 		fmt.Fprintln(stdout)
-		return c.botSQL(`SELECT id, name, status, coalesce(cron, every_seconds::text || 's', run_at::text) AS cadence, tz, next_at, last_firing_status, last_turn_outcome
+		return c.botSQL(`SELECT id, name, status, coalesce(cron, every_seconds::text || 's', run_at::text) AS cadence, tz, next_at, last_firing_status, last_turn_outcome, coalesce(host, '') AS host, host_off
 			FROM bot_routine_status WHERE bot_id = (SELECT id FROM bot_status WHERE ` + cond + `) ORDER BY created_at`)
 	case "create":
 		return withToken(http.MethodPost, "/api/bots", buildCreateSpec())
@@ -627,7 +632,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				spec["postsToMain"] = *postsToMain
 			}
 			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus,
-				"tooLateAfter": *tooLateAfter} {
+				"tooLateAfter": *tooLateAfter, "host": *host} {
 				if v != "" {
 					spec[k] = v
 				}
@@ -637,8 +642,42 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			return spec, nil
 		}
+		// routineChange is what an update's flags change.
+		routineChange := func() (map[string]any, error) {
+			req := map[string]any{}
+			if visited["name"] {
+				req["name"] = *name
+			}
+			if visited["instructions"] {
+				ins, err := readText("--instructions", *instructions)
+				if err != nil {
+					return nil, err
+				}
+				req["instructions"] = ins
+			}
+			if visited["isolated"] {
+				req["isolatedSession"] = *isolated
+			}
+			if visited["posts-to-main"] {
+				req["postsToMain"] = *postsToMain
+			}
+			for flagName, pair := range map[string]struct{ key, val string }{
+				"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
+				"gate": {"gateCommand", *gate}, "overlap": {"overlapPolicy", *overlap},
+				"model-class": {"modelClass", *modelClass}, "status": {"status", *routineStatus},
+				"too-late-after": {"tooLateAfter", *tooLateAfter}, "host": {"host", *host},
+			} {
+				if visited[flagName] {
+					req[pair.key] = pair.val
+				}
+			}
+			if visited["max-failures"] {
+				req["maxConsecutiveFailures"] = *maxFailures
+			}
+			return req, nil
+		}
 		turnMode := inContainer || *turn != "" ||
-			slices.Contains([]string{"ls", "list", "update", "pause", "resume", "rm", "delete"}, sub) ||
+			slices.Contains([]string{"ls", "list", "pause", "resume", "rm", "delete"}, sub) || sub == "update" && len(pos) < 2 ||
 			(sub == "create" && len(pos) == 0 && currentBotTurn(getenv) != "")
 		if !turnMode {
 			ref, err := bot()
@@ -652,6 +691,15 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 					return usage(err)
 				}
 				return withToken(http.MethodPost, "/api/bots/"+ref+"/routines", spec)
+			case "update":
+				if len(pos) != 2 || !botRefRe.MatchString(pos[1]) {
+					return usage(errors.New("routine update needs the bot and the routine's id"))
+				}
+				req, err := routineChange()
+				if err != nil {
+					return usage(err)
+				}
+				return withToken(http.MethodPut, "/api/bots/"+ref+"/routines/"+pos[1], req)
 			case "run":
 				if len(pos) != 2 || !botRefRe.MatchString(pos[1]) {
 					return usage(errors.New("routine run needs the bot and the routine's id"))
@@ -685,7 +733,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				}
 				return 0
 			}
-			return usage(fmt.Errorf("routine %q: want create, run or test-gate", sub))
+			return usage(fmt.Errorf("routine %q: want create, update, run or test-gate", sub))
 		}
 		switch sub {
 		case "ls", "list":
@@ -701,36 +749,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {
 				return usage(errors.New("routine update needs the routine's id"))
 			}
-			req := map[string]any{"op": "update", "id": pos[0]}
-			if visited["name"] {
-				req["name"] = *name
+			req, err := routineChange()
+			if err != nil {
+				return usage(err)
 			}
-			if visited["instructions"] {
-				ins, err := readText("--instructions", *instructions)
-				if err != nil {
-					return usage(err)
-				}
-				req["instructions"] = ins
-			}
-			if visited["isolated"] {
-				req["isolatedSession"] = *isolated
-			}
-			if visited["posts-to-main"] {
-				req["postsToMain"] = *postsToMain
-			}
-			for flagName, pair := range map[string]struct{ key, val string }{
-				"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
-				"gate": {"gateCommand", *gate}, "overlap": {"overlapPolicy", *overlap},
-				"model-class": {"modelClass", *modelClass}, "status": {"status", *routineStatus},
-				"too-late-after": {"tooLateAfter", *tooLateAfter},
-			} {
-				if visited[flagName] {
-					req[pair.key] = pair.val
-				}
-			}
-			if visited["max-failures"] {
-				req["maxConsecutiveFailures"] = *maxFailures
-			}
+			req["op"], req["id"] = "update", pos[0]
 			return withKey("/routines", req)
 		case "pause":
 			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {

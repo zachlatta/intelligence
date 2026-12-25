@@ -120,7 +120,8 @@ export function originLabel(origin: string): string {
 export function routinesQuery(botId: string): string {
   return `SELECT id::text, name, instructions, coalesce(cron, ''), tz, gate_command, overlap_policy, model_class, status, status_reason,
 every_seconds, run_at, next_at, isolated_session, max_consecutive_failures, fired, skipped, posts_to_main,
-(SELECT r.too_late_after FROM bot_routines r WHERE r.id = bot_routine_status.id)
+(SELECT r.too_late_after FROM bot_routines r WHERE r.id = bot_routine_status.id), host, host_off,
+(SELECT b.host FROM bots b WHERE b.id = bot_routine_status.bot_id)
 FROM bot_routine_status WHERE bot_id = ${sqlLiteral(botId)}::uuid
 ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auto_paused' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, created_at LIMIT 200`;
 }
@@ -139,6 +140,9 @@ export interface RoutineRow {
   everySeconds: number | null;
   runAt: string;
   tooLateAfter: string;
+  host: string; // its own computer; "" for the bot's
+  hostOff: string; // why nothing runs there now
+  botHost: string;
   nextAt: string;
   isolated: boolean;
   maxFailures: number;
@@ -152,7 +156,7 @@ export function routineRow(r: unknown[]): RoutineRow {
   return {
     id: text(0), name: text(1), instructions: text(2), cron: text(3), tz: text(4), gate: text(5), overlap: text(6), modelClass: text(7),
     status: text(8), statusReason: text(9), everySeconds: r[10] == null ? null : Number(r[10]), runAt: text(11), nextAt: text(12),
-    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true, tooLateAfter: text(18),
+    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true, tooLateAfter: text(18), host: text(19), hostOff: text(20), botHost: text(21),
   };
 }
 
@@ -268,6 +272,8 @@ export function alertKeyRow(r: unknown[]): AlertKeyRow {
 // What the bot forms offer. The first group is a new bot's foreground: S Tier, once Frontier Models.
 export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY 'frontier_models_model' = ANY(token || token_aliases) DESC, lower(name), token`;
 export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDER BY name`;
+/** ROUTINE_HOSTS_QUERY is the hosts that a routine may be given for its own (internal/bot checkRoutineHost): always on, with a folder for each lane. */
+export const ROUTINE_HOSTS_QUERY = `SELECT s.name FROM host_status s JOIN hosts h ON h.name = s.name WHERE NOT s.archived AND NOT h.ephemeral AND NOT h.intermittent AND h.bot_lanes ORDER BY s.name`;
 export const MODELS_QUERY = `SELECT DISTINCT ON (p.provider, p.id) p.provider || '/' || p.id, p.provider || ' · ' || coalesce(nullif(p.label, ''), p.id)
 FROM provider_models p WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = p.provider AND NOT ps.enabled)
 ORDER BY p.provider, p.id, p.position`;

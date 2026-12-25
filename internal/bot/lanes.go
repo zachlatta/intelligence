@@ -96,11 +96,13 @@ func heldByWork(now string) string {
 
 // goalBusy is the condition on a goal g, as of now, that holds back its next round: its thread has
 // a turn queued or one that blocks the next, or the turn of the bot that made it is still at work.
-// A message there that waits to be tried again holds the goal up no more than another thread does.
+// A message there that waits to be tried again holds the goal up no more than another thread does, nor does
+// an away turn whose computer died.
 func goalBusy(now string) string {
 	return `(EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = g.bot_id AND a.lane_id = g.thread_id AND (a.status = 'queued'
 				AND (a.start_retry_at IS NULL OR a.start_retry_at <= ` + now + ` OR a.goal_id = g.id) OR ` + blocksNextTurn(now) + `))
-		OR EXISTS (SELECT 1 FROM bot_turns s WHERE s.id = g.source_turn_id AND s.bot_id = g.bot_id AND s.status IN ('starting', 'running')))`
+		OR EXISTS (SELECT 1 FROM bot_turns s WHERE s.id = g.source_turn_id AND s.bot_id = g.bot_id AND s.status IN ('starting', 'running')
+				AND NOT (s.away AND host_off(s.host, ` + now + `) <> '')))`
 }
 
 // ofMainChat is the condition on a turn a that it is its bot's main chat's own, not that of a routine
@@ -112,15 +114,16 @@ func ofMainChat(a string) string {
 // hasPlace is the condition that the bot b of a queued turn t has a place for it; n (an SQL
 // expression) is how many of its turns run at once. One place is always left for chat. A bot whose main chat is
 // the owner's alone (owner_main) keeps that place for the main chat, beside what else it runs: the owner waits for
-// none of it. Topics' turns take none of these places (topicWaits). Places in the function are counted as mustWait counts them.
+// none of it. Topics' turns take none of these places (topicWaits), nor do away ones (routine_host.go), of which one runs at a time. Places in the function are counted as mustWait counts them.
 func hasPlace(t, b, n string) string { return hasPlaceBeside(t, b, n, `'starting', 'running'`) }
 
 // hasPlaceBeside is hasPlace with only the turns of the given statuses (an SQL list) taking places.
 func hasPlaceBeside(t, b, n, statuses string) string {
 	active := func(and string) string {
-		return `(SELECT count(*) FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.kind <> 'comms' AND r.status IN (` + statuses + `)` + and + `)`
+		return `(SELECT count(*) FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.kind <> 'comms' AND NOT r.away AND r.status IN (` + statuses + `)` + and + `)`
 	}
-	return `CASE WHEN ` + b + `.owner_main THEN ` + ofMainChat(t) + ` OR ` + active(` AND NOT `+ofMainChat("r")) + ` < greatest(` + n + ` - 1, 1)
+	return `CASE WHEN ` + awayTurn(t) + ` THEN NOT EXISTS (SELECT 1 FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.away AND r.status IN (` + statuses + `))
+		WHEN ` + b + `.owner_main THEN ` + ofMainChat(t) + ` OR ` + active(` AND NOT `+ofMainChat("r")) + ` < greatest(` + n + ` - 1, 1)
 			OR ` + t + `.from_owner AND ` + t + `.kind = 'message' AND ` + active("") + ` < ` + n + `
 		ELSE ` + active("") + ` < CASE WHEN ` + t + `.kind = 'message' THEN ` + n + ` ELSE greatest(` + n + ` - 1, 1) END END`
 }
@@ -131,6 +134,7 @@ func hasPlaceBeside(t, b, n, statuses string) string {
 // however long the topic waited; but a reflection, which goes last of all), nor have the last place that is not chat's; for a bot that runs one turn
 // at a time, none may be at work. And a bot answers one topic at a time. The other way round nothing waits: a
 // topic's turn has a folder of its own, and no check of the bot's own work counts it (blocksNextTurn's users).
+// An away turn is none of that work: the two do not wait for each other.
 func topicWaits(places, now string) string {
 	return topicWaitsFor(places, now, blocksNextTurn(now), `'starting', 'running'`, "true")
 }
@@ -145,18 +149,19 @@ func topicWaitsForWork(places, now string) string {
 // list) are those of the turns at work, and due is a further condition on a queued turn q that goes first.
 func topicWaitsFor(places, now, held, statuses, due string) string {
 	return `(EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id AND (a.lane_id = t.lane_id
-				OR a.kind <> 'comms' AND ` + oneAtATimeSQL(places) + `) AND ` + held + `)
+				OR a.kind <> 'comms' AND NOT a.away AND ` + oneAtATimeSQL(places) + `) AND ` + held + `)
 		OR EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id AND a.kind = 'comms' AND a.status IN (` + statuses + `))
 		OR EXISTS (SELECT 1 FROM bot_turns q WHERE q.bot_id = t.bot_id AND q.kind NOT IN ('comms', 'reflect') AND q.status = 'queued'
-			AND (q.start_retry_at IS NULL OR q.start_retry_at <= ` + now + `) AND ` + due + `)
-		OR (SELECT count(*) FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.kind <> 'comms' AND a.status IN (` + statuses + `)) >= greatest(` + places + ` - 1, 1))`
+			AND (q.start_retry_at IS NULL OR q.start_retry_at <= ` + now + `) AND NOT ` + awayTurn("q") + ` AND ` + due + `)
+		OR (SELECT count(*) FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.kind <> 'comms' AND NOT a.away AND a.status IN (` + statuses + `)) >= greatest(` + places + ` - 1, 1))`
 }
 
 // waitsForWork is the condition that a queued turn t of bot b that is no topic's waits, as of now, for one
-// that has an agent: its lane's, the bot's only one, or one that has the place it needs.
+// that has an agent: its lane's, the bot's only one, or one that has the place it needs. An away one waits for
+// its lane's or for another away one, and no other waits for that.
 func waitsForWork(t, places, now string) string {
 	return `(EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = ` + t + `.bot_id AND a.kind <> 'comms' AND ` + heldByWork(now) + `
-				AND (a.lane_id = ` + t + `.lane_id OR NOT b.owner_main AND ` + oneAtATimeSQL(places) + `)) -- owner_main shares no checkout
+				AND (a.lane_id = ` + t + `.lane_id OR NOT b.owner_main AND NOT a.away AND NOT ` + awayTurn(t) + ` AND ` + oneAtATimeSQL(places) + `)) -- owner_main shares no checkout
 			OR NOT (` + hasPlaceBeside(t, "b", places, "'running'") + `))`
 }
 
@@ -212,17 +217,22 @@ func (e *Engine) dispatch(ctx context.Context) error {
 }
 
 // mustWait reports whether bot b's queued turn t, in lane, stays queued for now, and whether
-// another turn has the bot's main folder. b must be locked.
-func (e *Engine) mustWait(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, now time.Time) (wait, mainBusy bool, err error) {
+// another turn has the bot's main folder. away: it goes to its routine's own host. b must be locked.
+func (e *Engine) mustWait(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, away bool, now time.Time) (wait, mainBusy bool, err error) {
 	if t.Kind == KindComms {
 		err := tx.QueryRow(ctx, `SELECT `+topicWaits("$2::int", "$3")+` FROM bot_turns t JOIN bots b ON b.id = t.bot_id WHERE t.id = $1`, t.ID, b.turnsAtOnce(), now).Scan(&wait)
+		return wait, false, err
+	}
+	if away {
+		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = $1 AND a.id <> $2
+			AND (a.lane_id = $3::uuid AND `+blocksNextTurn("$4")+` OR a.away AND a.status IN ('starting', 'running')))`, b.ID, t.ID, lane, now).Scan(&wait)
 		return wait, false, err
 	}
 	var laneBusy, anyBusy bool
 	var active, background int
 	if err := tx.QueryRow(ctx, `SELECT coalesce(bool_or(a.lane_id = $2::uuid), false), count(*) > 0, coalesce(bool_or(NOT a.own_folder AND a.runtime <> 'container'), false),
 			count(*) FILTER (WHERE a.status IN ('starting', 'running')), count(*) FILTER (WHERE a.status IN ('starting', 'running') AND a.lane_id::text <> $4)
-		FROM bot_turns a WHERE a.bot_id = $1 AND a.kind <> 'comms' AND `+blocksNextTurn("$3"), b.ID, lane, now, b.DefaultThreadID).Scan(&laneBusy, &anyBusy, &mainBusy, &active, &background); err != nil {
+		FROM bot_turns a WHERE a.bot_id = $1 AND a.kind <> 'comms' AND (NOT a.away OR a.lane_id = $2::uuid) AND `+blocksNextTurn("$3"), b.ID, lane, now, b.DefaultThreadID).Scan(&laneBusy, &anyBusy, &mainBusy, &active, &background); err != nil {
 		return false, false, err
 	}
 	if b.OwnerMain { // hasPlace
@@ -259,12 +269,15 @@ func otherTurns(ctx context.Context, tx pgx.Tx, botID, turn string) ([]OtherTurn
 }
 
 // gateArgs run command as routine's gate, or with no routine as one being written. A routine's
-// runs in its lane's folder, with the bot's files as they are now unless its turn is at work there:
+// runs in its lane's folder (one on a host of its own always has one), with the bot's files as they are now unless its turn is at work there:
 // the routine itself, the bot's other threads and the owner all change them between its turns.
 func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, command string, now time.Time) (hostclient.BotGateRunArgs, error) {
 	args := hostclient.BotGateRunArgs{BotID: b.ID, Command: command}
-	if routine == "" || !b.ownFolder(routine) {
+	if routine == "" {
 		return args, nil
+	}
+	if away, err := awayHost(ctx, tx, b, Turn{RoutineID: &routine}); err != nil || away == "" && !b.ownFolder(routine) {
+		return args, err
 	}
 	args.LaneID = strings.ToLower(routine)
 	var busy bool

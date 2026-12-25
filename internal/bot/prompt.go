@@ -134,6 +134,7 @@ type PromptInput struct {
 	Goal              *Goal          // active goal for a goal turn
 	GoalEvents        []GoalEvent    // recent events for Goal, newest first
 	Missed            []Message      // those of History whose turn failed and that no agent has been told of
+	AwayHost          string         // the computer the routine runs on, when it is another than the bot's (bot_routines.host)
 	Scheduled         bool           // the scheduler queued it, at its routine's time (not by hand)
 	Now               time.Time      // when the turn starts: one that waited is told how long (zero: not)
 	OwnerZone         *time.Location // where the owner last wrote from (timeNote); nil: not known
@@ -439,6 +440,13 @@ approved (yours alone, across turns); never ask for create.
 		in.Topic.write(&t, bt)
 	case in.Routine != nil:
 		fmt.Fprintf(&t, "\nRoutine %q fired. Its instructions:\n\n%s\n", in.Routine.Name, in.Routine.Instructions)
+		if in.AwayHost != "" {
+			usual := "whichever of the owner's computers is free"
+			if bt.Host != "" {
+				usual = "`" + bt.Host + "`"
+			}
+			fmt.Fprintf(&t, "\nThis run is on the computer `%s`, as this routine always is; your other work runs on %s.\n", in.AwayHost, usual)
+		}
 		if in.GateSum != "" || len(in.GateData) > 0 {
 			t.WriteString("\nIts gate command woke you")
 			if in.GateSum != "" {

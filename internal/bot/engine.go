@@ -751,12 +751,30 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
-		wait, mainBusy, err := e.mustWait(ctx, tx, b, t, lane, now)
+		away, err := awayHost(ctx, tx, b, t)
+		if err != nil {
+			return nil, err
+		}
+		wait, mainBusy, err := e.mustWait(ctx, tx, b, t, lane, away != "", now)
 		if err != nil || wait {
 			return nil, err
 		}
-		// a topic's turn runs beside the bot's own work, so it always has a folder of its own
-		ownFolder := b.ownFolder(lane) || t.Kind == KindComms && b.Runtime == RuntimePaseo
+		if away != "" {
+			var refused *Error
+			if err := checkRoutineHost(ctx, tx, b, away); errors.As(err, &refused) {
+				p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: refused.Msg, certain: true}, now)
+				return addPending(nil, p), ferr
+			} else if err != nil {
+				return nil, err
+			}
+			if off, err := hostOff(ctx, tx, away, now); err != nil {
+				return nil, err
+			} else if off != "" {
+				return nil, waitsForHostTx(ctx, tx, account, t, off, now)
+			}
+		}
+		// a topic's turn, or an away one, runs beside the bot's own work, so it always has a folder of its own
+		ownFolder := b.ownFolder(lane) || t.Kind == KindComms && b.Runtime == RuntimePaseo || away != ""
 		if !ownFolder && b.Runtime == RuntimePaseo && mainBusy {
 			return nil, waitsItsTurnTx(ctx, tx, t.ID, now)
 		}
@@ -765,7 +783,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
-		in := PromptInput{Bot: b, Turn: t, Topic: topic, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone}
+		in := PromptInput{Bot: b, Turn: t, Topic: topic, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone, AwayHost: away}
 		if in.OwnerZone, err = ownerZone(ctx, tx, account); err != nil {
 			return nil, err
 		}
@@ -1027,7 +1045,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
-		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before}
+		placed := b
+		placed.Host = cmp.Or(away, b.Host)
+		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: placed, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms, Before: before}
 		var groupRef, suggestionRef any
 		var backupFor string
 		if group != "" {
@@ -1165,9 +1185,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
 				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL,
-				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20
+				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash); err != nil {
+			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != ""); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
@@ -1531,6 +1551,10 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 			}
 			if !y.agentKnown && now.Sub(y.since) <= e.timeout() && e.missingFor(y, now) < agentGoneGrace {
 				return nil, nil // it was back in between
+			}
+			why, err := diedAwayTx(ctx, tx, x.id, why, now)
+			if err != nil {
+				return nil, err
 			}
 			p, err := failTurnTx(ctx, tx, x.account, x.id, why, now)
 			if err == nil && x.agentID != "" && x.agentKnown {

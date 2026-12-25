@@ -94,7 +94,7 @@ describe("logic", () => {
 
   test("routineSpec sends exactly one cadence", () => {
     const base = { name: " Sweep ", instructions: "Check.", cron: "0 7 * * *", tz: "", every: "1h", at: "2026-12-21T07:00", tooLateAfter: "2026-12-21T07:30",
-      gateCommand: " test -s q ", overlapPolicy: "", modelClass: "", maxConsecutiveFailures: "0", isolatedSession: true, postsToMain: true };
+      gateCommand: " test -s q ", overlapPolicy: "", modelClass: "", maxConsecutiveFailures: "0", isolatedSession: true, postsToMain: true, host: "attic-box" };
     const cron = routineSpec({ ...base, cadence: "cron" }, "Europe/Paris");
     expect(cron).toEqual({ name: "Sweep", instructions: "Check.", gateCommand: "test -s q", overlapPolicy: "skip", modelClass: "background",
       isolatedSession: true, postsToMain: true, maxConsecutiveFailures: 0, cron: "0 7 * * *", tz: "Europe/Paris" });

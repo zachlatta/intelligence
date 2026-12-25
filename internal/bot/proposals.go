@@ -461,6 +461,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := normalize(&next, quiet); err != nil {
 			return "", nil, nil, toWorkflowErr(err)
 		}
+		if err := checkRoutineHostsTx(ctx, tx, next); err != nil {
+			return "", nil, nil, toWorkflowErr(err)
+		}
 		beforeSnap := snapshotFromBot(b, false, beforeFiles)
 		proposedSnap := snapshotFromBot(next, false, afterFiles)
 		proposedSnap.UpdatedAt = nil

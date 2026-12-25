@@ -58,7 +58,11 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 	default:
 		return nil, nil
 	}
-	why := clipText(couldNotStart+f.why, maxSummaryBytes/4)
+	why, err := diedAwayTx(ctx, tx, t.ID, f.why, now)
+	if err != nil {
+		return nil, err
+	}
+	why = clipText(couldNotStart+why, maxSummaryBytes/4)
 	var until, deadline *time.Time
 	var oneTime bool
 	if err := tx.QueryRow(ctx, `SELECT t.start_retry_until, coalesce(t.created_by = 'scheduler' AND r.run_at IS NOT NULL, false),
@@ -409,9 +413,16 @@ func gateRanTx(ctx context.Context, tx pgx.Tx, id, botID string, now time.Time) 
 	if err != nil {
 		return err
 	}
+	var away bool // it says nothing of the bot's own host
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_routines r JOIN bots b ON b.id = r.bot_id WHERE r.id = $1 AND r.host <> b.host)`, id).Scan(&away); err != nil {
+		return err
+	}
+	if away {
+		return ranAwayTx(ctx, tx, id)
+	}
 	// A bot whose turns still cannot start is not over its own outage (no model, say).
 	var waits, held bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL AND status IN ('queued', 'starting')),
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL AND status IN ('queued', 'starting') AND NOT `+awayTurn("bot_turns")+`),
 		EXISTS (SELECT 1 FROM bot_start_outages WHERE bot_id = $1 AND (told_at IS NOT NULL OR passed_at IS NULL))`, botID).Scan(&waits, &held); err != nil {
 		return err
 	}
@@ -466,13 +477,15 @@ func startFailureOf(ctx context.Context, tx pgx.Tx, commandID string, c commandR
 // after all, unless its lane runs another by now (or it was a goal's round, which has a next one,
 // or a container's, already removed); then its agent is stopped, and the turn stays failed. A turn
 // of another lane is no reason to stop it, unless both work in the bot's main folder: a bot that
-// runs one turn at a time has only that.
+// runs one turn at a time has only that. An away one is also too late once its routine has run again, or
+// another away turn runs.
 func (e *Engine) lateStartTx(ctx context.Context, tx pgx.Tx, t Turn, c commandRow, now time.Time) error {
 	var host, runtime string
 	var uncertain, busy bool
 	if err := tx.QueryRow(ctx, `SELECT t.host, t.runtime, t.start_failed AND t.start_uncertain,
 			EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id
-				AND (a.lane_id = t.lane_id OR NOT a.own_folder AND NOT t.own_folder) AND `+blocksNextTurn("$2")+`)
+				AND ((a.lane_id = t.lane_id OR NOT a.own_folder AND NOT t.own_folder) AND `+blocksNextTurn("$2")+`
+				  OR t.away AND (a.away AND a.status IN ('starting', 'running') OR a.lane_id = t.lane_id AND a.created_at > t.created_at AND a.agent_id <> '')))
 		FROM bot_turns t WHERE t.id = $1`, t.ID, now).Scan(&host, &runtime, &uncertain, &busy); err != nil {
 		return err
 	}

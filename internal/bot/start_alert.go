@@ -70,10 +70,21 @@ func waitsItsTurnTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) er
 // could start beside it and still cannot (its model has run out, say) goes on being delayed, and
 // while it does the bot, once told of, stays told of. Once nothing of the bot is delayed, its next
 // outage is a new one. What was given up on in the last is forgotten if the owner was told of it.
+// An away turn says nothing of the outage: it runs on another computer than the bot, for when that is dead.
 func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
+	var routine string
+	err := tx.QueryRow(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL FROM bot_turns t WHERE t.id = $1 AND t.away AND w.id IN (
+			SELECT x.id FROM bot_turns x WHERE x.id = t.id OR x.bot_id = t.bot_id AND x.lane_id = t.lane_id AND x.start_delayed_since IS NOT NULL)
+		RETURNING t.lane_id::text`, id).Scan(&routine)
+	if err == nil {
+		return ranAwayTx(ctx, tx, routine)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL FROM bot_turns t
 		WHERE t.id = $1 AND w.bot_id = t.bot_id AND w.start_delayed_since IS NOT NULL
-		  AND (w.lane_id = t.lane_id OR w.status = 'failed' AND EXISTS (SELECT 1 FROM bot_start_outages o WHERE o.bot_id = t.bot_id AND o.told_at IS NOT NULL))`, id); err != nil {
+		  AND (w.lane_id = t.lane_id OR w.status = 'failed' AND NOT w.away AND EXISTS (SELECT 1 FROM bot_start_outages o WHERE o.bot_id = t.bot_id AND o.told_at IS NOT NULL))`, id); err != nil {
 		return err
 	}
 	var bot string
@@ -84,7 +95,7 @@ func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) er
 		return err
 	}
 	var waits bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL AND status IN ('queued', 'starting'))`,
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL AND status IN ('queued', 'starting') AND NOT `+awayTurn("bot_turns")+`)`,
 		bot).Scan(&waits); err != nil {
 		return err
 	}
@@ -110,16 +121,17 @@ const delayedTurn = `(t.status = 'queued' AND t.start_delayed_since <= $1
 // delayedSQL is what has been unable to start since before $1 (as of $2), and the owner may not
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
-// a host can run it is not known until then. A goal's round counts while it holds a message, and a
+// a host can run it is not known until then. What waits for a routine's own host is alertAway's. A goal's round counts while it holds a message, and a
 // reflection never: nobody waits for it.
-const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic FROM (
+var delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread,
 			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic FROM bot_turns t
 		 WHERE ` + delayedTurn + `
-		   AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
+		   AND NOT ` + awayTurn("t") + ` AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
 		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false FROM bot_routines r
 		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM bots ab WHERE ab.id = r.bot_id AND r.host <> ab.host)
 		   AND (r.next_at IS NULL OR r.next_at <= $2::timestamptz + interval '20 minutes'
 		     OR EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.routine_id = r.id AND f.status = 'gating'))) d
 	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL`
@@ -254,7 +266,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 				    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL AND status = 'failed' THEN $2 ELSE retry_alerted_at END
 				WHERE bot_id = ANY($1::uuid[])
 				  AND (status IN ('queued', 'starting') OR (status = 'failed' AND start_failed))
-				  AND start_delayed_since IS NOT NULL`, ids, now); err != nil {
+				  AND start_delayed_since IS NOT NULL AND NOT `+awayTurn("bot_turns"), ids, now); err != nil {
 				return nil, err
 			}
 			return addPending(ps, p), mark(now, nil)

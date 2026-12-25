@@ -740,6 +740,9 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 	if err := tx.QueryRow(ctx, `SELECT owner_main FROM bots WHERE id = $1`, b.ID).Scan(&was); err != nil {
 		return err
 	}
+	if err := checkRoutineHostsTx(ctx, tx, b); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
 			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,

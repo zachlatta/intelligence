@@ -94,6 +94,16 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 		if err != nil {
 			return err
 		}
+		if id := strings.TrimSpace(routineID); id != "" {
+			away, err := awayHost(ctx, tx, b, Turn{RoutineID: &id})
+			if err != nil {
+				return err
+			}
+			if err := checkRoutineHost(ctx, tx, b, away); err != nil {
+				return err
+			}
+			b.Host = cmp.Or(away, b.Host)
+		}
 		d, err = e.launcher(b.Runtime).RunGate(ctx, tx, GateSpec{Account: account, Bot: b, Now: e.Store.now(), PreferHost: prefer,
 			TTL: gateTestTTL, Args: args})
 		return err

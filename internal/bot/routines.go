@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,17 +61,19 @@ type Routine struct {
 	CreatedBy              string     `json:"createdBy"`
 	CreatedAt              time.Time  `json:"createdAt" tstype:"string"`
 	TooLateAfter           *time.Time `json:"tooLateAfter,omitempty" tstype:"string"` // a one-time routine's: from then on it is not run (too_late.go)
+	Host                   string     `json:"host,omitempty"`                         // the host it and its gate run on; "" for the bot's own (routine_host.go)
+	HostOff                string     `json:"hostOff,omitempty"`                      // why nothing runs there now, in a list a bot asks for (HostRoutines)
 }
 
 const routineColumns = `id::text, bot_id::text, name, instructions, coalesce(cron, ''), every_seconds, run_at, tz, gate_command,
 	isolated_session, overlap_policy, model_class, max_consecutive_failures, consecutive_failures, status, status_reason, next_at,
-	created_by, created_at, posts_to_main, too_late_after`
+	created_by, created_at, posts_to_main, too_late_after, coalesce(host, '')`
 
 func scanRoutine(row pgx.Row) (Routine, error) {
 	var r Routine
 	err := row.Scan(&r.ID, &r.BotID, &r.Name, &r.Instructions, &r.Cron, &r.EverySeconds, &r.RunAt, &r.TZ, &r.GateCommand,
 		&r.IsolatedSession, &r.OverlapPolicy, &r.ModelClass, &r.MaxConsecutiveFailures, &r.ConsecutiveFailures, &r.Status,
-		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt, &r.PostsToMain, &r.TooLateAfter)
+		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt, &r.PostsToMain, &r.TooLateAfter, &r.Host)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -87,6 +90,7 @@ type RoutineSpec struct {
 	At                     *string `json:"at"`
 	TooLateAfter           *string `json:"tooLateAfter"` // with at only; "" is no deadline
 	TZ                     *string `json:"tz"`
+	Host                   *string `json:"host"` // the host it runs on; "" for the bot's own
 	GateCommand            *string `json:"gateCommand"`
 	IsolatedSession        *bool   `json:"isolatedSession"`
 	OverlapPolicy          *string `json:"overlapPolicy"`
@@ -242,6 +246,9 @@ func (spec RoutineSpec) apply(r *Routine, now time.Time) error {
 	if spec.PostsToMain != nil {
 		r.PostsToMain = *spec.PostsToMain
 	}
+	if spec.Host != nil {
+		r.Host = strings.TrimSpace(*spec.Host)
+	}
 	c, err := cadenceOf(*r)
 	if err != nil {
 		return err
@@ -270,9 +277,9 @@ func activate(r *Routine, now time.Time) {
 func saveRoutine(ctx context.Context, tx pgx.Tx, r Routine, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_routines SET name = $2, instructions = $3, cron = nullif($4, ''), every_seconds = $5, run_at = $6, tz = $7,
 			gate_command = $8, isolated_session = $9, overlap_policy = $10, model_class = $11, max_consecutive_failures = $12,
-			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17, posts_to_main = $18, too_late_after = $19
+			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17, posts_to_main = $18, too_late_after = $19, host = nullif($20, '')
 		WHERE id = $1`, r.ID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession,
-		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now, r.PostsToMain, r.TooLateAfter)
+		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now, r.PostsToMain, r.TooLateAfter, r.Host)
 	return err
 }
 
@@ -356,17 +363,22 @@ func buildNewRoutine(actor Actor, spec RoutineSpec, now time.Time) (Routine, err
 	return r, nil
 }
 
-func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, botID string, actor Actor, r Routine) (Routine, error) {
+// insertRoutine saves new routine r of b, which must be locked.
+func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, b Bot, actor Actor, r Routine) (Routine, error) {
+	if err := checkRoutineHost(ctx, tx, b, r.Host); err != nil {
+		return Routine{}, err
+	}
+	botID := b.ID
 	var tokenRef any
 	if actor.TokenID != "" {
 		tokenRef = actor.TokenID
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
 			isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
-			created_at, updated_at, posts_to_main, too_late_after)
-		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19, $20) RETURNING id::text`,
+			created_at, updated_at, posts_to_main, too_late_after, host)
+		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19, $20, nullif($21, '')) RETURNING id::text`,
 		account, botID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
-		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain, r.TooLateAfter).Scan(&r.ID); err != nil {
+		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain, r.TooLateAfter, r.Host).Scan(&r.ID); err != nil {
 		return Routine{}, err
 	}
 	return lockRoutine(ctx, tx, account, botID, r.ID)
@@ -416,7 +428,7 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
 		}
-		if out, err = insertRoutine(ctx, tx, account, b.ID, actor, r); err != nil {
+		if out, err = insertRoutine(ctx, tx, account, b, actor, r); err != nil {
 			return err
 		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{
@@ -445,8 +457,14 @@ func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, r
 // updateRoutineTx applies spec to r. Its run that waits to be tried again goes when spec pauses the
 // routine or gives it other times.
 func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpec, actor Actor, now time.Time) error {
+	was := r.Host
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
+	}
+	if r.Host != was {
+		if err := newRoutineHostTx(ctx, tx, *r); err != nil {
+			return err
+		}
 	}
 	// One left auto-paused keeps pause_alerted_at: a change to it is no new pause to tell of.
 	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL,
@@ -491,14 +509,23 @@ func (s *Store) HostRoutines(ctx context.Context, account int64, host, turnID st
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, r := range out {
+		if out[i].HostOff, err = routineHostOff(ctx, s.DB, r, s.now()); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // HostCreateRoutine adds a routine to the bot whose turn host is running; it starts active at once.
 func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turnID string, spec RoutineSpec) (Routine, error) {
 	var out Routine
 	_, err := s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		if _, err := loadBot(ctx, tx, account, t.BotID, true); err != nil {
+		b, err := loadBot(ctx, tx, account, t.BotID, true)
+		if err != nil {
 			return err
 		}
 		if err := mayPostToMain(spec); err != nil {
@@ -509,7 +536,7 @@ func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
-		if out, err = insertRoutine(ctx, tx, account, t.BotID, actor, r); err != nil {
+		if out, err = insertRoutine(ctx, tx, account, b, actor, r); err != nil {
 			return err
 		}
 		if out.RunAt != nil && t.AskedMessageID != 0 {
@@ -769,6 +796,11 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	}
 	status, turn := "skipped", ""
 	var gateCmd any
+	said := "" // the firing's reason, when it says more than what is returned
+	off, err := routineHostOff(ctx, tx, r, now)
+	if err != nil {
+		return "", "", err
+	}
 	switch {
 	case strings.HasPrefix(reason, botIs):
 		// a paused bot's gate is not failing: it does not run
@@ -776,6 +808,9 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 			return "", "", err
 		}
 	case reason != "":
+		if off != "" {
+			reason += "; " + off
+		}
 	case gate != nil && r.GateCommand != "" && kind == "scheduled":
 		cmd, err := gate(ctx, tx, account, r, now)
 		var refused *Error
@@ -786,6 +821,9 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 			return "", "", err
 		default:
 			status, gateCmd, reason = "gating", cmd, gateWaits
+			if off != "" {
+				said = gateWaits + "; " + off
+			}
 		}
 	default:
 		if turn, reason, err = queueRoutineTurn(ctx, tx, account, r, by, now, "", nil); err != nil {
@@ -800,7 +838,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 		turnRef = turn
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, turn_id, fired_by, at, gate_command_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, account, r.BotID, r.ID, kind, slot, status, reason, turnRef, by, now, gateCmd); err != nil {
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, account, r.BotID, r.ID, kind, slot, status, cmp.Or(said, reason), turnRef, by, now, gateCmd); err != nil {
 		return "", "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET last_fired_at = $2 WHERE id = $1`, r.ID, now); err != nil {
@@ -866,7 +904,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 				var d due
 				err := rows.Scan(&d.r.ID, &d.r.BotID, &d.r.Name, &d.r.Instructions, &d.r.Cron, &d.r.EverySeconds, &d.r.RunAt, &d.r.TZ,
 					&d.r.GateCommand, &d.r.IsolatedSession, &d.r.OverlapPolicy, &d.r.ModelClass, &d.r.MaxConsecutiveFailures,
-					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.r.PostsToMain, &d.r.TooLateAfter, &d.account)
+					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.r.PostsToMain, &d.r.TooLateAfter, &d.r.Host, &d.account)
 				if err != nil {
 					rows.Close()
 					return err

@@ -151,7 +151,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.tellSilentEnds(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
-		e.tendPosts(ctx), e.alertDelayed(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx))
+		e.tendPosts(ctx), e.alertDelayed(ctx), e.alertAway(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx))
 	return errors.Join(errs...)
 }
 
@@ -170,6 +170,14 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	if err != nil {
 		return "", err
 	}
+	away, err := awayHost(ctx, tx, b, Turn{RoutineID: &r.ID})
+	if err != nil {
+		return "", err
+	}
+	if err := checkRoutineHost(ctx, tx, b, away); err != nil {
+		return "", err
+	}
+	b.Host = cmp.Or(away, b.Host)
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
 		var err error
@@ -180,10 +188,10 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 }
 
 // gateHost is the host a bot's gate prefers: the one its last succeeded turn ran on, where its
-// directory is (empty when none).
+// directory is (empty when none). One that a routine alone runs on (bot_turns.away) is not the bot's.
 func gateHost(ctx context.Context, tx pgx.Tx, botID string) (string, error) {
 	var host string
-	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND status = 'succeeded'
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND NOT away AND status = 'succeeded'
 		ORDER BY finished_at DESC LIMIT 1), '')`, botID).Scan(&host)
 	return host, err
 }
@@ -263,6 +271,15 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		}
 		wake, failure := gateOutcome(c)
 		if failure != "" {
+			if c.result.Gate == nil {
+				off, err := gateHostOff(ctx, tx, routineID, now)
+				if err != nil {
+					return nil, err
+				}
+				if off != "" {
+					failure += "; " + off
+				}
+			}
 			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_failed', reason = $2 WHERE id = $1`, firing, clipText(failure, 2000)); err != nil {
 				return nil, err
 			}

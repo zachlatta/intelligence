@@ -7,7 +7,7 @@ import type { BotGateTest, BotGateTestRequest, BotRosterRow, BotRoutine, BotRout
 import { localInputValue, routineSpec } from "../bots/logic";
 import { browserTz, Field, FIELDS } from "./forms";
 import { cx, Time, useEngine } from "./ui";
-import { cadenceText, everyText, firingLabel, firingsQuery, refresh, routineRow, routinesQuery, useQuery, type RoutineRow } from "./workspace_data";
+import { cadenceText, everyText, firingLabel, firingsQuery, refresh, ROUTINE_HOSTS_QUERY, routineRow, routinesQuery, useQuery, type RoutineRow } from "./workspace_data";
 
 export function RoutinesTab({ bot }: { bot: BotRosterRow }): ReactNode {
   const { rows, error } = useQuery(routinesQuery(bot.id));
@@ -42,10 +42,11 @@ function RoutineCard({ base, routine: r, onEdit }: { base: string; routine: Rout
   const [label, color] = STATUS[r.status] ?? [r.status, ""];
   return (
     <article data-routine={r.id} className="rounded-xl border border-solid border-line p-3.5">
-      <h3 className="flex flex-wrap items-center gap-1.5 text-[14.5px] font-semibold">{r.name} <span className={cx("badge", color)}>{label}</span><span className="badge">{r.modelClass} model</span>{r.isolated && <span className="badge">isolated</span>}{r.postsToMain && <span className="badge">posts to the main chat</span>}</h3>
+      <h3 className="flex flex-wrap items-center gap-1.5 text-[14.5px] font-semibold">{r.name} <span className={cx("badge", color)}>{label}</span><span className="badge">{r.modelClass} model</span>{r.isolated && <span className="badge">isolated</span>}{r.postsToMain && <span className="badge">posts to the main chat</span>}{r.host && <span className="badge">on {r.host}</span>}</h3>
       <p className="meta mt-1">
         {cadenceText(r)}{r.runAt && <> at <Time at={r.runAt} /></>}{r.tooLateAfter && <> · too late after <Time at={r.tooLateAfter} /></>}{r.cron && ` (${r.tz})`}{r.nextAt && <> · next <Time at={r.nextAt} /></>} · {r.fired} fired, {r.skipped} skipped{r.statusReason && ` · ${r.statusReason}`}
       </p>
+      {r.hostOff && <p className="mt-1 text-[13px] text-orange wrap-anywhere" role="status" data-host-off>It does not run now: {r.hostOff}. It runs once that computer is back, and does not move to another.</p>}
       {r.gate && <p className="meta mt-1 wrap-anywhere">Gate (runs first, no model): <code>{r.gate}</code></p>}
       <p className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-subtle p-2.5 text-[13px] wrap-anywhere">{r.instructions}</p>
       <div className="mt-3 flex flex-wrap gap-2">
@@ -122,6 +123,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
   const engine = useEngine();
   const form = useRef<HTMLFormElement>(null);
   const gate = useGateTest();
+  const { rows: hosts } = useQuery(ROUTINE_HOSTS_QUERY);
   const [cadence, setCadence] = useState(r?.runAt ? "at" : r?.everySeconds != null ? "every" : "cron");
   const save = async (e: FormEvent<HTMLFormElement>): Promise<void> => {
     e.preventDefault();
@@ -129,7 +131,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
     const v = (name: string): string => String(d.get(name) ?? "");
     const spec = routineSpec({
       name: v("name"), instructions: v("instructions"), cadence, cron: v("cron"), tz: v("tz"), every: v("every"), at: v("at"), tooLateAfter: v("tooLateAfter"), gateCommand: v("gateCommand"),
-      overlapPolicy: v("overlapPolicy"), modelClass: v("modelClass"), maxConsecutiveFailures: v("maxConsecutiveFailures"), isolatedSession: d.has("isolatedSession"), postsToMain: d.has("postsToMain"),
+      overlapPolicy: v("overlapPolicy"), modelClass: v("modelClass"), maxConsecutiveFailures: v("maxConsecutiveFailures"), isolatedSession: d.has("isolatedSession"), postsToMain: d.has("postsToMain"), host: v("host"),
     }, browserTz());
     const ok = await engine.attempt(() => fetchJSON<BotRoutine, BotRoutineSpec>(r ? "PUT" : "POST", r ? `${base}/routines/${encodeURIComponent(r.id)}` : `${base}/routines`, spec,
       { redirectOnUnauthorized: true }), "Saved.");
@@ -165,6 +167,12 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
         <Field label="Model"><select name="modelClass" defaultValue={r?.modelClass ?? "background"}><option value="background">background</option><option value="foreground">foreground</option></select></Field>
         <Field label="Pause after failures" hint="0 never"><input name="maxConsecutiveFailures" type="number" min={0} max={100} defaultValue={r?.maxFailures ?? 3} /></Field>
       </div>
+      <Field label="Computer" hint="another than the bot's: the two do not wait for each other, so it runs also when the bot's is dead">
+        {hosts ? (
+          <select name="host" defaultValue={r?.host ?? ""}><option value="">the bot's own{r?.botHost ? ` (${r.botHost})` : ""}</option>
+            {[...new Set([...hosts.map((h) => String(h[0])), ...(r?.host ? [r.host] : [])])].map((h) => <option key={h} value={h}>{h}</option>)}</select>
+        ) : <input name="host" readOnly defaultValue={r?.host ?? ""} />}
+      </Field>
       <label className="check"><input type="checkbox" name="isolatedSession" defaultChecked={r?.isolated ?? true} onChange={() => engine.haptics.play("tick")} /> isolated session (its own agent, not the chat's; uncheck to share it)</label>
       <label className="check"><input type="checkbox" name="postsToMain" defaultChecked={r?.postsToMain ?? false} onChange={() => engine.haptics.play("tick")} /> posts to the main chat (for you to read, when that chat is only you and the bot; else its posts go to the background)</label>
       <div className="flex gap-2"><button className="btn primary" type="submit">Save routine</button><button className="btn" type="button" onClick={onDone}>Cancel</button></div>

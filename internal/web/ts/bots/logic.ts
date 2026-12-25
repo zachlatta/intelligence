@@ -158,6 +158,7 @@ export interface RoutineFormValues {
   maxConsecutiveFailures: string;
   isolatedSession: boolean;
   postsToMain: boolean; // for the owner to read, where the main chat is only theirs
+  host: string; // the computer it runs on; "" for the bot's own
 }
 
 /** routineSpec is the routine form as POST (or PUT) /api/bots/{id}/routines's body: exactly one cadence. */
@@ -170,6 +171,7 @@ export function routineSpec(v: RoutineFormValues, browserTz = "UTC"): BotRoutine
     modelClass: v.modelClass || "background",
     isolatedSession: v.isolatedSession,
     postsToMain: v.postsToMain,
+    host: v.host,
   };
   const max = v.maxConsecutiveFailures.trim();
   if (max !== "") spec.maxConsecutiveFailures = Number(max);
