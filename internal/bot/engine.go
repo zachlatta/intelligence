@@ -2178,7 +2178,7 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 					return nil, nil
 				default:
 					// Agent reports idle: ensure the idle is not stale relative to the turn's newest
-					// transcript entry, then wait for the transcript to catch up (settle or lateGrace).
+					// transcript entry, then wait for the transcript to catch up (settle or doneGrace).
 					base := now
 					if t.FinishedAt != nil {
 						base = *t.FinishedAt
@@ -2200,7 +2200,7 @@ func (e *Engine) settleTurnChecked(ctx context.Context, account int64, id string
 							return nil, err
 						}
 					}
-					left := idleSince.Add(lateGrace).Sub(now)
+					left := latest(*idleSince, st.receivedAt).Add(doneGrace).Sub(now)
 					if st.endsOnText && st.updatedAt != nil && st.lastAt != nil {
 						if gap := st.updatedAt.Sub(*st.lastAt); gap >= 0 && gap <= idleGap {
 							left = min(left, latest(base, st.receivedAt).Add(e.settle()).Sub(now))

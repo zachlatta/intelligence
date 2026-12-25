@@ -735,6 +735,78 @@ func TestBotDoneWaitsForRunningAgentOnBothRuntimes(t *testing.T) {
 	})
 }
 
+// A turn that ended itself with `intelligence bot done` is over: once its agent has stopped, it settles and its
+// files are read within seconds, also when nothing was said after `bot done` or the agent took over half a second
+// to stop. Its files wait for the agent to stop, and a last text that comes a little after the idle is posted.
+func TestATurnThatEndedItselfSettlesSoonAfterItsAgentStops(t *testing.T) {
+	t.Parallel()
+	const early, last = "Looking at the pump now.", "The pump is fine."
+	for name, tc := range map[string]struct {
+		text string        // said after `bot done`, 2 seconds before the agent stops
+		late time.Duration // how long after the idle that text is here
+		want []string
+	}{
+		"nothing after bot done":           {want: []string{early}},
+		"a text, then a pause":             {text: last, want: []string{early, last}},
+		"a text that comes after the idle": {text: last, late: 3 * time.Second, want: []string{early, last}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "chief")
+			m, _ := f.startChat("chief", "How is the pump?", "ag-1")
+			settled := func() bool {
+				_, extra := f.turn(m.TurnID)
+				if done, collected := extra["settled_at"] != nil, f.collectOf(m.TurnID) != ""; done != collected {
+					t.Fatalf("settled = %v, collected = %v", done, collected)
+				}
+				return extra["settled_at"] != nil
+			}
+			after := func(d time.Duration) {
+				t.Helper()
+				f.clock.Add(d)
+				f.pass()
+			}
+			if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, early); err != nil {
+				t.Fatal(err)
+			}
+			f.addBotReplyToolCall("ag-1", 1, `intelligence bot reply --text @r.md`)
+			f.agent("ag-1", "running", 2, "")
+			f.entry("ag-1", 2, f.clock.Now(), map[string]any{"type": "tool_call", "name": "Bash", "status": "completed",
+				"detail": map[string]any{"type": "shell", "command": "intelligence bot done"}})
+			if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
+				t.Fatal(err)
+			}
+			after(20 * time.Second)
+			if settled() {
+				t.Fatal("settled while its agent worked")
+			}
+			at := f.clock.Now()
+			if tc.text != "" && tc.late == 0 {
+				f.entry("ag-1", 3, at, said(tc.text))
+			}
+			after(2 * time.Second)
+			idle := f.clock.Now()
+			f.report("ag-1", "idle", &idle)
+			after(0)
+			after(3 * time.Second)
+			if settled() {
+				t.Fatal("settled while a last text may still come")
+			}
+			if tc.late > 0 {
+				f.entry("ag-1", 3, at, said(tc.text))
+			}
+			after(doneGrace)
+			if !settled() {
+				t.Fatalf("not settled %s after its agent stopped", f.clock.Now().Sub(idle))
+			}
+			if got := f.turnReplies(m.TurnID); !slices.Equal(got, tc.want) {
+				t.Fatalf("replies = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // Normal message turns tell the bot that its final answer is posted after a
 // `bot reply` too, so it should end with NO_REPLY when the whole answer is already sent. The shared
 // system prompt, LegacyPrompt bots, topic turns, and routine turns are unchanged.

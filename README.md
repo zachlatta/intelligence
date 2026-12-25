@@ -7426,7 +7426,9 @@ turn settling asks for the next as soon as it is due:
   thread as its reply (outcome `replied`), even when the turn already posted an earlier reply —
   including a turn the agent ended with `intelligence bot done`, which waits until the agent is idle
   and its transcript has caught up (up to 2 minutes) before reading its final answer, notifying, or
-  collecting. A recorded reply stands at the tool call whose command has `intelligence bot reply` and
+  collecting. Such a turn is over, so when its last entry is not text, or is over half a second older than
+  the idle, it waits only 5 seconds after the later of the idle and the newest entry for a last text.
+  A recorded reply stands at the tool call whose command has `intelligence bot reply` and
   whose output shows its `"id": N`, so output shortened with `head` or `grep` will do, or at any call
   that shows its whole JSON (`internal/hostclient/bot_reply_calls.go`, for both runtimes).
   A reply that cannot be placed, for example one sent to `/dev/null`, has nothing more posted after it.

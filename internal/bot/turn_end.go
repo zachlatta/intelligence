@@ -18,6 +18,7 @@ import (
 const (
 	idleGap    = 500 * time.Millisecond // a turn's last entry is this close before its agent's idle; further, more is on its way
 	lateGrace  = 30 * time.Second       // how long an idle agent's turn waits for the end of its transcript
+	doneGrace  = 5 * time.Second        // the same for a turn that ended itself (`intelligence bot done`): it is over, and only a last text may follow
 	staleGrace = 2 * time.Minute        // a status the host still reports this long after the turn's last news is believed, however old
 )
 
