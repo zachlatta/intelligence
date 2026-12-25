@@ -280,7 +280,7 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		botPDWError(w, http.StatusUnauthorized, "unauthorized", "a pdw call needs its Authorization header")
 		return
 	}
-	if bearer[strings.LastIndexByte(bearer, ':')+1:] != GatewayRelayPlaceholder {
+	if !b.noneOfItsOwn(bearer) {
 		b.direct(w, r, path, nil) // a credential of its own, such as an approval token
 		return
 	}
@@ -317,6 +317,17 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		return
 	}
 	b.direct(w, r, path, body)
+}
+
+// noneOfItsOwn is whether a call carries the placeholder, or the host's own login: some agents'
+// shells drop variables named like secrets, and pdw then takes the token from the host's config.
+func (b *BotPDW) noneOfItsOwn(bearer string) bool {
+	tok := bearer[strings.LastIndexByte(bearer, ':')+1:]
+	if tok == GatewayRelayPlaceholder {
+		return true
+	}
+	l, err := b.Login()
+	return err == nil && tok == l.Token
 }
 
 // attributed sends the call through the gateway as agent's turn. sent false is a call that reached
