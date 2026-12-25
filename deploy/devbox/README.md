@@ -141,13 +141,13 @@ with `rebuild`:
 1. `refreshversions` writes a copy of `versions.env` to `.factory-scratch/devbox/` with every input at
    its newest release that is at least a day old: the apt snapshot and npm cutoff (that day's
    midnight), Paseo, Codex, Claude Code's stable channel, Go, Node (same major), Bun, uv, Docker CE,
-   Tailscale and the `ubuntu` base digest, each sha256 from its vendor (Go, Docker CE, Tailscale
-   and the base digest have no release time to read, so they take the newest). A source it cannot read
+   Tailscale, Chrome and the `ubuntu` base digest, each sha256 from its vendor (Go, Docker CE,
+   Tailscale, Chrome and the base digest have no release time to read, so they take the newest). A source it cannot read
    keeps its pin, with a warning. The committed `versions.env` stays the baseline.
 2. `image/build` builds from that copy (`DEVBOX_VERSIONS`); the version ends in `-v<hash of its
    pins>`, and the manifest records every version.
-3. The built image must run `paseo`, `codex` and `claude` at the pinned versions, with Paseo at
-   least `MinDevboxPaseoVersion` (`internal/hostclient/paseoversion.go`).
+3. The built image must run `paseo`, `codex`, `claude` and `chromium` at the pinned versions, with
+   Paseo at least `MinDevboxPaseoVersion` (`internal/hostclient/paseoversion.go`).
 4. `intelligence devbox-image publish <manifest>` publishes it through the image catalog (below).
 
 To set up a builder: the host must be enrolled (`~/.config/intelligence/host.env` and `host.key`),
