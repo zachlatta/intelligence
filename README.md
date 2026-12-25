@@ -3212,7 +3212,7 @@ proposals only Zach approves):
 `bot_update`, `bot_delete` and `bot_unarchive` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji, avatarShape, avatarColor,
 role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
-repoUrl, notifyPolicy, quietHours, maxTurns, turnLimitMinutes, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
+repoUrl, notifyPolicy, quietHours, maxTurns, maxGoals, turnLimitMinutes, reflectEnabled, reflectEveryHours, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
 previously demoted primary bot (if it is still live and no other bot has since become primary),
@@ -7108,7 +7108,7 @@ a `runtime` (`paseo`, V1, or `container`, V2), an optional `host` (without one, 
 the most room: Which host, below), `repo` (a checkout's absolute
 path) and `repo_url`, a `notify_policy` (`all`, `important` (default: normal and urgent),
 `urgent_only` or `none`), `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
-hold back all but urgent notices) and `max_turns`, how many of its turns run at once (Lanes, below). Every bot gets full PDW access (all PDW tools; PDW's own review
+hold back all but urgent notices), `max_turns`, how many of its turns run at once (Lanes, below), and `max_goals`, how many of its goals do (Goals, below). Every bot gets full PDW access (all PDW tools; PDW's own review
 gate and auto-approval policies still govern mutations), with no per-bot capability checkboxes.
 Deleting a bot archives it: its unfinished turns are canceled, its routines end, and its files and
 history stay readable.
@@ -7691,7 +7691,7 @@ autonomous multi-round follow-through orchestrated by the server across V1 Paseo
 containers and model groups:
 
 - **Assigning and managing goals.** In any bot chat, `/goal <objective>` starts a tracked goal
-  (or queues it FIFO behind an already-running goal), while `/goal status`, `/goal list`,
+  (or queues it, oldest first, while the bot runs as many as it may), while `/goal status`, `/goal list`,
   `/goal pause [id]`, `/goal resume [id]` and `/goal cancel [id]` answer immediately without
   queuing an LLM turn. Goals are read with read-only SQL (`/api/sql` against `bot_goals`,
   `bot_goal_events` and `bot_status`) and mutated from the **Goals** tab in the Workspace drawer,
@@ -7707,8 +7707,28 @@ containers and model groups:
   (the background, with `owner_main`: The main chat, above).
   It stays free to chat only for a bot with `owner_main`, or one that may run more than one turn at a time (`maxTurns` above 1 — the default for new bots is 2 —
   and on the `paseo` runtime no repository: Lanes, above); for single-lane bots (`maxTurns` 1 or legacy NULL, or a shared Paseo checkout), a message
-  there waits for the round at work, and the answer to `/goal` says so. A goal made before this keeps the thread it had. A bot works on one goal at a
-  time; the others wait their turn.
+  there waits for the round at work, and the answer to `/goal` says so. A goal made before this keeps the thread it had.
+- **Two goals at once.** A bot works on up to two goals at a time (`active` or `auditing`); the others wait,
+  oldest first, one that waits with your answer before them. `bots.max_goals` changes that for one bot, 1 to 5
+  (NULL for 2): **Goals at once** in its Settings, `PUT /api/bots/{id} {"maxGoals": 3}`, `intelligence bot update
+  <bot> --max-goals 3`, or a proposal (`intelligence bot propose update <bot> --max-goals 3 --summary ...`, or
+  `propose_mutation` with `"bot": {"maxGoals": 3}`); 0 goes back to the default.
+  - *They share the bot's turns* and never add to them (`max_turns`: Lanes, above). With `max_turns` 2, one place is
+    chat's and the goals' rounds take the other in turn, the one whose last round is oldest first; with 3 they
+    overlap; with 1, chat takes its turn between rounds, as with one goal. A routine that falls due
+    goes after the round at work, however long the goals run, and a pause of a few seconds between rounds lets a topic in Channels or a reflection in.
+  - *One goal at a time all the same* while the bot's turns share one checkout (a `repo` or `repo_url` on the `paseo`
+    runtime), whatever is set: each goal would find the other's half-done work there. Its Settings say so.
+  - *The database holds the limit*, not only the server: a goal that starts to run takes one of its bot's places
+    (`bot_goals.running_slot`) under the bot's row lock, and the trigger `bot_goals_take_slot` refuses one past
+    `bot_goal_limit(bots)`, so two servers in a deploy never start a third.
+  - *With a lower limit* (the setting, or a repository attached) nothing is cut off: the goals past it end
+    the round they are in and go back in the queue, the newer first, with all they have done. A note in their thread says why.
+  - *A command that names no goal* means the one of its thread. In the main chat, with several running, `/goal pause`
+    and `/goal cancel` ask which. `/goal resume` past the limit is refused and names those that run.
+  - *Deploying it and going back.* The first pass of the new server starts goals that already wait behind a
+    running one, up to the limit; nothing else about them changes. An older server works on this schema, starts
+    no second goal and goes on with two that run. To have one at a time again without a deploy, set `maxGoals` to 1.
 - **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
   turn (reusing the thread's warm session) and checkpoints via `intelligence bot goal checkpoint
   --id <id> --decision continue|needs_input|audit|complete --progress "..."`. Claiming `complete`
@@ -7717,11 +7737,13 @@ containers and model groups:
   rounds without progress or without a checkpoint auto-pause (`stalled`), hitting `max_rounds`
   auto-pauses (`max_rounds_reached`), and replying in its thread when a goal is `needs_input`
   automatically resumes it and carries the reply into the next round (`answerGoalTx`): at once, or,
-  while another goal of the bot runs, first in line after that one, which a note in the thread
+  while the bot runs as many goals as it may, first in line after those, which a note in the thread
   says. A message with a `goalId` answers that goal; without one, the goal of the thread that asked last, unless it says `notAnswer`: then it is an
   ordinary message and the goal goes on waiting. Live progress appears in the
   slim Goal Strip beneath the chat header of the goal's thread (only when it is `active`, `auditing`
-  or `needs_input`) and in the Workspace drawer's Goals tab. A goal that waits shows its question
+  or `needs_input`) and in the Workspace drawer's Goals tab. The main chat has the strip of every goal that runs, and
+  a tap opens its thread (with `owner_main` the background thread has them, and the main chat its one line); the bot
+  list names them when several run. A goal that waits shows its question
   there in plain text, first, with an **Answer** button in place of Resume, and in the main chat and
   the bot list as well: Answer opens the goal's thread with the box ready for the answer. A long
   question shows its first lines and **Show all**; of more than two goals the first shows, and a
@@ -8275,7 +8297,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | Route | Who | Does |
 | --- | --- | --- |
 | `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `avatarShape`, `avatarColor` (its character: Bots pages, below), `ownerMain` (the main chat only yours, from the start: on unless its turns share one checkout), `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `maxTurns` (defaults to 2 for new bots; 1 for single-lane), `turnLimitMinutes` (15 to 240; 20 unless given), `quietHours`, `reflectEnabled`, `reflectEveryHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once, and `maxGoals`, how many goals; `turnLimitMinutes`, how long one may run; `reflectEnabled` and `reflectEveryHours`: Reflection, above; `keepHost`: Which host, above, and in no proposal) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/unarchive` `{"slug"?}` | owner, token `bot_unarchive` | 200 `{"bot", "already", "notes"}`: the archived bot (its id, or its slug when only one archived bot had it) back as it was, `notes` saying what is not; `already` when it was live, and nothing changed; 409 when a live bot has its slug, which `slug` avoids (Archive and Unarchive, above) |
 | `GET /api/bots/profile` | owner, any token of scope `all`, a host key | 200 About you (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never written). `GET` and `PUT /api/bots/owner-rules` are the same two routes |
