@@ -88,6 +88,9 @@ class Chat:
         self.page = self.ctx.new_page()
         self.panels = []  # the panels asked for, in order
         self.page.on("request", lambda r: self.panels.append(r.url) if is_panel(r.url) and r.method == "GET" else None)
+        self.asked = []
+        self.page.on("requestfinished", lambda r: self.asked.append("ok " + r.url.split("?")[0]))
+        self.page.on("requestfailed", lambda r: self.asked.append(f"failed {r.failure} {r.url.split('?')[0]}"))
         if route:
             self.page.route(is_panel, route)
         self.page.goto(f"{base_url}/bots/{slug}", wait_until="domcontentloaded")
@@ -100,7 +103,14 @@ class Chat:
         frame.wait_for(timeout=15000)
         frame.scroll_into_view_if_needed()
         inside = self.page.frame_locator("iframe.mcp-app-frame").nth(i)
-        inside.locator(".card-summary, .decided-line").first.wait_for(timeout=15000)
+        try:
+            inside.locator(".card-summary, .decided-line").first.wait_for(timeout=15000)
+        except Exception:
+            print(f"card {i} was not drawn: {frame.bounding_box()} {frame.get_attribute('src')}", self.page.evaluate("""i => {
+                const d = document.querySelectorAll('iframe.mcp-app-frame')[i].contentDocument;
+                return [d?.URL, d?.readyState, d?.body?.innerText.slice(0, 300)];
+            }""", i), "asked for:", self.asked[-12:])
+            raise
         return frame, inside, inside.frame_locator("iframe.embed-frame")
 
     def tap(self, locator):
@@ -203,13 +213,13 @@ def not_loading(browser, slug, card):
     frame, inside, panel = chat.card(0)
     retry = inside.get_by_role("button", name="Try again")
     retry.wait_for(timeout=9000)
-    check("The buttons did not load." in outside_details(inside), "failed panel: the card does not say so")
+    check("The buttons have not loaded." in outside_details(inside), "failed panel: the card does not say so")
     check(inside.get_by_role("button", name="Open in Intelligence").first.is_visible(), "failed panel: no link")
     check(panel.get_by_role("button", name="Approve").count() == 0, "failed panel: has Approve")
     chat.page.wait_for_timeout(450)
     high = frame.bounding_box()["height"]
     chat.tap(retry)  # still broken
-    inside.locator(".embed-wait").wait_for(timeout=3000)
+    inside.get_by_text("Loading the buttons").wait_for(timeout=3000)
     retry.wait_for(timeout=9000)
     chat.page.wait_for_timeout(450)
     broken["on"] = False

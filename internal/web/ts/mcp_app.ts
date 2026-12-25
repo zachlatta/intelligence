@@ -1118,6 +1118,42 @@ function embedFailed(): void {
   reportSize();
 }
 
+// openButton is Open in Intelligence for url, none without one.
+function openButton(url: string): HTMLElement[] {
+  if (!url) return [];
+  const open = el("button", "primary", "Open in Intelligence");
+  open.type = "button";
+  open.dataset.action = "open";
+  open.addEventListener("click", () => openLink(url));
+  return [open];
+}
+
+// panelMissing says, in the panel's place, that its buttons are not there, with what can be done.
+function panelMissing(url: string): HTMLElement {
+  const box = el("div", "embed-wait");
+  const said = el("p", "error", embedLinkEnded
+    ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence."
+    : "The buttons have not loaded.");
+  said.setAttribute("role", "alert");
+  const acts = el("div", "read-actions");
+  if (!embedLinkEnded) {
+    const retry = el("button", "secondary", "Try again");
+    retry.type = "button";
+    retry.dataset.action = "retry-panel";
+    retry.addEventListener("click", () => {
+      embedFor = "";
+      embedState = "idle";
+      embedMismatches = 0;
+      lastRender = "";
+      render();
+    });
+    acts.append(retry);
+  }
+  acts.append(...openButton(url));
+  box.append(said, acts);
+  return box;
+}
+
 // whenNear calls load once slot is within NEAR_SCREEN of what is on the screen, so a long chat does not
 // load every card's panel at once. scrollMargin reaches past the edge of the chat's own scroller.
 function whenNear(slot: Element, load: () => void): void {
@@ -1184,7 +1220,12 @@ function loadEmbed(slot: HTMLElement, t: Target | null, wantURL: string): void {
   embedFrame = frame;
   slot.replaceChildren(...(wait ? [wait] : []), frame);
   embedTimer = setTimeout(() => {
-    if (embedState === "loading") embedFailed();
+    if (embedState !== "loading") return;
+    if (!compactMode) return embedFailed();
+    // A slow panel may still come: it loads on behind the notice, and takes its place when it does.
+    slot.querySelector(".embed-wait")?.replaceWith(panelMissing(t?.url ?? ""));
+    settle(slot);
+    reportSize();
   }, EMBED_READY_TIMEOUT_MS);
 }
 
@@ -2427,14 +2468,6 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     acts.append(...buttons);
     ownButtons(embedSlot, kind, ...(buttons.length ? [acts] : []));
   };
-  const openButton = (): HTMLElement[] => {
-    if (!t.url) return [];
-    const open = el("button", "primary", "Open in Intelligence");
-    open.type = "button";
-    open.dataset.action = "open";
-    open.addEventListener("click", () => openLink(t.url));
-    return [open];
-  };
   if (state.groupOutcomes) {
     const again = el("button", "primary", "Review again");
     again.type = "button";
@@ -2443,7 +2476,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     actions("again", "read-actions", ...(pending && !state.actionBusy ? [again] : []));
   } else if (tooLargeDiff) {
     // M9: what is too large to show here is not approved here, for one bot or a group.
-    actions("open", "read-actions", ...openButton());
+    actions("open", "read-actions", ...openButton(t.url));
   } else if (isBotGroup) {
     const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
     const noBtn = el("button", "secondary", "Not now");
@@ -2460,28 +2493,10 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
   } else {
     syncEmbed(embedSlot, t, true);
     if (!embedFor) {
-      actions("open", "read-actions", ...openButton());
+      actions("open", "read-actions", ...openButton(t.url));
     } else if (embedState === "unavailable") {
       // The panel's place stays as high as it was, so what is under it does not move.
-      const said = el("p", "error", embedLinkEnded
-        ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence."
-        : "The buttons did not load.");
-      said.setAttribute("role", "alert");
-      const acts = el("div", "read-actions");
-      if (!embedLinkEnded) {
-        const retry = el("button", "secondary", "Try again");
-        retry.type = "button";
-        retry.dataset.action = "retry-panel";
-        retry.addEventListener("click", () => {
-          embedFor = "";
-          embedState = "idle";
-          embedMismatches = 0;
-          render();
-        });
-        acts.append(retry);
-      }
-      acts.append(...openButton());
-      ownButtons(embedSlot, "failed", said, acts);
+      ownButtons(embedSlot, "failed", panelMissing(t.url));
     }
   }
 

@@ -1162,7 +1162,7 @@ describe("mcp review app", () => {
         await show();
         says({ type: "intelligence:embed-unavailable", reason: "gone" });
         expect(panel()).toBeNull();
-        expect(slot().querySelector("[role=alert]")?.textContent).toBe("The buttons did not load.");
+        expect(slot().querySelector("[role=alert]")?.textContent).toBe("The buttons have not loaded.");
         expect(slot().querySelector('[data-action="open"]')).not.toBeNull();
         click("retry-panel");
         expect(slot().textContent).toBe("Loading the buttons…");
@@ -1175,6 +1175,29 @@ describe("mcp review app", () => {
         expect(slot().querySelector('[data-action="open"]')).not.toBeNull();
       });
 
+      test("a slow panel loads on behind the notice, and its buttons take its place", async () => {
+        const realTimeout = globalThis.setTimeout;
+        let late: (() => void) | undefined;
+        globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+          if (ms === 5_000) { late = fn; return 0; }
+          return realTimeout(fn, ms);
+        }) as typeof setTimeout;
+        try {
+          await show();
+        } finally {
+          globalThis.setTimeout = realTimeout;
+        }
+        const slow = panel();
+        late!();
+        expect(slot().textContent).toBe("The buttons have not loaded.Try againOpen in Intelligence");
+        expect(panel()).toBe(slow);
+        says({ type: "intelligence:embed-ready", revision: 1 });
+        says({ type: "intelligence:embed-height", height: 60 });
+        expect(slot().textContent).toBe("");
+        expect(slow!.classList.contains("pending")).toBe(false);
+        expect(slot().classList.contains("settling")).toBe(true);
+      });
+
       test("a panel that keeps showing another version is given up, not loaded for ever", async () => {
         await show();
         for (let i = 0; i < 4; i++) {
@@ -1183,7 +1206,7 @@ describe("mcp review app", () => {
           await settle();
         }
         expect(panel()).toBeNull();
-        expect(slot().textContent).toContain("The buttons did not load.");
+        expect(slot().textContent).toContain("The buttons have not loaded.");
       });
 
       test("the phone's keyboard does not shrink the text above it", async () => {

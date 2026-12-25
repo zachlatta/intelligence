@@ -1137,6 +1137,37 @@ WHERE t.id = '$ID' LIMIT 1`;
       render();
     reportSize();
   }
+  function openButton(url) {
+    if (!url)
+      return [];
+    const open = el("button", "primary", "Open in Intelligence");
+    open.type = "button";
+    open.dataset.action = "open";
+    open.addEventListener("click", () => openLink(url));
+    return [open];
+  }
+  function panelMissing(url) {
+    const box = el("div", "embed-wait");
+    const said = el("p", "error", embedLinkEnded ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence." : "The buttons have not loaded.");
+    said.setAttribute("role", "alert");
+    const acts = el("div", "read-actions");
+    if (!embedLinkEnded) {
+      const retry = el("button", "secondary", "Try again");
+      retry.type = "button";
+      retry.dataset.action = "retry-panel";
+      retry.addEventListener("click", () => {
+        embedFor = "";
+        embedState = "idle";
+        embedMismatches = 0;
+        lastRender = "";
+        render();
+      });
+      acts.append(retry);
+    }
+    acts.append(...openButton(url));
+    box.append(said, acts);
+    return box;
+  }
   function whenNear(slot, load) {
     if (typeof IntersectionObserver === "undefined")
       return load();
@@ -1196,8 +1227,13 @@ WHERE t.id = '$ID' LIMIT 1`;
     embedFrame = frame;
     slot.replaceChildren(...wait ? [wait] : [], frame);
     embedTimer = setTimeout(() => {
-      if (embedState === "loading")
-        embedFailed();
+      if (embedState !== "loading")
+        return;
+      if (!compactMode)
+        return embedFailed();
+      slot.querySelector(".embed-wait")?.replaceWith(panelMissing(t?.url ?? ""));
+      settle(slot);
+      reportSize();
     }, EMBED_READY_TIMEOUT_MS);
   }
   function statusLabel() {
@@ -2488,15 +2524,6 @@ WHERE t.id = '$ID' LIMIT 1`;
       acts.append(...buttons);
       ownButtons(embedSlot, kind, ...buttons.length ? [acts] : []);
     };
-    const openButton = () => {
-      if (!t.url)
-        return [];
-      const open = el("button", "primary", "Open in Intelligence");
-      open.type = "button";
-      open.dataset.action = "open";
-      open.addEventListener("click", () => openLink(t.url));
-      return [open];
-    };
     if (state.groupOutcomes) {
       const again = el("button", "primary", "Review again");
       again.type = "button";
@@ -2504,7 +2531,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       again.addEventListener("click", reviewGroupAgain);
       actions("again", "read-actions", ...pending && !state.actionBusy ? [again] : []);
     } else if (tooLargeDiff) {
-      actions("open", "read-actions", ...openButton());
+      actions("open", "read-actions", ...openButton(t.url));
     } else if (isBotGroup) {
       const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
       const noBtn = el("button", "secondary", "Not now");
@@ -2521,25 +2548,9 @@ WHERE t.id = '$ID' LIMIT 1`;
     } else {
       syncEmbed(embedSlot, t, true);
       if (!embedFor) {
-        actions("open", "read-actions", ...openButton());
+        actions("open", "read-actions", ...openButton(t.url));
       } else if (embedState === "unavailable") {
-        const said = el("p", "error", embedLinkEnded ? "The link for these buttons has ended. Reload the chat for a new one, or open it in Intelligence." : "The buttons did not load.");
-        said.setAttribute("role", "alert");
-        const acts = el("div", "read-actions");
-        if (!embedLinkEnded) {
-          const retry = el("button", "secondary", "Try again");
-          retry.type = "button";
-          retry.dataset.action = "retry-panel";
-          retry.addEventListener("click", () => {
-            embedFor = "";
-            embedState = "idle";
-            embedMismatches = 0;
-            render();
-          });
-          acts.append(retry);
-        }
-        acts.append(...openButton());
-        ownButtons(embedSlot, "failed", said, acts);
+        ownButtons(embedSlot, "failed", panelMissing(t.url));
       }
     }
     detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
