@@ -668,10 +668,16 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 			nullable(rt.ID), now, turnOf(rt)); err != nil {
 			return err
 		}
+		// A run's child does not name bot_turn_id: a broker released before the server has migrated
+		// may not write it yet.
+		owner, ownerID := "run_credential_id", rt.ID
+		if rt.ID == "" {
+			owner, ownerID = "bot_turn_id", rt.Owner.BotTurnID
+		}
 		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
-			(account_id, run_credential_id, bot_turn_id, kind, host, upstream_ref, delivery, minted_at, expires_at)
-			VALUES ($1, $2::uuid, $3::uuid, 'pdw_token', $4, $5, 'proxy', $6, $7) RETURNING id::text`,
-			rt.AccountID, nullable(rt.ID), turnOf(rt), rt.Host, child.ID, now, expires).Scan(&h.credID); err != nil {
+			(account_id, `+owner+`, kind, host, upstream_ref, delivery, minted_at, expires_at)
+			VALUES ($1, $2::uuid, 'pdw_token', $3, $4, 'proxy', $5, $6) RETURNING id::text`,
+			rt.AccountID, ownerID, rt.Host, child.ID, now, expires).Scan(&h.credID); err != nil {
 			return err
 		}
 		return b.audit(ctx, tx, event{account: rt.AccountID, kind: "mint", root: rt, derived: h.credID, name: pol.name, delivery: "proxy",

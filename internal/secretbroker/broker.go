@@ -597,10 +597,13 @@ func (b *Broker) gatewayAnyRootIn(ctx context.Context, q querier, hash []byte, h
 	if err != nil {
 		return root{}, nil, err
 	}
-	if rootID == nil && (turnID == nil || expires == nil) || revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
+	if revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
 		return root{}, nil, ErrUnauthorized
 	}
 	if rootID == nil {
+		if turnID == nil || expires == nil {
+			return root{}, nil, ErrUnauthorized
+		}
 		return root{AccountID: account, Owner: Owner{BotTurnID: *turnID}, Host: host, HardExpiresAt: *expires}, routes, nil
 	}
 	rt, err := b.liveAnyRootIn(ctx, q, `id = $1::uuid`, *rootID)
@@ -902,6 +905,13 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 		FROM run_credentials rc
 		WHERE rc.id = d.run_credential_id AND rc.revoked_at IS NOT NULL
 		  AND d.kind IN ('vault_secret', 'pdw_token') AND d.revoked_at IS NULL`); err != nil {
+		return 0, err
+	}
+	// A turn's end revokes its PDW child in the database; one recorded just after is revoked here.
+	if _, err := b.DB.Exec(ctx, `UPDATE derived_credentials d SET revoked_at = $1
+		FROM bot_turns t
+		WHERE t.id = d.bot_turn_id AND t.status NOT IN ('starting', 'running')
+		  AND d.kind = 'pdw_token' AND d.revoked_at IS NULL`, now); err != nil {
 		return 0, err
 	}
 	n, err := b.sweepPDW(ctx, now)
