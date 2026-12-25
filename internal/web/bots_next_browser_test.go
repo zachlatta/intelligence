@@ -37,6 +37,7 @@ type botsNextDemo struct {
 	ts         *testServer
 	d          dbtest.DB
 	srv        *httptest.Server
+	watched    *watchedServer // what srv serves, demo itself
 	hostKey    string
 	transcript *runPageDemo
 	workflow   string // that bots propose runs of
@@ -64,7 +65,8 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	t.Helper()
 	demo := &botsNextDemo{}
 	// Its address is known from the start, and it serves once the demo is complete.
-	demo.srv = httptest.NewUnstartedServer(demo)
+	demo.watched = watchServer(t, demo)
+	demo.srv = httptest.NewUnstartedServer(demo.watched)
 	t.Cleanup(func() {
 		demo.srv.CloseClientConnections()
 		demo.srv.Close()
@@ -459,7 +461,7 @@ func TestBotsNextBrowser(t *testing.T) {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
-			skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bots_next_browser.py"),
+			skipped, out, err := runner.runWatched(t.Context(), demo.watched, filepath.Join("testdata", "bots_next_browser.py"),
 				demo.URL, demo.CookieName, demo.CookieValue, part)
 			if err != nil {
 				t.Fatal(err)

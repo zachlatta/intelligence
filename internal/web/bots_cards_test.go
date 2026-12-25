@@ -651,7 +651,8 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
 	})
 	ts := h.(*testServer)
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	watched := watchServer(t, anon(h))
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
 	srv.Start()
 	t.Cleanup(srv.Close)
 
@@ -860,7 +861,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
 		args = append(args, shotDir)
 	}
-	skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), args...)
+	skipped, out, err := runner.runWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -892,7 +893,8 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 		c.SecretBox = testSecretBox(t)
 	})
 	ts := h.(*testServer)
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	watched := watchServer(t, anon(h))
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
 	srv.Start()
 	t.Cleanup(srv.Close)
 
@@ -933,7 +935,7 @@ func TestBotChatSecretSignoffBrowser(t *testing.T) {
 		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
 	}
 
-	skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
+	skipped, out, err := runner.runWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
 		baseURL, "someone", testPassword, slotToken, slotPEM, os.Getenv("APPROVAL_CARDS_SHOT_OUT"))
 	if err != nil {
 		t.Fatal(err)

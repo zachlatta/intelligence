@@ -21,7 +21,7 @@ func TestChannelsBrowser(t *testing.T) {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
-			skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bots_comms_browser.py"),
+			skipped, out, err := runner.runWatched(t.Context(), demo.watched, filepath.Join("testdata", "bots_comms_browser.py"),
 				demo.URL, demo.CookieName, demo.CookieValue, part)
 			if err != nil {
 				t.Fatal(err)
