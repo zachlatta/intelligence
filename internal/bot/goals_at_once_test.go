@@ -292,7 +292,6 @@ func TestTheDatabaseRefusesAThirdGoal(t *testing.T) {
 	}
 }
 
-// simulated is what spin saw.
 type simulated struct {
 	kinds   []string // what started, in order: a goal's title, else the turn's kind
 	most    int      // goal rounds at work at once, at most

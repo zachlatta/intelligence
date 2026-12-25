@@ -338,6 +338,7 @@ func TestNeedsYouDropsAFailedMessageForAQueuedAnswer(t *testing.T) {
 		ID string `json:"id"`
 	}
 	decodeBotBody(t, rec.Body.Bytes(), &side)
+	needsExec(t, d, `UPDATE bots SET max_goals = 1 WHERE id = $1`, b.ID)
 	for title, status := range map[string]string{"Water the plants": "active", "Plan the beds": "needs_input"} {
 		needsExec(t, d, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, blocked_reason, created_by, updated_at)
 			SELECT account_id, id, $2, $3, 'o', $4, 'Which bed?', 'owner', now() FROM bots WHERE id = $1`, b.ID, side.ID, title, status)

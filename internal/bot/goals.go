@@ -367,7 +367,6 @@ func eachGoal(goals []Goal, sep string, say func(Goal) string) string {
 	return strings.Join(out, sep)
 }
 
-// goalNames are goals by id and title.
 func goalNames(goals []Goal) string {
 	return eachGoal(goals, "; ", func(g Goal) string { return g.ID[:8] + ": " + g.Title })
 }
