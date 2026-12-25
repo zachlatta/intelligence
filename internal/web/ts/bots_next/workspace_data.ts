@@ -14,12 +14,19 @@ const EMPTY: Answer = { rows: undefined, error: "" };
 const answers = new Map<string, Answer>();
 const listeners = new Set<() => void>();
 const shown = new Map<string, number>();
+const came = new Map<string, number>(); // by query, which ask its rows are the answer to
+let asks = 0;
 
 async function ask(query: string): Promise<void> {
+  const mine = ++asks;
   let answer: Answer;
   try {
-    answer = { rows: await querySQLRows(query, { redirectOnUnauthorized: true }), error: "" };
+    const rows = await querySQLRows(query, { redirectOnUnauthorized: true });
+    if (mine < (came.get(query) ?? 0)) return; // the answer to a later ask is in already
+    came.set(query, mine);
+    answer = { rows, error: "" };
   } catch (err) {
+    if (mine < (came.get(query) ?? 0)) return;
     answer = { rows: answers.get(query)?.rows, error: err instanceof Error ? err.message : String(err) };
   }
   if (JSON.stringify(answer) === JSON.stringify(answers.get(query))) return;

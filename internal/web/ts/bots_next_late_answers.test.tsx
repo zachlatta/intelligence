@@ -5,7 +5,7 @@ import type { BotRosterRow, BotStreamState } from "./api/types.gen.ts";
 import { App } from "./bots_next/app.tsx";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
-import { resetQueriesForTest } from "./bots_next/workspace_data.ts";
+import { refresh, resetQueriesForTest } from "./bots_next/workspace_data.ts";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 
@@ -125,4 +125,34 @@ describe("while an answer is late", () => {
     expect([role().selectionStart, role().selectionEnd]).toEqual([2, 4]);
   });
 
+  test("an older question that fails does not take the place of a newer answer", async () => {
+    await openSettings();
+    holds = /FROM bot_routines/;
+    await tab("Routines");
+    const asked = held.shift();
+    void refresh();
+    await settle();
+    await held.shift()?.answer([]);
+    const says = (): string => document.querySelector("[role=tabpanel]")?.textContent ?? "";
+    const whole = says();
+    expect(whole).toContain("New routine");
+    await asked?.fail();
+    expect(says()).toBe(whole);
+  });
+
+  test("settings saved, left and opened again before the save has ended are as saved, in whatever order the answers come", async () => {
+    await openSettings();
+    write("After");
+    flushSync(() => document.querySelector("form[aria-label='Bot settings']")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await tab("Memory");
+    await tab("Settings");
+    const asked = held.shift(); // as it opened, so before the save
+    saved?.();
+    await settle();
+    expect(held).toHaveLength(1); // asked again, as it is saved
+    await held.shift()?.answer([settings("After")]);
+    expect(role().value).toBe("After");
+    await asked?.answer([settings("Before")]);
+    expect(role().value).toBe("After");
+  });
 });
