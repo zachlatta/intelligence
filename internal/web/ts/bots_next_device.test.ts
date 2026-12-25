@@ -94,6 +94,21 @@ describe("an app opened from the device", () => {
     expect(local.keys("draft:").length).toBe(1);
   });
 
+  test("a stream that is cut off while the server takes its time does not make it say that it is offline", async () => {
+    const real = globalThis.setTimeout;
+    const after: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms = 0) => { after.push(ms); return real(fn, ms >= 4000 && ms < 15_000 ? 1 : ms); }) as unknown as typeof setTimeout;
+    try {
+      chat().onerror?.();
+      FakeEventSource.sources[0]?.onerror?.();
+      await new Promise((r) => real(r, 20));
+    } finally {
+      globalThis.setTimeout = real;
+    }
+    expect(after).toContain(4000);
+    expect([state().offline, state().offlineUpdated]).toEqual([false, ""]);
+  });
+
   test("says that it is offline when the server cannot be reached, and is as it should be once it can", async () => {
     page(new TypeError("Failed to fetch"));
     await wait();

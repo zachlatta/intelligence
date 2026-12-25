@@ -11,6 +11,9 @@ const SAVED_CHATS = "/__offline_has_copy";
 // If the server accepts TCP but does not answer within this window, serve the static Bots page
 // so a hung link opens the saved copy without treating a normal 1–3 s phone load as offline.
 const OFFLINE_NAV_TIMEOUT_MS = 4000;
+// A chat's address waits this long at most to know whether the chat is saved here, once the server has
+// answered: so a saved one opens the same way each time, and storage that hangs holds up nothing.
+const LOOKUP_MS = 300;
 
 function isBotsPath(pathname) {
   return pathname === "/bots" || pathname.startsWith("/bots/");
@@ -155,11 +158,19 @@ function navigateBots(event, ev) {
       // without one, a slow (>4 s) working server must finish loading the live app.
       timer = setTimeout(() => finish(shellResponse(shell, false)), OFFLINE_NAV_TIMEOUT_MS);
     });
-    // Resolve healthy online responses immediately without waiting for CacheStorage reads.
+    // Resolve healthy online responses immediately without waiting for CacheStorage reads, but for a chat's.
     network.then(
       (res) => {
         if (!isProxyFailure(res)) {
-          finish(res);
+          if (new URL(event.request.url).pathname.split("/").length !== 3) {
+            finish(res);
+            return;
+          }
+          const late = setTimeout(() => finish(res), LOOKUP_MS);
+          kept.then(() => {
+            clearTimeout(late);
+            finish(res);
+          });
           return;
         }
         kept.then(([shell]) => finish(shell ? shellResponse(shell, false) : res));

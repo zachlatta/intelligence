@@ -936,7 +936,12 @@ export class Engine {
       return;
     }
     this.streamDown = true;
-    this.offlineTimer ??= setTimeout(() => (this.fromDevice ? this.unreachable() : this.store.set({ offline: true })), OFFLINE_AFTER_MS);
+    this.offlineTimer ??= setTimeout(() => {
+      this.offlineTimer = undefined;
+      // a page opened from the device has asked the server for more, which fails at once when it is away: until
+      // then it is only slow, whatever becomes of one stream
+      if (!this.fromDevice) this.store.set({ offline: true });
+    }, OFFLINE_AFTER_MS);
   }
 
   /**

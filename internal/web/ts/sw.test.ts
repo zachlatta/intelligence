@@ -285,6 +285,19 @@ describe("a saved chat", () => {
     expect(await (await answer)?.text()).toContain('data-offline-shell="saved"');
   });
 
+  test("opens from the device also when the server answers first, but not when the device's storage hangs", async () => {
+    const live = new Response("the server's page", { headers: { "X-Intelligence-App": "1" } });
+    const slowly = kept(V1, [CHIEF]);
+    const get = slowly.get.bind(slowly);
+    slowly.get = ((k: string) => new Promise((r) => setTimeout(() => r(get(k)), 30))) as never;
+    expect(await ((await navigate(loadWorker({ caches: slowly }), Promise.resolve(live), at("/bots/chief"))) as Response).text()).toContain('data-offline-shell="saved"');
+    const hangs = kept(V1, [CHIEF]);
+    hangs.get = (() => new Promise(() => {})) as never;
+    let answer: Promise<Response> | undefined;
+    loadWorker({ caches: hangs }).on("fetch")({ request: { mode: "navigate", method: "GET", url: at("/bots/chief") }, preloadResponse: Promise.resolve(live), respondWith: (p: Promise<Response>) => { answer = p; }, waitUntil: () => {} });
+    expect(await answer).toBe(live);
+  });
+
   test("any other address goes to the server", async () => {
     for (const path of ["/bots", "/bots?about=1", "/bots/", "/bots/scout", "/bots/channels", "/bots/channels/general", "/bots/chief/pages/plan", "/bots/chief?thread=t2",
       "/bots/chief?message=9", "/bots/chief?other=1"]) expect([path, await opens(path)]).toEqual([path, "the server's page"]);
