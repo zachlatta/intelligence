@@ -9,6 +9,7 @@
 //	intelligence readme     print the SQL guide: where things live and example queries
 //	intelligence broker     enroll a subscription login for devboxes to lease, or wipe a devbox's leased credentials
 //	intelligence runtime-image build, check and publish the V2 run container image (deploy/runtime)
+//	intelligence clean-transcripts find, and with --apply hide, the secrets in transcript entries stored before new ones were hidden
 //	intelligence vapid-keys generate a VAPID key pair and print VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT
 //	intelligence version    print this binary's version
 package main
@@ -146,12 +147,14 @@ func main() {
 	case "environment":
 		// checks a repository's .intelligence/environment.yaml, offline
 		os.Exit(runEnvironment(os.Args[2:], os.Stdout, os.Stderr))
+	case "clean-transcripts":
+		os.Exit(fleet.CleanCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "vapid-keys":
 		err = runVAPIDKeys(os.Args[2:], os.Stdout)
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, environment, clean-transcripts, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -218,7 +221,10 @@ type serverSettings struct {
 	EmailInterval time.Duration // EMAIL_POLL_INTERVAL, default 1s
 	Google        *email.Google
 	EmailKey      *email.Keyring
-	PublicURL     string // PUBLIC_URL: the server's origin, for Google's redirect; default each request's
+	// EMBED_SIGNING_KEY (optional) signs the links that review cards frame; at least 32 characters. Unset:
+	// a key derived from the read-only role's password. A new value ends every link handed out before.
+	EmbedSigningKey string
+	PublicURL       string // PUBLIC_URL: the server's origin, for Google's redirect; default each request's
 	// WORKFLOW_QUEUE_CPU_PCT, WORKFLOW_QUEUE_MEM_PCT, WORKFLOW_QUEUE_MEM_PEAK_PCT and
 	// WORKFLOW_QUEUE_LOAD_PER_CPU: when a host is near capacity, so a new workflow run queues; each
 	// defaults to workflow.DefaultLimits (85, 80, 95 and 1.5), and 0 or "off" turns it off.
@@ -378,6 +384,9 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		c.VoiceMemoInterval = d
 	}
 	c.PublicURL = getenv("PUBLIC_URL")
+	if c.EmbedSigningKey = strings.TrimSpace(getenv("EMBED_SIGNING_KEY")); c.EmbedSigningKey != "" && len(c.EmbedSigningKey) < 32 {
+		return c, errors.New("EMBED_SIGNING_KEY is too short: want at least 32 random characters")
+	}
 	if c.OutlinerURL, err = outlinerOrigin(getenv("OUTLINER_URL"), c.PublicURL); err != nil {
 		return c, err
 	}
@@ -752,7 +761,7 @@ func serve(ctx context.Context) error {
 	srv := &http.Server{
 		Addr: addr(os.Getenv),
 		Handler: web.New(web.Config{Context: ctx, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
-			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
+			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmbedSigningKey: []byte(c.EmbedSigningKey), EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 			OutlinerURL: c.OutlinerURL, PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),

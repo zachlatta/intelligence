@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/redact"
 )
 
 var (
@@ -35,6 +36,8 @@ type Entry struct {
 	Kind, Tool, Status, Text string
 }
 
+// StoreTranscript stores a batch of an agent's transcript as its host sent it, without the secrets in
+// it (storable). Everything that keeps or reads the entries later works from what is stored.
 func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptBatch, at time.Time) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		var known bool
@@ -62,12 +65,13 @@ func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptB
 				return ErrEpochChanged
 			}
 		}
-		for _, e := range b.Entries {
-			item, err := storable(e.Item)
-			if err != nil {
+		entries := slices.Clone(b.Entries)
+		for i := range entries {
+			e := &entries[i]
+			var err error
+			if e.Item, err = storable(e.Item); err != nil {
 				return err
 			}
-			e.Item = item
 			if _, err := tx.Exec(ctx, `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, turn_id, provider, at, item, received_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				ON CONFLICT (host, agent_id, seq_start) DO UPDATE SET seq_end = EXCLUDED.seq_end, turn_id = EXCLUDED.turn_id,
@@ -76,7 +80,7 @@ func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptB
 				return err
 			}
 		}
-		if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, b.Entries, at); err != nil {
+		if err := recordInterruptions(ctx, tx, b.Host, b.AgentID, entries, at); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, notifySQL, TranscriptTopic(b.Host, b.AgentID))
@@ -194,28 +198,30 @@ func (r *Registry) TranscriptCounts(ctx context.Context, host, agentID string) (
 	return entries, turns, tools, err
 }
 
-// storable is item ready for a jsonb column. Postgres text cannot hold NUL, which tool output
-// sometimes carries: each NUL in a string becomes U+FFFD.
+// storable is item ready for its jsonb column, with the secrets in its strings hidden (redact.JSON).
+// Postgres text cannot hold NUL, which tool output sometimes carries: each NUL in a string becomes
+// U+FFFD.
 func storable(item json.RawMessage) (json.RawMessage, error) {
 	if !json.Valid(item) {
 		return nil, errors.New("transcript entry item is not JSON")
 	}
-	if !bytes.Contains(item, []byte(`\u0000`)) {
-		return item, nil
+	if bytes.Contains(item, []byte(`\u0000`)) {
+		var v any
+		dec := json.NewDecoder(bytes.NewReader(item))
+		dec.UseNumber()
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(replaceNUL(v)); err != nil {
+			return nil, err
+		}
+		item = bytes.TrimRight(buf.Bytes(), "\n")
 	}
-	var v any
-	dec := json.NewDecoder(bytes.NewReader(item))
-	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(replaceNUL(v)); err != nil {
-		return nil, err
-	}
-	return json.RawMessage(bytes.TrimRight(buf.Bytes(), "\n")), nil
+	item, _, err := redact.JSON(item)
+	return item, err
 }
 
 func replaceNUL(v any) any {

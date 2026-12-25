@@ -796,3 +796,22 @@ func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbedSigningKeySetting(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	base := Config{DB: d.Owner, Readonly: d.Readonly}
+	a, b := base, base
+	a.EmbedSigningKey, b.EmbedSigningKey = []byte(strings.Repeat("a", 32)), []byte(strings.Repeat("b", 32))
+	keys := map[string]bool{}
+	for _, cfg := range []Config{base, a, b} {
+		key := string(deriveEmbedSignKey(cfg))
+		if key != string(deriveEmbedSignKey(cfg)) {
+			t.Error("the same settings gave two keys: links would end at each restart")
+		}
+		keys[key] = true
+	}
+	if len(keys) != 3 {
+		t.Errorf("%d different keys, want 3: unset, and one for each setting", len(keys))
+	}
+}

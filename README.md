@@ -108,6 +108,8 @@ One binary, with these commands:
   of the account's runs, private repositories or hosts, and says what to write instead.
 - `intelligence environment check [file]`: checks a repository's `.intelligence/environment.yaml`
   offline and prints what a V2 run would start with (Repository environments (V2), below).
+- `intelligence clean-transcripts`: run where the server runs, finds the secrets in transcript entries stored
+  before new ones were hidden, and hides them with `--apply` (Secrets in transcripts, below).
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
   `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` for Web Push notifications (`-subject mailto:you@example.com`).
 - `intelligence version`: prints the commit the binary was built from.
@@ -3020,8 +3022,8 @@ or a run's sign-off inline in the chat:
   proposal-targeted `workflow_prefill` results include a presigned `embedURL`
   (`<PUBLIC_URL>/embed/workflow-proposals/{id}?token=...`), which the card frames inside the chat
   without needing cookies or an embedded login (third-party and partitioned cookies are dropped in
-  sandboxed MCP App hosts). Each token is HMAC-SHA256 signed with a server-only key derived from
-  the database read-only role password, scoped strictly to one account and one proposal UUID,
+  sandboxed MCP App hosts). Each token is HMAC-SHA256 signed with a server-only key
+  (`EMBED_SIGNING_KEY`, or by default one derived from the database read-only role password), scoped strictly to one account and one proposal UUID,
   expires after 24 hours, and is invalidated automatically if the account's password changes.
   Approve and reject (`POST /embed/api/workflow-proposals/{id}/approve|reject`) require that
   presigned token in `X-Embed-Token`, `sameOrigin` and `application/json`, and read or set no
@@ -3186,7 +3188,8 @@ that asked can never sign off its own work. Each presigned embed token is strict
 and one proposal, schedule, agent token request or run (a run's for one ask) (never a general session, never
 accepted on `/api/*` or `/api/sql`, never valid for another, and never able to undo, sign off or answer
 asks on its own: a sign-off's link does so only with the account password typed beside it), expires after 24
-hours, and is invalidated on password change; `resources/read` returns no secrets or tokens, and
+hours, and is invalidated on password change and when the signing key changes (`EMBED_SIGNING_KEY`). Whoever
+has the link can use it until then, so stored transcripts hide its token (Secrets in transcripts); `resources/read` returns no secrets or tokens, and
 `/embed/*` refuses any `Authorization` header. When `PUBLIC_URL` is not configured, no `embedURL`
 is minted and approval requires opening `approvalURL` in a signed-in browser. The inner approval
 iframe runs on Intelligence's own origin (or, under a sandbox without `allow-same-origin`, on an
@@ -7340,7 +7343,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   or result advertises `_meta.ui.resourceUri`) mount inline under bot replies inside a pure native
   MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
   fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
-  `embedURL`s on read (never stored in Postgres). A card sent again reaches its running app only when
+  `embedURL`s on read (`bot_mcp_app_invocations` keeps none, and a stored transcript hides their tokens). A card sent again reaches its running app only when
   what it says changed or the app's link has expired, so a panel being filled in is not reloaded. First-party `ui://intelligence/review` apps
   forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, deciding one change for
   the ticked bots of a group, and undoing a proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
@@ -7894,6 +7897,35 @@ agent, which starts a closed agent again. An agent's transcript is copied while 
 kept after Paseo closes it; one closed before syncing reached it has none until it is opened again.
 A transcript goes when its agent is gone from a connected host's report (archived), unless a
 workflow run retains that agent or it ran a bot's turn; a host that loses its daemon keeps its transcripts.
+
+**Secrets in transcripts.** Before an entry is stored, what looks like a secret in any string of its item
+(object keys too) becomes `[REDACTED]`, and `kind`, `text` and what is made from them (interruptions, a
+bot's final answer, handoffs) read the hidden copy. An entry sent again is hidden again. The rules are in
+`internal/redact`, one set shared with session handoffs. Stored entries get only its precise ones: passwords in
+URLs, private keys (also only their start or end), keys and tokens of known shape, signed tokens (JWTs),
+password hashes, and the tokens of embed links.
+
+A URL's password is what stands between `user:` and the last `@` before its host, also when it starts with an
+`@` or the URL's slashes are escaped (`:\/\/`): 4 characters or more, or fewer with an `@` among them. A database
+URL's may hold `/`, `?` and `#` before its first `@`, and is hidden when cut off too. Left out:
+
+- a password in a URL's query (`?password=`, `?pwd=`), or after a user name that holds an `@` or is over 64
+  characters;
+- one that starts with `'`, `{`, `[`, `*` or `%(`, is `$` and capitals only (also up to its first `@`), or is a
+  lone `%` or `$` up to its first `@`;
+- one that holds a double quote, a backtick, `<`, `>`, a space or a backslash; in a database URL a `/` first,
+  after one or two digits or after the first `@`, or any `/` when the scheme is in capitals; in any other URL a
+  `/`, `?` or `#`;
+- what reads as something after the URL: a port and then a comma, `;`, `&` or the like, and what follows such a
+  mark after an `@` and a name with a dot (a URL, a comma and an address: the address stays).
+
+Also left out, since they would change ordinary code: `NAME=value` and `"name": "value"` by the name alone,
+headers, and command-line flags. Nor is a secret found that is split between two entries or two strings of a
+list, or encoded (base64).
+
+`intelligence clean-transcripts`, run where the server runs, finds the entries stored before by the same rules and
+prints each one's agent id, seq and rule names; with `--apply` it hides them. It reads at most `--limit` entries and
+says where to go on.
 
 **A bot's agent stays readable once archived.** As an agent a bot turn names (`bot_turns.host`,
 `agent_id`) leaves the host's reports, its last row and its workspace's are kept in `bot_turn_agents`
@@ -9456,6 +9488,9 @@ Server:
 - `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
   in view is too long for the owner is sent back to the bot once (Length of a reply, above). Anything else
   stops the server.
+- `EMBED_SIGNING_KEY`: optional; at least 32 random characters that sign the links review cards frame
+  (`/embed/...?token=`). Unset, the key is derived from the read-only role's password. Set or change it to
+  end every link handed out before; cards mint new ones.
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.

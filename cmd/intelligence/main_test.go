@@ -469,6 +469,21 @@ func TestServerConfigReadsTheOutlinersAddress(t *testing.T) {
 	}
 }
 
+func TestServerConfigReadsTheEmbedSigningKey(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
+	if c, err := serverConfig(env(base)); err != nil || c.EmbedSigningKey != "" {
+		t.Errorf("unset: %q, %v; want none and no error", c.EmbedSigningKey, err)
+	}
+	base["EMBED_SIGNING_KEY"] = strings.Repeat("k", 32)
+	if c, err := serverConfig(env(base)); err != nil || c.EmbedSigningKey != strings.Repeat("k", 32) {
+		t.Errorf("set: %q, %v", c.EmbedSigningKey, err)
+	}
+	base["EMBED_SIGNING_KEY"] = "short"
+	if _, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "EMBED_SIGNING_KEY") {
+		t.Errorf("too short: %v", err)
+	}
+}
+
 func TestServerConfigTurnsEmailTriggersOnWithBothGoogleSettings(t *testing.T) {
 	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
 	if c, err := serverConfig(env(base)); err != nil || c.Google != nil || c.EmailKey != nil {
