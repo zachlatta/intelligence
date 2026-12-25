@@ -203,7 +203,7 @@ func TestV2ScheduledRunEndsItsSchedule(t *testing.T) {
 	if page := get(t, g.h, "/schedules/"+id, nil).Body.String(); !strings.Contains(page, "may end this schedule") {
 		t.Error("the approval page does not say its runs may end it")
 	}
-	if rec := call(t, g.h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+	if rec := call(t, g.h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", versionBody(shownVersion(t, g.h, id, "approve")), sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("approve: %d %s", rec.Code, rec.Body)
 	}
 	run := g.fired(id)

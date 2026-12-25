@@ -95,28 +95,38 @@ func (a *app) updateSchedule(account int64, actor schedule.Actor) http.HandlerFu
 	}
 }
 
+// scheduleSeen reads {"version"}, the schedule's updated_at in microseconds as the caller read it: what
+// changed since is refused (412). It is nil when none is named, which a browser must when it approves, and
+// when it resumes or runs a schedule never approved (400).
+func scheduleSeen(w http.ResponseWriter, r *http.Request) (*time.Time, bool) {
+	var req struct {
+		Version string `json:"version"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return nil, false
+	}
+	if req.Version == "" {
+		return nil, true
+	}
+	at, ok := parseScheduleVersion(req.Version)
+	if !ok {
+		http.Error(w, "version: want the schedule's updated_at in microseconds", http.StatusBadRequest)
+		return nil, false
+	}
+	return &at, true
+}
+
 // scheduleAction: POST /api/workflow-schedules/{id}/pause, /resume, /approve and /keep-model (turn
 // down the change of model that waits for approval) with {}, and DELETE /api/workflow-schedules/{id}:
-// 204. approve takes {"version"}, the schedule's updated_at in microseconds as the approver read it,
-// and refuses (412) what changed since.
+// 204. approve and resume take {"version"} (scheduleSeen).
 func (a *app) scheduleAction(action string) func(int64, schedule.Actor) http.HandlerFunc {
 	return func(account int64, actor schedule.Actor) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			var seen *time.Time
-			if action == "approve" {
-				var req struct {
-					Version string `json:"version"`
-				}
-				if !decodeJSON(w, r, &req) {
+			if action == "approve" || action == "resume" {
+				var ok bool
+				if seen, ok = scheduleSeen(w, r); !ok {
 					return
-				}
-				if req.Version != "" {
-					at, ok := parseScheduleVersion(req.Version)
-					if !ok {
-						http.Error(w, "version: want the schedule's updated_at in microseconds", http.StatusBadRequest)
-						return
-					}
-					seen = &at
 				}
 			} else if r.Method != http.MethodDelete || r.ContentLength > 0 {
 				var req struct{}
@@ -130,12 +140,15 @@ func (a *app) scheduleAction(action string) func(int64, schedule.Actor) http.Han
 			case "pause":
 				err = a.schedules.Pause(r.Context(), account, actor, id)
 			case "resume":
-				err = a.schedules.Resume(r.Context(), account, actor, id)
+				err = a.schedules.Resume(r.Context(), account, actor, id, seen)
 			case "approve":
-				if seen != nil {
+				switch {
+				case seen != nil:
 					err = a.schedules.ApproveSeen(r.Context(), account, actor, id, *seen)
-				} else {
-					err = a.schedules.Approve(r.Context(), account, actor, id)
+				case actor.Browser:
+					err = schedule.ErrUnseen
+				default:
+					err = a.schedules.Approve(r.Context(), account, actor, id) // refuses a host key
 				}
 			case "keep-model":
 				err = a.schedules.KeepModel(r.Context(), account, actor, id)
@@ -151,14 +164,14 @@ func (a *app) scheduleAction(action string) func(int64, schedule.Actor) http.Han
 	}
 }
 
-// runScheduleNow: POST /api/workflow-schedules/{id}/run with {}: 201 {"runId"}.
+// runScheduleNow: POST /api/workflow-schedules/{id}/run with {} or {"version"} (scheduleSeen): 201 {"runId"}.
 func (a *app) runScheduleNow(account int64, actor schedule.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct{}
-		if !decodeJSON(w, r, &req) {
+		seen, ok := scheduleSeen(w, r)
+		if !ok {
 			return
 		}
-		run, err := a.schedules.RunNow(r.Context(), account, actor, r.PathValue("id"))
+		run, err := a.schedules.RunNow(r.Context(), account, actor, r.PathValue("id"), seen)
 		if err != nil {
 			scheduleError(w, err)
 			return

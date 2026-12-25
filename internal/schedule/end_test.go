@@ -81,7 +81,7 @@ func TestRevisionCountsChangesNotFirings(t *testing.T) {
 		{"an edit", func() error { return f.svc.Update(f.ctx, f.account, browser, id, Patch{Input: ptr("Else.")}) }},
 		{"allowing its runs to end it", func() error { return f.svc.Update(f.ctx, f.account, browser, id, Patch{RunsMayEnd: ptr(true)}) }},
 		{"a pause", func() error { return f.svc.Pause(f.ctx, f.account, agent, id) }},
-		{"a resume", func() error { return f.svc.Resume(f.ctx, f.account, agent, id) }},
+		{"a resume", func() error { return f.svc.Resume(f.ctx, f.account, agent, id, nil) }},
 		{"a host's edit", func() error { return f.svc.Update(f.ctx, f.account, agent, id, Patch{Name: ptr("New")}) }},
 		{"an approval", func() error { return f.svc.Approve(f.ctx, f.account, browser, id) }},
 		// A server from before versions writes the row without knowing the column.
@@ -137,7 +137,7 @@ func TestRunsMayEndWaitsForApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusPendingApproval || s.ApprovedAt != nil || !s.RunsMayEnd {
 		t.Fatalf("a host's change of the permission: %+v", s)
 	}
-	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id), 403)
+	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id, nil), 403)
 	f.hour()
 	if f.runs(id) != 0 {
 		t.Fatal("it fired before approval")
@@ -324,7 +324,7 @@ func TestEndOfAnEndedAndAResumedSchedule(t *testing.T) {
 	if _, err := f.svc.EndFromRun(f.ctx, f.account, c, id, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.svc.Resume(f.ctx, f.account, browser, id); err != nil {
+	if err := f.svc.Resume(f.ctx, f.account, browser, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	_, err = f.svc.EndFromRun(f.ctx, f.account, c, id, "")

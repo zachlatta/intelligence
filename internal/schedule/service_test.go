@@ -428,10 +428,10 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 	if f.runs(id) != 0 {
 		t.Fatal("a pending schedule fired")
 	}
-	_, err := f.svc.RunNow(f.ctx, f.account, agent, id)
+	_, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
 	wantStatus(t, err, 403)
 	wantStatus(t, f.svc.Approve(f.ctx, f.account, agent, id), 403)
-	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id), 403)
+	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id, nil), 403)
 
 	if err := f.svc.Approve(f.ctx, f.account, browser, id); err != nil {
 		t.Fatal(err)
@@ -440,7 +440,7 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 		t.Fatalf("approved: %+v", s)
 	}
 	// Approved: the agent may run it now, pause it and resume it.
-	run, err := f.svc.RunNow(f.ctx, f.account, agent, id)
+	run, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
 	if err != nil || run == "" {
 		t.Fatalf("run now: %q %v", run, err)
 	}
@@ -448,7 +448,7 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 		t.Fatalf("manual firing %+v", fs)
 	}
 	// Run now again while that run is live: skip says so instead of starting another.
-	_, err = f.svc.RunNow(f.ctx, f.account, browser, id)
+	_, err = f.svc.RunNow(f.ctx, f.account, browser, id, nil)
 	wantStatus(t, err, 409)
 	if err := f.svc.Pause(f.ctx, f.account, agent, id); err != nil {
 		t.Fatal(err)
@@ -456,7 +456,7 @@ func TestHostKeySchedulesWaitForBrowserApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusPaused || s.NextFireAt != nil {
 		t.Fatalf("paused: %+v", s)
 	}
-	if err := f.svc.Resume(f.ctx, f.account, agent, id); err != nil {
+	if err := f.svc.Resume(f.ctx, f.account, agent, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Any change by a host key goes back for approval.
@@ -579,8 +579,8 @@ func TestAHostCanStageAPausedScheduleForApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusPaused || s.ApprovedAt != nil || s.NextFireAt != nil {
 		t.Fatalf("staged: %+v", s)
 	}
-	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id), 403)
-	_, err := f.svc.RunNow(f.ctx, f.account, agent, id)
+	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id, nil), 403)
+	_, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
 	wantStatus(t, err, 403)
 	f.clock.Set(f.clock.Now().Add(3 * time.Hour))
 	f.tick()
@@ -593,7 +593,7 @@ func TestAHostCanStageAPausedScheduleForApproval(t *testing.T) {
 	if s := f.get(id); s.Status != StatusPaused || s.ApprovedAt == nil || s.ApprovedBy != "alice" || s.NextFireAt != nil {
 		t.Fatalf("approved stays paused: %+v", s)
 	}
-	if err := f.svc.Resume(f.ctx, f.account, agent, id); err != nil {
+	if err := f.svc.Resume(f.ctx, f.account, agent, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s := f.get(id); s.Status != StatusActive || s.NextFireAt == nil {

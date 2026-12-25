@@ -3537,6 +3537,10 @@ Ending from a run (below) says.
   resumes it when it chooses, so a cutover from another scheduler starts it on the minute. In an
   MCP Apps chat such as T3 Code, `show_schedule` shows a schedule waiting for approval with an
   inline Approve that approves only the version shown (Inline review cards, above).
+- **Approved as read.** Approve in a browser names the version its page showed (`{"version"}`, the
+  schedule's `updated_at` in microseconds), and so do Resume and Run now on a schedule that was never
+  approved. A schedule changed since is `412`, and no version is `400`; either way nothing changes,
+  and the page says to review it again. Once approved, Resume and Run now need no version.
 - **Model.** `modelGroup` (a model group's token: Model groups, below), or `provider` and `model`
   (with `thinking`), replaces the workflow's orchestrator model for the schedule's runs. Either
   replaces the other; none is the workflow's own. A group is asked at each run.
@@ -3544,8 +3548,7 @@ Ending from a run (below) says.
   the schedule stays as it is, firing with its approved model, and the change waits beside it
   (`workflow_schedules.pending_model`). `/schedules` lists every such change with what each uses now
   and what was asked for, and approves one, or all it lists at once; **Keep current**
-  (`POST .../keep-model`) turns one down. An approval names the version shown (`{"version"}`, the
-  schedule's `updated_at` in microseconds), so a model asked for since is refused with `412`. Any
+  (`POST .../keep-model`) turns one down. An approval names the version shown, so a model asked for since is refused with `412`. Any
   other change with a host key, alone or with the model, still stops the schedule until it is
   approved.
 
@@ -3555,7 +3558,7 @@ Ending from a run (below) says.
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
 names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
 `"runsMayEnd"` lets its V2 runs end it, `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
-only) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
+only, with `{"version"}`: Approved as read, above) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
 signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
 schedules.
 
