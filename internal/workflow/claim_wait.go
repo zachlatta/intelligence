@@ -70,10 +70,10 @@ func claimHolderWait(ctx context.Context, tx pgx.Tx, r run, m Move) error {
 			continue
 		}
 		return bad("Not asked: run %s (%s) holds the claim on %s and is itself waiting on Zach, so this ask would only repeat its question to him. "+
-			"Wait on that run instead: intelligence workflow status --run %s --now 'Waiting on run %s, which holds %s' --waiting-on %s, then end your turn. "+
+			"Wait on that run instead: intelligence workflow status --run %s --now 'Waiting for another run that holds the claim' --waiting-on %s, then end your turn. "+
 			"When it lands or ends, Intelligence wakes this run with a notice (when it ends, its claim ends with it). "+
 			"If you have a different question for Zach, ask it with --blocked-by %s (other with a --why) and a note and --why that do not name that claim or that run.",
-			c.id, oneLine(c.summary), c.deliverable, r.ID, c.id, c.deliverable, c.id, strings.Join(BlockedByReasons, "|"))
+			c.id, oneLine(c.summary), c.deliverable, r.ID, c.id, strings.Join(BlockedByReasons, "|"))
 	}
 	return nil
 }

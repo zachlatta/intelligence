@@ -51,7 +51,7 @@ func (g pausedRig) exec(sql string, args ...any) {
 
 func (g pausedRig) pause() *time.Time {
 	g.t.Helper()
-	g.must(map[string]any{"move": "status", "now": "Stopped to make room on the host", "paused": true})
+	g.must(map[string]any{"move": "status", "now": "Stopped to make room on the host", "paused": true, "waitingOn": "room on the host"})
 	at := g.pausedAt()
 	if at == nil {
 		g.t.Fatal("status with paused did not say that the run is paused")
@@ -91,7 +91,7 @@ func TestARunSaysThatItIsPaused(t *testing.T) {
 		t.Errorf("paused, it is due at %v and its event says %q", eta, event)
 	}
 	// Said again, it is paused since the first time.
-	g.must(map[string]any{"move": "status", "now": "Still stopped to make room", "paused": true})
+	g.must(map[string]any{"move": "status", "now": "Still stopped to make room", "paused": true, "waitingOn": "room on the host"})
 	if again := g.pausedAt(); again == nil || !again.Equal(*first) {
 		t.Errorf("paused since %v, want %v", again, first)
 	}

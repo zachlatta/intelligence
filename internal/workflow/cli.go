@@ -31,7 +31,7 @@ The agents of a workflow run move it with these, on the run's host:
   project   --run <id> <directory>|none   the project finder's answer
   summarize --run <id> --summary <text>|@<file>|-   save a short task summary without moving the run
   status    --run <id> --now <sentence>|@<file>|- [--eta <RFC3339>] [--waiting-on <who>] [--paused]   report current activity without advancing;
-                                       --paused says the run has stopped for now, until it reports again without it, moves or is told to go on
+                                       --paused (with --waiting-on) says the run has stopped for now, until it reports again without it, moves or is told to go on
   next      --run <id> [--summary <text>|@<file>|-] [--recheck]
                                        this step is done; prints the next step (after the last, finishes the run).
                                        Leaving a V2 run's gate needs its mechanical checks and a review passing at the
@@ -639,6 +639,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	}
 	if err == nil && m.Paused && m.Move != "status" {
 		err = errors.New("--paused goes with status")
+	}
+	if err == nil && m.Paused && strings.TrimSpace(m.WaitingOn) == "" {
+		err = errors.New("--paused needs --waiting-on '<who or what>', such as 'room on the host', or the id of the run it waits for")
 	}
 	if err == nil && m.Test != "" && m.Move != "land" {
 		err = errors.New("--test goes with land")

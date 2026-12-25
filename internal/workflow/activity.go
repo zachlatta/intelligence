@@ -48,6 +48,9 @@ func activityValues(m Move) (string, *time.Time, error) {
 	if line == "" {
 		return "", nil, bad("current activity needs text before its clock annotation")
 	}
+	if err := plainStatus(line); err != nil {
+		return "", nil, err
+	}
 	if len(m.WaitingOn) > 80 || strings.ContainsFunc(m.WaitingOn, func(r rune) bool {
 		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
 	}) {

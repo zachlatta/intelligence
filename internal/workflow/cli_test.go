@@ -252,6 +252,7 @@ func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
 		{"cancel", "--run", "r1", "extra", "--why", "stop"},                  // cancel takes no positional arg
 		{"cancel", "--why", "stop"},                                          // no run
 		{"next", "--run", "r1", "--paused"},                                  // --paused is status's
+		{"status", "--run", "r1", "--now", "Stopped.", "--paused"},           // paused for what?
 	} {
 		if code, _, errOut := runCLI(t, home, "", args...); code == 0 || errOut == "" {
 			t.Errorf("%v: %d, want a usage error", args, code)

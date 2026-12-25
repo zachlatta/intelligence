@@ -5030,13 +5030,17 @@ The **Now** column and the top of each run page show the orchestrator's latest a
 when it was reported and its estimated completion time (or “ETA unknown”). Report it with
 `intelligence workflow status --run <id> --now 'Running the checks.' --eta <RFC3339>` (or `@<file>` / `-`).
 Omit `--eta` to replace a previous ETA with a history estimate when available. Activity must be one visible line of 1–280 characters.
+A line that holds a commit code or a run id is refused with what to write instead (`plainStatus`):
+people read it, and a run's id goes in `--waiting-on`. Words, dates, issue numbers and file names
+pass. A refusal changes nothing of the run.
 The host-authenticated moves route accepts `{"move":"status","now":"...","eta":"..."}`;
 it saves `workflow_runs.current_activity`, `activity_updated_at` and `activity_eta`, plus a
 `status` event, in one transaction without advancing the run. Normal account SQL isolation applies.
 Queued and ended runs refuse this move; a run waiting for a reply can still report activity.
 `--paused` (`"paused": true`) says that the run has stopped for now, such as to make room for another:
 `workflow_runs.paused_at` keeps since when, and its page and the runs table show **paused** rather
-than running. Only a running run can be paused, and it keeps its status, step, place and memory
+than running. It must say what it waits for, with
+`--waiting-on`: a few words, or a run's id. Only a running run can be paused, and it keeps its status, step, place and memory
 estimate: the flag is for readers, and neither the queue nor the stall watchdog reads it (add
 `--waiting-on <run id>` to pause for another run, which the watchdog then leaves alone as before). It
 ends by itself when the run reports again without it, makes any other move but `summarize`, gets

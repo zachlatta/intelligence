@@ -1789,7 +1789,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			r.Status = Running
 		}
 		if m.Paused && m.Move != "status" {
-			return bad("paused goes with status: intelligence workflow status --run %s --now '<why>' --paused", r.ID)
+			return bad("paused goes with status: intelligence workflow status --run %s --now '<why>' --paused --waiting-on '<who or what>'", r.ID)
 		}
 		msg, err = e.move(ctx, tx, r, m)
 		if err != nil {
@@ -1927,6 +1927,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			if modelWait {
 				waiting = ModelQuotaWaitingOn
 			}
+		}
+		if m.Paused && waiting == "" {
+			return "", bad("A paused run says what it waits for: add --waiting-on '<who or what>', such as 'room on the host', or the id of the run it waits for. Nothing changed: send the line again.")
 		}
 		estimated := false
 		if waiting != "" {

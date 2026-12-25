@@ -608,13 +608,13 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	} else {
 		fmt.Fprintf(&b, "%s\n\n", namesRule)
 	}
-	b.WriteString("Report current activity at the start and at each step change, and whenever you wait on an outside party or a long job for more than 10 minutes. Say what you are doing or waiting on in one plain sentence; never type clock times or the word since in the line. The status command records the time itself. For an external wait pass --waiting-on \"<who>\"; sign-off automatically shows waiting on Zach. When you stop to make room or are told to pause, add --paused, with --waiting-on <run id> when it is for another run; it ends by itself when you report again without it or move the run. Refresh while a long wait continues; do not leave an old line pretending to be current. Include an honest completion ETA as RFC3339 when known; omit --eta when unknown so the server can estimate from workflow history. Do not invent an ETA. This reports activity without advancing the run.\n\n")
+	b.WriteString("Report current activity at the start and at each step change, and whenever you wait on an outside party or a long job for more than 10 minutes. Say what you are doing or waiting on in one plain sentence, in words Zach knows: a line with a commit code or a run id is refused. Never type clock times or the word since in the line. The status command records the time itself. For an external wait pass --waiting-on \"<who>\"; sign-off automatically shows waiting on Zach. When you stop to make room or are told to pause, add --paused and say what for with --waiting-on: the run id when it is for another run, else a few words; it ends by itself when you report again without it or move the run. Refresh while a long wait continues; do not leave an old line pretending to be current. Include an honest completion ETA as RFC3339 when known; omit --eta when unknown so the server can estimate from workflow history. Do not invent an ETA. This reports activity without advancing the run.\n\n")
 	b.WriteString("Its steps:\n\n")
 	for i, s := range d.Steps {
 		fmt.Fprintf(&b, "%d. %s (%s, id %s)\n", i+1, s.Title, s.Kind, s.ID)
 	}
 	fmt.Fprintf(&b, "\nYou get one step at a time. Move the run with these commands:\n\n"+
-		"  intelligence workflow status --run %[1]s --now '<one plain sentence>' [--eta <RFC3339>] [--paused]    save current activity and ETA\n"+
+		"  intelligence workflow status --run %[1]s --now '<one plain sentence>' [--eta <RFC3339>] [--waiting-on <who or what>] [--paused]    save current activity and ETA\n"+
 		"  intelligence workflow answer --run %[1]s --channel email --message-id <sent-id> [--thread-id <thread-id>] [--sent-at <date>] [--checked]    record an answer to the requester\n"+
 		"  intelligence workflow answer --run %[1]s --steered-to <other run id> [--reason '<text>'] [--sent-at <handover time>]    another run took this request; its answer counts\n"+
 		"  intelligence workflow answer --run %[1]s --not-needed '<reason>'    no answer is due: the input is not a request\n"+
