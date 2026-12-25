@@ -1655,9 +1655,11 @@ def folds(browser):
 
         # it opens and closes in place
         y = lambda: fold.bounding_box()["y"]
-        was = y()
+        # where it is as the press arrives: Playwright may scroll the chat itself before that, when its first try at a click fails
+        fold.evaluate("f => f.addEventListener('pointerdown', () => { window.pressedAt = f.getBoundingClientRect().y; }, { once: true, capture: true })")
         fold.locator("button").click()
         expect(app.row("Reply 125.")).to_have_count(1)
+        was = app.page.evaluate("window.pressedAt")
         check(abs(y() - was) <= 1, f"opening a fold moved it from {was} to {y()}")
         app.chat.locator("[data-fold-close]").scroll_into_view_if_needed()
         app.still()  # at the chat's end the page puts its place right, which moves the button for some frames
@@ -2203,14 +2205,15 @@ def reply_details(browser):
 
         # it opens where it is, also at the chat's end, and closes the same
         y = lambda: line.bounding_box()["y"]
-        was = y()
         check(line.bounding_box()["height"] >= (43.5 if screen else 20), f"the line is {line.bounding_box()['height']} high")
         for state in [True, False, True, False]:
+            # where it is as the press arrives, as Playwright may scroll the chat itself before that
+            line.evaluate("l => l.addEventListener('pointerdown', () => { window.pressedAt = l.getBoundingClientRect().y; }, { once: true, capture: true })")
             line.click()
+            was = app.page.evaluate("window.pressedAt")
             check(more.evaluate("d => d.open") is state, "the line does not open and close it")
             app.still()
             check(abs(y() - was) <= 1 or not state, f"opening the details moved their line from {was} to {y()}")
-            was = y()
         check(app.page.evaluate(FITS), "the page is wider than the screen")
         end = app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop <= 2")
         expect(app.chat.locator("[data-to-end]")).to_have_count(0 if end else 1)
