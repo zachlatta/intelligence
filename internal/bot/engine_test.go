@@ -15,7 +15,8 @@ import (
 // engineFixture is a fixture with an engine and ann's connected host-1.
 type engineFixture struct {
 	*fixture
-	e *Engine
+	e    *Engine
+	dead []string // hosts that report no more (die)
 }
 
 func newEngineFixture(t *testing.T) *engineFixture {
@@ -49,7 +50,7 @@ func (f *engineFixture) host(account int64, name string) {
 func (f *engineFixture) pass() {
 	f.t.Helper()
 	// hosts stay connected and go on reporting as the clock moves
-	f.exec(`UPDATE hosts SET last_seen = $1, report_received_at = $1`, f.clock.Now())
+	f.exec(`UPDATE hosts SET last_seen = $1, report_received_at = $1 WHERE NOT name = ANY(coalesce($2::text[], '{}'))`, f.clock.Now(), f.dead)
 	if err := f.e.Pass(f.ctx); err != nil {
 		f.t.Fatal(err)
 	}

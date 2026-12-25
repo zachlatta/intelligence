@@ -178,21 +178,27 @@ func turnRank(t, b string) string {
 		WHEN ` + t + `.urgent THEN 2 ELSE 3 END`
 }
 
+// dispatchSQL is the turns that dispatch starts, in their order: at most $1, as of $2, where a bot with no
+// max_turns runs $3 at once.
+func dispatchSQL() string {
+	return `SELECT q.id::text, q.account_id FROM (
+			SELECT DISTINCT ON (t.bot_id, t.lane_id) t.id, t.account_id, t.created_at,
+				` + turnRank("t", "b") + ` AS rank,
+				(t.kind = 'comms' OR ` + hasPlace("t", "b", "coalesce(b.max_turns, $3::int)") + `) AS place FROM bot_turns t JOIN bots b ON b.id = t.bot_id
+			WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
+			  AND coalesce(CASE WHEN t.kind = 'comms' THEN t.topic_due_at ELSE t.start_retry_at END, $2) <= $2
+			  AND (t.kind <> 'comms' OR NOT ` + topicWaits("coalesce(b.max_turns, $3::int)", "$2") + `)
+			  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.lane_id = t.lane_id AND ` + blocksNextTurn("$2") + `)
+			ORDER BY t.bot_id, t.lane_id, CASE WHEN b.owner_main THEN ` + turnRank("t", "b") + ` END, t.created_at, t.id) q
+		WHERE q.place ORDER BY q.rank, q.created_at, q.id LIMIT $1`
+}
+
 // dispatch starts the next queued turn of each free lane of each active bot, in turnRank's order, while
 // the bot has a place for it. In a lane that is the oldest one, but with owner_main turnRank decides there
 // too: all of the background is one lane. A turn whose start failed is left out until its next try is due, so it
 // holds up no other, of its lane or another. startTurn checks all of it again under the bot's lock.
 func (e *Engine) dispatch(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT q.id::text, q.account_id FROM (
-			SELECT DISTINCT ON (t.bot_id, t.lane_id) t.id, t.account_id, t.created_at,
-				`+turnRank("t", "b")+` AS rank,
-				(t.kind = 'comms' OR `+hasPlace("t", "b", "coalesce(b.max_turns, $3::int)")+`) AS place FROM bot_turns t JOIN bots b ON b.id = t.bot_id
-			WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
-			  AND coalesce(CASE WHEN t.kind = 'comms' THEN t.topic_due_at ELSE t.start_retry_at END, $2) <= $2
-			  AND (t.kind <> 'comms' OR NOT `+topicWaits("coalesce(b.max_turns, $3::int)", "$2")+`)
-			  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.lane_id = t.lane_id AND `+blocksNextTurn("$2")+`)
-			ORDER BY t.bot_id, t.lane_id, CASE WHEN b.owner_main THEN `+turnRank("t", "b")+` END, t.created_at, t.id) q
-		WHERE q.place ORDER BY q.rank, q.created_at, q.id LIMIT $1`, engineBatch, e.Store.now(), DefaultMaxTurns)
+	rows, err := e.Store.DB.Query(ctx, dispatchSQL(), engineBatch, e.Store.now(), DefaultMaxTurns)
 	if err != nil {
 		return err
 	}
