@@ -227,11 +227,15 @@ const lockQueueSQL = "SELECT pg_advisory_xact_lock(hashtextextended('workflow-qu
 // Every move and launch on the host waits for it, so what a transaction reads under it must stay
 // quick whatever Postgres's statistics say (QueueLockWatch logs one that does not).
 //
-// A transaction that takes it while holding a row that runs or their records refer to (an agent
-// token, a workflow, a schedule) must hold that row FOR NO KEY UPDATE at most, never FOR UPDATE.
-// The queue's holder locks such rows FOR KEY SHARE whenever Postgres checks a foreign key: on an
-// insert, and on a second update of a run in one transaction. FOR UPDATE conflicts with that, and
-// the two deadlock.
+// Lock order: first the rows that runs or their records refer to (an account, an agent token, a
+// schedule, a workflow), then queue locks, several in host name order (lockQueues), then runs. So:
+//   - A transaction that holds a queue lock must not go on to lock such a row, FOR SHARE included:
+//     whoever has the row may be waiting for the queue. One that is done with the queue but not
+//     with its work gives the lock up first, by rolling back to a savepoint (ContinueEmailTx).
+//   - A transaction that holds such a row when it takes the queue lock holds it FOR NO KEY UPDATE
+//     at most, never FOR UPDATE. The queue's holder cannot help locking these rows FOR KEY SHARE,
+//     as Postgres does to check a foreign key: on an insert, and on a second update of a run in one
+//     transaction. Only FOR UPDATE conflicts with that.
 func lockQueue(ctx context.Context, tx pgx.Tx, host string) error {
 	_, err := tx.Exec(ctx, lockQueueSQL, host)
 	return err

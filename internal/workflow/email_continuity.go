@@ -30,7 +30,23 @@ const EmailReplyRule = `For follow-up email replies, compare your answer with ea
 // continues only a V1 (paseo) run whose workflow is still on V1: after a switch of runtime the
 // follow-up must start fresh on the current version (ok false), never keep the old environment.
 // One V1 version to the next still resumes, as it always has.
+//
+// It works in a savepoint, undone unless the run continues, which gives up the locks taken to look
+// at the earlier run: its caller then starts a run in the same tx, and that locks the workflow
+// before any queue (lockQueue).
 func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, previous, input string, requestedAt time.Time) (string, bool, error) {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	id, ok, err := e.continueEmailTx(ctx, sp, account, previous, input, requestedAt)
+	if err != nil || !ok {
+		return "", false, errors.Join(err, sp.Rollback(ctx))
+	}
+	return id, true, sp.Commit(ctx)
+}
+
+func (e *Engine) continueEmailTx(ctx context.Context, tx pgx.Tx, account int64, previous, input string, requestedAt time.Time) (string, bool, error) {
 	if err := agenttext.Validate(input); err != nil {
 		return "", false, credentialRefusal(err)
 	}
