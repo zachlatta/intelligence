@@ -143,6 +143,10 @@ class AlertCoordinator(
         if (level != AlertLevel.NORMAL && store.hasAlerted(event, level)) {
             return
         }
+        // Nor does an ordinary notice that the stream delivers again.
+        if (level == AlertLevel.NORMAL && store.wasShown(event)) {
+            return
+        }
 
         when (level) {
             AlertLevel.EMERGENCY -> {

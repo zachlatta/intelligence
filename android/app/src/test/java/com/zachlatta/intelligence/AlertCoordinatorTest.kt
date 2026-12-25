@@ -332,6 +332,67 @@ class AlertCoordinatorTest {
         assertTrue(h.sink.posts.isEmpty())
     }
 
+    private fun Harness.runEvent(id: Long, body: String, kind: String = "workflow_ask", run: String = "r1") =
+        normalEvent(id, conv = "workflow-$run", title = "Needs your reply: Draft", body = body)
+            .copy(kind = kind, url = "/workflow-runs/$run")
+
+    @Test
+    fun aRestoreShowsOnlyTheNewestNoticeOfARun() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.runEvent(1, "Which colour?"))
+        h.coordinator.onNotificationEvent(h.runEvent(2, "Which size?"))
+        h.coordinator.onNotificationEvent(h.runEvent(3, "Another run's ask", run = "r2"))
+        h.coordinator.onNotificationEvent(h.runEvent(4, "Ready to approve?"))
+        assertEquals("each new ask is shown, and sounds", 4, h.sink.posts.count { !it.silent })
+
+        h.appStartsAnew()
+        h.coordinator.onBootOrAppUpdate()
+        assertEquals(setOf("Another run's ask", "Ready to approve?"), h.sink.posts.map { it.body }.toSet())
+        assertEquals(2, h.sink.posts.size)
+        assertTrue(h.sink.posts.all { it.silent })
+
+        // Its failure takes the ask's place.
+        h.coordinator.onNotificationEvent(h.runEvent(5, "It stopped.", kind = "workflow_failed"))
+        h.appStartsAnew()
+        h.coordinator.onBootOrAppUpdate()
+        assertEquals(setOf("Another run's ask", "It stopped."), h.sink.posts.map { it.body }.toSet())
+    }
+
+    @Test
+    fun aStoreFromBeforeRestoresOnlyTheNewestAskOfARun() {
+        val h = Harness()
+        // What an older version stored: every ask of the run, the answered ones too.
+        val asks = (1..4).joinToString(",") {
+            """{"eventId":$it,"kind":"workflow_ask","conversationId":"workflow-r1","title":"Needs your reply","body":"Ask $it","url":"/workflow-runs/r1","urgency":"normal"}"""
+        }
+        h.kv.putString("pending_notices_v1", "[$asks]")
+        h.coordinator.onBootOrAppUpdate()
+        assertEquals(listOf("Ask 4"), h.sink.posts.map { it.body })
+    }
+
+    @Test
+    fun anOrdinaryNoticeDeliveredAgainIsShownOnce() {
+        val h = Harness()
+        val ask = h.runEvent(1, "Which colour?")
+        h.coordinator.onNotificationEvent(ask)
+        h.coordinator.onNotificationEvent(ask)
+        assertEquals(1, h.sink.posts.size)
+
+        // Nor once a newer ask took its place, nor once it was opened.
+        val next = h.runEvent(2, "Which size?")
+        h.coordinator.onNotificationEvent(next)
+        h.coordinator.onNotificationEvent(ask)
+        assertEquals(2, h.sink.posts.size)
+        h.coordinator.onNotificationOpened("workflow-r1", ConversationNotifier.notificationIdFor("workflow-r1"), setOf(2))
+        h.coordinator.onNotificationEvent(next)
+        assertEquals(2, h.sink.posts.size)
+
+        // Two messages of a bot in the same words are two messages.
+        h.coordinator.onNotificationEvent(h.normalEvent(3))
+        h.coordinator.onNotificationEvent(h.normalEvent(4))
+        assertEquals(4, h.sink.posts.size)
+    }
+
     @Test
     fun timezoneChangeDuringNightInBothDirections() {
         // Direction 1 (westward: NY -> LA). At 6:00 AM EST, urgent arrives silently, scheduled for 8:00 AM EST (13:00Z).

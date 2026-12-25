@@ -103,11 +103,12 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
             }
         }
         list.add(notice)
+        val kept = newestOfEachRun(list).toMutableList()
         // Over the limit the oldest go, but one that still has to sound in the morning goes last.
-        while (list.size > MAX_PENDING) {
-            list.removeAt(list.indexOfFirst { !it.awaitingMorningAlarm }.coerceAtLeast(0))
+        while (kept.size > MAX_PENDING) {
+            kept.removeAt(kept.indexOfFirst { !it.awaitingMorningAlarm }.coerceAtLeast(0))
         }
-        writeNotices(list)
+        writeNotices(kept)
     }
 
     @Synchronized
@@ -216,6 +217,35 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
     fun containsEventId(eventId: Long): Boolean =
         eventId > 0L && readNotices().any { it.eventId == eventId }
 
+    /**
+     * Whether an ordinary [event] was here before: it waits, it was opened or swiped away, or a newer
+     * notice of the same run took its place. The stream may deliver one again after a reconnect.
+     */
+    @Synchronized
+    fun wasShown(event: NotificationEvent): Boolean {
+        if (event.id <= 0L) return false
+        if (isDismissed(event.id)) return true
+        return readNotices().any {
+            it.eventId == event.id ||
+                isOfRun(it.kind) && isOfRun(event.kind) && it.conversationId == event.conversationId && it.eventId > event.id
+        }
+    }
+
+    /**
+     * Only the newest notice of a run at each level: a run asks one thing at a time, so its new ask, or
+     * its failure, replaces the ask before it, and a restore after an update shows one and not each in turn.
+     */
+    private fun newestOfEachRun(notices: List<PendingNotice>): List<PendingNotice> {
+        val newest = notices.filter { isOfRun(it.kind) }
+            .groupBy { it.conversationId to QuietWindow.classify(it.toEvent()) }
+            .mapValues { (_, ofRun) -> ofRun.maxOf { it.eventId } }
+        return notices.filter {
+            !isOfRun(it.kind) || it.eventId == newest[it.conversationId to QuietWindow.classify(it.toEvent())]
+        }
+    }
+
+    private fun isOfRun(kind: String): Boolean = kind == "workflow_ask" || kind == "workflow_failed"
+
     private fun clearFingerprintsFor(removed: List<PendingNotice>) {
         val toRemove = removed.map {
             fingerprint(it.conversationId, QuietWindow.classify(it.toEvent()), it.title, it.body)
@@ -266,7 +296,7 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
                     ),
                 )
             }
-            out
+            newestOfEachRun(out)
         } catch (_: Exception) {
             emptyList()
         }

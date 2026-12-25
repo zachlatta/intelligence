@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import android.webkit.CookieManager
 import androidx.core.app.ServiceCompat
@@ -68,6 +69,7 @@ class NotificationStreamService : Service() {
 
     private lateinit var prefs: AppPrefs
     private lateinit var notifier: ConversationNotifier
+    private lateinit var serviceNotice: ServiceNotice
 
     private val timeChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -95,6 +97,8 @@ class NotificationStreamService : Service() {
 
         private val connectedStatus: String
             get() = if (BuildConfig.BOTS_ONLY) "Connected to Bots" else "Connected"
+
+        private const val OFFLINE_STATUS = "Offline: notices come once it reconnects"
 
         /**
          * Runs [startForeground] and catches Android's start refusals ([SecurityException] and
@@ -137,6 +141,13 @@ class NotificationStreamService : Service() {
         notifier = ConversationNotifier(this)
         notifier.ensureChannels()
         notifier.pruneLegacyShortcuts()
+        serviceNotice = ServiceNotice(
+            initial = connectingStatus,
+            connected = connectedStatus,
+            offline = OFFLINE_STATUS,
+            uptimeMs = SystemClock::elapsedRealtime,
+            post = ::postServiceNotification,
+        )
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
         } else {
@@ -210,14 +221,14 @@ class NotificationStreamService : Service() {
         while (scope.isActive) {
             val serverUrl = prefs.serverUrl.trimEnd('/')
             if (serverUrl.isBlank()) {
-                updateStatus("Set server URL in Settings")
+                needsOwner("Set server URL in Settings")
                 delay(10_000L)
                 continue
             }
 
             val cookieHeader = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
             if (!cookieHeader.contains("intelligence_session=")) {
-                updateStatus("Sign in to enable notifications")
+                needsOwner("Sign in to enable notifications")
                 delay(5_000L)
                 continue
             }
@@ -250,7 +261,7 @@ class NotificationStreamService : Service() {
                 reqBuilder.header("Last-Event-ID", lastId)
             }
 
-            updateStatus(if (BuildConfig.BOTS_ONLY) connectingStatus else "Connecting…")
+            reconnecting(if (BuildConfig.BOTS_ONLY) connectingStatus else "Connecting…")
             var unauthorized = false
             try {
                 val call = httpClient.newCall(reqBuilder.build())
@@ -259,14 +270,15 @@ class NotificationStreamService : Service() {
                     when {
                         resp.code == 401 -> {
                             unauthorized = true
-                            updateStatus("Signed out — open app to sign in")
+                            needsOwner("Signed out — open app to sign in")
                         }
                         !resp.isSuccessful -> {
-                            updateStatus("Stream error (HTTP ${resp.code}), retrying…")
+                            reconnecting("Stream error (HTTP ${resp.code}), retrying…")
                         }
                         else -> {
                             backoffMs = 2_000L
-                            updateStatus(connectedStatus)
+                            ActiveConversationTracker.updateStreamStatus(connectedStatus)
+                            serviceNotice.onConnected()
                             val body = resp.body ?: return@use
                             val source = body.source()
                             val parser = SseParser()
@@ -310,7 +322,7 @@ class NotificationStreamService : Service() {
                 }
             } catch (e: Exception) {
                 if (!scope.isActive) return
-                updateStatus("Reconnecting (${e.javaClass.simpleName})…")
+                reconnecting("Reconnecting (${e.javaClass.simpleName})…")
             } finally {
                 activeCall = null
             }
@@ -324,8 +336,18 @@ class NotificationStreamService : Service() {
         }
     }
 
-    private fun updateStatus(status: String) {
+    /** [status] shows in Settings; the notification says so only once it lasts. */
+    private fun reconnecting(status: String) {
         ActiveConversationTracker.updateStreamStatus(status)
+        serviceNotice.onReconnecting()
+    }
+
+    private fun needsOwner(status: String) {
+        ActiveConversationTracker.updateStreamStatus(status)
+        serviceNotice.onOwnerNeeded(status)
+    }
+
+    private fun postServiceNotification(status: String) {
         val nm = getSystemService(NotificationManager::class.java)
         nm?.notify(
             ConversationNotifier.SERVICE_NOTIFICATION_ID,

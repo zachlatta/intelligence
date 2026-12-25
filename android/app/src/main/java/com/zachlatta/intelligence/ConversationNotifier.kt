@@ -133,12 +133,17 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         // Delete the v3 urgent channel so Android Settings does not show duplicates.
         nm.deleteNotificationChannel(LEGACY_CHANNEL_URGENT)
 
+        // Android itself raises a foreground service's channel from MIN to LOW, and would raise one with a
+        // new id too, so the id stays: at LOW it makes no sound and never pops up. The sound and vibration
+        // set here reach new installs only, where they matter if the owner raises the channel.
         val serviceChannel = NotificationChannel(
             CHANNEL_SERVICE,
             context.getString(R.string.channel_service_name),
             NotificationManager.IMPORTANCE_MIN,
         ).apply {
             description = context.getString(R.string.channel_service_desc)
+            setSound(null, null)
+            enableVibration(false)
             setShowBadge(false)
         }
         nm.createNotificationChannel(serviceChannel)
@@ -277,6 +282,9 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setShowWhen(false)
             .setContentIntent(pi)
             .build()
     }
