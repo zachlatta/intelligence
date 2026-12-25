@@ -13,6 +13,7 @@ import glob
 import json
 import re
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -80,12 +81,27 @@ def wait_live(page):
 
 
 def panel_of(page, tool):
-    frame = page.locator(f'iframe.mcp-app-frame[title="{tool}"]')
-    frame.wait_for(timeout=15000)
-    frame.scroll_into_view_if_needed()
-    card = page.frame_locator(f'iframe.mcp-app-frame[title="{tool}"]')
+    selector = f'iframe.mcp-app-frame[title="{tool}"]'
+    frame = page.locator(selector)
+    card = page.frame_locator(selector)
     inner = card.frame_locator("iframe.embed-frame")
-    inner.get_by_role("button", name="Approve").wait_for(timeout=15000)
+    deadline = time.monotonic() + 15
+
+    def remaining_ms():
+        left = deadline - time.monotonic()
+        check(left > 0, f"{tool}: Approve did not appear within 15 seconds")
+        return left * 1000
+
+    frame.wait_for(timeout=remaining_ms())
+    # Other cards can still grow and move this one away. The panel only loads near the screen.
+    page.wait_for_function("""selector => {
+        const frame = document.querySelector(selector);
+        if (!frame) return false;
+        const slot = frame.contentDocument?.querySelector('.embed-slot');
+        (slot || frame).scrollIntoView({block: 'center'});
+        return !!slot?.querySelector('iframe.embed-frame');
+    }""", arg=selector, timeout=remaining_ms())
+    inner.get_by_role("button", name="Approve").wait_for(timeout=remaining_ms())
     return frame, card, inner
 
 
