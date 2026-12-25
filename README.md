@@ -8214,6 +8214,7 @@ When Bun is present, both jobs share one `node_modules/.installed` prerequisite
 before either starts and a failed install stops the suite before either runs. Without Bun on a
 development host, type-checking and Bun browser tests remain optional; CI and the image build
 require them.
+The race suite starts long packages first and includes every package matched by `./...`.
 
 The headless Chromium tests of the Bots pages (`TestBotsNextBrowser`, `TestChannelsBrowser`,
 `TestBotChatApprovalCardsBrowser`, `TestBotChatSecretSignoffBrowser`) must not depend on machine load. In
@@ -8229,7 +8230,6 @@ shows with `-v` or when the part fails. `NETWORK CHANGED`: Chromium dropped a lo
 because a network interface came or went, as with every container that starts or ends, and it is done
 once more. `BUSY COMPUTER`: a saved chat took over 500 ms by the clock, and counts only if the page's
 own processor time, and everything else in `at_once`, says that the machine was slow and not the page.
-The race suite starts long packages first and includes every package matched by `./...`.
 
 The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
 `INTELLIGENCE_V2_REHEARSAL_IMAGE` names a runtime image. With it set, the test runs V2 runs end to
