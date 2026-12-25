@@ -250,6 +250,10 @@ func TestStaleMeterFallbackChargesEachWindow(t *testing.T) {
 		{"another pool of the login", "", []window{{"a/7d", 20, 1}, {"a/5h", 83, 110}}, "b/7d", 40, 30, fallbackReason, 110},
 		{"the model's own pool", "", []window{{"a/7d", 20, 1}, {"a/5h", 83, 110}}, "a/7d", 6, 30, reserved, 110},
 		{"fable: the shared week", "claude-fable-5-2", []window{{"fable/7d", 0, 1}, {"7d", 84, 110}}, "7d", 22, 30, reserved, 110},
+		{"length unknown: over the reserve", "", []window{{"7d", 20, 1}, {"null", 83, 110}}, "7d", 5, 30, fallbackReason, 110},
+		{"length unknown: at the reserve", "", []window{{"7d", 20, 1}, {"null", 83, 110}}, "7d", 6, 30, reserved, 110},
+		{"length zero: over the reserve", "", []window{{"7d", 20, 1}, {"zero", 83, 110}}, "7d", 5, 30, fallbackReason, 110},
+		{"length zero: at the reserve", "", []window{{"7d", 20, 1}, {"zero", 83, 110}}, "7d", 6, 30, reserved, 110},
 		{"all fresh: only the long window is charged", "", []window{{"7d", 20, 10}, {"5h", 83, 10}}, "7d", 40, 5, freshReason, 10},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -266,9 +270,14 @@ func TestStaleMeterFallbackChargesEachWindow(t *testing.T) {
 			exec(`INSERT INTO model_group_members(account_id,group_id,position,provider,model,thinking,login,long_window)
 				SELECT 1,id,0,'claude',$1,'',$2,$3 FROM model_groups`, model, login, c.windows[0].id)
 			for _, w := range c.windows {
-				seconds := 604800
-				if strings.HasSuffix(w.id, "5h") {
+				var seconds any = 604800
+				switch {
+				case strings.HasSuffix(w.id, "5h"):
 					seconds = 18000
+				case w.id == "null":
+					seconds = nil
+				case w.id == "zero":
+					seconds = 0
 				}
 				exec(`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed)
 					VALUES ('claude',$1,$2,$3,$4,now()+interval '1 hour',now()-make_interval(mins=>$5),now()-make_interval(mins=>$5))`, login, w.id, seconds, w.used, w.at)

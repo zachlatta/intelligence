@@ -174,7 +174,7 @@ WITH cur AS MATERIALIZED (
  -- made since it that spend it, at penalty's rates. A window with no pool in its name is spent by
  -- every model of the login; Claude's plain and Fable windows are charged for each other's.
  CROSS JOIN LATERAL (SELECT CASE WHEN fallback.used THEN (
-   SELECT min(w.remaining_pct - coalesce(greatest(0.5, 36000.0 / nullif(w.window_seconds, 0)), 2) * (
+   SELECT min(w.remaining_pct - CASE WHEN w.window_seconds > 0 THEN greatest(0.5, 36000.0 / w.window_seconds) ELSE 2 END * (
             SELECT count(*) FROM workflow_model_suggestions s
             WHERE s.account_id=m.account_id AND s.provider=m.provider AND s.login=m.login
               AND s.created_at > w.last_observed
