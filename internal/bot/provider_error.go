@@ -326,10 +326,16 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		return nil, err
 	}
 	// Non-retry failure (agent gone/closed/error, bot fail): alert only when an owner's
-	// message went unanswered (T2). Routines and bot-to-bot chats stay silent on first-try failure.
+	// message went unanswered (T2), or the turn stopped at work after a reply on the way. Routines and
+	// bot-to-bot chats stay silent on first-try failure.
 	if t.RetryOfTurnID == nil {
-		if t.Kind != "message" || !unansweredOwnerMsg {
+		if t.Kind != "message" {
 			return nil, nil
+		}
+		if !unansweredOwnerMsg {
+			if stopped, err := stoppedAfterReplyTx(ctx, tx, t); err != nil || !stopped {
+				return nil, err
+			}
 		}
 		return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 	}
@@ -396,10 +402,14 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 }
 
 // failureCardTx distinguishes a failed owner message from routine, goal
-// and peer work. Reuse the card's answer, retry and archival predicates.
+// and peer work. Reuse the card's answer, retry and archival predicates. One that
+// stopped after a reply has no card, as its message has an answer: none is settled.
 func failureCardTx(ctx context.Context, tx pgx.Tx, t Turn) (id string, settled bool, err error) {
 	if t.Kind != "message" {
 		return "", false, nil
+	}
+	if stopped, err := stoppedAfterReplyTx(ctx, tx, t); err != nil || stopped {
+		return "", false, err
 	}
 	var owner, open bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bot_messages WHERE turn_id=$1 AND role='user' AND origin_class='owner'),
@@ -408,6 +418,25 @@ func failureCardTx(ctx context.Context, tx pgx.Tx, t Turn) (id string, settled b
 		return "", false, err
 	}
 	return t.ID, !open, nil
+}
+
+// stoppedAfterReplyTx reports whether chat turn t failed at work after it had replied to all the owner said in it, so
+// that nothing of theirs is unanswered and yet the work may not be done: what was to follow the reply never comes. Not
+// one that was tried again, nor once the bot has answered the owner in that thread since: they have heard from it.
+func stoppedAfterReplyTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	if t.Kind != "message" || !t.FromOwner || t.StartFailed || t.RetryOfTurnID != nil {
+		return false, nil
+	}
+	if unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t); err != nil || unanswered {
+		return false, err
+	}
+	var stopped bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages r WHERE r.turn_id = $1::uuid AND r.role = 'bot' AND NOT r.ack)
+		AND NOT EXISTS (SELECT 1 FROM bot_turns n WHERE n.retry_of_turn_id = $1::uuid)
+		AND NOT EXISTS (SELECT 1 FROM bot_messages r JOIN bot_turns n ON n.id = r.turn_id AND n.id <> $1::uuid AND n.from_owner
+			WHERE r.thread_id = $2::uuid AND r.role = 'bot' AND NOT r.ack
+			  AND r.id > (SELECT max(l.id) FROM bot_messages l WHERE l.turn_id = $1::uuid AND l.role = 'bot' AND NOT l.ack))`, t.ID, t.ThreadID).Scan(&stopped)
+	return stopped, err
 }
 
 // tryRetryFailedAlertTx tries to deliver the failed-retry owner notice at urgency, marking
@@ -465,6 +494,12 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 			return nil, err
 		} else if len(missed) > 0 && !t.FromOwner {
 			body = missedNotice(missed, "The bot did not get to decide what still needs doing: "+detail)
+		}
+		if stopped, err := stoppedAfterReplyTx(ctx, tx, t); err != nil {
+			return nil, err
+		} else if stopped { // their message has a reply, so nothing says that it was not answered
+			title = b.Name + " stopped before finishing"
+			body = fmt.Sprintf("%s: %s", title, detail)
 		}
 	default:
 		var name string
@@ -570,7 +605,11 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 				if err != nil {
 					return nil, err
 				}
-				if !unanswered {
+				stopped, err := stoppedAfterReplyTx(ctx, tx, t)
+				if err != nil {
+					return nil, err
+				}
+				if !unanswered && !stopped {
 					_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
 					return nil, err
 				}
