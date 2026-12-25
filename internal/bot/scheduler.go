@@ -272,7 +272,7 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		wake, failure := gateOutcome(c)
 		if failure != "" {
 			if c.result.Gate == nil {
-				off, err := gateHostOff(ctx, tx, routineID, now)
+				off, err := routineHostOff(ctx, tx, routineID, now)
 				if err != nil {
 					return nil, err
 				}

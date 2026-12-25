@@ -62,7 +62,7 @@ One binary, with these commands:
   run's container: its agent socket serves only the run's own moves.
 - `intelligence bot ls|show|create|reflect|message|profile|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
-  `reflect`, `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
+  `reflect`, `message`, `file put|rm` and `routine create|update|run|test-gate` act with an agent approval token; `reply`,
   `advise`, `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
   `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
@@ -6813,8 +6813,8 @@ turn settling asks for the next as soon as it is due:
   first and chat before other work, while the bot has a place for it (Lanes, above); the next also
   waits until the last one is settled and its workspace sync has landed, so it never rewrites the
   lane's folder before what the last agent wrote there is read back. Its
-  runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`,
-  (a routine's, on the routine's own, if it has one: Lanes, above), else on an always-on host of the account (connected, not archived, draining, ephemeral or
+  runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`
+  (or the routine's own, if it has one: Lanes, above), else on an always-on host of the account (connected, not archived, draining, ephemeral or
   `intermittent`) that can run its model: the host of its lane's warm agent first (for a lane's
   first turn, of the bot's last succeeded turn), then by name. No such host connected: it stays
   queued; some connected, but none that can run the model: the turn cannot start (below), saying so.

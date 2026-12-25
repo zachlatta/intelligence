@@ -513,7 +513,7 @@ func (s *Store) HostRoutines(ctx context.Context, account int64, host, turnID st
 		return nil, err
 	}
 	for i, r := range out {
-		if out[i].HostOff, err = routineHostOff(ctx, s.DB, r, s.now()); err != nil {
+		if out[i].HostOff, err = routineHostOff(ctx, s.DB, r.ID, s.now()); err != nil {
 			return nil, err
 		}
 	}
@@ -797,7 +797,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	status, turn := "skipped", ""
 	var gateCmd any
 	said := "" // the firing's reason, when it says more than what is returned
-	off, err := routineHostOff(ctx, tx, r, now)
+	off, err := routineHostOff(ctx, tx, r.ID, now)
 	if err != nil {
 		return "", "", err
 	}

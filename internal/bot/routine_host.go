@@ -88,12 +88,9 @@ func hostOff(ctx context.Context, q querier, host string, now time.Time) (off st
 	return off, err
 }
 
-// routineHostOff is hostOff of the host that r has apart from its bot's; "" when it has none.
-func routineHostOff(ctx context.Context, q querier, r Routine, now time.Time) (off string, err error) {
-	if r.Host == "" {
-		return "", nil
-	}
-	err = q.QueryRow(ctx, `SELECT CASE WHEN b.host <> $2 THEN host_off($2, $3) ELSE '' END FROM bots b WHERE b.id = $1`, r.BotID, r.Host, now).Scan(&off)
+// routineHostOff is hostOff of the host that routine id has apart from its bot's; "" when it has none.
+func routineHostOff(ctx context.Context, q querier, id string, now time.Time) (off string, err error) {
+	err = q.QueryRow(ctx, `SELECT coalesce((SELECT host_off(r.host, $2) FROM bot_routines r JOIN bots b ON b.id = r.bot_id WHERE r.id = $1 AND r.host <> b.host), '')`, id, now).Scan(&off)
 	return off, err
 }
 
@@ -130,12 +127,6 @@ func diedAwayTx(ctx context.Context, tx pgx.Tx, id, why string, now time.Time) (
 	why += "; " + off
 	_, err = tx.Exec(ctx, `UPDATE bot_routine_firings SET reason = $2 WHERE turn_id = $1 AND status = 'fired'`, id, why)
 	return why, err
-}
-
-// gateHostOff is routineHostOff of routine id.
-func gateHostOff(ctx context.Context, tx pgx.Tx, id string, now time.Time) (off string, err error) {
-	err = tx.QueryRow(ctx, `SELECT coalesce((SELECT host_off(r.host, $2) FROM bot_routines r JOIN bots b ON b.id = r.bot_id WHERE r.id = $1 AND r.host <> b.host), '')`, id, now).Scan(&off)
-	return off, err
 }
 
 // newRoutineHostTx checks the host that routine r is given (or none), and has what waits of it tried there.

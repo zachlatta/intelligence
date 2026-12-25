@@ -141,7 +141,7 @@ export interface RoutineRow {
   runAt: string;
   tooLateAfter: string;
   host: string; // its own computer; "" for the bot's
-  hostOff: string; // why nothing runs there now
+  hostOff: string; // why it does not run there now, while it is active
   botHost: string;
   nextAt: string;
   isolated: boolean;
@@ -156,7 +156,7 @@ export function routineRow(r: unknown[]): RoutineRow {
   return {
     id: text(0), name: text(1), instructions: text(2), cron: text(3), tz: text(4), gate: text(5), overlap: text(6), modelClass: text(7),
     status: text(8), statusReason: text(9), everySeconds: r[10] == null ? null : Number(r[10]), runAt: text(11), nextAt: text(12),
-    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true, tooLateAfter: text(18), host: text(19), hostOff: text(20), botHost: text(21),
+    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true, tooLateAfter: text(18), host: text(19), hostOff: text(8) === "active" ? text(20) : "", botHost: text(21),
   };
 }
 

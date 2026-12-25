@@ -619,6 +619,9 @@ test("the workspace's words for a file's origin, a firing and a cadence", () => 
   expect(firingLabel("expired", "canceled")).toEqual(["too late · did not run", "orange"]);
   const once = [...Array<unknown>(11).fill(null), "2026-12-21T10:00:00Z", null, true, 3, 0, 0, false];
   expect([routineRow([...once, "2026-12-21T10:30:00Z"]), routineRow([...once, null])].map((r) => r.tooLateAfter)).toEqual(["2026-12-21T10:30:00Z", ""]);
+  // its own computer is off: an active one waits for it, and a paused one for its owner
+  const off = (status: string): unknown[] => [...Array<unknown>(8).fill(null), status, ...Array<unknown>(10).fill(null), "attic-box", "its computer attic-box is not connected"];
+  expect(["active", "paused", "auto_paused", "ended"].map((s) => routineRow(off(s)).hostOff)).toEqual(["its computer attic-box is not connected", "", "", ""]);
   const g = groupFiles(["MEMORY.md", "SOUL.md", "notes.txt", "pages/plan.md", "pages/a/b.md", `${SKILLS_DIR}/x/SKILL.md`, "memory/1.md"].map((p) => [p, "bot", 1, 1, ""]));
   expect(g.skills).toHaveLength(1);
   expect([g.pages, g.soul, g.memory].map((x) => x.map((f) => f.path))).toEqual([["pages/plan.md"], ["SOUL.md"], ["MEMORY.md", "memory/1.md", "notes.txt", "pages/a/b.md"]]);
