@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-line-up-runs",
+    "released": "2026-12-25",
+    "title": "Bots can line up jobs that start one after another",
+    "summary": "A bot with permission to start runs can now launch a whole chain at once: each run starts by itself when the one before it succeeds, or just ends, if the bot says so. The bot need not wait or wake up for it, and a waiting run takes no room on a host. A run's page (/workflow-runs) shows what it waits for. If a run fails, the bot is told once that the next one is blocked, and what it can do.",
+    "media": "bots-line-up-runs.png",
+    "mediaAlt": "The Dependency graph card of a run's page on a local instance with throwaway data: it is waiting on Check the example guide, which is running, on success."
+  },
+  {
     "id": "bot-routine-computer",
     "released": "2026-12-25",
     "title": "Run a bot's routine on another computer than the bot",

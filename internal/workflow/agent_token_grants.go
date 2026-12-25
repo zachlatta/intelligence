@@ -325,7 +325,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			}
 			if len(ev.blocked) > 0 {
 				return conflict("no run was started: it would wait for the success of a run that is already over. %s. "+
-					"Launch it with --after-condition on_any_finish if it should run all the same, or after another run", oneLine(formatBlockedDepsReason(ev.blocked)))
+					"Launch it with --after-condition on_any_finish if it should run all the same, or after another run", strings.TrimRight(oneLine(formatBlockedDepsReason(ev.blocked)), "."))
 			}
 		}
 		if len(cur.LaunchRepos) > 0 {
