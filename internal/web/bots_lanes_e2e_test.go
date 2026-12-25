@@ -484,7 +484,9 @@ func TestARoutineOnASecondComputerEndToEnd(t *testing.T) {
 	}
 
 	startHostClient(t, "host-1", r.url, keyOf(t, r.h, "host-1"), r.botsDir, r.daemon)
-	r.wait("the first computer to be back", func() bool { return r.str(`SELECT last_seen > now() - interval '1 minute' FROM hosts WHERE name = 'host-1'`) == "true" })
+	r.wait("the first computer to be back", func() bool {
+		return r.str(`SELECT last_seen > now() - interval '1 minute' FROM hosts WHERE name = 'host-1'`) == "true"
+	})
 	end(r, roundEnv, round, "last", "LAST", "goal", "checkpoint", "--id", r.goal.ID, "--decision", "needs_input", "--progress", "Drafted", "--reason", "Which date?")
 	if got := r.str(`SELECT content FROM bot_files WHERE bot_id = $1 AND path = 'MEMORY.md'`, r.bot.ID); got != "# Memory\n\nFIRST\n\nmiddle\n\nLAST\n" {
 		t.Errorf("MEMORY.md = %q, want both turns' edits", got)
