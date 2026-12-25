@@ -9330,18 +9330,16 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   (`scripts/with-test-capacity go test -race -timeout=30m ./...`) take it the same way.
 - **What shares the two lighter slots.** One package's tests: `make test-pkg PKG=./internal/web`
   (against the shared warm Postgres, or a one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`),
-  `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`. They are short and use
-  a fraction of a suite's memory, and holding them behind a full suite would stop everybody's work
-  for its length. A command that names every package (`./...`) is a full suite whatever it says. A running
+  `make whatsnew-shot` and `scripts/with-test-capacity --package <command>`.
+  A command that names every package (`./...`) is a full suite whatever it says. A running
   suite takes one of the two slots, so a host runs one suite and one package, or two packages, never
   three heavy commands: `make test` bounds its concurrency and Go heap (`GOGC=50 GOMEMLIMIT=384MiB -p
   6 -parallel 12`) for two at once. A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.
-- **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper also appends
-  `-p=2` to `GOFLAGS` so a direct `scripts/with-test-capacity --package go test ...` or a
-  script starts at most two Go test programs at a time by default. Keep any explicit `-p` at
-  two or less, since command-line flags override `GOFLAGS`. This leaves `-parallel` (tests
-  within one program) alone.
+- **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper appends `-p=2`
+  to `GOFLAGS` so each `go test` runs at most two test programs at once by default, even
+  inside a script. Keep any explicit `-p` at two or less, since command-line flags override
+  `GOFLAGS`. This leaves `-parallel` (tests within one program) alone.
 
   On Linux with a systemd user manager, `busctl` and delegated cgroup v2 memory control,
   the command and all its children share **7 GiB of RAM and no swap**. A Go heap target alone

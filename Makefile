@@ -5,9 +5,8 @@
 # test, so -vet=off avoids repeating it. GORACE=atexit_sleep_ms=0 removes TSan's 1s exit sleep
 # per binary.
 #
-# Memory bounds (GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12) keep -race TSan shadow memory and
-# Go heaps bounded for the host's two slots, one full suite at most (scripts/with-test-capacity). Measured on
-# a 16-core host for cold `go test -race -count=1 ./...`:
+# Full suites limit concurrency and Go heap growth. Package jobs have a separate budget
+# (README, Test capacity). Measured on a 16-core host for cold `go test -race -count=1 ./...`:
 #   unbounded (-p 8 -parallel 16):                    1785 MiB peak Go RSS
 #   GOGC=50 GOMEMLIMIT=384MiB -p 8 -parallel 16:      1465 MiB peak Go RSS
 #   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
@@ -97,7 +96,7 @@ lint-go:
 	$(GO_TOOL) golangci-lint run ./...
 	go vet -vettool="$$($(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./...
 
-# Run one package's tests with the same canonical flags and warm Postgres so cache entries match.
+# Share the suite's cacheable flags and warm Postgres. Set package concurrency separately.
 # It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.
 # Explicit flags take precedence over the package wrapper's GOFLAGS.
 test-pkg: override GO_TEST_P := 2

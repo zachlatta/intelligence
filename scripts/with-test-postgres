@@ -66,7 +66,7 @@ pg_args=(
 # directory under TMPDIR, listening only on loopback, port 15432 if free (so Go's test cache hits)
 # or another, with the same settings and a password over TCP, run as a child of this script (so
 # a kill of the suite's process group stops it too) and removed with its data when the command
-# ends. A directory left by a killed run whose owner is gone is removed by the next.
+# ends. The next run in the same base directory removes data left by a dead owner.
 if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 2>&1; then
   bindir=""
   if p=$(command -v initdb 2>/dev/null); then

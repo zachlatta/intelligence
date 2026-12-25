@@ -110,15 +110,15 @@ func TestDelegationProbe(t *testing.T) {
 func TestPackageMemoryLimit(t *testing.T) {
 	requireDelegation(t)
 	h := newHost(t)
-	run := func(name, script string) *proc {
+	run := func(name, script, logDir string) *proc {
 		return h.start(name, []string{"--package", "sh", "-c", script, "sh", os.Args[0]}, helperEnv+"="+asCommand,
-			"INTELLIGENCE_TEST_PACKAGE_MIB=256", "TEST_CAPACITY_ALLOCATE="+name, "TEST_CAPACITY_LOG="+h.logs, "GORACE=atexit_sleep_ms=0")
+			"INTELLIGENCE_TEST_PACKAGE_MIB=256", "TEST_CAPACITY_ALLOCATE="+name, "TEST_CAPACITY_LOG="+logDir, "GORACE=atexit_sleep_ms=0")
 	}
 	const child = `TEST_CAPACITY_HELPER= "$1" -test.run=^TestPackageAllocation$`
-	sibling := run("sibling", child)
+	sibling := run("sibling", child, h.logs)
 	defer h.end("sibling", 0)
 	h.wantLog("start sibling")
-	over := run("over", "cat /proc/self/cgroup; "+child+" & "+child+" & wait")
+	over := run("over", "cat /proc/self/cgroup; "+child+" & "+child+" & wait", t.TempDir())
 	over.wantExit(1)
 	over.wantSaid("exceeded the package memory limit", "256 MiB", "INTELLIGENCE_TEST_PACKAGE_MIB")
 	t.Log(over.said())
@@ -154,8 +154,17 @@ func TestPackageAllocation(t *testing.T) {
 		if suite(os.Getenv("TEST_CAPACITY_LOG"), name) != 0 {
 			t.Fatal("sibling timed out")
 		}
-	} else {
-		time.Sleep(2 * time.Second)
+	} else if name == "over" {
+		// Hold the first mapping until the second exists, even on a busy
+		// host. Only a broken limit lets both children reach this point.
+		dir := os.Getenv("TEST_CAPACITY_LOG")
+		if _, err := os.MkdirTemp(dir, "ready-"); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, func() bool {
+			entries, err := os.ReadDir(dir)
+			return err == nil && len(entries) == 2
+		}, func() string { return "second allocation never arrived" })
 	}
 }
 
