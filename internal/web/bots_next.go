@@ -118,6 +118,7 @@ type botRosterRow struct {
 	Sender          string     `json:"sender"`    // else who did, by name
 	GoalTitle       string     `json:"goalTitle"` // its live goal (active, auditing or needs_input)
 	GoalStatus      string     `json:"goalStatus"`
+	RunningGoals    []string   `json:"runningGoals"` // when several run, their titles, the oldest first
 	OpenGoals       int64      `json:"openGoals"`
 	// The goal that waits for the owner's answer (the last to ask), and how many do; nil when none.
 	Waiting         *botWaitingGoal `json:"waiting" tstype:"BotWaitingGoal | null"`
@@ -174,6 +175,10 @@ func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
 				LastMessageRole: b.LastMessageRole, GoalTitle: b.ActiveGoalTitle, GoalStatus: b.ActiveGoalStatus, OpenGoals: b.OpenGoals,
 				FromOwner: b.LastMessageFromOwner, Sender: b.LastMessageSender, WaitingGoals: b.WaitingGoals,
 				Model: b.ModelLabel(), ModelIsGroup: b.GroupFirst(), Host: b.Host, DefaultThreadID: threads[b.ID],
+			}
+			row.RunningGoals = []string{}
+			if len(b.RunningGoals) > 1 {
+				row.RunningGoals = b.RunningGoals
 			}
 			if b.LastMessageAt != nil {
 				at := b.LastMessageAt.UTC()

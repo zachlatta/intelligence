@@ -91,6 +91,7 @@ export function sanitizeRosterRow(b: BotRosterRow): BotRosterRow {
     ...b,
     label: b.archived ? "Archived" : b.status === "paused" ? "Paused" : "Idle",
     goalStatus: "",
+    runningGoals: [],
     waiting: null,
     waitingGoals: 0,
   };

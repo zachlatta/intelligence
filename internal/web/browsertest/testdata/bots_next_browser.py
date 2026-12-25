@@ -691,12 +691,12 @@ def streaming(browser):
     expect(app.chat.get_by_role("button", name="Copy code").last).to_have_text("Copied")
     check(app.page.evaluate("navigator.clipboard.readText()").strip() == "make example", "Copy copied something else")
 
-    # /goal answers in the chat, and works in a thread of its own: its strip is only there
+    # /goal answers in the chat, and works in a thread of its own: its strip in the main chat leads there
     expect(app.page.locator("[data-goal-strip]")).to_have_count(0)
     app.send("/goal Tidy the example docs")
     strip = app.chat.locator("[data-goal-strip]")
     expect(app.row("Started goal")).to_have_count(1)
-    expect(strip).to_have_count(0)
+    expect(strip.get_by_role("button", name="Goal: Tidy the example docs. Open its thread")).to_be_visible()
     goal = eventually(lambda: sql("SELECT thread_id::text FROM bot_goals WHERE title = 'Tidy the example docs'"), "the goal")[0][0]
     check(goal != chief, "the goal works in the main chat")
     app.chat.get_by_role("button", name="Chief: threads").click()
@@ -1674,6 +1674,7 @@ def add_goal(slug, title, status, question=""):
 def waiting(browser):
     """A goal that waits shows its question and Answer, also while another runs; the answer sets it going."""
     scout = main_thread("scout")
+    control("sql", q="UPDATE bots SET max_goals = 1 WHERE slug = 'scout'")
     running, _ = add_goal("scout", "Sort the photos", "active")
     for n, screen in enumerate([TALL, {}]):
         control("sql", q=f"UPDATE bot_goals SET status = 'active' WHERE id = '{running}'")
@@ -1722,6 +1723,68 @@ def waiting(browser):
         control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE id = '{goal}'")
         app.done()
     check(scout, "no thread")
+
+
+def two_goals(browser):
+    """Two goals run and a third waits: the chat, the bot list and the Goals tab show both, each a way to its thread, and Settings says how many run."""
+    threads = {}
+    for title, status, progress in [("Sort the photos", "active", "Sorted 120 of 300"), ("Plan the picnic", "auditing", "Checking the list"), ("Water the plants", "queued", "")]:
+        goal, threads[title] = add_goal("scout", title, status)
+        control("sql", q=f"UPDATE bot_goals SET last_progress = '{progress}', objective = '{title} for the example club', round_count = {2 if progress else 0} WHERE id = '{goal}'")
+    limit = lambda: sql("SELECT max_goals FROM bots WHERE slug = 'scout'")[0][0]
+    for name, screen in [("phone", TALL), ("desktop", {})]:
+        app = App(browser, calm=True, **screen)
+        expect(app.roster("scout").locator("[data-preview]")).to_have_text("2 goals: Sort the photos · Plan the picnic")
+        for title in ["Sort the photos", "Plan the picnic"]:
+            app.open("scout")
+            strips = app.chat.locator("[data-goal-strip]")
+            expect(strips).to_have_count(2)
+            expect(strips.nth(0)).to_contain_text("Sort the photos")
+            expect(strips.nth(1)).to_contain_text("Plan the picnic")
+            check(app.page.evaluate(FITS), "the page is wider than the screen")
+            if OUT and title == "Sort the photos":
+                app.card_settled()
+                app.still()
+                app.page.screenshot(path=f"{OUT}/two-goals-chat-{name}.png")
+            strips.get_by_role("button", name=f"Goal: {title}. Open its thread").click()
+            expect(app.chat).to_have_attribute("data-pane", threads[title])
+            expect(strips).to_have_count(1)
+            expect(strips).to_contain_text(title)
+            app.page.goto(base + ROOT)
+            app.page.evaluate("window.samePage = true")
+        app.page.goto(f"{base}{ROOT}/scout#goals")
+        app.page.evaluate("window.samePage = true")
+        drawer = app.page.locator("[data-workspace]")
+        expect(drawer.locator("[data-goals-at-once]")).to_contain_text("Working on 2 of at most 2 goals at once; the others wait, oldest first.")
+        cards = drawer.locator("[data-goal]")
+        expect(cards).to_have_count(3)
+        for title, badge in [("Sort the photos", "Working"), ("Plan the picnic", "Auditing"), ("Water the plants", "Queued")]:
+            expect(cards.filter(has_text=title).locator(".badge").first).to_contain_text(badge)
+            expect(cards.get_by_role("link", name=title, exact=True)).to_have_attribute("href", re.compile(threads[title]))
+        app.still()
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/two-goals-tab-{name}.png")
+
+        # the setting, and why a bot with a repository keeps to one
+        drawer.get_by_role("link", name="Change it in Settings").click()
+        most = drawer.get_by_label("Goals at once")
+        expect(most).to_have_value("")
+        expect(most).to_have_attribute("placeholder", "2 (default)")
+        why = drawer.locator("[data-one-goal]")
+        expect(why).to_have_count(0)
+        drawer.get_by_label("Attached repository").fill("/srv/example")
+        expect(why).to_contain_text("one goal at a time")
+        why.scroll_into_view_if_needed()
+        app.still()
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/two-goals-settings-{name}.png")
+        drawer.get_by_label("Attached repository").fill("")
+        expect(why).to_have_count(0)
+        for value, kept in [("3", 3), ("", None)]:
+            most.fill(value)
+            drawer.get_by_role("button", name="Save settings").click()
+            eventually(lambda: limit() == kept, f"{kept} goals at once")
+        app.done()
 
 
 def questions(browser):

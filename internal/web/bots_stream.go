@@ -586,7 +586,7 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	rows, err := v.pool.Query(ctx, `SELECT id::text, thread_id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason,
 			status = 'needs_input' AND EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.goal_id = bot_goals.id AND p.status IN ('waiting', 'posted', 'dismissed'))
 		FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing', 'needs_input')
-		ORDER BY CASE WHEN status = 'needs_input' THEN 0 ELSE 1 END, updated_at DESC, id LIMIT 50`, ref.ID)
+		ORDER BY CASE WHEN status = 'needs_input' THEN 0 ELSE 1 END, CASE WHEN status = 'needs_input' THEN updated_at END DESC, created_at, id LIMIT 50`, ref.ID)
 	if err != nil {
 		return st, err
 	}

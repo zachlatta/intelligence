@@ -122,8 +122,12 @@ describe("a thread's state", () => {
     const asking = applyEvent(t, "th-1", "bot", state([{ id: "g1", threadId: "th-1", status: "active" }, { id: "g2", threadId: "th-2", status: "needs_input" }, { id: "g3", threadId: "th-1", status: "needs_input" }, { id: "g4", threadId: "th-2", status: "active" }]));
     expect(threadGoals(asking, "th-1").map((g) => g.id)).toEqual(["g3", "g1"]);
     expect(threadGoals(asking, "th-1", true).map((g) => g.id)).toEqual(["g2", "g3", "g1", "g4"]);
+    // a main chat that is only the owner's says nothing of what runs elsewhere: the background has that
+    const apart = { ...asking, bot: { ...asking.bot, ownerMain: true, background: { threadId: "th-3" } } } as unknown as ThreadState;
+    expect(threadGoals(apart, "th-1", true).map((g) => g.id)).toEqual(["g2", "g3", "g1"]);
+    expect(threadGoals(apart, "th-3").map((g) => g.id)).toEqual(["g1", "g4"]);
     const posted = { ...asking, bot: { ...asking.bot, goals: (asking.bot?.goals ?? []).map((g) => ({ ...g, posted: true })) } } as ThreadState;
-    expect(threadGoals(posted, "th-1", true).map((g) => g.id)).toEqual(["g3", "g1"]); // its question is a post there
+    expect(threadGoals(posted, "th-1", true).map((g) => g.id)).toEqual(["g3", "g1", "g4"]); // its question is a post there
     const p = { id: "p", reason: "decision", status: "posted" } as unknown as BotStreamPost;
     const row = chatItems({ ...asking, messages: [msg(9, { post: p })], bot: { ...asking.bot, posts: [{ ...p, status: "answered" }] } as unknown as BotStreamState }, []);
     expect(row[0]?.kind === "message" && row[0].post?.status).toBe("answered"); // as it is now
@@ -612,6 +616,7 @@ test("the roster's rows and groups", () => {
   expect(preview(row({ goalTitle: "Tidy", goalStatus: "active", label: "Running", waiting, waitingGoals: 1 }))).toEqual({ text: "Which day?", tone: "ask" });
   expect(preview(row({ waiting, waitingGoals: 2 })).text).toBe("2 questions · Which day?");
   expect(preview(row({ goalTitle: "Tidy", goalStatus: "active" })).text).toBe("Goal: Tidy");
+  expect(preview(row({ goalTitle: "Tidy", goalStatus: "active", runningGoals: ["Sort", "Tidy"] }))).toEqual({ text: "2 goals: Sort · Tidy", tone: "live" });
   expect(preview(row({ label: "Running", preview: "x" })).text).toBe("Working…");
   expect(preview(row({ preview: "Hi", lastMessageRole: "user", fromOwner: true })).text).toBe("You: Hi");
   expect(preview(row({ preview: "Hi", lastMessageRole: "user", sender: "Scout" })).text).toBe("Scout: Hi");

@@ -85,7 +85,7 @@ export function GoalsTab({ bot }: { bot: BotRosterRow }): ReactNode {
       )}
       {error && <p className="text-red">{error}</p>}
       {most > 0 && (running > 1 || open.some((g) => g.status === "queued")) && (
-        <p className="meta" data-goals-at-once>Working on {running} of at most {most} at once; the others wait, oldest first. <Link to={{ bot: Engine.refOf(bot), tab: "settings" }} className="text-link hover:underline">Change it in Settings</Link></p>
+        <p className="meta" data-goals-at-once>{most === 1 ? "It works on one goal at a time" : `Working on ${running} of at most ${most} goals at once`}; the others wait, oldest first. <Link to={{ bot: Engine.refOf(bot), tab: "settings" }} className="text-link hover:underline">Change it in Settings</Link></p>
       )}
       {open.map((g) => <GoalCard key={g.id} bot={bot} goal={g} open />)}
       {rows && !open.length && <p className="meta">No open goals. Type <span className="mono">/goal &lt;objective&gt;</span> in chat, or start one here.</p>}

@@ -1632,7 +1632,7 @@ function newRow(b: Bot): BotRosterRow {
     id: b.id, slug: b.slug, name: b.name, avatar: b.emoji || b.name.slice(0, 1).toUpperCase(), tone: 0, avatarShape: b.avatarShape, avatarColor: b.avatarColor, role: b.role, status: "active",
     archived: false, primary: b.primary, label: "Idle", unread: 0, preview: "", lastMessageRole: "", lastMessageAt: null,
     fromOwner: false, sender: "", waiting: null, waitingGoals: 0,
-    goalTitle: "", goalStatus: "", openGoals: 0, model: "", modelIsGroup: false, host: "", defaultThreadId: b.defaultThreadId,
+    goalTitle: "", goalStatus: "", runningGoals: [], openGoals: 0, model: "", modelIsGroup: false, host: "", defaultThreadId: b.defaultThreadId,
   };
 }
 

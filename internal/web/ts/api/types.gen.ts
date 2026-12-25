@@ -559,6 +559,7 @@ export interface BotRosterRow {
   sender: string;
   goalTitle: string;
   goalStatus: string;
+  runningGoals: string[];
   openGoals: number;
   waiting?: BotWaitingGoal | null;
   waitingGoals: number;

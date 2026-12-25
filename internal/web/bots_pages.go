@@ -48,6 +48,7 @@ type botRow struct {
 	LastMessageRole, LastMessagePreview string
 	LastMessageSender                   string
 	ActiveGoalTitle, ActiveGoalStatus   string
+	RunningGoals                        []string // the titles of its active and auditing goals, the oldest first
 	WaitingGoalID, WaitingGoalTitle     string
 	WaitingGoalThread, WaitingQuestion  string
 	Primary, LastMessageFromOwner       bool
@@ -66,7 +67,8 @@ const botRowColumns = `id::text, slug, name, emoji, role, status, provider, mode
 	is_primary, CASE WHEN owner_main THEN main_queued_turns ELSE queued_turns END, unread_count, open_goals,
 	deleted_at, last_message_at, coalesce(last_message_from_owner, false), coalesce(last_message_sender, ''), waiting_goals,
 	CASE WHEN EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.goal_id = waiting_goal_id AND p.status IN ('waiting', 'posted', 'dismissed')) THEN ''
-		ELSE coalesce(waiting_goal_id::text, '') END, coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model, avatar_shape, avatar_color`
+		ELSE coalesce(waiting_goal_id::text, '') END, coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model, avatar_shape, avatar_color,
+	ARRAY(SELECT g.title FROM bot_goals g WHERE g.bot_id = bot_status.id AND NOT owner_main AND g.status IN ('active', 'auditing') ORDER BY g.created_at, g.id)`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
@@ -74,7 +76,7 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 		&b.ActiveTurnStatus, &b.LastMessageRole, &b.LastMessagePreview,
 		&b.ActiveGoalTitle, &b.ActiveGoalStatus, &b.Primary, &b.QueuedTurns, &b.UnreadCount, &b.OpenGoals,
 		&b.DeletedAt, &b.LastMessageAt, &b.LastMessageFromOwner, &b.LastMessageSender, &b.WaitingGoals,
-		&b.WaitingGoalID, &b.WaitingGoalTitle, &b.WaitingGoalThread, &b.WaitingQuestion, &b.PreferModel, &b.AvatarShape, &b.AvatarColor)
+		&b.WaitingGoalID, &b.WaitingGoalTitle, &b.WaitingGoalThread, &b.WaitingQuestion, &b.PreferModel, &b.AvatarShape, &b.AvatarColor, &b.RunningGoals)
 	return b, err
 }
 

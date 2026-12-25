@@ -41,6 +41,7 @@ export function preview(b: BotRosterRow, offline = false): { text: string; tone:
   if (!offline) {
     // a goal that runs meanwhile does not hide one that waits
     if (b.waiting) return { text: `${b.waitingGoals > 1 ? `${b.waitingGoals} questions · ` : ""}${b.waiting.question}`, tone: "ask" };
+    if (b.runningGoals?.length) return { text: `${b.runningGoals.length} goals: ${b.runningGoals.join(" · ")}`, tone: "live" };
     if (b.goalTitle && (b.label === "Running" || b.goalStatus === "active" || b.goalStatus === "auditing")) return { text: `Goal: ${b.goalTitle}`, tone: "live" };
     if (b.label === "Running") return { text: "Working…", tone: "live" };
   }
