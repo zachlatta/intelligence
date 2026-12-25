@@ -226,6 +226,12 @@ const lockQueueSQL = "SELECT pg_advisory_xact_lock(hashtextextended('workflow-qu
 // lockQueue serializes everything that adds to or starts from host's queue, so its order holds.
 // Every move and launch on the host waits for it, so what a transaction reads under it must stay
 // quick whatever Postgres's statistics say (QueueLockWatch logs one that does not).
+//
+// A transaction that takes it while holding a row that runs or their records refer to (an agent
+// token, a workflow, a schedule) must hold that row FOR NO KEY UPDATE at most, never FOR UPDATE.
+// The queue's holder locks such rows FOR KEY SHARE whenever Postgres checks a foreign key: on an
+// insert, and on a second update of a run in one transaction. FOR UPDATE conflicts with that, and
+// the two deadlock.
 func lockQueue(ctx context.Context, tx pgx.Tx, host string) error {
 	_, err := tx.Exec(ctx, lockQueueSQL, host)
 	return err
