@@ -166,7 +166,6 @@ type botStreamMessage struct {
 	Rev string `json:"rev,omitempty"`
 }
 
-// withRev is m with its Rev.
 func (m botStreamMessage) withRev() (botStreamMessage, error) {
 	m.Rev = ""
 	b, err := json.Marshal(m)
