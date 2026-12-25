@@ -1088,18 +1088,25 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
 - **Bot turns** get full PDW `write` access (every tool on PDW's tools API, with no per-bot
   capability allowlist), while PDW's own review gate and auto-approval policies still govern
-  mutations. `read` and `write` keep what they always reached.
+  mutations. A bot may also ask for a temporary approval token and read, claim or withdraw that
+  request (`/api/approval-token-requests`), so PDW binds the grant to the bot; it never decides one.
+  A Paseo bot turn has no run credential: its `igt_` names the turn and the broker takes that as
+  the root (PDW identity on Paseo, below). `read` and `write` keep what they always reached.
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
-  let the issuer assert it, the child is minted without one and its proposals go to review). The token lives in the broker's memory only; the child is a
+  let the issuer assert it, the child is minted without one and its proposals go to review). A bot
+  turn's is named `intelligence-bot-<turn>`, labelled `bot_id` (the bot's slug), `turn_id` and
+  `host`, and asserts `bot:<slug>`, minted without it in the same way. PDW takes no mix of the two
+  shapes. A new bot may take an archived one's slug, and with it what PDW still grants that
+  principal: revoke an archived bot's grants in PDW. The token lives in the broker's memory only; the child is a
   `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.
 - **Agents never see an expiry.** The broker replaces the child ten minutes before its end, or
   once it has gone 25 minutes unused (PDW's idle clock is a minute coarse), and at once when the
   gateway reports PDW refused it (`rejected_credential_id`, then retry). A broker that restarts
   mints a new child and retires the one it no longer holds.
 - **Revocation.** A replaced or expired child, and every child of a revoked run credential (the
-  cascade), is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
+  cascade) or of a Paseo bot turn that ended, is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
   doubling, at most 10 minutes) while PDW or the issuer fails, and settled `already_expired` once
   past its own expiry, when PDW refuses it anyway. Revoking the issuer in PDW kills every child.
 
@@ -7004,6 +7011,38 @@ turn settling asks for the next as soon as it is due:
   attributed; `failed` and `canceled` turns revoke immediately, and if the gateway ever returns 401
   for a revoked bot token the relay clears it and retries once with the host token.
 
+- **PDW identity on Paseo** (`hostclient.BotPDW`, `hostclient.PeerAgent`). For a bot named in
+  `HOST_GATEWAY_BOT_PDW` (default: none), the host points its agents' pdw CLI at the relay
+  (`PDW_API_URL` `http://<relay>/bot/<id>/pdw`, the id as above, with the relay's placeholder for a
+  token), so what the bot proposes has `requested_by_principal` `bot:<slug>` in PDW, as a container
+  bot's does, and a grant to one bot is of no use to another.
+  - *Who is calling* is the kernel's word, so no agent holds a secret that its env, Paseo's files or
+    its transcript would show: the relay finds the connection's process in `/proc` and reads
+    `PASEO_AGENT_ID` from it and every parent up to the Paseo daemon. They must all name one agent.
+    A process that names two, or that left the daemon's tree (detached, or in a Paseo terminal), is
+    no agent's.
+  - *The token.* For that agent the host asks `POST /api/v2/bot-turns/{id}/gateway-tokens` with
+    `routes` `["pdw"]` and `agent_id`. The server gives a token that is PDW's alone, and only for
+    the turn's own agent (`bot_turns.agent_id`): 403 for another's, which the relay passes on, and
+    425 until the host has reported the turn's agent, for which the relay waits up to 8 seconds. The
+    call then goes through the gateway's `/pdw/` and the secret broker as any other.
+  - *What cannot be attributed* goes to PDW with the host's own pdw login, as every bot's calls did
+    before, and so with no principal: a person reviews what it proposes. That is a bot not named, a
+    process that is no agent's, a turn that has ended, a body over 1 MiB, commands beside the tools
+    API, or a server, gateway or broker that cannot be reached. It happens only before anything was
+    sent (the gateway marks such refusals `X-Intelligence-Not-Sent`), so no call is made twice, and
+    the host logs `has no principal` with the reason. A request for an approval token is refused
+    (503) instead: granted to the host it would not cover the bot. A command that carries a
+    credential of its own (an approval token) keeps it.
+  - *Its limits.* Agents on a Paseo host run as one user, who can read the host key and the host's
+    own pdw login. This keeps bots acting as themselves apart; it does not stop code that sets out
+    to use the host key. A container bot has no such key. Sub-agents a bot starts with `paseo run`,
+    routine gates and PDW reached as an MCP connector use the host's login, with no principal.
+  - *Turning a bot on* starts its next turn in a new session (its env changed). First let PDW's
+    issuer assert `bot:<slug>`, and bind to it what PDW already granted the bot through the host's
+    login: grants with no principal do not cover a proposal that has one. Turning it off takes
+    effect at the host client's restart, for agents already running too.
+
 **V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):
 `runner.Manager`, keyed by the turn's id, so `ir-<turn12>-g0`), never in a directory on the host:
@@ -7040,8 +7079,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   (all PDW tools; PDW's own review gate and auto-approval policies still govern mutations),
   enforced by the broker (`PDWAllows`), and only while the turn is `starting` or `running` and the
   bot is not archived. Its PDW child is
-  `intelligence-run-bot-<turn>-0`, labelled `workflow_id` `bot-<bot id>`, and asserts principal
-  `bot:<bot id>`; an issuer that refuses that principal mints the child without one.
+  `intelligence-bot-<turn>` and asserts `bot:<slug>` (secret broker's pdw engine, above); an issuer
+  that may not assert that principal mints the child without one.
 - **Its end.** The host watches the agent: idle twice in a row, it posts `POST
   /api/bot-turns/{id}/finish {"answer"}`, the agent's last message (posted as the reply unless the
   turn already replied or kept quiet, as Reconciling does); an errored or closed agent posts
@@ -9615,6 +9654,10 @@ Host (in `~/.config/intelligence/host.env`):
   each new token starts with the whole budget and cap again.
 - `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
   leased logins) while the relay keeps serving the agents already pointed at it; default `on`.
+- `HOST_GATEWAY_BOT_PDW`: the Paseo bots whose PDW calls carry their own principal (Bots, PDW
+  identity on Paseo, above): `off` (default), `on` for every bot, or bot ids separated by commas.
+  Linux only. It needs the gateway's secret broker with its pdw engine, and PDW's issuer allowed to
+  assert each `bot:<slug>`.
 - `HOST_RUNNER`: `on` lets this host run V2 run containers (Run containers (V2), above: the
   `run_container_*` commands); default `off`, and the host refuses them. It needs Docker and nft,
   and a Docker login that can pull the private runtime image (`deploy/runtime/registry-login`).

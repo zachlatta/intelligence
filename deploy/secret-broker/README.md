@@ -65,7 +65,8 @@ Once, with PDW's master secret (Zach): mint the issuer and let it assert the wor
 mutation-policy grants should follow their runs, then seal it in the broker and catalog it:
 
 1. `pdw token create --name intelligence-issuer --scope issuer --ttl 183d --assert workflow:<id> …`
-   (`pdw token principals <issuer id> workflow:<id> …` changes the list later).
+   (`pdw token principals <issuer id> workflow:<id> bot:<slug> …` changes the list later: it
+   replaces the whole list, so name every principal to keep).
 2. In the broker's container, pipe the printed token to
    `intelligence secret-broker put-root -account <id> -name pdw_issuer`, and set `BROKER_PDW_URL`.
 3. From the browser: `POST /api/secret-catalog {"name":"pdw","engine":"pdw","sensitivity":"low"}`,
