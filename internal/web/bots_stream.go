@@ -123,6 +123,9 @@ type botStreamState struct {
 	// NotNow is why the reply under way here cannot take a message that waits, in words for the owner; empty
 	// when it can, and while none waits.
 	NotNow string `json:"notNow,omitempty"`
+	// HeardTo is the newest message of the main chat that the bot's other work was told of: one that waits up to
+	// it cannot be changed or removed. 0 while none waits.
+	HeardTo int64 `json:"heardTo,omitempty"`
 	// With bots.owner_main its main chat is only the owner and the bot: Background is the rest of its work.
 	OwnerMain  bool                 `json:"ownerMain,omitempty"`
 	Background *botStreamBackground `json:"background,omitempty"`
@@ -159,6 +162,7 @@ type botStreamMessage struct {
 	// Post is why a message from the bot's background work is in the main chat. CopyOf is the message
 	// there that this one, in the thread that asked, is a copy of: the owner's answer to such a post.
 	Post   *botStreamPost `json:"post,omitempty"`
+	GoalID string         `json:"goalId,omitempty"` // of a bot's message: the goal whose round wrote it
 	CopyOf *botStreamRef  `json:"copyOf,omitempty"`
 	// WaitedUntil is when a message to the bot stopped waiting: its turn (the first that tried it)
 	// started, or ended without a start. Null while it waits. What the bot posted before then came first.
@@ -558,6 +562,12 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 			return st, err
 		}
 	}
+	if queued > 0 && mainChat {
+		if err := v.pool.QueryRow(ctx, `SELECT coalesce(max(t.main_seen_id), 0) FROM (SELECT x.*, $2::uuid AS main_lane FROM bot_turns x WHERE x.bot_id = $1::uuid) t
+			WHERE `+bot.HeardOfMain, ref.ID, ref.Thread).Scan(&st.HeardTo); err != nil {
+			return st, err
+		}
+	}
 	st.Label = botTurnLabel(st.Status, st.ActiveTurnStatus, queued)
 	if st.Host != "" && st.AgentID != "" {
 		st.AgentURL = "/hosts/" + st.Host + "/agents/" + st.AgentID
@@ -704,6 +714,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 			s.from_owner, s.sender, CASE WHEN m.role = 'bot' AND t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, CASE WHEN m.role = 'bot' THEN coalesce(t.backup_for, '') ELSE '' END,
 			bs.between_bots, bs.between_bots AND NOT h.is_background, -- there it is all there is, so nothing is folded
 			coalesce(o.id, 0), coalesce(o.thread_id::text, ''),
+			CASE WHEN m.role = 'bot' THEN coalesce(t.goal_id::text, '') ELSE '' END,
 			CASE WHEN m.role <> 'user' THEN NULL WHEN t.id IS NULL THEN m.created_at WHEN t.retry_of_turn_id IS NULL THEN coalesce(t.started_at, t.finished_at)
 				ELSE (WITH RECURSIVE tries AS (SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x WHERE x.id = t.retry_of_turn_id
 					UNION SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x JOIN tries y ON x.id = y.retry_of_turn_id)
@@ -720,7 +731,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
 		var of botStreamRef
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.Ack, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.toBots, &m.BetweenBots, &of.ID, &of.ThreadID, &m.WaitedUntil); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.Ack, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.toBots, &m.BetweenBots, &of.ID, &of.ThreadID, &m.GoalID, &m.WaitedUntil); err != nil {
 			return m, err
 		}
 		if of.ID != 0 { // the owner's own words, passed on
@@ -1347,7 +1358,7 @@ func sameBotStreamState(a, b botStreamState) bool {
 	if a.BotID != b.BotID || a.Slug != b.Slug || a.ThreadID != b.ThreadID || a.Status != b.Status ||
 		a.Label != b.Label || a.QueuedTurns != b.QueuedTurns || a.ActiveTurnID != b.ActiveTurnID ||
 		a.ActiveTurnStatus != b.ActiveTurnStatus || a.Host != b.Host || a.AgentID != b.AgentID ||
-		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals || a.NotNow != b.NotNow ||
+		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals || a.NotNow != b.NotNow || a.HeardTo != b.HeardTo ||
 		!slices.Equal(a.WorkingThreads, b.WorkingThreads) || a.OwnerMain != b.OwnerMain || !reflect.DeepEqual(a.Background, b.Background) || !reflect.DeepEqual(a.Posts, b.Posts) {
 		return false
 	}

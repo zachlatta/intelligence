@@ -773,6 +773,7 @@ export interface BotStreamState {
   openGoals: number;
   workingThreads: string[];
   notNow?: string;
+  heardTo?: number;
   ownerMain?: boolean;
   background?: BotStreamBackground | null;
   posts?: BotStreamPost[];
@@ -881,6 +882,7 @@ export interface BotStreamMessage {
   betweenBots?: boolean;
   about?: string;
   post?: BotStreamPost | null;
+  goalId?: string;
   copyOf?: BotStreamRef | null;
   waitedUntil?: string | null;
   cards?: BotStreamCard[];

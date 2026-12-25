@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -26,7 +27,8 @@ type botWaitingEditRequest struct {
 
 // botWaitingRefusal is the 409 of a change to a message that waits: nothing changed. Reason is taken (the bot
 // has it), changed (it says something else by now), not_now (the reply under way cannot take it; it goes on
-// waiting) or answered (it is an answer that was passed on). Current is the message as it is.
+// waiting), answered (it is an answer that was passed on) or heard (other work of the bot has it, and may
+// act on it). Current is the message as it is.
 type botWaitingRefusal struct {
 	Message string            `json:"message"`
 	Reason  string            `json:"reason"`
@@ -130,11 +132,11 @@ const botStreamChanges = 50
 // resumes, first the thread's newest changes, as its page may have been away for them.
 func (s *botPageStreamer) sendChanges(first bool) error {
 	if first && s.cursor.eventID == 0 { // it is sent the messages as they are
-		return s.v.pool.QueryRow(s.ctx, `SELECT coalesce(max(id), 0) FROM audit_events WHERE object_type = $1`, bot.MessageAuditType).Scan(&s.changed)
+		return s.v.pool.QueryRow(s.ctx, `SELECT coalesce(max(id), 0) FROM audit_events WHERE account_id = $1 AND object_type = $2`, s.v.acct.ID, bot.MessageAuditType).Scan(&s.changed)
 	}
 	rows, err := s.v.pool.Query(s.ctx, `SELECT id, action = $4, object_id, coalesce(summary->>'client_id', '') FROM audit_events
-		WHERE object_type = $1 AND summary->>'thread_id' = $2 AND id > $3 ORDER BY id DESC LIMIT $5`,
-		bot.MessageAuditType, s.ref.Thread, s.changed, bot.MessageAuditRemove, botStreamChanges)
+		WHERE account_id = $6 AND object_type = $1 AND summary->>'thread_id' = $2 AND id > $3 ORDER BY id DESC LIMIT $5`,
+		bot.MessageAuditType, s.ref.Thread, s.changed, bot.MessageAuditRemove, botStreamChanges, s.v.acct.ID)
 	if err != nil {
 		return err
 	}
@@ -228,8 +230,9 @@ const (
 var botChoiceRe = regexp.MustCompile(`^ {0,3}([1-9])[.)][ \t]+(\S.*)$`)
 
 // botChoices are the answers a bot's words offer, as plain text, none when they offer none: what the owner
-// sees at once ends with a line that asks something, and under it a list numbered from 1, of 2 to 9 short
-// answers of a line each. Anything else is prose, and stays prose.
+// sees at once ends with a line that asks which of several (botPicks), or is answered by yes or no, and under it
+// a list numbered from 1, of 2 to 9 short answers of a line each, none of which decides a request. Anything else
+// is prose, and stays prose.
 func botChoices(body string) []string {
 	lines := []string{}
 	for line := range strings.Lines(bot.InView(body)) {
@@ -242,7 +245,11 @@ func botChoices(body string) []string {
 		at--
 	}
 	n := len(lines) - at
-	if at == 0 || n < 2 || n > botChoicesMost || !strings.HasSuffix(strings.TrimRight(lines[at-1], "*_: "), "?") {
+	if at == 0 || n < 2 || n > botChoicesMost {
+		return nil
+	}
+	question := strings.TrimSpace(botPlainText(lines[at-1]))
+	if !strings.HasSuffix(question, "?") {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -251,13 +258,42 @@ func botChoices(body string) []string {
 		m := botChoiceRe.FindStringSubmatch(line)
 		text := strings.TrimSpace(botPlainText(m[2]))
 		if m[1] != strconv.Itoa(i+1) || text == "" || strings.HasSuffix(text, "?") || strings.Contains(text, "[attachment:") || strings.HasPrefix(text, "/") ||
-			utf8.RuneCountInString(text) > botChoiceRunes || seen[text] || strings.ContainsFunc(text, botHiddenRune) {
+			utf8.RuneCountInString(text) > botChoiceRunes || botDecidesRe.MatchString(text) || seen[text] || strings.ContainsFunc(text, botHiddenRune) {
 			return nil
 		}
 		seen[text] = true
 		out = append(out, text)
 	}
+	if !botPicks(question) && slices.ContainsFunc(out, func(s string) bool { return !botYesNoRe.MatchString(s) }) {
+		return nil
+	}
 	return out
+}
+
+var (
+	// answers that decide a request, which only its own buttons do
+	botDecidesRe = regexp.MustCompile(`(?i)\b(?:approv\w*|den(?:y|ies|ied)|reject\w*|sign(?:s|ed|ing)?[\s-]*off)\b`)
+	botYesNoRe   = regexp.MustCompile(`(?i)^(?:yes|no|not (?:now|yet))\b`)
+	// where the last sentence of a line begins, and its last part
+	botSentenceRe = regexp.MustCompile(`[.!?]\s+`)
+	botWhichRe    = regexp.MustCompile(`(?i)^which\b`)
+	botPartRe     = regexp.MustCompile(`[.!?:;,]\s+|\s[-–—]\s`)
+	botPicksRe    = regexp.MustCompile(`(?i)^(?:(?:and|so|then|but|now)\s+)?(?:(?:at|by|for|from|in|on|to|with|until)\s+)?(?:which|what|when|where|who|whom|whose|how)\b`)
+	// they begin like a question for a choice, and ask for a yes
+	botAsksYesRe = regexp.MustCompile(`(?i)^(?:(?:and|so|then|but|now)\s+)?(?:what (?:do you say|if|about)|how (?:about|does (?:this|that|it)|do (?:these|those|they) (?:sound|look)))\b`)
+)
+
+// botPicks reports whether question asks which of several: it begins with which, or its last part with that, what,
+// when and the like.
+// Under one that asks for a yes ("OK to ...", "Should I ...") a list is what the yes is to, not its answers, and to
+// tap one of it would be to say yes to it.
+func botPicks(question string) bool {
+	parts := botPartRe.Split(question, -1)
+	last := parts[len(parts)-1]
+	if sentences := botSentenceRe.Split(question, -1); botWhichRe.MatchString(sentences[len(sentences)-1]) { // "Which day, Friday or Saturday?"
+		return true
+	}
+	return botPicksRe.MatchString(last) && !botAsksYesRe.MatchString(last)
 }
 
 // botHiddenRune is one that makes words read as others than they are.

@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import type { BotRosterRow } from "../api/types.gen";
-import { quickReplies } from "./chatstate";
+import { answerTo, openReplies } from "./engine";
 import { cx, useApp, useEngine } from "./ui";
 import { touchOnly } from "./viewport";
 
@@ -26,9 +26,12 @@ export function keyFor(e: KeyboardEvent, count: number, box: HTMLTextAreaElement
 export function QuickReplies({ bot, threadId, shown, plain, box, onSend }: { bot: BotRosterRow; threadId: string; shown: boolean; plain: boolean; box: RefObject<HTMLTextAreaElement | null>; onSend: () => void }): ReactNode {
   const engine = useEngine();
   const covered = useApp((s) => s.route.page !== "");
-  const thread = useApp((s) => (s.offlineUpdated ? undefined : s.threads[threadId]));
-  const outbox = useApp((s) => s.outbox);
-  const open = bot.archived ? null : quickReplies(thread, outbox);
+  // drawn again when any of what openReplies looks at changes
+  useApp((s) => s.threads[threadId]);
+  useApp((s) => s.outbox);
+  useApp((s) => answerTo(s, threadId));
+  const saved = useApp((s) => s.offlineUpdated !== "");
+  const open = bot.archived || saved ? null : openReplies(engine.store.get(), threadId);
   const id = open?.message.id ?? 0;
   const pick = (text: string): void => {
     if (engine.choose(bot.id, threadId, id, text)) onSend();

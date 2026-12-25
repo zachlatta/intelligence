@@ -6600,8 +6600,11 @@ When should it go out?
 
 - *The format*: the last line before the list ends with `?`; the list is numbered from 1 without a gap, has 2 to 9
   different answers of one line and at most 160 characters each, none of them a question, a `/` command or a
-  file, and is the end of the reply but for its details. Anything else stays prose. No prompt tells bots of this:
-  a bot that should ask so more often can be told in its own files.
+  file, and is the end of the reply but for its details. Anything else stays prose.
+- *The question* asks which of several: it begins with which, or its last part with that, what, when, where, who or how. Under one that
+  asks for a yes ("OK to ...?", "Should I ...?") a list is mostly what the yes is to, so it has buttons only when
+  every answer is itself a yes or no. No list has any with an answer that says approve, deny, reject or sign off.
+- *Buttons show only when a bot writes so.* Its own files can tell it to.
 - *What shows*: the answers, as plain text, in a panel above the box, while that question is the last word in the
   thread. It goes once the owner or the bot writes anything, and is not in a saved copy of the chat, where the
   question may be answered already. The stream sends them as `choices` of the message.
@@ -6610,22 +6613,28 @@ When should it go out?
   focus (or nothing else has), with no dialog open, no modifier and no key held down, and not in the
   first 0.6 seconds. Words of one's own can always be written instead.
 - *Never an approval*: a message with a card, or that is about a proposal, a permission or a run at its sign-off, gets
-  none; those are settled by their own buttons alone. The answer to an open post goes to what asked it, the
-  answer to a goal's question to that goal, and any other to neither.
+  none; those are settled by their own buttons alone. A tap weighs as much as the same words typed: a bot may act on it.
+- *To what asked*: the answer to an open post goes to what asked it, the answer to a question that a goal's round wrote
+  (`goalId` of the message) to that goal while it waits, and any other to neither. While the box is answering
+  something else, as its **Answering** line says, the panel is not there (`openReplies` in `ts/bots_next/engine.ts`).
 
 **Changing a message that waits** (`internal/bot/waiting.go`, `ts/bots_next/waiting.tsx`). The owner's message that waits
 behind a reply, marked "Next, after this reply", has **Send now**, **Edit** and **Remove**, until the bot starts on it.
 
 - *Who is first*: each change locks the bot's row, as the start of a turn does, so either the bot gets the message as
   changed or the change is refused with 409, `reason` and the message as it is (`current`): `taken` (the bot has
-  it), `changed` (its words are others than the edit began with, `expectText`), `not_now`, or `answered` (it is an
-  answer that was passed on). A 404: it was removed. What was typed in an edit stays in any case: it can go as a
+  it), `heard` (its other work has), `changed` (its words are others than the edit began with, `expectText`), `not_now`, or
+  `answered` (it is an answer that was passed on). A 404: it was removed. What was typed in an edit stays in any case: it can go as a
   new message, take the place of the other change, or, when the message is gone, it is put in the box.
 - *Send now* puts the message into the reply under way, as a follow-up sent while the bot works goes. Others that
   wait stay. If the computer does not deliver it, it waits again. A reply takes none when it is given already or only
   starting, when the bot works on a goal or a routine there or runs in a container, or when its agent is not
   working; nor does any reply take a message with files. The button is then faint, says why on a tap (`notNow` in the
   stream's state), and the message goes next as it would have. It never stops the reply under way.
+- *What other work has heard is not taken back.* With `owner_main`, work beside the main chat is told at once what the
+  owner says there, also what still waits for its answer. From then on Edit and Remove are refused (`heard`), and their buttons are
+  faint and say so (`heardTo` in the stream's state): that work may act on the words, or have done so, and a
+  new message, which reaches it the same way, corrects them. Send now stays: it changes no words.
 - *Edit* keeps the message's files and its place. *Remove* deletes the message, and its turn when that has no other;
   the notice offers to put its words back in the box.
 - *Other pages* hear of it by the stream's `edited` and `removed`; one that was away hears when it is back. These come from
@@ -7715,14 +7724,15 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
 - `GET /api/bots/{id}/stream` (`?thread=`, `?have=`, `?after_event_id=`, `?before_event_id=`, `?around_event_id=`, `?newer_than=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
-  status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every
-  thread of the bot with a turn at work), `turns` (the thread's newest 10, each with its `messageIds` and, when it failed without a reply, a plain `failure` and
+  status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; `workingThreads`, every
+  thread of the bot with a turn at work; and, while a message waits, `notNow` and `heardTo`: Changing a message that waits, above), `turns` (the thread's newest 10, each with its `messageIds` and, when it failed without a reply, a plain `failure` and
   whether the retry route takes it, `canRetry`; one that replied or ended has `work`, how many files it changed, commands it ran and so on),
   `starts` (its turns that could not start and have not since: why,
-  whether each is being retried and when, and whether the retry route takes it), `history` (`firstId` and `lastId`, the thread's very first and newest messages, `unreadId`, its
+  whether each is being retried and when, and whether the retry route takes it), `stops` (its turns that the owner stopped, each with the message its mark is under), `history` (`firstId` and `lastId`, the thread's very first and newest messages, `unreadId`, its
   first unread one or 0, and `latestId`, the bot's newest message), `message` (each message, oldest first,
   with its rendered `html`, `fromOwner` or its `sender`, `betweenBots` when the chat folds it (with what it is `about`), `waitedUntil`, when its turn started,
-  and hydrated `cards`; its id resumes the stream), `cards` (updated
+  the `goalId` whose round wrote it, the `choices` its question offers,
+  and hydrated `cards`; its id resumes the stream), `edited` and `removed` (a message already sent that the owner changed, or took back, while it waited), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
   collection), `activity` (the running turn's live reply: its agent's newest `assistant_message`
   since the turn began, `text` and rendered `html`; `doing`, what it does now; and `steps`, its last

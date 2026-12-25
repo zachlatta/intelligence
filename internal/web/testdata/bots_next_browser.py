@@ -5695,6 +5695,27 @@ def shots(app, name):
     app.page.emulate_media(color_scheme="light")
 
 
+TOP = """b => { const a = [...b.querySelectorAll('article')].find(x => x.getBoundingClientRect().bottom > b.getBoundingClientRect().top + 1);
+    return a.dataset.key + ' ' + Math.round(a.getBoundingClientRect().top); }"""
+
+
+class Reader(App):
+    """Another device, a desktop or a phone like the first (name), whose reader has scrolled up."""
+
+    def __init__(self, browser, name):
+        super().__init__(browser, f"{ROOT}/chief", ahead=False, **(TALL if name == "phone" else {}))
+        self.name = name
+        self.live()
+        self.scroller("b => { b.scrollTop = b.scrollHeight / 3 }")
+        self.still()
+        self.read = self.scroller(TOP)
+
+    def held(self, what):
+        self.still()
+        now = self.scroller(TOP)
+        check(now == self.read, f"{self.name}: {what} moved what was read: {self.read}, then {now}")
+
+
 def fits_a_finger(app, buttons):
     for b in buttons.all():
         at = b.bounding_box()
@@ -5720,8 +5741,11 @@ def quick_replies(browser):
         panel = app.chat.locator("[data-quick-replies]")
         expect(panel).to_have_count(0)
         before = said("Next week")
+        reader = Reader(browser, name)
         control("say", thread=chief, text=ASK)
         expect(panel).to_be_visible()
+        expect(reader.chat.locator("[data-quick-replies]")).to_be_visible()
+        reader.held("the panel of answers")
         app.still()
         expect(panel.get_by_role("button")).to_have_count(3)
         check(app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop") <= 2, "the answers hide the end of the question")
@@ -5745,6 +5769,9 @@ def quick_replies(browser):
             app.page.keyboard.press("3")
         expect(panel).to_have_count(0)
         expect(app.rows.last).to_contain_text("Next week")
+        expect(reader.chat.locator("[data-quick-replies]")).to_have_count(0)
+        reader.held("the panel as it went")
+        reader.done()
         eventually(lambda: said("Next week") == before + 1, "the answer is posted")
         check(app.box.input_value() == "", "the number went into the box too")
         # its own words instead
@@ -5755,12 +5782,39 @@ def quick_replies(browser):
         expect(panel).to_have_count(0)
         control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{chief}' AND status = 'queued'")
         control("wake", thread=chief)
+        # a goal's own question is answered as its goal, whatever words the goal waits with; another question's answers are not up meanwhile
+        goal, side = add_goal("scout", f"Paint the shed {name}", "needs_input", "I need the colour of the shed from you")
+        control("sql", q=f"""WITH t AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, goal_id, goal_round, status, host, started_at, finished_at)
+                SELECT account_id, bot_id, id, 'goal', '{goal}', 1, 'succeeded', 'host-1', now(), now() FROM bot_threads WHERE id = '{side}' RETURNING *)
+            INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id)
+            SELECT account_id, bot_id, thread_id, 'bot', 'bot', 'seed', E'Which colour for the shed?\\n\\n1. Red\\n2. Blue', id FROM t""")
+        app.page.goto(f"{base}{ROOT}/scout?thread={side}")
+        app.page.evaluate("window.samePage = true")
+        app.live()
+        expect(app.chat.locator("[data-answering]")).to_contain_text(f"Paint the shed {name}")
+        press(panel.get_by_role("button", name="Red"))
+        eventually(lambda: sql(f"SELECT count(*) FROM bot_messages WHERE goal_id = '{goal}' AND body = 'Red'")[0][0] in (1, "1"), "the goal has its answer")
+        eventually(lambda: sql(f"SELECT status FROM bot_goals WHERE id = '{goal}'")[0][0] != "needs_input", "the goal goes on")
+        control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE id = '{goal}'")
+        control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{side}' AND status = 'queued'")
+        other, side = add_goal("scout", f"Pick a month {name}", "needs_input", "Which month: November or May?")
+        control("say", thread=side, text="Shall I also order more paint?\n\n1. No\n2. Yes")
+        app.page.goto(f"{base}{ROOT}/scout?thread={side}")
+        app.page.evaluate("window.samePage = true")
+        app.live()
+        expect(app.row("order more paint")).to_be_visible()
+        expect(panel).to_have_count(0)
+        press(app.chat.get_by_role("button", name="Do not answer this goal"))
+        press(panel.get_by_role("button", name="No"))
+        eventually(lambda: sql(f"SELECT count(*) FROM bot_messages WHERE thread_id = '{side}' AND body = 'No' AND goal_id IS NULL")[0][0] in (1, "1"), "an ordinary message")
+        check(sql(f"SELECT status FROM bot_goals WHERE id = '{other}'")[0][0] == "needs_input", "another question's answer went to the goal")
+        control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE id = '{other}'")
     # a bot's list beside a request for approval gives no buttons that could be taken for it
     scout = main_thread("scout")
-    control("sql", q=f"UPDATE bot_messages SET body = E'Shall I have this token?\\n\\n1. Approve\\n2. Deny' WHERE thread_id = '{scout}'")
+    control("sql", q=f"UPDATE bot_messages SET body = E'Which colour for the token?\\n\\n1. Red\\n2. Blue' WHERE thread_id = '{scout}'")
     app = App(browser, f"{ROOT}/scout")
     app.card_settled()
-    expect(app.row("Shall I have this token?")).to_be_visible()
+    expect(app.row("Which colour for the token?")).to_be_visible()
     expect(app.chat.locator("[data-quick-replies]")).to_have_count(0)
     app.done()
 
@@ -5784,7 +5838,7 @@ def waiting_message(browser):
             post(text)
         control("sql", q=f"UPDATE bot_turns SET replied = false WHERE id = '{turn}'")
         control("wake", thread=chief)
-        other = App(browser, f"{ROOT}/chief", ahead=False)
+        other = Reader(browser, name)
         ferns, seeds, shed = app.row(f"Water the ferns {name}"), app.row(f"Order the seeds {name}"), app.row(f"Paint the shed {name}")
         expect(seeds.locator("[data-waiting]")).to_be_visible()
         app.still()
@@ -5809,11 +5863,13 @@ def waiting_message(browser):
         expect(row.locator("[data-edit]")).to_have_count(0)
         expect(other.row(f"Water the mosses {name}")).to_have_count(1)
         expect(other.row(f"Water the ferns {name}")).to_have_count(0)
+        other.held("an edit")
 
         # removed, and its words can come back
         press(seeds.get_by_role("button", name="Remove"))
         expect(seeds).to_have_count(0)
         expect(other.row(f"Order the seeds {name}")).to_have_count(0)
+        other.held("a removal")
         press(app.page.get_by_role("button", name="Put it in the box"))
         expect(app.box).to_have_value(f"Order the seeds {name}")
         app.box.fill("")
@@ -5824,6 +5880,8 @@ def waiting_message(browser):
         check(turn_of(f"Paint the shed {name}") == [["running", turn, 1]], f"{turn_of(f'Paint the shed {name}')}")
         n = sql(f"SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'text' LIKE '%Paint the shed {name}%'")[0][0]
         check(int(n) == 1, f"it was sent {n} times")
+        expect(other.row(f"Paint the shed {name}").locator("[data-next]")).to_have_count(0)
+        other.held("a message sent now")
         order = "() => [...document.querySelectorAll('section[data-shown] article')].slice(-3).map(a => a.dataset.kind + ':' + a.dataset.role)"
         eventually(lambda: app.page.evaluate(order) == ["message:user", "live:bot", "message:user"], "the sent one is over the reply under way")
 
@@ -5866,20 +5924,14 @@ def stopped(browser):
         control("write", turn=turn, kind="user_message", text="--- Turn (bot chief) ---")
         control("write", turn=turn, text="Sorting the photos by day.\n\nThis is a longer reply that is still being written.")
         expect(app.chat.locator("[data-kind=live]")).to_contain_text("longer reply")
-        other = App(browser, f"{ROOT}/chief", ahead=False)
-        other.live()
-        other.scroller("b => { b.scrollTop = b.scrollHeight / 3 }")
-        other.still()
-        top = "b => { const a = [...b.querySelectorAll('article')].find(x => x.getBoundingClientRect().bottom > b.getBoundingClientRect().top + 1); return a.dataset.key + ' ' + Math.round(a.getBoundingClientRect().top) }"
-        read = other.scroller(top)
+        other = Reader(browser, name)
         press(app.chat.get_by_role("button", name="Stop"))
         mark = f"[data-stopped='{turn}']"
         expect(app.chat.locator(mark)).to_contain_text("Stopped by you")
         expect(app.chat.locator("[data-kind=live]")).to_have_count(0)
         check(app.rows.last.get_attribute("data-key") == f"stop-{turn}", "the mark is not under the message")
         expect(other.chat.locator(mark)).to_have_count(1)
-        other.still()
-        check(other.scroller(top) == read, f"the mark moved what was read: {read}, then {other.scroller(top)}")
+        other.held("the mark")
         other.done()
 
         # many turns later, and after a full reload, it is still there, in its place
