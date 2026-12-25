@@ -938,8 +938,13 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 	err := func() error {
 		var version int
 		var def []byte
+		// Lock, then read: a statement that waits here for a save sees the new version's number, but
+		// not its row in workflow_versions, so one that joined them would find nothing.
+		if _, err := tx.Exec(ctx, "SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2 FOR SHARE", workflowID, account); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, `SELECT w.version, v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL FOR SHARE OF w`, workflowID, account).Scan(&version, &def)
+			WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL`, workflowID, account).Scan(&version, &def)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
