@@ -165,7 +165,7 @@ type CommsPost struct {
 	Text     string `json:"text"`
 	Refs     []Ref  `json:"refs,omitempty"`
 	Escalate bool   `json:"escalate,omitempty"` // the topic waits on the owner
-	Owner    string `json:"owner,omitempty"`    // the slug of the bot that carries the topic
+	Owner    string `json:"owner,omitempty"`    // the slug of the bot that carries the topic; else the first a post there wakes
 }
 
 // CommsPosted is what a post did. Notice is what the topic was told of it, when there is something: a wake that
@@ -843,6 +843,9 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			}
 		}
 	}
+	if t.ownerBot == "" {
+		t.ownerBot = firstWoken(wake, out.Wakes)
+	}
 	if t.status == TopicResolved {
 		inCode = nil
 	}
@@ -1084,6 +1087,17 @@ func queueWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		t.used++
 	}
 	return publish(ctx, tx, account, b.id)
+}
+
+// firstWoken is the id of the first bot of list, in the order the post names them, that it woke; "" for none.
+// It carries a topic that no bot carried: what is asked there is someone's from the start.
+func firstWoken(list []wakeTarget, wakes []Wake) string {
+	for _, b := range list {
+		if slices.ContainsFunc(wakes, func(w Wake) bool { return w.Bot == b.slug && w.Status != WakeRefused }) {
+			return b.id
+		}
+	}
+	return ""
 }
 
 // notes is those of list that say something, as one.

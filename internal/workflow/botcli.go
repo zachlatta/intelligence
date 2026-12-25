@@ -179,7 +179,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot comms channels | topics [--channel <slug>] [--status open|waiting_owner|resolved|all] | read <topic-id>
   intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--owner <slug>]
       Channels, once the owner lets the bot in (its topic wakes setting). @<slug> in the text wakes that bot (4 at most), @_<slug>
-      only tells it, @owner or --escalate asks the owner. A name in code marks (backticks) wakes nobody, and the answer says so. A ref is owner_message:<id>, run:<id>, proposal:<id> or page:<slug>/pages/<file>.md
+      only tells it, @owner or --escalate asks the owner. The first bot woken in a topic carries it, unless --owner names another. A name in code marks (backticks) wakes nobody, and the answer says so. A ref is owner_message:<id>, run:<id>, proposal:<id> or page:<slug>/pages/<file>.md
   intelligence bot comms react <message-id> <emoji> [--remove]
   intelligence bot comms resolve <topic-id> [--decision <text>|@<file>|-]
   intelligence bot comms withdraw <topic-id> --why <text>|@<file>|- [--question <message-id>]      take back your own question to the owner

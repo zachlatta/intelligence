@@ -8781,7 +8781,8 @@ decision as summed up) and how many more turns bots may start in it. It lands do
 - *Who a message wakes.* `@slug` wakes that bot, at most 4 in one message (400 past it). `@_slug` only
   tells it: it reads that in its next topic turn. `@owner`, or `--escalate`, puts the topic in the
   owner's Needs you. The owner's message that mentions no one wakes the bot that carries the topic
-  (`owner_bot_id`), or else the last to have written there. A reaction is one emoji, never text (400), and wakes no one. A woken bot gets one turn (`bot_turns.kind = 'comms'`,
+  (`owner_bot_id`), or else the last to have written there. A topic that no bot carries is carried from then on by the first bot
+  a post wakes there, in the order the post names them; the topic shows it, `--owner <slug>` names another, and one that wakes nobody stays without. A reaction is one emoji, never text (400), and wakes no one. A woken bot gets one turn (`bot_turns.kind = 'comms'`,
   background models), which reads the topic as it is when it starts, so a second message while it waits joins it; its
   final answer is posted to the topic, also after what it posted there itself (but not the same words twice), not to its chat, and never to the owner's phone.
   A bot's `comms post` that mentions one aloud in a sentence which itself says that no answer is needed, or FYI, is posted and wakes as
