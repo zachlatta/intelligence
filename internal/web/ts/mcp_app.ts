@@ -971,6 +971,7 @@ function teardown(): void {
   clearTimeout(pollTimer);
   clearTimeout(embedTimer);
   embedNear?.disconnect();
+  boxObserver?.disconnect();
   state.polling = false;
 }
 
@@ -1951,7 +1952,6 @@ let boxObserver: ResizeObserver | null = null;
 const readPlaces = (card: Element): Map<string, number> =>
   new Map([...card.querySelectorAll<HTMLElement>(SCROLL_BOXES)].map((box) => [box.textContent ?? "", box.scrollTop]));
 function cueOverflow(card: Element, places: Map<string, number>): void {
-  boxObserver?.disconnect();
   const syncs = new Map<Element, () => void>();
   boxObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((sized) => sized.forEach((e) => syncs.get(e.target)?.()));
   for (const box of card.querySelectorAll<HTMLElement>(SCROLL_BOXES)) {
@@ -2168,6 +2168,7 @@ function buildAdviceEl(t: Target, d: Row, s: Row): HTMLElement | null {
 
 function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, detailsSlot: Element, chatSlot: Element): void {
   shell.classList.add("compact");
+  boxObserver?.disconnect(); // the texts it watched go with the card this one replaces
   const card = el("div", "card-body");
   const t = state.target;
   const d = state.details ?? {};

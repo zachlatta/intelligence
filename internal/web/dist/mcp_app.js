@@ -995,6 +995,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     clearTimeout(pollTimer);
     clearTimeout(embedTimer);
     embedNear?.disconnect();
+    boxObserver?.disconnect();
     state.polling = false;
   }
   function clearEmbed(slot, nextState) {
@@ -1992,7 +1993,6 @@ WHERE t.id = '$ID' LIMIT 1`;
   var boxObserver = null;
   var readPlaces = (card) => new Map([...card.querySelectorAll(SCROLL_BOXES)].map((box) => [box.textContent ?? "", box.scrollTop]));
   function cueOverflow(card, places) {
-    boxObserver?.disconnect();
     const syncs = new Map;
     boxObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((sized) => sized.forEach((e) => syncs.get(e.target)?.()));
     for (const box of card.querySelectorAll(SCROLL_BOXES)) {
@@ -2229,6 +2229,7 @@ WHERE t.id = '$ID' LIMIT 1`;
   }
   function renderCompact(shell, body, embedSlot, detailsSlot, chatSlot) {
     shell.classList.add("compact");
+    boxObserver?.disconnect();
     const card = el("div", "card-body");
     const t = state.target;
     const d = state.details ?? {};

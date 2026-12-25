@@ -3152,11 +3152,11 @@ or a run's sign-off inline in the chat:
   meant for another button decides nothing. The panel loads when its card is within 600 px of the
   screen, so a long chat does not load them all. One that has not loaded in 5 seconds says so, with
   **Try again** and **Open in Intelligence**, and its buttons still take that place if they come
-  later; one whose link has ended says to reload the chat. The
-  phone's keyboard does not change the card's height. A request edited while it is open (its
-  `revision`, content or `updated_at`) is shown as it is now, says it was edited, and the panel's
-  place takes no tap for 1.5 seconds from when the card sees the edit. It reads every 3 seconds while the ask waits and the page is visible (a read that fails leaves
-  the card as it is, and only the third in a row says so), and folds to one line
+  later; one whose link has ended says to reload the chat. The phone's keyboard does not change the
+  card's height. A request edited while it is open (its `revision`, content or `updated_at`) is shown
+  as it is now, says it was edited, and the panel's place takes no tap for 1.5 seconds from when the
+  card sees the edit. It reads every 3 seconds while the ask waits and the page is visible (a read
+  that fails leaves the card as it is, and only the third in a row says so), and folds to one line
   once it is decided anywhere, with **Undo** or **Revoke** (asked once more in place) where those
   exist: the host makes them for first-party apps alone, as `intelligence/undo-proposal` and
   `intelligence/revoke-agent-token` `{"id"}`, through the signed-in `/api/` routes. When the server

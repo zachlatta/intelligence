@@ -150,6 +150,8 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
 /* A text longer than its box fades at the edge, and the line under it says there is more. */
 .fact-text { max-height: 12em; overflow-y: auto; overscroll-behavior: contain; }
 .whole-text.more, .fact-text.more { -webkit-mask-image: linear-gradient(180deg, #000 calc(100% - 34px), transparent); mask-image: linear-gradient(180deg, #000 calc(100% - 34px), transparent); }
+/* The fade would cut off a focus ring drawn outside the box, so it is drawn inside. */
+.whole-text:focus-visible, .fact-text:focus-visible { outline: 2px solid var(--ring, var(--c-info)); outline-offset: -2px; }
 .more-cue { margin: 0; font-size: 12px; font-weight: 600; line-height: 1.35; color: var(--c-info); }
 .whole-box > .more-cue { margin-top: -3px; }
 .more-cue[hidden] { display: none; }

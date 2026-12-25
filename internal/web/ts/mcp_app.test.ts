@@ -1231,6 +1231,9 @@ describe("mcp review app", () => {
         box.scrollTop = 600;
         box.dispatchEvent(new Event("scroll"));
         expect([cue.hidden, cue.textContent, box.classList.contains("more")]).toEqual([false, "End of the text", false]);
+        // the fade cuts off what is drawn outside the box, a focus ring too
+        const css = readFileSync(new URL("../mcpapp/review.html", import.meta.url), "utf8");
+        expect(css).toMatch(/\.whole-text:focus-visible, \.fact-text:focus-visible \{[^}]*outline-offset: -2px;/);
       });
     });
 
