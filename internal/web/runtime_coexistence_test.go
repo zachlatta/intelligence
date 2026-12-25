@@ -228,7 +228,7 @@ func TestAgentCaptureIgnoresContainerRuns(t *testing.T) {
 	}
 }
 
-func TestQueueResumesOnlyParkedPaseoRuns(t *testing.T) {
+func TestQueueResumesAnsweredRunsOfBothRuntimes(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
 	b := f.reset(t)
@@ -246,8 +246,12 @@ func TestQueueResumesOnlyParkedPaseoRuns(t *testing.T) {
 	if got := readRun(t, f.h, paseo)["status"]; got != "running" {
 		t.Fatalf("control: paseo run is %v", got)
 	}
-	if got := readRun(t, f.h, container)["status"]; got != "queued" {
-		t.Fatalf("the queue started a container run: %v", got)
+	// The V2 run's message goes to the orchestrator in its container (container_wake_test.go).
+	if got := readRun(t, f.h, container)["status"]; got != "running" {
+		t.Fatalf("container run is %v", got)
+	}
+	if n := countRows(t, f.d, `SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'runContainer' = $1`, container); n != 1 {
+		t.Fatalf("%d messages into the run's container, want 1", n)
 	}
 }
 

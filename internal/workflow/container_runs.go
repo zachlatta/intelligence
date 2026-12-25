@@ -64,6 +64,46 @@ func (e *Engine) enqueueAgentCmd(ctx context.Context, tx pgx.Tx, r run, kind str
 	return fleet.EnqueueTx(ctx, tx, r.Host, kind, args, ttl, e.Now())
 }
 
+// containerKeepsRoom is why an answered V2 run goes on whatever its host's load.
+const containerKeepsRoom = "its container kept its room"
+
+// queuedContainer is a V2 run that was answered into its host's queue, as resumeWaiting once did when
+// the host was full. That queue starts V1 runs only, and the pool scheduler runs with no host only.
+const queuedContainer = `r.runtime = 'container' AND r.status = 'queued' AND r.resume_queued_at IS NOT NULL AND r.host <> ''`
+
+// resumeQueuedContainers starts each queuedContainer with what was saved for it, in a transaction of
+// its own. One that is locked is changing: the next pass sees what became of it.
+func (e *Engine) resumeQueuedContainers(ctx context.Context) error {
+	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r WHERE `+queuedContainer+` ORDER BY r.resume_queued_at, r.id`)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, id := range ids {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND `+queuedContainer+` `+sweepLock, id))
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			rk, err := runQueueRankTx(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
+			return e.dequeue(ctx, tx, r, "resume", containerKeepsRoom, containerKeepsRoom, rk.Reason)
+		}); err != nil {
+			failures = append(failures, fmt.Errorf("answered container run %s: %w", id, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
 // ownsDefinitionHost refuses a definition whose host is not account's. A V2 workflow may name
 // none (or auto): its runs go to any container host of the pool.
 func ownsDefinitionHost(ctx context.Context, tx pgx.Tx, account int64, d Definition) error {

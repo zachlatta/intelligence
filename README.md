@@ -3948,9 +3948,11 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   canceled; an orchestrator's `fail` too, where V1 keeps the workspace) removes it after a last
   checkpoint. A run placed again after its host was lost starts
   a new orchestrator in the new container, from the last checkpoint, at the step it was on.
-- **Waits.** A V2 run holds its container while it waits. Besides `waiting` (an ask) and
-  `waiting_budget` (over its token cap, set by the gateway), the server's minute stall worker
-  (`ReconcileContainerWaits`) moves a `running` run to `waiting_gateway` while its liveness is
+- **Waits.** A V2 run holds its container, and the room booked for it, while it waits, so an answer
+  or any other wake-up reaches it at once, whatever its host's load: it never waits in the host's
+  queue (one that an earlier version left there starts at the next queue pass). Besides `waiting`
+  (an ask) and `waiting_budget` (over its token cap, set by the gateway), the server's minute stall
+  worker (`ReconcileContainerWaits`) moves a `running` run to `waiting_gateway` while its liveness is
   `gateway_down`, and to `waiting_quota` while the gateway's last answer to it in ten minutes
   refused it for want of a login (`gateway_requests.error_type = 'intelligence_no_login'`), and
   back to `running` when that clears (a `resumed` event) or the orchestrator moves.
@@ -6225,8 +6227,9 @@ its archived finder history. A ready retry keeps its startup phase and joins
 the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reason` says why it waits
 (every queued run's is kept current while it waits, and cleared on dequeue), `workflow_runs.admission_reason`
 records why it was last admitted (it starts with `normal`, `balloon ceiling`, `light run`, `solo`,
-`solo balloon ceiling`, `unmonitored`, `immediate priority`, `started by hand`, or
-`started by API key "..."`; `measured light (0.30 cores p95) past default limits on CPU and load`
+`solo balloon ceiling`, `unmonitored`, `immediate priority`, `started by hand`,
+`started by API key "..."`, or, for an answered V2 run, `its container kept its room`;
+`measured light (0.30 cores p95) past default limits on CPU and load`
 comes before the memory reason of a run that started past those limits; memory reasons add the used share and free memory in brackets, also logged
 per run and included in `dequeued` event text), its events say when it was `queued` and
 `dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line;

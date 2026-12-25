@@ -2935,7 +2935,8 @@ func (e *Engine) lockQueueAndRun(ctx context.Context, tx pgx.Tx, account int64, 
 }
 
 // resumeWaiting wakes r, waiting on its ask, with prompt: it unparks its orchestrator and sends it
-// prompt, or queues the run with it when the host has no room. kind is the input's event (a reply,
+// prompt, or queues the run with it when the host has no room (a V2 run never needs any: it kept
+// its container, and the queue starts V1 runs only). kind is the input's event (a reply,
 // or a message such as a sibling's land notice) and recorded its text; approve records a sign-off.
 // The ask is over: the run is running again, and its pending secret requests are dismissed.
 func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool) error {
@@ -2950,7 +2951,9 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 		return err
 	}
 	var why, admitReason string
-	if r.skipsQueue() {
+	if r.Runtime == RuntimeContainer {
+		admitReason = containerKeepsRoom
+	} else if r.skipsQueue() {
 		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 		if why == "" {
 			admitReason = r.skipReason()

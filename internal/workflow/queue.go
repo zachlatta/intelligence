@@ -1279,6 +1279,9 @@ func (e *Engine) StartQueued(ctx context.Context) error {
 	if err := e.ReconcileDevboxReturns(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := e.resumeQueuedContainers(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	rows, err := e.p.Query(ctx, "SELECT DISTINCT host FROM workflow_run_queue")
 	if err != nil {
 		return errors.Join(append(errs, err)...)
