@@ -139,7 +139,8 @@ func TestAPauseThatNeverEnds(t *testing.T) {
 	}
 }
 
-// A slot that came due just before a pause, which the server had not fired yet, was lost to it.
+// A slot that came due just before a pause, and that the server had not fired yet, is still listed,
+// with the pause as its reason.
 func TestASlotDueWhenPausedIsNotLost(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)

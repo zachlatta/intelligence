@@ -14,6 +14,11 @@ import (
 // JAN-DEC. When both day fields are restricted, a day matching either one fires (Vixie cron).
 // @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly stand for their usual
 // expressions.
+//
+// The database has a copy of these rules and of Next, to list the slots that did not run:
+// workflow_schedule_cron_field and workflow_schedule_cadence_slots, from the migration
+// 20261225T1615_workflow_schedule_slots.sql. Change both together, theirs in a new migration;
+// TestTheDatabaseFindsTheSchedulersSlots compares them.
 type Cron struct {
 	minute, hour, dom, month, dow uint64 // bit n set: value n matches
 	domStar, dowStar              bool   // the field was written starting with *
