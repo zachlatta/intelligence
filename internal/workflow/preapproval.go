@@ -102,7 +102,11 @@ func blockedByLine(by, why string) (string, error) {
 	if !ok {
 		return "", bad("--blocked-by is one of %s.", reasonList())
 	}
-	return fmt.Sprintf("**Blocked by:** %s (%s)", by, meaning), nil
+	return blockedByText(by, meaning), nil
+}
+
+func blockedByText(by, meaning string) string {
+	return fmt.Sprintf("**Blocked by:** %s (%s)", by, meaning)
 }
 
 func reasonList() string {

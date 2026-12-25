@@ -31,6 +31,42 @@ func OwnerOnlyBlockedBy(by string) bool {
 	return false
 }
 
+// ownerOnlyReasonIn is the --blocked-by reason in an ask's note that only Zach can answer, or "". It
+// finds the line that askBlockedBy put there, also in the note of an ask that carries the first.
+func ownerOnlyReasonIn(note string) string {
+	for line := range strings.Lines(note) {
+		line = strings.TrimSpace(line)
+		for by, meaning := range blockedByMeaning {
+			if OwnerOnlyBlockedBy(by) && line == blockedByText(by, meaning) {
+				return by
+			}
+		}
+	}
+	return ""
+}
+
+// ownerOnlyAsk is why r's open ask is Zach's alone to answer (a reason of OwnerOnlyBlockedBy), or "".
+// r is locked, so the ask cannot change before the answer is written. workflow_runs.ask_blocked_by
+// alone does not say: a message that wakes the run, or an approval with a hold, clears it while an
+// ask ahead is still open or the approval can still be taken back. The ask's note keeps the reason.
+func ownerOnlyAsk(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+	var by, note string
+	if err := tx.QueryRow(ctx, `SELECT lower(btrim(ask_blocked_by)), note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&by, &note); err != nil {
+		return "", err
+	}
+	if OwnerOnlyBlockedBy(by) {
+		return by, nil
+	}
+	if reason := ownerOnlyReasonIn(note); reason != "" {
+		return reason, nil
+	}
+	ahead, err := openAheadAsk(ctx, tx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	return ownerOnlyReasonIn(ahead.Note), nil
+}
+
 type ownerBotContext struct {
 	ID   string
 	Slug string
