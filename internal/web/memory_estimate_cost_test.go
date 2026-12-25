@@ -58,10 +58,17 @@ func TestMemoryEstimateViewsReadOnlyTheMatchingRuns(t *testing.T) {
 	other := createWorkflow(t, h, def)
 	hostRuns(t, d, wf, "host-1", "/srv/a", 2*gib, 3*gib)
 	hostRuns(t, d, other, "host-2", "/srv/b", 5*gib, 5*gib, 5*gib, 5*gib, 5*gib, 5*gib, 5*gib, 5*gib)
-	// dbtest empties a reused database with DELETE, which keeps the planner's statistics: a slot
-	// that last held newRunAgentsFixture's thousands of snapshots would plan these reads for them.
+	// The minutes of agents of no run, as most are: with only the runs' few, reading the whole table is
+	// the cheapest plan there is.
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max)
+		SELECT m.host, 'other-' || a, m.minute - n * interval '1 minute', m.mem_max
+		FROM (SELECT * FROM agent_minutes LIMIT 1) m, generate_series(1, 50) a, generate_series(1, 100) n`); err != nil {
+		t.Fatal(err)
+	}
+	// dbtest empties a reused database with DELETE, which keeps the planner's statistics: these reads
+	// would be planned for whatever rows the test before had, or with no statistics at all, by chance.
 	// Statistics of this test's own rows, as autovacuum would gather in production.
-	if _, err := d.Owner.Exec(t.Context(), "ANALYZE workflow_run_agents"); err != nil {
+	if _, err := d.Owner.Exec(t.Context(), "ANALYZE workflow_run_agents, agent_minutes, workflow_runs"); err != nil {
 		t.Fatal(err)
 	}
 	var account int64
