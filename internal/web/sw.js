@@ -14,6 +14,9 @@ const OFFLINE_NAV_TIMEOUT_MS = 4000;
 // A chat's address waits this long at most to know whether the chat is saved here, once the server has
 // answered: so a saved one opens the same way each time, and storage that hangs holds up nothing.
 const LOOKUP_MS = 300;
+// The static page is fetched once more this long after that was cut off: a phone that changes networks drops
+// what it was asking, and the page asks for it once.
+const AGAIN_MS = 1000;
 
 function isBotsPath(pathname) {
   return pathname === "/bots" || pathname.startsWith("/bots/");
@@ -47,28 +50,33 @@ let refreshing;
 // once all of its files are, so what is kept is always of one version. The files of the page before stay for
 // a tab that is still loading it.
 function refreshShell() {
-  refreshing ??= (async () => {
-    const res = await fetch(SHELL_PAGE, { cache: "no-store", credentials: "omit" });
-    const html = res.ok ? await res.text() : "";
-    const files = shellFiles(html);
-    if (!files.length) return;
-    const cache = await caches.open(SHELL_CACHE);
-    const old = await cache.match(SHELL_PAGE);
-    const before = old ? await old.text() : "";
-    const missing = [];
-    for (const f of files) if (!(await cache.match(f))) missing.push(f);
-    if (before === html && !missing.length) return;
-    const got = await Promise.all(missing.map((f) => fetch(f, { credentials: "omit" })));
-    if (got.some((r) => !r.ok)) return; // another version was deployed meanwhile: the next time
-    await Promise.all(got.map((r, i) => cache.put(missing[i], r)));
-    await cache.put(SHELL_PAGE, new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } }));
-    const keep = new Set([...files, ...shellFiles(before), SHELL_PAGE, SAVED_CHATS]);
-    for (const r of await cache.keys()) {
-      const u = new URL(r.url, self.location.origin);
-      if (!keep.has(u.pathname + u.search)) await cache.delete(r);
-    }
-  })().catch(() => {}).finally(() => { refreshing = undefined; });
+  refreshing ??= fetchShell()
+    .catch(() => new Promise((r) => setTimeout(r, AGAIN_MS)).then(fetchShell))
+    .catch(() => {})
+    .finally(() => { refreshing = undefined; });
   return refreshing;
+}
+
+async function fetchShell() {
+  const res = await fetch(SHELL_PAGE, { cache: "no-store", credentials: "omit" });
+  const html = res.ok ? await res.text() : "";
+  const files = shellFiles(html);
+  if (!files.length) return;
+  const cache = await caches.open(SHELL_CACHE);
+  const old = await cache.match(SHELL_PAGE);
+  const before = old ? await old.text() : "";
+  const missing = [];
+  for (const f of files) if (!(await cache.match(f))) missing.push(f);
+  if (before === html && !missing.length) return;
+  const got = await Promise.all(missing.map((f) => fetch(f, { credentials: "omit" })));
+  if (got.some((r) => !r.ok)) return; // another version was deployed meanwhile: the next time
+  await Promise.all(got.map((r, i) => cache.put(missing[i], r)));
+  await cache.put(SHELL_PAGE, new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } }));
+  const keep = new Set([...files, ...shellFiles(before), SHELL_PAGE, SAVED_CHATS]);
+  for (const r of await cache.keys()) {
+    const u = new URL(r.url, self.location.origin);
+    if (!keep.has(u.pathname + u.search)) await cache.delete(r);
+  }
 }
 
 // shellFile answers for a file of the static page. One that is not kept any more comes from the server, if it

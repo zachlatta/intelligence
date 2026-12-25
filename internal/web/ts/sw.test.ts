@@ -325,6 +325,26 @@ describe("a saved chat", () => {
     expect(caches.size).toBe(0);
   });
 
+  test("the page is fetched once more when that was cut off, as when a phone changes networks, and no more than that", async () => {
+    const now = ((fn: () => void) => setTimeout(fn)) as unknown as typeof setTimeout;
+    const keep = async (cut: number): Promise<[boolean, number]> => {
+      const caches = new Map<string, unknown>(), server = serves(() => V1);
+      let left = cut, pages = 0;
+      const w = loadWorker({ caches, setTimeout: now, fetch: async (req) => {
+        if (req === "/bots-shell") pages++;
+        else if (left > 0 && left--) throw new TypeError("Failed to fetch");
+        return server(req);
+      } });
+      const until: Promise<unknown>[] = [];
+      w.on("message")({ data: { type: "shell" }, waitUntil: (p: Promise<unknown>) => void until.push(p) });
+      await Promise.all(until);
+      return [caches.has("/bots-shell") && caches.has(`/bots_next.js?shell=${V1}`), pages];
+    };
+    expect(await keep(0)).toEqual([true, 1]);
+    expect(await keep(1)).toEqual([true, 2]);
+    expect(await keep(100)).toEqual([false, 2]);
+  });
+
   test("a deploy in the middle of fetching the page keeps the one there was, whole", async () => {
     const caches = kept(V1, [CHIEF]);
     let asked = 0;
