@@ -35,7 +35,9 @@ import (
 // remaining life or PDWMaxTTL if sooner, idle PDWIdle, named intelligence-run-<run>-<generation>,
 // labelled with the run, its workflow and its host, and asserting workflow:<id> (dropped when PDW
 // says the issuer may not assert it: the child then works as a plain agent token, its proposals
-// reviewed). It is replaced before it would expire or idle out, and at once when the gateway
+// reviewed). A bot turn's is intelligence-bot-<turn>, labelled with the bot's slug, the turn and
+// the host, and asserts bot:<slug>, in a container (by its run credential) or on Paseo (by the
+// turn). It is replaced before it would expire or idle out, and at once when the gateway
 // reports PDW refused it, so an agent never sees an expiry. Every child is a derived_credentials
 // row (kind pdw_token, upstream_ref PDW's token id); a replaced child, an expired one and every
 // child of a revoked run credential is revoked through the issuer by the sweep, with backoff on
@@ -45,6 +47,8 @@ const (
 	PDWRootName = "pdw_issuer"
 	// PDWChildPrefix starts every child's name; PDW refuses any other.
 	PDWChildPrefix = "intelligence-run-"
+	// PDWBotChildPrefix starts a bot turn's child's name.
+	PDWBotChildPrefix = "intelligence-bot-"
 	// PDWMaxTTL caps a child's life; the run credential's hard expiry caps it further.
 	PDWMaxTTL = 8 * time.Hour
 	// PDWIdle is a child's idle timeout in PDW.
@@ -110,7 +114,7 @@ type PDWEngine struct {
 	http *http.Client
 
 	mu    sync.Mutex
-	slots map[string]*pdwSlot  // by run credential id
+	slots map[string]*pdwSlot  // by root.key
 	retry map[string]*pdwRetry // failed revocations, by derived credential id
 }
 
@@ -406,17 +410,33 @@ func PDWAllows(access, method, path string) error {
 	return nil
 }
 
+// pdwApprovalAskRE is a request for a temporary approval token: asked, read, claimed or taken back
+// by whoever asked. Deciding one is PDW's reviewers' alone, on other paths.
+var pdwApprovalAskRE = regexp.MustCompile(`^/api/approval-token-requests(/[A-Za-z0-9_-]{1,64}(/(claim|withdraw))?)?$`)
+
+// PDWBotAllows is PDWAllows for a bot turn: PDW's tools API with write access, and requests for
+// approval tokens, so PDW binds what the bot is granted to the bot's own principal.
+func PDWBotAllows(method, path string) error {
+	if (method == http.MethodGet || method == http.MethodPost) && pdwApprovalAskRE.MatchString(path) {
+		return nil
+	}
+	return PDWAllows("write", method, path)
+}
+
 // pdwPolicy is what a run or bot turn may do with PDW: the account's pdw catalog entry, requested
 // by the run and granted to its workflow, repository or account (requested ∩ granted), with its
 // access. Every live bot turn gets full PDW write access (PDW's own review gate and auto-approval
 // policies still govern mutations).
 type pdwPolicy struct {
 	name, access, workflowID string
-	botID                    string // a bot turn's bot
+	botSlug                  string // a bot turn's bot
 }
 
 // allows checks whether pol's access (read or write) allows method and path on PDW's tools API.
 func (pol pdwPolicy) allows(method, path string) error {
+	if pol.botSlug != "" {
+		return PDWBotAllows(method, path)
+	}
 	return PDWAllows(pol.access, method, path)
 }
 
@@ -475,17 +495,17 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	return pol, nil
 }
 
-// botPDWPolicy is a container bot turn's PDW reach: every live bot turn gets full PDW write access
+// botPDWPolicy is a bot turn's PDW reach: every live bot turn gets full PDW write access
 // (all PDW tools, while PDW's own review gate and auto-approval policies still govern mutations),
 // with no secret_requests or secret_grants row and no per-run approval (a turn has no one to wait
 // on). A turn that is not starting or running, or a bot that is archived, reaches nothing.
 func (b *Broker) botPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwPolicy, error) {
 	var status string
 	var archived bool
-	err := b.DB.QueryRow(ctx, `SELECT t.bot_id::text, t.status, b.deleted_at IS NOT NULL
+	err := b.DB.QueryRow(ctx, `SELECT b.slug, t.status, b.deleted_at IS NOT NULL
 		FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 		WHERE t.id = $1::uuid AND t.account_id = $2`, rt.Owner.BotTurnID, rt.AccountID).
-		Scan(&pol.botID, &status, &archived)
+		Scan(&pol.botSlug, &status, &archived)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pol, ErrUnauthorized
 	}
@@ -546,7 +566,7 @@ func pdwTTL(rt root, now time.Time) time.Duration {
 
 func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected string) (PDWToken, error) {
 	e := b.PDW
-	s := e.slot(rt.ID)
+	s := e.slot(rt.key())
 	s.mint.Lock()
 	defer s.mint.Unlock()
 	now := b.now()
@@ -605,24 +625,29 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	if ttl < pdwMinTTL {
 		return nil, ErrUnauthorized
 	}
-	id, workflow := rt.Owner.RunID, pol.workflowID
-	principal := "workflow:" + workflow
-	if pol.botID != "" {
-		// A bot turn: its child is the bot's, labelled with the turn as its run, and asserts
-		// bot:<id> so a PDW mutation policy grant can name the bot itself.
-		id, workflow, principal = "bot-"+rt.Owner.BotTurnID, "bot-"+pol.botID, "bot:"+pol.botID
-	}
+	principal := "workflow:" + pol.workflowID
 	req := pdwChildRequest{
-		Name: PDWChildPrefix + id + "-" + strconv.Itoa(rt.Generation), Scope: "agent",
-		TTL: ttl.String(), IdleTimeout: PDWIdle.String(), ParentPrincipal: principal,
-		Labels: map[string]string{"run_id": id, "workflow_id": workflow, "host": rt.Host},
+		Name: PDWChildPrefix + rt.Owner.RunID + "-" + strconv.Itoa(rt.Generation), Scope: "agent",
+		TTL: ttl.String(), IdleTimeout: PDWIdle.String(),
+		Labels: map[string]string{"run_id": rt.Owner.RunID, "workflow_id": pol.workflowID, "host": rt.Host},
 	}
+	if pol.botSlug != "" {
+		principal = "bot:" + pol.botSlug
+		req.Name = PDWBotChildPrefix + rt.Owner.BotTurnID
+		req.Labels = map[string]string{"bot_id": pol.botSlug, "turn_id": rt.Owner.BotTurnID, "host": rt.Host}
+	}
+	req.ParentPrincipal = principal
 	child, err := b.PDW.mintChild(ctx, issuer, req)
 	var pe *pdwError
-	if errors.As(err, &pe) && (pe.status == http.StatusForbidden || pol.botID != "" && pe.status == http.StatusBadRequest) {
-		// The issuer may not assert this principal (or, for bot:<id>, this PDW does not know the
-		// spelling yet): mint a plain agent child, whose proposals PDW reviews.
+	if errors.As(err, &pe) && pe.status == http.StatusForbidden {
+		// The issuer may not assert this principal: mint a plain agent child, whose proposals PDW reviews.
 		req.ParentPrincipal = ""
+		child, err = b.PDW.mintChild(ctx, issuer, req)
+	}
+	if pol.botSlug != "" && errors.As(err, &pe) && pe.status == http.StatusBadRequest {
+		// A PDW from before bot children knows neither their shape nor their principal.
+		req.ParentPrincipal, req.Name = "", PDWChildPrefix+"bot-"+rt.Owner.BotTurnID
+		req.Labels = map[string]string{"run_id": "bot-" + rt.Owner.BotTurnID, "workflow_id": "bot-" + pol.botSlug, "host": rt.Host}
 		child, err = b.PDW.mintChild(ctx, issuer, req)
 	}
 	if err != nil {
@@ -639,13 +664,14 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	h := &pdwHeld{tokenID: child.ID, clientName: req.Name, token: child.Token, expires: expires, lastUsed: now}
 	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $2
-			WHERE run_credential_id = $1::uuid AND kind = 'pdw_token' AND revoked_at IS NULL`, rt.ID, now); err != nil {
+			WHERE (run_credential_id = $1::uuid OR bot_turn_id = $3::uuid) AND kind = 'pdw_token' AND revoked_at IS NULL`,
+			nullable(rt.ID), now, turnOf(rt)); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
-			(account_id, run_credential_id, kind, host, upstream_ref, delivery, minted_at, expires_at)
-			VALUES ($1, $2::uuid, 'pdw_token', $3, $4, 'proxy', $5, $6) RETURNING id::text`,
-			rt.AccountID, rt.ID, rt.Host, child.ID, now, expires).Scan(&h.credID); err != nil {
+			(account_id, run_credential_id, bot_turn_id, kind, host, upstream_ref, delivery, minted_at, expires_at)
+			VALUES ($1, $2::uuid, $3::uuid, 'pdw_token', $4, $5, 'proxy', $6, $7) RETURNING id::text`,
+			rt.AccountID, nullable(rt.ID), turnOf(rt), rt.Host, child.ID, now, expires).Scan(&h.credID); err != nil {
 			return err
 		}
 		return b.audit(ctx, tx, event{account: rt.AccountID, kind: "mint", root: rt, derived: h.credID, name: pol.name, delivery: "proxy",
@@ -661,17 +687,26 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	return h, nil
 }
 
+// turnOf is the turn a derived credential names itself: only one with no run credential does.
+func turnOf(rt root) any {
+	if rt.ID != "" {
+		return nil
+	}
+	return nullable(rt.Owner.BotTurnID)
+}
+
 // sweepPDW finishes PDW children revoked here (a replaced child, an expired one, every child of a
 // revoked run credential): each is revoked through the issuer, retried with backoff while PDW or
 // the issuer fails, and settled as already_expired once past its own expiry, when PDW refuses it
 // anyway. It returns how many it finished.
 func (b *Broker) sweepPDW(ctx context.Context, now time.Time) (int, error) {
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.upstream_ref, d.expires_at, d.revoked_at >= d.expires_at,
-			rc.id::text, coalesce(rc.run_id::text, ''), rc.host, rc.container_id,
-			rc.revoke_reason,
+			coalesce(rc.id::text, ''), coalesce(rc.run_id::text, ''), coalesce(d.bot_turn_id::text, ''), d.host, coalesce(rc.container_id, ''),
+			coalesce(rc.revoke_reason, ''),
+			EXISTS (SELECT 1 FROM bot_turns t WHERE t.id = d.bot_turn_id AND t.status NOT IN ('starting', 'running')),
 			coalesce((SELECT c.name FROM secret_catalog c WHERE c.account_id = d.account_id AND c.engine = 'pdw'), 'pdw')
 		FROM derived_credentials d
-		JOIN run_credentials rc ON rc.id = d.run_credential_id
+		LEFT JOIN run_credentials rc ON rc.id = d.run_credential_id
 		WHERE d.kind = 'pdw_token' AND d.revoked_at IS NOT NULL AND d.revoke_result = ''
 		ORDER BY d.revoked_at LIMIT 500`)
 	if err != nil {
@@ -681,13 +716,13 @@ func (b *Broker) sweepPDW(ctx context.Context, now time.Time) (int, error) {
 		id, ref, reason, name string
 		account               int64
 		expires               time.Time
-		expired               bool
+		expired, turnEnded    bool
 		root                  root
 	}
 	todo, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (child, error) {
 		var c child
 		return c, row.Scan(&c.id, &c.account, &c.ref, &c.expires, &c.expired, &c.root.ID, &c.root.Owner.RunID,
-			&c.root.Host, &c.root.ContainerID, &c.reason, &c.name)
+			&c.root.Owner.BotTurnID, &c.root.Host, &c.root.ContainerID, &c.reason, &c.turnEnded, &c.name)
 	})
 	if err != nil {
 		return 0, err
@@ -695,12 +730,14 @@ func (b *Broker) sweepPDW(ctx context.Context, now time.Time) (int, error) {
 	n := 0
 	for _, c := range todo {
 		if b.PDW != nil {
-			b.PDW.forget(c.root.ID, c.id, c.reason != "")
+			b.PDW.forget(c.root.key(), c.id, c.reason != "" || c.turnEnded)
 		}
 		detail := "replaced by a newer PDW child"
 		switch {
 		case c.reason != "":
 			detail = "run credential revoked: " + c.reason
+		case c.turnEnded:
+			detail = "bot turn ended"
 		case c.expired:
 			detail = "lease expired"
 		}

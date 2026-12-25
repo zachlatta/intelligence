@@ -408,6 +408,8 @@ func runCredentialError(w http.ResponseWriter, err error) {
 		{runcreds.ErrWrongContainer, http.StatusForbidden},
 		{runcreds.ErrWrongRun, http.StatusForbidden},
 		{runcreds.ErrNotPlaced, http.StatusForbidden},
+		{runcreds.ErrWrongAgent, http.StatusForbidden},
+		{runcreds.ErrAgentUnknown, http.StatusTooEarly},
 		{runcreds.ErrNotFound, http.StatusNotFound},
 		{runcreds.ErrEnded, http.StatusConflict},
 		{runcreds.ErrNotContainer, http.StatusConflict},

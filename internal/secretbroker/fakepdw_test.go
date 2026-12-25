@@ -17,8 +17,8 @@ import (
 // issuer.go and http.go), enough of it for the pdw engine: POST /api/tokens/children mints an
 // agent child, DELETE /api/tokens/children/<id> revokes one of the issuer's own. It checks what
 // PDW checks: the "<client>:<token>" bearer, the exact body (unknown fields are 400), the name
-// prefix, scope, TTL and idle caps, the three labels, and a parent_principal the issuer may
-// assert that names the workflow_id label (403 otherwise). It holds made-up tokens only.
+// prefix (a run's or a bot turn's), scope, TTL and idle caps, that shape's three labels, and a
+// parent_principal that names its workflow_id or bot_id label (400) and the issuer may assert (403). It holds made-up tokens only.
 type fakePDW struct {
 	mu        sync.Mutex
 	issuer    string   // the issuer token
@@ -28,10 +28,10 @@ type fakePDW struct {
 	mints     []fakeMint // every accepted mint body, in order
 	failNext  int        // the next N revokes answer 503
 	refuseAll bool       // every mint answers 503
-	// botPrincipals: this PDW knows bot:<id> principals (bot:<id> needs workflow_id bot-<id>);
-	// without it, like PDW today, only workflow:<id> is spelled right (400 otherwise).
-	botPrincipals bool
-	srv           *httptest.Server
+	// beforeBots: a PDW from before bot children, which refuses their name, labels and principal
+	// (400). Without it, a child is a run's or a bot turn's, never a mix of the two (400).
+	beforeBots bool
+	srv        *httptest.Server
 }
 
 type fakeMint struct {
@@ -120,8 +120,12 @@ func (p *fakePDW) mint(w http.ResponseWriter, r *http.Request) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	kind, labels, named := "workflow:", []string{"host", "run_id", "workflow_id"}, "workflow_id"
+	if !p.beforeBots && strings.HasPrefix(body.Name, "intelligence-bot-") {
+		kind, labels, named = "bot:", []string{"bot_id", "host", "turn_id"}, "bot_id"
+	}
 	switch {
-	case !strings.HasPrefix(body.Name, "intelligence-run-") || len(body.Name) > 64 || strings.Contains(body.Name, ":"):
+	case kind == "workflow:" && !strings.HasPrefix(body.Name, "intelligence-run-") || len(body.Name) > 64 || strings.Contains(body.Name, ":"):
 		http.Error(w, "name must start with intelligence-run-", http.StatusBadRequest)
 		return
 	case body.Scope != "" && body.Scope != "agent":
@@ -133,18 +137,11 @@ func (p *fakePDW) mint(w http.ResponseWriter, r *http.Request) {
 	case err2 != nil || idle < 5*time.Minute || idle > time.Hour:
 		http.Error(w, "idle_timeout must be between 5m0s and 1h0m0s", http.StatusBadRequest)
 		return
-	case !slices.Equal(keys, []string{"host", "run_id", "workflow_id"}):
-		http.Error(w, "a child carries exactly run_id, workflow_id, host", http.StatusBadRequest)
+	case !slices.Equal(keys, labels):
+		http.Error(w, "a child carries exactly "+strings.Join(labels, ", "), http.StatusBadRequest)
 		return
-	case p.botPrincipals && strings.HasPrefix(body.ParentPrincipal, "bot:") && !slices.Contains(p.allowed, body.ParentPrincipal):
-		http.Error(w, "this issuer may not assert that principal: "+body.ParentPrincipal, http.StatusForbidden)
-		return
-	case p.botPrincipals && strings.HasPrefix(body.ParentPrincipal, "bot:") && "bot-"+strings.TrimPrefix(body.ParentPrincipal, "bot:") == body.Labels["workflow_id"]:
-	case body.ParentPrincipal != "" && !strings.HasPrefix(body.ParentPrincipal, "workflow:"):
-		http.Error(w, "parent_principal must be spelled workflow:<id>", http.StatusBadRequest)
-		return
-	case body.ParentPrincipal != "" && body.ParentPrincipal != "workflow:"+body.Labels["workflow_id"]:
-		http.Error(w, "parent_principal does not name this run's workflow_id label", http.StatusBadRequest)
+	case body.ParentPrincipal != "" && body.ParentPrincipal != kind+body.Labels[named]:
+		http.Error(w, "parent_principal does not name this child's "+named+" label", http.StatusBadRequest)
 		return
 	case body.ParentPrincipal != "" && !slices.Contains(p.allowed, body.ParentPrincipal):
 		http.Error(w, "this issuer may not assert that principal: "+body.ParentPrincipal, http.StatusForbidden)
