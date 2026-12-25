@@ -1,6 +1,8 @@
 package web
 
 import (
+	"cmp"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -57,6 +59,21 @@ func tickFull(t *testing.T, e *workflow.Engine, b *rawHost, clock *fakeClock, un
 	}
 }
 
+// startedRunOf is the run whose agent c, a create_workspace or create_agent command, starts.
+func startedRunOf(t *testing.T, c hostclient.Command) string {
+	t.Helper()
+	var a struct {
+		Labels map[string]string `json:"labels"`
+		Agent  struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"agent"`
+	}
+	if err := json.Unmarshal(c.Args, &a); err != nil {
+		t.Fatal(err)
+	}
+	return cmp.Or(a.Agent.Labels["intelligence.run"], a.Labels["intelligence.run"])
+}
+
 // On 2026-12-02 runs Zach started from the Workflows page queued, were admitted, lost their
 // project finder to a Paseo connection close, and failed 5 minutes after the retry was due because
 // their host, ready, still had no room. Nothing had run, so such a run goes back in its host's queue
@@ -96,7 +113,14 @@ func TestAnOverdueStartRetryWithNoRoomWaitsInItsPlaceInTheQueue(t *testing.T) {
 	if got := runField(t, h, run, "start_retries"); got != float64(1) {
 		t.Fatalf("start_retries = %v, want 1 once room returns (%v)", got, runField(t, h, run, "queue_reason"))
 	}
+	// The run behind may start with it, at the same time on this clock, and then either command comes first.
 	next := b.command()
+	if startedRunOf(t, next) == behind {
+		next = b.command()
+	}
+	if got := startedRunOf(t, next); got != run {
+		t.Fatalf("a start command for run %q, want the retry of %s", got, run)
+	}
 	if next.ID == cmd.ID {
 		t.Fatal("no new start command sent once room returned")
 	}

@@ -519,13 +519,19 @@ func TestNeedsYouAskWithoutItsForm(t *testing.T) {
 }
 
 // The list on an open page follows what is asked and settled anywhere within 5 seconds, also when
-// nothing tells the page of it.
+// nothing tells the page of it. The stream's clock is the test's: the 5 seconds are the stream's own wait,
+// whatever the machine is busy with.
 func TestNeedsYouStreamsWithinFiveSeconds(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 	wf := fixedWorkflow(t, h)
+	ticks, asked := make(chan time.Time), make(chan time.Duration, 1)
+	h.(*testServer).srv.needsLooks = func(every time.Duration) <-chan time.Time {
+		asked <- every
+		return ticks
+	}
 	resp, r := openBotStream(t, serve(t, h), h.(*testServer).cookie, "/api/bots/stream", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("stream = %d", resp.StatusCode)
@@ -539,26 +545,33 @@ func TestNeedsYouStreamsWithinFiveSeconds(t *testing.T) {
 		t.Fatalf("first = %+v", got)
 	}
 	log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
-	within := func(what string, since time.Time) {
+	every := <-asked
+	// wait passes 5 seconds on the stream's clock, which starts anew just before them: the longest wait there is.
+	wait := func() {
 		t.Helper()
-		if took := time.Since(since); took > 5*time.Second {
-			t.Errorf("%s showed after %s", what, took)
+		if every > 5*time.Second {
+			t.Fatalf("the stream looks every %s", every)
+		}
+		for at := every; at <= 5*time.Second; at += every {
+			select {
+			case ticks <- time.Time{}:
+			case <-time.After(time.Minute):
+				t.Fatal("the stream does not look")
+			}
 		}
 	}
-	at := time.Now()
 	id := needsProposal(t, h, key, wf, "Print the signs", nil, nil)
+	wait()
 	if got := next(); len(got.Items) != 1 || got.Items[0].ID != id {
 		t.Fatalf("asked = %+v", got)
 	}
-	within("a new ask", at)
-	at = time.Now()
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+id+"/reject", `{"reason":"Not now"}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("reject = %d %s", rec.Code, rec.Body)
 	}
+	wait()
 	if got := next(); len(got.Items) != 0 {
 		t.Fatalf("settled = %+v", got)
 	}
-	within("a settled ask", at)
 }
 
 // A run that an agent launched with its approval token asks that agent: the owner is neither alerted

@@ -187,6 +187,8 @@ type app struct {
 	bots             *bot.Store     // bots: their definitions, files, threads, turns and routines
 	botEngine        *bot.Engine    // runs bots' turns and routines (internal/bot/engine.go)
 	refusals         *audit.RefusalLimiter
+
+	needsLooks func(every time.Duration) <-chan time.Time // the Needs you list's clock in tests; nil: a time.Ticker
 }
 
 //go:embed index.html

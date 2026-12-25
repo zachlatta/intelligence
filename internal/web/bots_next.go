@@ -246,6 +246,10 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 		defer ticker.Stop()
 		look := time.NewTicker(needsYouEvery)
 		defer look.Stop()
+		looks := look.C
+		if a.needsLooks != nil {
+			looks = a.needsLooks(needsYouEvery)
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -254,7 +258,7 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 				if refresh() != nil || refreshNeeds() != nil {
 					return
 				}
-			case <-look.C:
+			case <-looks:
 				if refreshNeeds() != nil {
 					return
 				}

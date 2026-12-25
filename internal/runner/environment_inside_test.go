@@ -464,11 +464,13 @@ func TestSetupHoldsNoLogin(t *testing.T) {
 func TestWhatTheSetupLeavesRunningIsStopped(t *testing.T) {
 	t.Parallel()
 	const loop = "i=0; while :; do i=$((i+1)); echo $i > beat; sleep 0.05; done"
+	// The setup ends once the loop has begun, however slow the machine, or after 30 seconds without it.
+	const begun = "n=0; until [ -s beat ] || [ $n -ge 600 ]; do n=$((n+1)); sleep 0.05; done"
 	for name, setup := range map[string]string{
-		"in the background":          "(" + loop + ") & sleep 0.3",
-		"in a session of its own":    "setsid sh -c '" + loop + "' >/dev/null 2>&1 </dev/null & sleep 0.3",
-		"daemonized, parents gone":   "(setsid sh -c '(" + loop + ") &' >/dev/null 2>&1 </dev/null &); sleep 0.3",
-		"starting others as it goes": "setsid sh -c 'while :; do (" + strings.Replace(loop, "while :", "while [ $i -lt 3 ]", 1) + ") & sleep 0.01; done' >/dev/null 2>&1 </dev/null & sleep 0.3",
+		"in the background":          "(" + loop + ") & " + begun,
+		"in a session of its own":    "setsid sh -c '" + loop + "' >/dev/null 2>&1 </dev/null & " + begun,
+		"daemonized, parents gone":   "(setsid sh -c '(" + loop + ") &' >/dev/null 2>&1 </dev/null &); " + begun,
+		"starting others as it goes": "setsid sh -c 'while :; do (" + strings.Replace(loop, "while :", "while [ $i -lt 3 ]", 1) + ") & sleep 0.01; done' >/dev/null 2>&1 </dev/null & " + begun,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -493,15 +495,30 @@ func TestWhatTheSetupLeavesRunningIsStopped(t *testing.T) {
 func TestACommandStoppedAtItsLimitLeavesNothing(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	beats := filepath.Join(dir, "beats")
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	started := time.Now()
+	// Its limit comes once what it started has begun, however slow the machine, or after 30 seconds
+	// without it.
+	stopped := make(chan time.Time, 1)
+	go func() {
+		for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(beats); err == nil {
+				break
+			}
+		}
+		stopped <- time.Now()
+		cancel()
+	}()
 	err := runEnvironmentCommand(ctx, os.Environ(), dir, "setup", "setsid sh -c 'while :; do date > beat; echo x >> beats; sleep 0.05; done' & sleep 60", time.Second)
-	if err == nil || !strings.Contains(err.Error(), "was stopped at its limit") || time.Since(started) > 10*time.Second {
-		t.Fatalf("after %s: %v", time.Since(started), err)
+	if err == nil || !strings.Contains(err.Error(), "was stopped at its limit") {
+		t.Fatalf("not stopped at its limit: %v", err)
+	}
+	if took := time.Since(<-stopped); took > 10*time.Second {
+		t.Fatalf("it ended %s after its limit", took)
 	}
 	size := func() int64 {
-		fi, err := os.Stat(filepath.Join(dir, "beats"))
+		fi, err := os.Stat(beats)
 		if err != nil {
 			t.Fatal(err)
 		}
