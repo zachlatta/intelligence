@@ -9354,7 +9354,9 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   The shared warm Postgres and one-shot Docker containers run outside this process tree.
   For a capped job a separate shell owns the one-shot container from creation through
   `docker stop`. A local Postgres shares the limit, and the supervisor owns its private
-  data directory. Cleanup finishes before the slot is released, even if the job is
+  data directory. If that directory cannot be created, the limit still applies.
+  Only local Postgres requires a writable `TMPDIR` with room for its data.
+  Cleanup finishes before the slot is released, even if the job is
   killed at the limit or interrupted. Nested scripts share the outer
   lease and budget. Without a usable user scope and kernel support (including Macs and
   ordinary containers), the command still runs under the slot lease without a memory cap.

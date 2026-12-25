@@ -22,7 +22,7 @@ func TestPackageLateFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, where := range []string{"moved", "clone3", "tmpdir"} {
+	for _, where := range []string{"moved", "clone3"} {
 		t.Run(where, func(t *testing.T) {
 			h := newHost(t)
 			// Block the first mkdir, or let it proceed and make the
@@ -64,9 +64,6 @@ exit 17`}
 			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 			cmd.Env = append(os.Environ(), helperEnv+"="+asCommand, "PATH="+h.bin+":"+os.Getenv("PATH"), "BUS="+bus, "LOG="+h.logs, "WHERE="+where,
 				"INTELLIGENCE_TEST_CAPACITY_HELD=", "INTELLIGENCE_TEST_CAPACITY_DIR="+h.locks)
-			if where == "tmpdir" {
-				cmd.Env = append(cmd.Env, "TMPDIR="+filepath.Join(h.logs, "missing"))
-			}
 			out, err := cmd.Output()
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 17 {
 				t.Fatalf("want exit 17, got %v, output %q", err, out)

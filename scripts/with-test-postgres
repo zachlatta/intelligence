@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a command with TEST_DATABASE_URL pointing at a local Postgres 18 in Docker.
+# Run a command with TEST_DATABASE_URL pointing at Docker or a private local Postgres.
 #   scripts/with-test-postgres go test -race ./...
 #   scripts/with-test-postgres --package go test -race ./internal/whatsnew
 #
@@ -23,6 +23,7 @@
 #
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
 # Without Docker, or with INTELLIGENCE_TEST_PG_LOCAL=1, it runs a private local Postgres instead (below).
+# Only local Postgres needs a writable TMPDIR with room for its data.
 # Set INTELLIGENCE_TEST_PG_RESET=1 to force recreating the warm container.
 # Logins still use SCRAM-SHA-256 with real passwords, but with one hash iteration instead of 4096.
 set -euo pipefail
@@ -68,6 +69,19 @@ pg_args=(
 # a kill of the suite's process group stops it too) and removed with its data when the command
 # ends. The next run in the same base directory removes data left by a dead owner.
 if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 2>&1; then
+  temp_error() {
+    if [ -n "${INTELLIGENCE_TEST_PG_CLEANUP:-}" ]; then
+      echo "with-test-postgres: cannot create private local Postgres data. Please set TMPDIR to a writable directory with room." >&2
+    fi
+    exit 1
+  }
+  # A capped job must stay under the supervisor's root even if this
+  # shell dies before it writes owner or runs its EXIT trap.
+  base="${TMPDIR:-/tmp}"
+  if [ -n "${INTELLIGENCE_TEST_PG_CLEANUP:-}" ]; then
+    base="${INTELLIGENCE_TEST_PG_ROOT:-}"
+    [ -n "$base" ] || temp_error
+  fi
   bindir=""
   if p=$(command -v initdb 2>/dev/null); then
     bindir=$(dirname "$p")
@@ -80,9 +94,6 @@ if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 
     echo "with-test-postgres: no docker and no Postgres server (initdb): install one, or set TEST_DATABASE_URL" >&2
     exit 1
   fi
-  # A capped job's supervisor owns the outer directory even if this
-  # shell dies before it writes owner or runs its EXIT trap.
-  base="${INTELLIGENCE_TEST_PG_ROOT:-${TMPDIR:-/tmp}}"
   for d in "$base"/intelligence-test-pg.*; do
     [ -f "$d/owner" ] || continue
     owner=$(cat "$d/owner" 2>/dev/null || true)
@@ -90,8 +101,8 @@ if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 
       rm -rf "$d"
     fi
   done
-  dir=$(mktemp -d "$base/intelligence-test-pg.XXXXXX")
-  echo $$ > "$dir/owner"
+  dir=$(mktemp -d "$base/intelligence-test-pg.XXXXXX") || temp_error
+  echo $$ > "$dir/owner" || temp_error
   pg_pid=""
   cleanup() {
     if [ -n "$pg_pid" ]; then
@@ -103,7 +114,7 @@ if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  printf 'test\n' > "$dir/pw"
+  printf 'test\n' > "$dir/pw" || temp_error
   "$bindir/initdb" -D "$dir/data" -U postgres --pwfile="$dir/pw" --auth-local=trust --auth-host=scram-sha-256 \
     -E UTF8 --no-instructions -c scram_iterations=1 > "$dir/initdb.log" 2>&1 || { cat "$dir/initdb.log" >&2; exit 1; }
   ready=0

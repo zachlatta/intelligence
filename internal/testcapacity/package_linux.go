@@ -105,6 +105,8 @@ func limitedPackage(ctx context.Context, cmd *exec.Cmd, mib int64, stderr io.Wri
 	return code
 }
 
+var makePackageRoot = os.MkdirTemp
+
 func packageWorker(ctx context.Context, args []string, stderr io.Writer) int {
 	mib, err := strconv.ParseInt(args[0], 10, 64)
 	if err != nil || len(args) < 2 || mib <= 0 {
@@ -133,16 +135,15 @@ func packageWorker(ctx context.Context, args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "cannot run within the package memory limit of %d MiB: %v\n", mib, err)
 		return 1
 	}
-	root, err := os.MkdirTemp("", "test-package-")
-	if err != nil {
-		return refuse()
-	}
 	reply.Close()
 	// Acquire gives a package exactly these two descriptors. The job
 	// receives them at the same positions as on the ordinary launch path.
 	cmd := exec.Command(args[1], args[2:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{os.NewFile(4, "slot"), os.NewFile(5, "ticket")}
+	// Only local Postgres needs a private root. Pass an empty value on
+	// failure, overriding any inherited path without losing the job limit.
+	root, _ := makePackageRoot("", "test-package-")
 	cleanup := filepath.Join(filepath.Dir(group.Name()), "cleanup")
 	cmd.Env = append(os.Environ(), "INTELLIGENCE_TEST_PG_ROOT="+root, "INTELLIGENCE_TEST_PG_CLEANUP="+cleanup)
 	cmd.SysProcAttr = attr
@@ -169,9 +170,11 @@ func packageWorker(ctx context.Context, args []string, stderr io.Writer) int {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if err := os.RemoveAll(root); err != nil {
-		fmt.Fprintln(stderr, err)
-		code = 1
+	if root != "" {
+		if err := os.RemoveAll(root); err != nil {
+			fmt.Fprintln(stderr, err)
+			code = 1
+		}
 	}
 	events, err := os.ReadFile(filepath.Join(group.Name(), "memory.events.local"))
 	if err != nil {
