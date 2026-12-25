@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -98,9 +99,10 @@ func cliExec(args []string, stderr io.Writer, client ClientRoute, leased LeasedR
 // provider the host's gateway token allows is pointed at the gateway relay when the host client's
 // note says so (RouteRunAgent). Every other agent (Zach's own, a schedule's, a run's agy, or a
 // run's agent whose relay is gone) goes through the host's client gateway when it is set up
-// (client), Claude with the short prompt cache when it works in one burst (burstAgent); one it
-// declines keeps what the relay gave it, or the host's own login. notes are what the wrapper reports
-// on stderr without failing: a note it could not read, or why an agent starts on the host's own login.
+// (client), Claude with the short prompt cache when it works in one burst (burstAgent), a bot's agy
+// with its model calls on the relay (routeBotAgy); one it declines keeps what the relay gave it, or
+// the host's own login. notes are what the wrapper reports on stderr without failing: a note it
+// could not read, or why an agent starts on the host's own login.
 func execPlan(env, args []string, now time.Time, dial func(string) error, leaseWait time.Duration, client ClientRoute) (outEnv, outArgs, notes []string, err error) {
 	env, err = PrepareCredentials(env, leaseWait)
 	if err != nil {
@@ -124,6 +126,11 @@ func execPlan(env, args []string, now time.Time, dial func(string) error, leaseW
 		}
 		cEnv, cArgs, cNote, routed := client(cEnv, args)
 		if routed {
+			if bin := filepath.Base(args[0]); how == relayTunnel && (bin == "agy" || bin == "antigravity") && slices.Contains(ra.BotProviders, "antigravity") {
+				if id := botRoute(env, ra); id != "" {
+					cEnv = routeBotAgy(cEnv, ra.Relay, id)
+				}
+			}
 			return cEnv, cArgs, nil, nil
 		}
 		if cNote != "" {

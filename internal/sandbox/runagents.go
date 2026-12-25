@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -47,7 +48,14 @@ type RunAgents struct {
 	Relay string `json:"relay,omitempty"`
 	// Providers are those the host's gateway token allows on the gateway's routes.
 	Providers []string `json:"providers,omitempty"`
+	// BotProviders are those the relay takes on a bot's routes, whose tokens are the bot turn's own:
+	// Providers and antigravity. Empty from a host client that predates it.
+	BotProviders []string `json:"botProviders,omitempty"`
 }
+
+// BotRouteEnv is set in a bot turn's agent (hostclient) to the UUID its relay route is kept under,
+// so its first agent is routed before the note lists its new workspace in BotWorkspaces.
+const BotRouteEnv = "INTELLIGENCE_BOT_ROUTE"
 
 // RunAgentsMaxAge is how old a note may be and still be followed: the host client rewrites it every
 // few seconds, so an older one means it is not running, and neither is the relay.
@@ -139,7 +147,8 @@ const (
 // relayProviderOf is the gateway provider a CLI reaches through the relay's routes, "" for one
 // the relay only tunnels. agy is never one: a host token that allows antigravity has the gateway's
 // CONNECT port intercept TLS for Google's hosts, which no agent on the relay trusts, so a run's agy
-// goes through the client gateway instead (ClientRoute).
+// goes through the client gateway instead (ClientRoute), and a bot's does too but for its model
+// calls (routeBotAgy).
 func relayProviderOf(binary string) string {
 	switch binary {
 	case "claude", "codex":
@@ -157,10 +166,35 @@ func relayAllows(ra RunAgents, provider string) bool {
 	return slices.Contains(ra.Providers, provider)
 }
 
+var botRouteRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// botRoute is the UUID env's agent is kept under on the relay's bot routes, "" for no bot's: the one
+// its own env names (BotRouteEnv), else, for an agent a bot's agent started, its workspace's.
+func botRoute(env []string, ra RunAgents) string {
+	if id := envValue(env, BotRouteEnv); botRouteRe.MatchString(id) {
+		return id
+	}
+	return ra.BotWorkspaces[envValue(env, "PASEO_WORKSPACE_ID")]
+}
+
+// routeBotAgy is a client-gateway-routed env (ClientRoute's) with agy's Cloud Code calls sent to the
+// relay's route for its bot instead, where they get the turn's own token. What agy reaches outside
+// CLOUD_CODE_URL (its profile, its remote config: no model calls) stays on the client gateway's
+// CONNECT port and token: a tunnel is kept open across turns, and a turn's token ends with it.
+func routeBotAgy(env []string, relay, botID string) []string {
+	out := slices.Clone(env)
+	for i, kv := range out {
+		if strings.HasPrefix(kv, "CLOUD_CODE_URL=") {
+			out[i] = "CLOUD_CODE_URL=http://" + relay + "/bot/" + botID + "/google"
+		}
+	}
+	return out
+}
+
 func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string, how relayRoute) {
 	ws := envValue(env, "PASEO_WORKSPACE_ID")
-	botID := ra.BotWorkspaces[ws]
-	if ws == "" || (!slices.Contains(ra.Workspaces, ws) && botID == "") || envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "" || len(ra.Env) == 0 || len(args) == 0 {
+	botID := botRoute(env, ra)
+	if (botID == "" && (ws == "" || !slices.Contains(ra.Workspaces, ws))) || envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "" || len(ra.Env) == 0 || len(args) == 0 {
 		return env, args, "", relayNone
 	}
 	if now.Sub(ra.UpdatedAt) > RunAgentsMaxAge {

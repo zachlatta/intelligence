@@ -1142,7 +1142,7 @@ func runHost(ctx context.Context) error {
 	}
 	if c.Gateway != nil {
 		botTokens := &hostclient.BotGatewayTokens{
-			Spec:    c.Gateway.Spec,
+			Spec:    c.Gateway.Spec.ForBots(),
 			Mint:    hostclient.MintBotTurnGatewayToken(nil, c.Server, b.Link.Keys),
 			BotsDir: filepath.Join(home, ".local", "share", "intelligence", "bots"),
 		}
@@ -1282,6 +1282,7 @@ func runAgentsSync(c hostSettings, home string, workspaces func() []string, botW
 	s := &hostclient.RunAgentsSync{Path: sandbox.RunAgentsPath(home), Workspaces: workspaces, BotWorkspaces: botWorkspaces}
 	if c.Gateway != nil && c.Gateway.Agents {
 		s.Env, s.Relay, s.Providers = c.AgentEnv, c.Gateway.Relay, c.Gateway.Spec.Providers
+		s.BotProviders = c.Gateway.Spec.ForBots().Providers
 	}
 	return s
 }
@@ -1296,6 +1297,8 @@ func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Key
 	if botTokens != nil {
 		relay.BotToken = botTokens.Token
 		relay.OnBotTokenRejected = botTokens.Invalidate
+		// minted when a bot's route first needs it
+		relay.BotFallback = (&hostclient.GatewayToken{Spec: g.Spec.ForBots(), Mint: tok.Mint}).Token
 	}
 	ln, err := net.Listen("tcp", g.Relay)
 	if err != nil {

@@ -394,3 +394,88 @@ func TestAPaseoSchedulesClaudeAgentGetsTheShortPromptCache(t *testing.T) {
 		t.Errorf("an interactive agent got a schedule's TTL: %v", got)
 	}
 }
+
+const routeBot, routeLane = "11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666"
+
+// A bot turn's first agent starts before the host client's note lists its workspace (it is written
+// every few seconds), so its own env names its route and it is routed all the same. The env wins
+// over the note's, and a route that is not a UUID is not followed.
+func TestABotsAgentIsRoutedBeforeTheNoteListsItsWorkspace(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	ra := routed(now, "claude", "codex")
+	route := func(env ...string) string {
+		t.Helper()
+		_, args, note := RouteRunAgent(append(env, "PASEO_WORKSPACE_ID=wks_new"), []string{"codex", "app-server"}, ra, now, relayUp)
+		if note != "" {
+			t.Fatalf("note %q", note)
+		}
+		return strings.Join(args, " ")
+	}
+	want := "http://127.0.0.1:13128/bot/" + routeLane + "/openai/backend-api/codex"
+	if got := route(BotRouteEnv + "=" + routeLane); !strings.Contains(got, want) {
+		t.Fatalf("codex before the note: %s", got)
+	}
+	if got := route(BotRouteEnv + "=../anthropic"); got != "codex app-server" {
+		t.Fatalf("followed a route that is no UUID: %s", got)
+	}
+	ra.BotWorkspaces = map[string]string{"wks_new": routeBot}
+	if got := route(BotRouteEnv + "=" + routeLane); !strings.Contains(got, want) {
+		t.Fatalf("the note overrode the agent's own route: %s", got)
+	}
+}
+
+// A bot's agy keeps what the client gateway gives it (the overlay, the gateway CA and CONNECT port)
+// but makes its model calls through the relay's route for its lane, where they get the turn's token.
+// Two lanes at once each have their own. Any other agy, one whose host client does not take
+// antigravity on bot routes, and one whose relay is gone stay wholly on the client gateway.
+func TestExecPlanSendsABotsAgyThroughItsLanesRelayRoute(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	now := time.Now()
+	const direct = "https://gw.example/google"
+	client := func(env, args []string) ([]string, []string, string, bool) {
+		return GatewayEnv(env, map[string]string{"CLOUD_CODE_URL": direct, "HTTPS_PROXY": "http://gw.example:3128"}), args, "", true
+	}
+	plan := func(ra RunAgents, dial func(string) error, env ...string) string {
+		t.Helper()
+		if err := WriteRunAgents(RunAgentsPath(home), ra); err != nil {
+			t.Fatal(err)
+		}
+		got, _, notes, err := execPlan(append(env, "HOME="+home), []string{"/bin/agy", "acp"}, now, dial, 0, client)
+		if err != nil || len(notes) != 0 {
+			t.Fatalf("%v %v", notes, err)
+		}
+		if !has(got, "HTTPS_PROXY=http://gw.example:3128") || hasKey(got, "ANTHROPIC_BASE_URL") && !hasKey(env, "ANTHROPIC_BASE_URL") {
+			t.Fatalf("agy lost the client gateway's env: %v", got)
+		}
+		return envValue(got, "CLOUD_CODE_URL")
+	}
+	bots := routed(now, "claude", "codex")
+	bots.BotProviders = []string{"claude", "codex", "antigravity"}
+	bots.BotWorkspaces = map[string]string{"wks_bot": routeBot}
+	relayRoute := func(id string) string { return "http://127.0.0.1:13128/bot/" + id + "/google" }
+	down := func(string) error { return errors.New("refused") }
+	stale, older := bots, bots
+	stale.UpdatedAt = now.Add(-RunAgentsMaxAge - time.Second)
+	older.BotProviders = nil
+	for _, c := range []struct {
+		name string
+		ra   RunAgents
+		dial func(string) error
+		env  string
+		want string
+	}{
+		{"main folder, from the note", bots, relayUp, "PASEO_WORKSPACE_ID=wks_bot", relayRoute(routeBot)},
+		{"a lane, from its env", bots, relayUp, BotRouteEnv + "=" + routeLane, relayRoute(routeLane)},
+		{"not a bot's", bots, relayUp, "PASEO_WORKSPACE_ID=wks_mine", direct},
+		{"a run's", bots, relayUp, "PASEO_WORKSPACE_ID=wks_run", direct},
+		{"an older host client", older, relayUp, "PASEO_WORKSPACE_ID=wks_bot", direct},
+		{"relay down", bots, down, "PASEO_WORKSPACE_ID=wks_bot", direct},
+		{"stale note", stale, relayUp, "PASEO_WORKSPACE_ID=wks_bot", direct},
+	} {
+		if got := plan(c.ra, c.dial, c.env); got != c.want {
+			t.Errorf("%s: CLOUD_CODE_URL = %q, want %q", c.name, got, c.want)
+		}
+	}
+}

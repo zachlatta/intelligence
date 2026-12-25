@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,16 @@ type GatewayTokenSpec struct {
 	Providers []string `json:"providers"`
 	BudgetUSD *float64 `json:"budget_usd,omitempty"`
 	CapTokens int64    `json:"cap_tokens,omitempty"`
+}
+
+// ForBots is s for a bot turn's own token and for the host-scoped one its routes fall back to:
+// s's providers and antigravity. Only agy sends antigravity traffic to a bot route. The host's own
+// token never allows it (the CONNECT port would intercept TLS no agent on the relay trusts).
+func (s GatewayTokenSpec) ForBots() GatewayTokenSpec {
+	if !slices.Contains(s.Providers, "antigravity") {
+		s.Providers = append(slices.Clone(s.Providers), "antigravity")
+	}
+	return s
 }
 
 // GatewayToken keeps the host's gateway token: it mints one when it has none, and a new one once
@@ -343,10 +354,14 @@ func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, err
 		err = errors.New("the server's answer holds no usable gateway token")
 	}
 	if err != nil {
+		first := e.failed.IsZero()
 		e.failed = now
 		if good {
 			b.logf("bot %s turn %s gateway token: renewing: %v", botID, e.turnID, err)
 			return e.token, nil
+		}
+		if first {
+			b.logf("bot %s turn %s gateway token: %v; its requests go unattributed until one is minted", botID, e.turnID, err)
 		}
 		// If the turn already ended or cannot mint, fall back to the host token rather than stalling.
 		return "", gatewayrelay.ErrNoBotTurn

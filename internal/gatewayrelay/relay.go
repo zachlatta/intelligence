@@ -69,11 +69,16 @@ type Relay struct {
 	Proxy   string   // the gateway's CONNECT port, <gateway>:3128
 	Token   func(ctx context.Context) (string, error)
 	// BotToken, when set, returns the active turn's gateway token for a Paseo bot (/bot/<botID>/...
-	// or CONNECT Proxy-Authorization basic user bot-<botID>). ErrNoBotTurn falls back to Token.
+	// or CONNECT Proxy-Authorization basic user bot-<botID>). ErrNoBotTurn falls back to
+	// BotFallback (a CONNECT, to Token).
 	BotToken func(ctx context.Context, botID string) (string, error)
+	// BotFallback, when set, is the host-scoped token a bot route goes on with in Token's place when
+	// BotToken has none or the gateway refused it: agy's bot routes need one that allows antigravity,
+	// which Token never does (README, HOST_GATEWAY_PROVIDERS).
+	BotFallback func(ctx context.Context) (string, error)
 	// OnBotTokenRejected, when set, is called when the gateway refuses a bot token with 401 (or
 	// 407 on CONNECT), so the caller can drop its cached token before the relay retries once with
-	// the host-scoped Token.
+	// that fallback.
 	OnBotTokenRejected func(botID, token string)
 	// Dial reaches Proxy; nil is a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -96,7 +101,16 @@ func (g *Relay) logf(format string, args ...any) {
 type relayTokenKey struct{}
 type relayPathKey struct{}
 
-func (g *Relay) tokenFor(ctx context.Context, botID string) (tok string, isBot bool, err error) {
+// botFallback is the host-scoped token for a provider request on a bot's route.
+func (g *Relay) botFallback(ctx context.Context) (string, error) {
+	if g.BotFallback != nil {
+		return g.BotFallback(ctx)
+	}
+	return g.Token(ctx)
+}
+
+// tokenFor is the token a request goes on with: its bot's turn's, else fallback's.
+func (g *Relay) tokenFor(ctx context.Context, botID string, fallback func(context.Context) (string, error)) (tok string, isBot bool, err error) {
 	if botID != "" && g.BotToken != nil {
 		tok, err = g.BotToken(ctx, botID)
 		if err == nil {
@@ -106,7 +120,7 @@ func (g *Relay) tokenFor(ctx context.Context, botID string) (tok string, isBot b
 			return "", false, err
 		}
 	}
-	tok, err = g.Token(ctx)
+	tok, err = fallback(ctx)
 	return tok, false, err
 }
 
@@ -158,13 +172,13 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the gateway relay only tunnels (CONNECT) and serves the gateway's provider routes", http.StatusMethodNotAllowed)
 		return
 	}
-	botID, restPath := "", ""
+	botID, restPath, fallback := "", "", g.Token
 	if g.BotToken != nil {
 		if id, rest := stripBotPath(r.URL.Path); id != "" {
-			botID, restPath = id, rest
+			botID, restPath, fallback = id, rest, g.botFallback
 		}
 	}
-	tok, isBot, err := g.tokenFor(r.Context(), botID)
+	tok, isBot, err := g.tokenFor(r.Context(), botID, fallback)
 	if err != nil {
 		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
 		w.Header().Set("Content-Type", "application/json")
@@ -193,7 +207,7 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serveBotWithFallback forwards a Paseo bot request using its turn-scoped token and, if the
 // gateway rejects that token with 401 (e.g. canceled or expired), invalidates the cached bot
-// token and retries once with the host-scoped Token so a warm agent never gets stuck on 401.
+// token and retries once with the host-scoped fallback so a warm agent never gets stuck on 401.
 func (g *Relay) serveBotWithFallback(w http.ResponseWriter, r *http.Request, botID, restPath, botTok string) {
 	var bodyBuf []byte
 	replayable := true
@@ -256,7 +270,7 @@ func (g *Relay) serveBotWithFallback(w http.ResponseWriter, r *http.Request, bot
 			g.OnBotTokenRejected(botID, botTok)
 		}
 		if replayable {
-			if hostTok, herr := g.Token(r.Context()); herr == nil && hostTok != "" {
+			if hostTok, herr := g.botFallback(r.Context()); herr == nil && hostTok != "" {
 				_ = resp.Body.Close()
 				retryReq := r.Clone(context.WithValue(context.WithValue(r.Context(), relayTokenKey{}, hostTok), relayPathKey{}, restPath))
 				retryReq.Body = io.NopCloser(bytes.NewReader(bodyBuf))
@@ -319,7 +333,7 @@ func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	botID := botIDFromProxyAuth(r.Header.Get("Proxy-Authorization"))
-	tok, isBot, err := g.tokenFor(r.Context(), botID)
+	tok, isBot, err := g.tokenFor(r.Context(), botID, g.Token)
 	if err != nil {
 		g.logf("gateway relay: CONNECT %s: %v", target, err)
 		http.Error(w, "this host has no gateway token right now", http.StatusServiceUnavailable)

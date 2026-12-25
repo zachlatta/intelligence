@@ -86,6 +86,7 @@ type RunAgentsSync struct {
 	Env           map[string]string // gateway mode's agent env (GatewayAgentEnv); never a token
 	Relay         string
 	Providers     []string
+	BotProviders  []string      // the providers the relay takes on a bot's routes
 	Every         time.Duration // default 5s, well inside sandbox.RunAgentsMaxAge
 	Now           func() time.Time
 	Logf          func(format string, args ...any)
@@ -108,7 +109,7 @@ func (s *RunAgentsSync) WriteOnce() error {
 		}
 	}
 	if len(s.Env) > 0 {
-		ra.Env, ra.Relay, ra.Providers = s.Env, s.Relay, s.Providers
+		ra.Env, ra.Relay, ra.Providers, ra.BotProviders = s.Env, s.Relay, s.Providers, s.BotProviders
 	}
 	return sandbox.WriteRunAgents(s.Path, ra)
 }

@@ -122,7 +122,8 @@ func TestMintRefusesBotTurnsItShouldNot(t *testing.T) {
 }
 
 // Two turns of one bot running at once each keep a gateway token of their own, naming that turn. A
-// finished turn's token goes, as before, when any later mint for the bot comes.
+// finished turn's token goes when the next turn in its folder mints, never for another lane's: its
+// agent may still have a last call to make.
 func TestBotTurnGatewayTokensOfTurnsRunningAtOnce(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
@@ -167,13 +168,102 @@ func TestBotTurnGatewayTokensOfTurnsRunningAtOnce(t *testing.T) {
 	if _, ok := live(chatTok); !ok {
 		t.Error("the finished turn's last calls lost their token")
 	}
-	next := mint(addTurn())
-	if _, ok := live(chatTok); ok {
-		t.Error("a finished turn's token outlived the bot's next mint")
+	other := mint(addTurn())
+	if _, ok := live(chatTok); !ok {
+		t.Error("another lane's mint revoked the finished turn's token")
 	}
-	for _, id := range []string{goalTok, next} {
+	var chat2 string
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, started_at)
+		SELECT 1, bot_id, thread_id, 'message', 'running', 'host-a', 'paseo', now() FROM bot_turns WHERE id = $1 RETURNING id::text`, chat).Scan(&chat2); err != nil {
+		t.Fatal(err)
+	}
+	next := mint(chat2)
+	if _, ok := live(chatTok); ok {
+		t.Error("a finished turn's token outlived its folder's next mint")
+	}
+	for _, id := range []string{goalTok, other, next} {
 		if _, ok := live(id); !ok {
 			t.Error("a running turn's token was revoked by another turn's")
 		}
+	}
+	// The main folder is one place whatever the lane: a turn of another thread that ran there ends
+	// what the last one there left.
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, chat2); err != nil {
+		t.Fatal(err)
+	}
+	var side string
+	if err := f.d.Owner.QueryRow(ctx, `WITH h AS (INSERT INTO bot_threads (account_id, bot_id) VALUES (1, $1) RETURNING id)
+		INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, started_at)
+		SELECT 1, $1, h.id, 'message', 'running', 'host-a', 'paseo', now() FROM h RETURNING id::text`, bot).Scan(&side); err != nil {
+		t.Fatal(err)
+	}
+	mint(side)
+	if _, ok := live(next); ok {
+		t.Error("a finished main-folder turn's token outlived the main folder's next mint")
+	}
+}
+
+// A bot's turns may run on different hosts, where each has a folder of its own. So a finished turn's token stays for
+// its agent's last call when the bot's next turn runs on another host, and goes with the next one in its own folder.
+func TestBotTurnGatewayTokensOfTurnsOnTwoHosts(t *testing.T) {
+	t.Parallel()
+	for name, own := range map[string]bool{"in the main folder": false, "in the lane's own folder": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			bot, first := botTurn(t, f.d, 1, "helper", "host-a", "running", "paseo")
+			exec := func(sql string, args ...any) {
+				t.Helper()
+				if _, err := f.d.Owner.Exec(ctx, sql, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := func(turn string) {
+				t.Helper()
+				exec(`UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, turn)
+			}
+			next := func(host string) (turn string) {
+				t.Helper()
+				if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, own_folder, started_at)
+					SELECT 1, bot_id, thread_id, 'message', 'running', $2, 'paseo', $3, now() FROM bot_turns WHERE bot_id = $1 LIMIT 1 RETURNING id::text`, bot, host, own).Scan(&turn); err != nil {
+					t.Fatal(err)
+				}
+				return turn
+			}
+			mint := func(host, turn string) string {
+				t.Helper()
+				_, g, err := f.s.MintBotTurnGateway(ctx, 1, host, turn, GatewaySpec{Providers: []string{"claude"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return g.ID
+			}
+			live := func(id string) (ok bool) {
+				t.Helper()
+				if err := f.d.Owner.QueryRow(ctx, `SELECT revoked_at IS NULL FROM derived_credentials WHERE id = $1`, id).Scan(&ok); err != nil {
+					t.Fatal(err)
+				}
+				return ok
+			}
+			exec(`UPDATE bot_turns SET own_folder = $2 WHERE id = $1`, first, own)
+			there := mint("host-a", first)
+			end(first)
+			moved := next("host-b")
+			if _, _, err := f.s.MintBotTurnGateway(ctx, 1, "host-a", moved, GatewaySpec{Providers: []string{"claude"}}); !errors.Is(err, ErrNotPlaced) {
+				t.Errorf("host-a minted for a turn on host-b: %v", err)
+			}
+			here := mint("host-b", moved)
+			if !live(there) {
+				t.Error("a turn on host-b revoked the token of the last one on host-a")
+			}
+			end(moved)
+			back := mint("host-a", next("host-a"))
+			if live(there) {
+				t.Error("a finished turn's token outlived the next mint in its folder")
+			}
+			if !live(here) || !live(back) {
+				t.Error("a turn on host-a revoked a token of host-b, or its own")
+			}
+		})
 	}
 }

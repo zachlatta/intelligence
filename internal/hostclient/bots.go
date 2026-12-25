@@ -28,6 +28,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/promptcache"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // Bots (README, Bots): each bot's turns run in a directory of its own on the host,
@@ -516,6 +517,11 @@ func (w *Watcher) botTurnEnv(a BotTurnStartArgs, lane botLane, dir string) map[s
 	maps.Copy(env, w.AgentEnv)
 	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
 		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
+		if a.Provider != "claude" {
+			// The wrapper routes Codex and agy, and may start one before the note it reads lists a new
+			// workspace. Not Claude, whose base URL is its route: a changed env ends every warm session.
+			env[sandbox.BotRouteEnv] = lane.key()
+		}
 	}
 	return env
 }

@@ -916,14 +916,15 @@ func TestRunAgentsSyncFollowsGatewayMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := runAgentsSync(c, "/home/someone", ws, nil)
-	if s.Env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:13128/anthropic" || s.Relay != "127.0.0.1:13128" || strings.Join(s.Providers, ",") != "claude,codex" {
+	if s.Env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:13128/anthropic" || s.Relay != "127.0.0.1:13128" || strings.Join(s.Providers, ",") != "claude,codex" ||
+		strings.Join(s.BotProviders, ",") != "claude,codex,antigravity" || strings.Join(c.Gateway.Spec.Providers, ",") != "claude,codex" {
 		t.Fatalf("gateway mode: %+v", s)
 	}
 	base["HOST_GATEWAY_AGENTS"] = "off"
 	if c, err = hostConfig(env(base), h); err != nil {
 		t.Fatal(err)
 	}
-	if s := runAgentsSync(c, "/home/someone", ws, nil); len(s.Env) != 0 || s.Relay != "" {
+	if s := runAgentsSync(c, "/home/someone", ws, nil); len(s.Env) != 0 || s.Relay != "" || len(s.BotProviders) != 0 {
 		t.Fatalf("agents off: %+v", s)
 	}
 }

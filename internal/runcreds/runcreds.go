@@ -583,10 +583,11 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 
 // MintBotTurnGateway issues an igt_ bound to a live Paseo bot turn placed on host, so gateway
 // requests from that turn carry its bot_id, bot_turn_id and routine_id through the same verified
-// token path as container turns. It revokes any still-live Paseo gateway tokens of the same bot's
-// finished turns, never one of a turn running beside it; failed and canceled turns revoke
-// immediately, while succeeded turns stay live until another turn mints a token or TTL expires so
-// post-done LLM calls succeed and stay attributed.
+// token path as container turns. It revokes any still-live Paseo gateway tokens of the finished turns
+// that ran in the same folder (the bot's main one, or the lane's own, on this host), never one of another lane's,
+// whose agent may have a last call to make; failed and canceled turns revoke immediately, while
+// succeeded turns stay live until the folder's next turn mints a token or TTL expires so post-done
+// LLM calls succeed and stay attributed.
 func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, turnID string, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -621,10 +622,11 @@ func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, t
 		ttl = DefaultHostTTL
 	}
 	now := s.now()
-	// Revoke any still-live Paseo gateway tokens of this bot's finished turns.
+	// Revoke any still-live Paseo gateway tokens of the finished turns of this turn's folder.
 	if _, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
-		WHERE bot_turn_id IN (SELECT id FROM bot_turns WHERE bot_id = $1::uuid AND id <> $2::uuid
-		    AND status NOT IN ('starting', 'running'))
+		WHERE bot_turn_id IN (SELECT o.id FROM bot_turns o JOIN bot_turns t ON t.id = $2::uuid
+		    WHERE o.bot_id = $1::uuid AND o.id <> t.id AND o.status NOT IN ('starting', 'running')
+		      AND o.host = t.host AND o.own_folder = t.own_folder AND (NOT t.own_folder OR o.lane_id = t.lane_id))
 		  AND revoked_at IS NULL`, botID, turnID, now); err != nil {
 		return Secret{}, Gateway{}, err
 	}

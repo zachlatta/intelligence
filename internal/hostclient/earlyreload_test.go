@@ -14,6 +14,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 const earlyLane = "cccccccc-0000-4000-8000-00000000000"
@@ -28,6 +29,12 @@ type earlyRig struct {
 
 func newEarlyRig(t *testing.T) *earlyRig {
 	t.Helper()
+	return newEarlyRigWith(t, nil)
+}
+
+// newEarlyRigWith is newEarlyRig with set applied to its host client before that runs.
+func newEarlyRigWith(t *testing.T, set func(w *Watcher)) *earlyRig {
+	t.Helper()
 	r := &earlyRig{T: t, d: daemon(t)}
 	r.d.SetAgents()
 	r.w = &Watcher{
@@ -38,6 +45,9 @@ func newEarlyRig(t *testing.T) *earlyRig {
 		BotsDir: filepath.Join(t.TempDir(), "bots"), Credentials: &devboxsecrets.Dir{Path: t.TempDir()},
 		Now:        func() time.Time { return time.Now().Add(time.Duration(r.offset.Load())) },
 		earlyGrace: 80 * time.Millisecond, logf: func(string, ...any) {},
+	}
+	if set != nil {
+		set(r.w)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -142,6 +152,29 @@ func TestRotationReloadsAWarmBotAgentBeforeItsNextTurn(t *testing.T) {
 	old.wantReloads("the turn's own", 1)
 	t.Logf("a stale warm agent whose reload takes %s: its turn's start took %s without the early reload, %s after it",
 		reload, before.Round(time.Millisecond), after.Round(time.Millisecond))
+}
+
+// In gateway mode an agent's environment names its bot and lane's relay route. It is reloaded early all the same, and its next
+// turn goes on with it: the route is the same for every turn of the lane.
+func TestAnAgentWithARelayRouteIsReloadedEarly(t *testing.T) {
+	t.Parallel()
+	env, err := GatewayAgentEnv("127.0.0.1:13128", "https://intelligence.example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newEarlyRigWith(t, func(w *Watcher) { w.AgentEnv, w.GatewayRelayAddr = env, "127.0.0.1:13128" })
+	id := r.agent(1, nil)
+	sent, _ := r.d.Requests("agent.create.request")[0]["env"].(map[string]any)
+	if want := (botLane{testBotID, fmt.Sprint(earlyLane, 1)}).key(); sent[sandbox.BotRouteEnv] != want {
+		t.Fatalf("the agent's route = %v, want %s", sent[sandbox.BotRouteEnv], want)
+	}
+	r.move(id, "idle")
+	r.w.NoteAntigravityRotated()
+	r.wantReloads("after a rotation", 1)
+	if res, _ := r.turn("t2", 1, id); !res.Reused {
+		t.Fatalf("the next turn = %+v, want it to go on with the agent", res)
+	}
+	r.wantReloads("the turn itself reloads nothing", 1)
 }
 
 func TestRotationWhileATurnRunsReloadsAtItsEnd(t *testing.T) {

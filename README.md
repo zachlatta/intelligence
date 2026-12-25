@@ -754,10 +754,11 @@ runtime is refused, and only the routes below write them.
   (`POST /api/v2/bot-turns/{id}/gateway-tokens`, host key, bound to that host's live Paseo turn
   via `derived_credentials.bot_turn_id`, up to 24 hours) attributes the turn's gateway requests to
   its `bot_id`, `bot_turn_id` and `routine_id`; it revokes immediately on `failed`, `canceled`, or
-  when a newer turn of the same bot mints a token, while a `succeeded` turn's token stays live
-  until a newer turn mints one or its TTL expires so post-`done` LLM calls succeed and stay
-  attributed. If the gateway ever refuses a cached bot token with 401 (for example after a turn is
-  canceled), the loopback relay clears the cached bot token and retries once with the host token.
+  when a newer turn in the same folder (the bot's main one, or the lane's own, on that host) mints a token, while a
+  `succeeded` turn's token stays live until then or its TTL so post-`done` LLM calls succeed and stay
+  attributed, whatever the bot's other lanes start meanwhile. If the gateway ever refuses a cached bot
+  token with 401 (for example after a turn is canceled), the loopback relay clears the cached bot
+  token and retries once with a host-scoped one.
 - **Client gateway tokens.** A long-lived, named host-scoped `igt_` for an interactive client such
   as T3 Code: `POST /api/gateway-tokens` `{"name", "host", "providers", "ttl_days", "cap_tokens",
   "budget_usd"}` (signed-in browser session only, never a host key), or **Account -> Client gateway
@@ -8406,18 +8407,35 @@ turn settling asks for the next as soon as it is due:
   (`notification_events`), emergency events keep `urgency = "urgent"` and set
   `alert_level = "emergency"` (`alertLevel: "emergency"` in SSE JSON) so older app versions (v3)
   still treat them as urgent rather than normal.
-- **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent
-  reaches the host's loopback relay through a path of its lane (`/bot/<id>/anthropic`, and
-  `/bot/<id>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in
-  `run-agents.json`; the id is the lane's, or the bot's in its main folder), so turns at work at once
-  never share a token. The relay strips `/bot/<id>` before forwarding and swaps in a turn-scoped
-  `igt_` minted with the host key at `POST /api/v2/bot-turns/{id}/gateway-tokens`
+- **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent makes
+  its model calls through the host's loopback relay, on a path of its lane: `/bot/<id>/anthropic`
+  (Claude Code, in the agent's own env), `/bot/<id>/openai/backend-api/codex` (Codex) and
+  `/bot/<id>/google` (Antigravity). The id is the lane's, or the bot's in its main folder, so turns at
+  work at once never share a token. The relay strips `/bot/<id>` before forwarding and swaps in a
+  turn-scoped `igt_` minted with the host key at `POST /api/v2/bot-turns/{id}/gateway-tokens`
   (`derived_credentials.bot_turn_id`), updating the active turn on every `bot_turn_start` so warm
-  reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`. A
-  `succeeded` turn's token stays live (even after `settled_at`) until a newer turn of the same bot
-  mints a token (which revokes only finished turns' ones) or its TTL expires, so the agent's post-`done` LLM call succeeds and stays
-  attributed; `failed` and `canceled` turns revoke immediately, and if the gateway ever returns 401
-  for a revoked bot token the relay clears it and retries once with the host token.
+  reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`.
+  - The provider wrapper sets the Codex and Antigravity routes, so those providers' Paseo commands must
+    be the wrapper. It takes the id from the agent's `INTELLIGENCE_BOT_ROUTE` (in the env of a bot
+    turn's Codex or Antigravity agent), else, for an agent the bot's agent started in its workspace,
+    from the `botWorkspaces` map in `run-agents.json`, which lists a new workspace only seconds after
+    its first agent starts.
+  - Antigravity also needs the host's client gateway set up for it (`intelligence client install
+    --gateway-ca`): agy keeps that overlay, CA and CONNECT port, and only its `CLOUD_CODE_URL` is the
+    relay's. What it reaches through the CONNECT port (its profile, remote config, telemetry) is no
+    model call and stays on the client gateway token, unattributed. An agy on a leased broker login
+    does not use the gateway, so its turns have no usage rows.
+  - A bot turn's token allows `HOST_GATEWAY_PROVIDERS` and `antigravity`. A bot route with no live turn
+    token (between turns, or a turn whose token could not be minted, which the host client logs once)
+    goes on with a second host-scoped token of the same providers, minted when first needed and
+    unattributed.
+  - A `succeeded` turn's token stays live (even after `settled_at`) until the next turn in the same
+    folder mints one or its TTL expires, so the agent's post-`done` LLM call succeeds and stays
+    attributed; `failed` and `canceled` turns revoke immediately, and if the gateway ever returns 401
+    for a revoked bot token the relay clears it and retries once with that second token.
+  - `gateway_requests` takes its `bot_id`, `bot_turn_id` and `routine_id` from the token that made the
+    request (`credential_id`, trigger `gateway_requests_bot_turn`) when the gateway did not write
+    them, so `bot_llm_usage` fills even while the deployed gateway predates bot attribution.
 
 **V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):
@@ -11520,8 +11538,8 @@ Host (in `~/.config/intelligence/host.env`):
   so it also keeps a note for the provider wrapper (`~/.config/intelligence/run-agents.json`,
   rewritten every 5 seconds, no token in it): the Paseo workspaces that hold a run's agents (those
   labelled `intelligence.run`, and every agent started from one, by `paseo.parent-agent-id`) and the
-  relay's env. `intelligence sandbox exec` gives an agent whose `PASEO_WORKSPACE_ID` is listed that
-  env, with no other credential variable, and Codex, when `HOST_GATEWAY_PROVIDERS` has `codex`, a
+  relay's env, with the bots' workspaces and providers (Gateway attribution on Paseo).
+  `intelligence sandbox exec` gives an agent whose `PASEO_WORKSPACE_ID` is listed that env, with no other credential variable, and Codex, when `HOST_GATEWAY_PROVIDERS` has `codex`, a
   `model_provider` on the gateway's `/openai/backend-api/codex` route through the relay (its
   `env_key` holds the placeholder). Every other agent (Zach's own and a schedule's), a run's agy, a
   run's agent whose provider the host token does not allow, and one whose note is over 2 minutes
@@ -11548,8 +11566,8 @@ Host (in `~/.config/intelligence/host.env`):
   overlay. The CONNECT port tunnels every provider's traffic whatever this says.
 - `HOST_GATEWAY_BUDGET_USD`, `HOST_GATEWAY_CAP_TOKENS`: each host token's budget and token cap
   (Run credentials, above); default none and the server's default cap. They bound each minted
-  token, not the host: a token is renewed past half its life (12 hours) and, since it is kept only
-  in memory, minted anew on every start of the host client (a restart, a crash, a self-update), and
+  token (each bot turn's too), not the host: a token is renewed past half its life (12 hours) and,
+  since it is kept only in memory, minted anew on every start of the host client (a restart, a crash, a self-update), and
   each new token starts with the whole budget and cap again.
 - `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
   leased logins) while the relay keeps serving the agents already pointed at it; default `on`.

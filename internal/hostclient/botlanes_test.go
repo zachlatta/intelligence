@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 const (
@@ -419,5 +423,52 @@ func TestTheFolderRemembersEachAgentsTurn(t *testing.T) {
 	}
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
 		t.Errorf("an old agent's note stayed (%v)", err)
+	}
+}
+
+// The provider wrapper starts a bot's Codex or Antigravity before the run-agents note lists a new
+// workspace, so the agent's env names its lane's route, which Paseo accepts. Claude's base URL
+// already does, and its env stays as it was: a changed one would end every warm session.
+func TestABotsAgentEnvNamesItsRelayRoute(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := gatewayBotWatcher(t, d)
+	for i, c := range []struct{ provider, want string }{{"claude", ""}, {"codex", testLane}, {"antigravity", testLane}} {
+		if _, err := startTurn(t, w, botStartArgs(t, nil, map[string]any{"laneId": testLane, "turnId": testLaneTurn, "provider": c.provider})); err != nil {
+			t.Fatalf("%s: %v", c.provider, err)
+		}
+		reqs := d.Requests("agent.create.request")
+		if len(reqs) != i+1 {
+			t.Fatalf("%s: %d agent creates", c.provider, len(reqs))
+		}
+		env := map[string]string{}
+		for k, v := range reqs[i]["env"].(map[string]any) {
+			env[k] = v.(string)
+		}
+		if env[sandbox.BotRouteEnv] != c.want {
+			t.Errorf("%s: %s = %q, want %q", c.provider, sandbox.BotRouteEnv, env[sandbox.BotRouteEnv], c.want)
+		}
+		if err := paseo.CheckEnv(env); err != nil {
+			t.Errorf("%s: Paseo refuses the env: %v", c.provider, err)
+		}
+	}
+}
+
+// A turn whose token cannot be minted falls back unattributed, and says so once.
+func TestAFailedBotTurnMintIsLoggedOnce(t *testing.T) {
+	t.Parallel()
+	var logs []string
+	b := &BotGatewayTokens{Logf: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) },
+		Mint: func(context.Context, string, GatewayTokenSpec) (string, time.Time, error) {
+			return "", time.Time{}, errors.New("mint: 503")
+		}}
+	b.SetTurn(testLane, testLaneTurn)
+	for range 3 {
+		if _, err := b.Token(context.Background(), testLane); !errors.Is(err, gatewayrelay.ErrNoBotTurn) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], testLaneTurn) || !strings.Contains(logs[0], "503") {
+		t.Fatalf("logs = %q", logs)
 	}
 }

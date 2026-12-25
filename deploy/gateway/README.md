@@ -74,6 +74,10 @@ providers through this one resource. Until the release, the running gateway beha
   every request, logs that the holds cannot be read or written, and holds no model or group. To roll
   back, point the resource at the previous tag; the holds left behind end by themselves and nothing
   else reads them but views. Leave the migration in place: the server before it works with it too.
+- **Bot turns on requests.** The gateway writes `bot_id`, `bot_turn_id` and `routine_id` on
+  `gateway_requests` from the token it verified. One released before that leaves them empty, and the
+  database fills them from the request's `credential_id` (trigger `gateway_requests_bot_turn`), so no
+  release is needed for `bot_llm_usage`.
 
 ### Ports and the tailnet
 

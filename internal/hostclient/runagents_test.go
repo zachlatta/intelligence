@@ -45,21 +45,21 @@ func TestRunAgentsSyncWritesTheNote(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &RunAgentsSync{Path: path, Workspaces: func() []string { return []string{"wks_run"} }, Env: env,
-		Relay: "127.0.0.1:13128", Providers: []string{"claude", "codex"}, Now: func() time.Time { return now }}
+		Relay: "127.0.0.1:13128", Providers: []string{"claude", "codex"}, BotProviders: []string{"antigravity"}, Now: func() time.Time { return now }}
 	if err := s.WriteOnce(); err != nil {
 		t.Fatal(err)
 	}
 	ra, err := sandbox.ReadRunAgents(path)
 	if err != nil || !ra.UpdatedAt.Equal(now) || !slices.Equal(ra.Workspaces, []string{"wks_run"}) ||
 		ra.Env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:13128/anthropic" || ra.Relay != "127.0.0.1:13128" ||
-		!slices.Equal(ra.Providers, []string{"claude", "codex"}) {
+		!slices.Equal(ra.Providers, []string{"claude", "codex"}) || !slices.Equal(ra.BotProviders, []string{"antigravity"}) {
 		t.Fatalf("note %+v %v", ra, err)
 	}
 	off := &RunAgentsSync{Path: path, Workspaces: func() []string { return []string{"wks_run"} }, Now: func() time.Time { return now }}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	off.Run(ctx) // writes once even when it is told to stop at once
-	if ra, err := sandbox.ReadRunAgents(path); err != nil || len(ra.Env) != 0 || ra.Relay != "" {
+	if ra, err := sandbox.ReadRunAgents(path); err != nil || len(ra.Env) != 0 || ra.Relay != "" || len(ra.BotProviders) != 0 {
 		t.Fatalf("gateway mode off still routes: %+v %v", ra, err)
 	}
 }

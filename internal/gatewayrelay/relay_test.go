@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +163,47 @@ func TestRelayPassesThePromptCacheRequestOnUnchanged(t *testing.T) {
 		if g, want := <-got, [3]string{"/anthropic/v1/messages", beta, body}; g != want {
 			t.Errorf("%s: the gateway got %q, want %q", route, g, want)
 		}
+	}
+}
+
+// A bot route with no live turn token goes on with BotFallback, for a provider the host token does
+// not allow, and so does the retry of a refused one; every other request keeps the host token.
+func TestRelayBotRoutesFallBackToTheBotFallbackToken(t *testing.T) {
+	t.Parallel()
+	const botID = "11111111-2222-4333-8444-555555555555"
+	var got []string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		got = append(got, tok+" "+r.URL.Path)
+		if tok == "igt_revoked" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer gw.Close()
+	u, _ := url.Parse(gw.URL)
+	static := func(tok string) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) { return tok, nil }
+	}
+	botToken, botErr := "", ErrNoBotTurn
+	g := &Relay{Gateway: u, Token: static("igt_host"), BotFallback: static("igt_fallback"),
+		BotToken: func(context.Context, string) (string, error) { return botToken, botErr }}
+	send := func(path string) int {
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}")))
+		return rec.Code
+	}
+	const rpc = "/google/v1internal:streamGenerateContent"
+	for _, path := range []string{"/bot/" + botID + rpc, "/anthropic/v1/messages"} {
+		if code := send(path); code != http.StatusOK {
+			t.Fatalf("%s: %d", path, code)
+		}
+	}
+	botToken, botErr = "igt_revoked", nil
+	if code := send("/bot/" + botID + rpc); code != http.StatusOK {
+		t.Fatalf("retry of a refused bot token: %d", code)
+	}
+	want := []string{"igt_fallback " + rpc, "igt_host /anthropic/v1/messages", "igt_revoked " + rpc, "igt_fallback " + rpc}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the gateway got\n %q\nwant\n %q", got, want)
 	}
 }
