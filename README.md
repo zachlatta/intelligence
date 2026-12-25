@@ -8214,6 +8214,17 @@ When Bun is present, both jobs share one `node_modules/.installed` prerequisite
 before either starts and a failed install stops the suite before either runs. Without Bun on a
 development host, type-checking and Bun browser tests remain optional; CI and the image build
 require them.
+
+The headless Chromium tests of the Bots pages (`TestBotsNextBrowser`, `TestChannelsBrowser`,
+`TestBotChatApprovalCardsBrowser`, `TestBotChatSecretSignoffBrowser`) must not depend on machine load. In
+their Python drivers, use assertions for visible text, focus or completed requests (`expect`,
+`eventually`, `App.until`), then let the layout settle (`drawn`, `still` and `frame_fits` in
+`internal/web/testdata/browser_help.py`). Reserve `wait_for_timeout` for proving an absence or for an
+interval that is being measured, and say which in a comment. When a part fails, its output has the
+server's last requests and log lines, and the path of a screenshot of each open page (`PICTURE`), kept in
+`.factory-scratch/browser-failures/` with up to 50 earlier ones, or in the directory in
+`BROWSER_FAILURES`; if that cannot be written, in a temporary one. A page that never settles fails its part
+after 30 s, with what still moved.
 The race suite starts long packages first and includes every package matched by `./...`.
 
 The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
