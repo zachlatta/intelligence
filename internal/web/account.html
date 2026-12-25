@@ -220,7 +220,7 @@
   <input type="text" name="username" value="{{.Username}}" autocomplete="username" hidden>
   <label for="current">Current password</label>
   <input id="current" name="current" type="password" autocomplete="current-password" required>
-  <label for="new">New password <span class="meta">(at least 12 characters; signs out every other browser and revokes all MCP tokens)</span></label>
+  <label for="new">New password <span class="meta">(at least 12 characters; signs out every other browser and revokes all MCP tokens and read-only SQL tokens)</span></label>
   <input id="new" name="new" type="password" autocomplete="new-password" minlength="12" required>
   <div class="form-actions"><button class="btn">Change password</button></div>
   <p id="password-progress" class="progress"></p>

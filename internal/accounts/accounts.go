@@ -194,7 +194,8 @@ func (s *Store) AccountByID(ctx context.Context, id int64) (Account, time.Time, 
 	return a, changedAt, err
 }
 
-// ChangePassword sets account id's password, given its current one, and ends all its sessions.
+// ChangePassword sets account id's password, given its current one, and ends all its sessions, MCP tokens
+// and read-only SQL tokens.
 func (s *Store) ChangePassword(ctx context.Context, id int64, current, next string) error {
 	var hash string
 	if err := s.p.QueryRow(ctx, "SELECT password_hash FROM accounts WHERE id = $1", id).Scan(&hash); err != nil {
@@ -223,6 +224,11 @@ func (s *Store) ChangePassword(ctx context.Context, id int64, current, next stri
 		if err != nil {
 			return err
 		}
+		sqlTag, err := tx.Exec(ctx, `UPDATE sql_read_tokens SET revoked_at = $2
+			WHERE account_id = $1 AND revoked_at IS NULL AND expires_at > $2`, id, now)
+		if err != nil {
+			return err
+		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{
 			CreatedAt:     now,
 			AccountID:     audit.AccountID(id),
@@ -230,7 +236,7 @@ func (s *Store) ChangePassword(ctx context.Context, id int64, current, next stri
 			ObjectType:    "account",
 			ObjectID:      strconv.FormatInt(id, 10),
 			Summary:       map[string]any{"changed_fields": []string{"password"}},
-			DeletedCounts: map[string]int64{"sessions": sessTag.RowsAffected(), "mcp_tokens": mcpTag.RowsAffected()},
+			DeletedCounts: map[string]int64{"sessions": sessTag.RowsAffected(), "mcp_tokens": mcpTag.RowsAffected(), "sql_read_tokens": sqlTag.RowsAffected()},
 		}); err != nil {
 			return err
 		}

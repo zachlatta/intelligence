@@ -210,7 +210,8 @@ The hierarchy is hosts > workspaces > agents:
   through the account's own read-only Postgres role with RLS enforced and writes refused: name,
   prefix, SHA-256 hash, creation, expiry, last-used and revocation times; the view
   `sql_read_token_status` omits the hash and adds `active`; managed on **Account -> Read-only SQL
-  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`) and
+  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`, and all revoked by a
+  password change) and
   `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
 - `audit_events` and the unified view `audit_log`: append-only audit trail answering "who did this,
   when, and from where?" across the whole account without touching secrets, tokens, passwords, key
@@ -3250,7 +3251,7 @@ token in a host-only cookie (HttpOnly, Secure, SameSite=Lax, 30 days). Lax lets 
 cookie when opening a top-level link from email. A direct visit with an existing Strict cookie
 updates its attributes and preserves the token and expiration. Postgres keeps only the token hash.
 The fixed expiry is 30 days from sign-in. Signing out ends that session, and changing the password
-ends all of them.
+ends all of them, and revokes the account's MCP tokens and read-only SQL tokens.
 
 The `sessions` table exposes `user_agent` and `created_from_path` through read-only SQL. The path
 records the page the browser was trying to reach when it signed in or created an account. It keeps
@@ -3303,7 +3304,7 @@ read-only SQL role and makes changes by calling these JSON APIs from the browser
   only its SHA-256 hash is stored, and it expires after 90 days. Keep it as a secret.
 - `DELETE /api/mcp-tokens/{id}`: revoke one of the account's credentials (204, or 404 if absent).
   Both routes require the browser session and the usual same-origin checks. There is no MCP write
-  tool for credentials. Changing the account password revokes all its MCP tokens too; signing out
+  tool for credentials. Changing the account password revokes all its MCP tokens too (and its read-only SQL tokens); signing out
   one browser leaves integrations running.
 - Read credential IDs, creation and expiry through SQL:
   `SELECT id, created_at, expires_at FROM mcp_tokens ORDER BY created_at DESC`.
@@ -8840,7 +8841,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   404 for one the account does not have).
   Both sign-in and account creation accept an optional `next` local path for session diagnostics.
 - `PUT /api/account/password` with `{"current", "password"}`: changes the password, signs every
-  browser of the account out and this one in again (204).
+  browser of the account out and this one in again, and revokes the account's MCP tokens and
+  read-only SQL tokens (204).
 - `POST /api/host-enrollments` with `{"host"}` (from a host, no account): 201 with `{"id",
   "code", "secret", "expiresAt"}`. `POST /api/host-enrollments/{id}/key?wait=50s` (at most 1m)
   with `Authorization: Bearer <secret>`: 200 `{"key", "host"}` once the code is entered (once only),
