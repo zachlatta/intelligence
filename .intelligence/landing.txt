@@ -6,12 +6,16 @@
 #   risk <path> [<table>...]  on the risk list; with tables, an SQL file only when it changes one
 #   uncounted <path>          both may change it: it is not one of the run's files
 #   built <path>              made by a build: not one of the run's files, nor part of its patch
+#   #!build <command>         makes the built files. A land that changes one, or conflicts only in
+#                             them, runs it on the rebased commit (the # is for older versions,
+#                             which take the line for a comment)
 #
 # A path ending in / is a folder and all in it; * matches within one name (also in a table's).
 
 uncounted README.md
 uncounted internal/whatsnew/
 built internal/web/dist/
+#!build make build-web
 
 # Agents, hosts, the gateway and logins: a failure here stops every bot and run.
 risk internal/paseo/

@@ -218,22 +218,9 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		return false, err
 	}
 	defer cleanup()
-	wenv := withEnv(env, "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true")
-	landed := o.Sha
-	if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", base, o.Sha); err != nil {
-		out, rerr := gitOutput(ctx, wenv, scratch, "-c", "core.hooksPath=/dev/null", "rebase", "--no-autosquash", base)
-		if rerr != nil {
-			conflict := conflictText(ctx, wenv, scratch, o, base, out)
-			_, _ = git(ctx, wenv, scratch, "rebase", "--abort")
-			res.Outcome, res.Conflict = LandConflict, conflict
-			res.Detail = fmt.Sprintf("rebasing %s on %s (%s) conflicts", short(o.Sha), o.Branch, short(base))
-			return false, nil
-		}
-		h, err := git(ctx, env, scratch, "rev-parse", "HEAD")
-		if err != nil {
-			return false, err
-		}
-		landed = h
+	landed, over, err := landRebase(ctx, env, repo, scratch, &o, res)
+	if err != nil || over {
+		return false, err
 	}
 	if landed == base {
 		// The rebase dropped every change: the branch has the same changes from other commits. This

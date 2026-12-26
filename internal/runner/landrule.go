@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path"
 	"regexp"
 	"slices"
@@ -40,17 +39,32 @@ type LandListEntry struct {
 	Tables []string
 }
 
-type LandList struct{ Risk, Uncounted, Built []LandListEntry }
+type LandList struct {
+	Risk, Uncounted, Built []LandListEntry
+	Build                  string // the command that makes the built files again; "" none
+}
+
+// landListBuild starts the line that names the build command. It reads as a comment to a version
+// that does not know it, which would refuse any other new word, and with it every land.
+const landListBuild = "#!build"
 
 func ParseLandList(src []byte) (LandList, error) {
 	var l LandList
 	for i, line := range strings.Split(string(src), "\n") {
 		f := strings.Fields(line)
-		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
-			continue
-		}
 		bad := func(why string) (LandList, error) {
 			return LandList{}, fmt.Errorf("%s line %d: %s", LandListFile, i+1, why)
+		}
+		if len(f) > 0 && strings.HasPrefix(f[0], "#!") {
+			command := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), landListBuild))
+			if f[0] != landListBuild || command == "" || l.Build != "" {
+				return bad("want " + landListBuild + ", once, then the command that makes the built files")
+			}
+			l.Build = command
+			continue
+		}
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
 		}
 		if len(f) < 2 {
 			return bad("want risk, uncounted or built, then a path")
@@ -445,19 +459,19 @@ func patchDiffers(was, now []string) string {
 }
 
 // treeDiffers says how head's tree differs from the approved commit replayed from its base onto
-// base (git merge-tree, as a rebase does), "" when it does not.
+// base (git merge-tree, as a rebase does), "" when it does not. A conflict in a built file does not
+// count: a build made what head has.
 func treeDiffers(ctx context.Context, env []string, repo, approvedBase, approved, base, head string, list LandList) (string, error) {
 	want := approved
 	if approvedBase != base {
-		out, err := git(ctx, env, repo, "merge-tree", "--write-tree", "--no-messages", "--merge-base="+approvedBase, base, approved)
-		var ee *exec.ExitError
-		switch {
-		case errors.As(err, &ee) && ee.ExitCode() == 1:
-			return "replaying the approved commit on the base branch conflicts, so how the conflict was resolved is not approved", nil
-		case err != nil: // not a conflict: a git too old for --merge-base (before 2.40), say
-			return "", fmt.Errorf("replaying the approved commit on the base branch: %w", err)
+		tree, conflicts, err := replayed(ctx, env, repo, approvedBase, approved, base)
+		if err != nil {
+			return "", err
 		}
-		want, _, _ = strings.Cut(out, "\n")
+		if slices.ContainsFunc(conflicts, func(p string) bool { return !list.built(p) }) {
+			return "replaying the approved commit on the base branch conflicts, so how the conflict was resolved is not approved", nil
+		}
+		want = tree
 	}
 	was, err := addedMigrations(ctx, env, repo, approvedBase, approved)
 	if err != nil {

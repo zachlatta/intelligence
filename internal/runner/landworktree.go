@@ -72,9 +72,10 @@ const landFetchTimeout = 5 * time.Minute
 // LandWorktree gets the commit checked out in dir ready to land on the approval a, and says how it
 // stands (LandCheck): it fetches origin's default branch, rebases on it (or merges it, when the
 // branch has merges of its own, which a rebase would redo), compares the result with the approved
-// commit and runs the repository's checks on it. It pushes nothing. A conflict leaves the checkout as
-// it was. progress hears what takes long. test is the test command to run in a repository that
-// declares none; with neither, the error is ErrTestsNotRun.
+// commit and runs the repository's checks on it. A conflict in built files alone does not stop it, and
+// a change of built files is built again (RebaseCommits). It pushes nothing. A conflict, or a build
+// that fails, leaves the checkout as it was. progress hears what takes long. test is the test command
+// to run in a repository that declares none; with neither, the error is ErrTestsNotRun.
 //
 // The error is for a check that could not be made: nothing is known then about the sign-off.
 func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApproval, progress io.Writer) (LandCheck, error) {
@@ -112,30 +113,24 @@ func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApp
 	if _, err := git(ctx, env, dir, "merge-base", "--is-ancestor", head, c.Base); err == nil {
 		return c, fmt.Errorf("%s already has %s: there is nothing to land", c.Branch, short(head))
 	}
-	if _, err := git(ctx, env, dir, "merge-base", "--is-ancestor", c.Base, head); err != nil {
-		how := []string{"rebase", "--no-autosquash", c.Base}
-		if merges, err := git(ctx, env, dir, "rev-list", "--merges", "--max-count=1", c.Base+".."+head); err != nil {
-			return c, err
-		} else if merges != "" {
-			how = []string{"merge", "--no-edit", c.Base}
-		}
-		wenv := withEnv(env, "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true")
-		// Not the repository's commit hooks: the commits passed them, and its checks run below.
-		if out, rerr := gitOutput(ctx, wenv, dir, append([]string{"-c", "core.hooksPath=/dev/null"}, how...)...); rerr != nil {
-			files, _ := gitPaths(ctx, env, dir, "diff", "-z", "--name-only", "--diff-filter=U")
-			_, _ = git(context.WithoutCancel(ctx), wenv, dir, how[0], "--abort")
-			if len(files) == 0 {
-				return c, fmt.Errorf("the %s on %s did not run: %s", how[0], c.Branch, lastLines(cleanOutput(out), 10))
-			}
-			c.Conflict = fmt.Sprintf("%s on %s, in %s", short(head), short(c.Base), listed(files, 20))
-			return c, nil
-		}
-		if head, err = git(ctx, env, dir, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
+	merges, err := hasMerges(ctx, env, dir, c.Base, head)
+	if err != nil {
+		return c, err
+	}
+	r, err := ontoBase(ctx, env, dir, c.Base, head, merges, RebaseOptions{Progress: progress})
+	if err != nil {
+		return c, err
+	}
+	if len(r.Conflict) > 0 {
+		c.Conflict = fmt.Sprintf("%s on %s, in %s", short(head), short(c.Base), listed(r.Conflict, 20))
+		return c, nil
+	}
+	was := head
+	if head = r.Head; head == c.Base {
+		if _, err := git(ctx, env, dir, "reset", "--quiet", "--hard", was); err != nil {
 			return c, err
 		}
-		if head == c.Base {
-			return c, fmt.Errorf("%s already has every change of this run, from other commits: there is nothing to land", c.Branch)
-		}
+		return c, fmt.Errorf("%s already has every change of this run, from other commits or its build: there is nothing to land", c.Branch)
 	}
 	stale, err := StaleMigrations(ctx, env, dir, head, c.Base)
 	if err != nil {

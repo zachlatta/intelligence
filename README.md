@@ -4385,9 +4385,9 @@ themselves (Approved changes and holds).
   [--attested <sha>] --out <io dir>` in the container. The runner fetches the base branch (its
   configured base, else origin's default, else `main`), rebases the commit on it in a scratch
   worktree (its own under `/work/.land/`, one land at a time per container under
-  `/work/.land/.lock`; hooks off), runs the required checks again on the rebased
-  commit unless its tree is the attested one's (or `rebase_recheck: disjoint` applies), compares it
-  with the change the run's sign-off approved (Approved changes and holds), runs the
+  `/work/.land/.lock`; hooks off; built files as in Approved changes and holds), runs the required
+  checks again on the rebased commit unless its tree is the attested one's (or `rebase_recheck: disjoint`
+  applies), compares it with the change the run's sign-off approved (Approved changes and holds), runs the
   `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`) and
   pushes `<rebased>:refs/heads/<base>` without a force, through the gateway's `/git/` route, where
   the broker mints a `land` token only while the run holds the lease. A push rejected because the
@@ -5933,6 +5933,25 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   `risk` lines name the files where a failure stops every bot and run; `uncounted` (README, What's
   New) and `built` (`internal/web/dist/`) lines name files that do not count as the run's. A risk list
   file changed on the base branch matters only when the run changes one too.
+- **Built files** (`internal/runner/rebuild.go`, V1 and V2). Two runs that change different scripts
+  conflict in the bundles made of them, which nobody can merge by hand. When a rebase stops only on
+  files the list calls `built`, `land` takes the base branch's copy of them and goes on. Once every
+  commit is on, it runs the list's `#!build` command (`make build-web`, with the pinned Bun) and puts
+  what that writes into the run's own last commit. The command runs for every run that changes a
+  built file, conflict or not, so an edit made there by hand is replaced by what the build makes; a
+  run that changes none does not need the tool. A conflict in any other file stops the land as
+  before, and names every file.
+  - The list and the command are the base branch's, so a run that changes either lands under the old
+    one. What the command runs (the Makefile, `scripts/build-web.mjs`) is the rebased commit's, as its
+    checks are.
+  - No Bun, another version of it, a failed build, or one that writes any file not listed as built:
+    nothing lands, and `land` says why. V1 leaves the checkout as it was and decides nothing about the
+    sign-off; a V2 land ends `checks_failed` with the build's output.
+  - A repository with `built` lines and no `#!build` line stops on their conflicts.
+  - `runner.RebaseCommits` does it for a base and a list of commits, so several changes can go on in
+    a row, each on the last one's result (`ListAt` then names the base branch's own commit).
+  - The line starts with `#` because a host or container that still runs an older version refuses
+    words it does not know in this file, and would land nothing until it updated.
 - **A repeated review counts for the commit it read.** If the base branch moves again before the push,
   `land` compares again from that commit.
 - **Skipping a sign-off step** needs no approval the first time. Once the run has asked for a sign-off,
@@ -8878,6 +8897,7 @@ a test.
 make typecheck            # TypeScript 7 checks internal/web/ts/*.ts (strict) and remaining internal/web/*.js
 make typecheck-baseline   # shrink the baseline after fixing baselined errors
 make build-web            # bundle internal/web/ts/*.ts -> internal/web/dist/*.js (unminified IIFE),
+                          # after installing node_modules when it is missing or old,
                           # and the React app ts/bots_next.tsx and .css -> dist/bots_next.js, .css (minified)
 make check-web-dist       # fail if committed internal/web/dist/ differs from a fresh build
 make test-web             # run browser script behaviour tests under Bun + happy-dom

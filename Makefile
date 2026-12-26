@@ -152,7 +152,8 @@ typecheck: node_modules/.installed
 typecheck-baseline: node_modules/.installed
 	$(JS_RUNTIME) scripts/typecheck.mjs --update
 
-build-web:
+# A land runs it in a scratch checkout with nothing installed (.intelligence/landing.txt).
+build-web: node_modules/.installed
 	@command -v bun >/dev/null || { echo "build-web needs Bun: https://bun.sh"; exit 1; }
 	bun scripts/build-web.mjs
 
@@ -170,7 +171,7 @@ test-web: node_modules/.installed
 # --frozen-lockfile: install exactly bun.lock, failing if package.json and it disagree;
 # --ignore-scripts: no package's install scripts run.
 node_modules/.installed: package.json bun.lock
-	@command -v bun >/dev/null || { echo "typecheck needs Bun to install its pinned toolchain: https://bun.sh"; exit 1; }
+	@command -v bun >/dev/null || { echo "the browser scripts' pinned toolchain needs Bun to install it: https://bun.sh"; exit 1; }
 	bun install --frozen-lockfile --ignore-scripts
 	@touch $@
 
