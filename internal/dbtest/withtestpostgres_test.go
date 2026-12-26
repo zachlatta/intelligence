@@ -168,6 +168,11 @@ func fakeDockerEnv(t *testing.T, subnet, port string) (env []string, state strin
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fakeDocker), 0o755); err != nil { //nolint:gosec // a command must be executable
 		t.Fatal(err)
 	}
+	// Each test has its own runtime directory, so the warm path needs no real lock.
+	// macOS has no flock command.
+	if err := os.WriteFile(filepath.Join(bin, "flock"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // a command must be executable
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(state, "containers"), 0o755); err != nil {
 		t.Fatal(err)
 	}
