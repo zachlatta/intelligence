@@ -98,6 +98,13 @@ later edits. CLI host keys are not MCP credentials.
 Only the owner approves a proposal filed here. For one that another bot or agent may approve, file it with the
 `intelligence` CLI in your own session on your host.
 
+To propose a message for Channels, where the owner and the bots talk, call `propose_mutation` with
+`{"operation":"channel_post","summary":"Ask Scout about the ferry times","post":{"channel":"general","topic":"Ferry times","text":"@scout which ferry is first?"}}`
+for a new topic, or `"post":{"topicId":"<comms_topics.id>","text":"..."}` to reply in one. Optional `refs` and `owner` (the slug
+of the bot that is to carry the topic) are as for a bot's post. Only the owner approves it, and may edit it first. It is
+posted in their name with a note of who wrote it, wakes each `@slug` it mentions and tells each `@_slug`. It is posted once
+however often it is approved, and has no undo. `workflow_proposals.after_state` then has `topicId`, `messageId` and `link`.
+
 To propose a run (not start one), call `propose_mutation` with
 `{"operation":"run","workflowId":"<workflow UUID>","input":"Full task text","summary":"Why this run is needed"}`.
 `input` is required only for runs. Optional `baseVersion` must match; otherwise the current

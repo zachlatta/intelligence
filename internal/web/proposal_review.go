@@ -308,6 +308,8 @@ type proposalView struct {
 	GroupKey                                                                                                                           string
 	GroupCount                                                                                                                         int
 	GroupMembers                                                                                                                       []needsYouBotMember
+	Post                                                                                                                               *bot.PostSnapshot // of a channel_post
+	Posted                                                                                                                             *bot.PostOutcome  // once approved
 }
 
 func (p proposalView) AdviceVerdictLabel() string { return bot.AdviceVerdictLabel(p.AdviceVerdict) }
@@ -416,6 +418,8 @@ func (p proposalView) OperationIcon() string {
 		return "−"
 	case "bot_unarchive":
 		return "↺"
+	case workflow.ChannelPost:
+		return "#"
 	}
 	return "•"
 }
@@ -454,6 +458,16 @@ type proposalDecision struct{ Title, Detail string }
 // Decision says, in a few words, where the proposal stands and what its buttons do.
 func (p proposalView) Decision() proposalDecision {
 	run := p.Operation == "run"
+	if p.Operation == workflow.ChannelPost {
+		switch p.Status {
+		case "pending":
+			return proposalDecision{"Ready to approve", "Posts this message in your name on approval. It cannot be undone."}
+		case "stale":
+			return proposalDecision{"Out of date", "Its channel or topic changed after this was proposed. Propose again."}
+		case "applied":
+			return proposalDecision{"Posted", "The message is in Channels in your name."}
+		}
+	}
 	noun := "workflow"
 	if p.IsBot {
 		noun = "bot"
@@ -604,7 +618,21 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 			p.HostWarning = workflow.DevboxNoLogins(p.Host)
 		}
 		p.Reopenable = p.Status == "rejected" && time.Now().Before(p.Expiry)
-		p.Applied = p.Status == "applied" && p.Operation != "run"
+		p.Applied = p.Status == "applied" && p.Operation != "run" && p.Operation != workflow.ChannelPost
+		if p.Operation == workflow.ChannelPost {
+			p.Post = &bot.PostSnapshot{}
+			if err := json.Unmarshal(after, p.Post); err != nil {
+				return p, err
+			}
+			p.Target = "#" + p.Post.Channel
+			if len(applied) > 0 && string(applied) != "null" {
+				p.Posted = &bot.PostOutcome{}
+				if err := json.Unmarshal(applied, p.Posted); err != nil {
+					return p, err
+				}
+			}
+			return p, nil
+		}
 		if workflow.IsBotOperation(p.Operation) {
 			p.IsBot = true
 			for _, pair := range []struct {
@@ -752,7 +780,8 @@ func readProposalListViews(ctx context.Context, v viewer, wid string) ([]proposa
  p.created_at,p.expires_at,p.decided_at,p.undone_at,
  (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,
  coalesce(p.started_run_id::text,''),
- CASE WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce(p.before_state->>'name', '')
+ CASE WHEN p.operation = 'channel_post' THEN '#' || coalesce(p.proposed_state->>'channel', '')
+      WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce(p.before_state->>'name', '')
       WHEN jsonb_typeof(p.proposed_state) = 'object' THEN coalesce(p.proposed_state->>'name', '')
       ELSE '' END,
  CASE WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce((p.before_state->>'version')::int, 0) ELSE 0 END,

@@ -330,11 +330,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		a.wf.Push = a.push
 	}
 	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now, ReplyWords: cfg.BotReplyWords, CheckAsks: cfg.BotAskChecks}
-	a.wf.BotProposals = a.bots
+	a.wf.BotProposals, a.wf.PostProposals = a.bots, a.bots
 	if a.push != nil {
 		a.bots.Push = a.push
 	}
 	a.botEngine = bot.NewEngine(a.bots)
+	a.wf.Posted = a.botEngine.Kick
 	a.botEngine.HomeZone = cfg.NotifyLocation
 	a.botEngine.PublicURL = cfg.PublicURL
 	a.botEngine.Paseo = bot.PaseoLauncher{Room: a.wf} // a turn goes where a run with no host of its own would: the most room

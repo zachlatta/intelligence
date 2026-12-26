@@ -26,7 +26,9 @@ box also takes dictation when `ASSEMBLYAI_API_KEY` is set. This
 atomically saves the question and queues an answer agent through the existing fleet `create_agent`
 command and host WebSocket. A fresh agent receives the proposal's summary, full workflow diff,
 the exact question, and the latest 100 thread entries. It uses the saved workflow's orchestrator
-configuration (the proposed workflow for a create). Answer agents run directly in a **desk**
+configuration, or the proposed configuration for a new workflow. Questions about bot changes and
+Channels messages use the default workflow and return 400 if none is configured.
+Answer agents run directly in a **desk**
 checkout, without creating a worktree, and may read it for context but must not write to it.
 The server resolves the path from `host_repositories`, the same registered-project and workspace
 catalog used by workflow project matching. It matches the catalog project name or checkout
@@ -133,6 +135,40 @@ or a `bot_unarchive` archives the bot, and undoing a `bot_delete` brings the bot
 access stay ended. A `bot_unarchive` proposal names an archived bot, by its slug only when one archived
 bot had it; its card says what comes back and what does not, it goes stale once the bot changed, and
 `"bot": {"slug": "scout-2"}` brings the bot back under another slug when a live bot has its own.
+
+To propose a message for Channels, use `intelligence bot propose post`, MCP `propose_mutation`,
+or `POST /api/workflow-proposals` with `operation` set to `channel_post`.
+
+Start a topic with `channel` and `topic` (or `title`). If an open topic has that title, the server
+returns 409 and identifies the existing topic.
+
+```json
+{"operation":"channel_post","summary":"Ask Scout about the ferry","post":{"channel":"general","topic":"Ferry times","text":"@scout which ferry is first?"}}
+```
+
+Reply in an existing topic with `topicId`.
+
+```json
+{"operation":"channel_post","summary":"Answer Scout","post":{"topicId":"00000000-0000-4000-8000-000000000000","text":"Take the first one. FYI @_chief"}}
+```
+
+- Both forms accept `owner` (the slug of the bot responsible for the topic) and `refs`.
+  Each reference must identify something in this account.
+- The server previews the post in a transaction it rolls back. The review page, framed panel and
+  MCP App card show the full message and its effects from `proposed_state`. The preview lists which
+  bots will wake, which will only get a notification, why others will stay asleep, and any unknown mentions.
+- **Only the account owner can approve.** Agent tokens and bot sessions receive 403. The owner can
+  edit the text before approval with `POST /api/workflow-proposals/{id}/edit` and
+  `{"post":{"text":"Take the second ferry."}}`. The edit can include a new `summary` and, for a new
+  topic, `post.topic` and `post.channel`. Approval of a superseded revision returns 409.
+- Approval posts once in the same transaction as the decision. A second approval returns 409.
+  A unique index on `comms_messages.proposal_id` prevents duplicates. The message has
+  `sender_type = 'owner'` and can reopen a resolved topic or answer its questions. Channels and
+  bot prompts identify the writer and approver. The view `comms_message_refs` marks references to
+  it as `approved`. The proposal's `after_state` contains `topicId`, `messageId`, `link` and `wakes`.
+- A proposed new topic goes stale if the channel is archived or an open topic takes the title.
+  A proposed reply goes stale if the topic changes between resolved and open. Archiving the channel
+  alone leaves the reply valid. The function `channel_post_fresh` checks these conditions. Posts have no Undo.
 
 A `bot_update` for several bots names them in `botIds` (1 to 100 ids or slugs) in place of `botId` or
 `botSlug`: the same change with one summary, one proposal for each bot, all of them or none (the refusal

@@ -268,4 +268,37 @@ describe("proposals.ts", () => {
     await tick();
     expect(JSON.parse(bodies[0]!)).toEqual({ acceptNoLogins: true });
   });
+
+  test("an edit of a message for Channels is saved before it can be approved", async () => {
+    dom = installDom({
+      url: "https://example.com/workflow-proposals/demo",
+      html: `<body><main data-proposal-id="demo" data-proposal-revision="1"><button data-action="approve">Approve and post</button><p id="error"></p>
+        <form id="edit-post-form"><input id="post-channel" value="general"><input id="post-topic" value="Beans"><textarea id="post-text">First</textarea>
+        <button type="submit">Save edits</button><p id="edit-post-error"></p></form></main></body>`,
+    });
+    const calls: Array<[string, unknown]> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push([url, JSON.parse(String(init?.body))]);
+      return new Response(JSON.stringify({ error: "the topic is open already" }), { status: 400 });
+    }) as unknown as typeof fetch;
+    try {
+      loadTSModule("proposals.ts");
+      const approve = dom.document.querySelector('[data-action="approve"]') as unknown as HTMLButtonElement;
+      const words = dom.document.getElementById("post-text") as unknown as HTMLTextAreaElement;
+      expect(approve.disabled).toBe(false);
+      words.value = "Better";
+      words.dispatchEvent(new dom.window.Event("input", { bubbles: true }) as unknown as Event);
+      expect(approve.disabled).toBe(true);
+      const form = dom.document.getElementById("edit-post-form") as unknown as HTMLFormElement;
+      form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      await tick();
+      await tick();
+      expect(calls).toEqual([["/api/workflow-proposals/demo/edit", { post: { text: "Better", topic: "Beans", channel: "general" } }]]);
+      expect(dom.document.getElementById("edit-post-error")?.textContent).toBe("the topic is open already");
+      expect(approve.disabled).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 });

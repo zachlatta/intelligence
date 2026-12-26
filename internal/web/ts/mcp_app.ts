@@ -384,11 +384,11 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
        (SELECT count(*) FROM workflow_proposal_dependencies d WHERE d.proposal_id = p.id) AS dep_count,
        EXISTS (SELECT 1 FROM hosts h WHERE h.name = p.host AND h.ephemeral) AS on_devbox,
        CASE WHEN p.before_state IS NULL THEN NULL
-            WHEN p.operation LIKE 'bot_%' THEN p.before_state - 'updatedAt'
+            WHEN p.operation LIKE 'bot_%' OR p.operation = 'channel_post' THEN p.before_state - 'updatedAt'
             ELSE jsonb_build_object('name', p.before_state->'name',
               'description', p.before_state->'description', 'definition', p.before_state->'definition') END AS before_doc,
        CASE WHEN p.proposed_state IS NULL THEN NULL
-            WHEN p.operation LIKE 'bot_%' THEN p.proposed_state - 'updatedAt'
+            WHEN p.operation LIKE 'bot_%' OR p.operation = 'channel_post' THEN p.proposed_state - 'updatedAt'
             ELSE jsonb_build_object('name', p.proposed_state->'name',
               'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
        CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END AS bot_effects,
@@ -1286,12 +1286,13 @@ function statusLabel(): [string, Tone] {
   switch (str(s.effective_status)) {
     case "pending": return ["Waiting for your review", "warn"];
     case "applied":
+      if (str(s.operation) === "channel_post") return ["Approved · posted", "ok"];
       if (s.started_run_id) return ["Approved · run " + run(str(s.run_status))[0].toLowerCase(), "ok"];
       return ["Approved", "ok"];
     case "rejected": return ["Rejected", "bad"];
     case "withdrawn": return ["Withdrawn", "muted"];
     case "expired": return ["Expired", "muted"];
-    case "stale": return [str(s.operation).startsWith("bot_") ? "Stale: the bot changed" : "Stale: the workflow changed", "muted"];
+    case "stale": return [str(s.operation).startsWith("bot_") ? "Stale: the bot changed" : str(s.operation) === "channel_post" ? "Stale: its channel or topic changed" : "Stale: the workflow changed", "muted"];
     case "undone": return ["Undone", "muted"];
   }
   return [str(s.effective_status) || "Unknown", "muted"];
@@ -1306,6 +1307,7 @@ const OPERATION: Record<string, string> = {
   bot_update: "Bot change proposal",
   bot_delete: "Bot deletion proposal",
   bot_unarchive: "Bring back an archived bot",
+  channel_post: "Message for Channels",
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -1463,6 +1465,15 @@ function comebackFacts(d: Row): Array<[string, string]> {
   const list = (v: Json | undefined): string => strings(v).map((s) => s.replace(/\.$/, "")).join(". ");
   const facts: Array<[string, string]> = [["Comes back", list(doc.comesBack)], ["Does not", list(doc.staysEnded)]];
   return facts.filter(([, v]) => v !== "");
+}
+
+// channelPost is the message of a channel_post proposal, as the server read it when it was proposed: where it
+// goes, its whole text, and what posting it does (bot.PostSnapshot).
+function channelPost(d: Row): { reply: boolean; channel: string; topic: string; text: string; effects: string[]; refs: string[] } | null {
+  const doc = parseJsonVal(d.proposed_doc);
+  if (str(d.operation) !== "channel_post" || !isObj(doc)) return null;
+  const refs = Array.isArray(doc.refs) ? doc.refs.filter(isObj).map((r) => str(r.kind).replace(/_/g, " ") + ": " + (str(r.title) || str(r.id) || str(r.path))) : [];
+  return { reply: str(doc.topicId) !== "", channel: "#" + str(doc.channel), topic: str(doc.topic), text: str(doc.text), effects: strings(doc.effects), refs };
 }
 
 function compactProposalSecretNames(d: Row): string[] {
@@ -1762,6 +1773,18 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       if (prompt) facts.push(["Prompt", prompt]);
       return { sentence, facts, subject: summary || wf };
     }
+    if (op === "channel_post") {
+      const p = channelPost(d);
+      const where = p ? (p.reply ? `reply in “${p.topic}” (${p.channel})` : `start the topic “${p.topic}” in ${p.channel}`) : "post in Channels";
+      const facts: Fact[] = [];
+      if (str(d.reason)) facts.push(["Why", str(d.reason)]);
+      if (summary) facts.push(["What", summary]);
+      if (p?.effects.length) facts.push(["On approval", p.effects.join(" ")]);
+      if (p?.refs.length) facts.push(["Points at", p.refs.join(", ")]);
+      const exp = localShortTime(d.expires_at);
+      if (exp) facts.push(["Expires", exp]);
+      return { sentence: `${who} wants to ${where}, in your name.`, facts, subject: summary || where };
+    }
     const verb: Record<string, string> = {
       create: "create workflow",
       update: "update workflow",
@@ -1889,6 +1912,12 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
         wholeLabel = "Proposed";
         wholeText = pretty(d.proposed_doc);
         wholeProse = false;
+      } else if (op === "channel_post") {
+        const p = channelPost(d);
+        wholeLabel = "Message";
+        wholeText = p?.text ?? "";
+        // approved here only once its text is here to be read
+        if (!wholeText) tooLarge = true;
       } else if (op === "bot_delete" || op === "delete") {
         wholeLabel = op === "bot_delete" ? "Bot to archive" : "Workflow to delete";
         wholeText = pretty(d.before_doc);
@@ -1993,7 +2022,7 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     const op = str(s.operation) || str(d.operation);
     const label = eff === "applied" ? "Approved" : eff === "rejected" ? "Declined" : eff === "undone" ? "Undone" : eff === "withdrawn" ? "Withdrawn" : eff === "expired" ? "Expired" : eff === "stale" ? "Stale" : rawLabel;
     const at = localShortTime(s.decided_at || d.decided_at);
-    return { label, tone, at, canUndo: eff === "applied" && op !== "run", canRevoke: false };
+    return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post", canRevoke: false };
   }
   if (t.kind === "schedule") {
     const st = str(s.status);
@@ -2080,6 +2109,8 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
       block(inner, "Bot to archive", pretty(d.before_doc));
     } else if (op === "bot_unarchive") {
       for (const [k, v] of comebackFacts(d)) block(inner, k, v, "prose");
+    } else if (op === "channel_post") {
+      block(inner, "Message", channelPost(d)?.text ?? "", "prose");
     }
     if (str(s.reject_reason)) block(inner, "Declined because", str(s.reject_reason), "prose");
     renderPrefill(inner);
@@ -2628,6 +2659,11 @@ function render(): void {
         note = `The same change waits for ${others.length} more ${others.length === 1 ? "bot" : "bots"} (${others.map((m) => m.botName).join(", ")}). ` +
           `This card decides ${str(d.bot_name) || str(d.bot_slug) || "this bot"} only: open it in Intelligence to decide them together.`;
       }
+    } else if (op === "channel_post") {
+      const p = channelPost(d);
+      field(meta, "Channel", p?.channel ?? "");
+      field(meta, p?.reply ? "Reply in" : "New topic", p?.topic ?? "");
+      field(meta, "Asked by", str(d.asker_name));
     } else if (op.startsWith("bot_")) {
       field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
     }
@@ -2725,6 +2761,13 @@ function render(): void {
       block(card, "Bot to archive", pretty(d.before_doc));
     } else if (op === "bot_unarchive") {
       for (const [k, v] of comebackFacts(d)) block(card, k, v, "prose");
+    } else if (op === "channel_post") {
+      const p = channelPost(d);
+      if (p) {
+        block(card, "Message", p.text, "prose");
+        block(card, "On approval", ["Posted in your name.", ...p.effects].join("\n"), "prose");
+        block(card, "Points at", p.refs.join("\n"), "prose");
+      }
     }
   }
   if (str(s.reject_reason)) block(card, "Rejected because", str(s.reject_reason), "prose");

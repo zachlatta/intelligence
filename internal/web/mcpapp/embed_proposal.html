@@ -154,7 +154,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .Pending}}
   <div class="row">
-    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else if or (eq .Operation "bot_create") (eq .Operation "bot_update") (eq .Operation "bot_delete") (eq .Operation "bot_unarchive")}}Approving applies this bot change.{{else}}Approving applies this workflow change.{{end}}</p>
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else if or (eq .Operation "bot_create") (eq .Operation "bot_update") (eq .Operation "bot_delete") (eq .Operation "bot_unarchive")}}Approving applies this bot change.{{else if .Post}}Approving posts this message in your name. It cannot be undone.{{else}}Approving applies this workflow change.{{end}}</p>
   </div>
   <section class="substance" aria-label="Proposal details">
     <div class="substance-head">
@@ -171,6 +171,11 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     </ul>
     {{end}}
     {{if .Summary}}<p class="substance-summary">{{if eq .Operation "bot_update"}}<span class="muted">Filer’s words:</span> {{end}}{{.Summary}}</p>{{end}}
+    {{with .Post}}
+    <p class="substance-meta">{{if .TopicID}}Reply in “{{.Topic}}”{{else}}New topic “{{.Topic}}”{{end}}</p>
+    <pre class="substance-pre" tabindex="0">{{.Text}}</pre>
+    <ul class="changes">{{range .Effects}}<li>{{.}}</li>{{end}}{{range .Refs}}<li>Points at {{.Kind}}: {{or .Title .ID .Path}}</li>{{end}}</ul>
+    {{end}}
     {{if .InputPreview}}
     <pre class="substance-pre">{{.InputPreview}}{{if .InputTruncated}}
 …{{end}}</pre>
@@ -223,7 +228,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
 {{else}}
   <div class="row">
     <p class="{{if eq .Status "applied"}}status-ok{{else if eq .Status "rejected"}}status-bad{{else}}muted{{end}}">
-      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: workflow changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}{{if .WorkflowName}} — {{.WorkflowName}}{{end}}
+      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else if .Post}}Approved · posted{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: {{if .Post}}channel or topic{{else}}workflow{{end}} changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}{{if .WorkflowName}} — {{.WorkflowName}}{{end}}
     </p>
   </div>
   <p id="err" class="error" role="alert">{{.Error}}</p>

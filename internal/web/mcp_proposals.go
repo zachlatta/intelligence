@@ -119,7 +119,7 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 // botShapeNames and botColorNames are what a bot's character is made of, for the help.
 var botShapeNames, botColorNames = strings.Join(bot.AvatarShapes, ", "), strings.Join(bot.AvatarColors, ", ")
 
-var proposalHelp = `One proposal changes one workflow, starts one run, or creates/updates/deletes/brings back one bot atomically. ` +
+var proposalHelp = `One proposal changes one workflow, starts one run, creates/updates/deletes/brings back one bot, or posts one message in Channels, atomically. ` +
 	`For bots: operation=bot_create requires bot {slug, ` +
 	`name, ` +
 	`avatarShape?, ` +
@@ -191,6 +191,13 @@ var proposalHelp = `One proposal changes one workflow, starts one run, or create
 	`and optional bot {slug} (a new slug, for when a live bot has its own now). ` +
 	`Approving a bot proposal applies it atomically (including primary promotion, model groups, runtime and files) and records bot_id; ` +
 	`Undo restores the prior bot state and files (or un-archives a deleted bot, or archives a brought-back one again) unless the bot changed since approval. ` +
+	`For Channels (the topics where the owner and the bots talk): operation=channel_post requires post, which starts a topic with {channel (comms_channels.slug), topic (its title), text, refs?, owner? (the slug of the bot that is to carry it)} or replies in one with {topicId (comms_topics.id), text, refs?}. ` +
+	`refs are what it rests on: {kind: owner_message, run or proposal, id} or {kind: page, bot, path}. ` +
+	`Only the account owner approves it, and may edit it first: ` +
+	`it is posted in the owner's name, says that the filer wrote it and the owner approved it, wakes each bot it mentions with @slug, only tells one mentioned with @_slug, ` +
+	`and with no mention in a reply wakes the bots that wait there for the owner to answer, else the bot that carries the topic or wrote there last. ` +
+	`A new topic is refused while one of that title is open in the channel: reply there. ` +
+	`Approval posts once, records after_state {topicId, messageId, link, wakes} and comms_messages.proposal_id, and has no Undo. ` +
 	`For workflows: operation=run requires workflowId ` +
 	`and input (the full task); ` +
 	`baseVersion is optional, and the current complete workflow is snapshotted when proposed. ` +
@@ -357,7 +364,8 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"bot_create",` +
 	`"bot_update",` +
 	`"bot_delete",` +
-	`"bot_unarchive"` +
+	`"bot_unarchive",` +
+	`"channel_post"` +
 	`]},` +
 	`"summary":{"type":"string","minLength":1,"maxLength":2000},` +
 	`"reason":{"type":"string","maxLength":500,"description":"Optional short plain reason: which request of the owner's this proposal belongs to"},` +
@@ -393,6 +401,15 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`or partial patch (including optional files ` +
 	`and deleteFiles) for bot_update, ` +
 	`or optional {slug} for bot_unarchive"},` +
+	`"post":{"type":"object","additionalProperties":false,"required":["text"],"description":"channel_post only: the message, posted in the owner's name once they approve. Give channel and topic to start a topic, or topicId to reply in one","properties":{` +
+	`"channel":{"type":"string","description":"The channel's slug (comms_channels.slug), for a new topic"},` +
+	`"topic":{"type":"string","description":"The new topic's title"},` +
+	`"title":{"type":"string","description":"Another name for topic"},` +
+	`"topicId":{"type":"string","description":"UUID of the topic to reply in (comms_topics.id)"},` +
+	`"text":{"type":"string","minLength":1,"maxLength":65536,"description":"Markdown. @slug wakes that bot, @_slug only tells it"},` +
+	`"refs":{"type":"array","maxItems":10,"items":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{` +
+	`"kind":{"type":"string","enum":["owner_message","run","proposal","page"]},"id":{"type":"string"},"bot":{"type":"string"},"path":{"type":"string"}}}},` +
+	`"owner":{"type":"string","description":"Slug of the bot that is to carry the topic"}}},` +
 	`"proposedBy":{"type":"string","maxLength":500,"description":"Optional Paseo agent id or proposer label; authenticated credential remains authoritative"},` +
 	`"runId":{"type":"string","maxLength":200,"description":"Optional workflow run id for attribution"},` +
 	`"replacesId":{"type":"string","description":"Your pending proposal UUID to withdraw atomically when this proposal is created"},` +

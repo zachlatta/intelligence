@@ -185,6 +185,16 @@ func TestAProposalOfAnyOperationIsFiledOnce(t *testing.T) {
 		return `{"operation":"create","summary":"S","workflow":{"name":"` + name + `","description":"","` + strings.TrimPrefix(strings.Replace(def, "PROMPT", "Do it.", 1), `"`) + `}`
 	}
 	for name, c := range map[string]struct{ same, again, other func(f *filingFixture) string }{
+		"channel_post": {
+			func(*filingFixture) string {
+				return `{"operation":"channel_post","summary":"Ask","post":{"channel":"general","topic":"Feed","text":"Ready?"}`
+			},
+			func(*filingFixture) string {
+				return `{"operation":"channel_post","summary":"Again","post":{"channel":"#general","title":"Feed","text":"Ready?"}`
+			},
+			func(*filingFixture) string {
+				return `{"operation":"channel_post","summary":"Ask","post":{"channel":"general","topic":"Feed","text":"When?"}`
+			}},
 		"delete": {
 			func(f *filingFixture) string {
 				return `{"operation":"delete","workflowId":"` + f.wf + `","baseVersion":1,"summary":"Old"`

@@ -65,6 +65,7 @@ type commsRef struct {
 	Title    string `json:"title"`
 	Body     string `json:"body"`
 	Link     string `json:"link"`
+	Approved bool   `json:"approved,omitempty"` // an owner_message that an agent wrote and the owner approved
 }
 
 // commsMessage is bot.TopicMessage with the MCP App cards of its turn, on the turn's last message.
@@ -81,6 +82,8 @@ type commsMessage struct {
 	Reactions []bot.Reaction  `json:"reactions"`
 	Cards     []botStreamCard `json:"cards"`
 	CreatedAt time.Time       `json:"createdAt" tstype:"string"`
+	// Proposed is set on an owner's message that an agent wrote and the owner approved.
+	Proposed *bot.MessageProposal `json:"proposed,omitempty"`
 }
 
 // commsOverview is the stream's "overview": the account's channels and topics, newest first, first
@@ -125,9 +128,9 @@ func readCommsOverview(ctx context.Context, v viewer) (commsOverview, error) {
 // commsMessageOf is m as the page shows it, without cards.
 func commsMessageOf(m bot.TopicMessage) commsMessage {
 	row := commsMessage{ID: m.ID, Sender: m.Sender, Bot: m.Bot, TurnID: m.TurnID, Body: m.Body, HTML: string(localMarkdown(m.Body)), Mentions: m.Mentions, Silent: m.Silent,
-		Refs: []commsRef{}, Reactions: m.Reactions, Cards: []botStreamCard{}, CreatedAt: m.CreatedAt}
+		Refs: []commsRef{}, Reactions: m.Reactions, Cards: []botStreamCard{}, CreatedAt: m.CreatedAt, Proposed: m.Proposed}
 	for _, c := range m.Refs {
-		row.Refs = append(row.Refs, commsRef{Kind: c.Kind, ID: c.ID, Bot: c.Bot, Path: c.Path, Verified: c.Verified, Title: c.Title, Body: c.Body, Link: c.Link})
+		row.Refs = append(row.Refs, commsRef{Kind: c.Kind, ID: c.ID, Bot: c.Bot, Path: c.Path, Verified: c.Verified, Title: c.Title, Body: c.Body, Link: c.Link, Approved: c.Approved})
 	}
 	return row
 }

@@ -160,6 +160,10 @@ func sameProposalsTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRe
 				continue
 			}
 		case "delete", "bot_delete": // there is one way to
+		case ChannelPost:
+			if !bytes.Equal(postChange(f.proposed), wanted) {
+				continue
+			}
 		default:
 			if !bytes.Equal(changeOf(f.before, f.proposed), wanted) {
 				continue
@@ -177,6 +181,17 @@ func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalReque
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint, taken back: its locks go with it
 		var before, proposed []byte
 		switch {
+		case r.Operation == ChannelPost:
+			posts, ok := bots.(PostProposalHandler)
+			if !ok {
+				return bad("proposals to post in Channels are not enabled on this server")
+			}
+			snapshot, err := posts.PreparePostTx(ctx, sp, account, r.Post)
+			if err != nil {
+				return err
+			}
+			change = postChange(snapshot)
+			return errUndo
 		case IsBotOperation(r.Operation):
 			if bots == nil {
 				return bad("bot proposals are not enabled on this server")

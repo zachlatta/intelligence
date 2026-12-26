@@ -51,6 +51,7 @@ type ProposalRequest struct {
 	BotIDs        []string        `json:"botIds,omitempty"` // of a bot_update for several, ids or slugs: ProposeEach
 	BaseUpdatedAt string          `json:"baseUpdatedAt,omitempty"`
 	Bot           json.RawMessage `json:"bot,omitempty"`
+	Post          json.RawMessage `json:"post,omitempty"` // of a channel_post: bot.ProposedPost
 	ReplacesID    string          `json:"replacesId,omitempty"`
 	ProposedBy    string          `json:"proposedBy,omitempty"`
 	RunID         string          `json:"runId,omitempty"`
@@ -255,6 +256,7 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		return "", "", bad("summary is required (up to 2000 characters)")
 	}
 	isBot := IsBotOperation(r.Operation)
+	isPost, hasPost := r.Operation == ChannelPost, len(bytes.TrimSpace(r.Post)) > 0 && string(bytes.TrimSpace(r.Post)) != "null"
 	hasBot := len(bytes.TrimSpace(r.Bot)) > 0 && string(bytes.TrimSpace(r.Bot)) != "null"
 	switch r.Operation {
 	case "create":
@@ -306,8 +308,21 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
 			return "", "", bad("botId or botSlug is required for bot_unarchive")
 		}
+	case ChannelPost:
+		if !hasPost {
+			return "", "", bad("post is required for channel_post: {channel, topic, text} starts a topic, {topicId, text} replies in one")
+		}
+		if e.PostProposals == nil {
+			return "", "", bad("proposals to post in Channels are not enabled on this server")
+		}
 	default:
-		return "", "", bad("operation must be create, update, delete, run, bot_create, bot_update, bot_delete or bot_unarchive")
+		return "", "", bad("operation must be create, update, delete, run, bot_create, bot_update, bot_delete, bot_unarchive or channel_post")
+	}
+	if hasPost && !isPost {
+		return "", "", bad("post is only supported for channel_post proposals")
+	}
+	if isPost && (r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil) {
+		return "", "", bad("channel_post takes no workflowId, baseVersion or workflow")
 	}
 	if isBot {
 		if r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil {
@@ -361,7 +376,7 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		}
 	}
 	switch {
-	case isBot: // e.BotProposals.PrepareProposalTx validates the bot payload in the transaction.
+	case isBot, isPost: // PrepareProposalTx and PreparePostTx validate the payload in the transaction.
 	case r.Operation == "delete" || r.Operation == "run":
 		if r.Workflow != nil {
 			return "", "", bad("%s takes no workflow", r.Operation)
@@ -394,7 +409,14 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		}
 		var b, p []byte
 		var deps []resolvedDep
-		if isBot {
+		if isPost {
+			var err error
+			if p, err = e.PostProposals.PreparePostTx(ctx, tx, account, r.Post); err != nil {
+				return err
+			}
+			// Not null: a server from before channel_post finds it stale, rather than making a workflow of it.
+			b = []byte("{}")
+		} else if isBot {
 			botRef := strings.TrimSpace(r.BotID)
 			if botRef == "" {
 				botRef = strings.TrimSpace(r.BotSlug)
@@ -635,6 +657,7 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var refusal error
+	posted := false
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Account lock serializes proposal creates/restores and default restoration.
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
@@ -663,6 +686,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		if action == "undo" {
 			if operation == "run" {
 				return conflict("run proposals cannot be undone; cancel the run separately")
+			}
+			if operation == ChannelPost {
+				return conflict("a message posted in Channels cannot be undone; write in its topic instead")
 			}
 			if status != "applied" {
 				return conflict("only an applied proposal can be undone")
@@ -741,6 +767,15 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			}
 			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
 				VALUES ($1, $2, 'approved', $3, $4, false, $5, $6)`, id, account, decidedBy, rev, now, audit.Caller(ctx))
+			return err
+		}
+		if operation == ChannelPost {
+			stale, err := e.approvePostTx(ctx, tx, account, actorUsername, id, proposed, rev)
+			if stale {
+				refusal = conflict("proposal is stale; its channel or topic changed")
+				return set("stale")
+			}
+			posted = err == nil
 			return err
 		}
 		var current, base, target *WorkflowState
@@ -856,6 +891,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	})
 	if err != nil {
 		return err
+	}
+	if posted && e.Posted != nil {
+		e.Posted() // the bots it wakes start now, not at the next tick
 	}
 	together, _ := ctx.Value(decidedTogetherKey{}).(bool)
 	// the decision has committed; Zach's answer need not wait for what follows it

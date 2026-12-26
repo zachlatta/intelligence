@@ -52,11 +52,47 @@ func commsRef(s string) (map[string]string, error) {
 	return map[string]string{"kind": kind, "bot": strings.TrimPrefix(bot, "@"), "path": path}, nil
 }
 
+// proposedPostArgs is the payload of `intelligence bot propose post`.
+func proposedPostArgs(text, channel, topic, topicID, owner string, refs []string) (map[string]any, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("propose post needs --text <text>|@<file>|-")
+	}
+	if (topicID == "") == (channel == "" || topic == "") {
+		return nil, errors.New("propose post needs --channel and --topic, to start a topic, or --topic-id, to reply in one")
+	}
+	post := map[string]any{"text": text}
+	for name, v := range map[string]string{"channel": strings.TrimPrefix(channel, "#"), "topic": topic, "topicId": topicID, "owner": owner} {
+		if v != "" {
+			post[name] = v
+		}
+	}
+	list := make([]map[string]string, 0, len(refs))
+	for _, r := range refs {
+		ref, err := commsRef(r)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, ref)
+	}
+	if len(list) > 0 {
+		post["refs"] = list
+	}
+	return post, nil
+}
+
 // refsFlag is --ref, repeatable. A path may hold a comma, so it is not a listFlag.
 type refsFlag []string
 
 func (f *refsFlag) String() string     { return strings.Join(*f, " ") }
 func (f *refsFlag) Set(v string) error { *f = append(*f, v); return nil }
+
+// lastOf is a repeatable flag for a command that takes it once: "" when it is not given.
+func lastOf(given []string) string {
+	if len(given) == 0 {
+		return ""
+	}
+	return given[len(given)-1]
+}
 
 // questionFlag is --question: the id of the message that asks, 0 when it is not given.
 func questionFlag(s string) (int64, error) {

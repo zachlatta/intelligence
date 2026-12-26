@@ -28,7 +28,7 @@
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
 .review-hero-icon { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 10px; flex: none;
   font-size: 1.15rem; font-weight: 700; line-height: 1; color: var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); }
-.review-hero-icon.op-create, .review-hero-icon.op-bot_create, .review-hero-icon.op-bot_unarchive { color: var(--green); background: var(--green-bg); }
+.review-hero-icon.op-create, .review-hero-icon.op-bot_create, .review-hero-icon.op-bot_unarchive, .review-hero-icon.op-channel_post { color: var(--green); background: var(--green-bg); }
 .review-hero-icon.op-update, .review-hero-icon.op-bot_update { color: var(--orange); background: var(--orange-bg); }
 .review-hero-icon.op-delete, .review-hero-icon.op-bot_delete { color: var(--red); background: var(--red-bg); }
 .review-hero-main { min-width: 0; }
@@ -201,7 +201,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 .prefill-note { margin: .3rem 0 .6rem; font-size: 13px; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .prefill-box label { display: block; margin: .6rem 0 .2rem; font-weight: 600; font-size: 13px; }
 .prefill-box input, .prefill-box textarea { width: 100%; }
-#prefill-error { color: var(--red); font-size: 13px; white-space: pre-wrap; } #prefill-error:empty { display: none; }
+#prefill-error, #edit-post-error { color: var(--red); font-size: 13px; white-space: pre-wrap; } #prefill-error:empty, #edit-post-error:empty { display: none; }
 @media (max-width: 40rem) {
   .review-hero { grid-template-columns: 2.25rem minmax(0, 1fr); gap: .75rem; padding: 1rem; }
   .review-hero-icon { width: 2.25rem; height: 2.25rem; border-radius: 9px; font-size: 1rem; }
@@ -232,8 +232,8 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{define "proposal"}}{{if .Embed}}{{template "proposal-head-embedded" "Review workflow proposal"}}{{else}}{{template "proposal-head" "Review workflow proposal"}}{{end}}<main class="container page mid" data-proposal-id="{{.ID}}" data-proposal-revision="{{.Revision}}">
 <div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div>
 <section class="review-hero"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="review-hero-main">
-<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}{{if .OwnerOnly}}<span class="badge">Owner only</span>{{end}}{{if not .IsGroup}}<span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span>{{end}}</div>
-<h1>{{if .IsGroup}}Change {{.GroupCount}} bots{{else}}Review {{.Target}}{{end}}</h1>
+<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}{{if .OwnerOnly}}<span class="badge">Owner only</span>{{end}}{{if not .IsGroup}}<span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span>{{end}}</div>
+<h1>{{if .IsGroup}}Change {{.GroupCount}} bots{{else if .Post}}{{if .Post.TopicID}}Reply in {{.Target}}{{else}}Start a topic in {{.Target}}{{end}}{{else}}Review {{.Target}}{{end}}</h1>
 <div class="asker-banner" data-asker-kind="{{.AskerKind}}" data-asker-verified="{{.AskerVerified}}">
   <div><strong>Asked by:</strong> {{if eq .AskerKind "bot"}}{{.AskerName}}{{else if eq .AskerKind "run"}}Run: <a href="/workflow-runs/{{.AskerRunID}}">{{.AskerName}}</a>{{else if eq .AskerKind "agent"}}{{.AskerName}}{{with .AskerHost}} · {{.}}{{end}}{{else if eq .AskerKind "claimed"}}{{if .AskerRunID}}<a href="/workflow-runs/{{.AskerRunID}}">{{.AskerClaimed}}</a>{{else}}{{.AskerClaimed}}{{end}}<span class="asker-badge">claimed — not verified</span>{{with .AskerHost}} · {{.}}{{end}} · {{at .Created "minute"}}{{else}}The asker did not say who it is{{with .AskerHost}} · from <code>{{.}}</code>{{else}} · from <code>{{.Proposer}}</code>{{end}} · {{at .Created "minute"}}{{end}}</div>
   {{if .Whys}}<p class="asker-reason">Why, for each bot:</p>
@@ -259,6 +259,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{with .HostName}}<div><dt>Host</dt><dd>{{.}}</dd></div>{{end}}{{with .Repo}}<div><dt>Repository</dt><dd><code>{{.}}</code></dd></div>{{end}}
 <div><dt>Proposed from</dt><dd>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · Agent: {{.}}{{end}}</dd></div>{{with .RunID}}<div><dt>From run</dt><dd><code>{{.}}</code></dd></div>{{end}}
 {{with .ReplacesID}}<div><dt>Replaces</dt><dd><a href="/workflow-proposals/{{.}}">an earlier proposal</a>, which was withdrawn</dd></div>{{end}}
+{{with .Posted}}<div><dt>Posted</dt><dd><a href="{{.Link}}">View the message in Channels</a></dd></div>{{end}}
 {{with .StartedRunID}}<div><dt>Approved run</dt><dd><a href="/workflow-runs/{{.}}">View workflow run</a></dd></div>{{end}}
 {{if and .IsBot .BotSlug}}<div><dt>Bot</dt><dd><a href="/bots/{{if and .BotID (eq .Operation "bot_unarchive")}}{{.BotID}}{{else}}{{.BotSlug}}{{end}}">{{.Target}} (<code>{{.BotSlug}}</code>)</a></dd></div>{{end}}
 {{if gt .Revision 1}}<div><dt>Revision</dt><dd>rev {{.Revision}}</dd></div>{{end}}
@@ -266,7 +267,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{if .ResultVersion}}<div><dt>Result</dt><dd><a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">View resulting workflow version v{{.ResultVersion}}</a>{{if .UndoState}} · Undo restored the prior workflow state.{{end}}</dd></div>{{end}}</dl>
 {{if or .Reopens .Reason .RejectReason .Events (eq .Status "stale")}}<div class="review-notes">{{range .Reopens}}<p class="meta">Reopened {{at .Reopened "minute"}} by {{.Actor}} · Previous rejection {{at .Rejected "minute"}}. Returned to review; approval is still required.</p>{{end}}
 {{range .Events}}<p class="meta">{{.Kind}} {{at .At "minute"}}{{with .Actor}} by <code>{{.}}</code>{{end}}{{if .AgentTokenID}} via <a href="/agent-tokens#token-{{.AgentTokenID}}">token {{short .AgentTokenID}}</a> (on your behalf){{end}}{{if gt .Revision 0}} · rev {{.Revision}}{{end}}{{with .Reason}}: {{.}}{{end}}</p>{{end}}
-{{with .RejectReason}}<p class="request"><strong>Rejection reason:</strong> {{.}}</p>{{end}}{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{if eq .Status "stale"}}<p class="request">The {{if .IsBot}}bot{{else}}workflow{{end}} changed after this was proposed. Read its latest state and propose again.</p>{{end}}</div>{{end}}
+{{with .RejectReason}}<p class="request"><strong>Rejection reason:</strong> {{.}}</p>{{end}}{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{if eq .Status "stale"}}<p class="request">The {{if .IsBot}}bot{{else if .Post}}channel or topic{{else}}workflow{{end}} changed after this was proposed. Read its latest state and propose again.</p>{{end}}</div>{{end}}
 </div></section>
 {{if .IsGroup}}
 <section class="review-card" id="bot-group-card" data-group-card>
@@ -292,7 +293,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{end}}
 <div class="decision-dock" id="decision">{{with .Decision}}<div class="decision-copy"><strong>{{.Title}}</strong><span>{{.Detail}}</span></div>{{end}}
 {{with .HostWarning}}<p class="banner" id="host-warning">{{.}}</p>{{end}}
-<div class="decision-controls review-actions">{{if .IsGroup}}<button class="btn primary" data-group-action="approve" id="group-approve-btn">Approve ({{.GroupCount}})</button><button class="btn" data-group-action="reject" id="group-reject-btn">Not now</button>{{else}}{{if .Pending}}<button class="btn primary" data-action="approve"{{if .HostWarning}} data-accept-no-logins{{end}}>{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}{{end}}<a class="btn" href="#discussion">Ask a question</a></div>
+<div class="decision-controls review-actions">{{if .IsGroup}}<button class="btn primary" data-group-action="approve" id="group-approve-btn">Approve ({{.GroupCount}})</button><button class="btn" data-group-action="reject" id="group-reject-btn">Not now</button>{{else}}{{if .Pending}}<button class="btn primary" data-action="approve"{{if .HostWarning}} data-accept-no-logins{{end}}>{{if eq .Operation "run"}}Approve run{{else if .Post}}Approve and post{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}{{end}}<a class="btn" href="#discussion">Ask a question</a></div>
 <p id="error" role="alert"></p></div>
 {{if and .Pending (eq .Operation "run")}}
 <section class="secret-box" id="launch-secrets-box" data-secrets-configured="{{.SecretsConfigured}}">
@@ -336,7 +337,18 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{if .Dependencies}}<p class="dep-label">Waits on · starts automatically once satisfied after approval</p><ul class="dep-list">{{range .Dependencies}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span><span class="chip">{{.State}}</span></li>{{end}}</ul>{{end}}
 {{if .Dependents}}<p class="dep-label">Depended on by</p><ul class="dep-list">{{range .Dependents}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span></li>{{end}}</ul>{{end}}
 </section>{{end}}
-{{if eq .Operation "run"}}<section class="review-card" id="task"><div class="review-card-head"><div><p class="eyebrow">Task</p><h2>Full task input</h2></div><span class="chip">{{.Target}} · v{{.BaseVersion}}</span></div>
+{{with .Post}}<section class="review-card" id="post"><div class="review-card-head"><div><p class="eyebrow">Channels</p><h2>{{if .TopicID}}Reply in “{{.Topic}}”{{else}}New topic “{{.Topic}}”{{end}}</h2></div><span class="chip">#{{.Channel}}{{with .ChannelName}} · {{.}}{{end}}</span></div>
+<p class="meta">{{if $.Posted}}Posted in your name.{{else}}Posted in your name once you approve, and shown as written by whoever asked.{{end}}{{if .TopicID}} <a href="/bots/channels/{{.Channel}}/{{.TopicID}}">Open the topic</a>{{end}}</p>
+<div class="md" data-post-text>{{markdown .Text}}</div>
+<details class="review-raw"><summary>Plain text</summary><pre class="review-text">{{.Text}}</pre></details>
+<ul class="effect-list" data-post-effects>{{range .Effects}}<li class="effect-item">{{.}}</li>{{end}}</ul>
+{{if .Refs}}<p class="meta">Points at</p><ul>{{range .Refs}}<li>{{if .Link}}<a href="{{.Link}}">{{or .Title .ID .Path}}</a>{{else}}{{or .Title .ID .Path}}{{end}} <span class="badge">{{.Kind}}</span></li>{{end}}</ul>{{end}}</section>
+{{if $.Pending}}<details class="review-card review-full" id="edit-post"><summary>Edit before approving</summary><form class="prefill-box" id="edit-post-form">
+{{if not .TopicID}}<label for="post-channel">Channel</label><input type="text" id="post-channel" maxlength="48" value="{{.Channel}}">
+<label for="post-topic">Topic</label><input type="text" id="post-topic" value="{{.Topic}}">{{end}}
+<label for="post-text">Message</label><textarea id="post-text" rows="8" required>{{.Text}}</textarea>
+<div class="review-actions"><button type="submit" class="btn">Save edits</button><span class="meta">Approving stays a separate step.</span></div><p id="edit-post-error" class="error" role="alert"></p></form></details>{{end}}
+{{else}}{{if eq .Operation "run"}}<section class="review-card" id="task"><div class="review-card-head"><div><p class="eyebrow">Task</p><h2>Full task input</h2></div><span class="chip">{{.Target}} · v{{.BaseVersion}}</span></div>
 <div class="task-input md">{{markdown .Input}}</div>
 <details class="review-raw"><summary>Plain text</summary><pre class="review-text">{{.Input}}</pre></details></section>
 <details class="review-card review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>
@@ -351,7 +363,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <details class="review-raw"><summary>Line diff</summary><div class="review-diff">{{range .Lines}}<div class="review-text {{.Kind}}">{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}</div>{{end}}</div></details></div></section>{{else}}<p class="empty-state">No editable fields changed.</p>{{end}}
 {{if not .IsBot}}<details class="review-card review-full"><summary>Complete workflow before and after</summary><div class="review-pair"><div><h2>Before</h2>{{template "workflow-state" .BeforeState}}</div><div><h2>After</h2>{{template "workflow-state" .AfterState}}</div></div></details>{{end}}
 <details class="review-card review-full"><summary>Raw JSON</summary><div class="review-pair"><div><h3>Before</h3><pre class="review-text">{{.RawBefore}}</pre></div><div><h3>After</h3><pre class="review-text">{{.RawAfter}}</pre></div></div></details>
-{{end}}
+{{end}}{{end}}
 <section class="review-card review-discussion" id="discussion"><div class="review-card-head"><div><p class="eyebrow">Discussion</p><h2>Questions &amp; discussion</h2></div></div><p class="meta">Each question starts an agent in a desk checkout (an online host with desk, else the workflow's host), one answer at a time. Replies appear automatically. Discussion never applies the proposal.</p>
 <div id="proposal-thread" data-pending="{{.HasPendingAnswers}}" aria-live="polite">{{range .Comments}}<article class="review-comment{{if eq .Author "reviewer"}} mine{{end}}"><span class="comment-avatar" aria-hidden="true">{{if eq .Author "reviewer"}}You{{else}}AI{{end}}</span><div class="comment-body">
 <p class="comment-head"><strong>{{if eq .Author "reviewer"}}You{{else}}Agent · {{.Author}}{{end}}</strong><span class="meta">{{at .Created "minute"}}</span></p><div class="md">{{markdown .Text}}</div>
@@ -364,7 +376,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 
 {{define "proposals"}}{{template "proposal-head" "Workflow proposals"}}<main class="container page mid"><div class="page-head"><div><h1>Workflow proposals</h1><p class="sub">Pending proposals appear first. Each link opens a review; no change is applied by opening it.</p></div></div>
 {{if .}}<div class="proposal-list">{{range .}}<article class="proposal-row{{if .Pending}} pending{{end}}"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="proposal-row-main">
-<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}<span>{{if .IsGroup}}{{.GroupCount}} bots{{else}}{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}{{end}}</span></div>
+<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span>{{if .IsGroup}}<span class="badge">{{.GroupCount}} bots</span>{{end}}<span>{{if .IsGroup}}{{.GroupCount}} bots{{else}}{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if eq .Operation "channel_post"}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}{{end}}</span></div>
 <h2><a href="/workflow-proposals/{{.ID}}">{{if .IsGroup}}Change {{.GroupCount}} bots{{if .BotEffects}}: {{(index .BotEffects 0).Effect}}{{end}}{{else if and (eq .Operation "bot_update") .BotEffects}}Change {{.Target}}: {{or (index .BotEffects 0).Effect (index .BotEffects 0).Label}}{{else}}{{.Headline}}{{end}}</a></h2>
 {{if .IsGroup}}<div class="group-bot-strip">{{range .GroupMembers}}<span class="group-bot-pill"><span class="bot-avatar-sm tone-{{.Tone}}" style="width:1.25rem;height:1.25rem;font-size:.7rem" aria-hidden="true">{{.Avatar}}</span>{{.BotName}}</span>{{end}}</div>{{end}}
 {{if and .Pending .AdviceVerdict (not .IsGroup)}}<p class="review-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceSpeaker}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if and .Pending .FromPrimaryBot (not .IsGroup)}}<p class="review-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{end}}

@@ -367,6 +367,7 @@ type embedProposalPageData struct {
 	CreateDetails     string
 	ComesBack         []string // of a bot_unarchive proposal
 	StaysEnded        []string
+	Post              *bot.PostSnapshot // of a channel_post proposal
 	Status            string
 	StartedRunID      string
 	Pending           bool
@@ -396,6 +397,8 @@ func embedOperationLabel(op string) string {
 		return "Bot deletion proposal"
 	case "bot_unarchive":
 		return "Bring back an archived bot"
+	case workflow.ChannelPost:
+		return "Message for Channels"
 	default:
 		return "Proposal"
 	}
@@ -540,6 +543,15 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			data.SecretsConfigured = a.cfg.SecretBox != nil
 			if len(slotsJSON) > 0 {
 				_ = json.Unmarshal(slotsJSON, &data.SecretSlots)
+			}
+			if data.Operation == workflow.ChannelPost {
+				data.Post = &bot.PostSnapshot{}
+				if err := json.Unmarshal(proposedJSON, data.Post); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				data.WorkflowName = "#" + data.Post.Channel
+				break
 			}
 			if workflow.IsBotOperation(data.Operation) {
 				if botSlug != "" && data.WorkflowName != "" {

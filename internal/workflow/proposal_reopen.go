@@ -29,10 +29,10 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	var status, operation string
 	var wid, bid *string
-	var before []byte
+	var before, proposed []byte
 	var expired bool
 	var rejected *time.Time
-	err := tx.QueryRow(ctx, `SELECT status,operation,workflow_id::text,bot_id::text,before_state,expires_at<=$3,decided_at FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &operation, &wid, &bid, &before, &expired, &rejected)
+	err := tx.QueryRow(ctx, `SELECT status,operation,workflow_id::text,bot_id::text,before_state,proposed_state,expires_at<=$3,decided_at FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &operation, &wid, &bid, &before, &proposed, &expired, &rejected)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -42,7 +42,15 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	if status != "rejected" || expired {
 		return conflict("reopening requires a rejected, unexpired proposal")
 	}
-	if IsBotOperation(operation) {
+	if operation == ChannelPost {
+		var fresh bool
+		if err := tx.QueryRow(ctx, `SELECT channel_post_fresh($1, $2::jsonb)`, account, proposed).Scan(&fresh); err != nil {
+			return err
+		}
+		if !fresh {
+			return conflict("proposal is stale; its channel or topic changed")
+		}
+	} else if IsBotOperation(operation) {
 		if e.BotProposals == nil {
 			return bad("bot proposals are not enabled on this server")
 		}

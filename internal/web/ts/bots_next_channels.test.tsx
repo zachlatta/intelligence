@@ -176,6 +176,20 @@ describe("the Channels view", () => {
     expect(engine.store.get().toast?.text).toContain("@alpha-bot was not woken");
   });
 
+  test("says who wrote what the owner approved, and of nothing else", async () => {
+    open("/bots/channels/general/t-1");
+    const t = topic("t-1");
+    show(overview({ topics: [t] }), { topic: t, earlier: 0, questions: [], messages: [
+      message(7, { sender: "owner", bot: "", body: "Mine" }),
+      message(8, { sender: "owner", bot: "", body: "Theirs", proposed: { id: "p-1", by: "Example Agent", claimed: true, approvedBy: "ann" },
+        refs: [{ kind: "owner_message", id: "m7", bot: "", path: "", verified: true, title: "In Plan", body: "Go", link: "/x", approved: true }] })] });
+    const said = document.querySelectorAll("[data-proposed]");
+    expect(said.length).toBe(1);
+    expect($("[data-message='8'] [data-proposed]").textContent).toBe("Written by Example Agent (as it calls itself), approved by ann · Proposal");
+    expect($("[data-proposed] a").getAttribute("href")).toBe("/workflow-proposals/p-1");
+    expect($("[data-ref=verified]").textContent).toContain("You approved");
+  });
+
   test("an Outliner proposal has one card in a topic, at its newest place, but where the reader used it", async () => {
     const outliner = "https://outliner.example.com:8443";
     const url = `${outliner}/proposals/0f0f0f0f-1111-4222-8333-444444444444/card`;

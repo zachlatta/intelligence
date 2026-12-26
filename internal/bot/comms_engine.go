@@ -123,6 +123,14 @@ var lineBreaks = strings.NewReplacer(
 // quotedLines marks every line of a record, including breaks from other text formats.
 func quotedLines(body string, most int) string { return quoted(lineBreaks.Replace(body), most) }
 
+// writer is who wrote the message, for a prompt: a name is the writer's own claim, so it is quoted and one line.
+func (p MessageProposal) writer() string {
+	if p.By == "" {
+		return "an agent"
+	}
+	return "an agent called " + strconv.Quote(oneLineText(clipText(neutralizeAttachments(p.By), 80)))
+}
+
 func writeTopicMessage(b *strings.Builder, m TopicMessage, self string) {
 	who := m.Sender
 	switch {
@@ -132,6 +140,8 @@ func writeTopicMessage(b *strings.Builder, m TopicMessage, self string) {
 		who = "a bot since deleted"
 	case m.Sender == SenderBot:
 		who = "bot @" + m.Bot
+	case m.Proposed != nil:
+		who += " (" + m.Proposed.writer() + " wrote this for them and they approved it)"
 	}
 	fmt.Fprintf(b, "\n[message %d, %s, %s]\n%s\n", m.ID, who, m.CreatedAt.Format(time.RFC3339), quotedLines(m.Body, topicMessageCap))
 	for _, r := range m.Refs {
@@ -147,7 +157,11 @@ func writeTopicMessage(b *strings.Builder, m TopicMessage, self string) {
 			if r.SaidAt != nil {
 				said = ", said " + r.SaidAt.Format(time.RFC3339)
 			}
-			fmt.Fprintf(b, "ref %s: VERIFIED, the owner's real words%s:\n%s\n", name, said, quotedLines(r.Body, topicRefCap))
+			words := "the owner's real words"
+			if r.Approved {
+				words = "written by an agent and approved by the owner"
+			}
+			fmt.Fprintf(b, "ref %s: VERIFIED, %s%s:\n%s\n", name, words, said, quotedLines(r.Body, topicRefCap))
 		default:
 			fmt.Fprintf(b, "ref %s: exists (%q)\n", name, oneLineText(clipText(neutralizeAttachments(r.Title), 200)))
 		}
@@ -197,7 +211,8 @@ func topicForTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn
 		return nil, true, cancelTopicTurnTx(ctx, tx, account, t, "topic:dropped", "Not woken: @"+b.Slug+": "+why+".", now)
 	}
 	p = &TopicPrompt{View: v}
-	rows, err := tx.Query(ctx, `SELECT m.id, m.topic_id::text, c.slug, tp.title, CASE WHEN m.sender_type = 'bot' THEN 'bot @' || coalesce(s.slug, '?') ELSE m.sender_type END, m.body
+	rows, err := tx.Query(ctx, `SELECT m.id, m.topic_id::text, c.slug, tp.title, CASE WHEN m.sender_type = 'bot' THEN 'bot @' || coalesce(s.slug, '?')
+			WHEN m.proposal_id IS NOT NULL THEN m.sender_type || ' (an agent wrote this for them and they approved it)' ELSE m.sender_type END, m.body
 		FROM comms_messages m JOIN comms_topics tp ON tp.id = m.topic_id JOIN comms_channels c ON c.id = tp.channel_id LEFT JOIN bots s ON s.id = m.sender_bot_id
 		WHERE m.account_id = $1 AND m.silent_mentions @> ARRAY[$2::uuid] AND m.topic_id <> $3::uuid AND tp.status <> 'resolved'
 		  AND m.id > coalesce((SELECT r.last_read_message_id FROM comms_reads r WHERE r.topic_id = m.topic_id AND r.reader_type = 'bot' AND r.reader_bot_id = $2::uuid), 0)

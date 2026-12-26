@@ -647,6 +647,7 @@ export interface CommsMessage {
   reactions: CommsReaction[];
   cards: BotStreamCard[];
   createdAt: string;
+  proposed?: CommsMessageProposal | null;
 }
 
 export interface CommsCheckedRef {
@@ -658,6 +659,14 @@ export interface CommsCheckedRef {
   title: string;
   body: string;
   link: string;
+  approved?: boolean;
+}
+
+export interface CommsMessageProposal {
+  id: string;
+  by: string;
+  claimed: boolean;
+  approvedBy: string;
 }
 
 export interface CommsOverview {

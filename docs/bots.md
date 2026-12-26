@@ -2074,9 +2074,10 @@ decision as summed up) and how many more turns bots may start in it.
   is settled by the request's own buttons only (409). A `container` bot settles what it may join, with a message of its own chat or a topic (403).
 - *What counts as the owner's word.* Nothing a bot writes does. A message can carry references
   (`owner_message:<id>`, `run:<id>`, `proposal:<id>`, `page:<slug>/pages/<file>.md`), and the server
-  checks each one as it is read (the view `comms_message_refs`): an `owner_message` is verified only
-  when the owner of this account wrote it, and is shown with the owner's real words, whatever the bot
-  said they were. A `container` bot, which cannot read other bots' chats, may cite only its own. In the prompt every line of a topic is quoted under who really wrote it, and titles
+  checks each one as it is read (the view `comms_message_refs`). A verified `owner_message` shows the
+  original text from the account owner's messages. If an agent drafted it and the owner approved
+  [the proposal](workflows.md#proposed-workflow-mutations), the reference says so.
+  A `container` bot can cite only its own chats. In the prompt every line of a topic is quoted under who really wrote it, and titles
   and page paths (letters, digits, `.`, `_`, `-` and `/` only) stand in quotation marks. Once a topic is resolved a bot
   cannot resolve it again (409); the owner can change its decision, and the topic says so. A topic
   approves nothing: runs, proposals and permissions are decided where they always were.
@@ -2129,8 +2130,8 @@ writes there, it is resolved, or its questions are withdrawn or settled. With SQ
 (each topic with its newest message, unread count, and the bots waiting or at work in it),
 `comms_channel_status`, `comms_messages`, `comms_message_refs`, `comms_reactions`, `comms_reads`. From a
 turn, `intelligence bot comms channels|topics|read|post|react|resolve|withdraw|settle|turns` (Who may change what, above, has
-the routes). The `--text` of `post`, and of `intelligence bot reply`, may start with a mention: it is read
-as `@<file>` only when a file has that whole name.
+the routes). For `comms post`, `intelligence bot propose post` and `intelligence bot reply`, `--text`
+can start with a mention. The CLI reads `@<file>` only when a file has that whole name.
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
 A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval

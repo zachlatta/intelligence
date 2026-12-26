@@ -119,6 +119,8 @@ type CheckedRef struct {
 	Body     string     `json:"body"`
 	SaidAt   *time.Time `json:"saidAt" tstype:"string | null"`
 	Link     string     `json:"link"`
+	// Approved: an agent wrote the owner_message, and the owner approved it.
+	Approved bool `json:"approved,omitempty"`
 }
 
 // Reaction is one emoji on a message and who gave it: owner, or bots' slugs.
@@ -138,6 +140,16 @@ type TopicMessage struct {
 	Refs      []CheckedRef `json:"refs"`
 	Reactions []Reaction   `json:"reactions"`
 	CreatedAt time.Time    `json:"createdAt" tstype:"string"`
+	// Proposed is set on an owner's message that an agent wrote and the owner approved.
+	Proposed *MessageProposal `json:"proposed,omitempty"`
+}
+
+// MessageProposal is where an owner's message that they approved came from: its channel_post proposal.
+type MessageProposal struct {
+	ID         string `json:"id"`
+	By         string `json:"by"`         // who asked for it, "" when it did not say
+	Claimed    bool   `json:"claimed"`    // By is only what it called itself
+	ApprovedBy string `json:"approvedBy"` // the username of who approved it
 }
 
 // TopicView is a topic with its newest messages, oldest first.
@@ -408,15 +420,23 @@ func ReadTopic(ctx context.Context, q Reader, account int64, id string, limit in
 // their references checked and their reactions.
 func topicMessages(ctx context.Context, q Reader, cond string, limit int, args ...any) ([]TopicMessage, error) {
 	rows, err := q.Query(ctx, `SELECT m.id, m.sender_type, coalesce(b.slug, ''), coalesce(m.turn_id::text, ''), m.body, `+slugsOf("m.mentions")+`, `+slugsOf("m.silent_mentions")+`,
-			m.created_at
-		FROM comms_messages m LEFT JOIN bots b ON b.id = m.sender_bot_id WHERE `+cond+` ORDER BY m.id DESC LIMIT `+strconv.Itoa(limit), args...)
+			m.created_at, coalesce(m.proposal_id::text, ''), coalesce(pa.asker_name, ''), coalesce(pa.asker_kind = 'claimed', false),
+			CASE WHEN wp.decided_by LIKE 'account:%' THEN substr(wp.decided_by, 9) ELSE '' END
+		FROM comms_messages m LEFT JOIN bots b ON b.id = m.sender_bot_id
+		LEFT JOIN workflow_proposals wp ON wp.id = m.proposal_id
+		LEFT JOIN LATERAL proposal_asker(wp.account_id, wp.proposer, wp.filed_by_agent_id, wp.proposed_by, wp.run_id, wp.created_at, wp.id) pa ON wp.id IS NOT NULL
+		WHERE `+cond+` ORDER BY m.id DESC LIMIT `+strconv.Itoa(limit), args...)
 	if err != nil {
 		return nil, err
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (TopicMessage, error) {
 		m := TopicMessage{Refs: []CheckedRef{}, Reactions: []Reaction{}}
-		err := r.Scan(&m.ID, &m.Sender, &m.Bot, &m.TurnID, &m.Body, &m.Mentions, &m.Silent, &m.CreatedAt)
+		var p MessageProposal
+		err := r.Scan(&m.ID, &m.Sender, &m.Bot, &m.TurnID, &m.Body, &m.Mentions, &m.Silent, &m.CreatedAt, &p.ID, &p.By, &p.Claimed, &p.ApprovedBy)
 		m.CreatedAt = m.CreatedAt.UTC()
+		if p.ID != "" {
+			m.Proposed = &p
+		}
 		return m, err
 	})
 	if err != nil || len(list) == 0 {
@@ -428,14 +448,14 @@ func topicMessages(ctx context.Context, q Reader, cond string, limit int, args .
 	for i := range list {
 		at[list[i].ID], ids[i] = &list[i], list[i].ID
 	}
-	rows, err = q.Query(ctx, `SELECT message_id, kind, ref_id, bot_slug, path, verified, title, body, said_at, link FROM comms_message_refs
+	rows, err = q.Query(ctx, `SELECT message_id, kind, ref_id, bot_slug, path, verified, title, body, said_at, link, approved FROM comms_message_refs
 		WHERE message_id = ANY($1::bigint[]) ORDER BY message_id, position`, ids)
 	if err != nil {
 		return nil, err
 	}
 	var id int64
 	var c CheckedRef
-	if _, err := pgx.ForEachRow(rows, []any{&id, &c.Kind, &c.ID, &c.Bot, &c.Path, &c.Verified, &c.Title, &c.Body, &c.SaidAt, &c.Link}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&id, &c.Kind, &c.ID, &c.Bot, &c.Path, &c.Verified, &c.Title, &c.Body, &c.SaidAt, &c.Link, &c.Approved}, func() error {
 		c.SaidAt = utcPtr(c.SaidAt)
 		if m := at[id]; m != nil {
 			m.Refs = append(m.Refs, c)
@@ -579,6 +599,8 @@ type commsSender struct {
 	asks *ownerPost
 	// store holds what it asks the owner to a check (gateAskTx); nil: none is needed here, or it was looked at already.
 	store *Store
+	// proposal identifies the channel_post proposal the owner approved.
+	proposal string
 }
 
 func (f commsSender) isBot() bool { return f.turn != nil }
@@ -815,7 +837,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		t.ownerBot = b.id
 	}
 	from.text = text
-	msg := commsRow{sender: SenderOwner, body: text, mentions: targetIDs(wake), silent: targetIDs(silent), refs: refs}
+	msg := commsRow{sender: SenderOwner, body: text, mentions: targetIDs(wake), silent: targetIDs(silent), refs: refs, proposal: from.proposal}
 	if from.isBot() {
 		msg.sender, msg.bot, msg.turn = SenderBot, from.bot.ID, from.turn.ID
 	}
@@ -985,6 +1007,7 @@ type commsRow struct {
 	sender, bot, turn, body string
 	mentions, silent        []string
 	refs                    []Ref
+	proposal                string // the channel_post proposal that the owner approved
 }
 
 func insertTopicMessageTx(ctx context.Context, tx pgx.Tx, account int64, topic string, m commsRow, now time.Time) (int64, error) {
@@ -996,9 +1019,9 @@ func insertTopicMessageTx(ctx context.Context, tx pgx.Tx, account int64, topic s
 		refs = []byte("[]")
 	}
 	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO comms_messages (account_id, topic_id, sender_type, sender_bot_id, turn_id, body, mentions, silent_mentions, refs, created_at)
-		VALUES ($1, $2, $3, nullif($4, '')::uuid, nullif($5, '')::uuid, $6, coalesce($7::uuid[], '{}'), coalesce($8::uuid[], '{}'), $9, $10) RETURNING id`,
-		account, topic, m.sender, m.bot, m.turn, m.body, m.mentions, m.silent, refs, now).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO comms_messages (account_id, topic_id, sender_type, sender_bot_id, turn_id, body, mentions, silent_mentions, refs, created_at, proposal_id)
+		VALUES ($1, $2, $3, nullif($4, '')::uuid, nullif($5, '')::uuid, $6, coalesce($7::uuid[], '{}'), coalesce($8::uuid[], '{}'), $9, $10, nullif($11, '')::uuid) RETURNING id`,
+		account, topic, m.sender, m.bot, m.turn, m.body, m.mentions, m.silent, refs, now, m.proposal).Scan(&id)
 	return id, err
 }
 

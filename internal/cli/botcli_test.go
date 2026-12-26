@@ -167,6 +167,13 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_unarchive", "botId": "chief", "summary": "Bring chief back", "bot": nil}},
 		{[]string{"propose", "unarchive", "chief", "--slug", "chief-2", "--summary", "Bring chief back"},
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_unarchive", "bot": map[string]any{"slug": "chief-2"}}},
+		{[]string{"propose", "post", "--channel", "#general", "--topic", "Feed", "--text", "-", "--summary", "Ask", "--ref", "run:" + testTurn, "--ref", "owner_message:m12", "--owner", "chief"}, "@chief why?",
+			"POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "channel_post", "summary": "Ask", "post": map[string]any{
+				"channel": "general", "topic": "Feed", "text": "@chief why?", "owner": "chief", "refs": []any{map[string]any{"kind": "run", "id": testTurn}, map[string]any{"kind": "owner_message", "id": "m12"}}}}},
+		{[]string{"propose", "post", "--channel", "general", "--topic", "Feed", "--text", "@chief why is it late?", "--summary", "Ask"},
+			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "channel_post", "post": map[string]any{"channel": "general", "topic": "Feed", "text": "@chief why is it late?"}}},
+		{[]string{"propose", "post", "--topic-id", testTurn, "--text", "Yes", "--summary", "Answer", "--check", testWorkflow},
+			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "channel_post", "check": testWorkflow, "post": map[string]any{"topicId": testTurn, "text": "Yes"}}},
 		{[]string{"message", "chief", "--text", "-"}, "What is on today?", "POST", "/api/bots/chief/messages", "Bearer iapt_test", map[string]any{"text": "What is on today?"}},
 		{[]string{"file", "put", "chief", "--path", "USER.md", "--content", "Works mornings."}, "", "PUT", "/api/bots/chief/files", "Bearer iapt_test", map[string]any{"path": "USER.md", "content": "Works mornings."}},
 		{[]string{"file", "rm", "chief", "--path", "USER.md"}, "", "DELETE", "/api/bots/chief/files", "Bearer iapt_test", map[string]any{"path": "USER.md"}},

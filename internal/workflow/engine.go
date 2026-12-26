@@ -105,6 +105,10 @@ type Engine struct {
 	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
 	// (bot_create, bot_update, bot_delete, bot_unarchive). Implemented by *bot.Store and wired by the web server.
 	BotProposals BotProposalHandler
+	// PostProposals validates and posts messages proposed for Channels. Nil disables those proposals.
+	PostProposals PostProposalHandler
+	// Posted, when set, is called after an approved channel_post was posted.
+	Posted func()
 	// Bundles is the object storage signed changes are handed over in for the merge queue
 	// (merge_queue_bundles.go); nil: they are not.
 	Bundles BundleStore

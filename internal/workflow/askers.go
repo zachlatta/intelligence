@@ -32,6 +32,7 @@ const (
 
 // decidedAsk is a decision that its asker does not know of yet.
 type decidedAsk struct {
+	posted          string // the topic an approved channel_post was posted in
 	proposal        bool
 	id              string
 	account         int64
@@ -178,6 +179,10 @@ func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, account int64, id s
 		a.turn = *turn
 	}
 	if proposal {
+		if err := tx.QueryRow(ctx, `SELECT CASE WHEN operation = 'channel_post' AND status = 'applied' THEN coalesce(after_state->>'topicId', '') ELSE '' END
+			FROM workflow_proposals WHERE id = $1::uuid`, id).Scan(&a.posted); err != nil {
+			return err
+		}
 		if err := e.decidedWithTx(ctx, tx, &a); err != nil {
 			return err
 		}
@@ -343,6 +348,8 @@ func (a decidedAsk) text() string {
 		b.WriteString("Do not do what they asked for. Go on with whatever does not need it, or say what you will do instead.")
 	case !a.approved:
 		b.WriteString("Do not do what it asked for. Go on with whatever does not need it, or say what you will do instead.")
+	case a.proposal && a.posted != "":
+		fmt.Fprintf(&b, "It is posted in Channels, topic %s. Go on with your work; do not propose or post it again.", a.posted)
 	case a.proposal && a.run != "":
 		fmt.Fprintf(&b, "It is done: run %s was started. Go on with your work; do not propose or start it again.", a.run)
 	case several:

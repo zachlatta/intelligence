@@ -542,3 +542,43 @@ async function errorText(res: Response): Promise<string> {
   rejectBtn?.addEventListener("click", () => void runBatch("reject"));
   syncCounts();
 })();
+
+// A message proposed for Channels (channel_post): Save edits makes a new revision of it, to be reviewed again.
+(() => {
+  const form = document.getElementById("edit-post-form") as HTMLFormElement | null;
+  if (!form) return;
+  const errEl = document.getElementById("edit-post-error");
+  const field = (id: string): string =>
+    form.querySelector<HTMLInputElement | HTMLTextAreaElement>("#" + id)?.value ?? "";
+  const approve = document.querySelector<HTMLButtonElement>('[data-action="approve"]');
+  // what is approved is the saved message, never an edit that is not saved
+  const syncApprove = (): void => {
+    const changed = [...form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea")].some((f) => f.value !== f.defaultValue);
+    if (!approve) return;
+    approve.disabled = changed;
+    approve.title = changed ? "Save your edits first" : "";
+  };
+  form.addEventListener("input", syncApprove);
+  syncApprove(); // a reload can bring back a draft
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (errEl) errEl.textContent = "";
+    if (button) button.disabled = true;
+    try {
+      const res = await fetch("/api/workflow-proposals/" + proposalID + "/edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ post: { text: field("post-text"), topic: field("post-topic"), channel: field("post-channel") } }),
+      });
+      if (!res.ok) throw new Error(await errorText(res));
+      form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea").forEach((f) => {
+        f.defaultValue = f.value;
+      });
+      location.reload();
+    } catch (e) {
+      if (errEl) errEl.textContent = e instanceof Error ? e.message : String(e);
+      if (button) button.disabled = false;
+    }
+  });
+})();

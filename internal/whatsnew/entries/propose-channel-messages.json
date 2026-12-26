@@ -1,0 +1,8 @@
+{
+  "id": "propose-channel-messages",
+  "released": "2026-12-26",
+  "title": "Agents can propose messages for Channels",
+  "summary": "An agent can now write a message for Channels and ask you to post it: a new topic, or a reply in one. Its review page (under Proposals) and the card in the agent's chat show the whole message, where it goes and which bots it wakes. You can edit it first. Nothing is posted until you approve; then it goes out once in your name, and the topic says who wrote it.",
+  "media": "propose-channel-messages.png",
+  "mediaAlt": "The review page of a proposed message on a local instance with throwaway data: a new topic in the general channel, the message, and the lines Wakes @scout to answer and Tells @chief without waking."
+}

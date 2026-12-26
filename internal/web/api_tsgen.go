@@ -113,6 +113,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "CommsWake", goType: reflect.TypeFor[bot.Wake]()},
 	{tsName: "CommsMessage", goType: reflect.TypeFor[commsMessage]()},
 	{tsName: "CommsCheckedRef", goType: reflect.TypeFor[commsRef]()},
+	{tsName: "CommsMessageProposal", goType: reflect.TypeFor[bot.MessageProposal]()},
 	{tsName: "CommsOverview", goType: reflect.TypeFor[commsOverview]()},
 	{tsName: "CommsThread", goType: reflect.TypeFor[commsThread]()},
 	{tsName: "CommsPostRequest", goType: reflect.TypeFor[commsPostRequest]()},

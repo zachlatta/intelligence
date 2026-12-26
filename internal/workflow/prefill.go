@@ -60,6 +60,8 @@ type RunProposalEdit struct {
 	Summary string  `json:"summary"`
 	Repo    *string `json:"repo"`
 	Host    string  `json:"host"`
+	// Post edits a channel_post proposal instead: with it, only Summary can be given too.
+	Post *PostEdit `json:"post,omitempty"`
 }
 
 // normalizePrefill trims and validates the fields every prefill takes.
@@ -228,6 +230,9 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 	if !uuidRe.MatchString(proposalID) {
 		return prefillRefuse(404, "no such workflow proposal")
 	}
+	if edit.Post != nil {
+		return e.editPostProposal(ctx, account, actorUsername, proposalID, edit)
+	}
 	input := strings.TrimSpace(edit.Input)
 	summary := strings.TrimSpace(edit.Summary)
 	repoVal := ""
@@ -263,7 +268,7 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 			return err
 		}
 		if op != "run" {
-			return prefillBad("only workflow run requests can be edited")
+			return prefillBad("only workflow run requests, and messages for Channels (post), can be edited")
 		}
 		if status != "pending" || expired {
 			return prefillConflict("cannot edit input: request is no longer pending")
@@ -329,31 +334,37 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 		if err := keepFirstRevisionTx(ctx, tx, proposalID); err != nil {
 			return err
 		}
-		now, actor := e.Now(), "account:"+actorUsername
 		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4, repo = $5, revision = revision + 1 WHERE id = $1`,
 			proposalID, finalInput, nextSummary, nextHost, nextRepo); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_revisions
-			(proposal_id, account_id, revision, summary, input, repo, proposed_state, actor, at)
-			SELECT id, account_id, revision, summary, input, repo, proposed_state, $2, $3
-			FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
+		if err := e.recordOwnerEditTx(ctx, tx, proposalID, actorUsername); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
-			SELECT id, account_id, 'edited', $2, revision, false, $3, $4::jsonb FROM workflow_proposals WHERE id = $1`, proposalID, actor, now, audit.Caller(ctx)); err != nil {
-			return err
-		}
-		if err := retireProposalPostsTx(ctx, tx, proposalID); err != nil {
-			return err
-		}
-		if err := e.routeProposalTx(ctx, tx, account, proposalID, ""); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET status = 'accepted', updated_at = $2
-			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, now)
-		return err
+		return e.routeProposalTx(ctx, tx, account, proposalID, "")
 	})
+}
+
+// recordOwnerEditTx records the row of proposal id, just edited by its owner, as its newest revision, and accepts
+// the suggestions they had before them.
+func (e *Engine) recordOwnerEditTx(ctx context.Context, tx pgx.Tx, proposalID, actorUsername string) error {
+	now, actor := e.Now(), "account:"+actorUsername
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_revisions
+		(proposal_id, account_id, revision, summary, input, repo, proposed_state, actor, at)
+		SELECT id, account_id, revision, summary, input, repo, proposed_state, $2, $3
+		FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)
+		SELECT id, account_id, 'edited', $2, revision, false, $3, $4::jsonb FROM workflow_proposals WHERE id = $1`, proposalID, actor, now, audit.Caller(ctx)); err != nil {
+		return err
+	}
+	if err := retireProposalPostsTx(ctx, tx, proposalID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries SET status = 'accepted', updated_at = $2
+		WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, now)
+	return err
 }
 
 // askingHuman says a run with status is waiting on the human's answer to its ask: waiting, or a

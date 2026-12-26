@@ -109,6 +109,10 @@ include --reason saying which request of the owner's this belongs to, and make t
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
   intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
+  intelligence bot propose post --channel <channel> --topic <title> --text <text>|@<file>|- --summary <text> [--ref <ref>]... [--owner <bot>] [--reason <text>] [--check <id>]
+  intelligence bot propose post --topic-id <topic id> --text <text>|@<file>|- --summary <text> [--ref <ref>]... [--check <id>]
+      A message for Channels that the owner posts in their name by approving it (only they can): @<slug> in it wakes that
+      bot, @_<slug> only tells it. A bot in Channels posts there itself: intelligence bot comms post.
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
@@ -364,7 +368,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
 	kind := str("kind")
 	check, askTitle, queueRepo, mode := str("check"), str("ask"), str("queue"), str("mode")
-	join, settle, settledBy, isNew := str("join"), str("settle"), str("ref"), fs.Bool("new", false, "")
+	join, settle, isNew := str("join"), str("settle"), fs.Bool("new", false, "")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	fs.BoolFunc("legacy-prompt", "", func(v string) error { // the server refuses it too
 		if off, err := strconv.ParseBool(v); err != nil || off {
@@ -443,6 +447,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	if cmd == "runs" && sub == workflow.AgentTokenCancel {
 		outcome.flags(fs)
 	}
+	channel, topic, topicID, carrier := str("channel"), str("topic"), str("topic-id"), str("owner")
+	var refList refsFlag
+	fs.Var(&refList, "ref", "")
 	pos, err := botFlags(fs, rest)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -699,19 +706,10 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(errors.Join(errors.New("propose needs --summary <text>|@<file>|-"), err))
 		}
 		req := map[string]any{"summary": sum}
-		var rsn string
-		if visited["reason"] {
-			rsn, err = readText("--reason", *reason)
-			if err != nil {
-				return usage(err)
-			}
-		} else if visited["why"] {
-			rsn, err = readText("--why", *why)
-			if err != nil {
-				return usage(err)
-			}
+		rsn, err := proposalReason(readText, visited, *reason, *why)
+		if err != nil {
+			return usage(err)
 		}
-		rsn = strings.TrimSpace(rsn)
 		if rsn != "" {
 			req["reason"] = rsn
 		}
@@ -776,8 +774,19 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if *slug != "" {
 				req["bot"] = map[string]any{"slug": *slug}
 			}
+		case "post":
+			body, err := postTextFlag(*text, stdin, &stdinUsed)
+			if err != nil {
+				return usage(err)
+			}
+			post, err := proposedPostArgs(body, *channel, *topic, *topicID, *carrier, refList)
+			if err != nil {
+				return usage(err)
+			}
+			req["operation"], req["post"] = workflow.ChannelPost, post
+			withCheck[any](req, *check)
 		default:
-			return usage(fmt.Errorf("propose %q: want create, update, delete or unarchive", sub))
+			return usage(fmt.Errorf("propose %q: want create, update, delete, unarchive or post", sub))
 		}
 		return c.printJSON(c.do(http.MethodPost, "/api/workflow-proposals", "", req))
 	case "message":
@@ -1102,7 +1111,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			run: *runRef, ttl: *ttl, dir: getenv("PWD"), workflows: wfs, launchRepos: launchRepos}, withKey, usage)
 	case "notify":
 		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, why: *why, passOn: *passOn,
-			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, settle: *settle, ref: *settledBy, kind: *kind, isNew: *isNew, check: *check}, readText)
+			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, settle: *settle, ref: lastOf(refList), kind: *kind, isNew: *isNew, check: *check}, readText)
 		if err != nil {
 			return usage(err)
 		}
@@ -1395,3 +1404,16 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 
 // tooLarge ends why a file past hostclient.BotFileMaxBytes is not saved.
 const tooLarge = ", and a bot file may be at most 256 KiB. Shorten it, or split it into several files"
+
+// proposalReason is the --reason of a proposal, or its --why, which means the same.
+func proposalReason(readText func(name, value string) (string, error), visited map[string]bool, reason, why string) (string, error) {
+	name, value := "--reason", reason
+	if !visited["reason"] {
+		if !visited["why"] {
+			return "", nil
+		}
+		name, value = "--why", why
+	}
+	text, err := readText(name, value)
+	return strings.TrimSpace(text), err
+}

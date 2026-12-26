@@ -337,6 +337,8 @@ const Message = memo(function Message({ m, live, topic }: { m: CommsMessage; liv
           {!mine && <span className="truncate text-[12.5px] text-muted">@{m.bot}</span>}
           <Time at={m.createdAt} className="shrink-0 text-xs text-muted" />
         </div>
+        {m.proposed && <p data-proposed className="mb-1 text-[12.5px] text-muted wrap-anywhere">
+          Written by {m.proposed.by || "an agent"}{m.proposed.claimed && " (as it calls itself)"}, approved by {m.proposed.approvedBy || "you"} · <a href={`/workflow-proposals/${encodeURIComponent(m.proposed.id)}`}>Proposal</a></p>}
         <TopicText html={m.html} names={[...m.mentions, ...m.silent, "owner"]} mine={mine} />
         {m.refs.length > 0 && <ul aria-label="What it rests on" className="mt-2 flex flex-col items-start gap-1.5">{m.refs.map((r, i) => <li key={i} className="max-w-full"><RefChip r={r} /></li>)}</ul>}
         {m.cards.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={false} send={async (text) => { await live.reply(topic, text); }} />))}
@@ -388,7 +390,7 @@ const REF_KIND: Record<string, string> = { owner_message: "You wrote", run: "Run
 
 /** RefChip is what a message says it rests on, as the server found it: your own words for a message of yours, never the bot's account of them. */
 function RefChip({ r }: { r: CommsCheckedRef }): ReactNode {
-  const kind = REF_KIND[r.kind] ?? r.kind;
+  const kind = r.approved ? "You approved" : (REF_KIND[r.kind] ?? r.kind);
   if (!r.verified) {
     return <span data-ref="unverified" className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-dashed border-line-strong px-2.5 py-1 text-[12.5px] text-red" title="It is not there, or it is not what the message says it is">
       Not verified: {kind.toLowerCase()} <span className="truncate font-mono">{r.id || `${r.bot}/${r.path}`}</span></span>;

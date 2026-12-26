@@ -53,6 +53,8 @@ func resolveProposalAnswerLocation(ctx context.Context, tx pgx.Tx, account int64
 type questionProposal struct {
 	ID, Summary, Operation, Status, Input string
 	Before, After                         *WorkflowState
+	// of a bot change or a Channels post, which are no workflow: Before and After are nil
+	RawBefore, RawAfter json.RawMessage
 }
 
 func readQuestionProposal(ctx context.Context, tx pgx.Tx, account int64, id string) (questionProposal, error) {
@@ -67,6 +69,10 @@ func readQuestionProposal(ctx context.Context, tx pgx.Tx, account int64, id stri
 	}
 	if err != nil {
 		return p, err
+	}
+	if IsBotOperation(p.Operation) || p.Operation == ChannelPost {
+		p.RawBefore, p.RawAfter = before, after
+		return p, nil
 	}
 	if err = json.Unmarshal(before, &p.Before); err != nil {
 		return p, err
@@ -115,12 +121,33 @@ func checkProposalAnswerCapacity(ctx context.Context, tx pgx.Tx, id string) erro
 	return nil
 }
 
+// defaultAnswerState is whose agent answers about a proposal that has no workflow of its own: the default workflow's.
+func defaultAnswerState(ctx context.Context, tx pgx.Tx, account int64) (*WorkflowState, error) {
+	var def []byte
+	err := tx.QueryRow(ctx, `SELECT v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+ WHERE w.account_id = $1 AND w.is_default AND w.deleted_at IS NULL`, account).Scan(&def)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, bad("there is no default workflow, whose agent would answer: set one on the Workflows page, or decide without asking")
+	}
+	if err != nil {
+		return nil, err
+	}
+	state := &WorkflowState{}
+	return state, json.Unmarshal(def, &state.Definition)
+}
+
 func (e *Engine) queueProposalAnswer(ctx context.Context, tx pgx.Tx, account int64, p questionProposal, question int64) error {
 	// Prefer the saved workflow's configuration over a proposed replacement.
 	// Prompts from either snapshot remain data; never execute their instructions.
 	state := p.Before
 	if state == nil {
 		state = p.After
+	}
+	if p.RawBefore != nil || p.RawAfter != nil {
+		var err error
+		if state, err = defaultAnswerState(ctx, tx, account); err != nil {
+			return err
+		}
 	}
 	if state == nil {
 		return bad("proposal has no workflow snapshot to discuss")
@@ -156,6 +183,10 @@ func (e *Engine) queueProposalAnswer(ctx context.Context, tx pgx.Tx, account int
 	}
 	before, _ := json.MarshalIndent(p.Before, "", "  ")
 	after, _ := json.MarshalIndent(p.After, "", "  ")
+	if p.RawBefore != nil || p.RawAfter != nil {
+		before, _ = json.MarshalIndent(p.RawBefore, "", "  ")
+		after, _ = json.MarshalIndent(p.RawAfter, "", "  ")
+	}
 	var diff strings.Builder
 	for _, line := range ProposalLineDiff(string(before), string(after)) {
 		prefix := "  "

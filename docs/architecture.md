@@ -764,7 +764,7 @@ below); it is recorded with `requested_by` `mcp:<token id>`.
 `note`) records a suggestion in `workflow_prefill_entries` with `created_by` `mcp:<token id>`
 (`internal/workflow/prefill.go`). The proposal review page shows the newest active prefill with its
 recommendation, note and author, an edit form filled with the suggested fields, Apply edits
-(`POST /api/workflow-proposals/{id}/edit`, which edits the pending run proposal and never
+(`POST /api/workflow-proposals/{id}/edit`, which edits a pending run or Channels message proposal and never
 approves it) and Dismiss (`POST /api/workflow-prefills/{id}/dismiss`); the run page shows an ask's
 prefill above the reply box, which holds the drafted reply, and when several waiting runs have
 drafted replies, Needs you on `/workflows` offers Review N prefilled replies to send them together

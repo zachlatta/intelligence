@@ -170,6 +170,53 @@ describe("mcp review app", () => {
     for (const m of h.sent.filter((m) => m.method === "tools/call")) expect(m.params?.name).toBe("query");
   });
 
+  const channelPost = (over: Record<string, unknown> = {}) => ({
+    id: PROPOSAL, operation: "channel_post", effective_status: "pending", revision: 1, summary: "Ask about the feed", asker_name: "Example Agent", reason: "",
+    proposed_doc: { channel: "general", channelName: "General", topic: "Feed is late", text: "@alpha-bot why is <b>the feed</b> late?", refs: [{ kind: "run", id: RUN, title: "Nightly" }],
+      effects: ["Wakes @alpha-bot to answer.", "Tells @beta-bot without waking."] }, ...over,
+  });
+
+  test("a message for Channels shows where it goes, all it says and what it does", async () => {
+    let status = "pending";
+    const h = start((sql) => sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(channelPost({ effective_status: status })));
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+    for (const want of ["Message for Channels", "#general", "Feed is late", "@alpha-bot why is <b>the feed</b> late?", "Posted in your name.", "Wakes @alpha-bot to answer.", "Tells @beta-bot without waking.", "run: Nightly", "Example Agent"]) {
+      expect(text()).toContain(want);
+    }
+    status = "applied";
+    click("refresh");
+    await settle();
+    expect(text()).toContain("Approved · posted");
+  });
+
+  test("in a bot's chat it is approved with its text in view, and offers no Undo after", async () => {
+    const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=t`;
+    const show = async (row: Record<string, unknown>): Promise<void> => {
+      const h = start((sql) => sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row), ORIGIN, {}, { name: "intelligence-bot-chat", version: "1" });
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+    };
+    const reset = async (): Promise<void> => {
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+    };
+    await show(channelPost());
+    expect(text()).toContain("Example Agent wants to start the topic “Feed is late” in #general, in your name.");
+    expect(document.querySelector("[data-whole-text]")?.textContent).toBe("@alpha-bot why is <b>the feed</b> late?");
+    expect(document.querySelector("iframe")).not.toBeNull();
+    await reset();
+    // a message that cannot be read here is not approved here
+    await show(channelPost({ proposed_doc: null }));
+    expect(document.querySelector("iframe")).toBeNull();
+    await reset();
+    await show(channelPost({ effective_status: "applied", decided_at: "2026-01-02T00:00:00Z" }));
+    expect(text()).toContain("Approved");
+    expect(document.querySelector('[data-action="undo"]')).toBeNull();
+  });
+
   test("a prefill on a waiting ask shows the question and the drafted reply", async () => {
     const h = start((sql) => {
       if (sql.includes("FROM workflow_prefills WHERE")) {
