@@ -634,6 +634,20 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   alone). A lease that ends wipes the directory and refuses the refresh. An agy with no lease, one on
   the gateway, or one the wrapper cannot set this up for starts as it did, and a message or bot turn
   from the server still reloads it first.
+- **A bot's Antigravity agent after a refresh** (`internal/hostclient/earlyreload.go`). That reload
+  can take most of a minute, so for a bot's warm agent the host does it ahead of the next message, one
+  agent at a time: at each rotation of the login, and after the end of a turn during which it rotated,
+  but never within 45 seconds of a turn's end: the server ends the turn and posts its answer only while
+  the agent is idle, and a turn already waiting goes first. It does so only for an agent its bot would go on
+  with (the newest of a chat's or a goal's in its folder, started in the same environment) that is
+  idle now and whose last turn ended less than 60 minutes ago. It never opens a closed agent, and never
+  touches one that runs or initializes. The 60 minutes count from the end of that turn, never from a
+  reload (after a restart of the host client, from the turn's message, which came earlier). Paseo closes
+  an agent an hour after it was last used or loaded, so one reloaded late in its hour stays in memory
+  for up to about 2 hours after its last turn. The host has no memory limit of its own to hold these
+  reloads back. A turn that comes during one waits for the rest of it only, and if the reload fails goes
+  to a new agent, as when its own reload fails. An agent whose turn kind the server did not name is
+  reloaded with its next message, as any other Antigravity agent is.
 - **Plan balancing.** The devbox reports its leased logins with `auth_source = 'broker'`, the
   Claude ones with their slots, so `plan_host_auth` counts a standby one as switchable and model
   groups rank it Needs login switch, unchanged. `switch_login` swaps the active Claude file in RAM

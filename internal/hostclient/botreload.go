@@ -23,7 +23,7 @@ func (w *Watcher) turnReload(ag *paseo.Agent) string {
 		return ReloadArchived
 	case ag.Status == "closed":
 		return ReloadClosed
-	case ag.Provider == "antigravity" && ag.Status == "idle" && w.antigravityAgentStale(ag.ID):
+	case ag.Provider == "antigravity" && ag.Status == "idle" && w.staleForTurn(ag.ID):
 		return ReloadStale
 	}
 	return ReloadNone
@@ -31,6 +31,9 @@ func (w *Watcher) turnReload(ag *paseo.Agent) string {
 
 // reloadForTurn reloads ag, which is about to be given a turn. Caller must hold lockAgent(ag.ID).
 func (w *Watcher) reloadForTurn(ctx context.Context, c *paseo.Client, ag *paseo.Agent) error {
+	if w.metFailedEarlyReload(ag.ID) {
+		return errEarlyReloadFailed
+	}
 	gen := w.antigravityLeaseGen()
 	if err := c.RefreshAgent(ctx, ag.ID); err != nil {
 		return err
@@ -51,6 +54,9 @@ func (w *Watcher) setAgentLocked(ag paseo.Agent) {
 			w.turnEnds = map[string]time.Time{}
 		}
 		w.turnEnds[ag.ID] = w.now()
+		if w.wantsEarlyReloadLocked(ag) { // the login rotated while the turn ran
+			w.queueEarlyReloadLocked(ag.ID)
+		}
 	}
 }
 

@@ -111,6 +111,16 @@ type Watcher struct {
 
 	turnEnds map[string]time.Time // when each agent's last turn was seen to end (setAgentLocked)
 
+	// early reloads of stale Antigravity bot agents (earlyreload.go): the agents waiting for one,
+	// the one under way, the bot turn starts under way for each agent, and the early reload
+	// such a start met
+	earlyQueue []string
+	earlyWake  chan struct{}
+	early      map[string]*earlyReload
+	botStarts  map[string]int
+	earlyMet   map[string]metEarlyReload
+	earlyGrace time.Duration // default EarlyReloadGrace (tests shorten it)
+
 	agentLocks map[string]*agentLockEntry // lockAgent's, one per agent in use
 
 	// pushed timelines: the daemon streams the timelines of live agents (LiveLabel) on this
@@ -126,6 +136,7 @@ func (w *Watcher) init() {
 	w.once.Do(func() {
 		w.changed = make(chan struct{}, 1)
 		w.fastChanged = make(chan struct{}, 1)
+		w.earlyWake = make(chan struct{}, 1)
 		w.streamEvents = make(chan paseo.TimelineStreamEvent, 1024)
 		w.streamDropped = make(chan struct{}, 1)
 		if w.RetryEvery == 0 {
@@ -223,6 +234,9 @@ func (w *Watcher) Run(ctx context.Context) {
 	w.mu.Lock()
 	w.running = true
 	w.mu.Unlock()
+	var early sync.WaitGroup
+	early.Go(func() { w.runEarlyReloads(ctx) })
+	defer early.Wait()
 	defer func() {
 		w.mu.Lock()
 		w.running = false
@@ -717,13 +731,15 @@ func (w *Watcher) ensureAntigravitySeeded() {
 }
 
 // NoteAntigravityRotated records that an existing leased Antigravity OAuth token file on disk was
-// replaced with fresh bytes. Idle Antigravity agents are not reloaded eagerly; each agent is
-// reloaded lazily right before its next turn delivery if it is still idle/errored and has not yet
-// been started or reloaded since this rotation.
+// replaced with fresh bytes. The warm agents bots would go on with are reloaded ahead of time, one
+// after another (earlyreload.go). Any other idle Antigravity agent is not reloaded eagerly, but lazily
+// right before its next turn delivery if it is still idle/errored and has not yet been started or
+// reloaded since this rotation.
 func (w *Watcher) NoteAntigravityRotated() {
 	w.mu.Lock()
 	w.agySeeded = true
 	w.agyLeaseGen++
+	w.queueEarlyReloadsLocked()
 	w.mu.Unlock()
 }
 

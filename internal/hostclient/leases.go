@@ -46,8 +46,9 @@ type LeaseSync struct {
 	// usage read and refresh Paseo's provider catalog.
 	Changed func(context.Context)
 	// OnAntigravityRotated runs when an existing Antigravity lease token file on disk is replaced
-	// with new bytes (a broker refresh), so hostclient can record the rotation and lazily reload
-	// an Antigravity agent right before its next turn delivery instead of waking every idle agent.
+	// with new bytes (a broker refresh), so hostclient can record the rotation, reload bots' warm
+	// agents ahead of their next turn (earlyreload.go) and any other Antigravity agent lazily, right
+	// before its next turn delivery, instead of waking every idle agent.
 	OnAntigravityRotated func(context.Context)
 	Every                time.Duration // default 1m
 	Logf                 func(format string, args ...any)

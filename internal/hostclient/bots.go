@@ -65,6 +65,7 @@ const (
 	botLabel             = "intelligence.bot"
 	botTurnLabel         = "intelligence.bot-turn"
 	botEnvHashLabel      = "intelligence.bot-env-hash"
+	botIsolatedLabel     = "intelligence.bot-isolated" // the agent of an isolated turn, which no other goes on from
 	defaultBotsDirSuffix = ".local/share/intelligence/bots"
 )
 
@@ -450,6 +451,7 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		r, err := collectBotWorkspace(dir, a.Base)
 		return CommandResult{BotFiles: &r}, err
 	case BotTurnStartArgs:
+		defer w.noteBotStart(a.ReuseAgentID)()
 		start := w.startBotTurn
 		if a.Container != nil {
 			start = w.startBotContainerTurn
@@ -588,6 +590,9 @@ func (w *Watcher) startBotTurnSteps(ctx context.Context, cmd Command, a BotTurnS
 		labels[botLaneLabel] = a.LaneID
 	}
 	maps.Copy(labels, a.Labels)
+	if a.IsolatedSession {
+		labels[botIsolatedLabel] = "true"
+	}
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	gen := w.antigravityLeaseGen()
