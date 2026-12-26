@@ -50,7 +50,7 @@ const scheduleRefusal = "Nothing changed: a V2 run cannot delete, pause or chang
 // giving it up, deciding on a run (by id or prefix) and launching a workflow's run.
 var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` +
 	`(reply|advise|delegate|cards|quiet|notify|files|routines|goals|owner-profile|done|fail|agent-session|peer-page|comms/(?:channels|topics|read|post|react|resolve|withdraw|settle|turns)|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input|escalate|cancel)|` +
-	`proposals/[0-9a-f-]{1,36}/(?:approve|reject|edit|withdraw)|` +
+	`proposals/[0-9a-f-]{1,36}/(?:approve|reject|pass|edit|withdraw)|` +
 	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
 
 // maxMoveBody bounds a request to a run route through the socket.

@@ -656,7 +656,8 @@ type workflowRow struct {
 
 func readWorkflows(ctx context.Context, p *pgxpool.Pool, id string) ([]workflowRow, error) {
 	rows, err := p.Query(ctx, `SELECT w.id::text, w.name, w.description, w.version, w.is_default, v.definition,
-		(SELECT count(*) FROM workflow_proposal_status p WHERE p.workflow_id=w.id AND p.effective_status='pending'),
+		(SELECT count(*) FROM workflow_proposal_status p WHERE p.workflow_id=w.id AND p.effective_status='pending'
+			AND NOT EXISTS (SELECT 1 FROM workflow_proposal_bot_waits d WHERE d.proposal_id=p.id)),
 		coalesce(w.variant_of::text, ''), coalesce(src.name, ''),
 		(SELECT count(*) FROM workflows c WHERE c.variant_of = w.id AND c.deleted_at IS NULL) FROM workflows w
 		JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version

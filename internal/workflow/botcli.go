@@ -182,8 +182,10 @@ approval link, and once they approve it every later turn of this bot manages run
       --after lines it up: it starts by itself once each run named has succeeded (on_any_finish: has ended, however),
       and takes no room on a host until then. So launch a whole chain in one turn and end it: never wait, or set a
       wake-up, to start the next. When a run it needs fails, you are told once that it is blocked, and what you can do.
-  intelligence bot proposals approve --turn <id> --proposal <id or prefix>
-  intelligence bot proposals reject|withdraw --turn <id> --proposal <id or prefix> --why <text>|@<file>|-
+  intelligence bot proposals approve --turn <id> --proposal <id or prefix> [--revision <n>]
+  intelligence bot proposals pass --turn <id> --proposal <id or prefix> --revision <n> --why <text>|@<file>|-
+  intelligence bot proposals reject --turn <id> --proposal <id or prefix> [--revision <n>] --why <text>|@<file>|-
+  intelligence bot proposals withdraw --turn <id> --proposal <id or prefix> --why <text>|@<file>|-
   intelligence bot proposals edit --turn <id> --proposal <id or prefix> [--summary <text>|@<file>|-]
       [--input <text>|@<file>|-] [--repo <repo> | --clear-repo] [--proposed-state <file>|@<file>|-]`
 
@@ -246,8 +248,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, profile, done, fail, session, runs, comms and page")
+	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "proposals", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, profile, done, fail, session, runs, proposals, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -1023,14 +1025,21 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if !botRunRefRe.MatchString(ref) {
 			return usage(errors.New("--proposal is the proposal's id or a prefix of it"))
 		}
+		if (visited["revision"] || sub == "pass") && *revision <= 0 {
+			return usage(errors.New("--revision must be positive"))
+		}
+		req := map[string]any{}
+		if *revision > 0 && sub != "withdraw" {
+			req["revision"] = *revision
+		}
 		switch sub {
 		case "approve":
 			p, err := turnPath("/proposals/" + ref + "/approve")
 			if err != nil {
 				return usage(err)
 			}
-			return c.print(c.do(http.MethodPost, p, "", struct{}{}))
-		case "reject", "withdraw":
+			return c.print(c.do(http.MethodPost, p, "", req))
+		case "reject", "withdraw", "pass":
 			w, err := readText("--why", *why)
 			if err != nil || strings.TrimSpace(w) == "" {
 				return usage(errors.Join(fmt.Errorf("proposals %s needs --why <text>|@<file>|-", sub), err))
@@ -1039,7 +1048,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if err != nil {
 				return usage(err)
 			}
-			return c.print(c.do(http.MethodPost, p, "", map[string]string{"reason": w}))
+			req["reason"] = w
+			return c.print(c.do(http.MethodPost, p, "", req))
 		case "edit":
 			req := map[string]any{}
 			if visited["summary"] {

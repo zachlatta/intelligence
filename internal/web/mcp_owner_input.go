@@ -13,6 +13,7 @@ LEFT JOIN (SELECT proposal_id, count(*) AS dependencies,
                   count(*) FILTER (WHERE state = 'blocked') AS blocked
            FROM workflow_proposal_dependency_status GROUP BY proposal_id) d ON d.proposal_id = p.id
 WHERE p.effective_status = 'pending'
+  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_bot_waits d WHERE d.proposal_id=p.id)
 ORDER BY p.created_at DESC, p.id DESC LIMIT 50`
 
 // ownerInputRunsSQL lists the runs waiting on the owner: an ask (waiting) or a sign-off (waiting on a
@@ -52,7 +53,7 @@ func ownerInputGuide(origin string) string {
 	return "## What needs owner input\n\n" +
 		"To answer \"what needs my input\", run the four queries with `query` and link each row. A proposal\n" +
 		"needs review while `workflow_proposal_status.effective_status = 'pending'` (not expired or\n" +
-		"stale; `status` alone still says pending after expiry). A run needs a reply or sign-off while\n" +
+		"stale) and it has no row in `workflow_proposal_bot_waits`. A run needs a reply or sign-off while\n" +
 		"`workflow_runs.status = 'waiting'` (an ask) or `status = 'parked_signoff'` (a V2 run parked for its sign-off);\n" +
 		"`note` is its question, and `needs` says `signoff` (it waits on a sign-off step) or `reply`.\n\n" +
 		"Pending proposals, newest first, with dependency state from\n" +

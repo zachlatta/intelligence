@@ -625,6 +625,11 @@ func (a *app) agentTokenProposalAction(t workflow.AgentToken) http.HandlerFunc {
 		action := strings.ToLower(strings.TrimSpace(r.PathValue("action")))
 		switch action {
 		case "approve", "reject", "edit", "withdraw":
+		case "pass":
+			if t.BotID == "" {
+				workflowMessage(w, http.StatusNotFound, "only a bot turn can pass a proposal")
+				return
+			}
 		default:
 			workflowMessage(w, http.StatusNotFound, "unknown proposal action: want approve, reject, edit or withdraw")
 			return
@@ -665,14 +670,25 @@ func (a *app) agentTokenProposalAction(t workflow.AgentToken) http.HandlerFunc {
 				actx = workflow.WithExpectedProposalRevision(actx, req.Revision)
 			}
 			out, err = a.wf.ApproveProposalWithAgentToken(actx, t, id, agentID)
-		case "reject":
+		case "reject", "pass":
 			var req struct {
-				Reason string `json:"reason"`
+				Reason   string `json:"reason"`
+				Revision int    `json:"revision,omitempty"`
 			}
 			if !decodeWorkflowJSON(w, r, &req) {
 				return
 			}
-			out, err = a.wf.RejectProposalWithAgentToken(r.Context(), t, id, req.Reason, agentID)
+			if action == "pass" {
+				if agentTokenAnswer(w, a.wf.PassProposal(r.Context(), t, id, req.Revision, req.Reason, agentID), "no such proposal in this account") {
+					writeJSON(w, map[string]any{"proposalId": id, "revision": req.Revision, "message": "Passed to the owner."})
+				}
+				return
+			}
+			if req.Revision < 0 {
+				workflowMessage(w, http.StatusBadRequest, "revision must be positive")
+				return
+			}
+			out, err = a.wf.RejectProposalWithAgentToken(workflow.WithExpectedProposalRevision(r.Context(), req.Revision), t, id, req.Reason, agentID)
 		case "withdraw":
 			var req struct {
 				Reason string `json:"reason"`

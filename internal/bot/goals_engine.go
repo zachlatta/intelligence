@@ -514,6 +514,13 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			}
 			return true, addPending(pushes, p), false, publish(ctx, tx, account, g.BotID)
 		}
+		held, err := proposalNoticeHeldTx(ctx, tx, account, "", g.Title+"\n"+blocked)
+		if err != nil {
+			return false, nil, false, err
+		}
+		if held {
+			return true, pushes, false, publish(ctx, tx, account, g.BotID)
+		}
 		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
 			return false, nil, false, err
 		}

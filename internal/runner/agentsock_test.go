@@ -17,6 +17,13 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
+func TestProposalRoutePassSocket(t *testing.T) {
+	const prefix = "/v2/bot-turns/22222222-2222-4222-8222-222222222222/proposals/abc/"
+	if !botTurnSockRoute.MatchString(prefix+"pass") || botTurnSockRoute.MatchString(prefix+"pass/again") {
+		t.Fatal("expected only the exact pass route")
+	}
+}
+
 // The agent socket adds the host key (and, for git-credential, the run credential) host-side, so
 // it must forward only git-credential and this run's own workflow routes, as POSTs, and refuse
 // everything else before it reaches the server.

@@ -104,6 +104,8 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 		WHERE p.account_id = $1
 		  AND p.status = 'pending'
 		  AND e.effective_status = 'pending'
+		  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d
+		                  WHERE d.proposal_id=p.id AND d.revision=p.revision AND d.bot_id IS NOT NULL)
 		  AND (p.advisor_woken_revision < p.revision
 		       OR (NOT $6 AND p.advisor_wake_attempts < $4 AND (p.advisor_woken_at IS NULL OR p.advisor_woken_at <= $5)))
 		  AND k.bot_id IS DISTINCT FROM $2::uuid

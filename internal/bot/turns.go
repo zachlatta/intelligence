@@ -533,6 +533,13 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
 			return err
 		}
+		held, err := proposalNoticeHeldTx(ctx, tx, account, n.Request, title+"\n"+body)
+		if err != nil {
+			return err
+		}
+		if held {
+			return conflict("this proposal is waiting for a bot decision")
+		}
 		isEmergency := urgency == UrgencyEmergency
 		if isEmergency && !b.AllowEmergencyNotices {
 			return forbidden("this bot does not have permission to send emergency notices; use --urgency urgent instead")

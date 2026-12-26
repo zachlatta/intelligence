@@ -132,6 +132,15 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 
 // postItTx puts waiting post p in b's main chat.
 func postItTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, now time.Time) (ownerPost, error) {
+	// Automatic goal questions can arrive before a bot hands off the
+	// decision. Keep the link for answer routing and recheck on promotion.
+	if p.Reason == ReasonDecision {
+		held, err := proposalNoticeHeldTx(ctx, tx, b.Account, p.Request.ID, p.Title+"\n"+p.Body)
+		if err != nil || held {
+			p.Status = PostWaiting
+			return p, err
+		}
+	}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at, asked_message_id)
 		VALUES ($1, $2, $3, 'bot', 'bot', $4, $5, $6, nullif($7, 0)) RETURNING id`,
 		b.Account, b.ID, b.DefaultThreadID, postAuthor, cmp.Or(text, postText(p.Title, p.Body)), now, p.Asked).Scan(&p.Message); err != nil {
@@ -508,7 +517,8 @@ func (e *Engine) tendPosts(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT p.bot_id::text, p.account_id FROM bot_owner_posts p JOIN bots b ON b.id = p.bot_id AND b.deleted_at IS NULL
 			LEFT JOIN bot_goals g ON g.id = p.goal_id
 		WHERE p.status = 'posted' AND p.reason = 'decision' AND g.status <> 'needs_input'
-		   OR p.status = 'waiting' AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.bot_id = p.bot_id AND o.reason = 'decision' AND o.status = 'posted')
+		   OR p.status = 'waiting' AND NOT EXISTS (SELECT 1 FROM workflow_proposal_bot_waits w WHERE w.proposal_id=p.request_id)
+              AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.bot_id = p.bot_id AND o.reason = 'decision' AND o.status = 'posted')
 		   OR p.request_id IS NOT NULL AND p.status IN ('waiting', 'posted') AND owner_request_outcome(p.request_kind, p.request_id, p.request_ask_id) <> ''
 		   OR `+settledGoals+`
 		LIMIT $1`, engineBatch)
@@ -552,6 +562,7 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 		return nil, err
 	}
 	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts w WHERE bot_id = $1 AND status = 'waiting'
+        AND NOT EXISTS (SELECT 1 FROM workflow_proposal_bot_waits d WHERE d.proposal_id=w.request_id)
 		AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.bot_id = $1 AND o.reason = 'decision' AND o.status = 'posted')
 		ORDER BY created_at, id LIMIT 1 FOR UPDATE`, b.ID))
 	if errors.Is(err, ErrNotFound) {
@@ -560,7 +571,7 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if err != nil {
 		return nil, err
 	}
-	if p, err = postItTx(ctx, tx, b, p, "", now); err != nil {
+	if p, err = postItTx(ctx, tx, b, p, "", now); err != nil || p.Status != PostPosted {
 		return nil, err
 	}
 	n, err := noticeMessageTx(ctx, tx, b, b.DefaultThreadID, p.Message, "bot_alert", p.Title, p.Body, p.Urgency, now)

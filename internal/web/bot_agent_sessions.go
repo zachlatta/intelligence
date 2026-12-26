@@ -201,14 +201,14 @@ func (a *app) botSessionRunAction(acct accounts.Account, host string) http.Handl
 }
 
 // botSessionProposalAction: POST /api/bot-turns/{id}/proposals/{proposal}/{action}: approve,
-// reject, edit or withdraw proposal {proposal} (an id or a prefix of one) with the bot's session,
+// reject, pass, edit or withdraw proposal {proposal} (an id or a prefix of one) with the bot's session,
 // as /api/agent-token/proposals/{id}/{action} does with a token.
 func (a *app) botSessionProposalAction(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch strings.ToLower(r.PathValue("action")) {
-		case "approve", "reject", "edit", "withdraw":
+		case "approve", "reject", "pass", "edit", "withdraw":
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown proposal action: want approve, reject, edit or withdraw")
+			workflowMessage(w, http.StatusNotFound, "unknown proposal action: want approve, reject, pass, edit or withdraw")
 			return
 		}
 		a.actAsBot(acct, host, "proposal", a.agentTokenProposalAction)(w, r)

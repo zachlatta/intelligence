@@ -53,6 +53,8 @@ type ProposalRequest struct {
 	RunID         string          `json:"runId,omitempty"`
 	// Reason is a short plain note from the filer saying which request of the owner's this belongs to.
 	Reason string `json:"reason,omitempty"`
+	// OwnerNeed flags a run that should go directly to the owner.
+	OwnerNeed string `json:"ownerNeed,omitempty"`
 	// Host is the host a run proposal's run starts on, one of the account's ("": the workflow's).
 	Host string `json:"host,omitempty"`
 	// Repo is an optional explicit repository directory on the target host for a run proposal.
@@ -541,6 +543,11 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 				return err
 			}
 			if err := insertProposalDependenciesTx(ctx, tx, account, id, deps, e.Now()); err != nil {
+				return err
+			}
+		}
+		if r.Operation == "run" {
+			if err := e.routeProposalTx(ctx, tx, account, id, r.OwnerNeed); err != nil {
 				return err
 			}
 		}

@@ -217,6 +217,9 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 			_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'expired', decided_at = $2 WHERE id = $1`, proposalID, e.Now())
 			return err
 		}
+		if err := e.checkDecisionTurnTx(ctx, tx, cur, proposalID, expectedProposalRevisionOf(ctx)); err != nil {
+			return err
+		}
 		if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
 			return conflict("proposal changed (now revision %d, expected revision %d); review it again", rev, wantRev)
 		}
@@ -313,6 +316,9 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 		propRepo := proposalScopeRepo(op, repo, before, proposed)
 		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
+		}
+		if err := e.checkDecisionTurnTx(ctx, tx, cur, proposalID, 0); err != nil {
+			return err
 		}
 		if status != "pending" || expired {
 			return conflict("withdrawing requires a pending, unexpired proposal")
@@ -416,6 +422,9 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 		propRepo := proposalScopeRepo(op, curRepo, beforeRaw, proposedRaw)
 		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
+		}
+		if err := e.checkDecisionTurnTx(ctx, tx, cur, proposalID, 0); err != nil {
+			return err
 		}
 		if status != "pending" || expired {
 			return conflict("cannot edit: proposal is no longer pending")
@@ -593,6 +602,11 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 			cur.ID, cur.Account, wid, proposalID, AgentTokenProposalEdit, agentID, now, botTurnOf(ctx)); err != nil {
 			return err
 		}
+		if op == "run" {
+			if err := e.routeProposalTx(ctx, tx, cur.Account, proposalID, ""); err != nil {
+				return err
+			}
+		}
 		out = AgentTokenProposalResult{ProposalID: proposalID, Status: "pending", Revision: nextRev, WorkflowID: wfID}
 		return nil
 	})
@@ -621,8 +635,10 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 	if !uuidRe.MatchString(proposalID) {
 		return refuse(ErrNotFound)
 	}
-	if !t.HasAction(AgentTokenProposalApprove) {
-		return refuse(forbidden("this agent approval token does not allow %s (it allows %s)", AgentTokenProposalApprove, strings.Join(t.Actions, ", ")))
+	// Fail before any tree verification. The shared authorization check
+	// repeats this against the locked session before acting.
+	if err := checkProposalGrant(t, e.Now()); err != nil {
+		return refuse(err)
 	}
 
 	// Verify git tree before acquiring locks for run proposals without dependencies (same as DecideWithSecrets).
@@ -654,12 +670,6 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if err != nil {
 			return err
 		}
-		if !agentTokenLive(cur, e.Now()) {
-			return ErrAgentTokenInvalid
-		}
-		if !cur.HasAction(AgentTokenProposalApprove) {
-			return forbidden("this agent approval token does not allow %s (it allows %s)", AgentTokenProposalApprove, strings.Join(cur.Actions, ", "))
-		}
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
 		}
@@ -683,10 +693,6 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if wid != nil {
 			wfID = *wid
 		}
-		propRepo := proposalScopeRepo(op, repo, before, proposed)
-		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
-			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
-		}
 		who, err := approverTx(ctx, tx, cur, agentID)
 		if err != nil {
 			return err
@@ -695,20 +701,9 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if err != nil {
 			return err
 		}
-		if err := who.checkNotOwnTx(ctx, tx, by); err != nil {
+		approval := proposalApproval{operation: op, workflow: wfID, repo: proposalScopeRepo(op, repo, before, proposed), secrets: hasSecretSlots, by: by}
+		if err := approval.checkTx(ctx, tx, cur, who, e.Now()); err != nil {
 			return err
-		}
-		if hasSecretSlots {
-			// Zach may fill declared secret slots as he approves; secrets stay with him.
-			return forbidden("this proposal declares secret slots: Zach approves it in Intelligence, where he can fill them")
-		}
-		if isPrivilegedProposal(op) && !cur.HasAction(AgentTokenProposalApprovePrivileged) {
-			return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", op, AgentTokenProposalApprovePrivileged)
-		}
-		if IsBotOperation(op) && cur.BotID != "" {
-			// A bot's session never edits or deletes bots directly (bot_edit, bot_delete and
-			// bot_unarchive are refused for it), so it never approves a bot lifecycle change either.
-			return forbidden("a bot's agent session cannot approve a %s proposal: Zach, or an agent token granted %s, approves bot changes", op, AgentTokenProposalApprovePrivileged)
 		}
 		if status != "pending" {
 			return conflict("proposal is %s", status)
@@ -718,13 +713,12 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'expired', decided_at = $2 WHERE id = $1`, proposalID, e.Now())
 			return err
 		}
+		if err := e.checkDecisionTurnTx(ctx, tx, cur, proposalID, expectedProposalRevisionOf(ctx)); err != nil {
+			return err
+		}
 		if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
 			return conflict("proposal changed (now revision %d, expected revision %d); review it again", rev, wantRev)
 		}
-		if err := who.checkKnown(by); err != nil {
-			return err
-		}
-
 		if IsBotOperation(op) {
 			return e.approveBotProposalWithAgentTokenTx(ctx, tx, cur, agentID, proposalID, op, bid, before, proposed, rev, &out, &refusal)
 		}

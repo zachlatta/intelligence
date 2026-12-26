@@ -35,6 +35,25 @@ const maxRequestLinks = 50
 // requestLinkRe is a link to a request's page, or to it on the page that lists its kind.
 var requestLinkRe = regexp.MustCompile(`(?i)/(?:workflow-proposals/|workflow-runs/|agent-tokens(?:/|/?#token-))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
 
+// Check before either a chat post or a phone notice is written. A direct
+// notice can bypass postRequestTx, and an explicit id can accompany other links.
+func proposalNoticeHeldTx(ctx context.Context, tx pgx.Tx, account int64, named, text string) (bool, error) {
+	var ids []string
+	if id := strings.ToLower(strings.TrimSpace(named)); uuidRe.MatchString(id) {
+		ids = append(ids, id)
+	}
+	for _, m := range requestLinkRe.FindAllStringSubmatch(text, -1) {
+		ids = append(ids, m[1])
+	}
+	if len(ids) == 0 {
+		return false, nil
+	}
+	var held bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_proposal_bot_waits
+ WHERE account_id=$1 AND proposal_id=ANY($2::uuid[]))`, account, ids).Scan(&held)
+	return held, err
+}
+
 // requestsSQL is account $1's requests with ids $2, and what became of each, empty while it waits for the owner.
 const requestsSQL = `SELECT x.kind, x.id::text, x.ask, owner_request_outcome(x.kind, x.id, x.ask) FROM (
 		SELECT 'proposal' AS kind, p.id, 0::bigint AS ask FROM workflow_proposals p WHERE p.account_id = $1 AND p.id = ANY($2::uuid[])

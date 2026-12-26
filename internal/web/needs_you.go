@@ -187,6 +187,8 @@ var needsYouQuery = `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce
 		CASE WHEN (SELECT count(*) FROM unnest(group_ids) g WHERE position('/workflow-proposals/' || g IN lower(post_title || ' ' || post_body)) > 0) > 1 THEN ''
 			ELSE coalesce(post_request_id::text, '') END,
 		asker_kind, asker_verified, coalesce(asker_run_id::text, ''), asker_host, asker_claimed, reason, operation, group_key, group_count,
+		coalesce((SELECT d.pass_reason FROM workflow_proposal_routes d WHERE needs_you.kind='proposal'
+          AND d.proposal_id=needs_you.id AND d.revision=needs_you.revision),''),
 		count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT ` + strconv.Itoa(needsYouMost)
 
 func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
@@ -196,16 +198,21 @@ func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	}
 	out := needsYou{Items: []needsYouRow{}}
 	var r needsYouRow
-	var title, detail, postTitle, postBody string
+	var title, detail, postTitle, postBody, passReason string
 	var groupKeys []string
 	groupIdx := map[string][]int{}
 	_, err = pgx.ForEachRow(rows, []any{&r.Kind, &r.ID, &r.BotID, &r.ThreadID, &r.Asker, &title, &detail, &r.Action, &r.Revision, &r.AskedAt, &r.Older,
 		&r.AdviceBotName, &r.AdviceVerdict, &r.AdviceReason, &r.AdviceAboutSelf, &r.FromPrimaryBot, &r.Waiting, &r.Link,
 		&r.PostID, &r.PostBotName, &postTitle, &postBody, &r.PostRequestID,
 		&r.AskerKind, &r.AskerVerified, &r.AskerRunID, &r.AskerHost, &r.AskerClaimed, &r.Reason, &r.Operation, &r.GroupKey, &r.GroupCount,
-		&out.Total, &out.Recent}, func() error {
+		&passReason, &out.Total, &out.Recent}, func() error {
 		r.AskedAt = r.AskedAt.UTC()
 		r.Text = needsYouText(r.Kind, title, detail)
+		if passReason != "" {
+			note := "Passed to you: " + strings.Join(strings.Fields(passReason), " ")
+			r.Text += " · " + note
+			r.Reason = strings.TrimSpace(r.Reason + " " + note)
+		}
 		r.PostText = needsYouPost(postTitle, postBody)
 		if r.Action == "decide" && !(needsYouShows(title) && needsYouShows(detail)) {
 			r.Action = "preview"

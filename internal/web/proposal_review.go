@@ -238,6 +238,9 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 }
 
 type proposalView struct {
+	WaitingBot                                                                                                                         string
+	WaitUntil                                                                                                                          *time.Time
+	PassReason                                                                                                                         string
 	HostWarning                                                                                                                        string // a pending run's host is a burst devbox: what to know before approving it
 	ID, WorkflowID, BotID, BotSlug, BotName, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, RejectReason, ReplacesID string
 	Created, Expiry                                                                                                                    time.Time
@@ -542,7 +545,11 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  p.withdraw_reason,coalesce(p.reject_reason,''),coalesce(p.replaces_id::text,''),p.created_at,p.expires_at,p.decided_at,p.undone_at,p.before_state,p.proposed_state,p.after_state,p.undo_state,
  (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
  p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
- p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),`+proposalAdviceSQL+proposalOrderSQL, id, wid)
+ coalesce(reviewer.name,''), review.due_at, coalesce(route.pass_reason,''),
+ p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),`+proposalAdviceSQL+`
+ LEFT JOIN workflow_proposal_bot_waits review ON review.proposal_id=p.id
+ LEFT JOIN bots reviewer ON reviewer.id=review.bot_id
+ LEFT JOIN workflow_proposal_routes route ON route.proposal_id=p.id AND route.revision=p.revision`+proposalOrderSQL, id, wid)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +557,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 		var p proposalView
 		var before, after, applied, undo, slotsJSON, effectsJSON []byte
 		var onDevbox bool
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot, &p.Why, &p.AskerKind, &p.AskerName, &p.AskerVerified, &p.AskerRunID, &p.AskerHost, &p.AskerClaimed, &effectsJSON, &p.GroupKey, &p.GroupCount)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &p.WaitingBot, &p.WaitUntil, &p.PassReason, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot, &p.Why, &p.AskerKind, &p.AskerName, &p.AskerVerified, &p.AskerRunID, &p.AskerHost, &p.AskerClaimed, &effectsJSON, &p.GroupKey, &p.GroupCount)
 		if err != nil {
 			return p, err
 		}

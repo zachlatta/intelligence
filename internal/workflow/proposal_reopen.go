@@ -76,6 +76,10 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	if _, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_reopens(proposal_id,actor,question_id,rejected_at,reopened_at) VALUES($1,$2,$3,$4,$5)`, id, actor, question, rejected, now); err != nil {
 		return err
 	}
+	// Reopening is an owner review of the same revision.
+	if _, err = tx.Exec(ctx, `UPDATE workflow_proposal_routes SET released_at=coalesce(released_at,$2) WHERE proposal_id=$1`, id, now); err != nil {
+		return err
+	}
 	// Pending again: the rejection's decider no longer describes the proposal (its history keeps it).
 	if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='pending',decided_at=NULL,decided_by='',decided_agent_token_id=NULL,decided_agent_id='',advisor_woken_revision=0,advisor_woken_at=NULL,advisor_wake_attempts=0 WHERE id=$1`, id); err != nil {
 		return err

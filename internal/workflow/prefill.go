@@ -344,6 +344,9 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUserna
 			SELECT id, account_id, 'edited', $2, revision, false, $3, $4::jsonb FROM workflow_proposals WHERE id = $1`, proposalID, actor, now, audit.Caller(ctx)); err != nil {
 			return err
 		}
+		if err := e.routeProposalTx(ctx, tx, account, proposalID, ""); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET status = 'accepted', updated_at = $2
 			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, now)
 		return err

@@ -87,6 +87,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		body       map[string]any
 	}{
 		{[]string{"ls"}, "", "POST", "/api/sql", "Bearer test-host-key", nil},
+		{[]string{"proposals", "approve", "--turn", testTurn, "--proposal", "abcdef12", "--revision", "3"}, "", "POST", "/api/bot-turns/" + testTurn + "/proposals/abcdef12/approve", "Bearer test-host-key", map[string]any{"revision": 3.0}},
+		{[]string{"proposals", "reject", "--turn", testTurn, "--proposal", "abcdef12", "--revision", "3", "--why", "Try again"}, "", "POST", "/api/bot-turns/" + testTurn + "/proposals/abcdef12/reject", "Bearer test-host-key", map[string]any{"revision": 3.0, "reason": "Try again"}},
 		{[]string{"create", "--slug", "chief", "--name", "Chief", "--provider", "claude", "--model", "claude-opus-5-5", "--bg-provider", "claude", "--bg-model", "claude-haiku-5-5", "--template", "chief-of-staff"},
 			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "chief", "bgModel": "claude-haiku-5-5", "template": "chief-of-staff"}},
 		{[]string{"create", "--slug", "scout", "--name", "Scout", "--model-group", "frontier_models_model", "--bg-model-group", "Claude Opus 5.5"},
@@ -444,6 +446,9 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 	}
 	for _, args := range [][]string{{"profile", "get"}, {"reply", "--text", "hi"}, {"delegate", "--to", "ops", "--text", "check disk"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
 		{"routine", "ls"}, {"routine", "pause", testTurn}, {"session", "status"},
+		{"proposals", "approve", "--proposal", testWorkflow, "--revision", "3"},
+		{"proposals", "reject", "--proposal", testWorkflow, "--revision", "3", "--why", "Already handled"},
+		{"proposals", "pass", "--proposal", testWorkflow, "--revision", "3", "--why", "Needs review"},
 		{"runs", "approve", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
@@ -452,6 +457,9 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 	want := []string{"POST /v2/bot-turns/" + testTurn + "/owner-profile", "POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/delegate", "POST /v2/bot-turns/" + testTurn + "/quiet",
 		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/routines",
 		"POST /v2/bot-turns/" + testTurn + "/routines", "POST /v2/bot-turns/" + testTurn + "/agent-session",
+		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/approve",
+		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/reject",
+		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/pass",
 		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/comms/read", "POST /v2/bot-turns/" + testTurn + "/peer-page",
 		"POST /v2/bot-turns/" + testTurn + "/done"}
 	mu.Lock()

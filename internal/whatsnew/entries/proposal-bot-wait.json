@@ -1,0 +1,8 @@
+{
+  "id": "proposal-bot-wait",
+  "released": "2026-12-26",
+  "title": "A bot can review a run before you do",
+  "summary": "When a bot has permission to approve a proposed run, Needs you gives it up to two hours from the first filing. You can still decide on /workflow-proposals at any time. If the bot passes the decision to you, its reason appears with the request.",
+  "media": "proposal-bot-wait.png",
+  "mediaAlt": "A garden planning proposal passed to the owner with a question about where to plant tomatoes."
+}

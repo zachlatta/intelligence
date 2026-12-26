@@ -156,8 +156,12 @@ func approverTx(ctx context.Context, tx pgx.Tx, t AgentToken, agentID string) (a
 		return a, err
 	}
 	a.party = a.with(said)
+	return a.withNamesTx(ctx, tx, t.Account)
+}
+
+func (a approver) withNamesTx(ctx context.Context, tx pgx.Tx, account int64) (approver, error) {
 	rows, err := tx.Query(ctx, `SELECT n FROM bots b, unnest(ARRAY[b.id::text, lower(b.slug), lower(btrim(b.name))]) n
-		WHERE b.account_id = $1 AND b.id = ANY($2::uuid[]) AND n <> ''`, t.Account, slices.Concat(a.bots, a.maybe))
+		WHERE b.account_id = $1 AND b.id = ANY($2::uuid[]) AND n <> ''`, account, slices.Concat(a.bots, a.maybe))
 	if err != nil {
 		return a, err
 	}

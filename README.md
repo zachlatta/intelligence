@@ -65,7 +65,7 @@ One binary, with these commands:
   `reflect`, `message`, `file put|rm` and `routine create|update|run|test-gate` act with an agent approval token; `reply`,
   `advise`, `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
-  `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
+  `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|pass|edit|withdraw` take `--turn <id>` and act, with the host's key, only
   for the bot turn this host runs (`session`, `runs` and `proposals` with the bot's agent session: Bots, Agent
   sessions, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
@@ -3527,6 +3527,7 @@ asker via `TellAskers` without resuming any waiting goal. `WakePrimaryBotForAdvi
 coalesces newly opened unadvised requests into one quiet wake for the primary bot (a group of equal bot
 changes is one of them: Needs you, below), retrying up to 3 times
 with a 5-minute backoff if a wake ends without advising (and never re-waking after a deliberate withdrawal).
+A run revision assigned for a bot decision is excluded from those advice wakes.
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
 MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL timeout (5 seconds
@@ -7628,11 +7629,23 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   plans it again on each new connection, and the time that takes grows with its plan, so
   `TestNeedsYouIsQuickToPlan` (`internal/db`) limits the size: read what several kinds of row need once.
 
+  A run proposal goes first to one active bot whose live session can approve it, preferring
+  the primary bot. The owner can still decide on `/workflow-proposals`. Anything with secret slots,
+  a rented host, an unknown filer or no eligible reviewer goes directly to the owner. Set
+  `ownerNeed` when filing a run that needs money, access, a message to a person, a destructive
+  action, security review or another owner decision (`money`, `access`, `message`, `destructive`,
+  `security`, `other`). The server also checks the summary and reason for those needs.
+  `workflow_proposal_routes` records each revision. The wait in `workflow_proposal_bot_waits`
+  ends two hours from the original filing, including across edits and replacements. The reviewer
+  can hand it back earlier with `intelligence bot proposals pass --proposal <id> --revision <n> --why <reason>`
+  (`POST /api/bot-turns/{id}/proposals/{proposal}/pass` with `revision` and `reason`).
+  Use `--revision` on approve and reject to decide only the revision reviewed.
+
   | `kind` | what waits | settled by |
   | --- | --- | --- |
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
   | `decision` | the decision open in a bot's main chat (`owner_main`), a goal's too, which then has no row of its own; "2 more wait" counts those behind it (`more_waiting`) | **Answer**: the main chat, the box answering that post; or **Dismiss** |
-  | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it, and for a change to bots, always after **Read**; else **Open** |
+  | `proposal` | a pending proposal outside its bot review period that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it, and for a change to bots, always after **Read**; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
