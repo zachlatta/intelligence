@@ -59,7 +59,32 @@ func (p proposalApproval) checkTx(ctx context.Context, tx pgx.Tx, cur AgentToken
 // these subjects as limits, even for an ordinary run.
 var cardSeparators = regexp.MustCompile(`[^a-zA-Z0-9$€£¥]+`)
 
+// citedMessage finds text that says which numbered message an order came from:
+// "(message 12)" with at most a place or an item, or "asked by Fern in message 12"
+// where the phrase ends. Everything else, like "message 12" alone or after a comma,
+// may be an order to write to a person and stays with the owner.
+var citedMessage = func() *regexp.Regexp {
+	const (
+		name   = `[\w-]+`
+		num    = `[1-9][0-9]{0,5}`
+		cited  = `messages?\s+` + num + `(?:(?:,\s+and\s+|,\s+|\s+and\s+)` + num + `)*`
+		topic  = `(?:channels\s+)?topic\s+[0-9a-f]{8}`
+		place  = `(?:` + topic + `|channels(?:\s+[0-9a-f]{8})?|main\s+chat)`
+		in     = `\s+in\s+(?:` + place + `\s+)?`
+		agreed = `(?:asked|requested|approved|agreed|decided|confirmed|ordered|said)(?:\s+(?:for|this|it|yes|separately))?(?:\s+by\s+` + name + `)?` + in
+		order  = `(?:go|order|request|decision)\s+from\s+` + name + `(?:` + in + `|,\s+` + topic + `\s+)`
+	)
+	return regexp.MustCompile(`(?i)\((?:(?:` + name + `,\s+)?` + place + `,?\s+)?` + cited + `(?:,\s+item\s+[0-9]+)?\)|` +
+		`\b(?:` + agreed + `|` + order + `)` + cited + `(?:[.;:)](?:\s|$)|,\s+[a-z]|\s*$)`)
+}()
+
+var citedWord = regexp.MustCompile(`(?i)\bmessages?(\s+[0-9])`)
+
 func cardNeedsOwner(text string) bool {
+	// Only the word "message" is swapped, so every other word still counts.
+	text = citedMessage.ReplaceAllStringFunc(text, func(c string) string {
+		return citedWord.ReplaceAllString(c, "citation$1")
+	})
 	return proposalNeedsOwner.MatchString(cardSeparators.ReplaceAllString(text, " "))
 }
 

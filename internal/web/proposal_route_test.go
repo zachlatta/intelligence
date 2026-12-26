@@ -185,6 +185,28 @@ func TestProposalRouteOwnerNeeds(t *testing.T) {
 	r.routed(r.fileRun(map[string]any{"host": "host-1"}), "")
 }
 
+func TestProposalRouteCitedMessage(t *testing.T) {
+	t.Parallel()
+	r := newPostRig(t)
+	r.reviewer(r.bot, `"scope":"all"`)
+	for _, field := range []string{"summary", "reason"} {
+		id := r.fileRun(map[string]any{field: "Check the plan, as asked by Fern in message 12."})
+		r.routed(id, r.bot.ID)
+		if got := needsValue[string](t, r.d, `SELECT coalesce(bot_id::text,'') FROM workflow_proposal_routes WHERE proposal_id=$1 AND revision=1`, id); got != r.bot.ID {
+			t.Errorf("%s: route's bot = %q, want %q", field, got, r.bot.ID)
+		}
+		r.decisionSweep()
+		r.decisionBody(id, 1, r.bot.ID)
+	}
+	for _, more := range []map[string]any{
+		{"reason": "As asked in message 12.", "ownerNeed": "other"},
+		{"reason": "Send message 12 to the guest"},
+		{"summary": "Delete the old plan", "reason": "As asked in message 12."},
+	} {
+		r.routed(r.fileRun(more), "")
+	}
+}
+
 func TestProposalRoutePassAudit(t *testing.T) {
 	t.Parallel()
 	r := newPostRig(t)

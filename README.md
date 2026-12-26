@@ -8283,6 +8283,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `ownerNeed` when filing a run that needs money, access, a message to a person, a destructive
   action, security review or another owner decision (`money`, `access`, `message`, `destructive`,
   `security`, `other`). The server also checks the summary and reason for those needs.
+  A clear citation of a numbered message (`asked by Fern in message 12`) is not a need by itself.
   `workflow_proposal_routes` records each revision. The wait in `workflow_proposal_bot_waits`
   ends two hours from the original filing, including across edits and replacements. The reviewer
   can hand it back earlier with `intelligence bot proposals pass --proposal <id> --revision <n> --why <reason>`
