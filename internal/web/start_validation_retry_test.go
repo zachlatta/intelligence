@@ -391,6 +391,8 @@ func TestADependentRunRetriesAGitOutlineReadThatTimedOut(t *testing.T) {
 	if got := depRunStatus(t, d, third); got != workflow.WaitingDependency {
 		t.Fatalf("run depending on the mapped dependent = %q, want %q", got, workflow.WaitingDependency)
 	}
+	// This read has the product's own wait: it ends with the host's answer, which has 30 seconds.
+	eng.OutlineReadWait = 0
 	answer.Store(true)
 	tickQueue(t, eng, clock, clock.Now().Add(30*time.Second))
 	if got := depRunStatus(t, d, down); got != workflow.StartingOrchestrator {
