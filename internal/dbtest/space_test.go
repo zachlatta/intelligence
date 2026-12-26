@@ -3,7 +3,11 @@ package dbtest
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +41,8 @@ func smallServer(t *testing.T) (base string, sh func(script string) string) {
 		t.Fatalf("docker run: %v\n%s", err, out)
 	}
 	id := out[strings.LastIndexByte(out, '\n')+1:]
-	t.Cleanup(func() { _, _ = docker("rm", "-f", id) })
+	// -v: the image declares a volume, and docker rm leaves a container's volume behind without it.
+	t.Cleanup(func() { _, _ = docker("rm", "-f", "-v", id) })
 	port, err := docker("port", id, "5432/tcp")
 	if err != nil {
 		t.Fatalf("docker port: %v\n%s", err, port)
@@ -61,6 +66,69 @@ func smallServer(t *testing.T) (base string, sh func(script string) string) {
 			t.Fatalf("%s: %v\n%s", script, err, out)
 		}
 		return out
+	}
+}
+
+// The image declares a volume, so each container has one of its own, which must go with it.
+func TestTheSmallServerLeavesNoVolume(t *testing.T) {
+	t.Parallel()
+	var volume string
+	t.Run("server", func(t *testing.T) {
+		_, sh := smallServer(t)
+		out, err := exec.Command("docker", "inspect", "-f", `{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{end}}{{end}}`,
+			strings.TrimSpace(sh("hostname"))).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		volume = strings.TrimSpace(string(out))
+	})
+	if volume == "" {
+		t.Skip("no small server, or its image declares no volume")
+	}
+	if exec.Command("docker", "volume", "inspect", volume).Run() == nil {
+		_ = exec.Command("docker", "volume", "rm", volume).Run()
+		t.Errorf("the small server left its volume %s behind", volume)
+	}
+}
+
+// The same without Docker: a stand-in for the command writes down what it is asked, and something
+// that only lets a client in stands in for Postgres.
+// Not parallel: it changes PATH, where smallServer finds docker.
+func TestTheSmallServerIsRemovedWithItsVolume(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if _, err := c.Read(make([]byte, 1024)); err == nil { // the startup message
+					_, _ = io.WriteString(c, "R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I") // no password, ready
+					_, _ = io.Copy(io.Discard, c)
+				}
+			}()
+		}
+	}()
+	bin := t.TempDir()
+	log := filepath.Join(bin, "log")
+	script := "#!/bin/sh\necho \"$*\" >> '" + log + "'\ncase $1 in run) echo small-server ;; port) echo " + ln.Addr().String() + " ;; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil { //nolint:gosec // a command must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(filepath.ListSeparator)+os.Getenv("PATH"))
+	t.Run("server", func(t *testing.T) { smallServer(t) })
+	asked, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(asked), "\nrm -f -v small-server\n") {
+		t.Errorf("the small server's volume is not removed with it; docker was asked:\n%s", asked)
 	}
 }
 

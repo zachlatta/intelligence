@@ -80,7 +80,7 @@ start_container() {
   if docker run "${args[@]}" --network "$pg_net" --ip "$pg_subnet.$host" "$image" "${pg_args[@]}" >/dev/null 2>&1; then
     return 0
   fi
-  docker rm -f "$name" >/dev/null 2>&1 || true # what the failed start may have left
+  docker rm -f -v "$name" >/dev/null 2>&1 || true # what the failed start may have left
   docker run "${args[@]}" "$image" "${pg_args[@]}" >/dev/null
 }
 
@@ -270,7 +270,7 @@ fi
   fi
   if [ "$need_recreate" = 1 ]; then
     rm -f "$ready_file"
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker rm -f -v "$name" >/dev/null 2>&1 || true
     # the address follows the port, which a second warm container (another name) has its own of
     start_container "$name" "$pg_image" "127.0.0.1:${port}:5432" "$((port % 200 + 20))"
     for _ in $(seq 1 200); do

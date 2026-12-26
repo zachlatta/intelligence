@@ -293,6 +293,31 @@ func TestWithTestPostgresWarmContainerKeepsItsAddress(t *testing.T) {
 	}
 }
 
+// docker rm leaves a container's unnamed volume behind without -v. The script removes a container in
+// two places, both reached here: the old warm one, and what a start at the fixed address left when it
+// failed.
+func TestWithTestPostgresRemovesVolumesWithContainers(t *testing.T) {
+	t.Parallel()
+	env, state := fakeDockerEnv(t, "127.0.0", "15999")
+	if err := os.WriteFile(filepath.Join(state, "no-networks"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testDatabaseHosts(t, append(env, "INTELLIGENCE_TEST_PG_RESET=1", "INTELLIGENCE_TEST_PG_VIA_PORT=1"), "true")
+	log, err := os.ReadFile(filepath.Join(state, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var removals []string
+	for line := range strings.Lines(string(log)) {
+		if strings.HasPrefix(line, "rm ") {
+			removals = append(removals, strings.TrimSpace(line))
+		}
+	}
+	if want := []string{"rm -f -v fake-warm", "rm -f -v fake-warm"}; !slices.Equal(removals, want) {
+		t.Errorf("containers are removed with %q, want %q", removals, want)
+	}
+}
+
 // Where the containers' network cannot be made, they still start, on Docker's default one; and
 // INTELLIGENCE_TEST_PG_VIA_PORT=1 still uses the published loopback port.
 func TestWithTestPostgresWithoutItsOwnNetwork(t *testing.T) {
