@@ -54,10 +54,19 @@ func (f *quotaRun) move(agent, body string, want int) {
 }
 
 func newQuotaRun(t *testing.T, pinned bool) *quotaRun {
+	return quotaFixture(t, pinned, false)
+}
+
+func quotaFixture(t *testing.T, pinned, secret bool) *quotaRun {
 	t.Helper()
 	d := dbtest.New(t)
 	clock := &fakeClock{t: time.Now().UTC().Add(-14 * time.Minute)}
-	h := newStallServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now })
+	h := newStallServer(t, d, d.Owner, "v", func(c *Config) {
+		c.Now = clock.Now
+		if secret {
+			c.SecretBox = testSecretBox(t)
+		}
+	})
 	rep := wfReport()
 	f := &quotaRun{t: t, h: h, clock: clock, e: workflow.NewEngine(d.Owner, clock.Now), rep: rep, b: stallReport(t, h, rep)}
 	for _, p := range []string{"antigravity", "claude"} {
@@ -81,7 +90,17 @@ func newQuotaRun(t *testing.T, pinned bool) *quotaRun {
 		def.Orchestrator = workflow.Orchestrator{Provider: "antigravity", Model: "claude-opus-5-5", Instructions: "Run the steps."}
 	}
 	def.Steps = append(def.Steps, workflow.Step{ID: "inspect", Kind: workflow.KindGate, Title: "Inspect", Instructions: "Verify receipt."}, workflow.Step{ID: "finish", Kind: workflow.KindStep, Title: "Finish", Instructions: "Report."})
-	f.id = startRun(t, h, createWorkflow(t, h, def), "Submit one ticket")
+	wf := createWorkflow(t, h, def)
+	if secret {
+		rec := call(t, h, "POST", "/api/workflow-runs", `{"workflowId":"`+wf+`","input":"Submit one ticket","secrets":[{"name":"receipt","value":"synthetic-receipt-marker"}]}`, sameOriginFetch)
+		var result struct{ ID string }
+		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatal(rec.Code)
+		}
+		f.id = result.ID
+	} else {
+		f.id = startRun(t, h, wf, "Submit one ticket")
+	}
 	start := f.b.command()
 	initial := startedWorkspace(t, start).Agent
 	if initial.Provider != "antigravity" || !strings.Contains(initial.Prompt, "Step 1 of 3") {
@@ -149,6 +168,8 @@ func (f *quotaRun) concurrentPass() {
 func TestOrchestratorQuotaHandoff(t *testing.T) {
 	t.Parallel()
 	f := newQuotaRun(t, false)
+	f.boundaryCall("")
+	t.Log("Recorded the completed step move 240ms after its event.")
 	f.pass()
 	f.clock.Add(2 * time.Minute)
 	f.concurrentPass()

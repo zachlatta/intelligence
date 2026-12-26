@@ -650,21 +650,19 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 	var out FetchedSecret
 	var refusal error
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		var r run
-		var status string
-		if err := tx.QueryRow(ctx, `SELECT id::text, account_id, host, status FROM workflow_runs WHERE id = $1`, runID).
-			Scan(&r.ID, &r.Account, &r.Host, &status); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
+		r, err := e.lockRun(ctx, tx, account, runID)
+		if err != nil {
 			return err
 		}
-		if r.Account != account || r.Host != host {
+		if r.Host != host {
 			return ErrNotFound
 		}
-		switch status {
+		if err := r.checkAgentTree(ctx, tx); err != nil {
+			return err
+		}
+		switch r.Status {
 		case Succeeded, Failed, Canceled:
-			refusal = conflict("this run has ended (%s); its secrets were wiped", status)
+			refusal = conflict("this run has ended (%s); its secrets were wiped", r.Status)
 			return nil
 		}
 		var (
@@ -674,7 +672,7 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 			reason  string
 			expires *time.Time
 		)
-		err := tx.QueryRow(ctx, `SELECT id::text, name, status, source, ciphertext, expires_at, purge_reason FROM workflow_run_secrets
+		err = tx.QueryRow(ctx, `SELECT id::text, name, status, source, ciphertext, expires_at, purge_reason FROM workflow_run_secrets
 			WHERE run_id = $1 AND (id::text = $2 OR lower(name) = lower($2))
 			ORDER BY (status = 'stored') DESC, stored_at DESC NULLS LAST, created_at DESC LIMIT 1 FOR UPDATE`, runID, ref).
 			Scan(&out.ID, &out.Name, &sStatus, &sSource, &sealed, &expires, &reason)

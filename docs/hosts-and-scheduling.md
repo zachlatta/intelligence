@@ -107,14 +107,30 @@ The run becomes **Stalled** with a reason in `error` and a `model_wait` event. R
 `workflow_runs.orchestrator_recovery` for the phase and command. Input and replies queue
 during this wait. Resume and other wakes cannot bypass it.
 
-An explicit model stays pinned. An eligible original model can resume when both windows
-recover. For a group, the watchdog can instead archive the idle agent once, verify the
-archive in a later report, and create a dormant agent on a fresh eligible alternative in
-the same workspace. Only after verification does it bind and prompt that agent at the
-saved step. Host-key moves, suggestions and answers then require the new agent's identity.
-A current-step tool call, unresolved permissions, pending work or an uncertain command
-blocks the handoff. The watchdog checks on its normal pass for up to a day. A switch
-requires evidence within ten minutes. A failed command or expired recovery needs inspection.
+An explicit model stays pinned. Once both quota windows are freshly above reserve, the
+original eligible session can continue with its own context, including completed and
+failed tools. It must still be live and idle on the connected host, with no active
+workers, outstanding permissions, unfinished tools or pending commands.
+
+For a group, within ten minutes of confirmed exhaustion the watchdog can archive the
+idle original once. Any current-step tool blocks a switch except the one successful,
+standalone `workflow next` call matching the step event, command and result within two
+seconds. Archival and promptless creation each get ten minutes for a subsequent host
+report and safety checks. Only after confirming archival can the watchdog create a
+dormant agent on an eligible alternative in the same workspace. It verifies eligibility
+again before binding and prompting that agent at the saved step. Host-key moves,
+suggestions and answers then require the new agent's identity. Only that agent and
+its live descendants can fetch run secrets.
+
+After a day waiting, another exhaustion, a failed command or a handoff timeout, the
+phase becomes `held`. Inspect the command result, sessions and external outcomes,
+then use **Resume**. It rechecks safety and can finish a confirmed handoff without
+repeating the last command. If the original has quota again, archive any unused
+replacement and restore the original session in Paseo without prompting it. Wait for
+a fresh idle report before Resume. If a sent command expired, first verify its late
+result or wait for a Paseo daemon restart and a new report. After a transcript resync,
+Resume can recognize the same final turn and timestamp. If the session or outcomes
+cannot be verified, keep the run held and investigate before continuing.
 
 `workflow_runs.idle_since`, `idle_observation`, `stall_checked_at`, status and error, and
 `workflow_run_continuations` (event, attempt, command and creation time) expose recovery through SQL.

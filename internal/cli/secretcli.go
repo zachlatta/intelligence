@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // SecretCLIUsage is `intelligence secret`'s help.
@@ -217,6 +218,9 @@ func fetchSecret(ctx context.Context, getenv func(string) string, client *http.C
 	}
 	req.Header.Set("Content-Type", "application/json")
 	setHostKey(req, key)
+	if agent := strings.TrimSpace(getenv("PASEO_AGENT_ID")); agent != "" {
+		req.Header.Set(workflow.AgentHeader, agent)
+	}
 	resp, err := HostClient(getenv, client).Do(req)
 	if err != nil {
 		return "", err

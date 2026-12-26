@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 const cliSecretValue = "s3cr3t-value-for-cli-tests"
@@ -58,6 +60,27 @@ func runSecretCLI(t *testing.T, getenv func(string) string, terminal bool, args 
 	code := SecretCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errb, http.DefaultClient,
 		func(io.Writer) bool { return terminal })
 	return code, out.String(), errb.String()
+}
+
+func TestSecretFetchIdentifiesAgent(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(workflow.AgentHeader) != "current" {
+			t.Error("missing caller identity")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"value": cliSecretValue})
+	}))
+	defer srv.Close()
+	env := secretEnv(t, srv.URL)
+	getenv := func(k string) string {
+		if k == "PASEO_AGENT_ID" {
+			return "current"
+		}
+		return env(k)
+	}
+	if code, _, _ := runSecretCLI(t, getenv, false, "get", "--run", "r1", "receipt"); code != 0 {
+		t.Fatal(code)
+	}
 }
 
 func TestSecretGetPrintsOnlyToAPipe(t *testing.T) {

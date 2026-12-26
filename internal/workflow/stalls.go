@@ -228,7 +228,7 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 		return err
 	}
 	if r.quotaHeld() {
-		return e.recheckQuota(ctx, tx, r)
+		return e.recheckQuota(ctx, tx, r, false)
 	}
 	if held, err := e.quotaHold(ctx, tx, r); err != nil || held {
 		return err
@@ -400,7 +400,7 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 			return conflict("this run is on the %s runtime, which Resume cannot continue", r.Runtime)
 		}
 		if r.quotaHeld() {
-			return conflict("Orchestrator quota recovery: %s", r.Recovery.Reason)
+			return e.recheckQuota(ctx, tx, r, true)
 		}
 		if held, err := e.quotaHold(ctx, tx, r); err != nil || held {
 			return err
