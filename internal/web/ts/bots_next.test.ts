@@ -674,6 +674,11 @@ describe("the colours of code", () => {
       expect(tokens(code, name).map(([, w]) => w).join("")).toBe(code);
       expect([name, performance.now() - at < 500]).toEqual([name, true]);
     }
+    const digits = `${"1".repeat(1500)}_`;
+    const at = performance.now();
+    expect(tokens(digits, "css").map(([, w]) => w).join("")).toBe(digits);
+    expect(performance.now() - at < 500).toBe(true);
+    expect(kinds("a { margin: -.5em 1.25rem 50% 0 }", "css")).toEqual(["fn:margin", "num:-.5em", "num:1.25rem", "num:50%", "num:0"]);
   });
 });
 

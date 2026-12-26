@@ -43,7 +43,7 @@ const LANGUAGES: Record<string, Language> = {
     "select from where and or not in is null as on join left right inner outer full cross lateral group by order having limit offset union all distinct insert into values update set delete returning with recursive create table view index function trigger alter add column drop primary key foreign references unique default check constraint case when then else end exists between like ilike asc desc begin commit rollback true false if replace over partition filter interval cast using grant to conflict do nothing", "gi"),
   json: language([["note", SLASHES[1]], ["fn", "\"(?:\\\\.|[^\"\\\\\\n])*\"(?=\\s*:)"], ["str", QUOTED], NUMBER, WORD], "true false null"),
   html: markup,
-  css: language([["note", "\\/\\*[^]*?(?:\\*\\/|$)"], ["str", QUOTED], ["key", "@[\\w-]+|!important"], ["fn", "[\\w-]{1,100}(?=\\s*:\\s)"], ["num", "#[\\da-fA-F]{3,8}\\b|-?\\d*\\.?\\d+(?:%|[a-z]+)?\\b"]]),
+  css: language([["note", "\\/\\*[^]*?(?:\\*\\/|$)"], ["str", QUOTED], ["key", "@[\\w-]+|!important"], ["fn", "[\\w-]{1,100}(?=\\s*:\\s)"], ["num", "#[\\da-fA-F]{3,8}\\b|-?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:%|[a-z]+)?"]]),
   yaml: settings,
   md: language([["str", "^(?:```|~~~)[^\\n]*|`[^`\\n]+`"], ["key", "^#{1,6} [^\\n]*"], ["note", "^[ \\t]*>[^\\n]*"], ["num", "^[ \\t]*(?:[-*+]|\\d+\\.) "], ["fn", "\\*\\*[^*\\n]+\\*\\*|\\[[^\\]\\n]{0,300}\\]\\([^)\\n]{0,300}\\)"]], "", "gm"),
 };
