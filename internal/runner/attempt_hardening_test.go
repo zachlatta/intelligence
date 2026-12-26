@@ -19,8 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
 )
 
@@ -845,14 +843,10 @@ func TestAttemptAliveScriptFailsClosedOnToolFailure(t *testing.T) {
 }
 
 // Surgical fix 2 regression test: openAttemptSubRootFrom must never hang when the attempt
-// directory is a FIFO or is concurrently swapped with a FIFO via RENAME_EXCHANGE.
-func TestOpenAttemptSubRootNeverHangsOnFIFODirSwap(t *testing.T) {
+// directory is a FIFO. attempt_hardening_linux_test.go swaps the two while it reads.
+func TestOpenAttemptSubRootNeverHangsOnFIFODir(t *testing.T) {
 	t.Parallel()
 	ioDir := t.TempDir()
-	dirName := "land-" + attemptTestCmd1
-	fifoName := "fifo-swap"
-
-	// Subtest A: Direct FIFO in place of the attempt directory itself.
 	directName := "gate-direct-fifo"
 	if err := syscall.Mkfifo(filepath.Join(ioDir, directName), 0o600); err != nil {
 		t.Fatal(err)
@@ -872,58 +866,6 @@ func TestOpenAttemptSubRootNeverHangsOnFIFODirSwap(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("openAttemptSubRoot hung on direct FIFO directory")
 	}
-
-	// Subtest B: Tight RENAME_EXCHANGE loop swapping a real directory and a FIFO while
-	// openAttemptSubRoot and readAttemptIntIn run concurrently.
-	if err := os.MkdirAll(filepath.Join(ioDir, dirName), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ioDir, dirName, attemptPIDFile), []byte("42\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(filepath.Join(ioDir, fifoName), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dirFD, err := unix.Open(ioDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = unix.Close(dirFD) }()
-
-	stopSwap := make(chan struct{})
-	var swapWG sync.WaitGroup
-	swapWG.Add(1)
-	go func() {
-		defer swapWG.Done()
-		for {
-			select {
-			case <-stopSwap:
-				return
-			default:
-				_ = unix.Renameat2(dirFD, dirName, dirFD, fifoName, unix.RENAME_EXCHANGE)
-			}
-		}
-	}()
-
-	doneRace := make(chan struct{})
-	go func() {
-		defer close(doneRace)
-		for range 400 {
-			if sub, closeFn, err := openAttemptSubRoot(ioDir, dirName); err == nil {
-				closeFn()
-				_ = sub
-			}
-			_, _ = readAttemptIntIn(ioDir, dirName, attemptPIDFile)
-		}
-	}()
-	select {
-	case <-doneRace:
-	case <-time.After(5 * time.Second):
-		close(stopSwap)
-		t.Fatal("openAttemptSubRoot hung during concurrent FIFO RENAME_EXCHANGE swap")
-	}
-	close(stopSwap)
-	swapWG.Wait()
 }
 
 // waitAttempt polls files on AttemptPoll (default 100ms) while probing container liveness on the
