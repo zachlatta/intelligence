@@ -129,7 +129,8 @@ func TestAgentTokenWordsFollowTheEnforcement(t *testing.T) {
 		}
 	}
 	for _, risky := range []string{workflow.AgentTokenLaunch, workflow.AgentTokenCreate, workflow.AgentTokenBotEdit, workflow.AgentTokenBotDelete,
-		workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged} {
+		workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged,
+		workflow.AgentTokenProposalAutoApprove, workflow.AgentTokenProposalAutoApprovePrivileged} {
 		if agentTokenPowerOf(risky, "all", false).Risk == "" {
 			t.Errorf("%s is not marked as a risk", risky)
 		}
@@ -141,6 +142,11 @@ func TestAgentTokenWordsFollowTheEnforcement(t *testing.T) {
 	}
 	if got := agentTokenPowerOf(workflow.AgentTokenProposalApprovePrivileged, "all", true).Text("all"); !strings.Contains(got, "Never a bot") {
 		t.Errorf("a bot's session never approves a bot change, but the words are %q", got)
+	}
+	// A separate repository grant can start even a newly created workflow.
+	create := agentTokenPowerOf(workflow.AgentTokenCreate, "repo", false).Text("repo")
+	if !strings.Contains(create, "proposal-auto-approve") || strings.Contains(create, "this token cannot start them") {
+		t.Errorf("create with a repository grant = %q", create)
 	}
 }
 

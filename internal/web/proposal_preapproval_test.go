@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -153,9 +154,6 @@ func TestPreapprovalOutOfScope(t *testing.T) {
 	out, raw := proposeWith(t, h, run(other, nil), hdr, http.StatusCreated)
 	if out.Status != "pending" || out.AutoApproved || out.AutoApprovalNote == "" {
 		t.Fatalf("unclaimed, out of scope = %s", raw)
-	}
-	if code, _ := sqlPost(t, h, q(`SELECT 1`)); code != http.StatusOK {
-		t.Fatal("sql")
 	}
 	before := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals`)
 	_, raw = proposeWith(t, h, run(other, claim), hdr, http.StatusForbidden)
@@ -499,6 +497,9 @@ func TestMCPProposeMutationWithAPreapproval(t *testing.T) {
 			t.Errorf("propose_mutation_help does not tell of %s", word)
 		}
 	}
+	if strings.Contains(proposalHelp, "no change runs until the account owner opens") {
+		t.Error("a pre-approved proposal applies even without PUBLIC_URL")
+	}
 }
 
 // A live token pre-approves only in its own account: with another account's host key it is no more
@@ -611,7 +612,7 @@ func TestTokenRoutineChangesAreOnTheProposalRecord(t *testing.T) {
 	if code != http.StatusOK || string(got) != want {
 		t.Fatalf("records = %d %s\nwant %s", code, got, want)
 	}
-	last := scalar[string](t, d, `SELECT id::text FROM workflow_proposals WHERE operation = 'bot_update' ORDER BY created_at DESC, id LIMIT 1`)
+	last := scalar[string](t, d, `SELECT proposal_id::text FROM agent_approval_token_uses WHERE action = 'bot_routine_delete' AND allowed`)
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+last+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "routine") {
 		t.Errorf("undo = %d %s, want 409 that says why", rec.Code, rec.Body)
 	}
@@ -645,13 +646,18 @@ func TestEndedBotSessionLogsARefusedClaim(t *testing.T) {
 			sendReport(t, h, wfReport())
 			key := keyOf(t, h, "host-1")
 			wf := agentTokenSignoffWorkflow(t, h, "/w/app")
-			_, turn := startedBotTurn(t, h, "docs-bot")
+			b, turn := startedBotTurn(t, h, "docs-bot")
 			path := "/api/bot-turns/" + turn + "/proposals"
 			body := map[string]any{"operation": "run", "workflowId": wf, "summary": "Check", "input": "Check", "autoApprove": true}
 			proposeAt(t, h, path, proposalJSON(t, body), hostJSON(key), http.StatusUnauthorized) // it never had one: nowhere to log it
 			sess := grantBotSession(t, h, key, turn, `{"op":"request","scope":"repo","scopeValue":"/w/app","actions":["proposal-auto-approve"],"ttl":"1d"}`)
 			if _, err := d.Owner.Exec(t.Context(), end, sess); err != nil {
 				t.Fatal(err)
+			}
+			ts := h.(*testServer)
+			other := extraAccountFor(t, ts, "other")
+			if got, err := ts.srv.wf.EndedBotAgentSession(t.Context(), other.ID, b.ID); !errors.Is(err, workflow.ErrNotFound) || got.ID != "" {
+				t.Errorf("another account saw ended session %q, error %v", got.ID, err)
 			}
 			proposeAt(t, h, path, proposalJSON(t, body), hostJSON(key), http.StatusUnauthorized)
 			if ok := scalar[bool](t, d, `SELECT count(*) = 1 AND bool_and(NOT allowed AND refusal <> '' AND agent_id = 'bot:docs-bot' AND bot_turn_id = $2 AND workflow_id = $3)

@@ -225,7 +225,10 @@ func agentTokenText(action, scope string, session bool) string {
 		}
 		return "Starts runs of " + which + " with its own instructions, without asking you each time. It can also cancel " + cancels + "."
 	case workflow.AgentTokenCreate:
-		s := "Makes new workflows, whatever the scope. They start nothing by themselves, have no email, voice memo or API trigger, and this token cannot start them."
+		s := "Makes new workflows, whatever the scope. They start nothing by themselves and have no email, voice memo or API trigger."
+		if scope == workflow.AgentTokenScopeRepo {
+			s += " If you also grant proposal-auto-approve, the agent can start them in that repository."
+		}
 		if all && !session {
 			s += " With bots, except the primary one, it can " + botPowers(action) + "."
 		}

@@ -770,9 +770,9 @@ Read tools (annotated read-only):
 | `describe_table` | `table` (unqualified public relation name) | Exact column names and types |
 | `query` | `query` | One read-only SQL statement, including arbitrary joins/views |
 
-The proposal tools are annotated as writes to review state: `propose_mutation` accepts
-`operation: create|update|delete|run` (`run` requires `workflowId`, `input` and `summary`) and
-returns id and approvalURL, `withdraw_mutation` takes id and a required reason, and `propose_mutation_help`
+`propose_mutation` accepts workflow and bot proposals (`run` requires `workflowId`, `input` and
+`summary`) and returns id, status and approvalURL. [Pre-approved proposals](#pre-approved-proposals)
+apply immediately. `withdraw_mutation` takes id and a required reason, and `propose_mutation_help`
 returns the schema and an example. `show_proposal` (annotated read-only) takes a proposal `id` or
 unique prefix and returns its `id`, `status`, `approvalURL` and, while pending, a fresh presigned
 `embedURL` (Reopening a proposal, above). `show_schedule` (annotated read-only) does the same for a

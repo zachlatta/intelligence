@@ -271,7 +271,10 @@ func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWork
 		parts = append(parts, "launch "+scope+" "+where)
 	}
 	if t.HasAction(workflow.AgentTokenCreate) {
-		parts = append(parts, "create new workflows and non-primary bots (no runs, no automatic triggers; not launchable with this token)")
+		parts = append(parts, "create new workflows (starting them needs a separate grant, no automatic triggers)")
+		if t.Scope == workflow.AgentTokenScopeAll {
+			parts = append(parts, "create non-primary bots")
+		}
 	}
 	if t.HasAction(workflow.AgentTokenBotEdit) {
 		parts = append(parts, "edit any bot (settings, model/model group, runtime, primary, files, routines)")

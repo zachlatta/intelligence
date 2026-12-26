@@ -767,15 +767,11 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, afterJSON []byte) ([]byte, error) {
 	actor := Actor{Name: actorName, Origin: OriginOwner}
 	now := s.now()
-	var after BotSnapshot
-	if err := json.Unmarshal(afterJSON, &after); err != nil {
+	var before, after BotSnapshot
+	if err := errors.Join(json.Unmarshal(beforeJSON, &before), json.Unmarshal(afterJSON, &after)); err != nil {
 		return nil, err
 	}
-	var was BotSnapshot
-	if err := json.Unmarshal(beforeJSON, &was); err != nil {
-		return nil, err
-	}
-	if ChangesRoutine(&was, &after) { // it may have run since, and its turns are not taken back
+	if ChangesRoutine(&before, &after) { // it may have run since, and its turns are not taken back
 		return nil, toWorkflowErr(conflict("a change to a routine is not undone from here: change it on the bot's page (the record has it as it was)"))
 	}
 	cur, deleted, err := loadBotAnyTx(ctx, tx, account, botID)
@@ -801,10 +797,6 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		return b, nil
 
 	case "bot_update":
-		var before BotSnapshot
-		if err := json.Unmarshal(beforeJSON, &before); err != nil {
-			return nil, err
-		}
 		paths := touchedFilePaths(before.Files, after.Files)
 		curFiles, err := loadBotFileContentsTx(ctx, tx, cur.ID, paths)
 		if err != nil {
@@ -879,10 +871,6 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 		return b, nil
 
 	case "bot_delete":
-		var before BotSnapshot
-		if err := json.Unmarshal(beforeJSON, &before); err != nil {
-			return nil, err
-		}
 		restored, c, err := restoreBot(ctx, tx, cur, "", actorName, stateOfDelete(before, after), now)
 		if err != nil {
 			return nil, toWorkflowErr(err)

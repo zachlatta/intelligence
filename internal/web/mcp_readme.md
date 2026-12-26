@@ -75,10 +75,10 @@ Postgres booleans are real booleans; JSON columns are `jsonb` (`->>` extracts te
 
 Call `propose_mutation_help` for the schema and a full workflow example. Read the current
 workflow and definition (or bot) with `query` before preparing a replacement. `propose_mutation`
-queues a workflow (`create`, `update`, `delete`, `run`), several workflows (`workflow_update`) or schedules
+files a workflow (`create`, `update`, `delete`, `run`), several workflows (`workflow_update`) or schedules
 (`schedule_update`), or bot (`bot_create`, `bot_update`,
-`bot_delete`, `bot_unarchive`) proposal and returns its id and approvalURL. Share that
-URL for browser review; opening it alone applies nothing. Workflow updates/deletes require the
+`bot_delete`, `bot_unarchive`) proposal and returns its id, status and approvalURL. Share that
+URL for browser review if pending. Opening it alone applies nothing. Workflow updates/deletes require the
 current workflowId and baseVersion. Bot updates/deletes require `botId` or `botSlug` (and accept an
 optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); an update takes `botIds` instead to
 propose the same change for several bots, all or none; `bot_update` takes a partial
@@ -101,7 +101,12 @@ if the workflow changes. Read their status, before/after snapshots and undo reco
 `query` against the proposal relations above. Browser approval/undo refuse conflicting
 later edits. CLI host keys are not MCP credentials.
 
-Only the owner approves a proposal filed here. For one that another bot or agent may approve, file it with the
+A separate agent approval token in the `X-Intelligence-Agent-Token` header applies a covered
+proposal immediately (`status` is `applied`). Never put the token in tool arguments. Set
+`autoApprove` to false to require review, or true to refuse anything outside the grant.
+Reuse the same `idempotencyKey` when retrying a request.
+
+Only the owner approves a pending proposal filed here. For one that another bot or agent may approve, file it with the
 `intelligence` CLI in your own session on your host.
 
 To propose a message for Channels, where the owner and the bots talk, call `propose_mutation` with
@@ -111,11 +116,11 @@ of the bot that is to carry the topic) are as for a bot's post. Only the owner a
 posted in their name with a note of who wrote it, wakes each `@slug` it mentions and tells each `@_slug`. It is posted once
 however often it is approved, and has no undo. `workflow_proposals.after_state` then has `topicId`, `messageId` and `link`.
 
-To propose a run (not start one), call `propose_mutation` with
+To propose a run, call `propose_mutation` with
 `{"operation":"run","workflowId":"<workflow UUID>","input":"Full task text","summary":"Why this run is needed"}`.
 `input` is required only for runs. Optional `baseVersion` must match; otherwise the current
 complete workflow is snapshotted. Existing `proposedBy`, `runId` and `replacesId` also apply.
-No run or launch command exists before browser approval. The approval page shows the full task
+No run or launch command exists while the proposal is pending. The approval page shows the full task
 as quoted data; approval atomically starts one run via the normal engine and records
 `workflow_proposals.started_run_id`. Double approval cannot start a second run. Read the new
 run through SQL. Changed/deleted workflows make proposals stale; expiry, rejection, replacement
@@ -189,7 +194,7 @@ card's Open in Intelligence button asks the host to open that page (`ui/open-lin
 posts the human's note into the conversation (`ui/message`). In Bots the card has no Send to chat.
 
 The outer card calls no write tool itself (no approval, undo, sign-off or answer MCP tool exists).
-When `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted `workflow_prefill` return
+For pending proposals when `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted `workflow_prefill` return
 a presigned `embedURL` (scoped to that account and proposal, valid for 24 hours) so the card can
 frame Intelligence's approval panel and let the human approve or reject inline without cookies or
 browser login. Because `embedURL` is returned in the tool result, whoever holds the MCP token

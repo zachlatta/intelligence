@@ -77,8 +77,8 @@ time he allows (README, Agent approval tokens).
   create  <file>|-  [--idempotency-key <key>]
                                 create a workflow from JSON {"name", "description", "definition"}
                                 (needs create). It starts no run and cannot have an email, voice
-                                memo or API trigger; it is never the default, and this token cannot
-                                launch it
+                                memo or API trigger, secrets or explicit PDW write access. A separate
+                                proposal-auto-approve grant can start it in the granted repository
   proposal approve  --proposal <id>
                                 approve a pending proposal in scope (needs proposal-approve;
                                 workflow/schedule/secret/token changes also need
@@ -101,7 +101,7 @@ time he allows (README, Agent approval tokens).
 A token covers both workflow runs and proposals, only for the actions and scope Zach grants:
 approving a sign-off step, denying what a waiting run asked, replying to an ask, sending a live
 run more input, launching selected workflows, creating new ones, and approving, rejecting,
-editing, or withdrawing proposals in scope. A token never approves a proposal its own agent or
+editing, or withdrawing proposals in scope. A token never approves a pending proposal its own agent or
 bot filed or edited, never approves proposals that create or change a workflow, schedule, secret,
 or token unless Zach separately grants proposal-approve-privileged, never issues secrets,
 approves tokens, or answers a run waiting on secrets or one whose ask is blocked by credential,

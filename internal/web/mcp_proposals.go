@@ -15,7 +15,7 @@ func proposalMCPTools() []mcpTool {
 	_ = json.Unmarshal(proposalSchema, &schema)
 	return []mcpTool{
 		{"comment_proposal", "Post an answer or comment in a proposal discussion. Include questionId to complete a dispatched answer job idempotently. Read workflow_proposal_comments and workflow_proposal_question_status with query first. Does not approve or change workflows.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "text"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string", "minLength": 1, "maxLength": 20000}, "questionId": map[string]any{"type": "integer", "minimum": 1, "description": "Optional dispatched reviewer question id; links one answer and completes its job"}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Returns id, status, approvalURL, and (when PUBLIC_URL is configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, approval requires opening approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
+		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Returns id, status, approvalURL, and (while pending with PUBLIC_URL configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, review pending proposals at approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
 		{"withdraw_mutation", "Withdraw this MCP token's pending proposal with a required reason; cannot withdraw another token's or host's proposal.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "reason"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string", "minLength": 1, "maxLength": 2000}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
 		{"show_proposal", "Show an existing workflow proposal in this account again, by id or unique prefix, for the human to review: when they ask to see a proposal or what still needs their input, call this for each pending proposal instead of proposing it again. Returns id, status (workflow_proposal_status.effective_status), approvalURL and, while the proposal is pending and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that proposal, so the MCP App card frames inline Approve and Reject. It creates no proposal and changes no proposal or suggested edit.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_proposals.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules, SQL discovery guidance and the queries and links for what needs owner input.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
@@ -357,11 +357,11 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`for codex only, an optional serviceTier (priority ` +
 	`or ultrafast; omit it for the default speed). ` +
 	`The example includes a valid complete definition. ` +
-	`When PUBLIC_URL is configured, propose_mutation and proposal-targeted workflow_prefill also return a presigned embedURL (scoped to that account and proposal, valid for 24 hours) ` +
+	`For pending proposals when PUBLIC_URL is configured, propose_mutation and proposal-targeted workflow_prefill also return a presigned embedURL (scoped to that account and proposal, valid for 24 hours) ` +
 	`so the MCP App can approve or reject inline without cookies or browser login; ` +
 	`whoever holds the MCP token receives embedURL and therefore technically has the capability to approve or reject that proposal via embedURL, ` +
 	`though agents should let the human review and click Approve or Reject rather than calling embedURL themselves. ` +
-	`When PUBLIC_URL is not configured, no embedURL is returned and no change runs until the account owner opens approvalURL in a signed-in browser and approves. ` +
+	`When PUBLIC_URL is not configured, the owner reviews pending proposals at approvalURL in a signed-in browser. Pre-approval works with or without PUBLIC_URL. ` +
 	`To show an existing proposal again, call show_proposal {id}: it writes nothing and returns a fresh embedURL while the proposal is pending. ` +
 	`Proposals expire after seven days. ` +
 	`Review/undo conflicts if current state differs from the stored snapshot. ` +
@@ -382,15 +382,15 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`(never as an argument, and never in a proposal's text); ` +
 	`a client that cannot set headers files with the CLI instead: intelligence workflow propose <file> --auto-approve [--token <id>]. ` +
 	`When the token covers all of the change (launch: runs of its workflows; ` +
-	`create: a new workflow or bot; ` +
-	`bot_edit, bot_delete, bot_unarchive: bots; ` +
+	`create: a new workflow or, with scope all, a non-primary bot; ` +
+	`bot_edit, bot_delete, bot_unarchive: bots with scope all; ` +
 	`proposal-auto-approve: runs in its repository or workflows; ` +
 	`proposal-auto-approve-privileged: changes to workflows there), ` +
 	`the answer has status applied, autoApproved true, agentTokenId, grant and startedRunId, workflowId or botId; ` +
 	`the proposal, its snapshots and Undo are kept as for any other. ` +
 	`No operation changes a bot's routine: a token with bot_edit does that on the bot's own routes, ` +
 	`and the change is then on record here as a bot_update with routine in its snapshots, without Undo. ` +
-	`Without a token, or outside what it covers, the proposal waits (status pending, autoApprovalNote says why). ` +
+	`Without a token, or outside what it covers, the proposal waits (status pending, with autoApprovalNote when a token was shown). ` +
 	`autoApprove true claims the approval: the request is refused and nothing is filed when no grant covers it. ` +
 	`autoApprove false has the owner review it all the same. ` +
 	`Never pre-approved: secret slots, automatic triggers, secrets or data access, another project, host or runtime, and a changed sign-off. ` +

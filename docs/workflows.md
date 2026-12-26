@@ -5,7 +5,9 @@
 
 ### Proposed workflow mutations
 
-Agents can propose a workflow creation, replacement, deletion or run without applying it. A proposal
+Agents can propose a workflow creation, replacement, deletion or run. A grant that covers the
+proposal can apply it immediately (see [Pre-approved proposals](#pre-approved-proposals)).
+Set `autoApprove` to false to require review even with a grant. A pending proposal
 returns an `approvalURL`: the account owner signs in there, reviews complete before/after snapshots
 and visible word-level changes, then approves or rejects. Full before/after text and a line diff
 are also available. The Proposals tab lists the latest 200 proposals.
@@ -87,8 +89,7 @@ eligible host fails atomically and leaves the draft intact. Discussion never app
 }
 ```
 
-To propose a run, use the same route (or MCP `propose_mutation`, whose proposals wait for Zach, never for another
-agent's token or bot's session: Who filed a proposal, below; one that a grant covers is applied at once: Pre-approved proposals, below) with:
+To propose a run, use the same route or MCP `propose_mutation` with:
 
 ```json
 {"operation":"run","workflowId":"<workflow UUID>","input":"The full task to perform","summary":"Why this run is needed"}
@@ -96,7 +97,7 @@ agent's token or bot's session: Who filed a proposal, below; one that a grant co
 
 `input` is required for `run` only, up to 1 MiB (an MCP request may be up to 1 MiB plus 64 KiB).
 The server snapshots the current complete workflow; optional `baseVersion` must match if supplied.
-No run or launch command is created by proposing. The review page quotes the full task input and
+No run or launch command is created while the proposal is pending. The review page quotes the full task input and
 shows the saved workflow. Browser approval checks for drift and calls the existing run engine in
 one transaction, recording `workflow_proposals.started_run_id`; a second approval cannot create
 another run. The run uses the normal capacity queue and startup path. Rejection, withdrawal,
@@ -135,7 +136,7 @@ change reaches it. A host key's own change of one schedule still waits on that s
 
 To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`), use the
 same route (or `intelligence bot propose create|update|delete|unarchive`, or MCP `propose_mutation`, whose
-proposals only Zach approves):
+pending proposals only Zach approves):
 
 ```json
 {"operation":"bot_create","summary":"Create Scout bot","bot":{"slug":"scout","name":"Scout","modelGroup":"frontier_model","runtime":"paseo","files":{"NOTES.md":"Initial notes.\n"}}}
@@ -200,7 +201,8 @@ every bot of its group. Bots that the change takes from different values are dif
 one card. On a host: `intelligence bot propose update <bot>,<bot>,... --summary <text> [fields]`. The MCP
 `propose_mutation` tool takes `botIds` too; its card in the chat is of the first bot's proposal alone.
 
-The response is `201 {"id", "approvalURL"}`. `POST /api/workflow-proposals/{id}/withdraw` with
+The response includes `id`, `status`, `autoApproved` and `approvalURL` (201, or 200 on replay).
+`POST /api/workflow-proposals/{id}/withdraw` with
 `{"reason":"Why this is no longer needed"}` and the same host's bearer key withdraws a pending
 proposal. The reason is required and remains visible on its review page. Optional `proposedBy`
 (Paseo agent id or label) and `runId` record agent/run context alongside the authenticated host.
@@ -2278,11 +2280,11 @@ refused (409), so a lost answer never starts a second run. The run records the t
 `workflow_runs.agent_token_id`, and its page says which agent launched it with which token.
 
 **Create.** `create` makes one new workflow from `{"name", "description", "definition"}` through
-the normal validation and host checks, and does nothing more: no run starts, an email, voice-memo
-or API trigger is refused (403; propose it instead), it is never the default, and it joins no
-token's selection. `workflows.created_by_agent_token_id` records the token. Creating and launching
-are independent grants: a token with both still launches only the workflows Zach selected, so
-launching a workflow an agent created always takes a grant that names it.
+the normal validation and host checks. Email, voice-memo or API triggers, secrets and explicit
+PDW write access are refused (403). Creation starts no run, sets no default and adds the workflow
+to no token's selection. `workflows.created_by_agent_token_id` records the token. A separate
+`proposal-auto-approve` grant for a repository lets the same token propose and start a run there,
+including a run of a workflow it just created.
 
 **Bot management (`bot_edit`, `bot_delete`, `bot_unarchive`).** All require `scope=all` (asked for or approved
 with a narrower scope such as `repo`, `workflow`, `workflows` or `run`, they are refused, 400;
