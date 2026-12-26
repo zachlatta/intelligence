@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
@@ -198,6 +199,101 @@ func TestGoogleSwapsTheBearerAndRecordsUsageFromAReplayedFixture(t *testing.T) {
 	checkGoogleUsage(t, "recorded", r.Usage, want)
 	if strings.Contains(h.logs.String(), h.token) || strings.Contains(h.logs.String(), h.access) {
 		t.Error("a token reached the log")
+	}
+}
+
+func TestGoogleGenerateContentJSON(t *testing.T) {
+	t.Parallel()
+	const path = "/v1internal:generateContent"
+	const media = "application/json; charset=utf-8"
+	// Even an agent-shaped label is session evidence only on the streaming RPC.
+	body := agyBody(agentRequestID(genNative), "agent")
+	for _, tc := range []struct {
+		name   string
+		status int
+		reply  string
+		usage  Usage
+	}{
+		{"success", http.StatusOK, `{"response":{"modelVersion":"example-revision","candidates":[{"content":{"parts":[{"text":"sample answer"}]}}],
+			"usageMetadata":{"promptTokenCount":31,"cachedContentTokenCount":9,"toolUsePromptTokenCount":4,
+			"candidatesTokenCount":13,"thoughtsTokenCount":5,"totalTokenCount":53}}}`,
+			Usage{Model: "example-revision", InputTokens: 26, CacheReadTokens: 9, OutputTokens: 18, ReasoningTokens: 5}},
+		{"upstream error", http.StatusBadRequest, `{"error":{"status":"INVALID_ARGUMENT","message":"sample error"}}`, Usage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := make(chan []string, 2)
+			h := newGoogleHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth <- r.Header.Values("Authorization")
+				b, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != "POST" || r.URL.RequestURI() != path || string(b) != body {
+					t.Errorf("unexpected upstream request: %s %s, read error %v", r.Method, r.URL, err)
+				}
+				w.Header().Set("Content-Type", media)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			grant := h.verifier.grants[h.token]
+			grant.RunID = genOther
+			h.verifier.add(h.token, grant)
+			req := h.request(t, "POST", "/google"+path, h.token, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := rawClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status || string(b) != tc.reply || resp.Header.Get("Content-Type") != media || len(auth) != 1 {
+				t.Fatalf("status %d, body %s, upstream hits %d, content type %q", resp.StatusCode, b, len(auth), resp.Header.Get("Content-Type"))
+			}
+			if a := <-auth; len(a) != 1 || a[0] != "Bearer "+h.access {
+				t.Error("expected only the login's bearer")
+			}
+			r := h.rec.wait(t, 1)[0]
+			if r.Provider != antigravity || r.Path != path || r.Status != tc.status || r.LoginID == "" ||
+				r.RunID != grant.RunID || r.Host != grant.Host || r.AccountID != grant.AccountID || r.CredentialID != grant.CredentialID ||
+				r.BytesUp != int64(len(body)) || r.BytesDown != int64(len(tc.reply)) || r.Usage != tc.usage {
+				t.Errorf("unexpected record: %+v", r)
+			}
+			if r.Generation != "" || r.ClientSession != "" || r.ClientSessionState != SessionAbsent {
+				t.Errorf("unexpected generation or session: %+v", r)
+			}
+		})
+	}
+}
+
+func TestGoogleGenerateContentDenied(t *testing.T) {
+	t.Parallel()
+	const path = "/google/v1internal:generateContent"
+	var hits atomic.Int32
+	h := newGoogleHarness(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	other := newGatewayToken(t)
+	grant := h.verifier.grants[h.token]
+	grant.Providers = []string{"claude"}
+	h.verifier.add(other, grant)
+	for _, tc := range []struct {
+		name, method, path, token string
+		status                    int
+	}{
+		{"wrong method", "GET", path, h.token, http.StatusForbidden},
+		{"other RPC", "POST", "/google/v1internal:otherMethod", h.token, http.StatusForbidden},
+		{"suffix", "POST", path + "/", h.token, http.StatusForbidden},
+		{"escaped", "POST", "/google/v1internal%3AgenerateContent", h.token, http.StatusForbidden},
+		{"missing", "POST", path, "", http.StatusUnauthorized},
+		{"invalid", "POST", path, newGatewayToken(t), http.StatusUnauthorized},
+		{"wrong provider", "POST", path, other, http.StatusForbidden},
+	} {
+		resp, err := rawClient.Do(h.request(t, tc.method, tc.path, tc.token, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status || hits.Load() != 0 {
+			t.Errorf("%s: status %d, want %d, upstream hits %d, want 0", tc.name, resp.StatusCode, tc.status, hits.Load())
+		}
 	}
 }
 

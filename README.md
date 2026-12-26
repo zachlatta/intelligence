@@ -1413,7 +1413,7 @@ each CLI behaves behind it.
   whose access token is the run's `igt_` token (its expiry in the future), which it sends as its
   bearer. Only the Cloud Code RPCs agy makes are forwarded, all `POST /v1internal:<rpc>`
   (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`,
-  `listExperiments`, `retrieveUserQuotaSummary`, `writeTrajectoryAcls`, `streamGenerateContent`),
+  `listExperiments`, `retrieveUserQuotaSummary`, `writeTrajectoryAcls`, `generateContent`, `streamGenerateContent`),
   to `daily-cloudcode-pa.googleapis.com`, with the login's Google access token as the bearer;
   anything else is 403 in Google's error shape (`{"error": {"message", "status"}}`). What does not
   follow `CLOUD_CODE_URL` reaches the gateway through the CONNECT proxy
@@ -1434,9 +1434,10 @@ each CLI behaves behind it.
   error shape (403 if it no longer allows `antigravity`), recorded, and nothing is injected,
   answered or forwarded. Every other CONNECT,
   including these hosts on another port or by address, and every tunnel of a token without
-  `antigravity`, is untouched: the client sees the real certificate. Usage is `usageMetadata`,
-  which each `streamGenerateContent` chunk carries cumulatively, so the last one counts:
-  `promptTokenCount` less `cachedContentTokenCount` is the input, the cached part the cache read,
+  `antigravity`, is untouched: the client sees the real certificate. Usage comes from
+  `response.usageMetadata` in the `generateContent` JSON body or the last `streamGenerateContent`
+  chunk that carries it (the counts are cumulative). Input is `promptTokenCount` less
+  `cachedContentTokenCount` plus `toolUsePromptTokenCount`, the cached part is the cache read,
   and `candidatesTokenCount` plus `thoughtsTokenCount` the output (the thoughts its reasoning), so
   the classes add up to `totalTokenCount`. Intercepted requests are recorded too, their path
   prefixed with the host, and routed like the routes' (the same Router: session affinity,

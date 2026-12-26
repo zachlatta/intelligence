@@ -18,7 +18,8 @@ const (
 	GenerationUnclassified = "unclassified" // a generation request whose id and type did not agree exactly: nothing is kept
 )
 
-// googleGenerationPath is the Cloud Code RPC that generates, and so is charged.
+// googleGenerationPath is the only Cloud Code RPC classified by request label.
+// Both streaming and non-streaming calls are metered from their responses.
 const googleGenerationPath = "/v1internal:streamGenerateContent"
 
 // maxRequestIDField bounds the raw requestId (quotes included) the classifier reads: an agent

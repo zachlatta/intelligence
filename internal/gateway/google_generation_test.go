@@ -185,6 +185,7 @@ func TestOnlyCloudCodeGenerationIsClassified(t *testing.T) {
 		method, rest string
 	}{
 		{g, "POST", "/v1internal:loadCodeAssist"},
+		{g, "POST", "/v1internal:generateContent"},
 		{g, "GET", "/v1internal:streamGenerateContent"},
 		{Anthropic(nil), "POST", "/v1/messages"},
 		{OpenAI(nil), "POST", "/backend-api/codex/responses"},

@@ -21,9 +21,9 @@ const antigravity = "antigravity"
 // v1internal RPC follows CLOUD_CODE_URL, and the path prefix is kept). upstream nil is
 // daily-cloudcode-pa.googleapis.com.
 //
-// The gateway swaps the bearer for the login's Google access token. Allowed: the Cloud Code RPCs
-// T0.1 saw agy make, all POST. Usage comes from usageMetadata in each streamGenerateContent
-// chunk; Google sends no quota headers (retrieveUserQuotaSummary is the quota). The few hosts agy
+// The gateway swaps the bearer for the login's Google access token. Only the listed Cloud Code
+// RPCs are allowed, all POST. Usage comes from response.usageMetadata in the generateContent body
+// or each streamGenerateContent chunk. Google sends no quota headers. The few hosts agy
 // reaches without CLOUD_CODE_URL are served by the CONNECT interception (googleInterceptHosts).
 func Google(upstream *url.URL) *Provider {
 	if upstream == nil {
@@ -31,7 +31,7 @@ func Google(upstream *url.URL) *Provider {
 	}
 	allow := map[string]bool{}
 	for _, rpc := range []string{"loadCodeAssist", "fetchAdminControls", "fetchUserInfo", "fetchAvailableModels",
-		"listExperiments", "retrieveUserQuotaSummary", "writeTrajectoryAcls", "streamGenerateContent"} {
+		"listExperiments", "retrieveUserQuotaSummary", "writeTrajectoryAcls", "generateContent", "streamGenerateContent"} {
 		allow["POST /v1internal:"+rpc] = true
 	}
 	p := googleProvider(upstream, "google", allow)
