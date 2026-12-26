@@ -2167,7 +2167,9 @@ landed: it reads the repository, writes the file (and `.intelligence/gates.yaml`
 checks it with `intelligence environment check`, commits it and proves that commit in an empty
 container with `intelligence environment try` (exit 0 passed, 1 failed, 3 could not be tried now, so
 try again), asks Zach for what only they can give, has a fresh agent review it, stops for their
-sign-off, and lands through the land service.
+sign-off, and lands through the land service. Its instructions say what the environment's container
+allows: `/tmp` runs no programs and only the work folder is writable, so `TMPDIR` is `/work/tmp`,
+and the tests' lock folders (`INTELLIGENCE_TEST_CAPACITY_DIR`, set in the check's command) go under it.
 
 - **Starting one.** Name the repository: `repo` (`--repo github.com/<owner>/<repo>`), or in the task
   (`Set up github.com/example/demo` in the composer on Workflows). A start that names none, or

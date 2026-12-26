@@ -39,7 +39,8 @@ func TestRepositorySetupWorkflow(t *testing.T) {
 	}
 	build := mustStepMessage(t, d, d.Index("build"), v)
 	for _, want := range []string{"intelligence environment check", "intelligence environment try", "Exit 3", ".intelligence/environment.yaml", ".intelligence/gates.yaml",
-		"/proxy-secrets?repo=https://github.com/example/demo#repos", "--secret", "never write a value"} {
+		"/proxy-secrets?repo=https://github.com/example/demo#repos", "--secret", "never write a value",
+		"noexec", "only the work folder is writable", "TMPDIR: /work/tmp", "mkdir -p /work/tmp", `INTELLIGENCE_TEST_CAPACITY_DIR="$TMPDIR/`} {
 		if !strings.Contains(build, want) {
 			t.Errorf("the build step lacks %q", want)
 		}

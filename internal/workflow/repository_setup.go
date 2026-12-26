@@ -52,6 +52,10 @@ This run is a conversation with Zach about setting up this run's repository, on 
 			"Exit 0: proven. Exit 1: read the output, fix the file, commit and try again. " +
 			"Exit 3: it could not be tried now, usually because the host is busy; say so with intelligence workflow status, wait a few minutes and try the same commit again. " +
 			"Never treat 3 as a pass or as a failure of the file. If this container has no such command, or it keeps answering 3 for an hour, ask Zach.\n\n" +
+			"The container the file starts in (a run's, and a try's) has a /tmp that cannot run programs (noexec), and only the work folder is writable. " +
+			"When the setup or the check writes a program to its temporary folder and runs it, as compilers and test runners do, set TMPDIR: /work/tmp under env and make the folder first in setup: mkdir -p /work/tmp. " +
+			"Point every lock or capacity folder of the tests at a folder under $TMPDIR too. env may not set a name that starts with INTELLIGENCE_, so give that one in the command itself, " +
+			"like INTELLIGENCE_TEST_CAPACITY_DIR=\"$TMPDIR/test-capacity\" make test.\n\n" +
 			"Secrets: never write a value into a file, a commit, a log, a note or a command, and never ask Zach to paste one into a reply.\n\n" +
 			"- A key the repository's work always needs goes under secrets: in environment.yaml, by its name in the secret catalog, with a why that says in plain English what uses it. " +
 			"The file only asks. Then ask Zach to register it if it is not registered yet, and to grant it to this repository, with this link in the note: " +
