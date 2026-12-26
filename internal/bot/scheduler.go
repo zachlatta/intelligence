@@ -150,7 +150,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.tellSilentEnds(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
+	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.tellSilentEnds(ctx), e.tellTurnsOut(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
 		e.tendPosts(ctx), e.alertDelayed(ctx), e.alertAway(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx))
 	return errors.Join(errs...)
 }

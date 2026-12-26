@@ -98,6 +98,8 @@ type commsThread struct {
 	Topic    bot.Topic      `json:"topic"`
 	Messages []commsMessage `json:"messages"`
 	Earlier  int64          `json:"earlier"`
+	// Questions are those that wait on the owner, whole, oldest first.
+	Questions []commsMessage `json:"questions"`
 }
 
 func readCommsOverview(ctx context.Context, v viewer) (commsOverview, error) {
@@ -120,20 +122,28 @@ func readCommsOverview(ctx context.Context, v viewer) (commsOverview, error) {
 	return out, err
 }
 
+// commsMessageOf is m as the page shows it, without cards.
+func commsMessageOf(m bot.TopicMessage) commsMessage {
+	row := commsMessage{ID: m.ID, Sender: m.Sender, Bot: m.Bot, TurnID: m.TurnID, Body: m.Body, HTML: string(localMarkdown(m.Body)), Mentions: m.Mentions, Silent: m.Silent,
+		Refs: []commsRef{}, Reactions: m.Reactions, Cards: []botStreamCard{}, CreatedAt: m.CreatedAt}
+	for _, c := range m.Refs {
+		row.Refs = append(row.Refs, commsRef{Kind: c.Kind, ID: c.ID, Bot: c.Bot, Path: c.Path, Verified: c.Verified, Title: c.Title, Body: c.Body, Link: c.Link})
+	}
+	return row
+}
+
 func (a *app) readCommsThread(ctx context.Context, r *http.Request, v viewer, topic string) (commsThread, error) {
 	t, err := bot.ReadTopic(ctx, v.pool, v.acct.ID, topic, 0)
 	if err != nil {
 		return commsThread{}, err
 	}
-	out := commsThread{Topic: t.Topic, Messages: make([]commsMessage, 0, len(t.Messages)), Earlier: t.Earlier}
+	out := commsThread{Topic: t.Topic, Messages: make([]commsMessage, 0, len(t.Messages)), Earlier: t.Earlier, Questions: make([]commsMessage, 0, len(t.Questions))}
+	for _, m := range t.Questions {
+		out.Questions = append(out.Questions, commsMessageOf(m))
+	}
 	last := map[string]int{} // each turn's last message
 	for i, m := range t.Messages {
-		row := commsMessage{ID: m.ID, Sender: m.Sender, Bot: m.Bot, TurnID: m.TurnID, Body: m.Body, HTML: string(localMarkdown(m.Body)), Mentions: m.Mentions, Silent: m.Silent,
-			Refs: []commsRef{}, Reactions: m.Reactions, Cards: []botStreamCard{}, CreatedAt: m.CreatedAt}
-		for _, c := range m.Refs {
-			row.Refs = append(row.Refs, commsRef{Kind: c.Kind, ID: c.ID, Bot: c.Bot, Path: c.Path, Verified: c.Verified, Title: c.Title, Body: c.Body, Link: c.Link})
-		}
-		out.Messages = append(out.Messages, row)
+		out.Messages = append(out.Messages, commsMessageOf(m))
 		if m.Sender == bot.SenderBot && m.TurnID != "" {
 			last[m.TurnID] = i
 		}
@@ -466,7 +476,8 @@ func (a *app) commsReact(account int64, _ bot.Actor) http.HandlerFunc {
 
 // botTurnComms: POST /api/bot-turns/{id}/comms/{op}, for the bot whose turn it is: channels {},
 // topics {"channel"?, "status"?}, read {"topic"}, post (bot.CommsPost; 201 bot.CommsPosted, with
-// what became of each wake), react {"message", "emoji", "remove"?} and resolve {"topic", "decision"?}.
+// what became of each wake), react {"message", "emoji", "remove"?}, resolve {"topic", "decision"?},
+// withdraw {"topic", "why", "question"?}, settle {"topic", "ref", "question"?} and, for the primary bot, turns {"topic"}.
 func (a *app) botTurnComms(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, turn := r.Context(), r.PathValue("id")
@@ -532,6 +543,34 @@ func (a *app) botTurnComms(acct accounts.Account, host string) http.HandlerFunc 
 				return
 			}
 			out, err = a.bots.HostResolveTopic(ctx, acct.ID, host, turn, req.Topic, req.Decision)
+		case "withdraw":
+			var req struct {
+				Topic    string `json:"topic"`
+				Why      string `json:"why"`
+				Question int64  `json:"question"`
+			}
+			if !decodeBot(w, r, &req) {
+				return
+			}
+			out, err = a.bots.HostWithdrawQuestion(ctx, acct.ID, host, turn, req.Topic, req.Why, req.Question)
+		case "settle":
+			var req struct {
+				Topic    string  `json:"topic"`
+				Ref      bot.Ref `json:"ref"`
+				Question int64   `json:"question"`
+			}
+			if !decodeBot(w, r, &req) {
+				return
+			}
+			out, err = a.bots.HostSettleQuestion(ctx, acct.ID, host, turn, req.Topic, req.Ref, req.Question)
+		case "turns":
+			var req struct {
+				Topic string `json:"topic"`
+			}
+			if !decodeBot(w, r, &req) {
+				return
+			}
+			out, err = a.bots.HostMoreTurns(ctx, acct.ID, host, turn, req.Topic)
 		default:
 			http.NotFound(w, r)
 			return

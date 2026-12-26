@@ -213,6 +213,7 @@ INSERT INTO comms_topics (id, account_id, channel_id, title, status, waiting_sin
 	({topic open}, ACCT, {channel}, 'The path', 'open', NULL, now());
 INSERT INTO comms_messages (account_id, topic_id, sender_type, sender_bot_id, body) VALUES
 	(ACCT, {topic of a bot}, 'bot', {moss}, 'First'), (ACCT, {topic of a bot}, 'bot', {fern}, '@owner which wood?'), (ACCT, {topic of nobody}, 'owner', NULL, 'Hello');
+UPDATE comms_topics t SET asking_message_ids = ARRAY(SELECT max(m.id) FROM comms_messages m WHERE m.topic_id = t.id AND m.sender_type = 'bot' HAVING count(*) > 0) WHERE t.status = 'waiting_owner';
 `
 
 var seedID = regexp.MustCompile(`\{([a-z][a-z0-9 ,-]*)\}`)

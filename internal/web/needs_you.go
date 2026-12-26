@@ -32,6 +32,9 @@ const needsYouMost = 200
 // needsYouRunes is how much of what is asked, and as much again of why, a row carries.
 const needsYouRunes = 260
 
+// needsYouTopicRunes is how much of a topic's questions: whole, as the row is where they are read.
+const needsYouTopicRunes = 20_000
+
 // needsYouPostRunes is how much of a bot's own words about it: the row shows two lines, and all of it opened.
 const needsYouPostRunes = 600
 
@@ -178,7 +181,7 @@ type needsYou struct {
 // needsYouQuery reads the list. It has no parameter, the limit neither: Postgres then plans it once for each
 // connection, where one with a parameter it plans anew at first, and maybe always. The view is large, and
 // planning it takes longer than running it.
-var needsYouQuery = `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, 2000), action, revision,
+var needsYouQuery = `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, CASE kind WHEN 'topic' THEN ` + strconv.Itoa(needsYouTopicRunes) + ` ELSE 2000 END), action, revision,
 		asked_at, older, advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot, more_waiting, link,
 		coalesce(post_id::text, ''), post_bot_name, post_title, left(post_body, 4000),
 		CASE WHEN (SELECT count(*) FROM unnest(group_ids) g WHERE position('/workflow-proposals/' || g IN lower(post_title || ' ' || post_body)) > 0) > 1 THEN ''
@@ -285,7 +288,7 @@ func readBotUpdateGroupsByKey(ctx context.Context, p *pgxpool.Pool, keys []strin
 	return out, rows.Err()
 }
 
-// needsYouText says in one line what a row of kind asks.
+// needsYouText says in one line what a row of kind asks: of a topic, all of it.
 func needsYouText(kind, title, detail string) string {
 	title = needsYouPlain(title)
 	if kind == "goal" || kind == "decision" { // a bot's words to the owner: their details are in the chat
@@ -295,8 +298,8 @@ func needsYouText(kind, title, detail string) string {
 	case "goal":
 		return clipTo(strings.ReplaceAll(botQuestionText(detail), "\n", " "), needsYouRunes)
 	case "topic":
-		if detail = needsYouPlain(detail); detail != "" {
-			return clipTo("“"+title+"”: "+detail, needsYouRunes)
+		if detail = plainLine(detail, needsYouTopicRunes); detail != "" {
+			return "“" + title + "”: " + detail
 		}
 		return "“" + title + "”"
 	case "failed":

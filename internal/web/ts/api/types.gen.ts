@@ -585,6 +585,7 @@ export interface CommsTopic {
   unread: number;
   queued: string[];
   working: string[];
+  asking: number[];
 }
 
 export interface CommsRef {
@@ -643,6 +644,7 @@ export interface CommsThread {
   topic: CommsTopic;
   messages: CommsMessage[];
   earlier: number;
+  questions: CommsMessage[];
 }
 
 export interface CommsPostRequest {

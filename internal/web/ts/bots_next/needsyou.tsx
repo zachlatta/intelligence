@@ -762,7 +762,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         </span>
         <time dateTime={n.askedAt} title={`Waits for ${wait.long}`} aria-label={`waits for ${wait.long}`} className="shrink-0 text-[12.5px] tabular-nums text-muted">{wait.short}</time>
       </span>
-      <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
+      <span ref={setAsk} data-ask className={cx("text-[13.5px] text-fg-2 wrap-anywhere", n.kind !== "topic" ? "line-clamp-2" : !opened && "line-clamp-[12]")}>{n.text}</span>
       <NeedAdvice need={n} />
       {!n.postText && more}
     </>
@@ -775,12 +775,17 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
     }
   };
   // on a phone one button goes beside the words; two would leave them too little room
-  const beside = !opened && n.action !== "decide" && n.kind !== "failed" && n.kind !== "decision";
+  const topic = n.kind === "topic"; // its question is read here, all of it, and answered there
+  const beside = !topic && !opened && n.action !== "decide" && n.kind !== "failed" && n.kind !== "decision";
   const main = expandable ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
     : card ? <a href={card} onClick={open} className={body}>{what}</a> : chat ? <Link to={chat} className={body}>{what}</Link> : <div className={body}>{what}</div>;
   return (
     <li data-need={n.kind} data-need-id={n.id} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
       {n.postText ? <div className="flex min-w-0 flex-col gap-1">{main}<PostWords need={n} />{more}</div> : main}
+      {topic && (cut || opened) && (
+        <button type="button" data-more-words aria-expanded={opened} onClick={toggle}
+          className="tap flex items-center text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">{opened ? "Less" : "More"}</button>
+      )}
       {expandable && opened && <Whole need={n} card={card} busy={busy} act={act} close={() => setOpened(false)} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
         <Settling need={n} preview={preview} opened={opened} busy={busy} act={act} toggle={toggle} open={open} />
@@ -799,7 +804,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
 }
 
 /**
- * useCut says whether the two lines of a row leave out some of its words. It takes the element, not a
+ * useCut says whether the lines of a row leave out some of its words. It takes the element, not a
  * ref: a row that turns out cut goes from a link to a button, which mounts its words anew.
  */
 function useCut(el: HTMLElement | null, text: string): boolean {

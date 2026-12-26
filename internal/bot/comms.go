@@ -98,6 +98,7 @@ type Topic struct {
 	Unread        int64      `json:"unread"`
 	Queued        []string   `json:"queued"`  // slugs of the bots whose turn there waits
 	Working       []string   `json:"working"` // and of those at work on it
+	Asking        []int64    `json:"asking"`  // ids of the messages whose questions wait on the owner, oldest first
 }
 
 // Ref points at what a message rests on: an owner_message or run or proposal by ID, a page by Bot and Path.
@@ -144,6 +145,8 @@ type TopicView struct {
 	Topic    Topic          `json:"topic"`
 	Messages []TopicMessage `json:"messages"`
 	Earlier  int64          `json:"earlier"` // how many older messages it leaves out
+	// Questions are those that wait on the owner (Topic.Asking), whole, oldest first, also when Messages leaves them out.
+	Questions []TopicMessage `json:"questions"`
 }
 
 // Wake is what became of asking a bot to answer.
@@ -334,12 +337,12 @@ func slugsOf(ids string) string {
 var topicColumns = `t.id::text, t.channel_slug, t.title, t.status, t.owner_bot_slug, t.decision_summary, t.bot_turns_used, t.max_bot_turns, t.created_at, t.last_message_at,
 	t.waiting_since, t.message_count, t.last_message_id,
 	CASE WHEN t.last_sender_type = 'bot' THEN coalesce((SELECT lb.slug FROM bots lb WHERE lb.id = t.last_sender_bot_id), '') ELSE t.last_sender_type END,
-	t.last_message_preview, ` + slugsOf("t.bot_ids") + `, t.unread_count, ` + slugsOf("t.queued_bot_ids") + `, ` + slugsOf("t.working_bot_ids")
+	t.last_message_preview, ` + slugsOf("t.bot_ids") + `, t.unread_count, ` + slugsOf("t.queued_bot_ids") + `, ` + slugsOf("t.working_bot_ids") + `, t.asking_message_ids`
 
 func scanTopic(row pgx.Row) (Topic, error) {
 	var t Topic
 	err := row.Scan(&t.ID, &t.Channel, &t.Title, &t.Status, &t.OwnerBot, &t.Decision, &t.BotTurnsUsed, &t.MaxBotTurns, &t.CreatedAt, &t.LastMessageAt,
-		&t.WaitingSince, &t.Messages, &t.LastMessageID, &t.LastSender, &t.Preview, &t.Bots, &t.Unread, &t.Queued, &t.Working)
+		&t.WaitingSince, &t.Messages, &t.LastMessageID, &t.LastSender, &t.Preview, &t.Bots, &t.Unread, &t.Queued, &t.Working, &t.Asking)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -379,9 +382,14 @@ func ReadTopic(ctx context.Context, q Reader, account int64, id string, limit in
 	if limit <= 0 || limit > topicMessageLimit {
 		limit = topicMessageLimit
 	}
-	v := TopicView{Topic: t}
+	v := TopicView{Topic: t, Questions: []TopicMessage{}}
 	if v.Messages, err = topicMessages(ctx, q, `m.account_id = $1 AND m.topic_id = $2::uuid`, limit, account, id); err != nil {
 		return v, err
+	}
+	if len(t.Asking) > 0 {
+		if v.Questions, err = topicMessages(ctx, q, `m.topic_id = $1::uuid AND m.id = ANY($2::bigint[])`, len(t.Asking), id, t.Asking); err != nil {
+			return v, err
+		}
 	}
 	if len(v.Messages) == limit {
 		err = q.QueryRow(ctx, `SELECT count(*) FROM comms_messages WHERE topic_id = $1::uuid AND id < $2`, id, v.Messages[0].ID).Scan(&v.Earlier)
@@ -598,6 +606,8 @@ func commsBot(ctx context.Context, q querier, account int64, id string) (Bot, er
 type lockedTopic struct {
 	id, status, title, channel, ownerBot string
 	used, limit                          int
+	asking                               []int64 // the questions that wait on the owner, oldest first
+	turnsOut                             bool    // that its turns are used up was noted already, for the main bot or the owner
 }
 
 func lockTopic(ctx context.Context, tx pgx.Tx, account int64, id string) (lockedTopic, error) {
@@ -605,9 +615,9 @@ func lockTopic(ctx context.Context, tx pgx.Tx, account int64, id string) (locked
 	if !uuidRe.MatchString(t.id) {
 		return t, ErrNotFound
 	}
-	err := tx.QueryRow(ctx, `SELECT t.status, t.title, c.slug, coalesce(t.owner_bot_id::text, ''), t.bot_turns_used, t.max_bot_turns
+	err := tx.QueryRow(ctx, `SELECT t.status, t.title, c.slug, coalesce(t.owner_bot_id::text, ''), t.bot_turns_used, t.max_bot_turns, t.asking_message_ids, t.turns_out_message_id IS NOT NULL
 		FROM comms_topics t JOIN comms_channels c ON c.id = t.channel_id WHERE t.id = $1::uuid AND t.account_id = $2 FOR NO KEY UPDATE OF t`, t.id, account).
-		Scan(&t.status, &t.title, &t.channel, &t.ownerBot, &t.used, &t.limit)
+		Scan(&t.status, &t.title, &t.channel, &t.ownerBot, &t.used, &t.limit, &t.asking, &t.turnsOut)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -773,9 +783,12 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			}
 		}
 		t.limit = max(t.limit, t.used+topicHeadroom)
-		t.status = TopicOpen
+		t.status, t.asking = TopicOpen, nil
 	} else if out.Escalated && t.status != TopicResolved {
-		t.status = TopicWaitingOwner // the one way a topic asks the owner: needs_you lists it while it does
+		// the one way a topic asks the owner: needs_you lists its questions while they wait
+		if err := askTx(ctx, tx, from, &t, id); err != nil {
+			return out, err
+		}
 	}
 	full := false
 	if t.status != TopicResolved { // a late final answer in a resolved topic starts nothing
@@ -787,16 +800,28 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 	}
+	toMain := false // that its turns are used up is for the account's main bot, not the owner
 	if full {
-		t.status = TopicWaitingOwner
-	}
-	if out.Notice = refusalNote(out.Wakes, t, full); out.Notice != "" {
-		if err := topicNoteTx(ctx, tx, account, t.id, turnOf(from), out.Notice, now); err != nil {
+		if toMain, err = hasTopicsMainBot(ctx, tx, account); err != nil {
 			return out, err
 		}
 	}
+	var note int64
+	if out.Notice = refusalNote(out.Wakes, t, full, toMain); out.Notice != "" {
+		if note, err = insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem, turn: turnOf(from), body: out.Notice}, now); err != nil {
+			return out, err
+		}
+	}
+	if full && !t.turnsOut && !toMain { // nobody else to see to it: the owner is asked, as the note says
+		t.status, t.asking = TopicWaitingOwner, append(t.asking, note)
+	}
 	if err := saveTopic(ctx, tx, t, now); err != nil {
 		return out, err
+	}
+	if full && !t.turnsOut {
+		if _, err := tx.Exec(ctx, `UPDATE comms_topics SET turns_out_message_id = $2, turns_out_told_at = CASE WHEN NOT $3 THEN $4::timestamptz END WHERE id = $1`, t.id, note, toMain, now); err != nil {
+			return out, err
+		}
 	}
 	if from.isBot() && from.turn.Kind == KindComms && from.turn.TopicID != nil && *from.turn.TopicID == t.id {
 		// not replied, which says that its final answer is in too (finalAnswerInTopicTx)
@@ -890,9 +915,10 @@ func topicNoteTx(ctx context.Context, tx pgx.Tx, account int64, topic, turn, tex
 
 func saveTopic(ctx context.Context, tx pgx.Tx, t lockedTopic, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE comms_topics SET status = $2, owner_bot_id = nullif($3, '')::uuid, bot_turns_used = $4, max_bot_turns = $5, last_message_at = $6,
-			waiting_since = CASE WHEN $2 <> 'waiting_owner' THEN NULL WHEN status = 'waiting_owner' THEN waiting_since ELSE $6 END,
+			asking_message_ids = coalesce($7::bigint[], '{}'),
+			waiting_since = CASE WHEN $2 = 'waiting_owner' THEN coalesce((SELECT min(m.created_at) FROM comms_messages m WHERE m.id = ANY($7::bigint[])), waiting_since, $6) END,
 			resolved_at = CASE WHEN $2 = 'resolved' THEN coalesce(resolved_at, $6) END
-		WHERE id = $1`, t.id, t.status, t.ownerBot, t.used, t.limit, now)
+		WHERE id = $1`, t.id, t.status, t.ownerBot, t.used, t.limit, now, t.asking)
 	return err
 }
 
@@ -1015,7 +1041,7 @@ func queueWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 
 // refusalNote is what the topic is told of the wakes that were refused, "" when none was: a refused
 // wake is never lost in silence.
-func refusalNote(wakes []Wake, t lockedTopic, full bool) string {
+func refusalNote(wakes []Wake, t lockedTopic, full, toMain bool) string {
 	var not []string
 	for _, w := range wakes {
 		if w.Status == WakeRefused {
@@ -1027,7 +1053,11 @@ func refusalNote(wakes []Wake, t lockedTopic, full bool) string {
 	}
 	note := "Not woken: " + strings.Join(not, "; ") + "."
 	if full {
-		note = fmt.Sprintf("Topic paused at %d/%d bot turns: waiting for the owner, or for someone to resolve it. ", t.used, t.limit) + note
+		who := "the owner"
+		if toMain {
+			who = "the main bot to give it more"
+		}
+		note = fmt.Sprintf("Topic paused at %d/%d bot turns: waiting for %s, or for someone to resolve it. ", t.used, t.limit, who) + note
 	}
 	return note
 }

@@ -168,7 +168,7 @@ function Faces({ slugs }: { slugs: readonly string[] }): ReactNode {
 }
 
 const turnsUsed = (t: CommsTopic): ReactNode => (
-  <span data-turns className="shrink-0 tabular-nums" title={`Bots' posts have woken bots ${t.botTurnsUsed} times here; at ${t.maxBotTurns} it waits on you`}>{t.botTurnsUsed}/{t.maxBotTurns}</span>
+  <span data-turns className="shrink-0 tabular-nums" title={`Bots' posts have woken bots ${t.botTurnsUsed} times here; at ${t.maxBotTurns} they wake no more until you write, or your main bot allows more`}>{t.botTurnsUsed}/{t.maxBotTurns}</span>
 );
 
 function Topics({ live, overview, channel, topic, add }: { live: ChannelsLive; overview: CommsOverview | null; channel: string; topic: string; add: () => void }): ReactNode {
@@ -260,13 +260,29 @@ function Thread({ live, overview, channel, id }: { live: ChannelsLive; overview:
           {thread && <OutlinerPlaces messages={thread.messages}>{thread.messages.map((m) => <Message key={m.id} m={m} live={live} topic={id} />)}</OutlinerPlaces>}
           {t && <AtWork t={t} />}
           {t?.status === "resolved" && <p data-decision className="rounded-xl bg-green-bg px-3.5 py-2 text-[13.5px] text-fg"><strong className="text-green">Resolved.</strong> {t.decision}</p>}
-          {t?.status === "waiting_owner" && <p className="rounded-xl bg-orange-bg px-3.5 py-2 text-[13.5px] text-orange" role="status">This waits on you. Reply, or resolve it.</p>}
+          {t?.status === "waiting_owner" && <Questions list={thread?.questions ?? []} />}
         </div>
       </div>
       {thread && <div className="shrink-0 px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-1">
         <TopicBox key={id} id={id} enabled={overview?.enabled ?? []} label="Reply in the topic" placeholder={t?.status === "resolved" ? "Reply to reopen it…" : "Reply… @bot asks, @_bot tells"} send={(text) => live.reply(id, text)} />
       </div>}
     </div>
+  );
+}
+
+/** Questions is what the topic waits on the reader for, each question whole with who asked, however long ago. */
+function Questions({ list }: { list: readonly CommsMessage[] }): ReactNode {
+  const roster = useApp((s) => s.roster);
+  return (
+    <section data-questions aria-label="Waits on you" className="flex flex-col gap-2.5 rounded-xl bg-orange-bg px-3.5 py-2.5 text-[13.5px]">
+      <p role="status" className="text-orange">{list.length > 1 ? `${list.length} questions wait on you. Your reply answers them.` : "This waits on you. Reply, or resolve it."}</p>
+      {list.map((m) => (
+        <div key={m.id} data-question={m.id} className="min-w-0">
+          <p className="flex items-center gap-2"><span className="truncate font-semibold">{m.sender === "bot" ? (botBySlug(roster, m.bot)?.name ?? m.bot) : "Channels"}</span><Time at={m.createdAt} className="shrink-0 text-xs text-muted" /></p>
+          <TopicText html={m.html} names={[...m.mentions, ...m.silent, "owner"]} mine={false} />
+        </div>
+      ))}
+    </section>
   );
 }
 

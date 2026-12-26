@@ -313,6 +313,7 @@ def needs(browser):
     expect(row).to_contain_text("Restart the feed")
     control("comms", turn=ids["chief"], topic=ids["waits"], text="@owner still waiting.")
     expect(row).to_contain_text("still waiting")
+    expect(row).to_contain_text("may I restart it now?")  # both questions, each whole
     expect(row).to_have_count(1)
     page.locator("[data-roster] [data-views]").get_by_role("link", name="Needs you").click()
     expect(page.locator("li[data-bot]")).to_have_count(0)

@@ -13,7 +13,7 @@ import { FakeEventSource } from "./testutil/eventsource.ts";
 
 const topic = (id: string, over: Partial<CommsTopic> = {}): CommsTopic => ({
   id, channel: "general", title: `Topic ${id}`, status: "open", ownerBot: "", decision: "", botTurnsUsed: 0, maxBotTurns: 12, createdAt: "2026-01-01T00:00:00Z",
-  lastMessageAt: "2026-01-01T00:00:00Z", waitingSince: null, messages: 1, lastMessageId: 1, lastSender: "owner", preview: "Hello", bots: [], unread: 0, queued: [], working: [], ...over,
+  lastMessageAt: "2026-01-01T00:00:00Z", waitingSince: null, messages: 1, lastMessageId: 1, lastSender: "owner", preview: "Hello", bots: [], unread: 0, queued: [], working: [], asking: [], ...over,
 });
 const message = (id: number, over: Partial<CommsMessage> = {}): CommsMessage => ({
   id, sender: "bot", bot: "alpha-bot", turnId: "", body: "Hi", html: "<p>Hi</p>", mentions: [], silent: [], refs: [], reactions: [], cards: [], createdAt: "2026-01-01T00:00:00Z", ...over,
@@ -141,7 +141,7 @@ describe("the Channels view", () => {
     const said = message(7, { html: "<p>Ask @beta-bot, tell @_gamma-bot</p>", mentions: ["beta-bot"], silent: ["gamma-bot"], reactions: [{ emoji: "✅", by: ["owner", "beta-bot"] }], refs: [
       { kind: "owner_message", id: "1", bot: "", path: "", verified: true, title: "To Alpha", body: "You may restart it.", link: "/bots/alpha-bot?message=1" },
       { kind: "owner_message", id: "2", bot: "", path: "", verified: false, title: "", body: "", link: "" }] });
-    show(overview({ topics: [t] }), { topic: t, messages: [said, message(8, { sender: "system", bot: "", body: "Paused here." })], earlier: 0 });
+    show(overview({ topics: [t] }), { topic: t, messages: [said, message(8, { sender: "system", bot: "", body: "Paused here." })], earlier: 0, questions: [] });
     expect($(".mention").textContent).toBe("@beta-bot");
     expect($(".mention-silent").textContent).toBe("@_gamma-bot");
     expect($("[data-ref=verified]").textContent).toContain("You may restart it.");
@@ -156,7 +156,7 @@ describe("the Channels view", () => {
     await click("[data-resolve]");
     expect(calls.slice(1).map((c) => [c.path, c.body])).toEqual([
       ["/api/comms/messages/7/reactions", { emoji: "✅", remove: true }], ["/api/comms/messages/7/reactions", { emoji: "👀", remove: false }], ["/api/comms/topics/t-1/resolve", {}]]);
-    show(overview(), { topic: { ...t, status: "resolved", decision: "Done." }, messages: [said], earlier: 0 });
+    show(overview(), { topic: { ...t, status: "resolved", decision: "Done." }, messages: [said], earlier: 0, questions: [] });
     expect($("[data-resolve]").textContent).toContain("Reopen");
     expect($("[data-decision]").textContent).toContain("Done.");
 
@@ -184,7 +184,7 @@ describe("the Channels view", () => {
     const t = topic("t-1");
     open("/bots/channels/general/t-1");
     engine.boot = { ...engine.boot, outliner };
-    show(overview(), { topic: t, messages: [says(1, "a1"), says(2, "a2")], earlier: 0 });
+    show(overview(), { topic: t, messages: [says(1, "a1"), says(2, "a2")], earlier: 0, questions: [] });
     expect(cards()).toEqual(["a2"]);
     const frame = $("[data-outliner-card=a2] iframe") as HTMLIFrameElement;
     expect([frame.src, frame.getAttribute("sandbox")]).toEqual([url, "allow-scripts allow-forms allow-same-origin"]);
@@ -192,12 +192,29 @@ describe("the Channels view", () => {
     frame.focus();
     window.dispatchEvent(new Event("blur"));
     await new Promise((r) => setTimeout(r, 5));
-    show(overview(), { topic: t, messages: [says(1, "a1"), says(2, "a2"), says(3, "a3")], earlier: 0 });
+    show(overview(), { topic: t, messages: [says(1, "a1"), says(2, "a2"), says(3, "a3")], earlier: 0, questions: [] });
     expect([cards(), $("[data-outliner-card=a2] iframe") === frame]).toEqual([["a2"], true]);
     let went = 0;
     $("[data-outliner-card=a2]").scrollIntoView = () => void went++;
     await click("[data-outliner-above] button");
     expect(went).toBe(1);
+  });
+
+  test("a topic that waits shows each question whole, with who asked, whatever was said since", () => {
+    open("/bots/channels/general/t-1");
+    const t = topic("t-1", { status: "waiting_owner", asking: [1, 2] });
+    const one = message(1, { html: "<p>@owner cedar or pine?</p>" });
+    const two = message(2, { bot: "beta-bot", html: "<p>@owner red or blue?</p>" });
+    const since = [3, 4, 5].map((id) => message(id, { html: "<p>Noted.</p>" }));
+    show(overview({ topics: [t] }), { topic: t, messages: since, earlier: 2, questions: [one, two] });
+    const asked = [...document.querySelectorAll<HTMLElement>("[data-question]")].map((q) => q.textContent ?? "");
+    expect(asked.length).toBe(2);
+    expect(asked[0]).toContain("cedar or pine?");
+    expect(asked[1]).toContain("red or blue?");
+    expect($("[data-questions]").textContent).toContain("2 questions wait on you");
+    expect($("[data-questions]").textContent).not.toContain("Noted.");
+    show(overview(), { topic: { ...t, status: "open", asking: [] }, messages: since, earlier: 2, questions: [] });
+    expect(document.querySelector("[data-questions]")).toBeNull();
   });
 
   test("a topic that waits is counted beside Channels and opens from Needs you", async () => {
@@ -208,6 +225,7 @@ describe("the Channels view", () => {
     expect($("[data-view-count=channels]").textContent).toBe("1");
     const go = $("[data-need=topic] a") as HTMLAnchorElement;
     expect(go.getAttribute("href")).toBe("/bots/channels/general/t-1");
+    expect($("[data-need=topic] [data-ask]").className).not.toContain("line-clamp-2"); // the question is read here, not two lines of it
     await new Promise((r) => setTimeout(r, 0));
     flushSync(() => go.click());
     expect(engine.router.route.topic).toBe("t-1");

@@ -789,6 +789,12 @@ body.bots-next-body {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 4;
 }
+#bots-next .line-clamp-\[12\] {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 12;
+}
 #bots-next .block {
   display: block;
 }

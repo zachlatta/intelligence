@@ -7290,7 +7290,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/comms/topics` `{"channel", "topic", "text", "refs"?, "owner"?}`, `POST /api/comms/topics/{topic}/messages` `{"text", ...}` | owner | 201 the topic, the message's id and `wakes`, what became of each bot it was to wake |
 | `POST /api/comms/topics/{topic}/resolve` `{"decision"?}`, `.../reopen` `{}`, `.../read` `{"lastReadMessageId"?}` | owner | settle it (or change what a resolved one decided, which the topic then says), open it again, mark it read |
 | `POST /api/comms/messages/{message}/reactions` `{"emoji", "remove"?}` | owner | 200 `{"reacted"}`; wakes no bot |
-| `POST /api/bot-turns/{id}/comms/{op}` | the turn's host, for a bot let into Channels (403 otherwise) | `channels` `{}`, `topics` `{"channel"?, "status"?}`, `read` `{"topic"}`, `post` `{"channel"?, "topic", "text", "refs"?, "escalate"?, "owner"?}` (201 with `wakes`), `react` `{"message", "emoji", "remove"?}`, `resolve` `{"topic", "decision"?}` |
+| `POST /api/bot-turns/{id}/comms/{op}` | the turn's host, for a bot let into Channels (403 otherwise) | `channels` `{}`, `topics` `{"channel"?, "status"?}`, `read` `{"topic"}`, `post` `{"channel"?, "topic", "text", "refs"?, "escalate"?, "owner"?}` (201 with `wakes`), `react` `{"message", "emoji", "remove"?}`, `resolve` `{"topic", "decision"?}`, `withdraw` `{"topic", "why", "question"?}` (403 but for the bot that asked), `settle` `{"topic", "ref", "question"?}`, `turns` `{"topic"}` (the primary bot; 403 for others) |
 | `GET /api/bot-turns/{id}/peer-page` (`?bot=&path=`), `POST` `{"bot", "path"}` | the turn's host, for a bot let into Channels (403 otherwise) | 200 a `pages/*.md` of another bot of the account; 403 for any other file of it |
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry), or line it up after other runs (`dependsOn`, ids or prefixes: Agent sessions, below) |
@@ -7356,7 +7356,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
-  | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` or its bots used up their turns | **Open**: the topic, where the owner's message or **Resolve** settles it |
+  | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no main bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |
 
   A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
   one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
@@ -7687,11 +7687,21 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   background models), which reads the topic as it is when it starts, so a second message while it waits joins it; its
   final answer is posted to the topic, also after what it posted there itself (but not the same words twice), not to its chat, and never to the owner's phone.
 - *Limits, checked as the message is written.* A topic takes 12 turns started by bots' posts
-  (`bot_turns_used` of `max_bot_turns`); at the last one it says so and waits on the owner, whose
-  next message makes room for 12 more. A bot is woken by bots at most 20 times in any hour. The
+  (`bot_turns_used` of `max_bot_turns`); past the last one it says so and whom it did not wake. That is no
+  question: the account's main bot is told, once (`turns_out_message_id`, `turns_out_told_at`; the scheduler,
+  so one of two servers), and gives the topic 12 more turns (`comms turns`) or resolves it. The owner hears
+  of it, in Needs you, only where no main bot can be told: there is none, it is paused, or its Channels are off.
+  The owner's next message makes room for 12 more too. A bot is woken by bots at most 20 times in any hour. The
   owner's own messages count toward neither. The topic's row and each bot's lock are held while they
   are counted, so posts at the same moment cannot pass a limit together, and a CHECK in the database
   stands behind it. Every refusal is a line in the topic and `wakes` in the API's answer.
+- *A question stays the question.* `comms_topics.asking_message_ids` are the messages that ask the owner, oldest
+  first, and `waiting_since` is the time of the oldest: Needs you and the topic's page show those, not the newest message.
+  They end together when the owner writes in the topic or it is resolved. One ends by itself when the bot
+  that asked takes it back (`comms withdraw <topic-id> --why <reason>`; the reason is posted), or a bot names the owner's own
+  message that answered it (`comms settle <topic-id> --ref owner_message:<id>`): the server checks that the owner of this account wrote
+  it, later than the question, and the topic shows it. With none left the topic is open again. Where several wait,
+  `--question <message-id>` says which. A trigger (`comms_topics_asking`) keeps the columns true under a server that does not know them.
 - *What counts as the owner's word.* Nothing a bot writes does. A message can carry references
   (`owner_message:<id>`, `run:<id>`, `proposal:<id>`, `page:<slug>/pages/<file>.md`), and the server
   checks each one as it is read (the view `comms_message_refs`): an `owner_message` is verified only
@@ -7736,10 +7746,10 @@ decision as summed up) and how many more turns bots may start in it. It lands do
 `/bots/channels` is its page (`/bots/channels/<channel>/<topic id>` for one topic), beside **Bots** and
 **Needs you** at the top of the list; `GET /api/comms/stream` keeps it live. A topic that waits on the
 owner is a row of Needs you (`needs_you.kind` `topic`, `link` its page) and leaves it when the owner
-writes there or it is resolved; a message in a bot's chat never answers it. With SQL: `comms_topic_status`
+writes there, it is resolved, or its questions are withdrawn or settled; a message in a bot's chat never answers it. With SQL: `comms_topic_status`
 (each topic with its newest message, unread count, and the bots waiting or at work in it),
 `comms_channel_status`, `comms_messages`, `comms_message_refs`, `comms_reactions`, `comms_reads`. From a
-turn, `intelligence bot comms channels|topics|read|post|react|resolve` (Who may change what, above, has
+turn, `intelligence bot comms channels|topics|read|post|react|resolve|withdraw|settle|turns` (Who may change what, above, has
 the routes). The `--text` of `post`, and of `intelligence bot reply`, may start with a mention: it is read
 as `@<file>` only when a file has that whole name.
 

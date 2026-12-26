@@ -174,9 +174,10 @@ func TestChannelsTurnRoutes(t *testing.T) {
 		}
 	}
 
-	ops := []string{"/comms/channels", "/comms/topics", "/comms/read", "/comms/post", "/comms/react", "/comms/resolve", "/peer-page"}
+	ops := []string{"/comms/channels", "/comms/topics", "/comms/read", "/comms/post", "/comms/react", "/comms/resolve", "/comms/withdraw", "/comms/settle", "/comms/turns", "/peer-page"}
 	bodies := map[string]string{"/comms/read": `{"topic":"` + p.Topic.ID + `"}`, "/comms/resolve": `{"topic":"` + p.Topic.ID + `"}`, "/comms/post": `{"channel":"general","topic":"x","text":"y"}`,
-		"/comms/react": fmt.Sprintf(`{"message":%d,"emoji":"👀"}`, p.Message.ID), "/peer-page": `{"bot":"beta-bot","path":"pages/plan.md"}`}
+		"/comms/react": fmt.Sprintf(`{"message":%d,"emoji":"👀"}`, p.Message.ID), "/peer-page": `{"bot":"beta-bot","path":"pages/plan.md"}`,
+		"/comms/withdraw": `{"topic":"` + p.Topic.ID + `","why":"x"}`, "/comms/settle": `{"topic":"` + p.Topic.ID + `","ref":{"kind":"owner_message","id":"1"}}`, "/comms/turns": `{"topic":"` + p.Topic.ID + `"}`}
 	refused := func(who string, headers map[string]string, want ...int) {
 		t.Helper()
 		for _, op := range ops {
@@ -259,7 +260,7 @@ func TestNeedsYouHasATopicThatWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(needs.Items) != 1 || needs.Items[0].Kind != "topic" || !strings.HasPrefix(needs.Items[0].Link, "/bots/channels/general/") || !strings.Contains(needs.Items[0].Text, "still waiting") {
+	if len(needs.Items) != 1 || needs.Items[0].Kind != "topic" || !strings.HasPrefix(needs.Items[0].Link, "/bots/channels/general/") || !strings.Contains(needs.Items[0].Text, "alpha-bot: @owner may I restart it?") || !strings.Contains(needs.Items[0].Text, "alpha-bot: @owner still waiting") {
 		t.Fatalf("needs you = %+v", needs)
 	}
 	id := strings.TrimPrefix(needs.Items[0].Link, "/bots/channels/general/")

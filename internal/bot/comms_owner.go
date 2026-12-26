@@ -80,7 +80,7 @@ func askedElsewhereTx(ctx context.Context, tx pgx.Tx, t Turn) error {
 func askedInTopicTx(ctx context.Context, tx pgx.Tx, t Turn) error {
 	var topic string
 	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT o.title FROM comms_messages m JOIN comms_topics o ON o.id = m.topic_id
-		WHERE m.turn_id = $1::uuid AND o.status = 'waiting_owner' AND o.waiting_since = m.created_at LIMIT 1), '')`, t.ID).Scan(&topic)
+		WHERE m.turn_id = $1::uuid AND o.status = 'waiting_owner' AND m.id = ANY(o.asking_message_ids) LIMIT 1), '')`, t.ID).Scan(&topic)
 	if err == nil && topic != "" {
 		err = conflict("this turn asked the owner already, in the topic %q, which is in their Needs you: one question is asked in one place", topic)
 	}
@@ -111,7 +111,8 @@ func (in PromptInput) topicRules() string {
 	var b strings.Builder
 	b.WriteString("\nThe owner can read this topic, and is told of nothing in it unless it waits on them. ")
 	fmt.Fprintf(&b, "What only they can decide, ask here: write @owner, or run `intelligence bot notify --reason decision --title <t> --body <b>`, "+
-		"which asks it in this topic and tells their phone. Either puts the topic in their Needs you, once. ")
+		"which asks it in this topic and tells their phone. Either puts the topic in their Needs you, once. "+
+		"Once your question needs them no more, `intelligence bot comms withdraw` it, or `settle` it with their message that answers it. ")
 	if in.Turn.AskedMessageID != 0 && in.Other.Asked != nil {
 		switch {
 		case in.Turn.Reports:
