@@ -100,6 +100,13 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	if err := materializeBotFiles(dir, a.Files, a.KeepFiles); err != nil {
 		return CommandResult{}, err
 	}
+	if main, err := w.existingBotDir(botLane{bot: a.BotID}); err != nil {
+		return CommandResult{}, err
+	} else if main != "" {
+		if err := layUnsaved(main, dir); err != nil {
+			return CommandResult{}, err
+		}
+	}
 	if err := materializeImages(dir, a.Attachments); err != nil {
 		return CommandResult{}, err
 	}
@@ -190,7 +197,8 @@ func (w *Watcher) finishBotContainerTurn(ctx context.Context, bc BotContainers, 
 }
 
 // collectBotContainer reads the turn's /work/bot back, then removes its container. A container
-// already gone (a restarted host with no record, an earlier collect) has nothing to give.
+// already gone (a restarted host with no record, an earlier collect) has nothing to give. What cannot be
+// saved is kept in the bot's folder on the host; the container stays when that fails, as it has the only copy.
 func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollectArgs) (CommandResult, error) {
 	rc, bc, err := w.botContainers()
 	if err != nil {
@@ -200,8 +208,13 @@ func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollect
 	if a.Discard {
 		// a canceled turn: what its agent left is not synced, so nothing is read
 	} else if dir, derr := bc.BotDir(a.TurnID); derr == nil {
-		if out, err = collectBotWorkspace(dir, a.Base); err != nil {
+		main := func() (string, error) { return w.botDir(botLane{bot: a.BotID}) }
+		var lost bool
+		if out, lost, err = collectBotFiles(&unsavedFiles{dir: dir, container: main}, a.Base); err != nil {
 			return CommandResult{}, err
+		}
+		if lost {
+			return CommandResult{BotFiles: &out}, nil
 		}
 	} else if !errors.Is(derr, runner.ErrNoRun) {
 		return CommandResult{}, derr

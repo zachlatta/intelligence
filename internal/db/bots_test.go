@@ -22,7 +22,7 @@ func TestBotsSchemaIsSiloedAndSelfDocumented(t *testing.T) {
 	}
 	_, annPool, bobPool := twoAccounts(t, d)
 
-	tables := []string{"bots", "bot_files", "bot_file_revisions", "bot_threads", "bot_messages", "bot_turns", "bot_routines", "bot_routine_firings", "bot_file_conflicts"}
+	tables := []string{"bots", "bot_files", "bot_file_revisions", "bot_threads", "bot_messages", "bot_turns", "bot_routines", "bot_routine_firings", "bot_file_conflicts", "bot_unsaved_files"}
 	for _, tbl := range append(tables, "bot_status", "bot_routine_status", "bot_thread_status") {
 		var comment *string
 		if err := d.Owner.QueryRow(ctx, `SELECT obj_description(('public.' || $1)::regclass, 'pg_class')`, tbl).Scan(&comment); err != nil {

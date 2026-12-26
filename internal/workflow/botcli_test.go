@@ -659,3 +659,45 @@ func TestBotCLIProposeReasonAndUnknownAskerNote(t *testing.T) {
 		t.Errorf("runId = %#v, want %q", body["runId"], testWorkflow)
 	}
 }
+
+// A file over the limit is refused before it is sent, in words that name the limit and its size, however
+// large it is; so is one that is not text, which JSON would change on the way.
+func TestBotCLIRefusesAFileThatCannotBeSaved(t *testing.T) {
+	t.Parallel()
+	calls, getenv, srv := botCLIServer(t)
+	at := filepath.Join(t.TempDir(), "note.md")
+	for name, c := range map[string]struct {
+		content string
+		want    []string
+	}{
+		"one byte over":       {strings.Repeat("x", 256<<10+1), []string{"256 KiB", "256.1 KiB", "MEMORY.md"}},
+		"over any text flag":  {strings.Repeat("x", 3<<20), []string{"256 KiB", "3072.0 KiB", "MEMORY.md"}},
+		"not UTF-8":           {"caf\xe9", []string{"UTF-8", "MEMORY.md"}},
+		"binary":              {"a\x00b", []string{"NUL", "MEMORY.md"}},
+		"exactly at the most": {strings.Repeat("x", 256<<10), nil},
+	} {
+		if err := os.WriteFile(at, []byte(c.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"file", "write", "--turn", testTurn}, {"file", "put", "chief"}} {
+			before := len(calls())
+			var out, errBuf bytes.Buffer
+			code := BotCLI(context.Background(), append(args, "--path", "MEMORY.md", "--content", "@"+at), getenv, strings.NewReader(""), &out, &errBuf, srv.Client())
+			sent := len(calls()) - before
+			if c.want == nil {
+				if code != 0 || sent != 1 {
+					t.Errorf("%s: %v = %d with %d calls (%s), want it sent", name, args, code, sent, errBuf.String())
+				}
+				continue
+			}
+			if code != 1 || sent != 0 || strings.Contains(errBuf.String(), "intelligence bot create") {
+				t.Errorf("%s: %v = %d with %d calls, want one clear line and nothing sent: %.300s", name, args, code, sent, errBuf.String())
+			}
+			for _, w := range c.want {
+				if !strings.Contains(errBuf.String(), w) {
+					t.Errorf("%s: %v said %.300q, want %q in it", name, args, errBuf.String(), w)
+				}
+			}
+		}
+	}
+}

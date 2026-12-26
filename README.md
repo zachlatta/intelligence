@@ -331,6 +331,7 @@ The hierarchy is hosts > workspaces > agents:
   you, below; `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot, or `whole-` and its id on a bot's answer that was put right; `goal_id`: the goal whose question it answers; `ack`: a bot's short word, before its answer, of what it is checking), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
+  `bot_unsaved_files` (files a turn left that could not be saved, why and where each is kept, and files near the size limit: Bots, Files that were not saved, below),
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
   `bot_run_wakes` (each ask, stall and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
@@ -7044,7 +7045,8 @@ skill's companion text files (scripts, templates and references beside it, up to
 bots are instructed to pass `provenance` naming the bot, turn ID and reason
 (`bot/<slug> (turn <turn-id>): <concise reason>`) on every shared skill change. A path is relative, at most 512
 bytes and 8 segments, with no `.` or `..` segment, leading `/`, backslash, NUL or other control
-character; content is UTF-8 of at most 256 KiB (413 past it). Every write is atomic with its
+character; content is UTF-8 of at most 256 KiB (413 past it; `intelligence bot file write|put` refuses it
+before sending, with the size and the limit). Every write is atomic with its
 `bot_file_revisions` row; `expectSha256` (or `new`) refuses a write over someone else's change
 (409). Full-text search (`to_tsvector('english', path || ' ' || content)`, GIN-indexed) is always
 filtered to one bot. `origin_class` says where content came from: `owner` (a browser), `bot` (a
@@ -7052,6 +7054,26 @@ chat turn), `routine` (a routine turn), `reflect` (a reflection), `external_untr
 approval token) or `system` (a template). Creating a bot seeds `SOUL.md`, `AGENTS.md` and
 `MEMORY.md` from its template (`blank`, `chief-of-staff` or `monitor`); `files` in the request
 replace any of them.
+
+**Files that were not saved** (`internal/hostclient/botunsaved.go`, `internal/bot/unsaved.go`). A turn's
+collect cannot take a file that is over 256 KiB, binary, not UTF-8, unreadable or not a regular file, one past
+the 8 MiB it returns, a symlink that leads out of the bot's folder, or a file past the 1,000 beside `SKILL.md` files.
+
+- **It is kept.** The next turn's layout writes the saved version over the file, so the collect first copies it
+  whole to `unsaved/<checksum>-<name>` in the bot's main folder (moved there when it cannot be copied); the same
+  content is there once, and nothing there is written over or removed but by the bot. A layout, or a
+  gate's refresh, does the same with such a file that no collect saw (a canceled turn's), which is not reported. A file beside a
+  `SKILL.md` that the server never had stays in its place, as no layout touches it. A container's are copied to
+  the bot's folder on its host, and into `/work/bot/unsaved` of its next container there.
+- **The bot is told.** A collect runs once its turn is over, so the bot's next turn, in any thread, starts with
+  each file, its size, why, and the host and path it is kept at. `bot_unsaved_files` has a row for each. A row is told once (again when the
+  turn that was told failed or was canceled), and the same content left again is the same row. It is resolved when the file is
+  saved, or deleted, after that. Links to the bot's own shared files are no loss, and nothing is said of them.
+- **Near the limit.** A saved file of 200 KiB or more is a row too (`near_limit`), told once until it is smaller:
+  at once in the answer of an `intelligence bot file write` (`warning`), else at the start of the next turn.
+
+For example, what is open now: `SELECT b.slug, u.path, u.reason, u.size_bytes, u.host, u.kept_path, u.told_turn_id FROM
+bot_unsaved_files u JOIN bots b ON b.id = u.bot_id WHERE u.resolved_at IS NULL ORDER BY u.created_at DESC`.
 
 **About you** (`internal/bot/owner_rules.go`, `owner_profile.go`). One text of at most 16 KiB for the
 whole account: who the owner is and how they want every bot to work. It is kept in `bot_owner_rules`,
@@ -7972,7 +7994,7 @@ turn settling asks for the next as soon as it is due:
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
   workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,
-  symlinked or binary file) that differ from the checksums it started with (`base_files`); they
+  symlinked or binary file: Files that were not saved, below) that differ from the checksums it started with (`base_files`); they
   are written to `bot_files` as the turn (`origin_class` `bot`, `routine` or `reflect`, with revisions), and a
   file deleted there is deleted. A file another turn or the owner saved meanwhile is merged
   against the turn's starting copy (`internal/bot/merge.go`): a daily note keeps the lines of both,

@@ -16,6 +16,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // BotCLIUsage is the help of `intelligence bot`.
@@ -379,6 +382,34 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	stdinUsed := false
 	readText := func(flagName, raw string) (string, error) {
 		return readTextFlag(flagName, raw, stdin, &stdinUsed)
+	}
+	// fileText reads a bot file's content from --content; code is not 0 when it cannot be one (2: the command is
+	// wrong), which it has said. JSON would send text that is not UTF-8 changed.
+	fileText := func() (data string, code int) {
+		data, err := readText("--content", *content)
+		why := ""
+		var long *textTooLongError
+		switch size := int64(len(data)); {
+		case errors.As(err, &long):
+			is := "over 1024 KiB" // of standard input it read no more
+			if st, serr := os.Stat(strings.TrimPrefix(*content, "@")); serr == nil && *content != "-" {
+				is = kibOf(st.Size())
+			}
+			why = "it is " + is + tooLarge
+		case err != nil:
+			return "", usage(err)
+		case size > hostclient.BotFileMaxBytes:
+			why = "it is " + kibOf(size) + tooLarge
+		case !utf8.ValidString(data):
+			why = "it is not UTF-8 text, and a bot file must be"
+		case strings.ContainsRune(data, 0):
+			why = "it is binary (it has a NUL byte), and a bot file must be UTF-8 text"
+		}
+		if why != "" {
+			fmt.Fprintf(stderr, "%s was not saved: %s\n", *path, why)
+			return "", 1
+		}
+		return data, 0
 	}
 	bot := func() (string, error) {
 		if len(pos) == 0 || !botRefRe.MatchString(pos[0]) {
@@ -840,9 +871,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			switch sub {
 			case "put", "write":
-				data, err := readText("--content", *content)
-				if err != nil {
-					return usage(err)
+				data, code := fileText()
+				if code != 0 {
+					return code
 				}
 				return withToken(http.MethodPut, "/api/bots/"+ref+"/files", map[string]string{"path": *path, "content": data, "expectSha256": *expect})
 			case "rm", "delete":
@@ -860,9 +891,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			req["query"] = strings.Join(pos, " ")
 		}
 		if op == "write" {
-			data, err := readText("--content", *content)
-			if err != nil {
-				return usage(err)
+			data, code := fileText()
+			if code != 0 {
+				return code
 			}
 			req["content"] = data
 		}
@@ -1209,4 +1240,13 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 		req["about"] = ids
 	}
 	return req, nil
+}
+
+// tooLarge ends why a file past hostclient.BotFileMaxBytes is not saved.
+const tooLarge = ", and a bot file may be at most 256 KiB. Shorten it, or split it into several files"
+
+// kibOf is size bytes in KiB, rounded up to a tenth, so a file over the limit never reads as at it.
+func kibOf(size int64) string {
+	tenths := (size*10 + 1023) / 1024
+	return fmt.Sprintf("%d.%d KiB", tenths/10, tenths%10)
 }

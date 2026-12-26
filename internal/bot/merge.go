@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"regexp"
 	"slices"
@@ -779,7 +780,12 @@ func turnWrite(ctx context.Context, tx pgx.Tx, t Turn, p, content, expect string
 			if err != nil {
 				return File{}, err
 			}
-			if merged, ok = mergeFile(p, base, saved, content); !known || !ok || checkContent(merged) != nil {
+			merged, ok = mergeFile(p, base, saved, content)
+			if known && ok && len(merged) > MaxFileBytes {
+				return File{}, &Error{Status: 413, Msg: fmt.Sprintf("%s was changed since this turn last read it, and with both changes it is %s: a bot file may be at most 256 KiB, "+
+					"so nothing was saved. Read it again (intelligence bot file read), then write a shorter one with --expect %s", p, kib(int64(len(merged))), sum)}
+			}
+			if !known || !ok || checkContent(merged) != nil {
 				return File{}, conflict("%s was changed since this turn last read it, in the same place: read it again (intelligence bot file read), "+
 					"then write it with --expect %s", p, sum)
 			}

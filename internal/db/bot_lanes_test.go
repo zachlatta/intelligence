@@ -101,7 +101,7 @@ func TestBotLanesMigrationUpgradesALiveBotAndCanBeReverted(t *testing.T) {
 	}
 }
 
-// Another account reads none of a bot's conflicts or threads' status.
+// Another account reads none of a bot's conflicts, unsaved files or threads' status.
 func TestBotLaneRelationsAreSiloed(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -109,11 +109,12 @@ func TestBotLaneRelationsAreSiloed(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `WITH b AS (INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model)
 			VALUES (1, 'helper', 'Helper', 'claude', 'm', 'claude', 'm') RETURNING id),
 		th AS (INSERT INTO bot_threads (account_id, bot_id, is_default) SELECT 1, id, true FROM b RETURNING id, bot_id),
-		tu AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind) SELECT 1, bot_id, id, id, 'message' FROM th RETURNING id, bot_id)
+		tu AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind) SELECT 1, bot_id, id, id, 'message' FROM th RETURNING id, bot_id),
+		un AS (INSERT INTO bot_unsaved_files (account_id, bot_id, turn_id, path, reason) SELECT 1, bot_id, id, 'MEMORY.md', 'too_large' FROM tu)
 		INSERT INTO bot_file_conflicts (account_id, bot_id, turn_id, path, kind) SELECT 1, bot_id, id, 'MEMORY.md', 'both_edited' FROM tu`); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"bot_file_conflicts", "bot_thread_status"} {
+	for _, rel := range []string{"bot_file_conflicts", "bot_unsaved_files", "bot_thread_status"} {
 		var a, b int
 		if err := ann.QueryRow(ctx, "SELECT count(*) FROM "+rel).Scan(&a); err != nil || a != 1 {
 			t.Errorf("ann reads %d of %s (%v), want their own", a, rel, err)

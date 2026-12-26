@@ -969,6 +969,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		if in.Conflicts, err = tellConflicts(ctx, tx, b.ID, t.ID); err != nil {
 			return nil, err
 		}
+		if in.Unsaved, err = tellUnsaved(ctx, tx, b.ID, t.ID); err != nil {
+			return nil, err
+		}
 		fixed, group, groupName, prefer := turnModel{b.Provider, b.Model, b.Thinking}, b.ModelGroupID, b.ModelGroup, b.PreferModel
 		if t.ModelClass == "background" {
 			group, groupName, prefer = b.BGModelGroupID, b.BGModelGroup, b.BGPreferModel
@@ -1619,6 +1622,9 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 				}
 				delete(endFiles, p)
 				changed = changed || gone
+			}
+			if err := recordUnsaved(ctx, tx, t, c.result.BotFiles.Unsaved, now); err != nil {
+				return nil, err
 			}
 			if b, err := json.Marshal(endFiles); err == nil {
 				endFilesJSON = b

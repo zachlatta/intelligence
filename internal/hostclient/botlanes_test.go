@@ -281,7 +281,7 @@ func TestALaneSeesTheBotsScratch(t *testing.T) {
 	// Nothing the lane links counts as its work.
 	args, _ := json.Marshal(BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testLaneTurn2, LaneID: testLane})
 	res, err := execute(t, w, BotWorkspaceCollectKind, string(args))
-	if err != nil || len(res.BotFiles.Changed)+len(res.BotFiles.Skipped)+len(res.BotFiles.Deleted) != 0 {
+	if err != nil || len(res.BotFiles.Changed)+len(res.BotFiles.Unsaved)+len(res.BotFiles.Deleted) != 0 {
 		t.Errorf("collect = %+v (%v)", res.BotFiles, err)
 	}
 }

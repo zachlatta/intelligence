@@ -159,6 +159,16 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodGet, turnURL+"/files?q=note", "", map[string]string{"Authorization": "Bearer " + key1}); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "secret.md") {
 		t.Fatalf("turn search = %d %s", rec.Code, rec.Body)
 	}
+	// Near the limit the answer warns; over it nothing is saved, and the answer names the limit.
+	for size, want := range map[int]struct {
+		code int
+		has  string
+	}{210 << 10: {http.StatusOK, `"warning":"memory/2026-12-21.md was saved, but it is 210.0 KiB`}, 257 << 10: {http.StatusRequestEntityTooLarge, "257.0 KiB: a bot file may be at most 256 KiB"}} {
+		body := `{"op":"write","path":"memory/2026-12-21.md","content":"` + strings.Repeat("x", size) + `"}`
+		if rec := call(t, anon(h), http.MethodPost, turnURL+"/files", body, hostJSON(key1)); rec.Code != want.code || !strings.Contains(rec.Body.String(), want.has) {
+			t.Fatalf("write of %d bytes: %d %.300s", size, rec.Code, rec.Body)
+		}
+	}
 	if rec := call(t, anon(h), http.MethodPost, turnURL+"/files", `{"op":"write","path":"memory/2026-12-21.md","content":"Asked about today."}`, hostJSON(key1)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"originClass":"bot"`) {
 		t.Fatalf("turn write = %d %s", rec.Code, rec.Body)
 	}

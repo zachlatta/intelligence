@@ -180,6 +180,9 @@ func (w *Watcher) refreshBotDir(dir string, a BotGateRunArgs) error {
 		if err != nil {
 			return err
 		}
+		if err := keepIfUnsavable(dir, p); err != nil {
+			return err
+		}
 		if err := os.Remove(full); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

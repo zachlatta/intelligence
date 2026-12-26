@@ -423,8 +423,8 @@ func TestBotWorkspaceCollectReturnsChangedAllowedFiles(t *testing.T) {
 	if strings.Join(res.BotFiles.Deleted, ",") != "pages/gone.md" {
 		t.Errorf("deleted = %v, want pages/gone.md only", res.BotFiles.Deleted)
 	}
-	if len(res.BotFiles.Skipped) != 4 {
-		t.Errorf("skipped = %v, want the big, binary, non-UTF-8 and symlinked pages", res.BotFiles.Skipped)
+	if len(res.BotFiles.Unsaved) != 4 {
+		t.Errorf("unsaved = %v, want the big, binary, non-UTF-8 and symlinked pages", res.BotFiles.Unsaved)
 	}
 	// A bot that never ran has nothing to collect.
 	args, _ = json.Marshal(BotWorkspaceCollectArgs{BotID: "22222222-2222-4333-8444-555555555555", TurnID: testTurnID})
@@ -483,8 +483,8 @@ func TestBotWorkspaceCollectCompanionSkillFiles(t *testing.T) {
 	if strings.Join(res.BotFiles.Deleted, ",") != sk("old.md") {
 		t.Errorf("deleted = %v, want [%s]", res.BotFiles.Deleted, sk("old.md"))
 	}
-	if len(res.BotFiles.Skipped) != 3 {
-		t.Errorf("skipped = %v, want 3 (binary.dat, badutf8.bin, link.md)", res.BotFiles.Skipped)
+	if len(res.BotFiles.Unsaved) != 3 {
+		t.Errorf("unsaved = %v, want 3 (binary.dat, badutf8.bin, link.md)", res.BotFiles.Unsaved)
 	}
 }
 
@@ -620,8 +620,8 @@ func TestBotWorkspaceCollectCapsCompanionSkillFiles(t *testing.T) {
 			t.Errorf("%s was not collected", p)
 		}
 	}
-	if companions != botMaxSkillFiles || len(r.Skipped) > 41 {
-		t.Errorf("%d companion files and %d reasons, want %d and one for all past it", companions, len(r.Skipped), botMaxSkillFiles)
+	if companions != botMaxSkillFiles || len(r.Unsaved) > 41 {
+		t.Errorf("%d companion files and %d reasons, want %d and one for all past it", companions, len(r.Unsaved), botMaxSkillFiles)
 	}
 	// Those the folder already syncs count: a later turn adds none.
 	base := map[string]string{}

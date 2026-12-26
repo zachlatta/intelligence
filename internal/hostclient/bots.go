@@ -156,11 +156,12 @@ type BotFileChange struct {
 }
 
 // BotFilesResult is bot_workspace_collect's: the changed files, the base files the agent
-// deleted, and the files it could not take (too large, binary, not UTF-8, a symlink), each with why.
+// deleted, and the files it could not take, each with why and where it is kept (botunsaved.go).
 type BotFilesResult struct {
 	Changed []BotFileChange `json:"changed"`
 	Deleted []string        `json:"deleted,omitempty"`
-	Skipped []string        `json:"skipped,omitempty"`
+	// Unsaved is a new name, not the "skipped" lines of an older host, which no server read.
+	Unsaved []BotUnsavedFile `json:"unsaved,omitempty"`
 }
 
 // BotGateResult is bot_gate_run's: whether to wake the routine's agent, what the gate said, and
@@ -767,6 +768,9 @@ func writeBotFile(dir, rel, content string) error {
 	if cur, err := os.ReadFile(full); err == nil && string(cur) == content {
 		return nil
 	}
+	if err := keepIfUnsavable(dir, rel); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(full), ".write-*")
 	if err != nil {
 		return err
@@ -839,6 +843,9 @@ func materializeBotFiles(dir string, files []BotFile, keep []string) error {
 		if _, had := synced[rel]; want[rel] || !d.Type().IsRegular() || BotSkillCompanion(rel) && !had {
 			return nil
 		}
+		if err := keepIfUnsavable(dir, rel); err != nil {
+			return err
+		}
 		return os.Remove(filepath.Join(dir, filepath.FromSlash(rel)))
 	}); err != nil {
 		return err
@@ -888,9 +895,18 @@ func sha256Hex(s string) string {
 
 // collectBotWorkspace is dir's workspace files that differ from base, and base's that are gone. The
 // companion skill files come last, so no number or size of them keeps another file from being saved;
-// a new one is taken only while the folder syncs fewer than botMaxSkillFiles.
+// a new one is taken only while the folder syncs fewer than botMaxSkillFiles. What it cannot take is kept
+// (unsavedFiles).
 func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, error) {
-	r := BotFilesResult{Changed: []BotFileChange{}}
+	r, _, err := collectBotFiles(&unsavedFiles{main: botMainDir(dir), dir: dir}, base)
+	return r, err
+}
+
+// collectBotFiles is collectBotWorkspace with left for what it cannot take. lost: some of that could not
+// be kept either.
+func collectBotFiles(left *unsavedFiles, base map[string]string) (r BotFilesResult, lost bool, err error) {
+	dir := left.dir
+	r = BotFilesResult{Changed: []BotFileChange{}}
 	total := 0
 	present := map[string]bool{}
 	synced := notedSkillFiles(dir)
@@ -899,44 +915,32 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 			synced[p] = sum
 		}
 	}
-	room, over := botMaxSkillFiles-len(synced), 0
+	room := botMaxSkillFiles - len(synced)
 	take := func(rel string, d fs.DirEntry) error {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
 		if d.Type()&fs.ModeSymlink != 0 {
-			if to, err := os.Readlink(filepath.Join(dir, filepath.FromSlash(rel))); err == nil && to == filepath.Join(filepath.Dir(filepath.Dir(dir)), filepath.FromSlash(rel)) {
-				return nil // linkShared's: the main folder's file
+			if !linksToShared(botMainDir(dir), full) {
+				left.note(rel, BotUnsavedSymlink)
 			}
-			r.Skipped = append(r.Skipped, rel+": a symlink")
 			return nil
 		}
 		if !d.Type().IsRegular() {
-			r.Skipped = append(r.Skipped, rel+": not a regular file")
+			left.note(rel, BotUnsavedNotRegular)
 			return nil
 		}
 		start, had := synced[rel]
 		fresh := BotSkillCompanion(rel) && !had
-		if fresh && room <= 0 {
-			over++
-			return nil
-		}
 		info, err := d.Info()
 		if err != nil {
 			return nil
 		}
-		if info.Size() > BotFileMaxBytes {
-			r.Skipped = append(r.Skipped, rel+": larger than 256 KiB")
+		if fresh && room <= 0 {
+			left.add(rel, info.Size(), BotUnsavedTooMany, false)
 			return nil
 		}
-		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
-		if err != nil {
-			r.Skipped = append(r.Skipped, rel+": "+err.Error())
-			return nil
-		}
-		switch {
-		case bytes.IndexByte(b, 0) >= 0:
-			r.Skipped = append(r.Skipped, rel+": binary")
-			return nil
-		case !utf8.Valid(b):
-			r.Skipped = append(r.Skipped, rel+": not UTF-8")
+		b, why := readSavable(full, info.Size())
+		if why != "" {
+			left.add(rel, info.Size(), why, had)
 			return nil
 		}
 		content := string(b)
@@ -945,7 +949,7 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 			return nil
 		}
 		if total+len(b) > botCollectMaxBytes {
-			r.Skipped = append(r.Skipped, rel+": past the 8 MiB a collect returns")
+			left.add(rel, info.Size(), BotUnsavedCollectFull, had)
 			return nil
 		}
 		total += len(b)
@@ -961,7 +965,7 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 		d   fs.DirEntry
 	}
 	var companions []entry
-	err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
+	err = walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
 		present[rel] = true
 		if BotSkillCompanion(rel) {
 			companions = append(companions, entry{rel, d})
@@ -970,16 +974,14 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 		return take(rel, d)
 	})
 	if err != nil {
-		return r, err
+		return r, left.lost, err
 	}
 	for _, c := range companions {
 		if err := take(c.rel, c.d); err != nil {
-			return r, err
+			return r, left.lost, err
 		}
 	}
-	if over > 0 {
-		r.Skipped = append(r.Skipped, fmt.Sprintf("%d files beside a SKILL.md: past the %d a bot's folder syncs", over, botMaxSkillFiles))
-	}
+	r.Unsaved = left.all()
 	for p := range base {
 		if _, ok := BotWorkspaceKind(p); ok && !present[p] {
 			r.Deleted = append(r.Deleted, p)
@@ -987,7 +989,7 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 	}
 	slices.Sort(r.Deleted)
 	slices.SortFunc(r.Changed, func(a, b BotFileChange) int { return strings.Compare(a.Path, b.Path) })
-	return r, nil
+	return r, left.lost, nil
 }
 
 // capBuffer keeps at most max bytes and remembers whether more came.

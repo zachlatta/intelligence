@@ -693,6 +693,7 @@ func (s *Store) HostSearchFiles(ctx context.Context, account int64, host, turnID
 
 // HostWriteFile writes a file of the bot whose turn host is running, as the turn. With no
 // expectSHA256 it is merged with what others saved there since the turn started (turnWrite).
+// Its Warning is for the turn, when the file came near the limit.
 func (s *Store) HostWriteFile(ctx context.Context, account int64, host, turnID, path, content, expectSHA256 string) (File, error) {
 	path, err := CleanPath(path)
 	if err != nil {
@@ -705,7 +706,10 @@ func (s *Store) HostWriteFile(ctx context.Context, account int64, host, turnID, 
 	expect := strings.TrimSpace(expectSHA256)
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		out, err = turnWrite(ctx, tx, *t, path, content, expect, now)
+		if out, err = turnWrite(ctx, tx, *t, path, content, expect, now); err != nil {
+			return err
+		}
+		out.Warning, err = warnNearLimit(ctx, tx, *t, out)
 		return err
 	})
 	return out, err

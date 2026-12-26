@@ -468,6 +468,11 @@ func parseProposalCLI(args []string, stdin io.Reader) (string, []byte, []string,
 
 const maxTextFlagBytes = 1 << 20
 
+// textTooLongError is a text past maxTextFlagBytes, for a caller whose own limit is smaller.
+type textTooLongError struct{ msg string }
+
+func (e *textTooLongError) Error() string { return e.msg }
+
 // textFlags resolves a command's free-text flags (readTextFlag), allowing standard input for at
 // most one of them, and collects a warning for each literal value that looks shell-mangled.
 type textFlags struct {
@@ -546,7 +551,7 @@ func readTextFlag(flagName, raw string, stdin io.Reader, stdinUsed *bool) (strin
 		return "", fmt.Errorf("%s: %w", flagName, err)
 	}
 	if len(b) > maxTextFlagBytes {
-		return "", fmt.Errorf("%s: %s exceeds %d bytes", flagName, label, maxTextFlagBytes)
+		return "", &textTooLongError{fmt.Sprintf("%s: %s exceeds %d bytes", flagName, label, maxTextFlagBytes)}
 	}
 	text := strings.TrimRight(string(b), "\r\n")
 	if strings.TrimSpace(text) == "" {

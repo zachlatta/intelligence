@@ -245,7 +245,7 @@ func decodeBot(w http.ResponseWriter, r *http.Request, v any) bool {
 	if err := dec.Decode(v); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
-			workflowMessage(w, http.StatusRequestEntityTooLarge, "request body is larger than 2 MiB")
+			workflowMessage(w, http.StatusRequestEntityTooLarge, "request body is larger than 2 MiB (a bot file may be at most 256 KiB)")
 			return false
 		}
 		workflowMessage(w, http.StatusBadRequest, "bad request: "+err.Error())
@@ -887,7 +887,10 @@ func (a *app) botTurnFiles(w http.ResponseWriter, r *http.Request, account int64
 			botAnswer(w, err)
 			return
 		}
-		botJSON(w, http.StatusOK, f)
+		botJSON(w, http.StatusOK, struct {
+			bot.File
+			Warning string `json:"warning,omitempty"`
+		}{f, f.Warning})
 	case "delete":
 		if err := a.bots.HostDeleteFile(ctx, account, host, turn, op.Path); err != nil {
 			botAnswer(w, err)

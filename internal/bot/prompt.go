@@ -142,6 +142,7 @@ type PromptInput struct {
 	Others            []OtherTurn    // the bot's turns running beside this one
 	Other             otherSide      // with OwnerMain: which side it is on, and what it is told of the other
 	Conflicts         []Conflict     // edits of earlier turns that were not merged, told once
+	Unsaved           []UnsavedFile  // files earlier turns left that were not saved, and those near the limit, told once
 	OwnerRules        string         // About you, which every bot of the account is told (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
@@ -363,6 +364,7 @@ approved (yours alone, across turns); never ask for create.
 	t.WriteString(in.lateNote())
 	t.WriteString(in.retryNote())
 	t.WriteString(in.awayNote())
+	writeUnsaved(&t, in.Unsaved)
 	t.WriteString(changedFilesNote(in.ChangedFiles))
 	if !bt.LegacyPrompt && in.OwnerRulesChanged {
 		t.WriteString(ownerRulesChangedNote(in.OwnerRules))

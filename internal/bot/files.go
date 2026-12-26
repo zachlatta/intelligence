@@ -36,6 +36,8 @@ type File struct {
 	Revision  int       `json:"revision"`
 	UpdatedBy string    `json:"updatedBy"`
 	UpdatedAt time.Time `json:"updatedAt" tstype:"string"`
+
+	Warning string `json:"-"` // what a turn's own write is told of the file's size (HostWriteFile)
 }
 
 // SearchHit is one file a search matched, with a snippet of where.
@@ -86,7 +88,7 @@ func CleanPath(p string) (string, error) {
 
 func checkContent(content string) error {
 	if len(content) > MaxFileBytes {
-		return &Error{Status: 413, Msg: "file content is larger than 256 KiB"}
+		return &Error{Status: 413, Msg: "file content is " + kib(int64(len(content))) + ": a bot file may be at most 256 KiB, so nothing was saved. Shorten it, or split it into several files"}
 	}
 	if !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
 		return bad("file content must be UTF-8 text without NUL characters")
@@ -139,7 +141,7 @@ func writeFile(ctx context.Context, tx pgx.Tx, account int64, botID string, acto
 	if err := revision(ctx, tx, account, botID, f.ID, path, f.Revision, "write", content, sum, actor, now); err != nil {
 		return File{}, err
 	}
-	return f, nil
+	return f, noteSaved(ctx, tx, account, botID, actor.TurnID, path, int64(len(content)), sum, now)
 }
 
 func revision(ctx context.Context, tx pgx.Tx, account int64, botID, fileID, path string, rev int, op, content, sum string, actor Actor, now time.Time) error {
@@ -221,7 +223,10 @@ func deleteFile(ctx context.Context, tx pgx.Tx, account int64, botID string, act
 	if err != nil {
 		return err
 	}
-	return revision(ctx, tx, account, botID, id, path, rev+1, "delete", "", "", actor, now)
+	if err := revision(ctx, tx, account, botID, id, path, rev+1, "delete", "", "", actor, now); err != nil {
+		return err
+	}
+	return noteSaved(ctx, tx, account, botID, actor.TurnID, path, 0, "", now)
 }
 
 const fileColumns = `id::text, bot_id::text, path, size_bytes, sha256, origin_class, revision, updated_by, updated_at`
