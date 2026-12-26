@@ -123,6 +123,9 @@ func TestMCPEmbedPresignedApprovalFlowAndSecurityBoundary(t *testing.T) {
 		cfg.Now = getNow
 		cfg.EmbedTokenTTL = 2 * time.Hour
 	})
+	// The clock starts once there is an account, however long the test waited for its database: a
+	// link signed before the account's password was set has expired.
+	advance(time.Since(now) + time.Second)
 	host := sendReport(t, h, wfReport())
 	wf := fixedWorkflow(t, h)
 	_, mcpToken := mintMCP(t, h)
