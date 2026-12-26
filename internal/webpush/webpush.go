@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -358,7 +359,7 @@ func (c *Client) Send(ctx context.Context, sub Subscription, msg Message) error 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sub.Endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return innerError(sub.Endpoint, err)
 	}
 	req.Header.Set("Authorization", authHeader)
 	req.Header.Set("Content-Encoding", "aes128gcm")
@@ -375,7 +376,7 @@ func (c *Client) Send(ctx context.Context, sub Subscription, msg Message) error 
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return innerError(sub.Endpoint, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -385,7 +386,7 @@ func (c *Client) Send(ctx context.Context, sub Subscription, msg Message) error 
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
 		return fmt.Errorf("%w: HTTP %d", ErrSubscriptionExpired, resp.StatusCode)
 	default:
-		detail := strings.TrimSpace(string(raw))
+		detail := strings.TrimSpace(withoutAddress(sub.Endpoint, string(raw)))
 		if len(detail) > 200 {
 			detail = detail[:200]
 		}
@@ -394,6 +395,52 @@ func (c *Client) Send(ctx context.Context, sub Subscription, msg Message) error 
 		}
 		return fmt.Errorf("push service HTTP %d", resp.StatusCode)
 	}
+}
+
+// pushError is why a push got no answer: its text names no address, and err is still there for errors.Is.
+type pushError struct {
+	text string
+	err  error
+}
+
+func (e *pushError) Error() string { return e.text }
+func (e *pushError) Unwrap() error { return e.err }
+
+// innerError is err, of a push to endpoint that got no answer, without the address: an endpoint's address is all
+// it takes to reach the device. The errors of net/http and net each write the address they are about before
+// what went wrong, so it is the innermost of them that says it.
+func innerError(endpoint string, err error) error {
+	during := "push service: "
+	for {
+		var u *url.Error
+		var op *net.OpError
+		var dns *net.DNSError
+		switch {
+		case errors.As(err, &u):
+			err = u.Err
+			continue
+		case errors.As(err, &op):
+			during, err = "push service: "+op.Op+": ", op.Err
+			continue
+		case errors.As(err, &dns):
+			return &pushError{during + "lookup: " + withoutAddress(endpoint, dns.Err), err}
+		}
+		return &pushError{during + withoutAddress(endpoint, err.Error()), err}
+	}
+}
+
+// withoutAddress is text with "(address)" for endpoint, its path and its host, longest first.
+func withoutAddress(endpoint, text string) string {
+	hide := []string{endpoint}
+	if u, err := url.Parse(endpoint); err == nil {
+		hide = append(hide, u.RequestURI(), u.EscapedPath(), u.Path, u.Host, u.Hostname())
+	}
+	for _, s := range hide {
+		if len(s) > 1 { // not "/", the path of an endpoint without one
+			text = strings.ReplaceAll(text, s, "(address)")
+		}
+	}
+	return text
 }
 
 // decodeBase64URL accepts both unpadded and standard padded base64url strings.

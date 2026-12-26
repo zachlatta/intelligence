@@ -6,8 +6,13 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,5 +168,88 @@ func TestStoreUpsertSendAndExpire(t *testing.T) {
 	}
 	if n, _, err := store.SendAccount(ctx, a1.ID, closeMsg); err != nil || n != 1 {
 		t.Fatalf("capable workers=%d %v", n, err)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestAFailedPushKeepsOnlyTheInnerError: what a failed push stores (push_subscriptions.last_error) and returns,
+// for the log, says what went wrong and not where the push went.
+func TestAFailedPushKeepsOnlyTheInnerError(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := context.Background()
+	roles := db.NewAccountRoles(d.Owner, d.Readonly)
+	t.Cleanup(roles.Close)
+	acct, err := accounts.New(d.Owner, roles).Create(ctx, "alice", "password-twelve-chars")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vapid, err := webpush.ParseVAPID(pub, priv, "mailto:alerts@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ua, err := ecdh.P256().GenerateKey(bytes.NewReader(bytes.Repeat([]byte{5}, 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "https://push.example.com/send/synthetic-device-1?v=2"
+	answer := func(status int, body string) roundTrip {
+		return func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+	}
+	fails := func(err error) roundTrip {
+		return func(*http.Request) (*http.Response, error) { return nil, err }
+	}
+	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 443}, Err: errors.New("connection refused")}
+	for _, tc := range []struct {
+		name string
+		via  roundTrip
+		want string // in what is kept
+		is   error
+	}{
+		{"connection refused", fails(refused), "connection refused", nil},
+		{"no such host", fails(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "push.example.com", Server: "192.0.2.53:53"}}), "no such host", nil},
+		{"timeout", fails(context.DeadlineExceeded), "deadline exceeded", context.DeadlineExceeded},
+		{"wrapped again", fails(&url.Error{Op: "Post", URL: endpoint, Err: errors.New("tls: handshake failure")}), "tls: handshake failure", nil},
+		{"answer that repeats it", answer(400, "bad request for "+endpoint+" (/send/synthetic-device-1)"), "push service HTTP 400: bad request", nil},
+		{"plain answer", answer(500, "try later"), "push service HTTP 500: try later", nil},
+	} {
+		store := &webpush.Store{DB: d.Owner, Client: &webpush.Client{VAPID: vapid, HTTP: &http.Client{Transport: tc.via}}}
+		id, err := store.Upsert(ctx, acct.ID, webpush.Subscription{Endpoint: endpoint,
+			P256dh: base64.RawURLEncoding.EncodeToString(ua.PublicKey().Bytes()),
+			Auth:   base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{4}, 16))}, "Android Chrome")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, all := store.SendAccount(ctx, acct.ID, webpush.Message{Title: "Hi"})
+		_, _, one := store.SendSubscription(ctx, acct.ID, id, webpush.Message{Title: "Hi"})
+		var kept string
+		if err := d.Owner.QueryRow(ctx, `SELECT last_error FROM push_subscriptions WHERE id = $1::uuid`, id).Scan(&kept); err != nil {
+			t.Fatal(err)
+		}
+		if all == nil || one == nil {
+			t.Fatalf("%s: the push did not fail: %v, %v", tc.name, all, one)
+		}
+		if tc.is != nil && !errors.Is(all, tc.is) {
+			t.Errorf("%s: %v is no longer %v", tc.name, all, tc.is)
+		}
+		for where, got := range map[string]string{"last_error": kept, "all devices": all.Error(), "one device": one.Error()} {
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("%s: %s = %q, want it to say %q", tc.name, where, got, tc.want)
+			}
+			for _, address := range []string{"https://", "push.example.com", "synthetic-device-1", "192.0.2."} {
+				if strings.Contains(got, address) {
+					t.Errorf("%s: %s = %q names the address (%s)", tc.name, where, got, address)
+				}
+			}
+		}
 	}
 }

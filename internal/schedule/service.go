@@ -659,6 +659,21 @@ func activate(sc *Schedule, now time.Time) {
 	}
 }
 
+// isOver reports whether sc has ended by now, and why: ended already, past its expiry or its only slot (and
+// that slot's catch-up), or paused with nothing left to resume.
+func isOver(sc Schedule, now time.Time) (why string, over bool) {
+	switch {
+	case sc.Status == StatusEnded:
+	case sc.ExpiresAt != nil && !sc.ExpiresAt.After(now):
+		end(&sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
+	case sc.RunAt != nil && now.Sub(*sc.RunAt) > time.Duration(sc.CatchUpSeconds)*time.Second:
+		end(&sc, now, "its only slot, "+sc.RunAt.UTC().Format(time.RFC3339)+", has passed")
+	case sc.Status == StatusPaused:
+		activate(&sc, now)
+	}
+	return sc.EndReason, sc.Status == StatusEnded
+}
+
 func end(sc *Schedule, now time.Time, reason string) {
 	sc.PendingModel, sc.PendingHost = nil, nil
 	sc.Status, sc.NextFireAt, sc.EndReason = StatusEnded, nil, reason
@@ -1332,7 +1347,8 @@ func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id str
 
 // RunNow starts a run of the schedule now, outside its cadence (a manual firing that moves no
 // slot and counts toward no maxRuns). Overlap skip refuses (409) while a run of it is unfinished.
-// A host key runs only a schedule approved in a browser; a browser runs one never approved as seen (asSeen).
+// A host key runs only a schedule approved in a browser that is not over; a browser runs one that is, and
+// one never approved as seen (asSeen).
 func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) (run string, err error) {
 	err = s.Engine.CheckingRepository(ctx, func(ctx context.Context) (err error) {
 		run, err = s.runNow(ctx, account, actor, id, seen)
@@ -1353,6 +1369,9 @@ func (s *Service) runNow(ctx context.Context, account int64, actor Actor, id str
 		}
 		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
 			return forbidden("schedule %s waits for approval in a browser; a host key cannot run it", sc.Name)
+		}
+		if why, over := isOver(sc, now); over && !actor.Browser {
+			return conflict("schedule %s has ended (%s), so a host key cannot run it: run it, or change its bounds and resume it, in a browser", sc.Name, why)
 		}
 		if err := sc.asSeen(actor, seen); err != nil {
 			return err

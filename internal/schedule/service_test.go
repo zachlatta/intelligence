@@ -777,3 +777,110 @@ func TestV2SlotDuringAWorkflowSaveIsToldTheV2End(t *testing.T) {
 		t.Errorf("the V2 run is told: %s", input)
 	}
 }
+
+// TestAnEndedScheduleIsRunByHandOnlyInTheBrowser: a host's key runs an approved schedule by hand until it
+// ends; after that only a browser does, and resuming it gives the key its run back.
+func TestAnEndedScheduleIsRunByHandOnlyInTheBrowser(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(browser, Spec{Every: "1h", MaxRuns: ptr(1), Overlap: OverlapAllow})
+	if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
+		t.Fatalf("a host key's run of an active schedule: %v", err)
+	}
+	if err := f.svc.Pause(f.ctx, f.account, agent, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
+		t.Fatalf("a host key's run of a paused schedule: %v", err)
+	}
+	if err := f.svc.Resume(f.ctx, f.account, agent, id, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Set(f.clock.Now().Add(time.Hour))
+	f.tick()
+	if s := f.get(id); s.Status != StatusEnded {
+		t.Fatalf("after its only run the schedule is %s", s.Status)
+	}
+	before := f.runs(id)
+	_, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
+	wantStatus(t, err, 409)
+	if err != nil && !strings.Contains(err.Error(), "ended") {
+		t.Errorf("refusal %q does not say it ended", err)
+	}
+	if n := f.runs(id); n != before {
+		t.Errorf("a refused run started %d", n-before)
+	}
+	if _, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil); err != nil {
+		t.Errorf("a browser's run of an ended schedule: %v", err)
+	}
+	if s := f.get(id); s.Status != StatusEnded {
+		t.Errorf("a run by hand left the schedule %s", s.Status)
+	}
+	f.ok(f.svc.Update(f.ctx, f.account, browser, id, Patch{MaxRuns: ptr(5)}))
+	f.ok(f.svc.Resume(f.ctx, f.account, browser, id, nil))
+	if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
+		t.Errorf("a host key's run of the resumed schedule: %v", err)
+	}
+}
+
+// TestAScheduleOutOfSlotsIsRunByHandOnlyInTheBrowser: a paused schedule that could not resume, for its expiry,
+// its runs or its slots, is run by hand only in a browser, as one that has ended is; so is an active one from
+// its expiry on, before the clock gets to it. Within its bounds a paused one still takes a host key's run.
+func TestAScheduleOutOfSlotsIsRunByHandOnlyInTheBrowser(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		spec   func(now time.Time) Spec
+		active bool
+		tick   bool // its slots fire, while it is active
+		patch  *Patch
+		says   string
+	}{
+		"paused past its expiry": {says: "expired at", spec: func(now time.Time) Spec {
+			return Spec{Every: "1h", ExpiresAt: ptr(now.Add(90 * time.Minute))}
+		}},
+		"active past its expiry": {says: "expired at", active: true, spec: func(now time.Time) Spec {
+			return Spec{Every: "1h", ExpiresAt: ptr(now.Add(90 * time.Minute))}
+		}},
+		"paused with its runs used up": {says: "maxRuns", tick: true, patch: &Patch{MaxRuns: ptr(1)}, spec: func(time.Time) Spec {
+			return Spec{Every: "1h", MaxRuns: ptr(5)}
+		}},
+		"paused past its only slot": {says: "only slot", spec: func(now time.Time) Spec { return Spec{At: ptr(now.Add(30 * time.Minute))} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			spec := tc.spec(f.clock.Now())
+			spec.Overlap = OverlapAllow
+			id := f.create(browser, spec)
+			if tc.tick {
+				f.clock.Set(f.clock.Now().Add(time.Hour))
+				f.tick()
+			}
+			if !tc.active {
+				f.ok(f.svc.Pause(f.ctx, f.account, agent, id))
+			}
+			if _, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil); err != nil {
+				t.Fatalf("a host key's run within the bounds: %v", err)
+			}
+			if tc.patch != nil {
+				f.ok(f.svc.Update(f.ctx, f.account, browser, id, *tc.patch))
+			}
+			f.clock.Set(f.clock.Now().Add(2 * time.Hour))
+			was, before := f.get(id), f.runs(id)
+			_, err := f.svc.RunNow(f.ctx, f.account, agent, id, nil)
+			wantStatus(t, err, 409)
+			if err != nil && !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("refusal %q does not say %q", err, tc.says)
+			}
+			if n := f.runs(id); n != before {
+				t.Errorf("a refused run started %d", n-before)
+			}
+			if _, err := f.svc.RunNow(f.ctx, f.account, browser, id, nil); err != nil {
+				t.Errorf("a browser's run: %v", err)
+			}
+			if now := f.get(id); now.Status != was.Status {
+				t.Errorf("runs by hand left the schedule %s, it was %s", now.Status, was.Status)
+			}
+		})
+	}
+}

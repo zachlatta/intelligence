@@ -630,7 +630,9 @@ Ending from a run (below) says.
 - **Approval.** A schedule made or changed in a signed-in browser is active at once. One made or
   changed with a host key (`intelligence schedule`, so an agent can schedule follow-up work) is
   `pending_approval` and fires nothing until a browser approves it; a host key can pause or delete
-  any schedule of its account, and resume or run one that was approved. A host key can stage one
+  any schedule of its account, resume one that was approved, and run one that was approved until it
+  ends; an ended one, one past `expiresAt`, or a paused one with no run or slot left is run by
+  hand only in a browser (409). A host key can stage one
   (`"paused": true`): it is paused and waits for approval, approval keeps it paused, and the host
   resumes it when it chooses, so a cutover from another scheduler starts it on the minute. In an
   MCP Apps chat such as T3 Code, `show_schedule` shows a schedule waiting for approval with an

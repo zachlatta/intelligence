@@ -228,7 +228,8 @@ Server:
   Subscriptions are stored in `push_subscriptions` with their endpoint and keys sealed with
   AES-256-GCM (derived from `VAPID_PRIVATE_KEY`), so `/api/sql` can inspect subscribed devices
   (`id`, `endpoint_host`, `user_agent`, `created_at`, `last_sent_at`, `last_error`) without
-  exposing push endpoints or keys. Changing `VAPID_PRIVATE_KEY` invalidates every stored
+  exposing push endpoints or keys. `last_error` and the server's log keep only what went wrong with a
+  failed push, without the address it was sent to. Changing `VAPID_PRIVATE_KEY` invalidates every stored
   subscription (existing rows can no longer be unsealed and the push service rejects the old key),
   so devices must re-enable notifications on `/account`. Subscriptions that return 404 or 410 from
   the push service are removed automatically.
