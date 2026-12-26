@@ -1133,6 +1133,29 @@ func TestAntigravityIdleToRunningBetweenRotationAndReload(t *testing.T) {
 	}
 }
 
+// A turn that has ended on the daemon, when the update saying so has not reached the watcher yet: the
+// next message still reloads the agent after a rotation, or its turn would start on the old lease.
+func TestAntigravityMessageRightAfterATurnEndsStillReloads(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	agent := func(status string) map[string]any {
+		return map[string]any{"id": "agy-ended", "workspaceId": "w1", "provider": "antigravity", "status": status}
+	}
+	d.SetAgents(agent("running"))
+	c, _, rotate := leasedAntigravityClient(t, d, "tok-1")
+	eventually(t, c.Watcher, "agy-ended running", func(s PaseoStatus) bool {
+		return len(s.Agents) == 1 && s.Agents[0].Status == "running"
+	})
+	rotate("tok-2")
+	d.SetAgents(agent("idle")) // pushes no update
+	if _, err := execute(t, c.Watcher, SendMessageKind, `{"agentId":"agy-ended","text":"next"}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Requests("refresh_agent_request"); len(got) != 1 {
+		t.Fatalf("refreshes = %v, want 1: the agent is idle on the daemon and its lease is old", got)
+	}
+}
+
 func TestAntigravityIdleAcrossRotationAnswersNextMessageAndErroredRecovers(t *testing.T) {
 	t.Parallel()
 	d := daemon(t)

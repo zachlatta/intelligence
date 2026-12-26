@@ -1089,7 +1089,8 @@ func (w *Watcher) refreshLeasedAntigravityBeforeSend(ctx context.Context, c *pas
 	needsReload := func(status string) bool {
 		return status == "idle" && stale || status == "error" && (stale || w.Credentials != nil)
 	}
-	if !needsReload(ag.Status) {
+	// A turn the cached status still has running may have ended, so a stale agent's is checked too.
+	if !needsReload(ag.Status) && !(stale && busy(ag.Status)) {
 		return nil
 	}
 	// Decide from the daemon's live state at this moment, never only an earlier snapshot, so a
