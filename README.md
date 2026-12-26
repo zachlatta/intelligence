@@ -6025,7 +6025,8 @@ steers the request to the new run, so the old one leaves the list) and **Dismiss
 records a `not_needed` resolution with that reason and an `answer_dismissed` run event. Dismiss
 takes only an ended run that expected an answer. An answer recorded later drops it too. The Runs
 table's Needs you tab counts and lists these runs beside the waiting and sign-off ones (the
-statuses are disjoint, so none is counted twice).
+statuses are disjoint, so none is counted twice). The section lists the newest 50; its number, like
+the tab's, is of all of them. The page reads the view once for all three.
 
 These post `{"kind":"steered","steeredTo","reason","at"}` or `{"kind":"not_needed","reason"}` to
 `POST /api/workflow-runs/{id}/answer-resolution` with the run's host key. `workflow_run_answer_status`

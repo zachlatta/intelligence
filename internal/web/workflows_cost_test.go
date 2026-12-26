@@ -3,12 +3,19 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -70,13 +77,13 @@ func TestWorkflowsPageListsReadOnlyTheirRunsState(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent.sent = nil
-		if list, err := readRunsPage(t.Context(), pool, "", "", false, nil); err != nil || len(list.Runs) != runsPerPage {
+		if list, err := readRunsPage(t.Context(), pool, "", "", nil); err != nil || len(list.Runs) != runsPerPage {
 			t.Fatalf("list: %d runs, %v", len(list.Runs), err)
 		}
 		if active, err := readActiveRuns(t.Context(), pool); err != nil || len(active) != 20 {
 			t.Fatalf("active: %d runs, %v", len(active), err)
 		}
-		if waiting, _, err := readWaitingRuns(t.Context(), pool, time.Now()); err != nil || len(waiting) != 20 {
+		if waiting, err := readWaitingRuns(t.Context(), pool, time.Now()); err != nil || len(waiting) != 20 {
 			t.Fatalf("waiting: %d runs, %v", len(waiting), err)
 		}
 		for _, q := range sent.sent {
@@ -119,7 +126,7 @@ func TestNeedsYouReadsItsRunsTogether(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent.sent = nil
-		if _, _, err := readWaitingRuns(t.Context(), pool, time.Now()); err != nil {
+		if _, err := readWaitingRuns(t.Context(), pool, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		counts = append(counts, len(sent.sent))
@@ -220,4 +227,179 @@ func TestRunWaitTargetsTogetherMatchEachAlone(t *testing.T) {
 	if _, err := workflow.EvaluateRunWaitTarget(t.Context(), d.Owner, "00000000-0000-4000-8000-000000000000", now); err != pgx.ErrNoRows {
 		t.Errorf("a run that does not exist: %v, want no rows", err)
 	}
+}
+
+// heldQueries counts the queries of one page: how many read the ended unanswered runs, and how many ran
+// at once. Each waits until together has been reached, or a while, so that reads that can run side by
+// side do, on a machine of any speed.
+type heldQueries struct {
+	together int
+
+	mu               sync.Mutex
+	running, most    int
+	unanswered, sent int
+	reached          chan struct{}
+}
+
+func (h *heldQueries) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.running, h.most, h.unanswered, h.sent, h.reached = 0, 0, 0, 0, make(chan struct{})
+}
+
+func (h *heldQueries) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	h.mu.Lock()
+	h.sent++
+	h.running++
+	if strings.Contains(d.SQL, "workflow_runs_ended_unanswered") {
+		h.unanswered++
+	}
+	if h.running > h.most {
+		if h.most = h.running; h.most == h.together {
+			close(h.reached)
+		}
+	}
+	first, reached := h.sent <= h.together, h.reached
+	h.mu.Unlock()
+	if first {
+		select {
+		case <-reached:
+			time.Sleep(20 * time.Millisecond) // a read too many would come now
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return ctx
+}
+
+func (h *heldQueries) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.running--
+}
+
+// The Workflows page makes its reads side by side, at most three at once, and reads the ended runs
+// that owed an answer once, whichever tab is open. Its numbers agree: the tabs' counts, the Needs you
+// section's and the lists', also when more owe an answer than the section lists, and when none does.
+func TestWorkflowsPageReadsSideBySideAndItsCountsAgree(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	held := &heldQueries{together: 3}
+	held.reset()
+	cfg, err := pgxpool.ParseConfig(d.ReadonlyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Tracer = held // the account's pools are made from this one
+	readonly, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(readonly.Close)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Readonly = readonly })
+	sendReport(t, h, wfReport())
+	wf := namedWorkflow(t, h, "history", "/w/app")
+	add := func(n int, status string, owed bool) {
+		t.Helper()
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, finished_at, answer_expected)
+			SELECT w.account_id, w.id, w.version, 'host-1', 'run ' || i, 'run', $3, now() - i * interval '1 minute', now(), now() - i * interval '1 minute', $4
+			FROM workflows w, generate_series(1, $2::int) i WHERE w.id = $1`, wf, n, status, owed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	number := func(page, pattern string) int {
+		t.Helper()
+		m := regexp.MustCompile(pattern).FindStringSubmatch(page)
+		if m == nil {
+			t.Fatalf("the page has no %s", pattern)
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	check := func(want map[string]int, section, listed int) {
+		t.Helper()
+		for tab, runs := range want {
+			held.reset()
+			rec := get(t, h, "/workflows?status="+tab, nil)
+			page := rec.Body.String()
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", tab, rec.Code, page)
+			}
+			if held.unanswered != 1 {
+				t.Errorf("%s: read the ended unanswered runs %d times, want once", tab, held.unanswered)
+			}
+			if held.most != 3 {
+				t.Errorf("%s: %d reads at once, want 3", tab, held.most)
+			}
+			for other, n := range want {
+				if got := number(page, `data-run-count="`+other+`">(\d+)<`); got != n {
+					t.Errorf("%s: the %s tab counts %d, want %d", tab, other, got, n)
+				}
+			}
+			if runs > 0 {
+				if got := number(page, `(?s)<div id="runs">.*?of (\d+)`); got != runs {
+					t.Errorf("%s: the list is of %d runs, want %d", tab, got, runs)
+				}
+			}
+			if section > 0 {
+				if got := number(page, `Needs you</h2><span class="badge">(\d+)<`); got != section {
+					t.Errorf("%s: the Needs you section counts %d, want %d", tab, got, section)
+				}
+			}
+			if got := strings.Count(page, "data-unanswered-run="); got != listed {
+				t.Errorf("%s: lists %d ended unanswered runs, want %d", tab, got, listed)
+			}
+		}
+	}
+	add(7, "succeeded", true) // the answers these owe are not asked for here
+	add(2, "failed", false)
+	check(map[string]int{"all": 9, "waiting": 0, "failed": 2, "completed": 7}, 0, 0)
+	add(4, "waiting", false)
+	add(3, "running", false)
+	add(unansweredRunsLimit+11, "failed", true)
+	owed := unansweredRunsLimit + 11
+	check(map[string]int{"all": 16 + owed, "waiting": 4 + owed, "failed": 2 + owed, "completed": 7, "running": 3}, 4+owed, unansweredRunsLimit)
+}
+
+// sideBySide bounds how many reads run at once, gives back the first failure and stops the rest, and
+// lets a read's panic reach the request, whose server recovers it, rather than end the process.
+func TestSideBySide(t *testing.T) {
+	t.Parallel()
+	var running, most, done atomic.Int32
+	read := func(context.Context) error {
+		n := running.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+		running.Add(-1)
+		done.Add(1)
+		return nil
+	}
+	if err := sideBySide(t.Context(), 3, read, read, read, read, read, read, read, read); err != nil || done.Load() != 8 || most.Load() > 3 {
+		t.Errorf("%d of 8 reads done, %d at once, %v", done.Load(), most.Load(), err)
+	}
+	failed := errors.New("example failure")
+	var after atomic.Int32
+	err := sideBySide(t.Context(), 2,
+		func(context.Context) error { return failed },
+		func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+		func(context.Context) error { after.Add(1); return nil },
+		func(context.Context) error { after.Add(1); return nil })
+	if !errors.Is(err, failed) {
+		t.Errorf("err = %v, want the failure that stopped the rest", err)
+	}
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := sideBySide(gone, 2, func(context.Context) error { after.Store(100); return nil }); !errors.Is(err, context.Canceled) || after.Load() == 100 {
+		t.Errorf("a request that is gone: %v, read anyway: %v", err, after.Load() == 100)
+	}
+	defer func() {
+		if p := recover(); p != "example panic" {
+			t.Errorf("recovered %v", p)
+		}
+	}()
+	_ = sideBySide(t.Context(), 2, read, func(context.Context) error { panic("example panic") })
+	t.Error("the panic was lost")
 }

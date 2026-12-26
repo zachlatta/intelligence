@@ -72,10 +72,9 @@ func likeEscape(s string) string {
 
 // readRunsPage reads one page of the account's runs, through its role, so the page shows what
 // the same SQL would. A search matches runs that hold every word of it, in any case, anywhere in
-// runSearchText.
-// With unanswered, it also lists the runs in workflow_runs_ended_unanswered (the Needs you tab), which
-// end failed or canceled, so are never among the waiting statuses it lists beside them.
-func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, unanswered bool, excludeIDs []string, statuses ...string) (runsPage, error) {
+// runSearchText. The runs are those with one of statuses (any, without one), and among only, if it is
+// not nil: the Needs you tab lists the runs the page has read as needing its reader.
+func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, only []string, statuses ...string) (runsPage, error) {
 	out := runsPage{Query: strings.TrimSpace(query), Page: 1}
 	if n, err := strconv.Atoi(page); err == nil && n > 1 && n <= 1_000_000 {
 		out.Page = n
@@ -88,18 +87,14 @@ func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, unan
 		words = words[:20]
 	}
 	statuses = append([]string{}, statuses...)
-	if excludeIDs == nil {
-		excludeIDs = []string{}
-	}
 	where := `WHERE (SELECT bool_and(` + runSearchText + ` ILIKE pat) FROM unnest($1::text[]) pat) IS NOT FALSE
-		AND ((cardinality($2::text[]) = 0 AND NOT $3) OR r.status = ANY($2)
-			OR ($3 AND r.id IN (SELECT u.id FROM workflow_runs_ended_unanswered u)))
-		AND NOT (r.id = ANY($4::uuid[])) `
-	if err := p.QueryRow(ctx, `SELECT count(*) FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id `+where, words, statuses, unanswered, excludeIDs).Scan(&out.Total); err != nil {
+		AND (cardinality($2::text[]) = 0 OR r.status = ANY($2))
+		AND ($3::uuid[] IS NULL OR r.id = ANY($3)) `
+	if err := p.QueryRow(ctx, `SELECT count(*) FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id `+where, words, statuses, only).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := p.Query(ctx, newestRunRows(where, "LIMIT $5 OFFSET $6"),
-		words, statuses, unanswered, excludeIDs, runsPerPage, int64(out.Page-1)*runsPerPage)
+	rows, err := p.Query(ctx, newestRunRows(where, "LIMIT $4 OFFSET $5"),
+		words, statuses, only, runsPerPage, int64(out.Page-1)*runsPerPage)
 	if err != nil {
 		return out, err
 	}

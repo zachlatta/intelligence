@@ -48,19 +48,34 @@ func (u unansweredRun) CanRetry() bool { return u.Status == workflow.Failed && !
 // unansweredRunsLimit bounds the ended unanswered runs Needs you lists, newest first.
 const unansweredRunsLimit = 50
 
-// readUnansweredRuns reads the account's ended runs that owed an answer and got none.
-func readUnansweredRuns(ctx context.Context, p *pgxpool.Pool) ([]unansweredRun, error) {
-	rows, err := p.Query(ctx, `SELECT u.id::text, u.title, w.name, u.status, u.error, u.nothing_ran, w.deleted_at IS NOT NULL, u.finished_at
-		FROM workflow_runs_ended_unanswered u JOIN workflows w ON w.id = u.workflow_id
-		ORDER BY coalesce(u.finished_at, u.requested_at) DESC, u.id LIMIT $1`, unansweredRunsLimit)
+// unansweredRuns are the account's ended runs that owed an answer and got none.
+type unansweredRuns struct {
+	IDs    []string        // all of them, newest first
+	Listed []unansweredRun // the first unansweredRunsLimit
+}
+
+// readUnansweredRuns reads them all at once, with what the list shows of the ones it shows: working
+// out which runs these are costs the most, so the count, the section and the Needs you tab share it.
+func readUnansweredRuns(ctx context.Context, p *pgxpool.Pool) (unansweredRuns, error) {
+	var out unansweredRuns
+	rows, err := p.Query(ctx, `WITH u AS MATERIALIZED (
+			SELECT *, row_number() OVER (ORDER BY coalesce(finished_at, requested_at) DESC, id) AS n FROM workflow_runs_ended_unanswered)
+		SELECT u.id::text, CASE WHEN u.n <= $1 THEN u.title ELSE '' END, coalesce(w.name, ''), u.status,
+			CASE WHEN u.n <= $1 THEN u.error ELSE '' END, u.nothing_ran, w.deleted_at IS NOT NULL, u.finished_at
+		FROM u LEFT JOIN workflows w ON w.id = u.workflow_id AND u.n <= $1
+		ORDER BY u.n`, unansweredRunsLimit)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (unansweredRun, error) {
-		var u unansweredRun
-		err := row.Scan(&u.ID, &u.Title, &u.Workflow, &u.Status, &u.Error, &u.NothingRan, &u.WorkflowDeleted, &u.FinishedAt)
-		return u, err
+	var u unansweredRun
+	_, err = pgx.ForEachRow(rows, []any{&u.ID, &u.Title, &u.Workflow, &u.Status, &u.Error, &u.NothingRan, &u.WorkflowDeleted, &u.FinishedAt}, func() error {
+		out.IDs = append(out.IDs, u.ID)
+		if len(out.Listed) < unansweredRunsLimit {
+			out.Listed = append(out.Listed, u)
+		}
+		return nil
 	})
+	return out, err
 }
 
 // waitingRun is a run waiting on a reply, with how long it has waited and the start of its question.
@@ -120,15 +135,15 @@ func askFirstLine(s string) string {
 
 // readWaitingRuns reads the runs waiting on Zach's reply, oldest ask first, each with the start
 // of its note and the time since its latest ask (its last update when it has no ask event).
-// Runs that wait on their bot, or on the agent that started them, are excluded and returned in botHandledIDs.
-func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]waitingRun, []string, error) {
+// Runs that wait on their bot, or on the agent that started them, are left out.
+func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]waitingRun, error) {
 	rows, err := p.Query(ctx, runRowSelect+"WHERE r.status = ANY($1) ORDER BY r.created_at, r.id", []string{workflow.Waiting, workflow.ParkedSignoff})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	runs, err := pgx.CollectRows(rows, scanRunRow)
 	if err != nil || len(runs) == 0 {
-		return nil, nil, err
+		return nil, err
 	}
 	ids := make([]string, len(runs))
 	for i, r := range runs {
@@ -138,30 +153,30 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	rows, err = p.Query(ctx, `SELECT run_id::text, max(at) FROM workflow_run_events
 		WHERE kind = 'ask' AND run_id = ANY($1::uuid[]) GROUP BY run_id`, ids)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var id string
 	var at time.Time
 	if _, err := pgx.ForEachRow(rows, []any{&id, &at}, func() error { asked[id] = at; return nil }); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	prefills := map[string]string{}
 	rows, err = p.Query(ctx, `SELECT DISTINCT ON (run_id) run_id::text, reply_text FROM workflow_prefills
 		WHERE active AND target_kind = 'ask' AND run_id = ANY($1::uuid[]) ORDER BY run_id, created_at DESC, id DESC`, ids)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var text string
 	if _, err := pgx.ForEachRow(rows, []any{&id, &text}, func() error { prefills[id] = text; return nil }); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	secrets := map[string]bool{}
 	rows, err = p.Query(ctx, `SELECT DISTINCT run_id::text FROM workflow_run_secrets WHERE status = 'pending' AND run_id = ANY($1::uuid[])`, ids)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if _, err := pgx.ForEachRow(rows, []any{&id}, func() error { secrets[id] = true; return nil }); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	hosts := make([]string, 0, len(runs))
 	seenHosts := map[string]bool{}
@@ -173,14 +188,13 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	}
 	teardowns, err := readDevboxTeardowns(ctx, p, hosts)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	targets, err := workflow.EvaluateRunWaitTargets(ctx, p, ids, now)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var out []waitingRun
-	var botHandledIDs []string
 	for _, r := range runs {
 		since, ok := asked[r.ID]
 		if !ok {
@@ -188,7 +202,6 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		}
 		target := targets[r.ID]
 		if !target.NeedsOwner {
-			botHandledIDs = append(botHandledIDs, r.ID)
 			continue
 		}
 		w := waitingRun{
@@ -213,7 +226,7 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		}
 		out = append(out, w)
 	}
-	return out, botHandledIDs, nil
+	return out, nil
 }
 
 // readDevboxTeardowns returns each active devbox's teardown start time (hard_expires_at minus its

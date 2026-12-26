@@ -1489,7 +1489,7 @@ func TestWorkflowsPageStylesWaitingCalloutAndStickyInspector(t *testing.T) {
 		"Workflows": []map[string]any{{"ID": "w1", "Name": "Task", "Version": 1, "IsDefault": true, "Description": "", "Definition": workflow.Starting}},
 		"Waiting":   []waitingRun{{runRow: run, Waited: "5m", Question: "Ship it?"}},
 		"List":      runsPage{Runs: []runRow{run}, Page: 1, Total: 1},
-		"Now":       t0,
+		"Now":       t0, "UnansweredCount": 0,
 	})
 	body := rec.Body.String()
 	for _, want := range []string{`class="ask-card"`, "Ship it?", "waiting 5m", "<thead>", "top: calc(var(--topbar-h) + 1rem)"} {

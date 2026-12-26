@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -1412,106 +1415,137 @@ func readQueueHeads(ctx context.Context, p *pgxpool.Pool) ([]queueHead, error) {
 	})
 }
 
+// pageReadsAtOnce is how many of a page's reads run side by side. It leaves one of the page pool's
+// connections (db.PagePool) for other requests of the account.
+const pageReadsAtOnce = 3
+
+// sideBySide runs reads, at most limit at once, starting them in order. The first to fail, or ctx's
+// end, stops the rest, and its error is returned once all that started have returned. A read's panic
+// goes on in the caller, where the server recovers it, rather than ending the process.
+func sideBySide(ctx context.Context, limit int, reads ...func(context.Context) error) error {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var wg sync.WaitGroup
+	var panicked atomic.Pointer[any]
+	slots := make(chan struct{}, limit)
+	for _, read := range reads {
+		slots <- struct{}{}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			defer func() {
+				if p := recover(); p != nil {
+					log.Printf("a page's read panicked: %v\n%s", p, debug.Stack())
+					panicked.CompareAndSwap(nil, &p)
+					stop(errors.New("a read panicked"))
+				}
+			}()
+			if err := read(ctx); err != nil {
+				stop(err)
+			}
+		})
+	}
+	wg.Wait()
+	if p := panicked.Load(); p != nil {
+		panic(*p)
+	}
+	return context.Cause(ctx)
+}
+
 // workflowsPage: GET /workflows: a new task, the account's workflows and their runs.
 func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		wfs, err := readWorkflows(ctx, v.pool, "")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		tabs := runStatusTabs(r.URL.Query().Get("status"))
-		// Both the counts and list read as the account's SQL role, including its RLS.
-		counts, err := v.pool.Query(ctx, "SELECT status, count(*) FROM workflow_runs GROUP BY status")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		ctx, query := r.Context(), r.URL.Query()
+		tabs := runStatusTabs(query.Get("status"))
+		var selected runStatusTab
+		for _, tab := range tabs {
+			if tab.Selected {
+				selected = tab
+			}
 		}
 		type statusCount struct {
 			Status string
 			Count  int
 		}
-		byStatus, err := pgx.CollectRows(counts, pgx.RowToStructByPos[statusCount])
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		var (
+			wfs                             []workflowRow
+			byStatus                        []statusCount
+			unanswered                      unansweredRuns
+			waitingRuns                     []waitingRun
+			list                            runsPage
+			activeRuns                      []runRow
+			hosts                           []string
+			taskHosts                       []taskHost
+			heads                           []queueHead
+			pendingStanding, activeStanding []standingInputView
+		)
+		readList := func(ctx context.Context, only []string, statuses ...string) (err error) {
+			list, err = readRunsPage(ctx, v.pool, query.Get("q"), query.Get("page"), only, statuses...)
+			return err
 		}
-		// Runs that owed an answer and ended without one: failed or canceled, so counted apart from
-		// the waiting statuses the Needs you tab also counts.
-		var unansweredCount int
-		if err := v.pool.QueryRow(ctx, "SELECT count(*) FROM workflow_runs_ended_unanswered").Scan(&unansweredCount); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		// Attention banners must not depend on the list's filter, search or pagination.
-		// Runs that wait on their bot, or on the agent that started them, are excluded from Needs you and
-		// from the Needs you tab count and list.
-		waitingRuns, botHandledWaiting, err := readWaitingRuns(ctx, v.pool, cfg.Now())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		statuses := []string{}
-		var selected runStatusTab
-		for i := range tabs {
-			if tabs[i].Unanswered {
-				tabs[i].Count += unansweredCount
-			}
-			if tabs[i].Key == "waiting" {
-				tabs[i].Count += len(waitingRuns)
-			} else {
-				for _, c := range byStatus {
-					if tabs[i].Key == "all" {
-						tabs[i].Count += c.Count
-					} else {
-						for _, status := range tabs[i].Statuses {
-							if c.Status == status {
-								tabs[i].Count += c.Count
-							}
-						}
-					}
+		// Every read is as the account's SQL role, including its RLS. The longest come first, so that
+		// none of them is left to run alone at the end.
+		reads := []func(context.Context) error{
+			// Attention banners must not depend on the list's filter, search or pagination.
+			// Runs that wait on their bot, or on the agent that started them, are excluded from Needs you and
+			// from the Needs you tab count and list.
+			func(ctx context.Context) (err error) {
+				waitingRuns, err = readWaitingRuns(ctx, v.pool, cfg.Now())
+				return err
+			},
+			func(ctx context.Context) (err error) { activeRuns, err = readActiveRuns(ctx, v.pool); return err },
+			// Runs that owed an answer and ended without one: failed or canceled, so counted apart from
+			// the waiting statuses the Needs you tab also counts.
+			func(ctx context.Context) (err error) { unanswered, err = readUnansweredRuns(ctx, v.pool); return err },
+			func(ctx context.Context) (err error) { heads, err = readQueueHeads(ctx, v.pool); return err },
+			func(ctx context.Context) error {
+				rows, err := v.pool.Query(ctx, "SELECT status, count(*) FROM workflow_runs GROUP BY status")
+				if err != nil {
+					return err
 				}
-			}
-			if tabs[i].Selected {
-				selected = tabs[i]
-				statuses = append(statuses, tabs[i].Statuses...)
-			}
+				byStatus, err = pgx.CollectRows(rows, pgx.RowToStructByPos[statusCount])
+				return err
+			},
+			func(ctx context.Context) (err error) { wfs, err = readWorkflows(ctx, v.pool, ""); return err },
+			func(ctx context.Context) (err error) { hosts, err = readHosts(ctx, v.pool); return err },
+			func(ctx context.Context) (err error) { taskHosts, err = readTaskHosts(ctx, v.pool); return err },
+			func(ctx context.Context) (err error) {
+				pendingStanding, activeStanding, err = readStandingInputs(ctx, v.pool)
+				return err
+			},
 		}
-		var excludeIDs []string
-		if selected.Key == "waiting" {
-			excludeIDs = botHandledWaiting
+		if !selected.Unanswered {
+			reads = slices.Insert(reads, 0, func(ctx context.Context) error { return readList(ctx, nil, selected.Statuses...) })
 		}
-		list, err := readRunsPage(ctx, v.pool, r.URL.Query().Get("q"), r.URL.Query().Get("page"), selected.Unanswered, excludeIDs, statuses...)
+		err := sideBySide(ctx, pageReadsAtOnce, reads...)
+		if err == nil && selected.Unanswered {
+			// The Needs you tab lists the very runs its count is of, so it waits for them.
+			needsYou := append([]string{}, unanswered.IDs...) // not nil, which would list every run
+			for _, run := range waitingRuns {
+				needsYou = append(needsYou, run.ID)
+			}
+			err = readList(ctx, needsYou)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		list.Status = selected.Key
-		unanswered, err := readUnansweredRuns(ctx, v.pool)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		activeRuns, err := readActiveRuns(ctx, v.pool)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		hosts, err := readHosts(ctx, v.pool)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		taskHosts, err := readTaskHosts(ctx, v.pool)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		heads, err := readQueueHeads(ctx, v.pool)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		for i := range tabs {
+			if tabs[i].Unanswered {
+				tabs[i].Count = len(waitingRuns) + len(unanswered.IDs)
+			} else {
+				for _, c := range byStatus {
+					if tabs[i].Key == "all" || slices.Contains(tabs[i].Statuses, c.Status) {
+						tabs[i].Count += c.Count
+					}
+				}
+			}
+			if tabs[i].Selected {
+				selected = tabs[i]
+			}
 		}
 		var tasks []workflowRow
 		for _, wf := range wfs {
@@ -1519,13 +1553,8 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 				tasks = append(tasks, wf)
 			}
 		}
-		pendingStanding, activeStanding, err := readStandingInputs(ctx, v.pool)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 		renderWorkflows(w, "list", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": wfs,
-			"List": list, "Waiting": waitingRuns, "Unanswered": unanswered, "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
+			"List": list, "Waiting": waitingRuns, "Unanswered": unanswered.Listed, "UnansweredCount": len(unanswered.IDs), "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
 			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil,
 			"PendingStandingInputs": pendingStanding, "ActiveStandingInputs": activeStanding})
 	}
