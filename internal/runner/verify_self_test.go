@@ -139,13 +139,26 @@ func newSelfRig(t *testing.T, first healthStep) *selfRig {
 
 func (s *selfRig) verifySelf(sha, base string, timeout time.Duration) VerifyResult {
 	s.t.Helper()
+	return s.verifySelfAt(sha, base, timeout, nil)
+}
+
+// verifySelfAt is verifySelf with a clock of its own for the timeout (nil: the machine's).
+func (s *selfRig) verifySelfAt(sha, base string, timeout time.Duration, now func() time.Time) VerifyResult {
+	s.t.Helper()
 	env := append(s.env(), EnvAgentSock+"="+s.sock, "GIT_AUTHOR_NAME=Run", "GIT_AUTHOR_EMAIL=run@example.com")
 	res, err := RunVerify(context.Background(), env, s.clone, VerifyOptions{Sha: sha, Base: base, Branch: "main",
-		Scratch: filepath.Join(s.t.TempDir(), "verify"), Interval: 10 * time.Millisecond, Timeout: timeout})
+		Scratch: filepath.Join(s.t.TempDir(), "verify"), Interval: 10 * time.Millisecond, Timeout: timeout, now: now})
 	if err != nil {
 		s.t.Fatalf("RunVerify: %v", err)
 	}
 	return res
+}
+
+// pollClock moves 100 ms with each poll the server gets, so a timeout of 300 ms is over at the third
+// one however slow the machine is.
+func (s *selfRig) pollClock() func() time.Time {
+	start := time.Now()
+	return func() time.Time { return start.Add(time.Duration(s.server.polls.Load()) * 100 * time.Millisecond) }
 }
 
 func (s *selfRig) landOne() LandResult {
@@ -339,8 +352,8 @@ func TestRunVerifySelfStaleDeploy(t *testing.T) {
 	s := newSelfRig(t, healthy(""))
 	l := s.landOne()
 	s.server.set(healthy(l.Base))
-	res := s.verifySelf(l.Landed, l.Base, 300*time.Millisecond)
-	if res.Outcome != VerifyTimedOut || res.Seen != l.Base || res.Polls < 2 || !strings.Contains(res.Detail, "never reported "+short(l.Landed)) {
+	res := s.verifySelfAt(l.Landed, l.Base, 300*time.Millisecond, s.pollClock())
+	if res.Outcome != VerifyTimedOut || res.Seen != l.Base || res.WaitedMS != 300 || res.Polls != 3 || !strings.Contains(res.Detail, "never reported "+short(l.Landed)) {
 		t.Fatalf("verify %+v", res)
 	}
 }
@@ -375,9 +388,8 @@ func TestRunVerifySelfTimesOut(t *testing.T) {
 	t.Parallel()
 	s := newSelfRig(t, healthStep{})
 	l := s.landOne()
-	start := time.Now()
-	res := s.verifySelf(l.Landed, l.Base, 300*time.Millisecond)
-	if res.Outcome != VerifyTimedOut || time.Since(start) < 300*time.Millisecond || res.Polls < 2 ||
+	res := s.verifySelfAt(l.Landed, l.Base, 300*time.Millisecond, s.pollClock())
+	if res.Outcome != VerifyTimedOut || res.WaitedMS != 300 || res.Polls != 3 ||
 		!strings.Contains(res.Detail, "the last poll failed") || !strings.Contains(res.Detail, "502") ||
 		res.Policy != DeployReport || res.Revert != "" || res.NoRevert != "" || !res.Failed() {
 		t.Fatalf("verify %+v", res)
