@@ -82,8 +82,8 @@ func TestRepositoryHistoryIgnoresIncompleteAndUnselectedRuns(t *testing.T) {
 func TestProjectSelectionCannotSkipOlderReadyRetry(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC()}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; c.Now = clock.Now })
+	clock := onlineClock()
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; clock.keepOnline(c) })
 	b := sendReport(t, h, wfReport())
 	wf := repositoryHistory(t, h, d, "/w/app")
 	b.command()

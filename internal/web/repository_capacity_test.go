@@ -83,16 +83,16 @@ func TestRepositoryEstimateGatesExistingQueue(t *testing.T) {
 func TestRepositoryMemoryEstimateHoldsStartRetry(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC()}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	clock := onlineClock()
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { clock.keepOnline(c); c.QueueInterval = time.Hour })
 	b := sendReport(t, h, wfReport())
 	wf := repositoryHistory(t, h, d, "/w/app")
 	b.command()
 	otherRunActive(t, h, d, b) // the head may not start alone
-	repositoryMinute(t, b, 16<<30)
+	memMinute(t, b, clock.Now(), 16*gib, 16*gib)
 	id := startRun(t, h, wf, "retry large build")
 	cmd := b.command()
-	repositoryMinute(t, b, 7<<30)
+	memMinute(t, b, clock.Now(), 16*gib, 7*gib)
 	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed, Error: "temporary failure"}}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
@@ -106,7 +106,7 @@ func TestRepositoryMemoryEstimateHoldsStartRetry(t *testing.T) {
 	if got := runField(t, h, id, "start_retries"); got != float64(0) {
 		t.Fatalf("memory gate spent retry: %v", got)
 	}
-	repositoryMinute(t, b, 16<<30)
+	memMinute(t, b, clock.Now(), 16*gib, 16*gib)
 	if got := runField(t, h, id, "start_retries"); got != float64(1) {
 		t.Fatalf("retry not admitted: %v", got)
 	}

@@ -192,13 +192,13 @@ func TestWaitingRunsDoNotHoldQueueMemory(t *testing.T) {
 func TestAFailedStartsRetryIsNotOvertakenByTheNextQueuedRun(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC()}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; c.Now = clock.Now })
+	clock := onlineClock()
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; clock.keepOnline(c) })
 	b := sendReport(t, h, wfReport())
 	wf := fixedWorkflow(t, h) // no history: 4 GiB each
 	// 8 GiB of 16 free: one run fits (75% should its peak come), a second does not (100% should
 	// both runs' peaks meet).
-	repositoryMinute(t, b, 8<<30)
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
 	first := startRun(t, h, wf, "first")
 	cmd := b.command()
 	clock.Add(time.Second) // queue order is by created_at, from this clock
@@ -217,7 +217,7 @@ func TestAFailedStartsRetryIsNotOvertakenByTheNextQueuedRun(t *testing.T) {
 		t.Fatalf("next run took the failed start's room: %v", got)
 	}
 	clock.Add(16 * time.Second)
-	repositoryMinute(t, b, 8<<30)
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
 	if err := e.RetryStarts(t.Context()); err != nil {
 		t.Fatal(err)
 	}

@@ -68,8 +68,8 @@ func TestPriorityChangeAppearsInProposalReview(t *testing.T) {
 func TestImmediateRetryPassesOlderNormalRun(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC()}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	clock := onlineClock()
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { clock.keepOnline(c); c.QueueInterval = time.Hour })
 	b := sendReport(t, h, wfReport())
 	hostMinute(t, b, clock.Now().Truncate(time.Minute), 97, .5)
 	normal := startRun(t, h, fixedWorkflow(t, h), "older normal")

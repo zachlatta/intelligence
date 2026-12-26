@@ -16,9 +16,9 @@ import (
 func TestStartRetryNowSkipsQueue(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC()}
+	clock := onlineClock()
 	h := newServer(t, d, d.Owner, "v", func(c *Config) {
-		c.Now = clock.Now
+		clock.keepOnline(c)
 		c.QueueInterval = time.Hour
 	})
 	b := sendReport(t, h, wfReport())

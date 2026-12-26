@@ -316,9 +316,9 @@ func TestLargeEarlierDeveloperRunDoesNotBlockScheduledRun(t *testing.T) {
 func TestDueRetryKeepsItsPlaceInQueue(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)} // host_status reads the real clock
+	clock := onlineClock()
 	h := newServer(t, d, d.Owner, "v", func(c *Config) {
-		c.Now = clock.Now
+		clock.keepOnline(c)
 		c.QueueInterval = time.Hour
 	})
 	b := sendReport(t, h, wfReport())

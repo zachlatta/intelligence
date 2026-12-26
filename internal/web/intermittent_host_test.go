@@ -232,14 +232,14 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 			t.Parallel()
 			// one clock for the server's own retry reconciliation and queue, and this test's engine
 			d := dbtest.New(t)
-			clock := &fakeClock{t: time.Now().UTC()}
-			h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+			clock := onlineClock()
+			h := newServer(t, d, d.Owner, "v", func(c *Config) { clock.keepOnline(c); c.QueueInterval = time.Hour })
 			b := sendReport(t, h, wfReport())
 			if intermittent {
 				markIntermittent(t, h, "host-1", true)
-				settled(t, d)
+				ownerExec(t, d, "UPDATE hosts SET online_since = $1 WHERE name = 'host-1'", clock.Now().Add(-2*time.Minute)) // settled, by this clock
 			}
-			hostMinute(t, b, time.Now().UTC().Truncate(time.Minute).Add(-time.Minute), 10, 0.2)
+			hostMinute(t, b, clock.Now().Add(-time.Minute), 10, 0.2)
 			run := startRun(t, h, fixedWorkflow(t, h), "a run its host slept on")
 			c := b.command()
 			if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandFailed, Error: "daemon unavailable"}}); ack.Error != "" {

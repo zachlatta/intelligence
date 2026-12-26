@@ -771,6 +771,21 @@ type fakeClock struct {
 func (c *fakeClock) Now() time.Time      { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
 func (c *fakeClock) Add(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.t = c.t.Add(d) }
 
+// onlineClock is a frozen clock for a test whose host must stay online; the server under test takes
+// it through keepOnline. A host's last_seen is this clock, but host_status.online compares it with the
+// database's now(): once the real clock is a minute past a frozen one, the host is offline and its
+// start retries wait for it. So this one starts an hour ahead, longer than a test may run.
+func onlineClock() *fakeClock {
+	return &fakeClock{t: time.Now().UTC().Truncate(time.Minute).Add(time.Hour)}
+}
+
+// keepOnline gives the server this clock and does not let it ping: a test's host answers a ping only
+// while the test reads from its stream, so a slow test would lose the stream, and be offline.
+func (c *fakeClock) keepOnline(cfg *Config) {
+	cfg.Now = c.Now
+	cfg.StreamPing = time.Hour
+}
+
 // TestARunShowsHowLongEachStepTook: each step's visits are readable with SQL, and the run page
 // shows the time spent on each step, summed over its visits, with the current step's time so far.
 func TestARunShowsHowLongEachStepTook(t *testing.T) {

@@ -18,8 +18,8 @@ import (
 func reconnectWaitRun(t *testing.T) (http.Handler, *rawHost, hostclient.Report, string, hostclient.Command, time.Time, *workflow.Engine, *fakeClock) {
 	t.Helper()
 	d := dbtest.New(t)
-	clock := &fakeClock{t: time.Now().UTC()}
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; c.Now = clock.Now })
+	clock := onlineClock()
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; clock.keepOnline(c) })
 	rep := wfReport()
 	b := sendReport(t, h, rep)
 	run := startRun(t, h, fixedWorkflow(t, h), "admitted just before the daemon link dropped")
