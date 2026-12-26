@@ -8,11 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
@@ -145,7 +148,7 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	publish := func(version string, size int) devbox.ImageUpload {
 		t.Helper()
 		man := testManifest(version, size, "0.18.2")
-		up, err := imgs.Register(ctx, man, "builder-host")
+		up, err := imgs.Register(ctx, man, f.accountID, "builder-host")
 		if err != nil {
 			t.Fatalf("Register %s: %v", version, err)
 		}
@@ -162,7 +165,7 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	v1 := "ubuntu-26.04-20261203-aaaaaaaaaaaa"
 	publish(v1, 64)
 	s3.put("/devboxes/devbox/devbox-"+v1+".tar.zst", make([]byte, 10))
-	if _, err := imgs.Activate(ctx, v1, "builder-host"); err == nil || !strings.Contains(err.Error(), "10 bytes") {
+	if _, err := imgs.Activate(ctx, v1, f.accountID, "builder-host"); err == nil || !strings.Contains(err.Error(), "10 bytes") {
 		t.Fatalf("Activate a short upload = %v, want a size error", err)
 	}
 	var state, lastErr string
@@ -174,7 +177,7 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	}
 	// Registering the same version again hands out fresh URLs; the full upload then activates.
 	publish(v1, 64)
-	if _, err := imgs.Activate(ctx, v1, "builder-host"); err != nil {
+	if _, err := imgs.Activate(ctx, v1, f.accountID, "builder-host"); err != nil {
 		t.Fatalf("Activate %s: %v", v1, err)
 	}
 	key, sha, ok, err := imgs.Active(ctx)
@@ -182,7 +185,7 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 		t.Fatalf("Active = %q %q %v %v", key, sha, ok, err)
 	}
 	// An active version cannot be registered (overwritten) again.
-	if _, err := imgs.Register(ctx, testManifest(v1, 64, "0.18.2"), "builder-host"); !errors.Is(err, devbox.ErrImageExists) {
+	if _, err := imgs.Register(ctx, testManifest(v1, 64, "0.18.2"), f.accountID, "builder-host"); !errors.Is(err, devbox.ErrImageExists) {
 		t.Fatalf("Register an active version = %v, want ErrImageExists", err)
 	}
 
@@ -190,13 +193,13 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	v2 := "ubuntu-26.04-20261205-bbbbbbbbbbbb"
 	now = now.Add(24 * time.Hour)
 	publish(v2, 80)
-	if _, err := imgs.Activate(ctx, v2, "builder-host"); err != nil {
+	if _, err := imgs.Activate(ctx, v2, f.accountID, "builder-host"); err != nil {
 		t.Fatal(err)
 	}
 	v3 := "ubuntu-26.04-20261207-cccccccccccc"
 	now = now.Add(24 * time.Hour)
 	publish(v3, 96)
-	res, err := imgs.Activate(ctx, v3, "builder-host")
+	res, err := imgs.Activate(ctx, v3, f.accountID, "builder-host")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,13 +220,13 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	}
 
 	// Roll back to v2: it becomes active again, v3 retired; a pruned image cannot come back.
-	if _, err := imgs.Activate(ctx, v2, "builder-host"); err != nil {
+	if _, err := imgs.Activate(ctx, v2, f.accountID, "builder-host"); err != nil {
 		t.Fatalf("roll back to %s: %v", v2, err)
 	}
 	if key, _, _, _ := imgs.Active(ctx); key != "devbox/devbox-"+v2+".tar.zst" {
 		t.Fatalf("after rollback active = %q", key)
 	}
-	if _, err := imgs.Activate(ctx, v1, "builder-host"); !errors.Is(err, devbox.ErrImagePruned) {
+	if _, err := imgs.Activate(ctx, v1, f.accountID, "builder-host"); !errors.Is(err, devbox.ErrImagePruned) {
 		t.Fatalf("Activate a pruned image = %v, want ErrImagePruned", err)
 	}
 	var states []string
@@ -243,6 +246,114 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	}
 }
 
+// Hosts that activate one build at the same moment activate it once: one retires the image before it
+// and is recorded, and the others find it active.
+func TestImagesActivatedAtOnceAreRecordedOnce(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	_, srv := newFakeS3(t)
+	imgs := &devbox.Images{DB: f.d.Owner, Store: devbox.ObjectStore{Endpoint: srv.URL, Region: "fsn1", Bucket: "devboxes", AccessKeyID: "test-id",
+		SecretAccessKey: "test-secret", HTTP: srv.Client()}}
+	versions := []string{"ubuntu-26.04-20261203-aaaaaaaaaaaa", "ubuntu-26.04-20261205-bbbbbbbbbbbb"}
+	for _, v := range versions {
+		man := testManifest(v, 64, "0.18.2")
+		up, err := imgs.Register(ctx, man, f.accountID, "builder-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		upload(t, srv.Client(), up, make([]byte, 64), man, up.SHA256)
+	}
+	if _, err := imgs.Activate(ctx, versions[0], f.accountID, "builder-host"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	retired := make([]string, 4)
+	for i := range retired {
+		wg.Go(func() {
+			res, err := imgs.Activate(ctx, versions[1], f.accountID, "builder-host")
+			if err != nil {
+				t.Errorf("activation %d: %v", i, err)
+			}
+			retired[i] = res.Retired
+		})
+	}
+	wg.Wait()
+	if got := strings.Join(retired, ""); got != versions[0] {
+		t.Errorf("the activations retired %q, want %s once", retired, versions[0])
+	}
+	var n int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'devbox_image.activate' AND object_id = $1`, versions[1]).Scan(&n); err != nil || n != 1 {
+		t.Errorf("%d activations recorded (%v), want 1", n, err)
+	}
+}
+
+// Hosts that activate several builds at the same moment, a retired one among them, do it one after the
+// other: none fails, one image is active at the end, and each activation that changed something is
+// recorded once, with the image that was active right before it.
+func TestImagesOfSeveralVersionsActivatedAtOnce(t *testing.T) {
+	t.Parallel()
+	rig := newImageRig(t)
+	ctx := t.Context()
+	versions := []string{rig.retired, "ubuntu-26.04-20240104-cccccccccccc", "ubuntu-26.04-20240105-dddddddddddd", "ubuntu-26.04-20240106-eeeeeeeeeeee"}
+	rig.publish(versions[2])
+	rig.publish(versions[3])
+	active := versions[1]
+	var last int64
+	if err := rig.imgs.DB.QueryRow(ctx, `SELECT max(id) FROM audit_events`).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 5 {
+		var mu sync.Mutex
+		var changed []string // what the callers were told
+		var wg sync.WaitGroup
+		for i := range 2 * len(versions) {
+			wg.Go(func() {
+				v := versions[i%len(versions)]
+				res, err := rig.imgs.Activate(ctx, v, rig.account, "builder-host")
+				if err != nil {
+					t.Errorf("round %d: activate %s: %v", round, v, err)
+				}
+				if res.Retired != "" {
+					mu.Lock()
+					defer mu.Unlock()
+					changed = append(changed, res.Retired+" -> "+v)
+				}
+			})
+		}
+		wg.Wait()
+		rows, err := rig.imgs.DB.Query(ctx, `SELECT id, object_id, coalesce(summary->>'retired', '') FROM audit_events
+			WHERE action = 'devbox_image.activate' AND id > $1 ORDER BY id`, last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var recorded []string
+		var version, retired string
+		if _, err := pgx.ForEachRow(rows, []any{&last, &version, &retired}, func() error {
+			if retired != active {
+				t.Errorf("round %d: activating %s recorded that it retired %q, want %s", round, version, retired, active)
+			}
+			active = version
+			recorded = append(recorded, retired+" -> "+version)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(changed)
+		slices.Sort(recorded)
+		if !slices.Equal(changed, recorded) {
+			t.Errorf("round %d: recorded %q, the callers were told %q", round, recorded, changed)
+		}
+		var now []string
+		if err := rig.imgs.DB.QueryRow(ctx, `SELECT array_agg(version) FROM devbox_images WHERE state = 'active'`).Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(now, []string{active}) {
+			t.Fatalf("round %d: active = %q, want the last one recorded, %s", round, now, active)
+		}
+	}
+}
+
 func TestImagesRegisterValidatesManifest(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
@@ -257,7 +368,7 @@ func TestImagesRegisterValidatesManifest(t *testing.T) {
 		"not json":        `nope`,
 	}
 	for name, m := range bad {
-		if _, err := imgs.Register(context.Background(), []byte(m), "h"); err == nil {
+		if _, err := imgs.Register(context.Background(), []byte(m), f.accountID, "h"); err == nil {
 			t.Errorf("%s: Register accepted %s", name, m)
 		}
 	}
@@ -267,6 +378,7 @@ func TestImagesRegisterValidatesManifest(t *testing.T) {
 // one that is due to be pruned (old).
 type imageRig struct {
 	imgs         *devbox.Images
+	account      int64
 	s3           *fakeS3
 	publish      func(version string)
 	old, retired string
@@ -277,13 +389,13 @@ func newImageRig(t *testing.T) imageRig {
 	f := setup(t)
 	s3, srv := newFakeS3(t)
 	now := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
-	rig := imageRig{s3: s3, old: "ubuntu-26.04-20240102-aaaaaaaaaaaa", retired: "ubuntu-26.04-20240103-bbbbbbbbbbbb"}
+	rig := imageRig{account: f.accountID, s3: s3, old: "ubuntu-26.04-20240102-aaaaaaaaaaaa", retired: "ubuntu-26.04-20240103-bbbbbbbbbbbb"}
 	rig.imgs = &devbox.Images{DB: f.d.Owner, Keep: 1, Now: func() time.Time { return now }, PruneRetries: []time.Duration{time.Millisecond, time.Millisecond},
 		Store: devbox.ObjectStore{Endpoint: srv.URL, Region: "fsn1", Bucket: "devboxes", AccessKeyID: "test-id", SecretAccessKey: "test-secret", HTTP: srv.Client()}}
 	rig.publish = func(version string) {
 		t.Helper()
 		man := testManifest(version, 64, "0.18.2")
-		up, err := rig.imgs.Register(t.Context(), man, "builder-host")
+		up, err := rig.imgs.Register(t.Context(), man, rig.account, "builder-host")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +403,7 @@ func newImageRig(t *testing.T) imageRig {
 	}
 	for _, v := range []string{rig.old, rig.retired, "ubuntu-26.04-20240104-cccccccccccc"} {
 		rig.publish(v)
-		if _, err := rig.imgs.Activate(t.Context(), v, "builder-host"); err != nil {
+		if _, err := rig.imgs.Activate(t.Context(), v, rig.account, "builder-host"); err != nil {
 			t.Fatal(err)
 		}
 		now = now.Add(24 * time.Hour)
@@ -329,7 +441,7 @@ func TestActivateChecksTheUploadAtTheSameTime(t *testing.T) {
 			return errors.New("the other check waits for this one")
 		}
 	})
-	if _, err := rig.imgs.Activate(t.Context(), "ubuntu-26.04-20240105-dddddddddddd", "builder-host"); err != nil {
+	if _, err := rig.imgs.Activate(t.Context(), "ubuntu-26.04-20240105-dddddddddddd", rig.account, "builder-host"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -410,7 +522,10 @@ func TestARollbackAndAPruneDoNotMeet(t *testing.T) {
 		t.Fatal("nothing is being deleted")
 	}
 	rollback := make(chan error, 1)
-	go func() { _, err := rig.imgs.Activate(t.Context(), rig.old, "builder-host"); rollback <- err }()
+	go func() {
+		_, err := rig.imgs.Activate(t.Context(), rig.old, rig.account, "builder-host")
+		rollback <- err
+	}()
 	select {
 	case err := <-rollback:
 		t.Errorf("rolled back to an image being deleted: %v", err)

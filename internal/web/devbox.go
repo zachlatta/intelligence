@@ -60,7 +60,7 @@ func (a *app) devboxImagePublisher(w http.ResponseWriter, r *http.Request, host 
 
 // devboxImageRegister records a build from its manifest.json (the body) and answers presigned PUT
 // URLs for its tarball, manifest and .sha256.
-func (a *app) devboxImageRegister(_ accounts.Account, host string) http.HandlerFunc {
+func (a *app) devboxImageRegister(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		imgs := a.devboxImagePublisher(w, r, host)
 		if imgs == nil {
@@ -71,7 +71,7 @@ func (a *app) devboxImageRegister(_ accounts.Account, host string) http.HandlerF
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		up, err := imgs.Register(r.Context(), raw, host)
+		up, err := imgs.Register(r.Context(), raw, acct.ID, host)
 		if err != nil {
 			devboxImageHTTPError(w, err)
 			return
@@ -84,13 +84,13 @@ func (a *app) devboxImageRegister(_ accounts.Account, host string) http.HandlerF
 
 // devboxImageActivate checks an uploaded build and makes it the image new boxes install (or rolls
 // back to a retired one). Old images are pruned once it has answered.
-func (a *app) devboxImageActivate(_ accounts.Account, host string) http.HandlerFunc {
+func (a *app) devboxImageActivate(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		imgs := a.devboxImagePublisher(w, r, host)
 		if imgs == nil {
 			return
 		}
-		res, err := imgs.Activate(r.Context(), r.PathValue("version"), host)
+		res, err := imgs.Activate(r.Context(), r.PathValue("version"), acct.ID, host)
 		if err != nil {
 			devboxImageHTTPError(w, err)
 			return

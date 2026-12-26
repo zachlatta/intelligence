@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,5 +101,47 @@ func TestRuntimeImagePublishUnconfigured(t *testing.T) {
 	rec := call(t, anon(h), http.MethodPost, "/api/runtime-images", string(raw), map[string]string{"Authorization": "Bearer " + keyOf(t, h, "builder-host")})
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "RUNTIME_IMAGE_PUBLISHERS") {
 		t.Errorf("publish with no publishers: %d %s, want 403 naming RUNTIME_IMAGE_PUBLISHERS", rec.Code, rec.Body)
+	}
+}
+
+// TestRuntimeImagePublishIsAudited: a published image is recorded once, with the host that published
+// it; a repeat, a refused one and one that cannot be recorded leave no record and no image.
+func TestRuntimeImagePublishIsAudited(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.RuntimeImagePublishers = []string{"builder-host"} })
+	key := keyOf(t, h, "builder-host")
+	publish := func(m runtimeimage.Manifest, want int) {
+		t.Helper()
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec := call(t, anon(h), http.MethodPost, "/api/runtime-images", string(raw), map[string]string{"Authorization": "Bearer " + key}); rec.Code != want {
+			t.Fatalf("publish: %d %s, want %d", rec.Code, rec.Body, want)
+		}
+	}
+	m := runtimeManifest()
+	bad, other := m, m
+	bad.GatewayCA = ""
+	other.Version = "another"
+	publish(bad, http.StatusBadRequest)
+	publish(m, http.StatusCreated)
+	publish(m, http.StatusOK)
+	publish(other, http.StatusConflict)
+	want := []string{"runtime_image.publish runtime_image " + m.Digest + ` host_key builder-host {"host": "builder-host", "name": "` + m.Version + `"}`}
+	if got := auditedImages(t, d, h.acct.ID); !slices.Equal(got, want) {
+		t.Errorf("recorded %q, want %q", got, want)
+	}
+	if says, sentence := auditSays(t, h, "/audit"), "Host builder-host published runtime image "+m.Version; !slices.Contains(says, sentence) {
+		t.Errorf("the audit log page lacks %q: %q", sentence, says)
+	}
+
+	failAudits(t, d)
+	next := m
+	next.Version, next.Digest = "20261204-ba9876543210", "sha256:"+strings.Repeat("2d", 32)
+	publish(next, http.StatusInternalServerError)
+	if n := countRows(t, d, `SELECT count(*) FROM runtime_images WHERE digest = $1`, next.Digest); n != 0 {
+		t.Error("a runtime image was published with no record")
 	}
 }

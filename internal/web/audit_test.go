@@ -186,6 +186,19 @@ func TestDocumentedAuditQueriesRun(t *testing.T) {
 	}
 }
 
+// failAudits has d refuse every insert into audit_events until the test ends.
+func failAudits(t *testing.T, d dbtest.DB) {
+	t.Helper()
+	if _, err := d.Owner.Exec(t.Context(), `CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'simulated audit failure'; END $$;
+		CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION fail_audit_insert()`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Owner.Exec(context.Background(), `DROP TRIGGER IF EXISTS fail_audit_insert ON audit_events; DROP FUNCTION IF EXISTS fail_audit_insert()`)
+	})
+}
+
 // TestAuditTransactionalRollbackOnInsertFailure proves that when inserting into audit_events
 // fails, the enclosing state-changing transaction rolls back and the change does not happen.
 func TestAuditTransactionalRollbackOnInsertFailure(t *testing.T) {
@@ -200,20 +213,7 @@ func TestAuditTransactionalRollbackOnInsertFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Install a trigger that rejects all inserts into audit_events.
-	if _, err := ts.d.Owner.Exec(ctx, `
-		CREATE FUNCTION fail_audit_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			RAISE EXCEPTION 'simulated audit failure';
-		END
-		$$;
-		CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_events
-			FOR EACH ROW EXECUTE FUNCTION fail_audit_insert();`); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_, _ = ts.d.Owner.Exec(ctx, `DROP TRIGGER IF EXISTS fail_audit_insert ON audit_events; DROP FUNCTION IF EXISTS fail_audit_insert()`)
-	}()
+	failAudits(t, ts.d)
 
 	// Attempt to remove host-1: must fail and roll back host_keys, hosts, and broker_lease_hosts.
 	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-1", "", sameOriginFetch); rec.Code != http.StatusInternalServerError {

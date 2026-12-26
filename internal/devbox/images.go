@@ -14,6 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/audit"
 )
 
 var (
@@ -153,26 +155,14 @@ func ParseImageManifest(raw []byte) (ImageManifest, error) {
 
 // Register records a build (state uploading) and returns presigned PUT URLs for its tarball,
 // manifest and .sha256. Registering a version again that was never activated hands out fresh
-// URLs (a retried upload); one that is or was active is ErrImageExists.
-func (m *Images) Register(ctx context.Context, rawManifest []byte, publisher string) (ImageUpload, error) {
+// URLs (a retried upload); one that is or was active is ErrImageExists. The registration is recorded
+// on account's audit log, with publisher (the host), in the same transaction.
+func (m *Images) Register(ctx context.Context, rawManifest []byte, account int64, publisher string) (ImageUpload, error) {
 	man, err := ParseImageManifest(rawManifest)
 	if err != nil {
 		return ImageUpload{}, err
 	}
 	tarball, shaKey, manKey := m.keys(man.Artifact)
-	tag, err := m.DB.Exec(ctx, `INSERT INTO devbox_images (version, object_key, sha256, compressed_bytes, manifest, published_by, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (version) DO UPDATE SET object_key = EXCLUDED.object_key, sha256 = EXCLUDED.sha256,
-			compressed_bytes = EXCLUDED.compressed_bytes, manifest = EXCLUDED.manifest,
-			published_by = EXCLUDED.published_by, created_at = EXCLUDED.created_at, last_error = ''
-		WHERE devbox_images.state = 'uploading'`,
-		man.Version, tarball, man.SHA256, man.CompressedBytes, rawManifest, publisher, m.now())
-	if err != nil {
-		return ImageUpload{}, err
-	}
-	if tag.RowsAffected() == 0 {
-		return ImageUpload{}, fmt.Errorf("%w: %s", ErrImageExists, man.Version)
-	}
 	ttl := m.UploadTTL
 	if ttl == 0 {
 		ttl = 2 * time.Hour
@@ -185,14 +175,41 @@ func (m *Images) Register(ctx context.Context, rawManifest []byte, publisher str
 		}
 		up.Uploads = append(up.Uploads, ImageUploadURL{Name: u.name, Key: u.key, URL: signed})
 	}
+	err = pgx.BeginFunc(ctx, m.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `INSERT INTO devbox_images (version, object_key, sha256, compressed_bytes, manifest, published_by, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+			ON CONFLICT (version) DO UPDATE SET object_key = EXCLUDED.object_key, sha256 = EXCLUDED.sha256,
+				compressed_bytes = EXCLUDED.compressed_bytes, manifest = EXCLUDED.manifest,
+				published_by = EXCLUDED.published_by, created_at = EXCLUDED.created_at, last_error = ''
+			WHERE devbox_images.state = 'uploading'`,
+			man.Version, tarball, man.SHA256, man.CompressedBytes, rawManifest, publisher, m.now())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: %s", ErrImageExists, man.Version)
+		}
+		return m.record(ctx, tx, account, "devbox_image.register", man.Version, map[string]any{"sha256": man.SHA256, "host": publisher})
+	})
+	if err != nil {
+		return ImageUpload{}, err
+	}
 	return up, nil
+}
+
+// record writes a change of image version to account's audit log, in the change's transaction.
+func (m *Images) record(ctx context.Context, tx pgx.Tx, account int64, action, version string, summary map[string]any) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{CreatedAt: m.now(), AccountID: audit.AccountID(account), Action: action,
+		ObjectType: "devbox_image", ObjectID: version, Summary: summary})
 }
 
 // Activate makes version the image new boxes install, once its objects check out: the tarball
 // is there with the manifest's size and the .sha256 object names the manifest's sha256. The image
 // active before is retired. Activating a retired image is a rollback. Retired images beyond Keep
-// are then due to be pruned, which is left to the caller (PruneInBackground).
-func (m *Images) Activate(ctx context.Context, version, publisher string) (ImageActivation, error) {
+// are then due to be pruned, which is left to the caller (PruneInBackground). The activation is
+// recorded on account's audit log, with the image it retired, in the same transaction; activating the
+// active image changes and records nothing. activator is the host that asked.
+func (m *Images) Activate(ctx context.Context, version string, account int64, activator string) (ImageActivation, error) {
 	now := m.now()
 	res := ImageActivation{Version: version, Pruning: []string{}}
 	var refused error
@@ -221,13 +238,25 @@ func (m *Images) Activate(ctx context.Context, version, publisher string) (Image
 				version, truncate([]byte(refused.Error()), 1000))
 			return err
 		}
+		// One activation at a time from here, so that this one finds what the one before it made active
+		// (devbox_images_one_active). The one that holds the lock waits for no row but the active image's,
+		// and whoever holds that row does not wait for the lock.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('devbox-image-activation', 0))`); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(ctx, `UPDATE devbox_images SET state = 'retired', retired_at = $1
 			WHERE state = 'active' RETURNING version`, now).Scan(&res.Retired); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE devbox_images SET state = 'active', activated_at = $2, retired_at = NULL,
-			last_error = '', published_by = CASE WHEN $3 <> '' THEN $3 ELSE published_by END
-			WHERE version = $1`, version, now, publisher); err != nil {
+			last_error = '', activated_by = $3 WHERE version = $1`, version, now, activator); err != nil {
+			return err
+		}
+		summary := map[string]any{"sha256": res.SHA256, "host": activator}
+		if res.Retired != "" {
+			summary["retired"] = res.Retired
+		}
+		if err := m.record(ctx, tx, account, "devbox_image.activate", version, summary); err != nil {
 			return err
 		}
 		activated = true

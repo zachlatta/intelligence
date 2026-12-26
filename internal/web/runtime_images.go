@@ -18,7 +18,7 @@ func (a *app) runtimeImageRoutes(mux *http.ServeMux) {
 // runtimeImagePublish records a pushed intelligence-runtime build from its manifest.json (the
 // body) in runtime_images, with the provider catalog captured from it. Only a permanent host
 // named in RUNTIME_IMAGE_PUBLISHERS may: a burst devbox never picks what runs run in.
-func (a *app) runtimeImagePublish(_ accounts.Account, host string) http.HandlerFunc {
+func (a *app) runtimeImagePublish(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ephemeral, err := hostIsEphemeral(r.Context(), a.cfg.DB, host)
 		if err != nil {
@@ -35,7 +35,7 @@ func (a *app) runtimeImagePublish(_ accounts.Account, host string) http.HandlerF
 			return
 		}
 		s := &runtimeimage.Store{DB: a.cfg.DB, Now: a.cfg.Now}
-		m, created, err := s.Publish(r.Context(), raw, host)
+		m, created, err := s.Publish(r.Context(), raw, acct.ID, host)
 		switch {
 		case errors.Is(err, runtimeimage.ErrManifest):
 			http.Error(w, err.Error(), http.StatusBadRequest)

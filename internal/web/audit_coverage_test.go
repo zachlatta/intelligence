@@ -251,9 +251,9 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"DELETE /api/devbox/allowed-work/{workflow}/{owner}/{name}": {Trail: "audit_events"},
 	"POST /api/devboxes/{id}/repos":                             {Trail: "audit_events"},
 	"POST /api/devboxes/{id}/verify":                            {ExemptReason: "asks for a readiness check now; changes no setting, and the check's steps are in devbox_instance_events"},
-	"POST /api/devbox-images":                                   {ExemptReason: "CI/builder devbox image catalog registration recorded in devbox_images"},
-	"POST /api/devbox-images/{version}/activate":                {ExemptReason: "CI/builder devbox image activation recorded in devbox_images"},
-	"POST /api/runtime-images":                                  {ExemptReason: "CI/builder V2 runtime image publishing recorded in runtime_images"},
+	"POST /api/devbox-images":                                   {Trail: "audit_events"},
+	"POST /api/devbox-images/{version}/activate":                {Trail: "audit_events"},
+	"POST /api/runtime-images":                                  {Trail: "audit_events"},
 
 	// --- V2 run credentials, gateway tokens, and containers ---
 	"POST /api/v2/runs/{id}/credentials":                       {Trail: "secret_events"},

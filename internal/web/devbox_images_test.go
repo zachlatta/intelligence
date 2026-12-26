@@ -7,22 +7,23 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
 
-// TestDevboxImageRoutes: only a publisher host (DEVBOXES_IMAGE_PUBLISHERS) may register a build
-// and activate it; a devbox (ephemeral) host or a signed-in browser cannot, even if named.
-func TestDevboxImageRoutes(t *testing.T) {
-	t.Parallel()
-	f := newDevboxMonitorFixture(t)
-	h := f.h
-
+// imageBucket gives f's server a devbox image catalog on a bucket in memory, which publishers may
+// publish to, and returns the bucket's server.
+func imageBucket(t *testing.T, f *devboxMonitorFixture, publishers ...string) *httptest.Server {
+	t.Helper()
 	var mu sync.Mutex
 	objects := map[string][]byte{}
 	s3 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,8 +52,35 @@ func TestDevboxImageRoutes(t *testing.T) {
 		DB: f.d.Owner,
 		Store: devbox.ObjectStore{Endpoint: s3.URL, Region: "fsn1", Bucket: "devboxes", AccessKeyID: "id",
 			SecretAccessKey: "secret", HTTP: s3.Client()},
-		Publishers: []string{"builder-host", f.inst.HostName},
+		Publishers: publishers,
 	}
+	return s3
+}
+
+// auditedImages are the image changes recorded for account, oldest first: action, object, who, and
+// the summary.
+func auditedImages(t *testing.T, d dbtest.DB, account int64) []string {
+	t.Helper()
+	rows, err := d.Owner.Query(t.Context(), `SELECT concat_ws(' ', action, object_type, object_id, actor_kind, actor_id, summary::text) FROM audit_events
+		WHERE account_id = $1 AND result = 'done' AND action IN ('devbox_image.register', 'devbox_image.activate', 'runtime_image.publish') ORDER BY id`, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestDevboxImageRoutes: only a publisher host (DEVBOXES_IMAGE_PUBLISHERS) may register a build
+// and activate it; a devbox (ephemeral) host or a signed-in browser cannot, even if named.
+func TestDevboxImageRoutes(t *testing.T) {
+	t.Parallel()
+	f := newDevboxMonitorFixture(t)
+	h := f.h
+
+	s3 := imageBucket(t, f, "builder-host", f.inst.HostName)
 
 	builderKey := keyOf(t, h, "builder-host")
 	otherKey := keyOf(t, h, "other-host")
@@ -187,4 +215,116 @@ func TestDevboxImageActivationAnswersBeforeDeleting(t *testing.T) {
 		}
 		return state == "pruned"
 	})
+}
+
+// TestDevboxImageChangesAreAudited: each registration and activation is recorded with the host that
+// did it, an image keeps the host that registered it, and what changed nothing records nothing.
+func TestDevboxImageChangesAreAudited(t *testing.T) {
+	t.Parallel()
+	f := newDevboxMonitorFixture(t)
+	s3 := imageBucket(t, f, "builder-a", "builder-b")
+	h, account := f.h, f.h.acct.ID
+	keys := map[string]string{"builder-a": keyOf(t, h, "builder-a"), "builder-b": keyOf(t, h, "builder-b")}
+	post := func(host, path, body string, want int) string {
+		t.Helper()
+		rec := call(t, anon(h), http.MethodPost, "/api/devbox-images"+path, body, map[string]string{"Authorization": "Bearer " + keys[host]})
+		if rec.Code != want {
+			t.Fatalf("%s: POST %s = %d %s, want %d", host, path, rec.Code, rec.Body, want)
+		}
+		return rec.Body.String()
+	}
+	const v1, v2 = "ubuntu-26.04-20261204-aaaaaaaaaaaa", "ubuntu-26.04-20261205-bbbbbbbbbbbb"
+	shas := map[string]string{v1: strings.Repeat("a1", 32), v2: strings.Repeat("b2", 32)}
+	manifest := func(version string) string {
+		return fmt.Sprintf(`{"version":"%[1]s","artifact":"devbox-%[1]s.tar.zst","sha256":"%[2]s","compressed_bytes":5}`, version, shas[version])
+	}
+	register := func(host, version string) devbox.ImageUpload {
+		t.Helper()
+		var up devbox.ImageUpload
+		if err := json.Unmarshal([]byte(post(host, "", manifest(version), http.StatusCreated)), &up); err != nil {
+			t.Fatal(err)
+		}
+		return up
+	}
+	upload := func(up devbox.ImageUpload) {
+		t.Helper()
+		for _, u := range up.Uploads {
+			body := map[string]string{"artifact": "12345", "manifest": manifest(up.Version), "sha256": up.SHA256}[u.Name]
+			req, _ := http.NewRequest(http.MethodPut, u.URL, strings.NewReader(body))
+			res, err := s3.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = res.Body.Close()
+		}
+	}
+	var want []string
+	recorded := func(step, action, host, version, retired string) {
+		t.Helper()
+		if action != "" {
+			summary := fmt.Sprintf(`{"host": "%s", "sha256": "%s"}`, host, shas[version])
+			if retired != "" {
+				summary = fmt.Sprintf(`{"host": "%s", "sha256": "%s", "retired": "%s"}`, host, shas[version], retired)
+			}
+			want = append(want, strings.Join([]string{action, "devbox_image", version, "host_key", host, summary}, " "))
+		}
+		if got := auditedImages(t, f.d, account); !slices.Equal(got, want) {
+			t.Fatalf("%s: recorded\n%s\nwant\n%s", step, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+	row := func(version, wantRow string) {
+		t.Helper()
+		var got string
+		if err := f.d.Owner.QueryRow(t.Context(), `SELECT concat_ws(' ', state, published_by, activated_by) FROM devbox_images WHERE version = $1`, version).Scan(&got); err != nil || got != wantRow {
+			t.Fatalf("%s is %q (%v), want %q", version, got, err, wantRow)
+		}
+	}
+
+	post("builder-a", "", `{"version":"../x"}`, http.StatusBadRequest)
+	recorded("a bad manifest", "", "", "", "")
+	up := register("builder-a", v1)
+	recorded("registered", "devbox_image.register", "builder-a", v1, "")
+	row(v1, "uploading builder-a ")
+	post("builder-b", "/"+v1+"/activate", `{}`, http.StatusConflict)
+	post("builder-b", "/no-such/activate", `{}`, http.StatusNotFound)
+	recorded("activated before the upload, and no such image", "", "", "", "")
+	upload(up)
+	post("builder-b", "/"+v1+"/activate", `{}`, http.StatusOK)
+	recorded("activated by another host", "devbox_image.activate", "builder-b", v1, "")
+	row(v1, "active builder-a builder-b")
+	post("builder-a", "/"+v1+"/activate", `{}`, http.StatusOK)
+	post("builder-b", "", manifest(v1), http.StatusConflict)
+	recorded("active already", "", "", "", "")
+	row(v1, "active builder-a builder-b")
+
+	upload(register("builder-b", v2))
+	recorded("a second build", "devbox_image.register", "builder-b", v2, "")
+	post("builder-b", "/"+v2+"/activate", `{}`, http.StatusOK)
+	recorded("the second activated", "devbox_image.activate", "builder-b", v2, v1)
+	post("builder-a", "/"+v1+"/activate", `{}`, http.StatusOK)
+	recorded("the first activated again", "devbox_image.activate", "builder-a", v1, v2)
+	row(v1, "active builder-a builder-a")
+	row(v2, "retired builder-b builder-b")
+
+	says := auditSays(t, h, "/audit")
+	for _, sentence := range []string{
+		"Host builder-a registered devbox image " + v1,
+		"Host builder-b made devbox image " + v1 + " the one new devboxes install",
+	} {
+		if !slices.Contains(says, sentence) {
+			t.Errorf("the audit log page lacks %q: %q", sentence, says)
+		}
+	}
+
+	// A change that cannot be recorded does not happen.
+	const v3 = "ubuntu-26.04-20261206-cccccccccccc"
+	shas[v3] = strings.Repeat("c3", 32)
+	failAudits(t, f.d)
+	post("builder-a", "", manifest(v3), http.StatusInternalServerError)
+	if n := countRows(t, f.d, `SELECT count(*) FROM devbox_images WHERE version = $1`, v3); n != 0 {
+		t.Error("an image was registered with no record")
+	}
+	post("builder-b", "/"+v2+"/activate", `{}`, http.StatusInternalServerError)
+	row(v1, "active builder-a builder-a")
+	row(v2, "retired builder-b builder-b")
 }

@@ -24,34 +24,37 @@ func TestPublishStoresTheCatalogUnderTheDigest(t *testing.T) {
 	d := dbtest.New(t)
 	ctx := context.Background()
 	s := &Store{DB: d.Owner, Now: func() time.Time { return time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC) }}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1000, 'ann', 'x', 'ann_reader')`); err != nil {
+		t.Fatal(err)
+	}
 	m := manifest(t)
 	raw, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, created, err := s.Publish(ctx, raw, "builder-1")
+	got, created, err := s.Publish(ctx, raw, 1000, "builder-1")
 	if err != nil || !created || got.Digest != m.Digest {
 		t.Fatalf("Publish = %+v, %v, %v", got.Digest, created, err)
 	}
 	// publishing the same build again is a no-op
-	if _, created, err := s.Publish(ctx, raw, "builder-1"); err != nil || created {
+	if _, created, err := s.Publish(ctx, raw, 1000, "builder-1"); err != nil || created {
 		t.Fatalf("republish = %v, %v, want not created and no error", created, err)
 	}
 	// another manifest under the same digest is refused
 	other := m
 	other.Version = "something-else"
 	raw2, _ := json.Marshal(other)
-	if _, _, err := s.Publish(ctx, raw2, "builder-1"); !errors.Is(err, ErrExists) {
+	if _, _, err := s.Publish(ctx, raw2, 1000, "builder-1"); !errors.Is(err, ErrExists) {
 		t.Fatalf("a different manifest for the same digest: %v, want ErrExists", err)
 	}
 	// an unpublishable manifest is refused before the database
 	bad := m
 	bad.Pushed = false
 	raw3, _ := json.Marshal(bad)
-	if _, _, err := s.Publish(ctx, raw3, "builder-1"); !errors.Is(err, ErrManifest) {
+	if _, _, err := s.Publish(ctx, raw3, 1000, "builder-1"); !errors.Is(err, ErrManifest) {
 		t.Fatalf("an unpushed image: %v, want ErrManifest", err)
 	}
-	if _, _, err := s.Publish(ctx, []byte("{"), "builder-1"); !errors.Is(err, ErrManifest) {
+	if _, _, err := s.Publish(ctx, []byte("{"), 1000, "builder-1"); !errors.Is(err, ErrManifest) {
 		t.Fatalf("bad JSON: %v, want ErrManifest", err)
 	}
 
