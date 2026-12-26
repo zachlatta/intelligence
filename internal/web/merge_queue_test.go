@@ -239,7 +239,7 @@ func TestMergeQueueShadowPlansAndTouchesNothing(t *testing.T) {
 	}
 	// A run lands as it did before, by itself, and then it is in no train.
 	one.must(one.orch, "next", "--summary", "approved")
-	one.lands()
+	one.tested().lands()
 	g.plan()
 	g.wantTrain(1, two) // first in line now, and alone
 	g.wantTrain(2, three)

@@ -309,8 +309,8 @@ type LandCheck struct {
 	RiskMain []string `json:"riskMain,omitempty"` // files on the risk list main changed since From, and the run changes
 	RiskRun  []string `json:"riskRun,omitempty"`
 	Always   bool     `json:"always,omitempty"` // the repository reviews again after every rebase
-	Tested   bool     `json:"tested,omitempty"` // the checks passed on Head (or it is the approved commit, on the base it was approved on)
-	Checks   string   `json:"checks,omitempty"` // which they are, or why they did not run again
+	Tested   bool     `json:"tested,omitempty"` // the checks passed on Head on Base: a recorded pass, or run now
+	Checks   string   `json:"checks,omitempty"` // which they are, and which of the two it was
 }
 
 // Verdict is what the land does about the sign-off, and why.

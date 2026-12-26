@@ -261,6 +261,23 @@ func (r *v1Land) toSignoff() *v1Land {
 	return r
 }
 
+// checks runs `intelligence workflow checks` in the run's worktree.
+func (r *v1Land) checks(args ...string) (int, string) {
+	r.g.t.Helper()
+	var out, errb bytes.Buffer
+	code := workflow.CLI(r.g.t.Context(), append([]string{"checks"}, args...), r.g.getenv("worker", r.work), strings.NewReader(""), &out, &errb, r.g.srv.Client())
+	return code, out.String() + errb.String()
+}
+
+// tested records a pass of the repository's checks, as a run does before its sign-off.
+func (r *v1Land) tested() *v1Land {
+	r.g.t.Helper()
+	if code, out := r.checks(); code != 0 || !strings.Contains(out, "run now: ") {
+		r.g.t.Fatalf("checks: exit %d\n%s", code, out)
+	}
+	return r
+}
+
 // answer is the owner's reply in the browser.
 func (r *v1Land) answer(body map[string]any) (int, string) {
 	r.g.t.Helper()
@@ -503,6 +520,42 @@ func TestAnApprovalWithNoCommitLandsAsBefore(t *testing.T) {
 	r.at("land")
 }
 
+// The approved commit on a main that has not moved lands on a recorded pass, never on the approval:
+// with none, land decides nothing and says how to get one.
+func TestALandOfTheApprovedCommitNeedsARecordedPass(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	r := g.start(map[string]string{"app.txt": appLine3}).approved()
+	code, out := r.cli("worker", "land")
+	if code == 0 || !strings.Contains(out, "no pass of its checks") || !strings.Contains(out, "intelligence workflow checks") || strings.Contains(out, "git push origin") {
+		t.Fatalf("land with no recorded pass: exit %d\n%s", code, out)
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1`, r.id); n != 0 {
+		t.Fatalf("%d land checks with no recorded pass, want none", n)
+	}
+	r.at("land")
+	r.tested().lands()
+	if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1 AND outcome = 'land' AND (detail->>'tested')::boolean
+		AND detail->>'checks' = 'a recorded pass, not run again: test ! -e BROKEN passed'`, r.id); n != 1 {
+		t.Errorf("%d land checks name the recorded pass, want 1", n)
+	}
+}
+
+// checks says when it recorded nothing, and exits non-zero.
+func TestChecksThatFailRecordNothing(t *testing.T) {
+	t.Parallel()
+	r := newSignoffRig(t, "app").start(map[string]string{"BROKEN": "yes\n"})
+	if code, out := r.checks(); code != 1 || !strings.Contains(out, "No pass recorded: the checks failed") {
+		t.Errorf("failing checks: exit %d\n%s", code, out)
+	}
+	if code, out := r.checks("extra"); code != 2 {
+		t.Errorf("an argument: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(r.work, ".git", "intelligence-land-checks")); !os.IsNotExist(err) {
+		t.Errorf("a pass is recorded: %v", err)
+	}
+}
+
 // undeclared is a rig whose repository declares no checks: neither gates.yaml nor make test in AGENTS.md.
 func undeclared(t *testing.T, name string) *signoffRig {
 	t.Helper()
@@ -641,7 +694,7 @@ func TestSignoffSkipRefusedWhenPriorSignoffNotStandingForHead(t *testing.T) {
 	t.Run("skip succeeds when released hold matches HEAD", func(t *testing.T) {
 		t.Parallel()
 		g := newSignoffRig(t, "app")
-		other := g.start(map[string]string{"other.txt": "other\n"}).approved()
+		other := g.start(map[string]string{"other.txt": "other\n"}).tested().approved()
 		r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
 		r.approve("land after run " + other.id + " lands")
 		other.lands()
@@ -857,7 +910,7 @@ func TestLandedFlagsUncheckedPushOnSignoffRuns(t *testing.T) {
 	t.Run("signoff workflow with passing land_check for older SHA still emits land_unchecked for newer pushed SHA", func(t *testing.T) {
 		t.Parallel()
 		g := newSignoffRig(t, "app")
-		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		r := g.start(map[string]string{"app.txt": appLine3}).tested().approved()
 		// Pass land check on the approved SHA.
 		out := r.must("worker", "land")
 		if !strings.Contains(out, "git push origin HEAD:main") {
@@ -885,7 +938,7 @@ func TestLandedFlagsUncheckedPushOnSignoffRuns(t *testing.T) {
 	t.Run("signoff workflow with passing land_check for exact pushed SHA does not emit land_unchecked", func(t *testing.T) {
 		t.Parallel()
 		g := newSignoffRig(t, "app")
-		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		r := g.start(map[string]string{"app.txt": appLine3}).tested().approved()
 		out := r.must("worker", "land")
 		if !strings.Contains(out, "git push origin HEAD:main") {
 			t.Fatalf("land output = %q", out)

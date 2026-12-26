@@ -179,6 +179,9 @@ func stepRules(d Definition, i int, v Vars) string {
 	case d.Steps[i].Kind == KindSignoff:
 		rules = "\n\n" + v.fill(SignoffHoldRule)
 	}
+	if landChecksStep(d, i) {
+		rules += "\n\n" + v.fill(LandChecksRule)
+	}
 	if d.IsV2() {
 		rules += v2StepRules(d, i, v)
 		if d.Steps[i].ID == LandStepID && v.Repo != "" {

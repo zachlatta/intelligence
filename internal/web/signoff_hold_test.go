@@ -54,7 +54,7 @@ func TestAHeldApprovalWaitsOnTheOtherRunThenLands(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g := newSignoffRig(t, "app")
-			other := g.start(map[string]string{"other.txt": "other\n"}).approved()
+			other := g.start(map[string]string{"other.txt": "other\n"}).tested().approved()
 			r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
 			if who, owner := r.waitingOn(); who != "Zach" || !owner || r.needsYou() != 1 {
 				t.Fatalf("before the approval it waits on %q (owner %v)", who, owner)
@@ -140,7 +140,7 @@ func TestAHoldOnARunThatEndsWithoutLandingAsksAgain(t *testing.T) {
 			t.Parallel()
 			g := newSignoffRig(t, "app")
 			other := g.start(map[string]string{"other.txt": "other\n"})
-			r := g.start(map[string]string{"app.txt": appLine3}).toSignoff()
+			r := g.start(map[string]string{"app.txt": appLine3}).tested().toSignoff()
 			r.approve("land after run " + other.id + " lands")
 			if how == "failed" {
 				other.must(other.orch, "fail", "--why", "The API is gone.")
@@ -198,7 +198,7 @@ func TestAnswersDuringAHoldReplaceIt(t *testing.T) {
 		t.Error("the approval with no hold does not stand")
 	}
 
-	other.approved().lands()
+	other.tested().approved().lands()
 	c := g.start(map[string]string{"c.txt": "c\n"}).toSignoff()
 	c.approve("land after run " + other.id + " lands")
 	c.at("signoff")

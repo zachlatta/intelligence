@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -74,6 +76,51 @@ func TestRunnerReportDeliveryNeedsAHead(t *testing.T) {
 		got := runnerReportFrom(WithRunnerReport(context.Background(), c.rep))
 		if got.HasDelivery != c.want || (c.want && (got.Ahead != c.rep.Ahead || got.Uncommitted != c.rep.Uncommitted)) {
 			t.Errorf("%+v: got %+v", c.rep, got)
+		}
+	}
+}
+
+// Any step of a V1 workflow up to its land may have the suite run, whatever a saved workflow calls it:
+// each says how to record the pass that the land takes. A V2 run's gates and land service run the checks.
+func TestLandChecksRuleIsForV1(t *testing.T) {
+	t.Parallel()
+	saved := Definition{Trigger: Starting.Trigger, Project: Starting.Project, Orchestrator: Starting.Orchestrator, Steps: []Step{
+		{ID: "write-it", Kind: KindStep, Title: "Write it", Instructions: "Build."},
+		{ID: "green", Kind: KindGate, Title: "Rebased and green", Instructions: "Rebase and run the full suite."},
+		{ID: "approve", Kind: KindSignoff, Title: "Approve", Instructions: "Ask."},
+		{ID: LandStepID, Kind: KindStep, Title: "Land", Instructions: "Land it."},
+		{ID: "after", Kind: KindStep, Title: "Tell people", Instructions: "Tell them."},
+	}}
+	noLand := saved
+	noLand.Steps = saved.Steps[:3]
+	for name, tt := range map[string]struct {
+		def  Definition
+		told []string
+	}{
+		"starting": {Starting, []string{"build", "meets", "fit", "main", "signoff", "public", "land"}},
+		"saved":    {saved, []string{"write-it", "green", "approve", "land"}},
+		"no land":  {noLand, nil},
+	} {
+		for _, runtime := range []string{"", RuntimeContainer} {
+			d, want := tt.def, tt.told
+			d.Runtime = runtime
+			if d.IsV2() {
+				want = nil
+			}
+			var got []string
+			for i, s := range d.Steps {
+				if strings.Contains(mustStepMessage(t, d, i, Vars{Run: "r"}), LandChecksRule) {
+					got = append(got, s.ID)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, runtime %q: steps %v are told, want %v", name, runtime, got, want)
+			}
+		}
+	}
+	for _, say := range []string{"intelligence workflow checks", "Pass this rule to the worker or checker"} {
+		if !strings.Contains(LandChecksRule, say) {
+			t.Errorf("the rule does not say %q", say)
 		}
 	}
 }

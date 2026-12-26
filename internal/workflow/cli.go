@@ -49,6 +49,11 @@ The agents of a workflow run move it with these, on the run's host:
                                        its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
                                        commit and decides nothing until it has. A V2 run (no --test): the land service lands the run's commit (one run of a repository
                                        at a time: rebase, recheck, compare, public checks, push); it says where it stands
+  checks    [--test '<command>']        before a V1 run's sign-off, in its worktree, with everything committed: runs the
+                                       repository's checks and records a pass there, for this commit on its base with these
+                                       commands. land takes that pass and does not run them again; it takes no approval, and
+                                       no suite run by hand, for one. Use it in place of that suite. A failed or stopped run
+                                       records nothing. A pass already recorded is not run again. --test as for land
   back      --run <id> <step id> --why <text>|@<file>|-
   skip      --run <id> --why <text>|@<file>|-
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
@@ -126,6 +131,9 @@ To read runs, their events, steps and agents, use read-only SQL: intelligence sq
 func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
 	if len(args) > 0 && args[0] == handOverCommand { // ask starts it (merge_queue_cli.go)
 		return handOverCLI(ctx, args[1:], getenv, stderr, client)
+	}
+	if len(args) > 0 && args[0] == "checks" {
+		return checksCLI(ctx, args[1:], getenv, stdout, stderr)
 	}
 	var body []byte
 	var path string

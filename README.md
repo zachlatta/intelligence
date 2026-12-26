@@ -6038,14 +6038,36 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   `make preflight` rule) is still the same patch, and built files are left out. A V2 run's approval
   names the commit its sign-off review read.
 - **At the land step** a V1 run's worker, with everything committed, runs `intelligence workflow land
-  --run <id>` in the worktree. It fetches, rebases, runs the repository's required checks
-  (`.intelligence/gates.yaml`) and compares. Each decision is a `land_checks` row and a `land_check`
-  event on the run page. A repository that declares no checks (no required one in `gates.yaml` that is
-  not `public`, and no `make test` in its `AGENTS.md`) needs `--test '<its normal test command>'`,
-  which `land` runs on that commit. Until a command has passed or failed there, `land` refuses and
-  decides nothing: no push, no repeated review, no `land_checks` row (one that does not exist has not
-  run). A pass is kept for that commit on that base, with the command in `land_checks.detail`; a
-  failure goes back to the sign-off. The V2 land service makes the same comparison before its push (Land service).
+  --run <id>` in the worktree. It fetches, rebases, makes sure the repository's declared checks
+  (`.intelligence/gates.yaml`, or `make test` where `AGENTS.md` asks for it) passed, and compares.
+  Each decision is a `land_checks` row and a `land_check` event on the run page. A failure goes back
+  to the sign-off. The V2 land service makes the same comparison before its push (Land service).
+- **Tested means a pass that a program recorded.** `land` counts a commit as tested only when the
+  checkout has a recorded pass of exactly that commit, on exactly that base commit, with exactly the
+  declared commands, or when `land` has just run them itself and they passed. The approval never
+  counts. `checks` in `land_checks.detail` says which: `a recorded pass, not run again: ...` or `run
+  now: ...`.
+- **Run the checks before the sign-off with `intelligence workflow checks`**, in the worktree with
+  everything committed, in place of the suite by hand. It is `land`'s own code and record: a pass is
+  kept in the checkout's git folder, so a suite that passed does not run again at the land while the
+  base branch stays, nor after a repeated review. A run that fails, is stopped or runs out of time
+  records nothing, and neither does one whose commit or tracked files changed while it ran.
+  Every step of a V1 workflow up to and including its land step tells whoever runs the tests to run
+  them so (`LandChecksRule`, added to the step's message, so saved workflows have it too): the build,
+  each gate (Up to date with main too), the sign-off and the land. A V2 run's steps do not, and
+  neither do those of a workflow with no `land` step.
+- **When `land` starts the checks.** On a commit it rebased (or any that is not the approved one as it
+  was) with no recorded pass, it runs them. On the approved commit with the base branch unmoved it
+  never starts them: with no recorded pass it stops, says so and names `intelligence workflow checks`.
+  It decides nothing then: no push, no repeated review, no `land_checks` row.
+- **A pass made elsewhere does not count.** The record is one checkout's: another machine, or another
+  worktree on the same one, has its own. A worker whose machine may run the suite runs `checks` there
+  and lands. Where the suite must not run, it does not run it and does not push, and tells the run's
+  orchestrator.
+- **A repository that declares no checks** (no required one in `gates.yaml` that is not `public`, and no
+  `make test` in its `AGENTS.md`) needs `--test '<its normal test command>'`, on `land` or `checks`,
+  which runs it on that commit. Until a command has passed or failed there, `land` refuses and
+  decides nothing. A recorded pass stands when `land` is then run with no `--test`.
 
 | After the rebase | What happens |
 | --- | --- |

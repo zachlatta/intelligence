@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,6 +61,42 @@ func repoLandCheck(ctx context.Context, run, test string, getenv func(string) st
 		return nil, err
 	}
 	return &c, nil
+}
+
+// checksCLI is `intelligence workflow checks`: the repository's checks, run in the worktree before the
+// sign-off, with a pass recorded for land (runner.CheckWorktree). It asks the server nothing.
+func checksCLI(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("intelligence workflow checks", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	test := fs.String("test", "", "the test command of a repository that declares no checks")
+	err := fs.Parse(args)
+	if err == nil && fs.NArg() > 0 {
+		err = fmt.Errorf("checks takes no argument %q", fs.Arg(0))
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "%v\n\n%s\n", err, CLIUsage)
+		return 2
+	}
+	if agentSock(getenv) != "" {
+		fmt.Fprintln(stderr, "checks is for a V1 run: a V2 run's gates and its land service run its checks")
+		return 1
+	}
+	top := gitTop(ctx, getenv("PWD"))
+	if top == "" {
+		fmt.Fprintln(stderr, "checks runs in the run's worktree: a git checkout with an origin")
+		return 1
+	}
+	c, err := runner.CheckWorktree(ctx, os.Environ(), top, *test, stderr)
+	switch {
+	case err != nil:
+		fmt.Fprintf(stderr, "No pass recorded: %v\n", err)
+		return 1
+	case !c.Tested:
+		fmt.Fprintf(stderr, "No pass recorded: the checks failed at %s: %s\n", shortSha(c.Head), c.Failed)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Checks at %s on %s: %s. While neither changes, intelligence workflow land in this checkout does not run them again.\n", shortSha(c.Head), shortSha(c.Base), c.Checks)
+	return 0
 }
 
 // runActionBody is the body of an action on a run: its text, and an approval's hold.

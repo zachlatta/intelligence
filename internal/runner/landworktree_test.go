@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // worktree gets the run's clone ready to land on the approval of approved.
@@ -102,8 +103,231 @@ func TestLandWorktreeWantsTestsBesideAPublicCheck(t *testing.T) {
 				t.Fatalf("with no tests: %+v %v", c, err)
 			}
 			c, err := land("test -f ours.txt")
-			if err != nil || !c.Tested || c.Checks != "true, test -f ours.txt passed" {
+			if err != nil || !c.Tested || c.Checks != "run now: true, test -f ours.txt passed" {
 				t.Fatalf("with its tests: %+v %v", c, err)
+			}
+		})
+	}
+}
+
+// tallyGates declares one required check that notes each run in the checkout's git folder and fails
+// where BROKEN is committed.
+const tallyGates = "checks:\n  - {name: test, run: 'echo ran >> \"$(git rev-parse --git-dir)/tally\"; test ! -e BROKEN'}\n"
+
+// tally is how often tallyGates' check ran in the run's clone.
+func (g *landRig) tally() int {
+	g.t.Helper()
+	b, err := os.ReadFile(filepath.Join(g.clone, ".git", "tally"))
+	if err != nil && !os.IsNotExist(err) {
+		g.t.Fatal(err)
+	}
+	return strings.Count(string(b), "ran\n")
+}
+
+// An approval is not a test run: the approved commit on a base that has not moved is not tested until
+// a pass is recorded for it, and land says so rather than start a suite nobody asked for there.
+func TestLandWorktreeDoesNotTakeAnApprovalForAPass(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, tallyGates)
+	approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	c, err := g.worktree(approved)
+	if c.Tested {
+		t.Errorf("tested with no recorded pass: %q", c.Checks)
+	}
+	if !errors.Is(err, ErrTestsNotRun) || !strings.Contains(err.Error(), "no pass") || !strings.Contains(err.Error(), "intelligence workflow checks") {
+		t.Errorf("land says %v, want that no pass is recorded and how to get one", err)
+	}
+	if n := g.tally(); n != 0 {
+		t.Errorf("land ran the checks %d times on the approved commit, want 0", n)
+	}
+}
+
+// checks runs the repository's checks in the run's clone as `intelligence workflow checks` does.
+func (g *landRig) checks(ctx context.Context, test string) (LandCheck, error) {
+	g.t.Helper()
+	return CheckWorktree(ctx, g.env(), g.clone, test, io.Discard)
+}
+
+// wantNoRecord says no pass is recorded in the run's clone.
+func (g *landRig) wantNoRecord() {
+	g.t.Helper()
+	if b, err := os.ReadFile(filepath.Join(g.clone, ".git", "intelligence-land-checks")); !os.IsNotExist(err) {
+		g.t.Errorf("a pass is recorded: %q %v", b, err)
+	}
+}
+
+// A suite that passed before the sign-off is the land's: neither checks nor land runs it again.
+func TestLandWorktreeTakesARecordedPass(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, tallyGates)
+	approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	c, err := g.checks(t.Context(), "")
+	if err != nil || !c.Tested || c.Head != approved || c.Base != g.remoteMain() || !strings.HasPrefix(c.Checks, "run now: ") {
+		t.Fatalf("checks: %+v %v", c, err)
+	}
+	if c, err = g.checks(t.Context(), ""); err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "a recorded pass") {
+		t.Fatalf("checks again: %+v %v", c, err)
+	}
+	if c, err = g.worktree(approved); err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "a recorded pass") {
+		t.Fatalf("land: %+v %v", c, err)
+	}
+	wantVerdict(t, c, LandRuleLand)
+	if n := g.tally(); n != 1 {
+		t.Errorf("the checks ran %d times, want 1", n)
+	}
+}
+
+// A pass counts for its commit, on its base, with its commands, and for nothing else.
+func TestLandWorktreeTakesNoOtherPass(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		change func(g *landRig) // after the pass, before the land
+		runs   bool             // land runs the checks itself, on the rebased commit
+	}{
+		"another commit": {change: func(g *landRig) { g.commit(g.clone, "more", map[string]string{"more.txt": "more\n"}) }},
+		"other commands": {change: func(g *landRig) {
+			p := filepath.Join(g.clone, ".git", "intelligence-land-checks")
+			b, err := os.ReadFile(p)
+			if err == nil {
+				err = os.WriteFile(p, append(b, ", true"...), 0o600)
+			}
+			if err != nil {
+				g.t.Fatal(err)
+			}
+		}},
+		"a base that moved": {change: func(g *landRig) { g.moveMain("main", map[string]string{"theirs.txt": "theirs\n"}) }, runs: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newLandRig(t, tallyGates)
+			g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+			if c, err := g.checks(t.Context(), ""); err != nil || !c.Tested {
+				t.Fatalf("checks: %+v %v", c, err)
+			}
+			tt.change(g)
+			c, err := g.worktree(gitT(t, g.clone, "rev-parse", "HEAD"))
+			if tt.runs {
+				if err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "run now: ") || g.tally() != 2 {
+					t.Fatalf("land did not run the checks again (%d runs): %+v %v", g.tally(), c, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrTestsNotRun) || c.Tested || g.tally() != 1 {
+				t.Fatalf("land took the pass, or ran the checks (%d runs): %+v %v", g.tally(), c, err)
+			}
+		})
+	}
+}
+
+// Checks that fail, are stopped, run out of time or run while the checkout changes record no pass.
+func TestCheckWorktreeRecordsOnlyAWholePass(t *testing.T) {
+	t.Parallel()
+	const first = "checks:\n  - {name: first, run: 'true'}\n"
+	for name, tt := range map[string]struct {
+		gates string
+		stop  bool
+		want  string // in what it says
+	}{
+		"fails after one passed": {gates: first + "  - {name: second, run: 'echo app is broken; exit 1', heavy: true}\n", want: "app is broken"},
+		"runs out of time":       {gates: first + "  - {name: second, run: 'sleep 30', timeout: 100ms, heavy: true}\n", want: GateTimeout},
+		"is stopped":             {gates: first + "  - {name: second, run: 'touch \"$(git rev-parse --git-dir)/started\"; sleep 30', heavy: true}\n", stop: true, want: context.Canceled.Error()},
+		"a commit meanwhile":     {gates: first + "  - {name: second, run: 'git commit -q --allow-empty -m meanwhile'}\n", want: "the checkout changed"},
+		"an edit meanwhile":      {gates: first + "  - {name: second, run: 'echo more >> README.md'}\n", want: "README.md"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newLandRig(t, tt.gates)
+			g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.stop {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(filepath.Join(g.clone, ".git", "started")); err == nil {
+							cancel()
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+			env := append(g.env(), "GIT_AUTHOR_NAME=Run", "GIT_AUTHOR_EMAIL=run@example.com")
+			c, err := CheckWorktree(ctx, env, g.clone, "", io.Discard)
+			says := c.Failed
+			if err != nil {
+				says = err.Error()
+			}
+			if c.Tested || !strings.Contains(says, tt.want) {
+				t.Errorf("checks: %+v %v, want %q", c, err, tt.want)
+			}
+			g.wantNoRecord()
+		})
+	}
+}
+
+// A land's own run that fails records nothing either, and is a reason to go back to the sign-off.
+func TestLandWorktreeRecordsNoFailedRun(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, tallyGates)
+	approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+	g.moveMain("main", map[string]string{"BROKEN": "yes\n"})
+	c, err := g.worktree(approved)
+	if err != nil || c.Tested {
+		t.Fatalf("land: %+v %v", c, err)
+	}
+	wantVerdict(t, c, LandRuleSignoff, "the checks failed on the rebased commit")
+	g.wantNoRecord()
+}
+
+// A land that waited for a repeated review does not run the checks twice.
+func TestLandWorktreeChecksOnceAroundAReview(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, tallyGates)
+	g.moveMain("files", map[string]string{"app.txt": manyLines(nil)})
+	gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
+	approved := g.commit(g.clone, "ours", map[string]string{"app.txt": manyLines(map[int]string{3: "ours"})})
+	g.moveMain("main", map[string]string{"app.txt": manyLines(map[int]string{30: "main"})})
+	c, err := g.worktree(approved)
+	if err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "run now: ") {
+		t.Fatalf("land: %+v %v", c, err)
+	}
+	wantVerdict(t, c, LandRuleReview, "app.txt")
+	c, err = LandWorktree(t.Context(), g.env(), g.clone, "", LandApproval{Sha: approved, Reviewed: c.Head}, io.Discard)
+	if err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "a recorded pass") {
+		t.Fatalf("land after the review: %+v %v", c, err)
+	}
+	wantVerdict(t, c, LandRuleLand)
+	if n := g.tally(); n != 1 {
+		t.Errorf("the checks ran %d times, want 1", n)
+	}
+}
+
+// A repository that declares no checks is as it was: a test command must be named, land runs it on the
+// approved commit too, and a pass of it stands when none is named again.
+func TestLandWorktreeWithNoDeclaredChecks(t *testing.T) {
+	t.Parallel()
+	const test = `echo ran >> "$(git rev-parse --git-dir)/tally"`
+	for _, before := range []bool{false, true} {
+		t.Run(map[bool]string{false: "land runs it", true: "run before the sign-off"}[before], func(t *testing.T) {
+			t.Parallel()
+			g := newLandRig(t, "")
+			approved := g.commit(g.clone, "ours", map[string]string{"ours.txt": "ours\n"})
+			land := func(test string) (LandCheck, error) {
+				return LandWorktree(t.Context(), g.env(), g.clone, test, LandApproval{Sha: approved}, io.Discard)
+			}
+			for _, run := range []func() (LandCheck, error){func() (LandCheck, error) { return land("") }, func() (LandCheck, error) { return g.checks(t.Context(), "") }} {
+				if c, err := run(); !errors.Is(err, ErrTestsNotRun) || !strings.Contains(err.Error(), "--test") || c.Tested {
+					t.Fatalf("with no test command: %+v %v", c, err)
+				}
+			}
+			run := land
+			if before {
+				run = func(test string) (LandCheck, error) { return g.checks(t.Context(), test) }
+			}
+			if c, err := run(test); err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "run now: ") {
+				t.Fatalf("with a test command: %+v %v", c, err)
+			}
+			if c, err := land(""); err != nil || !c.Tested || !strings.HasPrefix(c.Checks, "a recorded pass") || g.tally() != 1 {
+				t.Fatalf("land after a pass (%d runs): %+v %v", g.tally(), c, err)
 			}
 		})
 	}

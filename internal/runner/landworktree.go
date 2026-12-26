@@ -69,6 +69,42 @@ func repoName(ctx context.Context, env []string, dir string) string {
 // landFetchTimeout bounds a land's fetch.
 const landFetchTimeout = 5 * time.Minute
 
+// settledCheckout is an error when dir has an open rebase or merge, or changes that are not committed.
+func settledCheckout(ctx context.Context, env []string, dir string) error {
+	for _, p := range []string{"rebase-merge", "rebase-apply", "MERGE_HEAD"} {
+		if at, err := git(ctx, env, dir, "rev-parse", "--git-path", p); err == nil {
+			if !filepath.IsAbs(at) {
+				at = filepath.Join(dir, at)
+			}
+			if _, err := os.Stat(at); err == nil {
+				return errors.New("a rebase or merge is open in this checkout: finish or abort it first")
+			}
+		}
+	}
+	if st, err := git(ctx, env, dir, "status", "--porcelain"); err != nil {
+		return err
+	} else if st != "" {
+		return fmt.Errorf("this checkout has changes that are not committed, so what is checked would not be what lands: commit or remove them first\n%s", lastLines(st, 20))
+	}
+	return nil
+}
+
+// CheckWorktree runs the repository's checks on the commit checked out in dir, before a sign-off, and
+// records a pass where LandWorktree looks for one: on the base branch's commit it is on now, as last
+// fetched. A pass recorded before is not run again. test is LandWorktree's.
+func CheckWorktree(ctx context.Context, env []string, dir, test string, progress io.Writer) (LandCheck, error) {
+	c := LandCheck{Branch: originBranch(ctx, env, dir)}
+	if err := settledCheckout(ctx, env, dir); err != nil {
+		return c, err
+	}
+	var err error
+	if c.Head, c.Base, _, err = WorktreeChange(ctx, env, dir); err != nil {
+		return c, err
+	}
+	err = landChecks(ctx, env, dir, test, &c, false, progress)
+	return c, err
+}
+
 // LandWorktree gets the commit checked out in dir ready to land on the approval a, and says how it
 // stands (LandCheck): it fetches origin's default branch, rebases on it (or merges it, when the
 // branch has merges of its own, which a rebase would redo), compares the result with the approved
@@ -81,20 +117,8 @@ const landFetchTimeout = 5 * time.Minute
 func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApproval, progress io.Writer) (LandCheck, error) {
 	c := LandCheck{Approved: a.Sha, Branch: originBranch(ctx, env, dir)}
 	a.Repo = repoName(ctx, env, dir)
-	for _, p := range []string{"rebase-merge", "rebase-apply", "MERGE_HEAD"} {
-		if at, err := git(ctx, env, dir, "rev-parse", "--git-path", p); err == nil {
-			if !filepath.IsAbs(at) {
-				at = filepath.Join(dir, at)
-			}
-			if _, err := os.Stat(at); err == nil {
-				return c, errors.New("a rebase or merge is open in this checkout: finish or abort it first")
-			}
-		}
-	}
-	if st, err := git(ctx, env, dir, "status", "--porcelain"); err != nil {
+	if err := settledCheckout(ctx, env, dir); err != nil {
 		return c, err
-	} else if st != "" {
-		return c, fmt.Errorf("this checkout has changes that are not committed, so what is checked would not be what lands: commit or remove them first\n%s", lastLines(st, 20))
 	}
 	fctx, cancel := context.WithTimeout(ctx, landFetchTimeout)
 	defer cancel()
@@ -152,12 +176,15 @@ func LandWorktree(ctx context.Context, env []string, dir, test string, a LandApp
 	return c, err
 }
 
-// ErrTestsNotRun is a land whose tests did not run, so nothing is decided about the sign-off.
+// ErrTestsNotRun is a commit whose tests have no pass here, so nothing is decided about the sign-off.
 var ErrTestsNotRun = errors.New("the repository's tests have not run on this commit")
 
-// landChecks runs the checks the repository declares on c's commit, checked out in dir, unless they
-// passed on it before: a land that waited for a review does not run them twice. test is the test
-// command for a repository that declares no test of its own.
+// landChecks runs the checks the repository declares on c's commit, checked out in dir, unless a pass
+// of the same commands is recorded for that commit on that base: a suite that passed before the
+// sign-off, or before a land waited for a review, does not run twice. Only a run of them here that
+// passed writes the record, in dir's own git folder. approved says c is the approved commit on a base
+// that has not moved: an approval is no pass, and land does not start a suite for it, which this
+// machine may not be the one to run. test is the test command for a repository that declares none.
 func landChecks(ctx context.Context, env []string, dir, test string, c *LandCheck, approved bool, progress io.Writer) error {
 	cfg, source, err := gatesConfigAt(ctx, env, dir, c.Head)
 	if err != nil {
@@ -167,10 +194,6 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 	checks := cfg.gateChecks()
 	// A public check reads what is published, and an optional one may fail: neither is its tests.
 	declared := slices.ContainsFunc(checks, func(k GateCheck) bool { return k.Required && !k.Public })
-	if declared && approved {
-		c.Tested, c.Checks = true, "not run again, this is the approved commit on the base it was approved on"
-		return nil
-	}
 	if declared && test != "" {
 		_, _ = fmt.Fprintf(progress, "--test is not used: the repository declares its checks (%s)\n", source)
 		test = ""
@@ -194,12 +217,18 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 	if b, err := os.ReadFile(passed); err == nil {
 		// With no command given, the one that passed on this commit stands.
 		if before, ok := strings.CutPrefix(string(b), at); ok && (before == ran || (!declared && test == "")) {
-			c.Tested, c.Checks = true, before+" passed"
+			c.Tested, c.Checks = true, "a recorded pass, not run again: "+before+" passed"
 			return nil
 		}
 	}
+	if declared && approved {
+		return fmt.Errorf("%w: no pass of its checks (%s) is recorded in this checkout for %s on %s. The approval does not count as one, and land did not start them. "+
+			"If this machine may run them, run intelligence workflow checks here, then land again: it does not repeat them. "+
+			"If it may not, do not run them and do not push: tell the run's orchestrator. A pass made in another checkout or on another machine does not count here",
+			ErrTestsNotRun, ran, short(c.Head), short(c.Base))
+	}
 	if !declared && test == "" {
-		return fmt.Errorf("%w (%s), and it declares none for land to run (%s): run land again with --test '<command>', "+
+		return fmt.Errorf("%w (%s), and it declares none (%s): run this command again with --test '<command>', "+
 			"the repository's normal test command as its AGENTS.md or README names it. Do not push before", ErrTestsNotRun, short(c.Head), GatesFile)
 	}
 	_, _ = fmt.Fprintf(progress, "Running the repository's checks (%s) at %s: %s\n", source, short(c.Head), ran)
@@ -208,13 +237,28 @@ func landChecks(ctx context.Context, env []string, dir, test string, c *LandChec
 		return ctx.Err()
 	}
 	if ok {
-		c.Tested, c.Checks = true, ran+" passed"
-		return os.WriteFile(passed, []byte(at+ran), 0o600)
+		// An edit or commit made while they ran was tested in part.
+		now, err := git(ctx, env, dir, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+		st, err := git(ctx, env, dir, "status", "--porcelain", "--untracked-files=no")
+		if err != nil {
+			return err
+		}
+		if now != c.Head || st != "" {
+			return fmt.Errorf("%w: the checkout changed while they ran on %s, so their pass is not recorded. It is at %s now\n%s", ErrTestsNotRun, short(c.Head), short(now), lastLines(st, 20))
+		}
+		if err := writeFileAtomic(passed, []byte(at+ran), 0o600); err != nil {
+			return err
+		}
+		c.Tested, c.Checks = true, "run now: "+ran+" passed"
+		return nil
 	}
 	for _, o := range out {
 		if o.Required && o.Result != GatePass && o.Result != GateSkipped {
 			if test != "" && o.Run == test && (o.ExitCode == 126 || o.ExitCode == 127) { // sh found no such command
-				return fmt.Errorf("%w (%s): --test '%s' is not a command here. Run land again with the right one\n%s",
+				return fmt.Errorf("%w (%s): --test '%s' is not a command here. Run this again with the right one\n%s",
 					ErrTestsNotRun, short(c.Head), test, lastLines(strings.TrimSpace(o.Output), 20))
 			}
 			c.Failed = strings.TrimSpace(fmt.Sprintf("%s (%s): %s\n\n%s", o.Name, o.Run, o.Result, lastLines(strings.TrimSpace(o.Output), 20)))

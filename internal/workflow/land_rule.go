@@ -30,6 +30,19 @@ const LandApprovalRule = "Main moved since the sign-off? The sign-off approves t
 	"nothing more, because Intelligence has sent the run back to its sign-off step with the reason. Do not send the run back only to rebase, and do not rebase or edit by hand before running it. " +
 	"If the push is rejected because main moved again, run it again; never force. Pass this rule to the worker that pushes."
 
+// LandChecksRule is appended at runtime to each step of a V1 workflow up to and including its land
+// (landChecksStep), so saved workflows get it too: the suite must be run this way the first time, in
+// whichever step that is, for the land not to run it again.
+const LandChecksRule = "Tests and the land: when this step has the repository's full test suite or declared checks run, run them with intelligence workflow checks, in the run's worktree, after any rebase and with everything committed, in place of running the suite by hand. " +
+	"It records a pass for that commit on that base, and neither a later step that runs it nor the land runs them again while both stay. " +
+	"A sign-off is no test run: for the approved commit on a main that has not moved, land needs that recorded pass and does not start the checks itself. " +
+	"If land says no pass is recorded, it decided nothing: run that command there, then land again. Where a machine must not run the repository's suite, do not run it: say so, and do not push. " +
+	"Pass this rule to the worker or checker that runs the tests."
+
+// landChecksStep says step i of d is told LandChecksRule. A saved workflow names its steps as it likes,
+// so none before the land is taken for one that runs no tests.
+func landChecksStep(d Definition, i int) bool { return !d.IsV2() && i <= d.Index(LandStepID) }
+
 // SignoffHoldRule is appended to each sign-off step at runtime, so saved workflows get it too.
 const SignoffHoldRule = "Sign-off and main: a sign-off approves the change, and it stays good when main moves. Whoever signs off: do not send this run back only to rebase, and do not hold back an approval because another run lands first. " +
 	"Approve; if this run must land after another one, approve with a hold on that run, \"land after run <id> lands\" or \"land after run <id>'s watch ends\" " +
