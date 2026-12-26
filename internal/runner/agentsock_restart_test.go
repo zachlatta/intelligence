@@ -32,7 +32,7 @@ func sockRig(t *testing.T) (m *Manager, newRun func(container string) *run, sock
 	newRun = func(container string) *run {
 		r := &run{dir: dir, st: state{RunID: startRun, Container: container}}
 		r.setRoot(rootCredential{Token: "irt_test"})
-		t.Cleanup(func() { stopRun(r) })
+		t.Cleanup(func() { m.stopRun(r) })
 		return r
 	}
 	return m, newRun, filepath.Join(dir, "io", AgentSockName)
@@ -76,7 +76,7 @@ func TestALateCloseOfAnOlderGenerationKeepsTheNewAgentSocket(t *testing.T) {
 	if err := m.serveAgentSock(newer); err != nil {
 		t.Fatal(err)
 	}
-	stopRun(older)
+	m.stopRun(older)
 	if got := sockAnswers(t, sock); got != "newer" {
 		t.Fatalf("answered by %q, want the newer generation", got)
 	}
@@ -98,7 +98,7 @@ func TestQuickRestartsKeepTheLastAgentSocket(t *testing.T) {
 		if err := m.serveAgentSock(r); err != nil {
 			t.Fatal(err)
 		}
-		stopRun(r)
+		m.stopRun(r)
 		// Asked of the listener, not by dialing: a process another test is forking can hold a copy of
 		// the closed socket for a moment.
 		if err := r.sock.l.(*net.UnixListener).SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
