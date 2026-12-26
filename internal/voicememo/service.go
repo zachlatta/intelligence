@@ -230,6 +230,11 @@ func (s *Service) poll(ctx context.Context, account int64, cursor *string, initi
 // keep commits the receipt and run together. Workflow refusals are final ignored receipts;
 // unexpected failures leave both retryable.
 func (s *Service) keep(ctx context.Context, account int64, m workflow.VoiceMemo, start bool) error {
+	return s.Engine.CheckingRepository(ctx, func(ctx context.Context) error { return s.keepTx(ctx, account, m, start) })
+}
+
+// keepTx is keep's one transaction.
+func (s *Service) keepTx(ctx context.Context, account int64, m workflow.VoiceMemo, start bool) error {
 	txCtx, flushPushes := s.Engine.CollectPushes(ctx)
 	err := pgx.BeginFunc(txCtx, s.DB, func(tx pgx.Tx) error {
 		reason := "No workflow matched"

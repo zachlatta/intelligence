@@ -135,8 +135,21 @@ func CanonicalRepository(raw string) string {
 // repositoryChecked is the outcome of the App check of one repository, made before a start's
 // transaction so the start holds no lock while GitHub answers.
 type repositoryChecked struct {
-	repo string
-	err  error
+	account int64
+	repo    string
+	err     error
+	final   bool // the start is not made again for another repository (checkSetupRepository)
+}
+
+// repositoryUnchecked ends the transaction of a setup run's start that nothing asked GitHub for yet:
+// CheckingRepository asks, and starts it again. It is no Refusal, so no caller records it as one.
+type repositoryUnchecked struct {
+	account int64
+	repo    string
+}
+
+func (u *repositoryUnchecked) Error() string {
+	return "GitHub was not asked whether the App reaches " + u.repo + " before this start"
 }
 
 type repositoryCheckedKey struct{}
@@ -170,7 +183,8 @@ func repositoryIn(input string) string {
 
 // checkSetupRepository asks, for a start of the setup workflow, whether the GitHub App reaches its
 // repository, and keeps the answer in ctx for the start's transaction, which refuses the run by
-// it. Any other workflow's start asks nothing. Call it before the transaction.
+// it. Any other workflow's start asks nothing. Call it before the transaction. A start that knows
+// its workflow or input only inside its transaction uses CheckingRepository.
 func (e *Engine) checkSetupRepository(ctx context.Context, account int64, workflowID, input, repo string) context.Context {
 	if setup, err := isRepositorySetup(ctx, e.p, account, workflowID); err != nil || !setup {
 		return ctx // an error comes again in the transaction
@@ -178,15 +192,29 @@ func (e *Engine) checkSetupRepository(ctx context.Context, account int64, workfl
 	if strings.TrimSpace(repo) == "" {
 		repo = repositoryIn(input)
 	}
-	clone, err := resolveV2Repo(ctx, e.p, account, repo)
-	if err != nil {
-		return ctx // so does a repository that is none
+	c := repositoryChecked{account: account, final: true}
+	if clone, err := resolveV2Repo(ctx, e.p, account, repo); err == nil { // the transaction refuses one that is none
+		if c.repo = canonicalRepo(clone); c.repo != "" {
+			c.err = e.repositoryAccess(ctx, account, c.repo)
+		}
 	}
-	canonical := canonicalRepo(clone)
-	if canonical == "" {
-		return ctx
+	return context.WithValue(ctx, repositoryCheckedKey{}, c)
+}
+
+// CheckingRepository runs start, which begins and ends a transaction of its own that may start a
+// run, for a caller that learns which only inside it: a schedule's slot, an email, a voice memo. When
+// the run is a setup of a repository, start is rolled back, GitHub is asked with no transaction of
+// start's open, and start runs again with the answer. So start does nothing outside its transaction
+// before that has committed.
+func (e *Engine) CheckingRepository(ctx context.Context, start func(context.Context) error) error {
+	for asked := 0; ; asked++ {
+		err := start(ctx)
+		var u *repositoryUnchecked
+		if !errors.As(err, &u) || asked == 3 { // its repository changed each time
+			return err
+		}
+		ctx = context.WithValue(ctx, repositoryCheckedKey{}, repositoryChecked{account: u.account, repo: u.repo, err: e.repositoryAccess(ctx, u.account, u.repo)})
 	}
-	return context.WithValue(ctx, repositoryCheckedKey{}, repositoryChecked{canonical, e.repositoryAccess(ctx, account, canonical)})
 }
 
 func (e *Engine) repositoryAccess(ctx context.Context, account int64, repo string) error {
@@ -197,14 +225,19 @@ func (e *Engine) repositoryAccess(ctx context.Context, account int64, repo strin
 }
 
 // allowSetupRun refuses a run of the setup workflow whose repository, clone, the GitHub App does
-// not reach.
+// not reach, by the answer from before its transaction: it never asks GitHub itself, for the caller
+// holds locks.
 func (e *Engine) allowSetupRun(ctx context.Context, account int64, clone string) error {
 	repo := canonicalRepo(clone)
 	if repo == "" {
 		return bad("Name the GitHub repository to set up, like github.com/example/demo.")
 	}
-	if c, ok := ctx.Value(repositoryCheckedKey{}).(repositoryChecked); ok && c.repo == repo {
+	c, _ := ctx.Value(repositoryCheckedKey{}).(repositoryChecked)
+	switch {
+	case c.account == account && c.repo == repo:
 		return c.err
+	case c.final:
+		return bad("This run would set up %s, which its start did not name, so GitHub was not asked about it. Name that repository when you start it.", repo)
 	}
-	return e.repositoryAccess(ctx, account, repo) // a start nothing checked ahead, such as a schedule's
+	return &repositoryUnchecked{account: account, repo: repo}
 }

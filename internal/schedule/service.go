@@ -1220,7 +1220,15 @@ func (s *Service) Delete(ctx context.Context, account int64, _ Actor, id string)
 // RunNow starts a run of the schedule now, outside its cadence (a manual firing that moves no
 // slot and counts toward no maxRuns). Overlap skip refuses (409) while a run of it is unfinished.
 // A host key runs only a schedule approved in a browser; a browser runs one never approved as seen (asSeen).
-func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) (string, error) {
+func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) (run string, err error) {
+	err = s.Engine.CheckingRepository(ctx, func(ctx context.Context) (err error) {
+		run, err = s.runNow(ctx, account, actor, id, seen)
+		return err
+	})
+	return run, err
+}
+
+func (s *Service) runNow(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) (string, error) {
 	now := s.now()
 	var run string
 	var refused error
@@ -1360,7 +1368,7 @@ func (s *Service) Tick(ctx context.Context) error {
 	}
 	var errs []error
 	for _, id := range ids {
-		if err := s.fire(ctx, id, now); err != nil {
+		if err := s.Engine.CheckingRepository(ctx, func(ctx context.Context) error { return s.fire(ctx, id, now) }); err != nil {
 			errs = append(errs, fmt.Errorf("schedule %s: %w", id, err))
 		}
 	}

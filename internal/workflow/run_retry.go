@@ -249,7 +249,8 @@ func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, acco
 		if err != nil {
 			var ref *Refusal
 			var disabled *fleet.DisabledProviderError
-			if errors.As(err, &ref) || errors.As(err, &disabled) {
+			var unchecked *repositoryUnchecked // GitHub is not asked while the save holds its locks: Retry on the run's page asks
+			if errors.As(err, &ref) || errors.As(err, &disabled) || errors.As(err, &unchecked) {
 				log.Printf("workflow auto-retry %s: %v", id, err)
 				continue
 			}

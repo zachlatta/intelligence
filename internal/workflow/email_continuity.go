@@ -388,6 +388,15 @@ func (e *Engine) FollowUpRun(ctx context.Context, account int64, previous, text,
 	if !uuidRe.MatchString(previous) {
 		return "", ErrNotFound
 	}
+	var id string
+	err := e.CheckingRepository(ctx, func(ctx context.Context) (err error) {
+		id, err = e.followUpRun(ctx, account, previous, text, provider, model)
+		return err
+	})
+	return id, err
+}
+
+func (e *Engine) followUpRun(ctx context.Context, account int64, previous, text, provider, model string) (string, error) {
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

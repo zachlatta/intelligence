@@ -416,6 +416,11 @@ func (s *Service) keep(ctx context.Context, account int64, g GmailMessage, decid
 	if g.Ours() || g.Junk() {
 		return nil
 	}
+	return s.Engine.CheckingRepository(ctx, func(ctx context.Context) error { return s.keepTx(ctx, account, g, decide) })
+}
+
+// keepTx is keep's one transaction.
+func (s *Service) keepTx(ctx context.Context, account int64, g GmailMessage, decide func(context.Context, pgx.Tx, workflow.Mail) (decision, error)) error {
 	m := g.Mail()
 	_, auth := g.Verify()
 	received := g.Received()

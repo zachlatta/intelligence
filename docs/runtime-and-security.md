@@ -2185,7 +2185,11 @@ and the tests' lock folders (`INTELLIGENCE_TEST_CAPACITY_DIR`, set in the check'
 - **Access first.** Before a run is made, from the page, a bot, an approved proposal, a retry or a
   schedule, the server asks whether the GitHub App reaches the repository (GitHub App engine, Access
   check). If it does not, or there is no App, no run starts and the answer says what is missing,
-  with the link to the App's installation settings, where the repository is added.
+  with the link to the App's installation settings, where the repository is added. GitHub is asked
+  before the start's transaction begins, never inside it: a schedule's slot, an email or a voice memo,
+  which learns only there that it starts a setup, is rolled back, asked for and started again
+  (`CheckingRepository`). A failed setup run is not retried by itself when its workflow is saved:
+  press Retry on its page.
 - **Secrets.** One the repository always needs goes in `environment.yaml` with a `why`, and the run
   asks Zach to grant it with the link to `/proxy-secrets?repo=...#repos`. A value needed only for
   that conversation is asked for in a private box (`ask --secret`, Temporary secrets).

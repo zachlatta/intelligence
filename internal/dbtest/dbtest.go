@@ -1312,3 +1312,34 @@ func SecretBroker(t testing.TB, d DB) *pgxpool.Pool {
 	u.User = url.UserPassword(role, "broker-pass")
 	return openPool(t, u.String())
 }
+
+// OpenTransactions is how many of the test's own connections are in a transaction and doing nothing in
+// it: what a call that leaves the server, made now, would keep locked.
+func OpenTransactions(ctx context.Context, d DB) (int, error) {
+	var n int
+	err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+		WHERE datname = current_database() AND state LIKE 'idle in transaction%'`).Scan(&n)
+	return n, err
+}
+
+// ContainerHost registers name as a ready container host of account, with room for a run, and the
+// runtime image its runs start from.
+func ContainerHost(ctx context.Context, d DB, account int64, name string) error {
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'key of ' || $1, now())`, []any{name, account}},
+		{`INSERT INTO hosts (name, last_seen, connected, stream_id, runtime, arch, cpus, mem_total, disk_of, disk_total, disk_free, docker_version, capacity_at)
+			VALUES ($1, now(), true, gen_random_uuid(), 'container', 'amd64', 8, 34359738368, 'docker', 1099511627776, 1099511627776, '27.3.1', now())`, []any{name}},
+		{`INSERT INTO runtime_images (digest, image, image_ref, version, source_commit, platform, versions,
+				gateway_ca_sha256, catalog, catalog_captured_at, manifest, published_by, published_at)
+			VALUES ('sha256:' || repeat('b', 64), 'ghcr.io/example/runtime', 'ghcr.io/example/runtime@sha256:' || repeat('b', 64), 'test', 'abc', 'linux/amd64',
+				'{}', repeat('a', 64), '[]', now(), '{}', 'builder', now())`, nil},
+	} {
+		if _, err := d.Owner.Exec(ctx, q.sql, q.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
