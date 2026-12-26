@@ -3,10 +3,10 @@
   "private": true,
   "description": "Type-check, bundle, and test tooling for internal/web browser scripts, and the libraries the Bots app (/bots) is built from. React and React DOM are the only packages served to browsers.",
   "scripts": {
-    "typecheck": "bun scripts/typecheck.mjs",
-    "build": "bun scripts/build-web.mjs",
-    "build:check": "bun scripts/build-web.mjs --check",
-    "test": "bun test internal/web/ts"
+    "typecheck": "scripts/bun scripts/typecheck.mjs",
+    "build": "scripts/bun scripts/build-web.mjs",
+    "build:check": "scripts/bun scripts/build-web.mjs --check",
+    "test": "scripts/bun test internal/web/ts"
   },
   "devDependencies": {
     "@types/react": "19.3.4",

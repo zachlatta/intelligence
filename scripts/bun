@@ -1,0 +1,81 @@
+#!/bin/sh
+# Runs the Bun that .bun-version names, with the arguments given: the only one this repository
+# builds, type-checks and tests its browser scripts with, since another version's bundler writes
+# other bundles. The machine's own Bun is used when it is that version. Otherwise that version is
+# fetched once into the user's cache folder, checked against scripts/bun.sha256 and used from there;
+# the machine's own is never touched. When it cannot be had, nothing runs (exit 4).
+#
+# INTELLIGENCE_BUN_DOWNLOADS is where releases are fetched from instead (a mirror, the tests' server).
+# Only options that GNU, BusyBox and macOS tools all take.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=$(cat "$root/.bun-version")
+
+own=$(command -v bun || true)
+if [ -n "$own" ] && [ "$("$own" --version 2>/dev/null || true)" = "$version" ]; then
+  exec "$own" "$@"
+fi
+
+tmp=
+clean() { if [ -n "$tmp" ]; then rm -rf "$tmp"; fi; }
+stop() {
+  echo "scripts/bun: this repository needs Bun $version, and $1. No other version is used in its place." >&2
+  clean
+  exit 4
+}
+
+case "$(uname -s) $(uname -m)" in
+  "Linux x86_64") build=linux-x64 ;;
+  "Linux aarch64" | "Linux arm64") build=linux-aarch64 ;;
+  "Darwin arm64") build=darwin-aarch64 ;;
+  "Darwin x86_64") build=darwin-x64-baseline ;; # runs on every Intel Mac, and under Rosetta
+  *) stop "there is none for $(uname -s) $(uname -m)" ;;
+esac
+if [ -f /etc/alpine-release ]; then build=$build-musl; fi
+case $build in
+  linux-x64*) if ! grep -q avx2 /proc/cpuinfo 2>/dev/null; then build=$build-baseline; fi ;;
+esac
+
+cache=${XDG_CACHE_HOME:-${HOME:-}/.cache}
+case $cache in
+  /.cache | [!/]*) stop "there is no cache folder to keep it in: set HOME or XDG_CACHE_HOME" ;;
+esac
+cache=$cache/intelligence/bun/$version-$build
+bun=$cache/bun
+if [ -x "$bun" ] && [ "$("$bun" --version 2>/dev/null || true)" = "$version" ]; then
+  exec "$bun" "$@"
+fi
+
+release=bun-v$version/bun-$build.zip
+want=$(sed -n "s|^\([0-9a-f]\{64\}\)  $release\$|\1|p" "$root/scripts/bun.sha256")
+if [ -z "$want" ]; then stop "scripts/bun.sha256 has no checksum of $release"; fi
+if ! command -v unzip >/dev/null; then stop "unzip, which unpacks it, is not installed"; fi
+
+url=${INTELLIGENCE_BUN_DOWNLOADS:-https://github.com/oven-sh/bun/releases/download}/$release
+echo "scripts/bun: fetching Bun $version, once, into $cache" >&2
+trap 'clean; exit 4' HUP INT TERM
+mkdir -p "$cache" || stop "$cache could not be made"
+tmp=$(mktemp -d "$cache/.fetch.XXXXXX") || stop "$cache cannot be written"
+if command -v curl >/dev/null; then
+  curl -fsSL --connect-timeout 20 --max-time 900 -o "$tmp/bun.zip" "$url" || stop "could not fetch $url"
+else
+  wget -q -T 30 -t 2 -O "$tmp/bun.zip" "$url" || stop "could not fetch $url"
+fi
+if command -v sha256sum >/dev/null; then
+  got=$(sha256sum <"$tmp/bun.zip")
+else
+  got=$(shasum -a 256 <"$tmp/bun.zip")
+fi
+got=${got%% *}
+if [ "$got" != "$want" ]; then
+  stop "what $url gave has the checksum $got, not $want as scripts/bun.sha256 has it"
+fi
+unzip -q "$tmp/bun.zip" -d "$tmp" || stop "$release could not be unpacked"
+chmod 755 "$tmp/bun-$build/bun" || stop "$release holds no bun"
+has=$("$tmp/bun-$build/bun" --version 2>/dev/null || true)
+if [ "$has" != "$version" ]; then stop "$release holds a program that says it is version '$has'"; fi
+# A rename: whoever else fetches it now, or runs it, always finds a whole program.
+mv -f "$tmp/bun-$build/bun" "$bun" || stop "it could not be put in $cache"
+clean
+exec "$bun" "$@"

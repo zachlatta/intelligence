@@ -12,13 +12,13 @@ RUN go mod download
 FROM scratch AS source
 COPY . /src
 
-# The browser scripts type-check (make typecheck) before the tests run. Bun is pinned by image
-# digest; bun.lock pins TypeScript and its platform binaries by hash; no install scripts run.
+# The browser scripts type-check (make typecheck) before the tests run. Bun is .bun-version's
+# (TestBunPinIsTheSameEverywhere), pinned by image digest; bun.lock pins TypeScript and its platform binaries by hash; no install scripts run.
 FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS typecheck
 WORKDIR /src
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts
-COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json bunfig.toml ./
+COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json bunfig.toml .bun-version ./
 COPY scripts/typecheck.mjs scripts/build-web.mjs scripts/
 COPY internal/web internal/web
 RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test internal/web/ts && touch /typecheck-passed
@@ -42,9 +42,10 @@ RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test i
 # a failed one fails the build. The toolchain, module cache and source are bind-mounted, not copied.
 FROM postgres:18-alpine@sha256:4239b4eefbca93fc6c8acc998198c6fdccfdf74d1c05f4aebf882998bdc01411 AS test
 # git: workflow naming tests check branch names. Browser script behaviour tests run under Bun in the
-# typecheck stage (bun test internal/web/ts); their Go callers skip here, where there is no Bun.
+# typecheck stage (bun test internal/web/ts); their Go callers skip here, where there is no Bun
+# (INTELLIGENCE_NO_BUN: scripts/bun would fetch one).
 RUN apk add --no-cache git jemalloc
-ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/root/.cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0
+ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/root/.cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0 INTELLIGENCE_NO_BUN=1
 # Coolify passes the deployed commit (include_source_commit_in_build); every binary carries it
 ARG SOURCE_COMMIT=dev
 WORKDIR /src

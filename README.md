@@ -5944,7 +5944,7 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
   - The list and the command are the base branch's, so a run that changes either lands under the old
     one. What the command runs (the Makefile, `scripts/build-web.mjs`) is the rebased commit's, as its
     checks are.
-  - No Bun, another version of it, a failed build, or one that writes any file not listed as built:
+  - The pinned Bun cannot be fetched, the build fails, or it writes any file not listed as built:
     nothing lands, and `land` says why. V1 leaves the checkout as it was and decides nothing about the
     sign-off; a V2 land ends `checks_failed` with the build's output.
   - A repository with `built` lines and no `#!build` line stops on their conflicts.
@@ -8723,11 +8723,11 @@ make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABAS
 
 With at least six CPUs available, the local race suite starts alongside the serial checks
 under one capacity lease, with one race package per two CPUs up to six packages. Both must pass. Use `TEST_JOBS=1` to run them sequentially.
-When Bun is present, both jobs share one `node_modules/.installed` prerequisite
-(`bun install --frozen-lockfile --ignore-scripts`), so `happy-dom` and TypeScript are installed once
-before either starts and a failed install stops the suite before either runs. Without Bun on a
-development host, type-checking and Bun browser tests remain optional; CI and the image build
-require them.
+Both jobs share one `node_modules/.installed` prerequisite
+(`scripts/bun install --frozen-lockfile --ignore-scripts`), so `happy-dom` and TypeScript are installed once
+before either starts and a failed install stops the suite before either runs. `INTELLIGENCE_NO_BUN=1`
+leaves out type-checking and the browser script tests on a machine that cannot have Bun; CI and the
+image build require them.
 The race suite starts long packages first and includes every package matched by `./...`.
 
 The tests that drive pages in headless Chromium through uv and Playwright and live in a
@@ -8915,12 +8915,17 @@ class names its `.tsx` files use. Tailwind's reset is left out and every utility
 app's own root element, so its styles reach nothing else. Committed
 `dist/` bundles keep `go build`, `go run` and the Docker `build` stage working with no Bun;
 `TestWebDistMatchesTS`, CI (`make check-web-dist`) and the Docker `typecheck` stage fail if `dist/`
-drifts from `ts/`. The bundles are built with one Bun, `PINNED_BUN` in `scripts/build-web.mjs`
-(1.4.5: the Dockerfile's `oven/bun` image and CI's `setup-bun` run the same, which
-`TestBunPinIsTheDockerfilesAndCIs` checks). Another version's bundler names variables differently,
-so on it `build-web.mjs` refuses with exit 3 and says which to install, rather than rewriting or
-calling stale bundles whose sources did not change; `TestWebDistMatchesTS` then skips, except in CI
-or with `INTELLIGENCE_REQUIRE_BUN` set.
+drifts from `ts/`.
+
+**One Bun.** Another version's bundler names variables differently, so every build, type check and
+browser script test runs `scripts/bun`, which is the version `.bun-version` names and no other. When
+the machine's own Bun is that version, it is used. When it is not, or there is none, `scripts/bun`
+fetches the release once into the user's cache folder (`$XDG_CACHE_HOME` or `~/.cache`,
+`intelligence/bun/<version>-<platform>/`), checks it against `scripts/bun.sha256` and uses it from
+there; the machine's own is never changed. With no network, a wrong checksum or no release for the
+platform it stops (exit 4) and says why. CI's `setup-bun` reads `.bun-version` too, and
+`TestBunPinIsTheSameEverywhere` fails when the Dockerfile's `oven/bun` image or the checksums are of
+another version. `build-web.mjs` run under another Bun by hand refuses (exit 3).
 
 TypeScript 7 (`tsc`, the native Go compiler) checks `internal/web/ts/**/*.ts` and `.tsx` under
 `tsconfig.strict.json` (`strict`, `noUncheckedIndexedAccess`, `noImplicitOverride`,
@@ -8942,19 +8947,18 @@ load the committed `dist/` bundles, the `.ts` sources or the remaining `.js` fil
 templates hold no inline scripts, so no test reads a script out of a template.
 Run it from the repo root: `bunfig.toml` there loads React DOM with a page present before any test file,
 so the tests pass in whatever order the files run.
-The Go tests that cover the same behaviour call them with `runBunTest`, which skips where Bun is
-missing except under `CI` or `INTELLIGENCE_REQUIRE_BUN`. The image build runs them in its
-`typecheck` stage, so its Go test stage needs no Bun or Node. No Go test evaluates a browser
+The Go tests that cover the same behaviour call them with `runBunTest`, which skips only when
+`INTELLIGENCE_NO_BUN` is set. The image build runs them in its `typecheck` stage and sets it in its
+Go test stage, which needs no Bun or Node. No Go test evaluates a browser
 script under Node; `internal/hygiene` fails if one does. (The opt-in Playwright checks, run only
 when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser through Node.)
 
-`make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
---frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
-runs it. When Bun is present, `make test` and `make test-full` install `node_modules/.installed`
-once before either `test-race` or `test-checks` starts, and run `typecheck` wherever Bun or the
-installed toolchain is present (skipping it otherwise on development hosts). CI and the image build
-always run it: CI before `make test`, and the image build in a `typecheck` stage that the test stage
-needs, so a type error fails the build and nothing deploys.
+`make typecheck`, `make build-web`, `make check-web-dist` and `make test-web` install the toolchain first
+(`scripts/bun install --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`) when it
+is missing or old. `make test` and `make test-full` install it once before either `test-race` or
+`test-checks` starts. CI and the image build always type-check: CI before `make test`, and the image
+build in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
+deploys.
 
 **Supply chain.** The repository is public, so the toolchain is pinned end to end:
 
@@ -8964,10 +8968,13 @@ needs, so a type error fails the build and nothing deploys.
 - `bun.lock` pins them, and TypeScript's platform binary packages, by version and sha512
   integrity hash. `--frozen-lockfile` fails instead of resolving anything new, and
   `--ignore-scripts` runs no package install scripts.
-- The image build uses `oven/bun:1.4.5-alpine` pinned by digest. CI installs Bun `1.4.5` with
-  `oven-sh/setup-bun`, a third-party action pinned by commit SHA (v2.2.0), not by tag.
-- To upgrade, change the exact version, run `bun install`, and review the `bun.lock` diff (new
-  packages and hashes); bump a digest or SHA only to a release you have looked up.
+- The image build uses the `oven/bun` Alpine image pinned by digest. CI installs `.bun-version`'s Bun with
+  `oven-sh/setup-bun`, a third-party action pinned by commit SHA (v2.2.0), not by tag. A Bun that
+  `scripts/bun` fetches must have the SHA-256 in `scripts/bun.sha256`.
+- To upgrade a package, change the exact version, run `scripts/bun install`, and review the `bun.lock`
+  diff (new packages and hashes). To upgrade Bun, change `.bun-version`, the checksums (from the
+  release's `SHASUMS256.txt`) and the Dockerfile's image and digest, then run `make build-web`. Bump a
+  digest or SHA only to a release you have looked up.
 
 ### Public repository
 
@@ -9029,10 +9036,9 @@ that ref. The commit hooks never fetch.
   branch renames or deletes no migration that is on `origin/main` (one main added since the branch
   began is not missing, only not merged yet). The fix for one ordered too early is a
   `git mv` to the current UTC time, which is safe because it has not landed.
-- **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`,
-  `package.json` or `bun.lock` changes, `bun scripts/build-web.mjs --check` passes. It is skipped
-  when Bun is not installed, or is not the pinned version (`build-web.mjs` exits 3; the note says
-  which to install), since CI's `make check-web-dist` and the image build still run it.
+- **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`, `.bun-version`,
+  `package.json` or `bun.lock` changes, `scripts/bun scripts/build-web.mjs --check` passes. It fails
+  when the pinned Bun cannot be fetched, since nothing then says whether the bundles are stale.
 - **busybox**: the lines the branch adds (committed, uncommitted or in a new file) to a shell
   script that a Go test names use no GNU-only option that BusyBox, the image build's test stage's
   toolset, rejects: `sha256sum -c --quiet`, `grep -P`, `sed -z`, `xargs -d`, `find -printf`,

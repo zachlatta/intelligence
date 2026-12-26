@@ -2,13 +2,13 @@
 // remaining loose-mode errors to a shrinking baseline. The files tsconfig.strict.json lists are
 // also checked in strict mode, where any error fails: they have no baseline.
 //
-//   bun scripts/typecheck.mjs            check: fail on any error not in the baseline, and on a
-//                                        baselined error that is gone (shrink the baseline)
-//   bun scripts/typecheck.mjs --update   rewrite the baseline; refuses to add errors (except when
-//                                        no baseline exists yet)
+//   scripts/bun scripts/typecheck.mjs            check: fail on any error not in the baseline, and on a
+//                                                baselined error that is gone (shrink the baseline)
+//   scripts/bun scripts/typecheck.mjs --update   rewrite the baseline; refuses to add errors (except
+//                                                when no baseline exists yet)
 //
 // The baseline keys errors by file, code and message, without line numbers, so edits elsewhere
-// in a file do not churn it. It runs under Bun or Node.
+// in a file do not churn it.
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

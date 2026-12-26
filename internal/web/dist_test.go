@@ -1,7 +1,6 @@
 package web
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +10,7 @@ import (
 
 // TestWebDistMatchesTS checks that every TypeScript entry in internal/web/ts has a committed
 // IIFE bundle in internal/web/dist with the same base name (a React app in ts/*.tsx, a style sheet too), no orphaned dist bundles remain, and
-// (where Bun is installed, and always in CI) the committed dist/ bytes match `bun scripts/build-web.mjs --check`.
+// (unless INTELLIGENCE_NO_BUN is set) the committed dist/ bytes match `scripts/build-web.mjs --check`.
 func TestWebDistMatchesTS(t *testing.T) {
 	t.Parallel()
 
@@ -70,22 +69,11 @@ func TestWebDistMatchesTS(t *testing.T) {
 		}
 	}
 
-	bun, err := exec.LookPath("bun")
-	if err != nil {
-		if os.Getenv("CI") != "" || os.Getenv("INTELLIGENCE_REQUIRE_BUN") != "" {
-			t.Fatalf("bun not found in PATH (required in CI / INTELLIGENCE_REQUIRE_BUN): %v", err)
-		}
-		t.Skip("bun not in PATH; skipping bundle drift check (CI and the image build run it)")
+	bun := requireBun(t)
+	if _, err := os.Stat(filepath.Join("..", "..", "node_modules", "tailwindcss")); err != nil {
+		t.Fatalf("tailwindcss is not installed (run `make node_modules/.installed`): %v", err)
 	}
-
-	script := filepath.Join("..", "..", "scripts", "build-web.mjs")
-	out, err := exec.Command(bun, script, "--check").CombinedOutput()
-	// another Bun than the one build-web.mjs pins (exit 3) cannot tell a stale bundle; CI and the
-	// image build run the pinned one, where this must pass
-	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 3 &&
-		os.Getenv("CI") == "" && os.Getenv("INTELLIGENCE_REQUIRE_BUN") == "" {
-		t.Skipf("skipping bundle drift check: %s", strings.TrimSpace(string(out)))
-	}
+	out, err := exec.Command(bun, filepath.Join("..", "..", "scripts", "build-web.mjs"), "--check").CombinedOutput()
 	if err != nil {
 		t.Fatalf("internal/web/dist is out of date with internal/web/ts (run `make build-web`): %v\n%s", err, out)
 	}

@@ -128,10 +128,10 @@ func TestCIRunsTheDockerTestStage(t *testing.T) {
 
 // TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks verifies the real Makefile in an
 // isolated temporary checkout with an empty node_modules directory (never touching the shared
-// repository install). When Bun is present, both test-race and test-checks (via
+// repository install). Through scripts/bun, both test-race and test-checks (via
 // typecheck-if-available) must share one frozen, script-free install prerequisite before either
 // job uses node_modules, under both serial (-j1) and parallel (-j2/-j4) Make execution, cold and
-// warm caches, and failing installs; without Bun, typecheck is skipped and test-race still runs.
+// warm caches, and failing installs; with INTELLIGENCE_NO_BUN, typecheck is skipped and test-race still runs.
 func TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks(t *testing.T) {
 	t.Parallel()
 	makeBin, err := exec.LookPath("make")
@@ -156,7 +156,7 @@ func TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks(t *testing.T) {
 	// setupCheckout builds an isolated checkout with the real Makefile, package.json and bun.lock,
 	// an initially empty node_modules directory, and stubbed scripts/binaries that record every
 	// invocation and assert ordering and concurrency invariants.
-	setupCheckout := func(t *testing.T, withBun, failInstall bool) (dir, logPath, pathEnv string) {
+	setupCheckout := func(t *testing.T, failInstall bool) (dir, logPath, pathEnv string) {
 		t.Helper()
 		dir = t.TempDir()
 		for _, name := range []string{"Makefile", "package.json", "bun.lock"} {
@@ -239,8 +239,7 @@ case "${1:-}" in
 esac
 `)
 
-		if withBun {
-			installBody := `
+		installBody := `
     if ! mkdir node_modules/.install-lock 2>/dev/null; then
       echo "concurrent bun install detected" >&2
       exit 1
@@ -251,13 +250,13 @@ esac
     echo '{"version":"7.0.2"}' > node_modules/typescript/package.json
     rmdir node_modules/.install-lock
 `
-			if failInstall {
-				installBody = `
+		if failInstall {
+			installBody = `
     echo "bun-install-fail:$*" >> "$TEST_EVENT_LOG"
     exit 1
 `
-			}
-			writeExec(t, filepath.Join(binDir, "bun"), `#!/bin/sh
+		}
+		writeExec(t, filepath.Join(dir, "scripts", "bun"), `#!/bin/sh
 set -eu
 case "${1:-}" in
   install)
@@ -278,7 +277,6 @@ case "${1:-}" in
     ;;
 esac
 `)
-		}
 		return dir, logPath, binDir
 	}
 
@@ -369,7 +367,7 @@ esac
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			dir, logPath, pathEnv := setupCheckout(t, true, false)
+			dir, logPath, pathEnv := setupCheckout(t, false)
 
 			// Cold run on clean checkout with empty node_modules.
 			out, err := runMake(t, dir, logPath, pathEnv, true, tc.target, "TEST_JOBS="+tc.jobs)
@@ -418,7 +416,7 @@ esac
 	t.Run("failed_install_stops_before_either_job", func(t *testing.T) {
 		t.Parallel()
 		for _, jobs := range []string{"1", "2"} {
-			dir, logPath, pathEnv := setupCheckout(t, true, true)
+			dir, logPath, pathEnv := setupCheckout(t, true)
 			out, err := runMake(t, dir, logPath, pathEnv, true, "test", "TEST_JOBS="+jobs)
 			if err == nil {
 				t.Fatalf("expected failed bun install to fail make test (TEST_JOBS=%s), got success:\n%s", jobs, out)
@@ -436,15 +434,15 @@ esac
 		}
 	})
 
-	t.Run("without_bun_keeps_optional_dev_behavior", func(t *testing.T) {
+	t.Run("told_to_go_without_bun", func(t *testing.T) {
 		t.Parallel()
 		for _, jobs := range []string{"1", "2"} {
-			dir, logPath, pathEnv := setupCheckout(t, false, false)
-			out, err := runMake(t, dir, logPath, pathEnv, false, "test", "TEST_JOBS="+jobs)
+			dir, logPath, pathEnv := setupCheckout(t, true)
+			out, err := runMake(t, dir, logPath, pathEnv, false, "test", "TEST_JOBS="+jobs, "INTELLIGENCE_NO_BUN=1")
 			if err != nil {
 				t.Fatalf("make test without bun (TEST_JOBS=%s) failed: %v\n%s", jobs, err, out)
 			}
-			if !strings.Contains(out, "typecheck skipped: no Bun on this host") {
+			if !strings.Contains(out, "typecheck skipped: INTELLIGENCE_NO_BUN") {
 				t.Fatalf("TEST_JOBS=%s: expected typecheck skip message, got:\n%s", jobs, out)
 			}
 			events := readEvents(t, logPath)

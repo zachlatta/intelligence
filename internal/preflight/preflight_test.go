@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -731,44 +730,19 @@ func TestBaseReportsAFailedFetchAndTheRefsAge(t *testing.T) {
 	}
 }
 
-// TestBundleSkipsAnotherBunVersion: internal/web/dist is built with the pinned Bun, and another
-// version's bundler names variables differently, so its check would call every bundle stale.
-// scripts/build-web.mjs refuses to run on another version (exit 3); preflight then skips, saying
-// which version is needed, as it does where there is no Bun: CI and the image build check it.
-func TestBundleSkipsAnotherBunVersion(t *testing.T) {
+// scripts/bun runs the pinned Bun or none: when it can fetch none, nothing says whether the bundles
+// are stale, and the check fails rather than pass them unread.
+func TestBundleFailsWithoutThePinnedBun(t *testing.T) {
 	r := newRepo(t)
 	r.write("internal/web/ts/nav.ts", "export const x = 1;\n")
+	r.write("scripts/bun", "#!/bin/sh\necho 'scripts/bun: could not fetch Bun 1.2.3' >&2\nexit 4\n")
+	if err := os.Chmod(filepath.Join(r.root, "scripts", "bun"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	r.commit("change nav\n\nWhat's-New: none")
 	o := r.opts()
-	o.Bun, _ = fakeBun(t, 3, "build-web: wrong bun: this is Bun 1.3.9, and internal/web/dist is built with Bun 1.4.5")
-	c := check(t, run(t, o), CheckBundle)
-	if c.Status != Skip || !strings.Contains(c.Note, "Bun 1.4.5") || len(c.Problems) != 0 {
-		t.Errorf("bundle on another Bun = %s %q %+v, want skip naming Bun 1.4.5", c.Status, c.Note, c.Problems)
-	}
-}
-
-// TestBunPinIsTheDockerfilesAndCIs: scripts/build-web.mjs's pinned Bun is the one the image build
-// (the Dockerfile's oven/bun image) and CI (setup-bun) run, so all three agree on the bundles.
-func TestBunPinIsTheDockerfilesAndCIs(t *testing.T) {
-	read := func(p string) string {
-		t.Helper()
-		b, err := os.ReadFile(filepath.Join("..", "..", p))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	m := regexp.MustCompile(`(?m)^const PINNED_BUN = "([0-9.]+)";`).FindStringSubmatch(read("scripts/build-web.mjs"))
-	if m == nil {
-		t.Fatal(`scripts/build-web.mjs has no const PINNED_BUN = "x.y.z";`)
-	}
-	pin := m[1]
-	if !strings.Contains(read("Dockerfile"), "FROM oven/bun:"+pin+"-alpine@") {
-		t.Errorf("the Dockerfile's Bun image is not oven/bun:%s-alpine", pin)
-	}
-	if ci, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml")); err == nil && !strings.Contains(string(ci), "bun-version: "+pin+"\n") {
-		t.Errorf("CI's setup-bun does not pin bun-version: %s", pin)
-	}
+	o.Bun = ""
+	wantProblem(t, run(t, o), CheckBundle, "internal/web/dist", "could not fetch Bun 1.2.3")
 }
 
 // TestBuildWebRefusesAnotherBunVersion runs scripts/build-web.mjs with the Bun on PATH when it is
@@ -778,19 +752,12 @@ func TestBuildWebRefusesAnotherBunVersion(t *testing.T) {
 	if err != nil {
 		t.Skip("no bun on PATH")
 	}
-	src, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-web.mjs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := regexp.MustCompile(`(?m)^const PINNED_BUN = "([0-9.]+)";`).FindSubmatch(src)
-	if m == nil {
-		t.Fatal("no PINNED_BUN")
-	}
+	pin := bunPin(t)
 	v, err := exec.Command(bun, "--version").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(v)) == string(m[1]) {
+	if strings.TrimSpace(string(v)) == pin {
 		t.Skip("bun on PATH is the pinned version")
 	}
 	for _, args := range [][]string{{"--check"}, {}} {
@@ -798,7 +765,7 @@ func TestBuildWebRefusesAnotherBunVersion(t *testing.T) {
 		cmd.Dir = filepath.Join("..", "..")
 		out, err := cmd.CombinedOutput()
 		var exit *exec.ExitError
-		if !errors.As(err, &exit) || exit.ExitCode() != 3 || !strings.Contains(string(out), "wrong bun") || !strings.Contains(string(out), "Bun "+string(m[1])) {
+		if !errors.As(err, &exit) || exit.ExitCode() != 3 || !strings.Contains(string(out), "wrong bun") || !strings.Contains(string(out), "Bun "+pin) {
 			// a build that does not refuse would rewrite internal/web/dist: stop at --check
 			t.Fatalf("build-web %v on another Bun = %v %q, want exit 3 saying wrong bun", args, err, out)
 		}

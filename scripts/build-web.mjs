@@ -3,8 +3,8 @@
 // internal/web/ts/*.tsx into a minified production bundle, with its Tailwind style sheet
 // (<app>.css beside it) compiled to internal/web/dist/<app>.css.
 //
-//   bun scripts/build-web.mjs           build and write internal/web/dist/
-//   bun scripts/build-web.mjs --check   fail if internal/web/dist/ differs from a fresh build
+//   scripts/bun scripts/build-web.mjs           build and write internal/web/dist/
+//   scripts/bun scripts/build-web.mjs --check   fail if internal/web/dist/ differs from a fresh build
 //
 // Minification stays off for the plain scripts so Go source-text tests against the served bundles
 // keep passing. Tailwind runs as its own JavaScript compiler (the tailwindcss package), with no
@@ -20,21 +20,20 @@ if (typeof Bun === "undefined") {
   process.exit(2);
 }
 
-// The bundles are built with this Bun, as the image build (the Dockerfile's oven/bun image) and
-// CI (setup-bun) run it; internal/preflight's TestBunPinIsTheDockerfilesAndCIs keeps them equal.
-// Another version's bundler names variables differently, so it would rewrite or call stale bundles
-// whose sources did not change: refuse (exit 3) and say which version to install.
-const PINNED_BUN = "1.4.5";
-if (Bun.version !== PINNED_BUN) {
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+process.chdir(root);
+
+// The bundles are built with one Bun, .bun-version's, which scripts/bun runs. Another version's
+// bundler names variables differently, so it would rewrite or call stale bundles whose sources did
+// not change: refuse (exit 3).
+const pinnedBun = readFileSync(".bun-version", "utf8").trim();
+if (Bun.version !== pinnedBun) {
   console.error(
-    `build-web: wrong bun: this is Bun ${Bun.version}, and internal/web/dist is built with Bun ${PINNED_BUN} ` +
-      `(install it: curl -fsSL https://bun.sh/install | bash -s bun-v${PINNED_BUN}, or run it in oven/bun:${PINNED_BUN}-alpine)`,
+    `build-web: wrong bun: this is Bun ${Bun.version}, and internal/web/dist is built with Bun ${pinnedBun} ` +
+      "(run it as scripts/bun scripts/build-web.mjs, which has that version, or make build-web)",
   );
   process.exit(3);
 }
-
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-process.chdir(root);
 
 const srcDir = join("internal", "web", "ts");
 const distDir = join("internal", "web", "dist");

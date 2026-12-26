@@ -47,6 +47,8 @@ Read `README.md` first.
   script a test runs or a test that depends on the host's tools. In a script a test runs, use only options GNU and BusyBox both
   take (`make preflight` and `make lint` flag the others, with the portable form); end a line
   that only ever runs on a GNU host with `# gnu-only: <where it runs>`.
+- Run Bun as `scripts/bun`, never `bun`: it is the version `.bun-version` names, fetched when the
+  machine's own is another. The `make` targets do.
 - Prefer the standard library. Add a dependency only when it clearly earns its place.
 - Do all work in the repo, never in `/tmp`. Transient scratch goes in `.factory-scratch/` (git-ignored).
 

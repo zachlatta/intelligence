@@ -39,12 +39,13 @@ test:
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
 # Start long packages first, as in the image build. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
-BUN := $(shell command -v bun 2>/dev/null)
-# Share one frozen, script-free install prerequisite across test-race and test-checks when Bun is
-# present so neither job starts before happy-dom and TypeScript are installed, and -j2 never runs
-# duplicate or concurrent installs. Without Bun on dev hosts, both stay optional.
-WEB_DEPS := $(if $(BUN),node_modules/.installed)
-TYPECHECK_DEPS := $(if $(or $(BUN),$(wildcard node_modules/.installed)),node_modules/.installed)
+# The pinned Bun (.bun-version), fetched when the machine's own is another version or missing.
+BUN := scripts/bun
+# Share one frozen, script-free install prerequisite across test-race and test-checks so neither job
+# starts before happy-dom and TypeScript are installed, and -j2 never runs duplicate or concurrent
+# installs. INTELLIGENCE_NO_BUN=1 leaves out the type check and the tests that run under Bun: a stage
+# or machine that cannot have it says so itself.
+WEB_DEPS := $(if $(INTELLIGENCE_NO_BUN),,node_modules/.installed)
 
 test-suite: test-race test-checks
 
@@ -100,7 +101,7 @@ lint-go:
 # It needs one of the host's two slots, not the full-suite lock, unless PKG names every package.
 # Explicit flags take precedence over the package wrapper's GOFLAGS.
 test-pkg: override GO_TEST_P := 2
-test-pkg:
+test-pkg: $(if $(filter ./internal/web ./internal/web/ ./internal/web/...,$(PKG)),$(WEB_DEPS))
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
 	scripts/with-test-postgres --package env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
 
@@ -136,53 +137,46 @@ hooks:
 
 # Type-check internal/web's browser scripts with TypeScript 7 (package.json pins it, bun.lock pins
 # its hashes). Errors not in internal/web/typecheck-baseline.json fail; so do fixed ones, until the
-# baseline shrinks with them (make typecheck-baseline). Runs under Bun, or Node once installed.
-JS_RUNTIME := $(or $(BUN),$(shell command -v node 2>/dev/null))
-
+# baseline shrinks with them (make typecheck-baseline).
+#
 # Skipped when no TypeScript/JavaScript input changed since a passing run (scripts/skip-unchanged);
 # CI and make test-full always run it.
 TYPECHECK_INPUTS := ':(glob)internal/web/**/*.js' ':(glob)internal/web/**/*.ts' ':(glob)internal/web/**/*.tsx' ':(glob)internal/web/**/*.mjs' \
-	':(glob)tsconfig*.json' internal/web/typecheck-baseline.json scripts/typecheck.mjs package.json bun.lock
-TYPECHECK_CMD := scripts/skip-unchanged typecheck $(TYPECHECK_INPUTS) --file node_modules/typescript/package.json -- $(JS_RUNTIME) scripts/typecheck.mjs
+	':(glob)tsconfig*.json' internal/web/typecheck-baseline.json scripts/typecheck.mjs package.json bun.lock .bun-version
+TYPECHECK_CMD := scripts/skip-unchanged typecheck $(TYPECHECK_INPUTS) --file node_modules/typescript/package.json -- $(BUN) scripts/typecheck.mjs
 
 typecheck: node_modules/.installed
-	@test -n "$(JS_RUNTIME)" || { echo "typecheck needs Bun (or Node): https://bun.sh"; exit 1; }
 	$(TYPECHECK_CMD)
 
 typecheck-baseline: node_modules/.installed
-	$(JS_RUNTIME) scripts/typecheck.mjs --update
+	$(BUN) scripts/typecheck.mjs --update
 
 # A land runs it in a scratch checkout with nothing installed (.intelligence/landing.txt).
 build-web: node_modules/.installed
-	@command -v bun >/dev/null || { echo "build-web needs Bun: https://bun.sh"; exit 1; }
-	bun scripts/build-web.mjs
+	$(BUN) scripts/build-web.mjs
 
-check-web-dist:
-	@command -v bun >/dev/null || { echo "check-web-dist needs Bun: https://bun.sh"; exit 1; }
-	bun scripts/build-web.mjs --check
+check-web-dist: node_modules/.installed
+	$(BUN) scripts/build-web.mjs --check
 
 gen-web-types:
 	go test ./internal/web -run '^TestAPITypesGen$$' -update-api-types
 
 test-web: node_modules/.installed
-	@command -v bun >/dev/null || { echo "test-web needs Bun: https://bun.sh"; exit 1; }
-	bun test internal/web/ts
+	$(BUN) test internal/web/ts
 
 # --frozen-lockfile: install exactly bun.lock, failing if package.json and it disagree;
 # --ignore-scripts: no package's install scripts run.
 node_modules/.installed: package.json bun.lock
-	@command -v bun >/dev/null || { echo "the browser scripts' pinned toolchain needs Bun to install it: https://bun.sh"; exit 1; }
-	bun install --frozen-lockfile --ignore-scripts
+	$(BUN) install --frozen-lockfile --ignore-scripts
 	@touch $@
 
-# make test type-checks too where Bun is installed or the toolchain already is; CI and the image
-# build always do (they run make typecheck themselves).
-typecheck-if-available: $(TYPECHECK_DEPS)
-	@if [ -n "$(BUN)" ] || [ -f node_modules/.installed ]; then \
-		test -n "$(JS_RUNTIME)" || { echo "typecheck needs Bun (or Node): https://bun.sh"; exit 1; }; \
+# make test type-checks too, unless INTELLIGENCE_NO_BUN says not to; CI and the image build always do
+# (they run it themselves).
+typecheck-if-available: $(WEB_DEPS)
+	@if [ -z "$(INTELLIGENCE_NO_BUN)" ]; then \
 		$(TYPECHECK_CMD); \
 	else \
-		echo "typecheck skipped: no Bun on this host (CI and the image build run it)"; \
+		echo "typecheck skipped: INTELLIGENCE_NO_BUN is set (CI and the image build run it)"; \
 	fi
 
 run:

@@ -74,7 +74,7 @@ type Options struct {
 	// NoHygiene checks only the strings above and production timestamps, not internal/hygiene's
 	// rules: the host's commit hooks in another public repository, which does not follow them.
 	NoHygiene bool
-	Bun       string // bun's path for the bundle check: "" looks it up on PATH, "-" has none
+	Bun       string // bun's path for the bundle check: "" is Root's scripts/bun, "-" has none
 	// NoFetch compares with the local base ref as it is. By default Run first fetches the base
 	// (origin/main from origin's main), since a migration only goes out of order against one that
 	// landed after the branch last fetched.
@@ -855,11 +855,8 @@ func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
 // bundleInputs are the paths whose change can make internal/web/dist stale.
 func bundleInput(p string) bool {
 	return strings.HasPrefix(p, "internal/web/ts/") || strings.HasPrefix(p, "internal/web/dist/") ||
-		p == "scripts/build-web.mjs" || p == "package.json" || p == "bun.lock"
+		p == "scripts/build-web.mjs" || p == ".bun-version" || p == "package.json" || p == "bun.lock"
 }
-
-// wrongBunExit is scripts/build-web.mjs's exit code on a Bun other than its pinned one.
-const wrongBunExit = 3
 
 var bundleProblem = regexp.MustCompile(`^(stale|missing|orphaned|unexpected) `)
 
@@ -878,25 +875,19 @@ func checkBundle(ctx context.Context, o Options, changed []string) Result {
 	}
 	bun := o.Bun
 	if bun == "" {
-		bun, _ = exec.LookPath("bun")
+		bun = filepath.Join(o.Root, "scripts", "bun") // the pinned one, or none
 	}
-	if bun == "" || bun == "-" {
-		res.Status, res.Note = Skip, "browser script sources changed, but bun is not installed here (https://bun.sh); CI's make check-web-dist checks it"
+	if bun == "-" {
+		res.Status, res.Note = Skip, "browser script sources changed, but there is no Bun here; CI's make check-web-dist checks it"
 		return res
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute) // the first run may fetch Bun
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bun, "scripts/build-web.mjs", "--check")
 	cmd.Dir = o.Root
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		res.Status, res.Note = OK, "internal/web/dist matches a fresh build"
-		return res
-	}
-	// another Bun than the pinned one (scripts/build-web.mjs exits 3): its bundles differ in
-	// naming only, so it cannot tell a stale bundle here; CI and the image build run the pinned one
-	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == wrongBunExit {
-		res.Status, res.Note = Skip, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "build-web:"))+"; CI's and the image build's check-web-dist check it"
 		return res
 	}
 	fix := "run `make build-web` and commit internal/web/dist/ with the change to internal/web/ts/."
