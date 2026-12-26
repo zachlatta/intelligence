@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 func TestSummarizeBotTurn(t *testing.T) {
@@ -88,6 +89,52 @@ func TestSummarizeBotTurn(t *testing.T) {
 			}
 			if got := SummarizeBotTurn(entries, turn); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("summary = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The answers before the last are those of the agent's own turns that it followed with turns it began by itself.
+func TestSummarizeBotTurnEarlierAnswers(t *testing.T) {
+	t.Parallel()
+	const asked, woke, woke2, asked2 = "foreground-turn-a-1", "autonomous-turn-a-2", "autonomous-turn-a-3", "foreground-turn-a-3"
+	type entry struct{ turn, kind, text string }
+	for name, tc := range map[string]struct {
+		entries      []entry
+		want, synced []string
+	}{
+		"one turn":                 {[]entry{{asked, "assistant_message", "A"}, {asked, "assistant_message", "B"}}, nil, nil},
+		"it woke":                  {[]entry{{asked, "assistant_message", "A"}, {asked, "assistant_message", "B"}, {woke, "assistant_message", "C"}}, []string{"B"}, []string{"B"}},
+		"it woke twice":            {[]entry{{asked, "assistant_message", "A"}, {woke, "assistant_message", "B"}, {woke, "assistant_message", "C"}, {woke2, "assistant_message", "D"}}, []string{"C", "A"}, []string{"C", "A"}},
+		"it was asked again":       {[]entry{{asked, "assistant_message", "A"}, {asked2, "user_message", "?"}, {asked2, "assistant_message", "B"}}, nil, nil},
+		"asked, and did only work": {[]entry{{asked, "assistant_message", "A"}, {asked2, "tool_call", ""}, {woke, "assistant_message", "B"}}, nil, nil},
+		"a cut call has no turn":   {[]entry{{asked, "assistant_message", "A"}, {"", "tool_call", ""}, {woke, "assistant_message", "B"}}, []string{"A"}, []string{"A"}},
+		"a text has no turn":       {[]entry{{asked, "assistant_message", "A"}, {"", "assistant_message", "B"}, {woke, "assistant_message", "C"}}, nil, nil},
+		"other agents' turns":      {[]entry{{"acp:a", "assistant_message", "A"}, {"acp:b", "assistant_message", "B"}}, nil, nil},
+		"a follow-up in the turn":  {[]entry{{asked, "assistant_message", "A"}, {asked, "user_message", "?"}, {woke, "assistant_message", "B"}}, nil, []string{"A"}},
+		"an error":                 {[]entry{{asked, "assistant_message", "A"}, {asked, "error", "E"}, {woke, "assistant_message", "B"}}, []string{"E"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var entries []paseo.TimelineEntry
+			for _, e := range tc.entries {
+				b, err := json.Marshal(map[string]string{"type": e.kind, "text": e.text})
+				if err != nil {
+					t.Fatal(err)
+				}
+				entries = append(entries, paseo.TimelineEntry{TurnID: e.turn, Item: b})
+			}
+			texts := func(list []runner.EarlierAnswer) (out []string) {
+				for _, x := range list {
+					out = append(out, x.Answer)
+				}
+				return out
+			}
+			if got := texts(SummarizeBotTurn(entries, "").Earlier); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("a host's earlier answers = %q, want %q", got, tc.want)
+			}
+			if got := texts(SummarizeSyncedTurn(entries, "").Earlier); !reflect.DeepEqual(got, tc.synced) {
+				t.Errorf("a synced transcript's earlier answers = %q, want %q", got, tc.synced)
 			}
 		})
 	}

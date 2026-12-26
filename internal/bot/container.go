@@ -150,7 +150,7 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 
 // FinishContainer ends the container turn host is running once its agent finished: finish.Error
 // fails it; else its final text after the turn's last `bot reply` is posted as the bot's reply
-// unless already posted or quiet (HEARTBEAT_OK / NO_REPLY) or a reflection's, which is only its
+// unless already posted or quiet (HEARTBEAT_OK / NO_REPLY; countedAnswerTx) or a reflection's, which is only its
 // summary, and the turn succeeds — unless the answer is a provider/API error, which fails the turn
 // and retries it once. The server matches the reply ids the host saw against the turn's recorded
 // replies (hostclient.AnswerAfterReplies) and posts nothing extra if one of them was not seen, as when
@@ -213,7 +213,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			nonProviderFail = true
 			return nil
 		}
-		answer, err := answerAfterRepliesTx(ctx, tx, *t, finish)
+		answer, err := countedAnswerTx(ctx, tx, *t, finish)
 		if err != nil {
 			return err
 		}

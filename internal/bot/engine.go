@@ -1895,7 +1895,38 @@ func finalTranscriptTextTx(ctx context.Context, tx pgx.Tx, t Turn) (string, erro
 	if err != nil {
 		return "", err
 	}
-	return answerAfterRepliesTx(ctx, tx, t, said)
+	return countedAnswerTx(ctx, tx, t, said)
+}
+
+// countedAnswerTx is answerAfterRepliesTx, but for a turn whose agent said only a quiet word (isQuiet) once it had
+// woken by itself, as when a command that it had left running ended. That it then had nothing to add takes nothing back:
+// the last text of its own turn before that one is still the answer (said.Earlier), unless that is a quiet word or a
+// provider's error itself, is from before a reply, or was posted in the turn's topic. A reflection posts nothing, so its last word stands.
+func countedAnswerTx(ctx context.Context, tx pgx.Tx, t Turn, said hostclient.BotContainerFinish) (string, error) {
+	last, err := answerAfterRepliesTx(ctx, tx, t, said)
+	if err != nil || t.Kind == KindReflect || !isQuiet(last) {
+		return last, err
+	}
+	for _, before := range said.Earlier {
+		if isQuiet(before.Answer) {
+			continue // it woke more than once
+		}
+		said.Answer, said.RepliesBefore = before.Answer, before.RepliesBefore
+		text, err := answerAfterRepliesTx(ctx, tx, t, said)
+		if err != nil || text == "" {
+			return last, err
+		}
+		if _, bad := DetectProviderError(t.Provider, text); bad {
+			return last, nil
+		}
+		if t.Kind == KindComms {
+			if posted, err := postedInTopicTx(ctx, tx, t, text); err != nil || posted {
+				return last, err
+			}
+		}
+		return text, nil
+	}
+	return last, nil
 }
 
 // ownEntry limits transcript entries e to those of turn t: what its agent wrote once a later turn had it is that one's.
@@ -1905,19 +1936,19 @@ const ownEntry = `e.host = t.host AND e.agent_id = t.agent_id AND e.seq_start > 
 
 // turnTranscriptTx is what t's agent wrote since the turn began, and where t's replies stand in it.
 func turnTranscriptTx(ctx context.Context, tx pgx.Tx, t Turn) (hostclient.BotContainerFinish, error) {
-	rows, err := tx.Query(ctx, `SELECT e.item FROM bot_turns t JOIN transcript_entries e ON `+ownEntry+`
-		WHERE t.id = $1 AND e.kind IN ('assistant_message', 'tool_call') ORDER BY e.seq_start`, t.ID)
+	rows, err := tx.Query(ctx, `SELECT e.turn_id, e.item FROM bot_turns t JOIN transcript_entries e ON `+ownEntry+`
+		WHERE t.id = $1 AND e.kind IN ('assistant_message', 'tool_call', 'user_message', 'error') ORDER BY e.seq_start`, t.ID)
 	if err != nil {
 		return hostclient.BotContainerFinish{}, err
 	}
 	entries, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (e paseo.TimelineEntry, err error) {
-		err = r.Scan(&e.Item)
+		err = r.Scan(&e.TurnID, &e.Item)
 		return e, err
 	})
 	if err != nil {
 		return hostclient.BotContainerFinish{}, err
 	}
-	return hostclient.SummarizeBotTurn(entries, t.ID), nil
+	return hostclient.SummarizeSyncedTurn(entries, t.ID), nil
 }
 
 // answerAfterRepliesTx is the final answer in what t's agent said; once t has replied, only if it was written
@@ -1982,6 +2013,7 @@ func doneAgentStateTx(ctx context.Context, tx pgx.Tx, turnID string) (doneAgentS
 // without posting; when t has not replied yet, a routine's HEARTBEAT_OK or NO_REPLY is outcome
 // no_change and posts nothing; when t already replied, empty text, NO_REPLY/HEARTBEAT_OK, or text
 // already posted (or part of a posted reply, ignoring spaces and line breaks) posts nothing extra;
+// a quiet word of an agent that woke by itself leaves its answer before that one (countedAnswerTx);
 // a reflection's text is its summary and is not posted either; any other final text is posted to t's
 // thread as the bot's reply (outcome replied). Unless the transcript is whole, a text that may be the
 // beginning of a quiet word or an error is not posted either. For that one, and one that posts nothing after a reply, the

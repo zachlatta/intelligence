@@ -7440,7 +7440,14 @@ turn settling asks for the next as soon as it is due:
   `HEARTBEAT_OK` or `NO_REPLY`, or when it is the same as or part of a reply already posted in that
   turn (ignoring spaces and line breaks). When a turn has not replied yet, a
   routine's `HEARTBEAT_OK` or `NO_REPLY` (alone, or as the first or last word) posts nothing
-  (`no_change`). The phone notice (still one notice for the turn), the bot list preview, Needs you,
+  (`no_change`). Such a word takes back only what the agent said in the same one of its own turns. When a command that it had left
+  running ends, an agent wakes by itself, and often has nothing to add: the quiet word it then says leaves the last
+  text of its own turn before that one (before all of them, if it woke more than once) as the answer, which is posted by the
+  same rules, once. It stays quiet when that text is a quiet word or a provider's error too, stands before a reply, was posted
+  already, or when a message reached the agent in between. Other words that it says once awake are the answer, as the last text always is.
+  `transcript_entries.turn_id` says which turn is which, and only for Claude does it say who began it (`foreground-turn-…`,
+  `autonomous-turn-…`): for other agents, and for an entry without one, the last text alone counts. `intelligence bot quiet` and a reflection
+  are not changed by this. The phone notice (still one notice for the turn), the bot list preview, Needs you,
   the answer returned to another bot that asked, and MCP cards all use the turn's last reply. It fails
   when its agent errors or stops for 10 minutes without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
@@ -7575,9 +7582,10 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Its end.** The host watches the agent: idle twice in a row, it reads the container's Paseo
   timeline in transcript order and posts `POST /api/bot-turns/{id}/finish` with the last text, the ids
   of the replies its tool calls show, in order (`replyIds`), and how many of them come before that text
-  (`repliesBefore`). The server keeps only the ids it recorded for the turn (a host's older client sends
+  (`repliesBefore`), and the last texts of the agent's own turns before it when it began the later ones by itself (`earlier`, for
+  a quiet last word, as in Reconciling). The server keeps only the ids it recorded for the turn (a host's older client sends
   none, so nothing is posted after a reply; a host that gets a 400, as from an older server, sends
-  `finish` once more without the two fields) and posts the final answer unless the turn kept quiet, the
+  `finish` once more without `earlier`, then without the other two) and posts the final answer unless the turn kept quiet, the
   answer is empty or `HEARTBEAT_OK` / `NO_REPLY`, or it is already among what the turn posted
   (ignoring spaces and line breaks) — including when the agent already ended itself with
   `intelligence bot done` (settling waits up to 2 minutes for `finish` before collecting the container,

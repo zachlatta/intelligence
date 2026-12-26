@@ -289,6 +289,19 @@ func lastInTopicTx(ctx context.Context, tx pgx.Tx, t Turn) (last string, err err
 	return last, err
 }
 
+// postedInTopicTx reports whether text is the same as, or part of, any message of turn t in its topic (ignoring spaces and
+// line breaks).
+func postedInTopicTx(ctx context.Context, tx pgx.Tx, t Turn, text string) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT body FROM comms_messages WHERE turn_id = $1::uuid AND topic_id = $2::uuid AND sender_type = 'bot'`, t.ID, t.TopicID)
+	if err != nil {
+		return false, err
+	}
+	bodies, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	return slices.ContainsFunc(bodies, func(b string) bool {
+		return strings.Contains(normalizeReplyText(b), normalizeReplyText(text))
+	}), err
+}
+
 // topicTurnFailedTx tells the topic that its turn t came to nothing. No phone is told, as nothing in
 // Channels tells one but a bot that cannot start for long (alertDelayed). It takes no lock of the
 // topic: a start that failed holds its bot.

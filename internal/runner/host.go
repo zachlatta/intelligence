@@ -2036,12 +2036,22 @@ type BotTurnFinish struct {
 	// come before Answer. A host whose client is older sends neither.
 	ReplyIDs      []int64 `json:"replyIds,omitempty"`
 	RepliesBefore int     `json:"repliesBefore,omitempty"`
-	Error         string  `json:"error,omitempty"`
+	// Earlier are the last texts of the agent's own turns before the one Answer is from, newest first, for as
+	// long as it began each turn after them by itself. A host whose client is older sends none.
+	Earlier []EarlierAnswer `json:"earlier,omitempty"`
+	Error   string          `json:"error,omitempty"`
+}
+
+// EarlierAnswer is the last text of one of the agent's own turns; the first RepliesBefore of the ReplyIDs come before it.
+type EarlierAnswer struct {
+	Answer        string `json:"answer"`
+	RepliesBefore int    `json:"repliesBefore,omitempty"`
 }
 
 // FinishBotTurn tells the server a container bot's turn's agent finished with finish (its last
 // message and where its replies stand, or Error), with the turn's run credential. A server older than
-// ReplyIDs and RepliesBefore refuses them with a 400, so finish is then sent once more without them.
+// Earlier, or than ReplyIDs and RepliesBefore, refuses them with a 400, so finish is then sent once more without
+// Earlier, and once more without all three.
 func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTurnFinish) error {
 	r := m.get(turnID)
 	if r == nil || r.st.BotID == "" {
@@ -2050,9 +2060,17 @@ func (m *Manager) FinishBotTurn(ctx context.Context, turnID string, finish BotTu
 	post := func() error {
 		return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", finish, nil)
 	}
+	refused := func(err error) bool {
+		var ae *APIError
+		return errors.As(err, &ae) && ae.Status == http.StatusBadRequest
+	}
 	err := post()
-	var ae *APIError
-	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || (len(finish.ReplyIDs) == 0 && finish.RepliesBefore == 0) {
+	if refused(err) && len(finish.Earlier) > 0 {
+		m.cfg.Logf("runner: bot turn %s: finishing it again without its earlier answers: %v", turnID, err)
+		finish.Earlier = nil
+		err = post()
+	}
+	if !refused(err) || len(finish.ReplyIDs) == 0 && finish.RepliesBefore == 0 {
 		return err
 	}
 	m.cfg.Logf("runner: bot turn %s: finishing it again without its reply ids: %v", turnID, err)

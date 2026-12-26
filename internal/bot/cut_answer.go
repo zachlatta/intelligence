@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // An answer that was read before all of it was here (README, Bots: Reconciling). A turn waits for its
@@ -148,6 +150,19 @@ func (e *Engine) mendCut(ctx context.Context) error {
 type saidEntry struct {
 	Text         string
 	At, Received *time.Time
+	AgentTurn    string // which of its own turns it wrote it in (transcript_entries.turn_id)
+}
+
+// answeredWith are texts without those of each turn that the agent began by itself and that had ended on a quiet word by
+// at, when the answer was posted: it was not read from them (countedAnswerTx).
+func answeredWith(texts []saidEntry, at time.Time) []saidEntry {
+	quiet := map[string]bool{}
+	for _, x := range texts {
+		if hostclient.SelfStarted(x.AgentTurn) {
+			quiet[x.AgentTurn] = isQuiet(x.Text) && x.Received != nil && !x.Received.After(at)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(texts), func(x saidEntry) bool { return quiet[x.AgentTurn] })
 }
 
 func (e *Engine) mendTurnTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (kick bool, ps []pending, err error) {
@@ -155,7 +170,7 @@ func (e *Engine) mendTurnTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	if err != nil || t.Status != TurnSucceeded {
 		return false, nil, err
 	}
-	rows, err := tx.Query(ctx, `SELECT e.text, e.at, e.received_at FROM bot_turns t JOIN transcript_entries e ON `+ownEntry+`
+	rows, err := tx.Query(ctx, `SELECT e.text, e.at, e.received_at, e.turn_id FROM bot_turns t JOIN transcript_entries e ON `+ownEntry+`
 		WHERE t.id = $1 AND e.kind = 'assistant_message' AND e.text <> '' ORDER BY e.seq_start`, t.ID)
 	if err != nil {
 		return false, nil, err
@@ -177,6 +192,9 @@ func (e *Engine) mendTurnTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	}
 	if err != nil {
 		return false, nil, err
+	}
+	if !isQuiet(post.Body) {
+		texts = answeredWith(texts, post.At)
 	}
 	from, ok := postedFrom(texts, post.Body, post.At)
 	if !ok {

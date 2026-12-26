@@ -130,6 +130,41 @@ func TestFinishBotTurnCallsOnceUnlessA400RefusesReplyPlaces(t *testing.T) {
 	}
 }
 
+// A server from before earlier refuses it, and still gets where the replies stand.
+func TestFinishBotTurnFallsBackForAServerWithoutEarlierAnswers(t *testing.T) {
+	t.Parallel()
+	finish := placedFinish
+	finish.Earlier = []EarlierAnswer{{Answer: "The oak list is sorted.", RepliesBefore: 1}}
+	const all = `{"answer":"The maple list is sorted.","replyIds":[41,42],"repliesBefore":1,"earlier":[{"answer":"The oak list is sorted.","repliesBefore":1}],"error":"the lantern went out"}`
+	for name, tc := range map[string]struct {
+		takes string // the first body the server does not refuse
+		want  []string
+	}{
+		"it takes earlier":      {all, []string{all}},
+		"it takes reply places": {placedBody, []string{all, placedBody}},
+		"it takes neither":      {unplacedBody, []string{all, placedBody, unplacedBody}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m, bodies, logs := finishServer(t, func(w http.ResponseWriter, body string) {
+				if body != tc.takes {
+					w.WriteHeader(http.StatusBadRequest)
+				}
+				_, _ = io.WriteString(w, `{}`)
+			})
+			if err := m.FinishBotTurn(t.Context(), botTurnRun, finish); err != nil {
+				t.Fatal(err)
+			}
+			if got := bodies(); !slices.Equal(got, tc.want) {
+				t.Errorf("finish calls %q, want %q", got, tc.want)
+			}
+			if got := logs(); len(got) != len(tc.want)-1 {
+				t.Errorf("logged %q", got)
+			}
+		})
+	}
+}
+
 // A call that got no answer is not known to be refused, so it is not sent again.
 func TestFinishBotTurnCallsOnceWhenTheConnectionBreaks(t *testing.T) {
 	t.Parallel()

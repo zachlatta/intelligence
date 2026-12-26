@@ -9,17 +9,29 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // Where a bot turn's replies stand in its agent's transcript (README, Bots: Reconciling): only what
 // the agent wrote after its last `intelligence bot reply` is a final answer still to post. The server
-// reads a Paseo turn's synced transcript with SummarizeBotTurn, and a container turn's host its
+// reads a Paseo turn's synced transcript with SummarizeSyncedTurn, and a container turn's host its
 // timeline; AnswerAfterReplies then decides for both, from the replies the server recorded.
 
-// SummarizeBotTurn reads a turn's transcript: the last text its agent wrote, and the ids of the
-// replies its tool calls show, in order.
+// SummarizeBotTurn reads a turn's transcript: the last text its agent wrote, those of its own turns before
+// (Earlier), and the ids of the replies its tool calls show, in order.
 func SummarizeBotTurn(entries []paseo.TimelineEntry, turnID string) BotContainerFinish {
+	return summarizeBotTurn(entries, turnID, false)
+}
+
+// SummarizeSyncedTurn is SummarizeBotTurn for a transcript as the server has it, where a message to the agent
+// does not end what it said before, and an error entry is no text of its.
+func SummarizeSyncedTurn(entries []paseo.TimelineEntry, turnID string) BotContainerFinish {
+	return summarizeBotTurn(entries, turnID, true)
+}
+
+func summarizeBotTurn(entries []paseo.TimelineEntry, turnID string, synced bool) BotContainerFinish {
 	var out BotContainerFinish
+	var own agentTurns
 	for _, e := range entries {
 		var it struct {
 			Type string `json:"type"`
@@ -30,20 +42,100 @@ func SummarizeBotTurn(entries []paseo.TimelineEntry, turnID string) BotContainer
 		}
 		switch it.Type {
 		case "user_message":
-			out.Answer = ""
+			if !synced {
+				out.Answer = ""
+			}
+			own = own.asked(e.TurnID, synced)
 		case "tool_call":
+			own = own.worked(e.TurnID)
 			for _, id := range shownReplyIDs(e.Item, turnID) {
 				if !slices.Contains(out.ReplyIDs[out.RepliesBefore:], id) {
 					out.ReplyIDs = append(out.ReplyIDs, id)
 				}
 			}
 		case "assistant_message", "error":
-			if text := strings.TrimSpace(it.Text); text != "" {
+			text := strings.TrimSpace(it.Text)
+			switch {
+			case synced && it.Type == "error":
+				own = agentTurns{} // what came before it is no answer
+			case text != "":
 				out.Answer, out.RepliesBefore = text, len(out.ReplyIDs)
+				own = own.said(e.TurnID, runner.EarlierAnswer{Answer: text, RepliesBefore: out.RepliesBefore})
 			}
 		}
 	}
+	out.Earlier = own.earlier()
 	return out
+}
+
+// SelfStarted reports whether id, of one of an agent's own turns (a timeline entry's turnId), says that the agent
+// began that turn by itself, as when a command that it had left running ended. Paseo says so only for Claude
+// (autonomous-turn-…, else foreground-turn-…); an agent's turns that do not say who began them, or have no id, are not.
+func SelfStarted(id string) bool { return strings.HasPrefix(id, "autonomous-turn-") }
+
+// agentTurns are the last of an agent's own turns with their last texts, in order: one, and those that the agent
+// began by itself after it and said something in.
+type agentTurns struct{ list []agentTurn }
+
+type agentTurn struct {
+	id   string
+	last runner.EarlierAnswer
+}
+
+// began is a sign of turn id that somebody else began, or that nothing is known of.
+func (l agentTurns) began(id string) agentTurns {
+	switch {
+	case id == "":
+		return agentTurns{}
+	case len(l.list) > 0 && l.list[0].id == id:
+		return agentTurns{l.list[:1]}
+	}
+	return agentTurns{[]agentTurn{{id: id}}}
+}
+
+// asked is a message to the agent in turn id, which is then not only the agent's own doing. keep: what
+// the agent said in that turn before still counts.
+func (l agentTurns) asked(id string, keep bool) agentTurns {
+	if id == "" {
+		return agentTurns{}
+	}
+	if n := len(l.list); keep && n > 0 && l.list[n-1].id == id {
+		return agentTurns{l.list[n-1:]}
+	}
+	return agentTurns{[]agentTurn{{id: id}}}
+}
+
+// worked is a tool call in turn id. One that was cut short may have none; one that goes on in the background
+// gets the turn it ends in.
+func (l agentTurns) worked(id string) agentTurns {
+	if id == "" || SelfStarted(id) {
+		return l
+	}
+	return l.began(id)
+}
+
+func (l agentTurns) said(id string, text runner.EarlierAnswer) agentTurns {
+	if n := len(l.list); n == 0 || id == "" || l.list[n-1].id != id {
+		if SelfStarted(id) {
+			l.list = append(l.list, agentTurn{id: id})
+		} else {
+			l = l.began(id)
+		}
+	}
+	if n := len(l.list); n > 0 {
+		l.list[n-1].last = text
+	}
+	return l
+}
+
+// earlier are the texts of all but the last turn, newest first.
+func (l agentTurns) earlier() (texts []runner.EarlierAnswer) {
+	for i := len(l.list) - 2; i >= 0; i-- {
+		if last := l.list[i].last; last.Answer != "" {
+			texts = append(texts, last)
+		}
+	}
+	return texts
 }
 
 // AnswerAfterReplies is the final answer of a turn that posted the replies recorded: f's, if it was
