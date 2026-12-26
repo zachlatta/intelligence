@@ -201,9 +201,8 @@ func (s *Store) HostMoreTurns(ctx context.Context, account int64, host, turnID, 
 			return Topic{}, conflict("the topic %q has %d of its %d bot turns left", t.title, t.limit-t.used, t.limit)
 		}
 		t.limit = t.used + topicHeadroom
-		// that it was out of turns asks the owner nothing now
-		var note int64
-		if err := tx.QueryRow(ctx, `SELECT coalesce(turns_out_message_id, 0) FROM comms_topics WHERE id = $1`, t.id).Scan(&note); err != nil {
+		note, err := turnsOutNoteTx(ctx, tx, t) // it asks the owner nothing now
+		if err != nil {
 			return Topic{}, err
 		}
 		if err := topicNoteTx(ctx, tx, account, t.id, turnID, fmt.Sprintf("@%s gave this topic %d more bot turns.", b.Slug, topicHeadroom), now); err != nil {
@@ -223,6 +222,23 @@ func hasTopicsMainBot(ctx context.Context, tx pgx.Tx, account int64) (bool, erro
 	var is bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots b WHERE b.account_id = $1 AND `+topicsMainBot+`)`, account).Scan(&is)
 	return is, err
+}
+
+// Who a topic out of turns is with, until it has turns again or is resolved: the main bot, told or to be told,
+// while turns_out_message_id is set; the owner while the note that says so is among the questions. Each refused wake
+// looks again (postTopicTx), so neither a main bot that is gone nor a note that was settled leaves it with nobody.
+
+// turnsOutNoteTx is the note among t's questions that asks the owner about its turns, 0 when none does.
+func turnsOutNoteTx(ctx context.Context, tx pgx.Tx, t lockedTopic) (int64, error) {
+	var id int64
+	err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM comms_messages WHERE id = ANY($1::bigint[]) AND sender_type = 'system'`, t.asking).Scan(&id)
+	return id, err
+}
+
+// turnsOutForOwnerTx records that the owner is asked, not a main bot: one that can see to it later is told then.
+func turnsOutForOwnerTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE comms_topics SET turns_out_message_id = NULL, turns_out_told_at = $2 WHERE id = $1`, topic, now)
+	return err
 }
 
 // tellTurnsOut tells each account's main bot, once, of a topic whose bots' turns are used up. It is not done in the
@@ -248,10 +264,10 @@ func (e *Engine) tellTurnsOut(ctx context.Context) error {
 // which would be to wait, with the topic held, for one that posts there. NO KEY, as lockTopic: what only refers
 // to the topic, as a turn that starts, waits for none of it.
 func tellTurnsOutTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time) error {
-	var account, note int64
+	var account int64
 	var why string
-	err := tx.QueryRow(ctx, `SELECT t.account_id, t.turns_out_message_id, coalesce(m.body, '') FROM comms_topics t LEFT JOIN comms_messages m ON m.id = t.turns_out_message_id
-		WHERE t.id = $1 AND t.turns_out_message_id IS NOT NULL AND t.turns_out_told_at IS NULL FOR NO KEY UPDATE OF t`, topic).Scan(&account, &note, &why)
+	err := tx.QueryRow(ctx, `SELECT t.account_id, coalesce(m.body, '') FROM comms_topics t LEFT JOIN comms_messages m ON m.id = t.turns_out_message_id
+		WHERE t.id = $1 AND t.turns_out_message_id IS NOT NULL AND t.turns_out_told_at IS NULL FOR NO KEY UPDATE OF t`, topic).Scan(&account, &why)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // told by now, or it has turns again
 	}
@@ -269,12 +285,16 @@ func tellTurnsOutTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time)
 		if _, not, ok := strings.Cut(why, "Not woken: "); ok {
 			why = " Not woken: " + not
 		}
-		if note, err = insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem,
-			body: fmt.Sprintf("Topic paused at %d/%d bot turns: no main bot can be told now, so it waits for the owner, or for someone to resolve it.", t.used, t.limit) + why}, now); err != nil {
+		note, err := insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem,
+			body: fmt.Sprintf("Topic paused at %d/%d bot turns: no main bot can be told now, so it waits for the owner, or for someone to resolve it.", t.used, t.limit) + why}, now)
+		if err != nil {
 			return err
 		}
 		t.status, t.asking = TopicWaitingOwner, append(t.asking, note)
 		if err := saveTopic(ctx, tx, t, now); err != nil {
+			return err
+		}
+		if err := turnsOutForOwnerTx(ctx, tx, t.id, now); err != nil {
 			return err
 		}
 	case err != nil:
@@ -291,9 +311,9 @@ func tellTurnsOutTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time)
 		if err := publish(ctx, tx, account, b.ID); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(ctx, `UPDATE comms_topics SET turns_out_told_at = $2, turns_out_message_id = $3 WHERE id = $1`, t.id, now, note); err != nil {
-		return err
+		if _, err := tx.Exec(ctx, `UPDATE comms_topics SET turns_out_told_at = $2 WHERE id = $1`, t.id, now); err != nil {
+			return err
+		}
 	}
 	return publishComms(ctx, tx, account)
 }

@@ -607,7 +607,7 @@ type lockedTopic struct {
 	id, status, title, channel, ownerBot string
 	used, limit                          int
 	asking                               []int64 // the questions that wait on the owner, oldest first
-	turnsOut                             bool    // that its turns are used up was noted already, for the main bot or the owner
+	turnsOut                             bool    // that its turns are used up was told to the main bot, or is to be; not that the owner was asked instead
 }
 
 func lockTopic(ctx context.Context, tx pgx.Tx, account int64, id string) (lockedTopic, error) {
@@ -800,10 +800,18 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 	}
-	toMain := false // that its turns are used up is for the account's main bot, not the owner
+	// that its turns are used up is for the account's main bot; for the owner where none can see to it now, or
+	// while they are asked that already
+	toMain, asksOwner := false, false
 	if full {
-		if toMain, err = hasTopicsMainBot(ctx, tx, account); err != nil {
+		open, err := turnsOutNoteTx(ctx, tx, t)
+		if err != nil {
 			return out, err
+		}
+		if asksOwner = open != 0; !asksOwner {
+			if toMain, err = hasTopicsMainBot(ctx, tx, account); err != nil {
+				return out, err
+			}
 		}
 	}
 	var note int64
@@ -812,16 +820,20 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 	}
-	if full && !t.turnsOut && !toMain { // nobody else to see to it: the owner is asked, as the note says
+	askOwner, tellMain := full && !toMain && !asksOwner, full && toMain && !t.turnsOut
+	if askOwner { // as the note says, also when a main bot that is gone now was told before
 		t.status, t.asking = TopicWaitingOwner, append(t.asking, note)
 	}
 	if err := saveTopic(ctx, tx, t, now); err != nil {
 		return out, err
 	}
-	if full && !t.turnsOut {
-		if _, err := tx.Exec(ctx, `UPDATE comms_topics SET turns_out_message_id = $2, turns_out_told_at = CASE WHEN NOT $3 THEN $4::timestamptz END WHERE id = $1`, t.id, note, toMain, now); err != nil {
-			return out, err
-		}
+	if askOwner {
+		err = turnsOutForOwnerTx(ctx, tx, t.id, now)
+	} else if tellMain { // by the scheduler (tellTurnsOut)
+		_, err = tx.Exec(ctx, `UPDATE comms_topics SET turns_out_message_id = $2, turns_out_told_at = NULL WHERE id = $1`, t.id, note)
+	}
+	if err != nil {
+		return out, err
 	}
 	if from.isBot() && from.turn.Kind == KindComms && from.turn.TopicID != nil && *from.turn.TopicID == t.id {
 		// not replied, which says that its final answer is in too (finalAnswerInTopicTx)

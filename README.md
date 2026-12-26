@@ -7691,6 +7691,8 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   question: the account's main bot is told, once (`turns_out_message_id`, `turns_out_told_at`; the scheduler,
   so one of two servers), and gives the topic 12 more turns (`comms turns`) or resolves it. The owner hears
   of it, in Needs you, only where no main bot can be told: there is none, it is paused, or its Channels are off.
+  Each refused wake looks again who that is, so a main bot paused after it was told, or an owner's answer that
+  gave no turns, leaves the topic with nobody only until then; neither is asked twice while the first still stands.
   The owner's next message makes room for 12 more too. A bot is woken by bots at most 20 times in any hour. The
   owner's own messages count toward neither. The topic's row and each bot's lock are held while they
   are counted, so posts at the same moment cannot pass a limit together, and a CHECK in the database
