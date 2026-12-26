@@ -18,6 +18,9 @@ import (
 const (
 	// ModelQuotaWaitingOn is the activity_waiting_on value for runs blocked on model quota.
 	ModelQuotaWaitingOn = "model quota"
+	// modelWaitActivity, with the model's token, is the activity of a run that waits for a model and
+	// has reported none.
+	modelWaitActivity = "Waiting for an eligible model in "
 
 	// ModelQuotaAlertAfter is how long a host must have a run waiting on model quota before
 	// Intelligence sends one host-level outage notice.
@@ -71,7 +74,7 @@ func (e *Engine) openModelWaitFor(ctx context.Context, tx pgx.Tx, r run, step in
 	}
 	// Set from the stored status, not r: callers such as fillModels at run start hold a run
 	// whose status is not yet running, which refreshActivity would treat as not live.
-	fallback := "Waiting for an eligible model in " + token
+	fallback := modelWaitActivity + token
 	_, err := tx.Exec(ctx, `UPDATE workflow_runs
 		SET activity_waiting_on = CASE WHEN status = 'waiting' THEN activity_waiting_on ELSE $2 END,
 		    current_activity = CASE WHEN current_activity = '' THEN $3 ELSE current_activity END,

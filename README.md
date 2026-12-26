@@ -5203,7 +5203,11 @@ test command, tool, role or plan label. "Builder running db tests for M1 fix" be
 for lost bot messages". Every run's instructions and the refusal below say so (`plainStatusRule`).
 A line that holds a commit code or a run id is refused with what to write instead (`plainStatus`):
 people read it, and a run's id goes in `--waiting-on`. After the word "run", its first eight digits
-are a run id too. Words, dates, issue numbers and file names pass. A refusal changes nothing of the run.
+are a run id too. A name that only the plan's readers know is refused as well, when it is one for
+certain (`statusLabels`): `M1`, `T2`, `Part D`, `Phase 2B`, `Batch C`, `20x` before test words, and a source file's
+name (`workflows.go`). Words, dates, amounts, issue numbers, documents (`notes.md`), versions and product names (V2, an
+M1 Mac, Node.js) pass, and so does a label that may be something else (`F1`, `Part 2`, `sw.js`). A refusal
+changes nothing of the run.
 The host-authenticated moves route accepts `{"move":"status","now":"...","eta":"..."}`;
 it saves `workflow_runs.current_activity`, `activity_updated_at` and `activity_eta`, plus a
 `status` event, in one transaction without advancing the run. Normal account SQL isolation applies.

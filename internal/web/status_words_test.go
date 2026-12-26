@@ -28,6 +28,8 @@ func TestARefusedStatusLeavesTheRunAsItWas(t *testing.T) {
 		for _, m := range []map[string]any{
 			{"move": "status", "now": "Testing commit 0a1b2c3d"},
 			{"move": "status", "now": "Waiting for run 00000000-0000-4000-8000-000000000001"},
+			{"move": "status", "now": "Builder running db tests for M1 fix"},
+			{"move": "status", "now": "Waiting for Batch C to land", "paused": true, "waitingOn": "room on the host"},
 			{"move": "status", "now": "Stopped to make room", "paused": true},
 		} {
 			code, msg := moveAny(t, g.h, g.key, g.run, m)

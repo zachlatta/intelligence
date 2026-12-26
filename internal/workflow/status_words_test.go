@@ -72,6 +72,61 @@ func TestAnOrdinaryStatusLineIsNotRefused(t *testing.T) {
 	}
 }
 
+func TestAStatusLineWithALabelOfThePlanIsRefused(t *testing.T) {
+	t.Parallel()
+	for line, label := range map[string]string{
+		"Builder running db tests for M1 fix":             "M1",
+		"Fixing M2/M3 from the review":                    "M2",
+		"Checking the fixes (M1-M4).":                     "M1",
+		"Verifying M1a":                                   "M1a",
+		"Fixing T1 and T2":                                "T1",
+		"Rebasing Part D":                                 "Part D",
+		"Building Parts C and D":                          "Parts C",
+		"Phase 2B: repeating the checks":                  "Phase 2B",
+		"Finishing Phase B's screens":                     "Phase B",
+		"Waiting for Batch C to land":                     "Batch C",
+		"Running 20x race tests":                          "20x",
+		"Finishing 20x NY/UTC -race repeats":              "20x",
+		"Passed 30x changed-test repeats":                 "30x",
+		"Fixing status_words.go":                          "status_words.go",
+		"Fixing the list in internal/web/workflows.html.": "internal/web/workflows.html",
+		"Adding 20260101T0000_add_a_column.sql":           "20260101T0000_add_a_column.sql",
+		"Search failed at page_check.py:321 (slow)":       "page_check.py",
+		"Fixing static/list.js":                           "static/list.js",
+		"Running scripts/release.sh":                      "scripts/release.sh",
+		"Fixing list.tsx/list.css":                        "list.tsx/list.css",
+		"Fixing `styles.css`, then the page":              "styles.css",
+	} {
+		_, _, err := activityValues(Move{Now: line})
+		if err == nil {
+			t.Errorf("%q is taken", line)
+			continue
+		}
+		for _, want := range []string{"(" + label + ")", plainStatusRule, "Nothing changed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%q: %v lacks %q", line, err, want)
+			}
+		}
+	}
+}
+
+func TestAnOrdinaryNameIsNoLabelOfThePlan(t *testing.T) {
+	t.Parallel()
+	for _, line := range []string{
+		"Moving runs to V2", "Testing on an M1 Mac", "Testing on a MacBook Pro M3", "Waiting for the Apple M2 chip to ship", "Upgrading to Postgres 18",
+		"Refunding $500", "Closing issue #123 and #M1", "Due Dec 26", "Ordering M3 screws", "Meeting the guests at Terminal T2", "Reviewing T3 Code",
+		"Writing part 2 of the guide", "Starting phase 2 of the trial", "Reading the Phase 2B trial results", "Shipping batch 7 of the stickers",
+		"Filling in Part B of the tax form", "Comparing Medicare Part D plans", "Printing Batch C of the badges", "A part a day", "Moving in phases",
+		"Making search 20x faster", "Making the page 3x smaller than before", "Upgrading to the Max 20x plan", "Testing the camera at 5x zoom", "Posting 3x a week, then a test",
+		"Moving the site to Node.js", "Trying p5.js and discord.py", "Installing bun.sh", "Reading https://example.com/app/main.go", "Fixing example.com/index.html",
+		"Reading notes.md and results.json", "Serving S3 files over HTTP/2", "Planning Q1 and H2", "Version 1.20x",
+	} {
+		if _, _, err := activityValues(Move{Now: line}); err != nil {
+			t.Errorf("%q refused: %v", line, err)
+		}
+	}
+}
+
 // Every status line that Intelligence itself suggests is one that it takes: in what its commands and
 // refusals say, with an id put in wherever a value goes, and in its refusal of a line with a code.
 func TestEveryStatusLineWeSuggestIsTaken(t *testing.T) {
@@ -79,7 +134,7 @@ func TestEveryStatusLineWeSuggestIsTaken(t *testing.T) {
 	nowFlag := regexp.MustCompile(`--now ['"]([^'"\n]*)['"]`)
 	verb := regexp.MustCompile(`%(?:\[\d+\])?[sqvd]|\{\{\w+\}\}|\$\{[^}]*\}`)
 	seen := map[string]string{}
-	for _, root := range []string{"../../internal", "../../cmd", "../../scripts"} {
+	for _, root := range []string{"../../internal", "../../cmd", "../../scripts", "../../README.md"} {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -126,6 +181,10 @@ func TestEveryStatusLineWeSuggestIsTaken(t *testing.T) {
 		t.Fatal("the rule has no example")
 	}
 	seen[examples[2]] = "the rule"
+	seen[modelWaitActivity+"a_tier_models_model"] = "a wait for a model" // which the server saves itself
+	if plainStatus(examples[1]) == nil {
+		t.Errorf("the rule's line not to write is taken: %q", examples[1])
+	}
 	for line, where := range seen {
 		if _, _, err := activityValues(Move{Now: line}); err != nil {
 			t.Errorf("%s suggests %q, which is refused: %v", where, line, err)
