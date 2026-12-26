@@ -8893,6 +8893,13 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   `container` bot has only its own and, let into Channels, those asked in topics; another bot's chat answers 403. Urgent and emergency
   decisions are never sent back or refused, a bot with `legacy_prompt` is never sent one back, nor is a decision about
   a request, and a goal, whose question is its checkpoint's, joins none.
+- *A question is settled by the owner's words* (`internal/bot/question_settle.go`). When the owner answers an open question somewhere
+  else, any bot of the account that may see it closes it with their message: `bot notify --settle <id> --ref owner_message:<id>`
+  (`m<id>` for one in a topic), or `comms settle` for a topic's. The server looks the message up: the owner of this account wrote
+  it (never a bot, an agent or Intelligence), later than the question, else 409 and nothing changes. Every copy then closes: the post
+  (`settled_message_id` or `answer_topic_message_id`, and `settled_turn_id`, which settled it), the topic's question, its notice and its row in
+  Needs you. What asked and what joined get the owner's words, and a goal that waited goes on with them. A decision about a request
+  is settled by the request's own buttons only (409). A `container` bot settles what it may join, with a message of its own chat or a topic (403).
 - *What counts as the owner's word.* Nothing a bot writes does. A message can carry references
   (`owner_message:<id>`, `run:<id>`, `proposal:<id>`, `page:<slug>/pages/<file>.md`), and the server
   checks each one as it is read (the view `comms_message_refs`): an `owner_message` is verified only

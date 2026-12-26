@@ -172,6 +172,9 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot notify --turn <id> --join <post id>
       Wait for the answer to a question the owner has already, instead of asking it again: it comes to this thread or topic
       by itself. One answered within a day gives its answer now. (In a container: your own questions, and those of topics.)
+  intelligence bot notify --turn <id> --settle <post id> --ref owner_message:<id>
+      Close an open question, yours or another bot's, that the owner answered elsewhere: --ref is their own message, later
+      than the question (m<id> for one in a topic). It is checked; what you were told is no answer. Each bot that waits gets it.
   intelligence bot notify --turn <id> --withdraw <post id> [--why <reason>]     (the owner is needed for it no more)
   intelligence bot notify --turn <id> --pass-on <post id>      (in the main chat: the owner's messages of this turn
       answer that decision; what asked gets them word for word)
@@ -324,7 +327,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	allowEmergency := fs.Bool("allow-emergency", false, "")
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
 	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
-	join, isNew := str("join"), fs.Bool("new", false, "")
+	join, settle, settledBy, isNew := str("join"), str("settle"), str("ref"), fs.Bool("new", false, "")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
 	keepHost := fs.Bool("keep-host", false, "")
@@ -1032,7 +1035,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "notify":
 		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, why: *why, passOn: *passOn,
-			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, isNew: *isNew}, readText)
+			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, settle: *settle, ref: *settledBy, isNew: *isNew}, readText)
 		if err != nil {
 			return usage(err)
 		}
@@ -1235,9 +1238,9 @@ func (c agentTokenClient) botSQL(query string) int {
 }
 
 type botNotifyArgs struct {
-	title, body, urgency, withdraw, why, passOn, reason, request, about, join string
-	asked                                                                     int64
-	isNew                                                                     bool
+	title, body, urgency, withdraw, why, passOn, reason, request, about, join, settle, ref string
+	asked                                                                                  int64
+	isNew                                                                                  bool
 }
 
 // botNotifyRequest is what bot notify sends: taking a post back or passing one on stands alone.
@@ -1259,6 +1262,13 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 	}
 	if a.passOn != "" {
 		return map[string]any{"passOn": a.passOn}, nil
+	}
+	if a.settle != "" {
+		ref, err := commsRef(a.ref)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"settle": a.settle, "ref": ref}, nil
 	}
 	if a.join != "" {
 		return map[string]any{"join": a.join}, nil

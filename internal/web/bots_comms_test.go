@@ -419,6 +419,16 @@ func TestABotJoinsAQuestionOverItsRoute(t *testing.T) {
 		t.Errorf("joined: %s", got)
 	}
 	do("/notify", `{"join":"11111111-1111-4111-8111-111111111111"}`, http.StatusNotFound)
+	// and closed with the owner's own message, which the server looks up
+	do("/notify", `{"settle":"`+post+`","ref":{"kind":"owner_message","id":"999999"}}`, http.StatusConflict)
+	var said int64
+	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		SELECT b.account_id, b.id, (SELECT min(h.id::text)::uuid FROM bot_threads h WHERE h.bot_id = b.id), 'user', 'owner', 'account:ann', 'Maple Park.', now() + interval '1 minute' FROM bots b WHERE b.slug = 'beta-bot' RETURNING id`).Scan(&said); err != nil {
+		t.Fatal(err)
+	}
+	if got := do("/notify", fmt.Sprintf(`{"settle":%q,"ref":{"kind":"owner_message","id":"%d"}}`, post, said), http.StatusOK); !strings.Contains(got, `"postStatus":"answered"`) {
+		t.Errorf("settled: %s", got)
+	}
 }
 
 // A question that a chat's turn asks in a topic is a post in the bot's main chat that names the topic's page.

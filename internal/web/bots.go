@@ -812,6 +812,16 @@ func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc
 			botJSON(w, http.StatusOK, n)
 			return
 		}
+		if req.Settle != "" {
+			n, err := a.bots.SettlePost(r.Context(), acct.ID, host, r.PathValue("id"), req.Settle, req.Ref)
+			if err != nil {
+				botAnswer(w, err)
+				return
+			}
+			a.botEngine.Kick() // what asked and what joined it hear, now
+			botJSON(w, http.StatusOK, n)
+			return
+		}
 		if req.Join != "" {
 			n, err := a.bots.JoinQuestion(r.Context(), acct.ID, host, r.PathValue("id"), req.Join)
 			if err != nil {

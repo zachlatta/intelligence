@@ -130,6 +130,7 @@ func questionsNote(list []askedQuestion, more int) string {
 		fmt.Fprintf(&b, "(and %d older)\n", more)
 	}
 	b.WriteString("If one of them asks what you want to know, join it: `intelligence bot notify --join <id>` gives you its answer, now or when it comes. " +
+		"If the owner answered an open one somewhere else, close it with their message: `intelligence bot notify --settle <id> --ref owner_message:<id>`. " +
 		"If yours is another question, send it again with `--new`.")
 	return b.String()
 }
@@ -294,6 +295,7 @@ func tellQuestionJoinTx(ctx context.Context, tx pgx.Tx, account int64, id string
 	if err != nil {
 		return false, err
 	}
+	end.own = end.slug == b.Slug
 	if topicID != "" && b.CommsWakesEnabled && b.Status == StatusActive {
 		note := commsRow{sender: SenderSystem, body: end.words(b.Slug, false)}
 		for _, w := range end.said {
@@ -335,6 +337,7 @@ type ownerWord struct{ ref, body string }
 type questionEnd struct {
 	post    ownerPost
 	slug    string // who asked
+	own     bool   // it is what asked that is told
 	by      string // the owner, as an actor
 	why     string // of one that was taken back
 	decided string // what the owner resolved its topic with
@@ -364,12 +367,18 @@ func questionEndTx(ctx context.Context, tx pgx.Tx, id string) (questionEnd, erro
 	return e, err
 }
 
-// words tells of it a bot that joined: in the topic, by its slug joined, whose message has the owner's words as
+// words tells of it a bot that joined, or that asked: in the topic, by its slug joined, whose message has the owner's words as
 // references that anyone can check, or in a thread, where they are quoted.
 func (e questionEnd) words(joined string, quote bool) string {
 	what := fmt.Sprintf("The question to the owner that you joined, %q of @%s,", oneLiner(e.post.Title, 200), e.slug)
 	if joined != "" {
 		what = fmt.Sprintf("The question to the owner that @_%s joined, %q of @_%s,", joined, oneLiner(e.post.Title, 200), e.slug)
+	}
+	switch {
+	case e.own && joined != "":
+		what = fmt.Sprintf("The question of @_%s to the owner, %q,", e.slug, oneLiner(e.post.Title, 200))
+	case e.own:
+		what = fmt.Sprintf("Your question to the owner, %q,", oneLiner(e.post.Title, 200))
 	}
 	switch {
 	case e.post.Outcome != "":

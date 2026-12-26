@@ -467,6 +467,8 @@ type Notice struct {
 	PassOn         string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
 	New            bool    `json:"new"`      // a decision that is none of what the owner is asked already (question_joins.go)
 	Join           string  `json:"join"`     // a question of the account's whose answer the turn waits for as well (JoinQuestion), and nothing else
+	Settle         string  `json:"settle"`   // a question of the account's that the owner's own message Ref answered (SettlePost), and nothing else
+	Ref            Ref     `json:"ref"`
 }
 
 // Notified is what became of a notice: delivered (a notification_events row, and a Web Push)

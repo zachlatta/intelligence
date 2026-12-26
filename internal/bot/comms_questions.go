@@ -151,12 +151,9 @@ func (s *Store) HostWithdrawQuestion(ctx context.Context, account int64, host, t
 // HostSettleQuestion ends a question that the owner's own message ref, in a chat or another topic and later than
 // the question, answered. The bot's word for it counts for nothing: the message is looked up, and the topic shows it.
 func (s *Store) HostSettleQuestion(ctx context.Context, account int64, host, turnID, topic string, ref Ref, id int64) (Topic, error) {
-	refs, err := checkRefs([]Ref{ref})
+	refs, err := settlingRef(ref)
 	if err != nil {
 		return Topic{}, err
-	}
-	if refs[0].Kind != "owner_message" {
-		return Topic{}, bad("a question is settled by the owner's own message: --ref owner_message:<id>, not a %s", refs[0].Kind)
 	}
 	return s.inTopic(ctx, account, host, turnID, topic, func(tx pgx.Tx, b Bot, t lockedTopic, now time.Time) (Topic, error) {
 		if err := mayCite(ctx, tx, b, refs); err != nil {
@@ -170,24 +167,10 @@ func (s *Store) HostSettleQuestion(ctx context.Context, account int64, host, tur
 		if err != nil {
 			return Topic{}, err
 		}
-		said, err := ownerSaidAtTx(ctx, tx, account, refs[0].ID)
-		if err != nil {
+		if err := saidSinceTx(ctx, tx, account, refs[0].ID, q.At); err != nil {
 			return Topic{}, err
 		}
-		if !said.After(q.At) {
-			return Topic{}, conflict("owner_message:%s is from before the question: it cannot have answered it", refs[0].ID)
-		}
-		msg := commsRow{sender: SenderBot, bot: b.ID, turn: turnID, refs: refs, body: "The owner settled this elsewhere, in the message below."}
-		if q.Bot != "" && q.Bot != b.ID {
-			msg.body, msg.silent = "The owner settled the question of @_"+q.Slug+" elsewhere, in the message below.", []string{q.Bot}
-		}
-		if _, err := insertTopicMessageTx(ctx, tx, account, t.id, msg, now); err != nil {
-			return Topic{}, err
-		}
-		if err := endRecordsTx(ctx, tx, []int64{q.ID}, settledWith(refs[0].ID, turnID), now); err != nil {
-			return Topic{}, err
-		}
-		return endQuestionTx(ctx, tx, account, t, q.ID, now)
+		return settleInTopicTx(ctx, tx, b, t, turnID, q, refs, now)
 	})
 }
 
