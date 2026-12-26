@@ -666,12 +666,14 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 		}
 		p := Placement{RunID: run.id, AccountID: account, Title: run.title, Pool: pool, Host: best.name, CPUs: run.req.CPUs,
 			Mem: run.req.Mem, Disk: run.req.Disk, GPUs: gpus, LostHost: lost}
-		if !s.RepositoryLimit && run.repo != "" {
-			if err := repolimit.Record(ctx, tx, run.id, "", run.repo, now); err != nil {
-				s.logf("scheduler: recording the repository limit for run %s: %v", run.id, err)
+		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+			if !s.RepositoryLimit && run.repo != "" { // in the savepoint: a run whose launch fails did not start
+				if err := repolimit.Record(ctx, sp, run.id, "", run.repo, now); err != nil {
+					s.logf("scheduler: recording the repository limit for run %s: %v", run.id, err)
+				}
 			}
-		}
-		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return s.place(ctx, sp, now, p, cands, w) })
+			return s.place(ctx, sp, now, p, cands, w)
+		})
 		var lerr *launchError
 		switch {
 		case errors.As(err, &lerr):

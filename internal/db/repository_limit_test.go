@@ -2,7 +2,10 @@ package db_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestRepositoryNamesAreOneForEveryWayToWriteARemote(t *testing.T) {
@@ -97,4 +100,28 @@ func TestARepositorysOpenRunsAgainstWhatItLands(t *testing.T) {
 	want("another repository's landings count for it alone", "/w/other", "6 0 0 none f")
 	land(f.run("landed last week", "succeeded", `repo = '/w/other', finished_at = now()`), "landed", "7 days")
 	want("a slow repository still takes four", "/w/other", "6 0 0 4 t")
+}
+
+// The queue counts a repository's open runs under a host's lock, and every start of an agent's run asks:
+// it must not read every run's events.
+func TestOpenRunsAreCountedByIndex(t *testing.T) {
+	t.Parallel()
+	f := newFlight(t)
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, repo, orchestrator_id, created_at, updated_at, finished_at)
+		SELECT 1, $1, 1, 'host-1', 'Run', 'in', CASE WHEN i <= 200 THEN 'running' ELSE 'succeeded' END, '/w/app', 'a', now(), now(), CASE WHEN i > 200 THEN now() END
+		FROM generate_series(1, 1000) i`, f.wf)
+	f.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, text)
+		SELECT r.id, 1, now() - interval '1 hour', CASE WHEN k = 1 AND r.finished_at IS NOT NULL THEN 'landed' ELSE 'status' END, 'x' FROM workflow_runs r, generate_series(1, 50) k`)
+	f.exec(`ANALYZE workflow_runs, workflow_run_events`)
+	rows, err := f.d.Owner.Query(ctx, `EXPLAIN SELECT * FROM repository_open_runs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := strings.Join(lines, "\n"); strings.Contains(plan, "Seq Scan on workflow_run_events") {
+		t.Errorf("reads every event:\n%s", plan)
+	}
 }

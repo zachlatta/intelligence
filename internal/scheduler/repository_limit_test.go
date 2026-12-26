@@ -1,6 +1,8 @@
 package scheduler
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -118,5 +120,53 @@ func TestAContainerRunWhoseFinderChoosesHasBegun(t *testing.T) {
 		if n := f.num(`SELECT open_runs FROM repository_open_runs WHERE repository = 'example-org/app'`); n != 5 {
 			t.Errorf("limit on %v: %d open runs, want it counted: 5", on, n)
 		}
+	}
+}
+
+// With the switch off, a run whose launch fails stays in its pool: it did not start, so it is not recorded.
+func TestAContainerRunWhoseLaunchFailsIsNotRecorded(t *testing.T) {
+	t.Parallel()
+	f, _ := fullRepository(t, false)
+	id := f.launch(limitedRepo)
+	f.s.Launch = func(context.Context, pgx.Tx, Placement) error { return errors.New("launch refused") }
+	if err := f.s.Pass(ctx); err == nil || f.placedOn(id) != "" || f.holds(id) != 0 {
+		t.Errorf("launch refused: %v, on %q with %d records, want it back in its pool with none", err, f.placedOn(id), f.holds(id))
+	}
+	f.s.Launch = nil
+	f.pass()
+	if f.placedOn(id) != "box-1" || f.holds(id) != 1 {
+		t.Errorf("launched: on %q with %d records, want it placed with one", f.placedOn(id), f.holds(id))
+	}
+}
+
+// Settle never waits for a run that a pass has locked: a pass locks many at once, so each could wait
+// for the other. The next Settle records the run.
+func TestSettleNeverWaitsForALockedRun(t *testing.T) {
+	t.Parallel()
+	f, _ := fullRepository(t, true)
+	locked, other := f.launch(limitedRepo), f.launch(limitedRepo)
+	settle := func() {
+		t.Helper()
+		short, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := repolimit.Settle(short, f.d.Owner, true, f.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM workflow_runs WHERE id = $1 FOR UPDATE`, locked); err != nil {
+			return err
+		}
+		settle()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if f.holds(locked) != 0 || f.holds(other) != 1 {
+		t.Errorf("one locked: %d records of it and %d of the other, want 0 and 1", f.holds(locked), f.holds(other))
+	}
+	settle()
+	if f.holds(locked) != 1 || f.holds(other) != 1 {
+		t.Errorf("then: %d and %d records, want one each", f.holds(locked), f.holds(other))
 	}
 }

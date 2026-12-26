@@ -120,8 +120,8 @@ COMMENT ON COLUMN repository_limit_holds.held_at IS 'When it was first held; not
 COMMENT ON COLUMN repository_limit_holds.released_at IS 'When the limit let it go, or would have; NULL while it holds';
 COMMENT ON COLUMN repository_limit_holds.release_reason IS 'room (a run landed or ended), exempt (it may no longer be held: started by hand, or a live run waits on it), started (it started or ended), switched (the switch was turned)';
 
--- Counted under a host's queue lock, so by index.
-CREATE INDEX workflow_run_events_landings ON workflow_run_events (at, run_id) WHERE kind IN ('landed', 'landed_by');
+-- Counted under a host's queue lock, so by index: both what landed lately and whether an open run has landed.
+CREATE INDEX workflow_run_events_landings ON workflow_run_events (at, run_id) WHERE kind IN ('landed', 'landed_by', 'nothing_to_land');
 
 -- Each repository's open runs against what it lands, at a time. Only runs of workflows with a land step
 -- count, on both sides.

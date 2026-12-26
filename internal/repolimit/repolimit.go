@@ -115,9 +115,11 @@ func Record(ctx context.Context, tx pgx.Tx, run, host, repo string, now time.Tim
 	})
 }
 
+// insert never waits for run's row: Settle inserts many, and a pass of the pool scheduler locks many runs
+// at once, so each could wait for the other. One it finds locked is for the next Settle.
 func insert(ctx context.Context, tx pgx.Tx, run string, h Hold, enforced bool, now time.Time) error {
 	_, err := tx.Exec(ctx, `INSERT INTO repository_limit_holds (account_id, run_id, repository, enforced, reason, open_runs, run_limit, held_at)
-		SELECT account_id, id, $2, $3, $4, $5, $6, $7 FROM workflow_runs WHERE id = $1
+		SELECT account_id, id, $2, $3, $4, $5, $6, $7 FROM workflow_runs WHERE id = $1 FOR KEY SHARE SKIP LOCKED
 		ON CONFLICT (run_id) WHERE released_at IS NULL DO NOTHING`, run, h.Repository, enforced, h.Reason(), h.Open, h.Limit, now)
 	return err
 }
