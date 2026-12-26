@@ -20,7 +20,7 @@ func TestBotUnsavedFilesMigrationNotesFilesNearTheLimit(t *testing.T) {
 		}
 	}
 	must(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261226T0413_bot_unsaved_files.sql")); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261227T1033_bot_unsaved_files.sql")); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	must(`INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING`)
