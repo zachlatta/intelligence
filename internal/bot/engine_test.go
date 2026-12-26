@@ -63,10 +63,11 @@ type cmd struct {
 	Args json.RawMessage
 }
 
-// commands are the host commands of kind, oldest first.
+// commands are the host commands of kind, oldest first. Their arguments are read as text: scanned as
+// JSON they are parsed once more, and a gate's or a turn's can hold megabytes of files.
 func (f *engineFixture) commands(kind string) []cmd {
 	f.t.Helper()
-	rows, err := f.d.Owner.Query(f.ctx, `SELECT id::text, host, kind, args FROM commands WHERE kind = $1 ORDER BY created_at, id`, kind)
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT id::text, host, kind, args::text FROM commands WHERE kind = $1 ORDER BY created_at, id`, kind)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -74,9 +75,11 @@ func (f *engineFixture) commands(kind string) []cmd {
 	var out []cmd
 	for rows.Next() {
 		var c cmd
-		if err := rows.Scan(&c.ID, &c.Host, &c.Kind, &c.Args); err != nil {
+		var args string
+		if err := rows.Scan(&c.ID, &c.Host, &c.Kind, &args); err != nil {
 			f.t.Fatal(err)
 		}
+		c.Args = json.RawMessage(args)
 		out = append(out, c)
 	}
 	return out
