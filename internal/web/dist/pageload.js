@@ -124,6 +124,71 @@
     });
   }
 
+  // internal/web/ts/lib/pageprobes.ts
+  var NOTES = "intelligence.pageProbes";
+  var EVERY_MS = 200;
+  var FOR_MS = 1e4;
+  var START_WITHIN_MS = 2000;
+  function save(notes) {
+    try {
+      sessionStorage.setItem(NOTES, JSON.stringify(notes));
+    } catch {}
+  }
+  function opensPage(e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
+      return false;
+    const link = e.target instanceof Element ? e.target.closest("a[href]") : null;
+    if (!(link instanceof HTMLAnchorElement) || link.hasAttribute("download") || link.target && link.target !== "_self")
+      return false;
+    const to = new URL(link.href, location.href);
+    return to.origin === location.origin && to.pathname + to.search !== location.pathname + location.search;
+  }
+  function probeOnLeaving() {
+    let timer;
+    const stop = () => clearInterval(timer);
+    addEventListener("click", (e) => {
+      if (!opensPage(e))
+        return;
+      stop();
+      const notes = { at: Date.now(), probes: [] };
+      const probe = async () => {
+        if (Date.now() - notes.at >= FOR_MS)
+          return stop();
+        const note = { sent: Date.now() };
+        notes.probes.push(note);
+        save(notes);
+        try {
+          const res = await fetch("/api/page-probe", { cache: "no-store" });
+          const server = Number(await res.text());
+          note.back = Date.now();
+          if (res.ok && server > 0)
+            note.server = server;
+          save(notes);
+        } catch {}
+      };
+      timer = setInterval(() => void probe(), EVERY_MS);
+      probe();
+    });
+    addEventListener("pagehide", stop);
+  }
+  function takeProbes() {
+    try {
+      const raw = sessionStorage.getItem(NOTES);
+      if (!raw)
+        return;
+      sessionStorage.removeItem(NOTES);
+      const notes = JSON.parse(raw);
+      const start = performance.timeOrigin;
+      const waited = start - notes.at;
+      if (!(waited > -100 && waited < START_WITHIN_MS))
+        return;
+      const since = (at) => at === undefined ? null : Math.round((at - start) * 100) / 100;
+      return notes.probes.map((n) => ({ sentMs: since(n.sent) ?? 0, serverAtMs: n.server ?? null, backMs: since(n.back) }));
+    } catch {
+      return;
+    }
+  }
+
   // internal/web/ts/lib/pagestyles.ts
   var AGAIN_MS = [500, 1000, 2000];
   function wasLost(link) {
@@ -175,10 +240,16 @@
         durationMs: ms(nav.duration),
         workerStartMs,
         connectMs,
-        serverWaitMs
+        serverWaitMs,
+        responseId: nav.serverTiming?.find((t) => t.name === "response")?.description || undefined,
+        protocol: nav.nextHopProtocol || undefined,
+        firstByteAgoMs: ms(performance.now() - nav.responseStart),
+        probes
       }).catch(() => {});
     };
     const ms = (v) => Math.max(0, Math.round((v || 0) * 100) / 100);
+    const probes = takeProbes();
+    probeOnLeaving();
     const later = () => setTimeout(report, 0);
     if (document.readyState === "complete")
       later();

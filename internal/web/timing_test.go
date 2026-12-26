@@ -1,9 +1,15 @@
 package web
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/timing"
@@ -208,6 +214,10 @@ func TestPageLoadBeaconRefuses(t *testing.T) {
 		{"negative serverWaitMs", h, strings.Replace(good, `}`, `,"serverWaitMs":-2}`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"no path", h, strings.Replace(good, `"path":"/"`, `"path":"https://elsewhere/"`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"bad navigation type", h, strings.Replace(good, `"navigate"`, `"teleport"`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"bad protocol", h, strings.Replace(good, `{`, `{"protocol":"h2 <b>",`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"negative firstByteAgoMs", h, strings.Replace(good, `{`, `{"firstByteAgoMs":-1,`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"too many probes", h, strings.Replace(good, `{`, `{"probes":[`+strings.Repeat(`{"sentMs":1},`, maxPageProbes)+`{"sentMs":1}],`, 1), sameOriginFetch, http.StatusBadRequest},
+		{"a probe answered before it was sent", h, strings.Replace(good, `{`, `{"probes":[{"sentMs":10,"backMs":5}],`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"unknown field", h, strings.Replace(good, `{`, `{"userAgent":"x",`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"too big", h, strings.Replace(good, `"path":"/"`, `"path":"/`+strings.Repeat("a", 9000)+`"`, 1), sameOriginFetch, http.StatusBadRequest},
 	} {
@@ -243,6 +253,13 @@ func TestLayoutLoadsPageLoadScript(t *testing.T) {
 func TestPageLoadScript(t *testing.T) {
 	t.Parallel()
 	runBunTest(t, "ts/pageload.test.ts", "")
+}
+
+// A page whose link to another page here is opened probes until it is unloaded, and the new page
+// reports its notes with the load.
+func TestPageProbeScript(t *testing.T) {
+	t.Parallel()
+	runBunTest(t, "ts/pageprobes.test.ts", "")
 }
 
 // An MCP request (PDW's SQL queries among them) is timed as its token's account, so another
@@ -303,5 +320,228 @@ func TestPagesAreNotKept(t *testing.T) {
 		if again.Code != http.StatusOK || again.Header().Get("Cache-Control") != "no-store" || again.Header().Get("Clear-Site-Data") != "" {
 			t.Errorf("%s again: %d %v", path, again.Code, again.Header())
 		}
+	}
+}
+
+// responseID is the id a page's response carries, which its browser reports back.
+func responseID(t *testing.T, header http.Header) string {
+	t.Helper()
+	id, ok := strings.CutPrefix(header.Get("Server-Timing"), `response;desc="`)
+	id, closed := strings.CutSuffix(id, `"`)
+	if !ok || !closed || len(id) < 16 {
+		t.Fatalf("Server-Timing = %q, want a response id", header.Get("Server-Timing"))
+	}
+	return id
+}
+
+var navigates = map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"}
+
+func pageLoadBody(id, more string) string {
+	return `{"path":"/workflows","navigationType":"navigate","ttfbMs":1,"domContentLoadedMs":2,"loadMs":3,"durationMs":3,"responseId":"` + id + `"` + more + `}`
+}
+
+// Each page response has an id of its own, kept with its request and with the load its browser
+// reports, so the two join exactly. An id counts once, and only from the browser it was sent to.
+func TestAPageLoadIsMatchedToItsRequest(t *testing.T) {
+	t.Parallel()
+	h, rec := timedServer(t)
+	page := get(t, h, "/workflows", nil)
+	id := responseID(t, page.Header())
+	if again := responseID(t, get(t, h, "/workflows", nil).Header()); again == id {
+		t.Fatal("two responses share an id")
+	}
+	mac := map[string]string{"Sec-Fetch-Site": "same-origin", "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"}
+	other := sessionFor(t, h.store, h.acct)
+	report := func(body string, cookies ...*http.Cookie) {
+		t.Helper()
+		if res := call(t, h, http.MethodPost, "/api/page-loads", body, mac, cookies...); res.Code != http.StatusNoContent {
+			t.Fatalf("beacon: %d %s", res.Code, res.Body)
+		}
+	}
+	report(pageLoadBody(id, ""), other) // another browser of the same account
+	report(pageLoadBody(id, `,"protocol":"h2","firstByteAgoMs":2,"probes":[{"sentMs":-1.5,"serverAtMs":1704164645000,"backMs":80},{"sentMs":199,"serverAtMs":null,"backMs":null}]`))
+	report(pageLoadBody(id, ""))
+	report(pageLoadBody("never-sent-by-this-server", ""))
+	if err := rec.Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, h, http.MethodPost, "/api/sql", q(`SELECT r.route, p.protocol, p.device, p.stream_bytes, p.probes, p.host_pings
+		FROM page_loads p JOIN http_requests r USING (response_id)`), sameOriginFetch)
+	if want := `"rows":[["/workflows","h2","Chrome on Mac",0,[{"backMs":80,"sentMs":-1.5,"serverAtMs":1704164645000},{"backMs":null,"sentMs":199,"serverAtMs":null}],null]]`; !strings.Contains(res.Body.String(), want) {
+		t.Errorf("joined %s, want %s", res.Body, want)
+	}
+	var unmatched int
+	if err := h.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM page_loads WHERE response_id IS NULL AND stream_bytes IS NULL AND device = 'Chrome on Mac'`).Scan(&unmatched); err != nil || unmatched != 3 {
+		t.Errorf("%d loads without a match, %v; want 3", unmatched, err)
+	}
+	var agents int
+	if err := h.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM page_loads p WHERE row_to_json(p)::text LIKE '%Mozilla%'`).Scan(&agents); err != nil || agents != 0 {
+		t.Errorf("%d rows hold a raw user agent, %v", agents, err)
+	}
+}
+
+// A probe says when the server got it, needs no database (its pool is closed here) and leaves no
+// row in http_requests.
+func TestPageProbe(t *testing.T) {
+	t.Parallel()
+	h, rec := timedServer(t)
+	closed := dbtest.Pool(t, h.d)
+	closed.Close()
+	away := NewTestApp(Config{Context: t.Context(), Version: "v", DB: closed, Readonly: closed, Timing: rec})
+	before := time.Now().UnixMilli()
+	res := get(t, away, "/api/page-probe", nil)
+	at, err := strconv.ParseInt(res.Body.String(), 10, 64)
+	if res.Code != http.StatusOK || err != nil || at < before || at > time.Now().UnixMilli() || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("probe: %d %q %v", res.Code, res.Body, res.Header())
+	}
+	get(t, anon(h), "/login", nil)
+	if rows := requestRows(t, h, rec); len(rows) != 1 || rows[0].route != "/login" {
+		t.Errorf("recorded %+v, want only the sign-in page", rows)
+	}
+}
+
+// What a browser's live streams were sent while it waited for a page is stored with the load.
+func TestStreamBytesDuringAPageWait(t *testing.T) {
+	t.Parallel()
+	h, _ := timedServer(t)
+	srv := serve(t, h)
+	page := get(t, h, "/workflows", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), streamWait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/notifications/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(h.cookie)
+	stream, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	if _, err := bufio.NewReader(stream.Body).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	if res := call(t, h, http.MethodPost, "/api/page-loads", pageLoadBody(responseID(t, page.Header()), `,"firstByteAgoMs":0`), sameOriginFetch); res.Code != http.StatusNoContent {
+		t.Fatalf("beacon: %d %s", res.Code, res.Body)
+	}
+	var sent int64
+	if err := h.d.Owner.QueryRow(t.Context(), `SELECT stream_bytes FROM page_loads`).Scan(&sent); err != nil || sent <= 0 {
+		t.Errorf("stream_bytes = %d, %v; want what the stream sent", sent, err)
+	}
+}
+
+// Only what was sent between the page's request and its first byte counts, for that browser alone.
+func TestPageWaitsCountStreamBytesInTheWait(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	w := newPageWaits(func() time.Time { return now })
+	w.wrote("one", 1)
+	now = now.Add(time.Second)
+	id := w.begin("one")
+	w.wrote("one", 10)
+	w.wrote("two", 1000)
+	now = now.Add(time.Second)
+	w.wrote("one", 100)
+	now = now.Add(time.Second)
+	w.wrote("one", 10000) // after the first byte
+	now = now.Add(time.Second)
+	got, ok := w.take(id, "one", new(1500.0))
+	if !ok || got.streamBytes == nil || *got.streamBytes != 110 {
+		t.Errorf("took %+v, %v; want 110 bytes", got, ok)
+	}
+	late := w.begin("one")
+	unsaid := w.begin("one")
+	if got, ok := w.take(unsaid, "one", nil); !ok || got.streamBytes != nil {
+		t.Errorf("without the first byte's time: %+v, %v; want the match and no bytes", got, ok)
+	}
+	now = now.Add(pageWaitKept + time.Minute)
+	w.begin("one")
+	if _, ok := w.take(late, "one", nil); ok {
+		t.Error("a response was kept past pageWaitKept")
+	}
+	if len(w.browsers) != 0 {
+		t.Errorf("%d browsers' bytes kept past pageWaitKept", len(w.browsers))
+	}
+}
+
+// When a page someone opened has been handled, each of the account's connected hosts is pinged once
+// through its stream, at most every hostPingEvery whatever the pages, and the round trips are
+// stored with the load.
+func TestAPageLoadPingsTheAccountsHosts(t *testing.T) {
+	t.Parallel()
+	h, _ := timedServer(t)
+	for _, host := range []string{"host-1", "host-2"} {
+		stream := openStream(t, h, host)
+		go func() { // a host answers pings while it reads
+			for {
+				if _, _, err := stream.Conn.Read(t.Context()); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	eventually(t, "both streams to join", func() bool {
+		h.srv.waits.mu.Lock()
+		defer h.srv.waits.mu.Unlock()
+		return len(h.srv.waits.hosts) == 2
+	})
+	answered := func(id string) bool {
+		h.srv.waits.mu.Lock()
+		defer h.srv.waits.mu.Unlock()
+		p := h.srv.waits.responses[id].pings
+		return len(p) == 2 && p["host-1"] != nil && p["host-2"] != nil
+	}
+	refresh := responseID(t, get(t, h, "/workflows", sameOriginFetch).Header()) // the page asking for itself again
+	other := extraAccountFor(t, h, "other")
+	theirs := responseID(t, call(t, h, http.MethodGet, "/workflows", "", navigates, sessionFor(t, h.store, other)).Header())
+	first := responseID(t, get(t, h, "/workflows", navigates).Header())
+	eventually(t, "the hosts to answer", func() bool { return answered(first) })
+	for name, id := range map[string]string{"a refresh": refresh, "another account's page": theirs} {
+		h.srv.waits.mu.Lock()
+		if p := h.srv.waits.responses[id].pings; len(p) != 0 {
+			t.Errorf("%s pinged %v", name, p)
+		}
+		h.srv.waits.mu.Unlock()
+	}
+	if res := call(t, h, http.MethodPost, "/api/page-loads", pageLoadBody(first, ""), sameOriginFetch); res.Code != http.StatusNoContent {
+		t.Fatalf("beacon: %d %s", res.Code, res.Body)
+	}
+	var raw []byte
+	if err := h.d.Owner.QueryRow(t.Context(), `SELECT host_pings FROM page_loads`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var pings map[string]float64
+	if err := json.Unmarshal(raw, &pings); err != nil || len(pings) != 2 || pings["host-1"] <= 0 || pings["host-2"] <= 0 {
+		t.Errorf("host_pings = %s, %v", raw, err)
+	}
+}
+
+// A burst of page loads pings a host once per hostPingEvery, and never while a ping is still out.
+func TestHostPingsAreLimitedPerHost(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	w := newPageWaits(func() time.Time { return now })
+	asked, answer := make(chan string, 100), make(chan struct{})
+	leave := w.join("host-1", 1, func() error { asked <- "host-1"; <-answer; return nil })
+	defer w.join("host-2", 2, func() error { asked <- "host-2"; return nil })()
+	for range 20 {
+		w.pingHosts(w.begin("one"), 1)
+	}
+	now = now.Add(2 * hostPingEvery)
+	w.pingHosts(w.begin("one"), 1) // the first is still out
+	if got := <-asked; got != "host-1" {
+		t.Errorf("pinged %s", got)
+	}
+	close(answer)
+	eventually(t, "the ping to come back", func() bool { w.mu.Lock(); defer w.mu.Unlock(); return !w.hosts["host-1"].pinging })
+	w.pingHosts(w.begin("one"), 1)
+	if got := <-asked; got != "host-1" || len(asked) != 0 {
+		t.Errorf("then pinged %s and %d more, want one", got, len(asked))
+	}
+	// a stream that ends does not take away the one that replaced it
+	defer w.join("host-1", 1, func() error { return fmt.Errorf("gone") })()
+	leave()
+	if w.hosts["host-1"] == nil {
+		t.Error("the older stream's end removed the newer one")
 	}
 }

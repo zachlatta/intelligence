@@ -86,6 +86,7 @@ describe("pageload.ts", () => {
         workerStartMs: 0,
         connectMs: 2,
         serverWaitMs: 9.5,
+        firstByteAgoMs: 0,
       },
     },
   ];
@@ -132,6 +133,7 @@ describe("pageload.ts", () => {
       workerStartMs: 40.25,
       connectMs: 18.25,
       serverWaitMs: 24.5,
+      firstByteAgoMs: 0,
     });
   });
 
@@ -157,6 +159,7 @@ describe("pageload.ts", () => {
       workerStartMs: 0,
       connectMs: 0,
       serverWaitMs: 0,
+      firstByteAgoMs: 0,
     });
   });
 
@@ -182,6 +185,7 @@ describe("pageload.ts", () => {
       workerStartMs: 0,
       connectMs: null,
       serverWaitMs: null,
+      firstByteAgoMs: 0,
     });
   });
 });

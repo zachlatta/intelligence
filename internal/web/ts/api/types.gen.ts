@@ -49,6 +49,12 @@ export interface PageErrorReport {
   version: string;
 }
 
+export interface PageProbe {
+  sentMs: number;
+  serverAtMs?: number | null;
+  backMs?: number | null;
+}
+
 export interface PageLoadReport {
   path: string;
   navigationType: string;
@@ -59,6 +65,10 @@ export interface PageLoadReport {
   workerStartMs?: number | null;
   connectMs?: number | null;
   serverWaitMs?: number | null;
+  responseId?: string;
+  protocol?: string;
+  firstByteAgoMs?: number | null;
+  probes?: PageProbe[];
 }
 
 export interface ResolveLoginIncidentRequest {

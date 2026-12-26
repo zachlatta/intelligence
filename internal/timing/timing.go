@@ -39,6 +39,9 @@ type Request struct {
 	Route     string
 	Status    int
 	Duration  time.Duration
+	// ResponseID is the id a page's response carried, which its browser reports back
+	// (PageLoad.ResponseID); "" for anything but a page.
+	ResponseID string
 }
 
 // PageLoad is one page's navigation timing, as its browser reported it.
@@ -55,6 +58,23 @@ type PageLoad struct {
 	WorkerStartMS      *float64
 	ConnectMS          *float64
 	ServerWaitMS       *float64
+
+	// What the wait was for, where known ("" and nil are stored as NULL).
+	ResponseID  string // Request.ResponseID of the response the page came from
+	Protocol    string // of the browser's connection: h2, http/1.1
+	Device      string // audit.ParseDevice's name, never the raw user agent
+	StreamBytes *int64 // written to the browser's live streams during the wait
+	Probes      []Probe
+	HostPings   map[string]*float64 // round trip per host in ms; nil: no answer yet
+}
+
+// Probe is a request the page before sent while this one loaded. SentMS and BackMS are from this
+// page's start on the browser's clock; ServerAtMS is Unix milliseconds on the server's. Those that
+// never came are nil.
+type Probe struct {
+	SentMS     float64  `json:"sentMs"`
+	ServerAtMS *float64 `json:"serverAtMs"`
+	BackMS     *float64 `json:"backMs"`
 }
 
 // Recorder queues requests and writes them to http_requests.
@@ -91,7 +111,7 @@ func (r *Recorder) Flush(ctx context.Context) error {
 			if req.AccountID != 0 {
 				acct = req.AccountID
 			}
-			rows = append(rows, []any{req.At, acct, req.Method, req.Route, req.Status, ms(req.Duration)})
+			rows = append(rows, []any{req.At, acct, req.Method, req.Route, req.Status, ms(req.Duration), orNull(req.ResponseID)})
 			continue
 		default:
 		}
@@ -101,7 +121,7 @@ func (r *Recorder) Flush(ctx context.Context) error {
 		return nil
 	}
 	_, err := r.db.CopyFrom(ctx, pgx.Identifier{"http_requests"},
-		[]string{"at", "account_id", "method", "route", "status", "duration_ms"}, pgx.CopyFromRows(rows))
+		[]string{"at", "account_id", "method", "route", "status", "duration_ms", "response_id"}, pgx.CopyFromRows(rows))
 	if err != nil {
 		return fmt.Errorf("record %d requests: %w", len(rows), err)
 	}
@@ -146,10 +166,19 @@ func (r *Recorder) Run(ctx context.Context, flushEvery time.Duration) {
 
 // RecordPageLoad writes p synchronously: page loads are few, and the beacon hears if it failed.
 func RecordPageLoad(ctx context.Context, db *pgxpool.Pool, p PageLoad) error {
-	_, err := db.Exec(ctx, `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms, worker_start_ms, connect_ms, server_wait_ms, client)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+	var probes, pings any // an empty slice or map would be stored as JSON, not NULL
+	if len(p.Probes) > 0 {
+		probes = p.Probes
+	}
+	if len(p.HostPings) > 0 {
+		pings = p.HostPings
+	}
+	_, err := db.Exec(ctx, `INSERT INTO page_loads (at, account_id, route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms, worker_start_ms, connect_ms, server_wait_ms, client,
+			response_id, protocol, device, stream_bytes, probes, host_pings)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
 		p.At, p.AccountID, p.Route, p.NavigationType, p.TTFBMS, p.DOMContentLoadedMS, p.LoadMS, p.DurationMS,
-		p.WorkerStartMS, p.ConnectMS, p.ServerWaitMS, p.Client)
+		p.WorkerStartMS, p.ConnectMS, p.ServerWaitMS, p.Client,
+		orNull(p.ResponseID), orNull(p.Protocol), orNull(p.Device), p.StreamBytes, probes, pings)
 	if err != nil {
 		return fmt.Errorf("record page load: %w", err)
 	}
@@ -169,6 +198,13 @@ func Prune(ctx context.Context, db *pgxpool.Pool, now time.Time) (int64, error) 
 		return err
 	})
 	return n, err
+}
+
+func orNull(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }

@@ -158,6 +158,12 @@ func stream(a *app) http.HandlerFunc {
 				}
 			}
 		})
+		// its pong is read by the loop below
+		defer a.waits.join(host, accountID, func() error {
+			pctx, cancel := context.WithTimeout(ctx, cfg.StreamPingTimeout)
+			defer cancel()
+			return conn.Ping(pctx)
+		})()
 		for {
 			f, err := hostclient.ReadFrame(ctx, conn)
 			if err != nil {

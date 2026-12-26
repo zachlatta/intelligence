@@ -187,6 +187,7 @@ type app struct {
 	bots             *bot.Store     // bots: their definitions, files, threads, turns and routines
 	botEngine        *bot.Engine    // runs bots' turns and routines (internal/bot/engine.go)
 	refusals         *audit.RefusalLimiter
+	waits            *pageWaits // what browsers waiting for a page wait for (page_loads)
 
 	needsLooks func(every time.Duration) <-chan time.Time // the Needs you list's clock in tests; nil: a time.Ticker
 }
@@ -281,7 +282,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	context.AfterFunc(cfg.Context, roles.Close)
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
-	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now)}
+	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Version = cfg.Version
 	a.wf.HomeZone = cfg.NotifyLocation
@@ -481,6 +482,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /whatsnew.js", whatsNewScript)
 	mux.HandleFunc("GET /localtime.js", localTimeScript)
 	mux.HandleFunc("GET /pageload.js", pageLoadScript)
+	mux.HandleFunc(pageProbePath, pageProbe)
 	mux.HandleFunc("POST /api/page-loads", a.write(a.recordPageLoad))
 	mux.HandleFunc("POST /api/bot-chat-openings", a.write(a.recordBotChatOpening))
 	mux.HandleFunc("POST /api/page-errors", a.write(a.recordPageError))
@@ -704,7 +706,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		http.Redirect(w, r, "/workflows", http.StatusFound)
 	})
 	// text responses are compressed, and every request is timed (http_requests), that included
-	served := timed(cfg.Timing, time.Now, compressed(mux))
+	served := timed(cfg.Timing, a.waits, time.Now, compressed(mux))
 	// every response names the server's version, so a host sees on any call that it should update
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(hostclient.VersionHeader, cfg.Version)

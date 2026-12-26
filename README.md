@@ -370,7 +370,8 @@ The hierarchy is hosts > workspaces > agents:
   signed-in page took to load in the browser (`internal/timing`). A request row has the mux route
   pattern that served it (`/workflows/{id}`, `(no route)` for none), method, status, `duration_ms`,
   start time `at`, and the signed-in account (session, host key, workflow API key or MCP token;
-  NULL for none: sign-in, static files, enrollment, host streams).
+  NULL for none: sign-in, static files, enrollment, host streams). A page's probes
+  (`GET /api/page-probe`) are not recorded: five a second would swamp the rest.
   No path, query, header, cookie, token, body, IP or user agent is kept. Requests are queued without
   blocking and written in batches every second; past 10,000 queued between writes they are dropped
   (and logged), and on shutdown the queue is written after open requests finish. A page load row
@@ -379,6 +380,24 @@ The hierarchy is hosts > workspaces > agents:
   breakdown columns `worker_start_ms` (service worker boot/dispatch before `fetchStart`),
   `connect_ms` (`requestStart - fetchStart`) and `server_wait_ms` (`responseStart - requestStart`);
   the last two are also NULL when the browser reports no `requestStart` (0).
+  Six more nullable columns say where a slow load waited. `response_id` is the random id the page's
+  response carried (`Server-Timing: response;desc="…"`), also in `http_requests.response_id`, so a
+  load joins the request that served it exactly; an id counts once, within ten minutes, and only from
+  the browser session it was sent to, else it is NULL. `protocol` is the browser connection's (`h2`), and
+  `device` the server's own name for the browser and device (`Chrome on Mac`). `stream_bytes` is what the
+  server wrote to that browser's live event streams from the page's request to its first byte.
+  `probes` is what the page before measured meanwhile, NULL when none did (a typed address, a new tab):
+  `[{"sentMs", "backMs", "serverAtMs"}]`, the first two in ms from the new page's start on the
+  browser's clock, the last in Unix ms on the server's, `backMs` null when no answer came. `host_pings` is a
+  control: when a page someone opened has been handled, the server pings each connected host of the
+  account once through its stream, which takes the same proxy to another computer. It has each round
+  trip in ms by host, null for one not back when the browser reported, and leaves out a host pinged less
+  than two seconds before or still being pinged. Probes that come back quickly rule out the network;
+  probes that stall with many `stream_bytes` point to our own streams, and with slow `host_pings`
+  too to the proxy or the server's network. For example, the slow loads of a day:
+  `SELECT p.at, p.route, p.device, p.ttfb_ms, r.duration_ms AS handler_ms, p.stream_bytes, p.probes, p.host_pings
+  FROM page_loads p JOIN http_requests r USING (response_id)
+  WHERE p.at > now() - interval '24 hours' AND p.ttfb_ms >= 500 ORDER BY p.at`.
   An account reads its own rows,
   and the requests no one was signed in for. Rows older than 30 days are pruned when the server
   starts and daily. For example, p50 and p95 per route over the last day:
@@ -10293,17 +10312,26 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /pageload.js`: loaded by every page with its stylesheet. On a signed-in page, after its load
   event, it reads the page's navigation timing (`performance.getEntriesByType('navigation')`) and
   posts it once to `POST /api/page-loads` (`fetch` with `keepalive`), with the page's path but not
-  its query. On every page, signed in or not, it then asks again for each style sheet that was lost
+  its query. When a plain click opens a link to another page of this site, it asks for
+  `GET /api/page-probe` at once and every 200 ms until the page is unloaded, at the new page's first
+  byte, or for 10 seconds, and leaves its notes in `sessionStorage` for the new page to report
+  (`ts/lib/pageprobes.ts`). On every page, signed in or not, it then asks again for each style sheet that was lost
   while the page loaded, as when a phone changes networks: after 0.5, 1 and 2 seconds
   (`ts/lib/pagestyles.ts`).
 - `POST /api/page-loads` with `{"path": "/workflow-runs/…", "navigationType": "navigate",
   "ttfbMs": 12.5, "domContentLoadedMs": 80, "loadMs": 120, "durationMs": 121, "workerStartMs": 0,
-  "connectMs": 2, "serverWaitMs": 9.5}`: stores the page
+  "connectMs": 2, "serverWaitMs": 9.5, "responseId": "…", "protocol": "h2", "firstByteAgoMs": 110,
+  "probes": [{"sentMs": -2, "serverAtMs": 1704164645000, "backMs": 80}]}`: stores the page
   load in `page_loads` (204) under the route pattern that serves the path (`/workflow-runs/{id}`),
   never the path itself. `workerStartMs`, `connectMs` and `serverWaitMs` are optional (older
-  browsers omit them and store NULL). `navigationType` is `navigate`, `reload`, `back_forward` or `prerender`;
+  browsers omit them and store NULL), as are the four after them: the id in the page's
+  `Server-Timing` header, the connection's protocol, how long before the report the first byte came,
+  and at most 60 probes. The server adds the device, the streams' bytes and the hosts' pings itself.
+  `navigationType` is `navigate`, `reload`, `back_forward` or `prerender`;
   timings are milliseconds, 0 or more, clamped to ten minutes; 400 for anything else, an unknown
   field or a body over 8 KiB.
+- `GET /api/page-probe`: the time the server got the request, in Unix milliseconds, as text. It needs no
+  sign-in and uses no database, and is not in `http_requests`.
 - `POST /api/bot-chat-openings` with `{"opened": "switch", "source": "saved", "outcome": "ready",
   "shownMs": 31.5, "readyMs": 420}`: stores how long a bot's chat took to open in
   `bot_chat_openings` (204). `opened` is `load` or `switch`, `source` is `memory`, `saved` or

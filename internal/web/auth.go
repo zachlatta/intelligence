@@ -94,6 +94,7 @@ func (a *app) viewerOf(r *http.Request) (viewer, error) {
 		return viewer{}, err
 	}
 	signedInAs(r, session.Account.ID)
+	fromBrowser(r, session.SessionID)
 	device := audit.ParseDevice(r.UserAgent())
 	if device == "" {
 		device = audit.ParseDevice(session.UserAgent)
@@ -149,7 +150,11 @@ func (a *app) page(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			// with the original expiry so subsequent external links work.
 			http.SetCookie(w, v.legacyCookie)
 		}
+		response := a.answersWithPage(w, r, v)
 		h(v)(w, r)
+		if navigated(r) {
+			a.waits.pingHosts(response, v.acct.ID)
+		}
 	}
 }
 

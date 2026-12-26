@@ -196,3 +196,46 @@ func TestRecorderFlushAndRunErrorOnClosedPool(t *testing.T) {
 	cancel()
 	rec.Run(ctx, time.Hour)
 }
+
+// A page's response id joins its request to its browser's report; what is not known is NULL.
+func TestPageLoadsJoinTheirRequestByResponseID(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	var acct int64
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO accounts (username, password_hash, role_name) VALUES ('reader', 'x', 'reader_role') RETURNING id`).Scan(&acct); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	r := New(d.Owner, 4)
+	r.Request(Request{At: at, AccountID: acct, Method: "GET", Route: "/hosts", Status: 200, Duration: time.Millisecond, ResponseID: "EXAMPLE1"})
+	r.Request(Request{At: at, Method: "GET", Route: "/login", Status: 200, Duration: time.Millisecond})
+	if err := r.Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []PageLoad{
+		{At: at, AccountID: acct, Client: "browser", Route: "/hosts", NavigationType: "navigate", ResponseID: "EXAMPLE1", Protocol: "h2", Device: "Chrome on Mac",
+			StreamBytes: new(int64(512)), Probes: []Probe{{SentMS: -3, ServerAtMS: new(1704164645000.0), BackMS: new(80.5)}, {SentMS: 197}},
+			HostPings: map[string]*float64{"host-1": new(12.5), "host-2": nil}},
+		{At: at, AccountID: acct, Client: "browser", Route: "/usage", NavigationType: "navigate"},
+	} {
+		if err := RecordPageLoad(t.Context(), d.Owner, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var protocol, device, probes, pings string
+	var bytes int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT p.protocol, p.device, p.stream_bytes, p.probes::text, p.host_pings::text
+		FROM page_loads p JOIN http_requests r USING (response_id)`).Scan(&protocol, &device, &bytes, &probes, &pings); err != nil {
+		t.Fatal(err)
+	}
+	if protocol != "h2" || device != "Chrome on Mac" || bytes != 512 ||
+		probes != `[{"backMs": 80.5, "sentMs": -3, "serverAtMs": 1704164645000}, {"backMs": null, "sentMs": 197, "serverAtMs": null}]` ||
+		pings != `{"host-1": 12.5, "host-2": null}` {
+		t.Errorf("stored %q %q %d %s %s", protocol, device, bytes, probes, pings)
+	}
+	var unknown int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM http_requests WHERE response_id IS NULL)
+		+ (SELECT count(*) FROM page_loads WHERE num_nulls(response_id, protocol, device, stream_bytes, probes, host_pings) = 6)`).Scan(&unknown); err != nil || unknown != 2 {
+		t.Errorf("%d rows know nothing more, %v; want the 2 that were told nothing", unknown, err)
+	}
+}

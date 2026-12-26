@@ -43,6 +43,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "MarkWhatsNewSeenRequest", goType: reflect.TypeFor[markWhatsNewSeenRequest]()},
 	{tsName: "BotChatOpeningReport", goType: reflect.TypeFor[botChatOpeningReport]()},
 	{tsName: "PageErrorReport", goType: reflect.TypeFor[pageErrorReport]()},
+	{tsName: "PageProbe", goType: reflect.TypeFor[pageProbeIn]()},
 	{tsName: "PageLoadReport", goType: reflect.TypeFor[pageLoadReport]()},
 	{tsName: "ResolveLoginIncidentRequest", goType: reflect.TypeFor[resolveLoginIncidentRequest]()},
 	{tsName: "PushSubscriptionKeys", goType: reflect.TypeFor[pushSubscriptionKeys]()},
