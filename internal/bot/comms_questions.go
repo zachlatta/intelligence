@@ -14,7 +14,7 @@ import (
 // What a topic waits on the owner for (README, Bots: Channels): the messages that ask, by id
 // (comms_topics.asking_message_ids), until the owner answers there, the bot that asked takes its question
 // back, or a bot names the owner's own message elsewhere that settled it. That bots' turns there are used up
-// is no question: the account's main bot is told (tellTurnsOut), and the owner only where there is none to tell.
+// is no question: the account's primary bot is told (tellTurnsOut), and the owner only where there is none to tell.
 
 // askTx puts message id of from's in front of the owner, beside the questions that wait already. A final answer
 // often says again what its turn asked there, so it is no second question.
@@ -189,12 +189,12 @@ func ownerSaidAtTx(ctx context.Context, tx pgx.Tx, account int64, ref string) (t
 }
 
 // HostMoreTurns gives a topic that has used its bot turns as many again as the owner's post would. Only the
-// account's main bot may: another could let itself go on for ever.
+// account's primary bot may: another could let itself go on for ever.
 func (s *Store) HostMoreTurns(ctx context.Context, account int64, host, turnID, topic string) (Topic, error) {
 	return s.inTopic(ctx, account, host, turnID, topic, func(tx pgx.Tx, b Bot, t lockedTopic, now time.Time) (Topic, error) {
 		switch {
 		case !b.Primary || b.Status != StatusActive:
-			return Topic{}, forbidden("only the account's main bot, while active, gives a topic more turns")
+			return Topic{}, forbidden("only the account's primary bot, while active, gives a topic more turns")
 		case t.status == TopicResolved:
 			return Topic{}, conflict("the topic %q is resolved", t.title)
 		case t.used < t.limit:
@@ -215,18 +215,18 @@ func (s *Store) HostMoreTurns(ctx context.Context, account int64, host, turnID, 
 	})
 }
 
-// topicsMainBot is the condition that bot b is the account's main bot and can see to a topic.
-const topicsMainBot = `b.is_primary AND b.status = 'active' AND b.deleted_at IS NULL AND b.comms_wakes_enabled`
+// topicsPrimaryBot is the condition that bot b is the account's primary bot and can see to a topic.
+const topicsPrimaryBot = `b.is_primary AND b.status = 'active' AND b.deleted_at IS NULL AND b.comms_wakes_enabled`
 
-func hasTopicsMainBot(ctx context.Context, tx pgx.Tx, account int64) (bool, error) {
+func hasTopicsPrimaryBot(ctx context.Context, tx pgx.Tx, account int64) (bool, error) {
 	var is bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots b WHERE b.account_id = $1 AND `+topicsMainBot+`)`, account).Scan(&is)
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots b WHERE b.account_id = $1 AND `+topicsPrimaryBot+`)`, account).Scan(&is)
 	return is, err
 }
 
-// Who a topic out of turns is with, until it has turns again or is resolved: the main bot, told or to be told,
+// Who a topic out of turns is with, until it has turns again or is resolved: the primary bot, told or to be told,
 // while turns_out_message_id is set; the owner while the note that says so is among the questions. Each refused wake
-// looks again (postTopicTx), so neither a main bot that is gone nor a note that was settled leaves it with nobody.
+// looks again (postTopicTx), so neither a primary bot that is gone nor a note that was settled leaves it with nobody.
 
 // turnsOutNoteTx is the note among t's questions that asks the owner about its turns, 0 when none does.
 func turnsOutNoteTx(ctx context.Context, tx pgx.Tx, t lockedTopic) (int64, error) {
@@ -235,14 +235,14 @@ func turnsOutNoteTx(ctx context.Context, tx pgx.Tx, t lockedTopic) (int64, error
 	return id, err
 }
 
-// turnsOutForOwnerTx records that the owner is asked, not a main bot: one that can see to it later is told then.
+// turnsOutForOwnerTx records that the owner is asked, not a primary bot: one that can see to it later is told then.
 func turnsOutForOwnerTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE comms_topics SET turns_out_message_id = NULL, turns_out_told_at = $2 WHERE id = $1`, topic, now)
 	return err
 }
 
-// tellTurnsOut tells each account's main bot, once, of a topic whose bots' turns are used up. It is not done in the
-// post that finds that out: the post holds its turn before the topic, and the main bot may post there meanwhile.
+// tellTurnsOut tells each account's primary bot, once, of a topic whose bots' turns are used up. It is not done in the
+// post that finds that out: the post holds its turn before the topic, and the primary bot may post there meanwhile.
 func (e *Engine) tellTurnsOut(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT id::text FROM comms_topics WHERE turns_out_message_id IS NOT NULL AND turns_out_told_at IS NULL LIMIT $1`, engineBatch)
 	if err != nil {
@@ -279,14 +279,14 @@ func tellTurnsOutTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time)
 		return err
 	}
 	var id string
-	err = tx.QueryRow(ctx, `SELECT b.id::text FROM bots b WHERE b.account_id = $1 AND `+topicsMainBot+` FOR UPDATE`, account).Scan(&id)
+	err = tx.QueryRow(ctx, `SELECT b.id::text FROM bots b WHERE b.account_id = $1 AND `+topicsPrimaryBot+` FOR UPDATE`, account).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows): // it was there when the turns ran out: the owner is asked after all
 		if _, not, ok := strings.Cut(why, "Not woken: "); ok {
 			why = " Not woken: " + not
 		}
 		note, err := insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem,
-			body: fmt.Sprintf("Topic paused at %d/%d bot turns: no main bot can be told now, so it waits for the owner, or for someone to resolve it.", t.used, t.limit) + why}, now)
+			body: fmt.Sprintf("Topic paused at %d/%d bot turns: no primary bot can be told now, so it waits for the owner, or for someone to resolve it.", t.used, t.limit) + why}, now)
 		if err != nil {
 			return err
 		}
@@ -318,7 +318,7 @@ func tellTurnsOutTx(ctx context.Context, tx pgx.Tx, topic string, now time.Time)
 	return publishComms(ctx, tx, account)
 }
 
-// turnsOutWords is what the main bot is told of topic t, whose note why says who was not woken.
+// turnsOutWords is what the primary bot is told of topic t, whose note why says who was not woken.
 func turnsOutWords(t lockedTopic, why string) string {
 	if _, not, ok := strings.Cut(why, "Not woken: "); ok {
 		why = "Not woken: " + not

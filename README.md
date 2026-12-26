@@ -7356,7 +7356,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
-  | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no main bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |
+  | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no primary bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |
 
   A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
   one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
@@ -7688,10 +7688,10 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   final answer is posted to the topic, also after what it posted there itself (but not the same words twice), not to its chat, and never to the owner's phone.
 - *Limits, checked as the message is written.* A topic takes 12 turns started by bots' posts
   (`bot_turns_used` of `max_bot_turns`); past the last one it says so and whom it did not wake. That is no
-  question: the account's main bot is told, once (`turns_out_message_id`, `turns_out_told_at`; the scheduler,
+  question: the account's primary bot is told, once (`turns_out_message_id`, `turns_out_told_at`; the scheduler,
   so one of two servers), and gives the topic 12 more turns (`comms turns`) or resolves it. The owner hears
-  of it, in Needs you, only where no main bot can be told: there is none, it is paused, or its Channels are off.
-  Each refused wake looks again who that is, so a main bot paused after it was told, or an owner's answer that
+  of it, in Needs you, only where no primary bot can be told: there is none, it is paused, or its Channels are off.
+  Each refused wake looks again who that is, so a primary bot paused after it was told, or an owner's answer that
   gave no turns, leaves the topic with nobody only until then; neither is asked twice while the first still stands.
   The owner's next message makes room for 12 more too. A bot is woken by bots at most 20 times in any hour. The
   owner's own messages count toward neither. The topic's row and each bot's lock are held while they

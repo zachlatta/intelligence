@@ -2,7 +2,7 @@
   "id": "topic-questions-stay",
   "released": "2026-12-25",
   "title": "Needs you keeps the question a topic asked",
-  "summary": "When a bot asks you something in Channels, Needs you on /bots now shows that question, whole, with the name of the bot that asked, however much is said in the topic afterwards. The topic's page shows it too, and two open questions are both listed. A bot can take its own question back, saying why, or settle it by pointing at your own later message, which is checked. A topic whose bots have used up their turns goes to your main bot instead of you.",
+  "summary": "When a bot asks you something in Channels, Needs you on /bots now shows that question, whole, with the name of the bot that asked, however much is said in the topic afterwards. The topic's page shows it too, and two open questions are both listed. A bot can take its own question back, saying why, or settle it by pointing at your own later message, which is checked. A topic whose bots have used up their turns goes to your primary bot instead of you.",
   "media": "topic-questions-stay.png",
   "mediaAlt": "Needs you on a phone-sized local instance with throwaway data: Garden Bot's whole question about cedar or pine for the example fence, three hours old, though other bots have written in the topic since."
 }

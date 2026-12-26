@@ -29,7 +29,7 @@ func (f *engineFixture) noteSettled(turn, topic string) {
 	}
 }
 
-// withOwner checks that a topic out of turns is in Needs you, once, and that note says so; withMain that it is
+// withOwner checks that a topic out of turns is in Needs you, once, and that note says so; withPrimary that it is
 // not, that note says so, and that chief was told n times.
 func (f *engineFixture) withOwner(when, topic, note string, questions int) {
 	f.t.Helper()
@@ -39,22 +39,22 @@ func (f *engineFixture) withOwner(when, topic, note string, questions int) {
 	}
 }
 
-func (f *engineFixture) withMain(when, note string, n int) {
+func (f *engineFixture) withPrimary(when, note string, n int) {
 	f.t.Helper()
 	f.wantOwed(when, "")
-	if told := f.chiefTold(); told != n || !strings.Contains(note, "waiting for the main bot") {
+	if told := f.chiefTold(); told != n || !strings.Contains(note, "waiting for the primary bot") {
 		f.t.Errorf("%s: chief was told %d times, want %d; the topic says %q", when, told, n, note)
 	}
 }
 
-// A main bot that was told and is paused since sees to nothing: the next refused wake asks the owner.
-func TestOutOfTurnsIsTheOwnersOnceTheToldMainBotIsPaused(t *testing.T) {
+// A primary bot that was told and is paused since sees to nothing: the next refused wake asks the owner.
+func TestOutOfTurnsIsTheOwnersOnceTheToldPrimaryBotIsPaused(t *testing.T) {
 	t.Parallel()
 	f := questionsFixture(t)
 	alpha := f.working("alpha-bot")
 	p := f.outOfTurns(alpha, "Hoses")
 	f.pass()
-	f.withMain("told", p.Notice, 1)
+	f.withPrimary("told", p.Notice, 1)
 	f.exec(`UPDATE bots SET status = 'paused' WHERE slug = 'chief'`)
 	f.withOwner("chief is paused", p.Topic.ID, f.refusedWake(alpha, "Hoses"), 1)
 	f.withOwner("and refused again", p.Topic.ID, f.refusedWake(alpha, "Hoses"), 1)
@@ -73,14 +73,14 @@ func TestOutOfTurnsAsksTheOwnerAgainOnceItsNoteIsSettled(t *testing.T) {
 	f.exec(`UPDATE bots SET is_primary = false`)
 	alpha := f.working("alpha-bot")
 	p := f.outOfTurns(alpha, "Hoses")
-	f.withOwner("no main bot", p.Topic.ID, p.Notice, 1)
+	f.withOwner("no primary bot", p.Topic.ID, p.Notice, 1)
 	f.noteSettled(alpha, p.Topic.ID)
 	f.wantOwed("settled", "")
 	f.withOwner("refused after that", p.Topic.ID, f.refusedWake(alpha, "Hoses"), 1)
 }
 
-// Where the owner was asked first, a main bot that can see to it by the next refused wake after that is told, once.
-func TestAMainBotIsToldOnceTheOwnersNoteIsSettled(t *testing.T) {
+// Where the owner was asked first, a primary bot that can see to it by the next refused wake after that is told, once.
+func TestAPrimaryBotIsToldOnceTheOwnersNoteIsSettled(t *testing.T) {
 	t.Parallel()
 	for name, late := range map[string]bool{"none at first": false, "paused before it was told": true} {
 		t.Run(name, func(t *testing.T) {
@@ -99,24 +99,24 @@ func TestAMainBotIsToldOnceTheOwnersNoteIsSettled(t *testing.T) {
 			f.wantOwed("chief is paused", "topic Hoses")
 			f.noteSettled(alpha, p.Topic.ID)
 			f.exec(`UPDATE bots SET status = 'active' WHERE slug = 'chief'`)
-			f.withMain("chief is back", f.refusedWake(alpha, "Hoses"), 1)
-			f.withMain("and refused again", f.refusedWake(alpha, "Hoses"), 1)
+			f.withPrimary("chief is back", f.refusedWake(alpha, "Hoses"), 1)
+			f.withPrimary("and refused again", f.refusedWake(alpha, "Hoses"), 1)
 		})
 	}
 }
 
-// While the main bot can see to it, it is told once however many wakes are refused.
+// While the primary bot can see to it, it is told once however many wakes are refused.
 func TestOutOfTurnsIsToldOnceHoweverManyWakesAreRefused(t *testing.T) {
 	t.Parallel()
 	f := questionsFixture(t)
 	alpha := f.working("alpha-bot")
 	f.outOfTurns(alpha, "Hoses")
 	for i := range 4 {
-		f.withMain(fmt.Sprintf("refusal %d", i), f.refusedWake(alpha, "Hoses"), 1)
+		f.withPrimary(fmt.Sprintf("refusal %d", i), f.refusedWake(alpha, "Hoses"), 1)
 	}
 }
 
-// The note stands once beside a bot's question, hides none of it, and goes alone when the main bot gives turns.
+// The note stands once beside a bot's question, hides none of it, and goes alone when the primary bot gives turns.
 func TestTheOutOfTurnsNoteStandsOnceBesideAQuestion(t *testing.T) {
 	t.Parallel()
 	f := questionsFixture(t)

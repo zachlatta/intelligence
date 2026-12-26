@@ -168,7 +168,7 @@ function Faces({ slugs }: { slugs: readonly string[] }): ReactNode {
 }
 
 const turnsUsed = (t: CommsTopic): ReactNode => (
-  <span data-turns className="shrink-0 tabular-nums" title={`Bots' posts have woken bots ${t.botTurnsUsed} times here; at ${t.maxBotTurns} they wake no more until you write, or your main bot allows more`}>{t.botTurnsUsed}/{t.maxBotTurns}</span>
+  <span data-turns className="shrink-0 tabular-nums" title={`Bots' posts have woken bots ${t.botTurnsUsed} times here; at ${t.maxBotTurns} they wake no more until you write, or your primary bot allows more`}>{t.botTurnsUsed}/{t.maxBotTurns}</span>
 );
 
 function Topics({ live, overview, channel, topic, add }: { live: ChannelsLive; overview: CommsOverview | null; channel: string; topic: string; add: () => void }): ReactNode {

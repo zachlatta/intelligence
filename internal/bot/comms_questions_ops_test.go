@@ -136,8 +136,8 @@ func TestAContainerBotSettlesOnlyWithItsOwnChat(t *testing.T) {
 	}
 }
 
-// The main bot, while active, gives a topic 12 more turns once it has used its own; nobody else does.
-func TestOnlyTheMainBotGivesATopicMoreTurns(t *testing.T) {
+// The primary bot, while active, gives a topic 12 more turns once it has used its own; nobody else does.
+func TestOnlyThePrimaryBotGivesATopicMoreTurns(t *testing.T) {
 	t.Parallel()
 	f := questionsFixture(t)
 	alpha, chief := f.working("alpha-bot"), f.working("chief")
@@ -186,9 +186,9 @@ func (f *engineFixture) outOfTurnsHere(turn, title string) string {
 	return f.tells(turn, title, "@gamma-bot go on.").Topic.ID
 }
 
-// Two servers at once tell the main bot once of each topic, while it posts in them itself, and none waits for
+// Two servers at once tell the primary bot once of each topic, while it posts in them itself, and none waits for
 // the other for ever.
-func TestTwoServersTellTheMainBotOnce(t *testing.T) {
+func TestTwoServersTellThePrimaryBotOnce(t *testing.T) {
 	t.Parallel()
 	f := questionsFixture(t)
 	alpha, chief := f.working("alpha-bot"), f.working("chief")

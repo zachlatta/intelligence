@@ -607,7 +607,7 @@ type lockedTopic struct {
 	id, status, title, channel, ownerBot string
 	used, limit                          int
 	asking                               []int64 // the questions that wait on the owner, oldest first
-	turnsOut                             bool    // that its turns are used up was told to the main bot, or is to be; not that the owner was asked instead
+	turnsOut                             bool    // that its turns are used up was told to the primary bot, or is to be; not that the owner was asked instead
 }
 
 func lockTopic(ctx context.Context, tx pgx.Tx, account int64, id string) (lockedTopic, error) {
@@ -800,28 +800,28 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 	}
-	// that its turns are used up is for the account's main bot; for the owner where none can see to it now, or
+	// that its turns are used up is for the account's primary bot; for the owner where none can see to it now, or
 	// while they are asked that already
-	toMain, asksOwner := false, false
+	toPrimary, asksOwner := false, false
 	if full {
 		open, err := turnsOutNoteTx(ctx, tx, t)
 		if err != nil {
 			return out, err
 		}
 		if asksOwner = open != 0; !asksOwner {
-			if toMain, err = hasTopicsMainBot(ctx, tx, account); err != nil {
+			if toPrimary, err = hasTopicsPrimaryBot(ctx, tx, account); err != nil {
 				return out, err
 			}
 		}
 	}
 	var note int64
-	if out.Notice = refusalNote(out.Wakes, t, full, toMain); out.Notice != "" {
+	if out.Notice = refusalNote(out.Wakes, t, full, toPrimary); out.Notice != "" {
 		if note, err = insertTopicMessageTx(ctx, tx, account, t.id, commsRow{sender: SenderSystem, turn: turnOf(from), body: out.Notice}, now); err != nil {
 			return out, err
 		}
 	}
-	askOwner, tellMain := full && !toMain && !asksOwner, full && toMain && !t.turnsOut
-	if askOwner { // as the note says, also when a main bot that is gone now was told before
+	askOwner, tellPrimary := full && !toPrimary && !asksOwner, full && toPrimary && !t.turnsOut
+	if askOwner { // as the note says, also when a primary bot that is gone now was told before
 		t.status, t.asking = TopicWaitingOwner, append(t.asking, note)
 	}
 	if err := saveTopic(ctx, tx, t, now); err != nil {
@@ -829,7 +829,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 	}
 	if askOwner {
 		err = turnsOutForOwnerTx(ctx, tx, t.id, now)
-	} else if tellMain { // by the scheduler (tellTurnsOut)
+	} else if tellPrimary { // by the scheduler (tellTurnsOut)
 		_, err = tx.Exec(ctx, `UPDATE comms_topics SET turns_out_message_id = $2, turns_out_told_at = NULL WHERE id = $1`, t.id, note)
 	}
 	if err != nil {
@@ -1053,7 +1053,7 @@ func queueWakeTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 
 // refusalNote is what the topic is told of the wakes that were refused, "" when none was: a refused
 // wake is never lost in silence.
-func refusalNote(wakes []Wake, t lockedTopic, full, toMain bool) string {
+func refusalNote(wakes []Wake, t lockedTopic, full, toPrimary bool) string {
 	var not []string
 	for _, w := range wakes {
 		if w.Status == WakeRefused {
@@ -1066,8 +1066,8 @@ func refusalNote(wakes []Wake, t lockedTopic, full, toMain bool) string {
 	note := "Not woken: " + strings.Join(not, "; ") + "."
 	if full {
 		who := "the owner"
-		if toMain {
-			who = "the main bot to give it more"
+		if toPrimary {
+			who = "the primary bot to give it more"
 		}
 		note = fmt.Sprintf("Topic paused at %d/%d bot turns: waiting for %s, or for someone to resolve it. ", t.used, t.limit, who) + note
 	}

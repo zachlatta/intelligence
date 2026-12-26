@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// questionsFixture is commsFixture with the bots' own names, and chief as the account's main bot, in Channels too.
+// questionsFixture is commsFixture with the bots' own names, and chief as the account's primary bot, in Channels too.
 func questionsFixture(t *testing.T) *engineFixture {
 	t.Helper()
 	f := commsFixture(t)
@@ -76,8 +76,8 @@ func TestAQuestionStaysWhateverIsSaidSince(t *testing.T) {
 	f.wantOwed("answered", "")
 }
 
-// That bots' turns are used up is for the main bot, once; the owner is asked nothing.
-func TestOutOfTurnsIsForTheMainBotOnce(t *testing.T) {
+// That bots' turns are used up is for the primary bot, once; the owner is asked nothing.
+func TestOutOfTurnsIsForThePrimaryBotOnce(t *testing.T) {
 	t.Parallel()
 	f := questionsFixture(t)
 	alpha := f.working("alpha-bot")
@@ -118,14 +118,14 @@ func TestAQuestionInATopicOutOfTurnsStaysTheOwners(t *testing.T) {
 	}
 }
 
-// Where no main bot can be told, the owner is, in words that say what is the matter.
-func TestOutOfTurnsWaitsOnTheOwnerWithNoMainBotToTell(t *testing.T) {
+// Where no primary bot can be told, the owner is, in words that say what is the matter.
+func TestOutOfTurnsWaitsOnTheOwnerWithNoPrimaryBotToTell(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct{ before, after, want string }{
 		"none":           {`UPDATE bots SET is_primary = false`, ``, "waiting for the owner"},
 		"paused":         {`UPDATE bots SET status = 'paused' WHERE slug = 'chief'`, ``, "waiting for the owner"},
 		"not let in":     {`UPDATE bots SET comms_wakes_enabled = false WHERE slug = 'chief'`, ``, "waiting for the owner"},
-		"paused between": {``, `UPDATE bots SET status = 'paused' WHERE slug = 'chief'`, "no main bot can be told now"},
+		"paused between": {``, `UPDATE bots SET status = 'paused' WHERE slug = 'chief'`, "no primary bot can be told now"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
