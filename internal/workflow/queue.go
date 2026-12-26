@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/repolimit"
 )
 
 // HostAdmissionOverride is an alias for fleet.AdmissionOverride so queue admission and host
@@ -84,6 +85,10 @@ type Limits struct {
 	// A minute is short of memory when programs waited for memory PressurePct of its worst ten
 	// seconds, or when swap grew by SwapGrowthPct of the host's memory within pressureWindow.
 	PressurePct, SwapGrowthPct float64
+	// RepositoryLimit makes new runs that agents launch wait while their repository has as many open
+	// runs as it lands in a day (repository_limit.go). Off (the default), the queue only records which
+	// it would have held, in repository_limit_holds (WORKFLOW_QUEUE_REPOSITORY_LIMIT).
+	RepositoryLimit bool
 }
 
 type overrideFlags struct {
@@ -1168,6 +1173,12 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	if err != nil {
 		return "", "", err
 	}
+	if why, err := e.repositoryHold(ctx, tx, candidateID, workflowID, host, repo); err != nil || why != "" {
+		if why != "" {
+			e.logAdmission(host, candidateID, "queue", why, c.overrides.logSummary())
+		}
+		return why, "", err
+	}
 	k := candidate{ID: candidateID, Created: queuedAt, Memory: memory.Bytes, Source: memory.Source, Workflow: workflowID, Repo: repo, Scheduled: scheduledStart(ctx)}
 	if candidateID != "" {
 		if err := tx.QueryRow(ctx, "SELECT schedule_id IS NOT NULL FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Scheduled); err != nil {
@@ -1176,6 +1187,9 @@ func (e *Engine) roomQueuedAt(ctx context.Context, tx pgx.Tx, host, candidateID,
 	}
 	queue, created, ranks, err := queuedRuns(ctx, tx, host)
 	if err != nil {
+		return "", "", err
+	}
+	if queue, created, ranks, _, err = e.withoutHeld(ctx, tx, queue, created, ranks); err != nil {
 		return "", "", err
 	}
 	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
@@ -1271,6 +1285,9 @@ func (e *Engine) StartQueued(ctx context.Context) error {
 	if err := e.ReconcileDependencies(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := repolimit.Settle(ctx, e.p, e.Limits.RepositoryLimit, e.Now()); err != nil {
+		errs = append(errs, fmt.Errorf("repository limit holds: %w", err))
+	}
 	// Re-place first, so the runs it moves start on their new hosts in this pass.
 	if err := e.replaceQueued(ctx); err != nil {
 		errs = append(errs, err)
@@ -1365,6 +1382,21 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	c, err := e.loadCapacity(ctx, tx, host, "")
 	if err != nil {
 		return false, err
+	}
+	whole := queue
+	queue, created, ranks, waiting, err := e.withoutHeld(ctx, tx, queue, created, ranks)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range whole {
+		h, ok := waiting[r.ID]
+		if !ok {
+			continue
+		}
+		e.logAdmission(host, r.ID, "hold", h.Reason(), c.overrides.logSummary())
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, h.Reason()); err != nil {
+			return false, err
+		}
 	}
 	queue, created, ranks, err = applyScheduledBurstFairness(ctx, tx, host, c.limits.ScheduledBurstCap, queue, created, ranks)
 	if err != nil {

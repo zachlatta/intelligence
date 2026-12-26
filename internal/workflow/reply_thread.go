@@ -104,12 +104,18 @@ func withRetryOf(ctx context.Context, id string) context.Context {
 }
 
 // linkOriginTx records where r came from as soon as r exists: the proposal ctx approves
-// (started_run_id) or the failed run ctx retries (retried_from_run_id). A fixed-project run's
+// (started_run_id), the agent token ctx launches it with (agent_token_id) or the failed run ctx
+// retries (retried_from_run_id). A fixed-project run's
 // orchestrator prompt is written before the approval or retry finishes, and it reads them
 // (workflow_run_reply_threads) to find the thread its last step replies in.
 func linkOriginTx(ctx context.Context, tx pgx.Tx, r run) error {
 	if id, _ := ctx.Value(proposalKey{}).(string); id != "" {
 		if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET started_run_id = $2 WHERE id = $1 AND account_id = $3 AND started_run_id IS NULL", id, r.ID, r.Account); err != nil {
+			return err
+		}
+	}
+	if token := agentLaunchFrom(ctx).token; token != "" {
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET agent_token_id = $2 WHERE id = $1", r.ID, token); err != nil {
 			return err
 		}
 	}

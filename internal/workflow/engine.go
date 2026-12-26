@@ -1527,6 +1527,7 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 // orchestrator in it: a worktree of repo on the run's branch, or the home directory.
 func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo string) error {
 	r.Repo = repo
+	e.recordRepositoryHold(ctx, tx, r)
 	// A run started before clean titles has its raw first line; upgrade that to taskName while
 	// preserving an explicit title (such as one supplied via POST /api/workflow-api/runs).
 	if r.Title == "" || r.Title == firstLine(r.Input) {
@@ -2093,7 +2094,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				start_retry_at=NULL, start_retry_queued=false, updated_at=$3 WHERE id=$1`, r.ID, why, e.Now(), rk.Reason); err != nil {
 				return "", err
 			}
-			return "Project selected. The orchestrator is queued for host capacity. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
+			return "Project selected. The orchestrator is queued. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
 		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason, rk.Reason); err != nil {
 			return "", err

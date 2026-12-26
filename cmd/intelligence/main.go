@@ -234,6 +234,8 @@ type serverSettings struct {
 	// 0 or "off" turns it off): how long a run waits queued on a named host before the queue re-places it, once, on
 	// another eligible host with room. WORKFLOW_QUEUE_HEAVY_START_CHECKS ("on" or 1; default off):
 	// whether heavy runs that come together are held to the checks of internal/workflow/burst.go.
+	// WORKFLOW_QUEUE_REPOSITORY_LIMIT ("on" or 1; default off): whether new runs that agents launch
+	// wait while their repository has as many open runs as it lands in a day, or are only recorded.
 	QueueLimits workflow.Limits
 	// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT enable Web Push notifications for the PWA;
 	// unset turns Web Push off gracefully.
@@ -442,6 +444,9 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	}
 	if c.DevboxReconciler, c.DevboxDetector, err = devboxConfig(getenv); err != nil {
 		return c, err
+	}
+	if c.DevboxDetector != nil {
+		c.DevboxDetector.RepositoryLimit = c.QueueLimits.RepositoryLimit
 	}
 	if c.DevboxPDW, err = pdwtokens.ParseConfig(getenv); err != nil {
 		return c, err
@@ -674,6 +679,13 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 		l.HeavyStartChecks = true
 	default:
 		return l, fmt.Errorf("WORKFLOW_QUEUE_HEAVY_START_CHECKS %q: want on or off", v)
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_REPOSITORY_LIMIT")); v {
+	case "", "off", "0":
+	case "on", "1":
+		l.RepositoryLimit = true
+	default:
+		return l, fmt.Errorf("WORKFLOW_QUEUE_REPOSITORY_LIMIT %q: want on or off", v)
 	}
 	return l, nil
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/repolimit"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -110,22 +111,24 @@ type ApprovalOpts struct {
 // Detector watches primary-host workflow queues and proposes an on-demand auction devbox when
 // sustained queue pressure builds, leaving provisioning to explicit human approval.
 type Detector struct {
-	DB             *pgxpool.Pool
-	Reconciler     *Reconciler
-	ProviderName   string // default "hetzner_auction"
-	Push           webpush.Sender
-	Every          time.Duration // default DetectEvery (60 s)
-	QueueMinRuns   int           // default DefaultQueueMinRuns (2)
-	QueueShortWait time.Duration // default DefaultQueueShortWait (5 min)
-	QueueLongWait  time.Duration // default DefaultQueueLongWait (10 min)
-	ProposalTTL    time.Duration // default DefaultProposalTTL (30 min)
-	DenyCooldown   time.Duration // default DefaultDenyCooldown (30 min)
-	MinRAMGiB      int           // default DefaultMinRAMGiB (64)
-	HeavyRAMGiB    int           // default DefaultHeavyRAMGiB (128)
-	HeavyQueueRuns int           // default DefaultHeavyQueueRuns (6)
-	MinCPUs        int           // default DefaultMinCPUs (4)
-	EstWorkHours   float64       // default DefaultEstWorkHours (3.0)
-	PrimaryHosts   []string      // optional allowlist; empty means all non-ephemeral hosts
+	DB           *pgxpool.Pool
+	Reconciler   *Reconciler
+	ProviderName string // default "hetzner_auction"
+	Push         webpush.Sender
+	// RepositoryLimit is the queue's switch: a run that waits for its repository is no reason for a box.
+	RepositoryLimit bool
+	Every           time.Duration // default DetectEvery (60 s)
+	QueueMinRuns    int           // default DefaultQueueMinRuns (2)
+	QueueShortWait  time.Duration // default DefaultQueueShortWait (5 min)
+	QueueLongWait   time.Duration // default DefaultQueueLongWait (10 min)
+	ProposalTTL     time.Duration // default DefaultProposalTTL (30 min)
+	DenyCooldown    time.Duration // default DefaultDenyCooldown (30 min)
+	MinRAMGiB       int           // default DefaultMinRAMGiB (64)
+	HeavyRAMGiB     int           // default DefaultHeavyRAMGiB (128)
+	HeavyQueueRuns  int           // default DefaultHeavyQueueRuns (6)
+	MinCPUs         int           // default DefaultMinCPUs (4)
+	EstWorkHours    float64       // default DefaultEstWorkHours (3.0)
+	PrimaryHosts    []string      // optional allowlist; empty means all non-ephemeral hosts
 	// HostNamePrefix starts each box's name, <prefix>-YYYYMMDD-<6 hex> (NewHostName); default
 	// DefaultHostNamePrefix. Keep it the same as the provider's, whose shared-account sweep matches it.
 	HostNamePrefix string
@@ -776,8 +779,18 @@ func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int6
 		var c queuedCandidate
 		return c, row.Scan(&c.ID, &c.Host, &c.QueuedAt)
 	})
-	if err != nil || len(d.PrimaryHosts) == 0 {
-		return all, err
+	if err != nil {
+		return nil, err
+	}
+	if d.RepositoryLimit {
+		held, err := repolimit.Held(ctx, q, d.now())
+		if err != nil {
+			return nil, err
+		}
+		all = slices.DeleteFunc(all, func(c queuedCandidate) bool { _, ok := held[c.ID]; return ok })
+	}
+	if len(d.PrimaryHosts) == 0 {
+		return all, nil
 	}
 	return slices.DeleteFunc(all, func(c queuedCandidate) bool { return !slices.Contains(d.PrimaryHosts, c.Host) }), nil
 }

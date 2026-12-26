@@ -763,16 +763,13 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 					return err
 				}
 			}
-			runCtx := withOwnerBot(withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), proposalID), ownerBotID, ownerBotSlug)
+			runCtx := withAgentLaunch(withOwnerBot(withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), proposalID), ownerBotID, ownerBotSlug), cur.ID, input)
 			run, err := e.startRunWithDepsAndSecretsTx(runCtx, tx, cur.Account, *wid, input, host, repo, time.Time{}, deps, nil)
 			if err != nil {
 				return err
 			}
 			startedRunID = run
 			startedRunRef = run
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET agent_token_id = $2 WHERE id = $1`, run, cur.ID); err != nil {
-				return err
-			}
 			state, _ := json.Marshal(current)
 			if _, err := tx.Exec(ctx, `UPDATE workflow_proposals
 				SET status = 'applied', after_state = $2, decided_at = $3, started_run_id = $4,

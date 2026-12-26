@@ -347,7 +347,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if err != nil {
 			return err
 		}
-		runID, err := e.startRunWithDepsAndSecretsTx(withOwnerBot(ctx, ownerBotID, ownerBotSlug), tx, cur.Account, workflowID, input, "", repo, time.Time{}, deps, nil)
+		runID, err := e.startRunWithDepsAndSecretsTx(withAgentLaunch(withOwnerBot(ctx, ownerBotID, ownerBotSlug), cur.ID, input), tx, cur.Account, workflowID, input, "", repo, time.Time{}, deps, nil)
 		if err != nil {
 			return err
 		}
@@ -385,9 +385,6 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			if !slices.Contains(cur.LaunchRepos, have) {
 				return forbidden("this agent approval token launches only in %s; this run would work in %s", strings.Join(cur.LaunchRepos, ", "), have)
 			}
-		}
-		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET agent_token_id = $2 WHERE id = $1`, runID, cur.ID); err != nil {
-			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
