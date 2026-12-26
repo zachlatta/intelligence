@@ -149,6 +149,7 @@ type PromptInput struct {
 	NoSteward         bool           // no primary bot keeps About you up to date (another bot's turn)
 	ProfileNotes      []ProfileNote  // what other bots passed on for it, for the primary bot to add
 	ProfileNotesMore  int            // how many more of them wait
+	LiveFacts         string         // what the server read as the turn starts, for the primary bot's answer to the owner (live_facts.go)
 
 	Reflect *ReflectDigest // a reflection's: what happened since the last one
 }
@@ -375,6 +376,7 @@ approved (yours alone, across turns); never ask for create.
 			writeRoster(&t, in.Roster)
 		}
 	}
+	t.WriteString(in.LiveFacts)
 	switch {
 	case tr.Kind == KindReflect:
 		in.writeReflection(&t)

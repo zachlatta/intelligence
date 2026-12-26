@@ -61,6 +61,7 @@ type QuotaHeaders struct {
 type quotaWindow struct {
 	left, pace    float64
 	paced, passed bool
+	resetsAt      time.Time // as the headers say (LoginQuotas); zero: they do not
 }
 
 // quotaOf is the quota windows, by id, add up to.
@@ -94,7 +95,8 @@ func headerWindows(provider string, h map[string]string, now time.Time) map[stri
 	take := func(id string, length time.Duration, used float64, reset string) {
 		w := quotaWindow{left: max(100-used, 0)}
 		if sec, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64); err == nil && sec > 0 {
-			if left := time.Unix(sec, 0).Sub(now); left > 0 {
+			w.resetsAt = time.Unix(sec, 0)
+			if left := w.resetsAt.Sub(now); left > 0 {
 				w.pace, w.paced = w.left-100*left.Seconds()/length.Seconds(), true
 			} else {
 				w.left, w.passed = 100, true

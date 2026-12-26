@@ -371,6 +371,8 @@ type Engine struct {
 	// HomeZone is the zone of the owner's home and its guests (NOTIFY_TIME_ZONE), which a turn's
 	// prompt gives beside the owner's own when the two differ; nil: it gives the owner's alone.
 	HomeZone *time.Location
+	// PublicURL is the server's address (PUBLIC_URL), for the full links of the live facts; "": it gives paths.
+	PublicURL string
 
 	kick chan struct{}
 
@@ -698,8 +700,9 @@ type sentFile struct {
 	sum string
 }
 
-// startTurn queues the start of the account's queued turn id on its bot's runtime.
-func (e *Engine) startTurn(ctx context.Context, account int64, id string) error {
+// startTurnWith is startTurn with the live facts read for the turn (live_facts.go): nil asks for them, with
+// errWantsLiveFacts, when the turn starts now and needs them.
+func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, facts *liveFacts) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		var botID, lane, gateSum string
 		var gateData []byte
@@ -848,6 +851,13 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 					return nil, err
 				}
 			}
+		}
+		if wants, err := wantsLiveFactsTx(ctx, tx, b, t, in.Messages); err != nil {
+			return nil, err
+		} else if wants && facts == nil {
+			return nil, errWantsLiveFacts
+		} else if wants {
+			in.LiveFacts = facts.text(in.OwnerZone)
 		}
 		if t.Kind == KindReflect {
 			args.IsolatedSession = true // it takes no session, and leaves none to go on with

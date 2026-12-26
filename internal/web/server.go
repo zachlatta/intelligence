@@ -294,6 +294,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	}
 	a.botEngine = bot.NewEngine(a.bots)
 	a.botEngine.HomeZone = cfg.NotifyLocation
+	a.botEngine.PublicURL = cfg.PublicURL
 	a.botEngine.Models = a.wf     // a bot on a model group gets its model from the group's suggestions
 	a.botEngine.Changes = changes // a turn's agent going idle ends it at once, not at the next tick; a gate test wakes as its command finishes
 	if cfg.WorkflowContainerRuntime {

@@ -7302,6 +7302,30 @@ turn settling asks for the next as soon as it is due:
   (`None.` when it has none) and, for the primary bot, the live roster. The turn itself names the messages that went unanswered since
   the thread's last succeeded turn, without their files. An attachment reference in those messages, a goal
   or the roster is not resolved: only the turn's own files are sent.
+- **Live facts** (`internal/bot/live_facts.go`). A turn of the account's primary bot that answers the owner (a
+  message of theirs in a chat, or a topic that their post woke it in; no routine, goal round or other bot's
+  message) has a short block in its turn part, "Live facts, read by the server at ...", in the owner's zone, so
+  that it does not answer from memory:
+  - what needs the owner: each row of `needs_you`, then the waiting topics, the open decisions
+    (`bot_owner_posts`, also those that wait behind another) and every open urgent post that it
+    does not have, one line for each thing (urgent posts of the last 24 hours first; outcomes, `asked`, are not listed), with its full link (`PUBLIC_URL`; without it, a path);
+  - the runs that wait for a step only the owner can do (`workflow_run_wait_status.needs_owner`), listed only
+    when they are not among those;
+  - each machine's running, queued and waiting runs, free run slots ("no limit" for a host with none, where
+    `host_capacity.slots_free` is 0), free CPUs and memory and the age of that reading, over 3 minutes old "not
+    checked", as is CPUs or memory the host could not read in that minute; one that is away says so;
+  - each Claude login the gateway routes to: whether it is cooling now, and each quota window's percent used and
+    reset (`subbroker.LoginQuotas`, with the router's own reading of the quota headers in `gateway_login_state`, and `usage_pace`), over 15
+    minutes old "not checked";
+  - that Outliner proposals are not checked: the server cannot read them.
+
+  The facts are read when the turn really starts, also after a wait or a retry, before the transaction that starts
+  it and with the bot not locked: each source in a read-only transaction of its own, all within 0.9 seconds. One that
+  fails or is too slow says "not checked" and why (the server's log has the error), and the turn starts all the same; "none" is
+  only for a read that found nothing. Others' words are quoted, on one line, cut, with secrets redacted and
+  attachment references disabled. The block aims at 1,500 characters and is never over 2,500: a list that is cut
+  says how many it leaves out and where to read them. A message steered into a turn that is already running
+  brings no new block: no prompt is built for it.
 - **Reconciling.** A running turn ends when its agent has finished (`internal/bot/turn_end.go`): it is
   `idle` after it replied, kept quiet or answered otherwise (`transcript_entries` after the turn's
   `transcript_seq`), and that idle is news of this turn. A host's reports and its transcripts arrive apart,
