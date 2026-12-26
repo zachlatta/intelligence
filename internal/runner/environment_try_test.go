@@ -648,6 +648,43 @@ func TestATrysCloneIsTheCommit(t *testing.T) {
 	}
 }
 
+// A try starts from its packed commit even when its container is told of a saved copy too, which it
+// does not look for.
+func TestATryWithASavedCopyIsTheCommit(t *testing.T) {
+	t.Parallel()
+	repo, src := repoWith(t, map[string]string{"a.txt": "one\n"})
+	saved := gitT(t, src, "rev-parse", "HEAD")
+	gitT(t, src, "commit", "-q", "--allow-empty", "-m", "tried")
+	sha := gitT(t, src, "rev-parse", "HEAD")
+	made := testConfig(t, repo)
+	c, err := ConfigFromEnv(func(k string) string {
+		return map[string]string{EnvRunID: made.RunID, EnvRepo: made.Repo, EnvBranch: made.Branch, EnvIO: made.IO, EnvWork: made.Work,
+			EnvTry: "on", EnvSavedCopy: saved}[k]
+	})
+	if err != nil || !c.Try || c.SavedCopy != saved {
+		t.Fatalf("try %v, saved copy %q (%v)", c.Try, c.SavedCopy, err)
+	}
+	if _, err := writeTryCommit(t.Context(), gateEnv(t), src, "main", sha, filepath.Join(c.IO, TryCommitDir)); err != nil {
+		t.Fatal(err)
+	}
+	env, err := made.cleanGitEnv(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(c.Work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// There is no copy in the work directory, and no such origin: only the packed commit can serve.
+	to := filepath.Join(c.Work, "app")
+	base, start, err := c.cloneOnto(t.Context(), env, "file:///nowhere/app", to, true, false)
+	if err != nil || base != "main" || start != sha {
+		t.Fatalf("base %q, start %q (%v)", base, start, err)
+	}
+	if head := gitT(t, to, "rev-parse", "HEAD"); head != sha {
+		t.Errorf("HEAD is %s, want %s", head, sha)
+	}
+}
+
 // A run's credential renewed during a try ends the token the try had: it gets another.
 func TestATrySurvivesARenewedCredential(t *testing.T) {
 	t.Parallel()
