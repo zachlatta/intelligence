@@ -391,6 +391,24 @@ func explain(t *testing.T, p *pgxpool.Pool, sql string) planNode {
 	return plan[0].Plan
 }
 
+// asNew writes d's tables and indexes anew with the rows they have, and measures them. A test's database may be one
+// that others had before it: dbtest deletes their rows, but the pages those took stay (no autovacuum runs there),
+// and so do the statistics of a table that is empty now. Postgres plans by both, so the same view and rows
+// had a plan of up to 25 nodes more after some tests than after others.
+func asNew(t *testing.T, d dbtest.DB) {
+	t.Helper()
+	var tables string
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(format('public.%I', relname), ', ' ORDER BY relname) FROM pg_class
+		WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"DELETE FROM pg_statistic", "VACUUM (FULL, ANALYZE) " + tables} {
+		if _, err := d.Owner.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // How long Postgres plans needs_you grows with the size of its plan, on every new connection and for every
 // page's menu, and on a busy computer it was most of a read that ended in a statement timeout. The limits are a
 // tenth (the list) to a fifth over what the plans have now; the view had over three times as many nodes when it
@@ -400,9 +418,7 @@ func TestNeedsYouIsQuickToPlan(t *testing.T) {
 	d := dbtest.New(t)
 	_, ann, _ := twoAccounts(t, d)
 	seedNeedsYou(t, d, 1, "ann-host")
-	if _, err := d.Owner.Exec(ctx, "ANALYZE"); err != nil {
-		t.Fatal(err)
-	}
+	asNew(t, d)
 	for _, c := range []struct {
 		what, sql string
 		most      int
