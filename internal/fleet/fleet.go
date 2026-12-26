@@ -277,6 +277,29 @@ func (r *Registry) ListWithoutEntryCounts(ctx context.Context) ([]Host, error) {
 	return r.list(ctx, listOptions{})
 }
 
+// Host is one host as ListWithoutEntryCounts has it, or nil when there is none of that name.
+func (r *Registry) Host(ctx context.Context, host string) (*Host, error) {
+	return r.scoped(ctx, listScope{host: host})
+}
+
+// Workspace is one workspace of a host with its agents, as ListWithoutEntryCounts has it, or nil
+// when the host has none of that id. It reads that one workspace, not the fleet.
+func (r *Registry) Workspace(ctx context.Context, host, id string) (*WorkspaceAgents, error) {
+	h, err := r.scoped(ctx, listScope{host: host, workspace: id})
+	if err != nil || h == nil || len(h.Workspaces) == 0 {
+		return nil, err
+	}
+	return &h.Workspaces[0], nil
+}
+
+func (r *Registry) scoped(ctx context.Context, scope listScope) (*Host, error) {
+	hosts, err := r.list(ctx, listOptions{scope: scope})
+	if err != nil || len(hosts) == 0 {
+		return nil, err
+	}
+	return &hosts[0], nil
+}
+
 // AgentWorkspace finds agent agentID on host, including a run's or a bot's archived agents, for transcript
 // navigation (List, the live fleet, leaves them out, so they do not appear active or offer
 // workspaces to reuse): the agent, its workspace (with all its agents, in List's order) and the

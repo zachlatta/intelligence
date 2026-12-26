@@ -202,10 +202,17 @@ var indexTmpl = template.Must(template.Must(template.New("index").Funcs(localFun
 	"plural":         plural,
 	"allAgents":      allAgents,
 	"idleWorkspaces": idleWorkspaces,
-	"openWorkspace":  openWorkspace,
-	"running":        runningAgents,
-	"working":        working,
-	"losesChanges":   losesChanges,
+	"foldWorkspaces": foldWorkspaces,
+	"workspaceRows": func(host string, list []fleet.WorkspaceAgents, res *fleet.HostNow, now time.Time) workspaceRows {
+		return workspaceRows{Host: host, Workspaces: list, Mem: res, Now: now}
+	},
+	"openWorkspace": openWorkspace,
+	"agentRows": func(host string, agents []fleet.AgentView, res *fleet.HostNow, now time.Time) agentRows {
+		return agentRows{Host: host, Agents: agents, Mem: res, Now: now}
+	},
+	"running":      runningAgents,
+	"working":      working,
+	"losesChanges": losesChanges,
 	"optInt": func(v *int) string {
 		if v == nil {
 			return ""
@@ -525,6 +532,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /api/usage", a.read(func(v viewer) http.HandlerFunc { return usageAPI(v.reg) }))
 	mux.HandleFunc("GET /hosts/{host}/workspaces/new", a.page(func(v viewer) http.HandlerFunc { return newWorkspacePage(cfg, v.reg) }))
 	mux.HandleFunc("GET /hosts/{host}/workspaces/{ws}/agents/new", a.page(func(v viewer) http.HandlerFunc { return newAgentPage(cfg, v.reg) }))
+	mux.HandleFunc("GET /hosts/{host}/workspaces/{ws}/agents", a.read(func(v viewer) http.HandlerFunc { return workspaceAgentsList(cfg, v.reg) }))
+	mux.HandleFunc("GET /hosts/{host}/older-workspaces", a.read(func(v viewer) http.HandlerFunc { return olderWorkspacesList(v.reg) }))
+	mux.HandleFunc("GET /hosts/{host}/idle-workspaces", a.read(func(v viewer) http.HandlerFunc { return idleWorkspacesList(v.reg) }))
 	mux.HandleFunc("GET /hosts/{host}/agents/{agent}", a.page(func(v viewer) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { transcriptPage(cfg, v.reg, w, r) }
 	}))
@@ -791,6 +801,105 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 	}
 }
 
+// agentRows is what index.html's "agentList" shows: agents of one workspace on Host.
+type agentRows struct {
+	Host   string
+	Agents []fleet.AgentView
+	Mem    *fleet.HostNow // for each agent's memory
+	Now    time.Time
+}
+
+// workspaceAgentsList sends the list of one workspace's agents, as HTML: the Hosts page leaves it
+// out of a closed workspace and loads it when the workspace is opened.
+func workspaceAgentsList(cfg Config, reg *fleet.Registry) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host := r.PathValue("host")
+		ws, err := reg.Workspace(r.Context(), host, r.PathValue("ws"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if ws == nil {
+			http.NotFound(w, r)
+			return
+		}
+		mem, err := reg.AgentMemory(r.Context(), host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		hostsFragment(w, "agentList", agentRows{Host: host, Agents: ws.Agents, Mem: &fleet.HostNow{AgentMem: mem}, Now: cfg.Now()})
+	}
+}
+
+// idleWorkspacesList sends the list of a host's workspaces without agents, as HTML, for the Hosts
+// page to load when their count is opened.
+func idleWorkspacesList(reg *fleet.Registry) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, err := reg.Host(r.Context(), r.PathValue("host"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if host == nil {
+			http.NotFound(w, r)
+			return
+		}
+		hostsFragment(w, "idleList", map[string]any{"Host": host.Report.Name, "Workspaces": idleWorkspaces(*host)})
+	}
+}
+
+// workspaceRows is what index.html's "workspaceList" shows: workspaces of Host with agents.
+type workspaceRows struct {
+	Host       string
+	Workspaces []fleet.WorkspaceAgents
+	Mem        *fleet.HostNow // for the agents of the open ones
+	Now        time.Time
+	More       int // how many the next page has
+}
+
+// olderPage is how many of a host's older closed workspaces the Hosts page loads at a time.
+const olderPage = 100
+
+// olderWorkspacesList sends a host's older closed workspaces (foldWorkspaces), as HTML, for the Hosts
+// page to load when their count is opened: limit (olderPage) of them from offset on, and more when
+// they are to reach the workspace that through names.
+func olderWorkspacesList(reg *fleet.Registry) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, err := reg.Host(r.Context(), r.PathValue("host"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if host == nil {
+			http.NotFound(w, r)
+			return
+		}
+		older := foldWorkspaces(*host).Older
+		q := r.URL.Query()
+		from, _ := strconv.Atoi(q.Get("offset"))
+		from = min(max(from, 0), len(older))
+		older = older[from:]
+		n, _ := strconv.Atoi(q.Get("limit"))
+		if n <= 0 {
+			n = olderPage
+		}
+		if id := q.Get("through"); id != "" {
+			if i := slices.IndexFunc(older, func(ws fleet.WorkspaceAgents) bool { return ws.ID == id }); i >= n {
+				n = (i/olderPage + 1) * olderPage
+			}
+		}
+		n = min(n, len(older))
+		hostsFragment(w, "workspaceList", workspaceRows{Host: host.Report.Name, Workspaces: older[:n], More: min(olderPage, len(older)-n)})
+	}
+}
+
+func hostsFragment(w http.ResponseWriter, name string, data any) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = indexTmpl.ExecuteTemplate(w, name, data)
+}
+
 // short is a commit id cut to 12 characters for display; anything shorter is kept whole.
 func short(v string) string {
 	if len(v) > 12 {
@@ -876,6 +985,58 @@ func allAgents(b fleet.Host) []fleet.AgentView {
 		out = append(out, w.Agents...)
 	}
 	return out
+}
+
+// closedShown is how many of its newest closed workspaces a host shows on the Hosts page.
+const closedShown = 20
+
+// folds is a host's workspaces with agents: those the Hosts page shows, and those behind a count.
+type folds struct{ Shown, Older []fleet.WorkspaceAgents }
+
+// foldWorkspaces puts the open workspaces first, then the closed ones by their agents' latest
+// activity. Of these, the ones after the closedShown newest are older, but for any that archiving
+// would take work from (an agent on a turn, or uncommitted changes): those are always shown.
+func foldWorkspaces(b fleet.Host) folds {
+	var out folds
+	var closed []fleet.WorkspaceAgents
+	for _, w := range b.Workspaces {
+		switch {
+		case len(w.Agents) == 0:
+		case openWorkspace(w):
+			out.Shown = append(out.Shown, w)
+		default:
+			closed = append(closed, w)
+		}
+	}
+	slices.SortStableFunc(closed, func(a, b fleet.WorkspaceAgents) int { return lastActivity(b).Compare(lastActivity(a)) })
+	n := 0
+	for _, w := range closed {
+		always := losesChanges(w) || runningAgents(w.Agents) > 0
+		if !always {
+			n++
+		}
+		if always || n <= closedShown {
+			out.Shown = append(out.Shown, w)
+		} else {
+			out.Older = append(out.Older, w)
+		}
+	}
+	return out
+}
+
+// lastActivity is when an agent of w was last updated, or made when its host does not say.
+func lastActivity(w fleet.WorkspaceAgents) time.Time {
+	var last time.Time
+	for _, a := range w.Agents {
+		at := a.UpdatedAt
+		if at.IsZero() {
+			at = a.CreatedAt
+		}
+		if at.After(last) {
+			last = at
+		}
+	}
+	return last
 }
 
 func idleWorkspaces(b fleet.Host) []fleet.WorkspaceAgents {

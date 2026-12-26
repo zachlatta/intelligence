@@ -241,7 +241,7 @@ func TestNewWorkspacePageOffersTheHostsRepositories(t *testing.T) {
 func TestHomePageLinksToSpawning(t *testing.T) {
 	t.Parallel()
 	h, _ := cmdServer(t)
-	home := get(t, h, "/hosts", nil).Body.String()
+	home := okPage(t, h, "/hosts") + okPage(t, h, idlePath)
 	for _, want := range []string{`href="` + newAgentPath + `"`, `href="/hosts/host-1/workspaces/w-idle/agents/new"`,
 		`href="/hosts/host-1/workspaces/new"`, `href="/account#add"`} {
 		if !strings.Contains(home, want) {

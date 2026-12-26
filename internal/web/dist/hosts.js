@@ -981,6 +981,336 @@
     };
   }
 
+  // internal/web/ts/hosts/tree.ts
+  var PAGE = 100;
+  var KEY = "hosts-tree";
+  var kept = { open: new Set, closed: new Set, shown: new Map };
+  var wanted = null;
+  var following = false;
+  var bodyOf = (d) => d.querySelector(":scope > .lazy-body");
+  var isListed = (body) => body.dataset.listed === "1";
+  var foldsIn = (root) => root.querySelectorAll("details[id]");
+  var rowsOf = (d) => d.querySelectorAll(":scope > .lazy-body > details.ws").length;
+  function newBody() {
+    const body = document.createElement("div");
+    body.className = "lazy-body";
+    return body;
+  }
+  function listURL(d) {
+    const host = "/hosts/" + encodeURIComponent(d.dataset.host ?? "");
+    if (d.dataset.lazy === "idle")
+      return host + "/idle-workspaces";
+    if (d.dataset.lazy === "older")
+      return host + "/older-workspaces";
+    return host + "/workspaces/" + encodeURIComponent(d.dataset.workspace ?? "") + "/agents";
+  }
+  function note(role, text) {
+    const p = document.createElement("p");
+    p.className = role === "alert" ? "lazy-note err" : "lazy-note";
+    p.setAttribute("role", role);
+    p.textContent = text;
+    return p;
+  }
+  var inHand = (root) => root.querySelector("button[data-archive][data-armed], button[data-archive]:disabled") !== null;
+  function placeNow() {
+    if (window.scrollY <= 0)
+      return null;
+    let place = { id: "", top: 0, y: window.scrollY };
+    for (const d of document.querySelectorAll("#tree details[id]")) {
+      if (d.getClientRects().length === 0)
+        continue;
+      const top = d.getBoundingClientRect().top;
+      if (top > 60)
+        break;
+      place = { id: d.id, top, y: window.scrollY };
+    }
+    return place;
+  }
+  function goTo(place) {
+    if (!place)
+      return;
+    const at = place.id ? document.getElementById(place.id) : null;
+    if (at)
+      window.scrollBy(0, at.getBoundingClientRect().top - place.top);
+    else
+      window.scrollTo(0, place.y);
+  }
+  function changing(change) {
+    const place = wanted ?? placeNow();
+    change();
+    goTo(place);
+  }
+  function settle(root) {
+    const stale = [];
+    for (const d of foldsIn(root)) {
+      const cur = document.getElementById(d.id);
+      if (cur instanceof HTMLDetailsElement) {
+        d.open = cur.open;
+        if (d.open && d.dataset.lazy) {
+          if (d.dataset.lazy === "older")
+            kept.shown.set(d.id, rowsOf(cur));
+          let body = bodyOf(cur);
+          const list = cur.querySelector(":scope > ul");
+          if (!body && list) {
+            body = newBody();
+            body.dataset.listed = "1";
+            body.append(list);
+          }
+          if (body) {
+            for (const row of foldsIn(body))
+              if (root.querySelector("#" + CSS.escape(row.id)))
+                row.remove();
+            d.append(body);
+          }
+        }
+      } else if (kept.open.has(d.id))
+        d.open = true;
+      else if (kept.closed.has(d.id))
+        d.open = false;
+      kept.open.delete(d.id);
+      kept.closed.delete(d.id);
+      if (d.open && d.dataset.lazy)
+        stale.push(d);
+    }
+    return stale;
+  }
+  var loads = new WeakMap;
+  async function load(d, through = "") {
+    const turn = (loads.get(d) ?? 0) + 1;
+    loads.set(d, turn);
+    const over = () => !d.isConnected || loads.get(d) !== turn;
+    const body = bodyOf(d) ?? newBody();
+    if (!body.parentElement)
+      d.append(body);
+    const listed = isListed(body);
+    if (!listed)
+      body.replaceChildren(note("status", "Loading…"));
+    body.setAttribute("aria-busy", "true");
+    let url = listURL(d);
+    if (d.dataset.lazy === "older") {
+      const q = new URLSearchParams;
+      const shown = Math.max(rowsOf(d), kept.shown.get(d.id) ?? 0);
+      if (shown > PAGE)
+        q.set("limit", String(shown));
+      if (through)
+        q.set("through", through);
+      if (q.toString())
+        url += "?" + q;
+    }
+    let inside = [];
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (res.status === 401 && !listed) {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+        return;
+      }
+      if (!res.ok)
+        throw new Error("status " + res.status);
+      const html = await res.text();
+      if (over())
+        return;
+      if (!inHand(body)) {
+        const next = document.createElement("template");
+        next.innerHTML = html;
+        changing(() => {
+          inside = settle(next.content);
+          body.replaceChildren(next.content);
+          body.dataset.listed = "1";
+        });
+        kept.shown.delete(d.id);
+      }
+    } catch {
+      if (over() || listed)
+        return;
+      if (!d.open) {
+        body.remove();
+        return;
+      }
+      const again = document.createElement("button");
+      again.type = "button";
+      again.className = "btn ghost sm";
+      again.textContent = "Try again";
+      again.addEventListener("click", () => {
+        d.querySelector("summary")?.focus();
+        load(d, through);
+      });
+      const failed = note("alert", "Could not load this list. ");
+      failed.append(again);
+      body.replaceChildren(failed);
+    } finally {
+      if (!over())
+        body.removeAttribute("aria-busy");
+    }
+    await Promise.all(inside.map((f) => load(f)));
+  }
+  async function showMore(button) {
+    const d = button.closest("details[data-lazy=older]");
+    const line = button.parentElement;
+    if (!d || !line || button.disabled)
+      return;
+    button.disabled = true;
+    line.querySelector("[role]")?.remove();
+    try {
+      const res = await fetch(listURL(d) + "?offset=" + rowsOf(d), { cache: "no-store" });
+      if (!res.ok)
+        throw new Error("status " + res.status);
+      const next = document.createElement("template");
+      next.innerHTML = await res.text();
+      if (!button.isConnected)
+        return;
+      for (const row of foldsIn(next.content))
+        if (document.getElementById(row.id))
+          row.remove();
+      const first = next.content.querySelector("summary");
+      const inside = settle(next.content);
+      line.replaceWith(next.content);
+      first?.focus({ preventScroll: true });
+      for (const f of inside)
+        load(f);
+    } catch {
+      button.disabled = false;
+      const failed = document.createElement("span");
+      failed.setAttribute("role", "alert");
+      failed.textContent = " Could not load more.";
+      line.append(failed);
+    }
+  }
+  async function follow() {
+    let id = location.hash.slice(1);
+    try {
+      id = decodeURIComponent(id);
+    } catch {}
+    if (!id.startsWith("ws-") || document.getElementById(id))
+      return;
+    for (const row of document.querySelectorAll("details[data-lazy=older]")) {
+      const before = "ws-" + (row.dataset.host ?? "") + "-";
+      if (!id.startsWith(before))
+        continue;
+      const host = row.parentElement?.closest("details");
+      if (host)
+        host.open = true;
+      following = true;
+      try {
+        const loaded = load(row, id.slice(before.length));
+        row.open = true;
+        await loaded;
+      } finally {
+        following = false;
+      }
+      const at = document.getElementById(id);
+      if (!at)
+        continue;
+      wanted = null;
+      at.scrollIntoView();
+      return;
+    }
+  }
+  function toggled(d) {
+    const body = bodyOf(d);
+    if (d.open && !body)
+      load(d);
+    if (!d.open && body && !isListed(body) && body.querySelector("[role=alert]"))
+      body.remove();
+  }
+  function keep() {
+    const open = new Set(kept.open);
+    const closed = new Set(kept.closed);
+    const shown = new Map(kept.shown);
+    for (const d of document.querySelectorAll("#tree details[id]")) {
+      if (d.open)
+        open.add(d.id);
+      else if (!d.dataset.lazy)
+        closed.add(d.id);
+      if (d.dataset.lazy === "older" && rowsOf(d))
+        shown.set(d.id, rowsOf(d));
+    }
+    try {
+      sessionStorage.setItem(KEY, JSON.stringify({ open: [...open], closed: [...closed], shown: [...shown], place: wanted ?? placeNow() }));
+    } catch {}
+  }
+  async function restore() {
+    try {
+      const was = JSON.parse(sessionStorage.getItem(KEY) ?? "null");
+      if (!was)
+        return false;
+      kept = { open: new Set(was.open), closed: new Set(was.closed), shown: new Map(was.shown) };
+      wanted = was.place;
+    } catch {
+      return false;
+    }
+    const stale = [];
+    for (const d of document.querySelectorAll("#tree details[id]")) {
+      if (kept.open.delete(d.id))
+        d.open = true;
+      if (kept.closed.delete(d.id))
+        d.open = false;
+      if (d.open && d.dataset.lazy)
+        stale.push(d);
+    }
+    goTo(wanted);
+    await Promise.all(stale.map((d) => load(d)));
+    if (document.readyState !== "complete")
+      await new Promise((ok) => addEventListener("load", ok, { once: true }));
+    for (let i = 0;i < 2; i++) {
+      goTo(wanted);
+      await new Promise((ok) => requestAnimationFrame(ok));
+    }
+    goTo(wanted);
+    wanted = null;
+    return true;
+  }
+  var reloaded = () => {
+    const nav = performance.getEntriesByType?.("navigation")[0];
+    return nav?.type === "reload" || nav?.type === "back_forward";
+  };
+  async function mountTree(again = reloaded()) {
+    kept = { open: new Set, closed: new Set, shown: new Map };
+    wanted = null;
+    document.addEventListener("toggle", (e) => {
+      if (e.target instanceof HTMLDetailsElement && e.target.dataset.lazy)
+        toggled(e.target);
+    }, true);
+    document.addEventListener("click", (e) => {
+      const button = e.target instanceof Element ? e.target.closest("button[data-more]") : null;
+      if (button)
+        showMore(button);
+    });
+    for (const moves of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+      document.addEventListener(moves, () => wanted = null, { passive: true });
+    }
+    addEventListener("pagehide", keep);
+    addEventListener("hashchange", () => void follow());
+    if (!again || !await restore())
+      await follow();
+    for (const d of document.querySelectorAll("details[data-lazy][open]"))
+      toggled(d);
+  }
+  async function refreshTree() {
+    const busy = () => wanted !== null || following || inHand(document) || document.querySelector("form.admission-form:not([hidden])") !== null;
+    if (busy())
+      return;
+    try {
+      const res = await fetch(location.href, { cache: "no-store" });
+      if (!res.ok)
+        return;
+      const next = new DOMParser().parseFromString(await res.text(), "text/html").getElementById("tree");
+      const tree = document.getElementById("tree");
+      if (!next || !tree || busy())
+        return;
+      let stale = [];
+      changing(() => {
+        for (const d of tree.querySelectorAll("details.ws[open]")) {
+          if (!next.querySelector("#" + CSS.escape(d.id)))
+            kept.open.add(d.id);
+        }
+        stale = settle(next);
+        tree.replaceWith(next);
+      });
+      for (const d of stale)
+        load(d);
+    } catch {}
+  }
+
   // internal/web/ts/hosts.ts
   var devboxes = document.getElementById("devboxes");
   if (devboxes) {
@@ -1092,24 +1422,6 @@
       }
     }
   });
-  setInterval(async () => {
-    if (document.querySelector("button[data-archive][data-armed], button[data-archive]:disabled, form.admission-form:not([hidden])")) {
-      return;
-    }
-    try {
-      const res = await fetch(location.href, { cache: "no-store" });
-      if (!res.ok)
-        return;
-      const next = new DOMParser().parseFromString(await res.text(), "text/html").getElementById("tree");
-      const tree = document.getElementById("tree");
-      if (!next || !tree)
-        return;
-      for (const d of next.querySelectorAll("details[id]")) {
-        const cur = document.getElementById(d.id);
-        if (cur instanceof HTMLDetailsElement)
-          d.open = cur.open;
-      }
-      tree.replaceWith(next);
-    } catch {}
-  }, 15000);
+  mountTree();
+  setInterval(() => void refreshTree(), 15000);
 })();

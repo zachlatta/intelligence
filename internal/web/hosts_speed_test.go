@@ -25,7 +25,7 @@ func TestFleetPagesDoNotReadTranscriptEntries(t *testing.T) {
 	eventually(t, "the host to be offline", func() bool {
 		return countRows(t, d, `SELECT count(*) FROM host_status WHERE name = 'host-1' AND NOT online`) == 1
 	})
-	paths := []string{"/hosts", "/resources", "/schedules", "/hosts/host-1/workspaces/new", "/hosts/host-1/workspaces/w-app/agents/new"}
+	paths := []string{"/hosts", docsAgentsPath, idlePath, "/resources", "/schedules", "/hosts/host-1/workspaces/new", "/hosts/host-1/workspaces/w-app/agents/new"}
 	before := map[string]string{}
 	for _, path := range paths {
 		before[path] = okPage(t, h, path)

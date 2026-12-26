@@ -68,7 +68,7 @@ func TestEachAccountSeesOnlyItsOwnHosts(t *testing.T) {
 		t.Errorf("bob's home page misses his host")
 	}
 	// someone's agent's pages are not found for bob
-	for _, path := range []string{"/hosts/host-1/agents/" + agentA1, "/hosts/host-1/workspaces/new", newAgentPath} {
+	for _, path := range []string{"/hosts/host-1/agents/" + agentA1, "/hosts/host-1/workspaces/new", newAgentPath, docsAgentsPath, idlePath} {
 		if rec := call(t, h, http.MethodGet, path, "", nil, asBob); rec.Code != http.StatusNotFound {
 			t.Errorf("bob GET %s: %d, want 404", path, rec.Code)
 		}
@@ -224,7 +224,7 @@ func TestAKeylessHostJoinsAndReports(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if page := get(t, h, "/hosts", nil).Body.String(); strings.Contains(page, "fresh-host") && strings.Contains(page, "w-app") {
+		if page := get(t, h, "/hosts", nil).Body.String(); strings.Contains(page, "fresh-host") && strings.Contains(page, "1 workspace without agents") {
 			break
 		}
 		if time.Now().After(deadline) {

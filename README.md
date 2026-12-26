@@ -10028,9 +10028,20 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   that would stop a running agent, or remove a worktree with uncommitted changes, asks again: the
   button turns red and says why, and a second click within 5 seconds archives.
   Hosts start open, and so do workspaces with an agent running or needing attention; workspaces without
-  agents are folded under a count. Problems (Paseo not connected, a client not on the server's version)
-  show under the host. The tree refreshes in place every 15 seconds and keeps what was opened or closed.
+  agents are folded under a count. Each host shows its 20 closed workspaces with the newest agent
+  activity, and any whose worktree has uncommitted changes; the rest are folded under a count of
+  older closed workspaces. The page holds the agents of the workspaces that start open; what is
+  folded loads when it is opened (the three routes below), with **Try again** when that fails. A
+  link to an older workspace (`/hosts#ws-<host>-<id>`) opens it there. Problems (Paseo not connected, a client not on the server's version)
+  show under the host. The tree refreshes in place every 15 seconds and keeps what was opened or closed, as a reload
+  does, and the place on the page.
   Above it, Plans: every login with each window's % left, its reset, pace and the hosts using it.
+- `GET /hosts/{host}/workspaces/{ws}/agents`: one workspace's agents;
+  `GET /hosts/{host}/older-workspaces`: a host's older closed workspaces, `limit` (100) from `offset`
+  on, or as many as reach the one `through` names; and
+  `GET /hosts/{host}/idle-workspaces`: a host's workspaces without agents. Each comes as the HTML list that
+  the Hosts page puts in when the reader opens it. Signed-in session only; 404 for a host or
+  workspace that is not the account's.
 - `GET /schedules`: every schedule on each of the account's hosts: what it runs, when (in words for
   common cron expressions), its next run in its own time zone, its newest run and run counts, with
   Pause or Resume, Run now and Delete, and a link to make one on each host.

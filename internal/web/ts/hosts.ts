@@ -3,6 +3,7 @@
 
 import { mountDevboxWork } from "./hosts/devbox_work";
 import { mountDevboxes } from "./hosts/devboxes";
+import { mountTree, refreshTree } from "./hosts/tree";
 import { clearOfflineData } from "./lib/offline_clear";
 
 const devboxes = document.getElementById("devboxes");
@@ -118,27 +119,6 @@ document.addEventListener("submit", async (e) => {
   }
 });
 
-// Refresh the tree in place every 15 seconds, keeping whatever the reader opened or closed.
-setInterval(async () => {
-  if (
-    document.querySelector(
-      "button[data-archive][data-armed], button[data-archive]:disabled, form.admission-form:not([hidden])",
-    )
-  ) {
-    return; // an archive or admission edit in hand
-  }
-  try {
-    const res = await fetch(location.href, { cache: "no-store" });
-    if (!res.ok) return;
-    const next = new DOMParser().parseFromString(await res.text(), "text/html").getElementById("tree");
-    const tree = document.getElementById("tree");
-    if (!next || !tree) return;
-    for (const d of next.querySelectorAll<HTMLDetailsElement>("details[id]")) {
-      const cur = document.getElementById(d.id);
-      if (cur instanceof HTMLDetailsElement) d.open = cur.open;
-    }
-    tree.replaceWith(next);
-  } catch {
-    // ignore transient refresh failures
-  }
-}, 15000);
+// Folded lists load when they are opened, and the tree refreshes in place every 15 seconds.
+void mountTree();
+setInterval(() => void refreshTree(), 15000);

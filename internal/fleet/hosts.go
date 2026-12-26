@@ -229,6 +229,23 @@ type ProbeRow struct {
 	ReceivedAt time.Time `json:"receivedAt"`
 }
 
+// AgentMemory is one host's HostNow.AgentMem: its agents with a minute in the last 3, and their most memory.
+func (r *Registry) AgentMemory(ctx context.Context, host string) (map[string]int64, error) {
+	rows, err := r.p.Query(ctx, `SELECT DISTINCT ON (agent_id) agent_id, mem_max FROM agent_minutes
+		WHERE host = $1 AND minute > now() - interval '3 minutes' ORDER BY agent_id, minute DESC`, host)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	var id string
+	var mem int64
+	_, err = pgx.ForEachRow(rows, []any{&id, &mem}, func() error {
+		out[id] = mem
+		return nil
+	})
+	return out, err
+}
+
 func (r *Registry) HostResources(ctx context.Context) (map[string]*HostNow, error) {
 	out := map[string]*HostNow{}
 	get := func(host string) *HostNow {

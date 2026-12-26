@@ -192,7 +192,7 @@ func TestReportedHostIsListedInTheAPIAndOnTheHomePage(t *testing.T) {
 
 	page := get(t, h, "/hosts", nil).Body.String()
 	for _, want := range []string{"host-1", "online", "1 running, 2 idle", "Login fix", "example/app",
-		"Fix the &lt;b&gt;login&lt;/b&gt; page", "claude-opus-5-5", "Write notes", "needs attention"} {
+		"Fix the &lt;b&gt;login&lt;/b&gt; page", "claude-opus-5-5", "Docs", "needs attention"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("home page misses %q", want)
 		}
@@ -242,10 +242,10 @@ func TestHomePageNestsAgentsInTheirWorkspaces(t *testing.T) {
 	h, _ := dbServer(t)
 	sendReport(t, h, sampleReport)
 	page := get(t, h, "/hosts", nil).Body.String()
-	app, run, audit, docs, notes := strings.Index(page, "Login fix"), strings.Index(page, "a100000"),
-		strings.Index(page, "a300000"), strings.Index(page, "Docs"), strings.Index(page, "a200000")
-	if !(app >= 0 && app < run && run < audit && audit < docs && docs < notes) {
-		t.Fatalf("want Login fix (running a1, then a3) before Docs (a2): %d %d %d %d %d", app, run, audit, docs, notes)
+	app, run, audit, docs := strings.Index(page, "Login fix"), strings.Index(page, "a100000"),
+		strings.Index(page, "a300000"), strings.Index(page, "Docs")
+	if !(app >= 0 && app < run && run < audit && audit < docs) {
+		t.Fatalf("want Login fix (running a1, then a3) before Docs: %d %d %d %d", app, run, audit, docs)
 	}
 	if strings.Contains(page, "<b>login</b>") {
 		t.Errorf("agent names must be escaped")
@@ -257,8 +257,7 @@ func TestHomePageFoldsWorkspacesWithoutAgents(t *testing.T) {
 	h, _ := dbServer(t)
 	sendReport(t, h, sampleReport)
 	page := get(t, h, "/hosts", nil).Body.String()
-	fold, quiet := strings.Index(page, "1 workspace without agents"), strings.Index(page, "Quiet checkout")
-	if fold < 0 || quiet < fold {
+	if !strings.Contains(page, "1 workspace without agents") || strings.Contains(page, "Quiet checkout") {
 		t.Errorf("a workspace with no agents should be folded away under a count")
 	}
 }
@@ -347,11 +346,10 @@ func TestHomePageShowsWorkspaceTags(t *testing.T) {
 	if !strings.Contains(app[:strings.Index(app, "</summary>")], tag) {
 		t.Errorf("a tagged workspace should show its tag in its summary")
 	}
-	idle := page[strings.Index(page, `id="idle-host-1"`):]
-	if !strings.Contains(idle[:strings.Index(idle, "</details>")], tag) {
+	if strings.Count(okPage(t, h, idlePath), tag) != 1 {
 		t.Errorf("a tagged workspace without agents should show its tag too")
 	}
-	if strings.Count(page, tag) != 2 {
+	if strings.Count(page, tag) != 1 {
 		t.Errorf("only the tagged workspaces should show a tag: %d", strings.Count(page, tag))
 	}
 }

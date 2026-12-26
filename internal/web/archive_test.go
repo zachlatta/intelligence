@@ -9,7 +9,7 @@ import (
 func TestHomePageArchivesWorkspacesAndAgentsThroughTheCommandsAPI(t *testing.T) {
 	t.Parallel()
 	h := reported(t)
-	page := get(t, h, "/hosts", nil).Body.String()
+	page := okPage(t, h, "/hosts") + okPage(t, h, docsAgentsPath) + okPage(t, h, idlePath)
 	for _, want := range []string{
 		// w-app has two agents, one running, and uncommitted changes in its worktree
 		`data-archive="workspace" data-host="host-1" data-id="w-app" data-name="Login fix" data-agents="2" data-running="1" data-dirty="1"`,
