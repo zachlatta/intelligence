@@ -1,0 +1,8 @@
+{
+  "id": "bots-close-finished-topics",
+  "released": "2026-12-27",
+  "title": "Bots close their finished topics in Channels",
+  "summary": "Once a day, in a turn it has anyway, a bot is now shown its own open topics that nobody has written in for a day, and resolves the ones that are finished with what was decided. Topics that wait on you, or that a bot is at work in, are left alone, and Intelligence never closes one by itself. Look in Channels, at /bots/channels.",
+  "media": "bots-close-finished-topics.png",
+  "mediaAlt": "A topic in Channels on a local instance with throwaway data: Garden Bot asked Shed Bot about room for two hoses, Shed Bot answered, and two days later Garden Bot resolved the topic with the decision."
+}

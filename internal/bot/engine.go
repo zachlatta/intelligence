@@ -974,6 +974,11 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		if in.Unsaved, err = tellUnsaved(ctx, tx, b.ID, t.ID); err != nil {
 			return nil, err
 		}
+		if !decision { // which has a deadline
+			if in.IdleTopics, err = idleTopicsTx(ctx, tx, account, b, t, cmp.Or(in.OwnerZone, e.HomeZone, time.UTC), now); err != nil {
+				return nil, err
+			}
+		}
 		fixed, group, groupName, prefer := turnModel{b.Provider, b.Model, b.Thinking}, b.ModelGroupID, b.ModelGroup, b.PreferModel
 		if t.ModelClass == "background" {
 			group, groupName, prefer = b.BGModelGroupID, b.BGModelGroup, b.BGPreferModel
@@ -1302,9 +1307,9 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
 				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL, agent_wait_since = NULL,
-				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21
+				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20, away = $21, idle_topic_ids = $22::uuid[]
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != ""); err != nil {
+			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash, away != "", in.IdleTopics.ids()); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)

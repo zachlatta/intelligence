@@ -8834,6 +8834,13 @@ decision as summed up) and how many more turns bots may start in it. It lands do
 - *When it cannot start, or fails.* A topic's turn that waits its turn is only queued. One whose host
   cannot start it is tried again as any other, and past 10 minutes the alert (Execution, above) names
   the topic and links to it. One that ran and failed says so in its topic.
+- *A finished topic gets closed by its bot* (`internal/bot/comms_idle.go`). Once in each of the owner's days, a bot
+  that is let in is shown its own quiet topics: open ones it opened or carries, with no message for 24 hours, and no bot's turn
+  waiting or running there. One that waits on the owner is not among them. They stand at the end of the
+  prompt of a turn it has anyway (none is started for them; never a reflection, nor a proposal's decision, which has a deadline):
+  title, how long silent, the last thing said, and the command that resolves it, 5 at most, oldest first, with how
+  many more there are. The server closes no topic. `bot_turns.idle_topic_ids` says which turn was shown which; a turn that failed
+  or never started does not count, so the next one is shown them.
 - *Going back.* An older server knows nothing of `kind = 'comms'`. So a queued topic turn is kept with
   `start_retry_at` in the year 9999 (a trigger; the real time is `topic_due_at`), which the older
   server takes for a turn that is not due: it leaves it alone, and the bot's chat and routines go on.
