@@ -149,7 +149,7 @@ func TestHostAdmissionOverridePrecedenceAndReservedFloorEndToEnd(t *testing.T) {
 	hostMinuteWithSize(t, b2, now.Add(-time.Minute), 8, 20, 16*g, 6*g)
 
 	// host-1 queues because 6 GiB free minus 4 GiB peak = 2.0 GiB < 4.0 GiB reserved floor.
-	run1 := startRun(t, h, wf1, "Run on overridden host")
+	run1 := startNamed(t, h, wf1, "Run on overridden host", "host-1")
 	if s := runField(t, h, run1, "status"); s != "queued" {
 		t.Fatalf("host-1 run status = %v, want queued (reserved floor)", s)
 	}
@@ -177,7 +177,7 @@ func TestHostAdmissionOverridePrecedenceAndReservedFloorEndToEnd(t *testing.T) {
 	if rec := call(t, h, http.MethodPut, "/api/hosts/host-1/admission", `{"maxConcurrentRuns":1}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("PUT maxConcurrentRuns=1 = %d %s", rec.Code, rec.Body)
 	}
-	run1b := startRun(t, h, wf1, "Second run hits maxConcurrentRuns")
+	run1b := startNamed(t, h, wf1, "Second run hits maxConcurrentRuns", "host-1")
 	if s := runField(t, h, run1b, "status"); s != "queued" {
 		t.Fatalf("2nd run on host-1 with maxConcurrentRuns=1 status = %v, want queued", s)
 	}
@@ -223,7 +223,7 @@ func TestImmediateAndStartedByHandRespectHardOverrides(t *testing.T) {
 	hostMinuteWithSize(t, b2, now.Add(-time.Minute), 8, 92, 16*g, 6*g)
 
 	// host-1 immediate run MUST queue on hard overrides (reserved RAM + reserved CPUs).
-	imm1 := startRun(t, h, wfImm1, "Immediate on guarded host")
+	imm1 := startNamed(t, h, wfImm1, "Immediate on guarded host", "host-1")
 	if s := runField(t, h, imm1, "status"); s != "queued" {
 		t.Fatalf("immediate run on guarded host status = %v, want queued", s)
 	}
@@ -258,7 +258,7 @@ func TestImmediateAndStartedByHandRespectHardOverrides(t *testing.T) {
 	if s := runField(t, h, imm1, "status"); s == "queued" {
 		t.Fatalf("imm1 should dequeue once headroom returns, still queued: %v", runField(t, h, imm1, "queue_reason"))
 	}
-	imm1b := startRun(t, h, wfImm1, "Second immediate hits maxConcurrentRuns")
+	imm1b := startNamed(t, h, wfImm1, "Second immediate hits maxConcurrentRuns", "host-1")
 	if s := runField(t, h, imm1b, "status"); s != "queued" {
 		t.Fatalf("2nd immediate run with maxConcurrentRuns=1 status = %v, want queued", s)
 	}

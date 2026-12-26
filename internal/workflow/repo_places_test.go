@@ -102,3 +102,26 @@ func TestRepoPlacesSayWhatIsUnclear(t *testing.T) {
 		t.Errorf("without the run's other project: %q", got)
 	}
 }
+
+// A host has all another's repositories by what they are, not where: a second clone or a worktree is no
+// other repository, and one without a known origin is its path.
+func TestRepoPlacesHasAllOf(t *testing.T) {
+	t.Parallel()
+	home := map[string]repoFolder{"/a/app": {repository: "acme/app"}, "/a/app2": {repository: "acme/app"}, "/a/tree": {repository: "acme/tree", aside: true}, "/a/notes": {}}
+	for name, tc := range map[string]struct {
+		there map[string]repoFolder
+		want  bool
+	}{
+		"in other folders":      {map[string]repoFolder{"/b/app": {repository: "acme/app"}, "/a/notes": {}}, true},
+		"lacks one":             {map[string]repoFolder{"/a/notes": {}}, false},
+		"only a worktree of it": {map[string]repoFolder{"/b/app": {repository: "acme/app", aside: true}, "/a/notes": {}}, false},
+		"lacks the path":        {map[string]repoFolder{"/b/app": {repository: "acme/app"}, "/b/notes": {}}, false},
+	} {
+		if got := (repoPlaces{"host-1": home, "host-2": tc.there}).hasAllOf("host-2", "host-1"); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+	if !(repoPlaces{"host-1": home}).hasAllOf("host-1", "host-1") {
+		t.Error("a host has all its own")
+	}
+}

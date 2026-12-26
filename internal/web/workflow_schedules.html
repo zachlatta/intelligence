@@ -2,7 +2,7 @@
 
 {{define "wsoutcome"}}{{if eq . "started"}}<span class="badge green">started</span>{{else if eq . "skipped"}}<span class="badge orange">skipped</span>{{else if eq . "missed"}}<span class="badge red">missed</span>{{else if eq . "refused"}}<span class="badge red">refused</span>{{else}}<span class="badge">{{.}}</span>{{end}}{{end}}
 
-{{define "wsplace"}}{{if eq .Host "auto"}}any host with room{{else if .Host}}{{.Host}}{{else}}the workflow's host{{end}}{{if .Repo}} · <span class="mono">{{.Repo}}</span>{{end}}{{end}}
+{{define "wsplace"}}{{if eq .Host "auto"}}any host with room{{else if .Host}}{{.Host}}{{else}}the machine with the most room{{end}}{{if .Repo}} · <span class="mono">{{.Repo}}</span>{{end}}{{end}}
 
 {{define "wsactions"}}{{/* . is a wsRow or a schedule.Schedule; until it is approved, an action names the version shown */}}
 {{if or (eq .Status "pending_approval") (and (eq .Status "paused") (not .ApprovedAt))}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}" data-version="{{.Version}}">Approve</button>{{end}}
@@ -85,7 +85,7 @@
   <div class="fields">
     <div><label for="ws-host">Host</label>
       <select id="ws-host" name="host">
-        <option value=""{{if and .S (eq .S.Host "")}} selected{{end}}>the workflow's host, or another when it is full</option>
+        <option value=""{{if and .S (eq .S.Host "")}} selected{{end}}>none: the one with the most room</option>
         <option value="auto"{{if and .S (eq .S.Host "auto")}} selected{{end}}>any host with the repository and room</option>
         {{range .Hosts}}<option value="{{.}}"{{if $.S}}{{if eq . $.S.Host}} selected{{end}}{{end}}>{{.}}</option>{{end}}
       </select></div>

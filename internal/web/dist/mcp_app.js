@@ -840,7 +840,7 @@ WHERE t.id = '$ID' LIMIT 1`;
   }
   function schedulePlace(s) {
     const host = str(s.host);
-    return host === "auto" ? "any host with room" : host || "the workflow's host";
+    return host === "auto" ? "any host with room" : host || "the machine with the most room";
   }
   function prefillSQL(t) {
     return t.prefillId ? sql(PREFILL_SQL, t.prefillId) : sql(PROPOSAL_PREFILL_SQL, t.id);

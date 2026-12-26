@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -854,8 +855,8 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 	}, nil
 }
 
-// StartRun starts account's workflow with input on host, one of the account's ("": the host its
-// definition names), and returns the run's id. A matched project starts its finder agent unless
+// StartRun starts account's workflow with input on host, one of the account's ("": the one with
+// the most room), and returns the run's id. A matched project starts its finder agent unless
 // an explicit repository is given; a fixed or mapped one starts the orchestrator directly.
 func (e *Engine) StartRun(ctx context.Context, account int64, workflowID, input, host string) (string, error) {
 	return e.startRunWithRepo(ctx, account, workflowID, input, host, "", nil)
@@ -880,7 +881,7 @@ func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID
 	return id, err
 }
 
-// StartRunTx is StartRun in tx on the workflow's host, for a request sent at requestedAt (zero: now).
+// StartRunTx is StartRun in tx with no host named, for a request sent at requestedAt (zero: now).
 func (e *Engine) StartRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input string, requestedAt time.Time) (string, error) {
 	return e.startRunTx(ctx, tx, account, workflowID, input, "", requestedAt)
 }
@@ -910,6 +911,29 @@ func hostNamed(ctx context.Context, chosen string) *bool {
 	return &named
 }
 
+// opensHost says whether a new run started on chosen is placed like one on host auto: nobody named a
+// host. One that waits on dependencies is placed when they are done, a retry goes where the failed run
+// went, and a person who accepted a workflow's burst devbox gets that. A workflow set to a host that is
+// not the account's, or never reported, is refused as before.
+func opensHost(ctx context.Context, tx pgx.Tx, account int64, home, chosen string, deps bool) (bool, error) {
+	if retryOf, _ := ctx.Value(retryOfKey{}).(string); chosen != "" || deps || retryOf != "" {
+		return false, nil
+	}
+	if devboxAccepted(ctx) {
+		if box, err := IsDevbox(ctx, tx, home); err != nil || box {
+			return false, err
+		}
+	}
+	if err := ownsHost(ctx, tx, account, home); err != nil {
+		return false, err
+	}
+	var reported bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM hosts WHERE name = $1)", home).Scan(&reported); err != nil || reported {
+		return reported, err
+	}
+	return false, fleet.ErrUnknownHost
+}
+
 // newRunRepo is host's own folder for dir, a repository named for a new run of d asked to run on
 // chosen, and whether host has it: the directory of that name on the host someone chose, else
 // whatever project the workflow's host knows by it (repo_places.go).
@@ -935,7 +959,7 @@ func orchestratorOverrideFrom(ctx context.Context) OrchestratorOverride {
 	return ov
 }
 
-// startRunTx is StartRunTx on chosen, a host of the account's ("": the workflow's).
+// startRunTx is StartRunTx on chosen, a host of the account's ("": nobody named one).
 func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen string, requestedAt time.Time) (string, error) {
 	return e.startRunWithDepsTx(ctx, tx, account, workflowID, input, chosen, "", requestedAt, nil)
 }
@@ -945,6 +969,7 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 }
 
 func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen, explicitRepo string, requestedAt time.Time, deps []resolvedDep, launch *launchSecretsContext) (string, error) {
+	ctx = withCPUReads(ctx)
 	if chosen != "" && !hostclient.ValidName(chosen) {
 		return "", bad("%q is not a host's name", chosen)
 	}
@@ -1007,9 +1032,12 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		schedCtx := scheduledRunFrom(ctx)
 		newRank := newRunQueueRank(d.EffectivePriority(), schedCtx.scheduleID, schedCtx.queuePriority)
-		if auto {
-			// Placed: the first connected, available host with the repository and room.
-			if host, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), newRank.Tier, len(deps) > 0); err != nil {
+		var placed, waits string // why it is on host, or waits there, when nobody named one
+		if open, err := opensHost(ctx, tx, account, d.Host, chosen, len(deps) > 0); err != nil {
+			return err
+		} else if auto || open {
+			// Placed: the connected, available host with the repository that has the most room.
+			if host, placed, waits, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), newRank.Tier, auto, len(deps) > 0); err != nil {
 				return err
 			}
 		}
@@ -1209,8 +1237,12 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if why != "" {
 			status = Queued
 			admitReason = ""
-		} else if admitReason == "" {
-			admitReason = "normal"
+			why += waits
+		} else {
+			admitReason = cmp.Or(admitReason, "normal")
+			if placed != "" {
+				admitReason += "; " + placed
+			}
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,

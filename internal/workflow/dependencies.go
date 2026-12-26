@@ -571,9 +571,9 @@ func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, 
 
 // requestedRef is repo, from requestedRepoForRunTx, as the host it was named for knows it: r's own
 // host when it was asked for outright (requested_repo follows r as it moves), or when someone named
-// that host; the workflow's for a "Repo:" line of a run the queue placed.
+// that host; the workflow's for a "Repo:" line of a run nobody named a host for, wherever it was placed.
 func (r run) requestedRef(repo string, explicit bool) repoRef {
-	if explicit || !r.HostAuto {
+	if explicit || !r.HostAuto && !r.unpinned() {
 		return repoRef{r.Host, repo}
 	}
 	return repoRef{r.Def.normalized().Host, repo}
@@ -605,8 +605,9 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		return err
 	}
 
-	// A run on host auto goes to a host with its repository before the checks below.
-	r, err := e.placeReleasedAuto(ctx, tx, r)
+	ctx = withCPUReads(ctx)
+	// A run nobody named a host for goes to one with its repository before the checks below.
+	r, err := e.placeReleased(ctx, tx, r)
 	if err != nil {
 		return err
 	}

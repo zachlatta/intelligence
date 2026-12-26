@@ -318,6 +318,7 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if !agentTokenLive(cur, e.Now()) {
 			return ErrAgentTokenInvalid
 		}
+		ctx = withLaunchRepos(ctx, cur.LaunchRepos)
 		if !slices.Contains(cur.LaunchTargets(), workflowID) {
 			return forbidden("this agent approval token cannot launch workflow %s", workflowID)
 		}

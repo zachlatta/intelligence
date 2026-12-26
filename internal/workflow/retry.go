@@ -295,7 +295,7 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	if err != nil {
 		return r, false, err
 	}
-	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, repoRef{r.Host, r.Repo}, r.ProjectSelected, priority, rk.Tier)
+	to, room, err := e.mostRoom(ctx, tx, candidates, r.Def.Host, r.asks(repoRef{r.Host, r.Repo}, r.ProjectSelected, priority, rk.Tier))
 	if err != nil || to == "" {
 		return r, false, err
 	}
@@ -304,8 +304,8 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 		return r, false, err
 	}
 	why = strings.Replace(why, " was still ", " was ", 1)
-	reason := fmt.Sprintf("%s %d minutes after its start retry was due; %s is connected, reports %s and has room",
-		why, int(at.Sub(since).Minutes()), to, strings.Join(repoDirs(repos), " and "))
+	reason := fmt.Sprintf("%s %d minutes after its start retry was due; %s is connected, reports %s and has room (%s)",
+		why, int(at.Sub(since).Minutes()), to, strings.Join(repoDirs(repos), " and "), room)
 	if err := e.moveRunHost(ctx, tx, r, to, "replace", reason); err != nil {
 		return r, false, err
 	}

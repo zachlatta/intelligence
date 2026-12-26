@@ -3702,7 +3702,7 @@ Ending from a run (below) says.
   hour later, as 02:30 becomes 03:30, and a slot in a fall-back hour runs once), `every` (at least a minute, counted from
   the schedule's creation), or `at` (once).
 - **Host.** A schedule with a `host` keeps its runs there, however full it is. With none, they start
-  on the workflow's host, or on another with room when it is full (Overflow, below), and never on a
+  on the machine with the most room (The most room, below), and never on a
   laptop by themselves. Schedules made before runs could overflow were pinned to their workflow's
   host, by name, since many look after that computer; clear the host on `/schedules` to set one
   free. A pinned schedule stays where it is when its workflow's host changes.
@@ -4587,7 +4587,7 @@ A task can run elsewhere: the New task box on `/workflows` has a Host menu (the 
 hosts; offline ones are listed but disabled), and `POST /api/workflow-runs` takes an optional
 `"host"`, one of the account's. A host named this way, the workflow's own included, is kept
 (`workflow_runs.host_named` true): the run waits there however long, and only the owner moves it.
-Empty is the workflow's host when it has room, else another (Overflow, below). A run on another
+Empty is the machine with the most room (below). A run on another
 host than its workflow's records `workflow_runs.host_chosen`, and its Retry starts on that host,
 named or not as the failed run was. A run proposal can choose a host the same way (`"host"` on
 `POST /api/workflow-proposals`, kept in `workflow_proposals.host`), and so can a schedule; the run
@@ -4619,10 +4619,33 @@ with its origin, which keeps another repository's run out of it, and a run that 
 host still works in it, but no run from another host is sent there, even at the same path. Two real
 clones stay unclear.
 
-**Overflow.** When nobody named a host (`host_named` false: a task, proposal, bot's run, follow-up or
-new schedule that left it out, or `auto`), a run queued because its host has no room moves at the next
-pass of the queue (at most 15 seconds) to the first eligible host, as for host auto below, that has
-room by its own admission check, its reserves included. It keeps its place by age. Only a run that
+**The most room.** When nobody named a host (`host_named` false: a task, proposal, bot's run, follow-up
+or new schedule that left it out, or `auto`), the run goes to the machine with the most room left with
+the run on it (`internal/workflow/most_room.go`). Only an eligible host (as for host auto below) whose own
+admission check admits the run counts, so this skips no limit. Of each, the tighter of the free share of
+its memory (at the peaks the admission check counts) and of its processors, after its reserves, is
+compared in whole percents. A tie goes to the workflow's own host, then by name. A host that sends no
+measurements comes after those that do, and a burst devbox after every permanent host. One rule decides
+a new run, an overflow, host `auto`, a release from dependencies and a re-placement. Immediate work
+(email and voice memo triggers: The run queue, below) keeps its workflow's own host while that takes it, as it
+may need a login kept there, and also while that is only disconnected, not draining or put away. A retry
+starts where the failed run went, and a mapped workflow whose routes come from Git on its own host. With no
+host that has room, the run queues on its workflow's host, and `queue_reason` says that nobody named a
+machine. A new run whose `Repo:` line names a repository goes to a host that reports it. While those are full
+or take no work now, it stays on its workflow's own host, whether that has the repository or not, and starts
+there if that has room (on `auto`, when none of them takes work now, it is refused, as for any repository).
+Only when no host reports the repository is the run placed as if it named none. A run that names no
+repository, for its workflow's project finder to pick one, goes only to a host with a clone of every
+repository its workflow's own host reports; while none has room it starts or waits on its own, on `auto` and
+by overflow too. One that waits on a host without all of those leaves it at once, unless someone named that
+host, for the one with the most room or else its workflow's own (for a burst devbox it may not use, a
+permanent host with all of them, if there is one). The reason a run moved (`workflow_run_host_moves.reason`),
+and for a new run `admission_reason`, say why that machine: "host-2 has the most room left of the 3 machines
+that can start it now: 72% of its memory and 85% of its processor with this run on it".
+
+**Overflow.** Such a run queued because its host has no room moves at the next
+pass of the queue (at most 15 seconds) to the machine with the most room of those that can start it at
+once; while its own host can, it stays. It keeps its place by age. Only a run that
 has done no work moves: not one that has started, was answered back into the queue, or came home from
 a devbox. A schedule's run overflows to permanent hosts only, never to a devbox, and only when its
 schedule names no host: schedules older than this rule were each given their workflow's host by
@@ -4644,17 +4667,17 @@ hand. One rule (`withoutLaptops`) decides every path.
 `"host"`, MCP `propose_mutation`, or **Any host with room** in the New task Host menu). The queue then places the run
 (`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
 minute), not draining, away or a devbox still being set up, that has the run's repository (a fixed project's directory, an
-explicit repo, a mapped route's directory, or a leading `Repo:` line; a matched project with none
-needs none, and its finder picks one of that host's) and that passes its own admission check (The
+explicit repo, a mapped route's directory, or a leading `Repo:` line; for a matched project with none,
+every repository the workflow's own host reports, as its finder may pick any) and that passes its own admission check (The
 run queue and Per-host admission overrides, below: room, or for an immediate run its hard
-guardrails). The workflow's own host is tried first, then the others by name. With none that has
+guardrails): of those, the one with the most room (above). With none that has
 room, the run queues on the workflow's host when it is eligible, else the first eligible one, and
-the queue moves it to the first eligible host that has room while its own has none. A host without
+the queue moves it to the one with the most room once its own has none and another has. A host without
 the repository is never chosen; with no eligible host at all, the request is refused (400). A
 mapped workflow whose routes come from Git (`treeSource`) needs a named host. A run that waits on
 dependencies is placed on an eligible host when made (the workflow's, if none has its repository
 yet), and placed again when its dependencies are done, before its repository is checked: on an
-eligible host with its repository (one with room first), else, with none connected, a host of the
+eligible host with its repository (the one with the most room), else, with none connected, a host of the
 account's that reports it; it fails only when no host of the account's reports its repository. It
 then moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
 retries start on the host they ran on.
@@ -9940,8 +9963,8 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflows` with `{"name", "description", "definition"}`: 201 `{"id", "version": 1}`;
   400 for a definition that cannot run. `PUT /api/workflows/{id}`, the same body: the next version.
   Either takes an optional `"variantOf"` (a source workflow's id, or `""` for none): Model variants, above.
-- `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the workflow's host
-  (201, with its `Location`), or queues it while the host is near capacity; 400 for a workflow
+- `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the machine with the
+  most room (201, with its `Location`), or queues it on the workflow's host while none has room; 400 for a workflow
   saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
   `"dependencyCondition"` make it a dependent run (Dependencies, above); optional `"repo"` skips the
   project finder (Explicit repository, above); optional `"withoutEnvironment"` starts a V2 run without

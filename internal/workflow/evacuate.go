@@ -188,6 +188,9 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 //  2. The workflow definition's configured host (when named, owned, non-ephemeral, and not r.Host).
 //  3. Any non-ephemeral, unarchived host of r.Account, connected ones first.
 //
+// With no repos, a stand-in for the workflow's own host is the first with every repository that one has,
+// as r's finder may pick any, when there is one.
+//
 // None is a laptop, except the workflow's own host (withoutLaptops). With none, home is "" and why
 // says so: r must not go to a host without its project, where its path may be another repository's.
 func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repos []repoRef) (home, why string, _ error) {
@@ -212,12 +215,19 @@ func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run, repos []repoRef) (ho
 	if len(hosts) == 0 {
 		return "", "this account has no other host for it", nil
 	}
-	if len(repos) == 0 {
-		return hosts[0], "", nil
-	}
 	places, err := loadRepoPlaces(ctx, tx, r.Account)
 	if err != nil {
 		return "", "", err
+	}
+	if len(repos) == 0 {
+		if r.Host == r.Def.Host {
+			for _, h := range hosts {
+				if places.hasAllOf(h, r.Def.Host) {
+					return h, "", nil
+				}
+			}
+		}
+		return hosts[0], "", nil
 	}
 	var lacks []string
 	for _, h := range hosts {

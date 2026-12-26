@@ -55,11 +55,13 @@ type devboxWork struct {
 	repos      []repoRef
 	own        []string // the workflow's host, and the one the run is on: work's own even when a laptop
 	scheduled  bool     // a schedule is starting it: its run does not say so yet
+	unchosen   bool     // a queued run whose finder is still to choose its project: repos is only what its text names
 }
 
 // work is r in repos, the projects it needs (runPlacementRepos).
 func (r run) work(repos []repoRef) devboxWork {
-	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, repos: repos, own: []string{r.Def.Host, r.Host}}
+	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, repos: repos, own: []string{r.Def.Host, r.Host},
+		unchosen: r.Status == Queued && !r.ProjectSelected && r.RequestedRepo == "" && r.Def.normalized().Project.Mode == ProjectMatch}
 }
 
 // newWork is a new run of workflowID, whose host is home, in repos, started by ctx's caller.
@@ -79,9 +81,10 @@ func IsDevbox(ctx context.Context, q rowQuerier, host string) (bool, error) {
 	return box, err
 }
 
-// devboxAllows says whether the system may put w on a burst devbox (devbox_allows).
+// devboxAllows says whether the system may put w on a burst devbox (devbox_allows). It never puts one
+// there whose project is still to be chosen: that may turn out to need any login.
 func devboxAllows(ctx context.Context, tx pgx.Tx, w devboxWork) (bool, error) {
-	if w.scheduled || len(w.repos) == 0 {
+	if w.scheduled || w.unchosen || len(w.repos) == 0 {
 		return false, nil
 	}
 	var ok bool

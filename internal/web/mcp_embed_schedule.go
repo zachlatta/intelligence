@@ -75,7 +75,7 @@ type embedSchedulePageData struct {
 }
 
 func schedulePlace(host, repo string) string {
-	place := "the workflow's host"
+	place := "the machine with the most room"
 	switch host {
 	case "":
 	case "auto":

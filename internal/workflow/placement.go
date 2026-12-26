@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -22,8 +23,8 @@ const HostAuto = "auto"
 // placementRepos are the directories a host must report to take a new run of d with input: a
 // fixed project's directory, an explicit repository, a mapped route's directory, or a leading
 // "Repo: <dir>" line (optional: only when some host of the account's reports it). A matched
-// project with none needs no repository: its finder picks one of the host's. Each is as d's host
-// names it (repo_places.go).
+// project with none names no repository: its finder picks one of the host's (eligibleHosts). Each is
+// as d's host names it (repo_places.go).
 func placementRepos(d Definition, input, explicitRepo string) (required []repoRef, optional string, err error) {
 	at := func(dir string) []repoRef { return []repoRef{{d.Host, dir}} }
 	switch d.Project.Mode {
@@ -116,14 +117,14 @@ func reportingHosts(ctx context.Context, tx pgx.Tx, account int64, repos []repoR
 }
 
 // lockReleaseQueues takes the queue locks a dependent run's release needs, before its row: its
-// host's, and for a run on host auto, those of every host of the account's that reports its
-// repository (placeReleasedAuto may move it to one), all in name order.
+// host's, and for a run nobody named a host for, those of every host of the account's that reports its
+// repository, or with none yet of every host (placeReleased may move it to one), all in name order.
 func (e *Engine) lockReleaseQueues(ctx context.Context, tx pgx.Tx, id, host string) error {
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
 	if err == nil && r.Runtime == RuntimeContainer {
 		return nil // a V2 run waits in its pool, not in a host's queue: the pool scheduler locks its own
 	}
-	if errors.Is(err, ErrNotFound) || err == nil && !r.HostAuto {
+	if errors.Is(err, ErrNotFound) || err == nil && !r.placedOnRelease() {
 		hosts := []string{host}
 		if err == nil {
 			if box, err := IsDevbox(ctx, tx, host); err != nil {
@@ -154,29 +155,80 @@ func (e *Engine) lockReleaseQueues(ctx context.Context, tx pgx.Tx, id, host stri
 			return err
 		}
 		hosts = append(hosts, reporting...)
+	} else {
+		rows, err := tx.Query(ctx, "SELECT DISTINCT host FROM host_keys WHERE account_id = $1", r.Account)
+		if err != nil {
+			return err
+		}
+		all, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		hosts = append(hosts, all...)
 	}
 	return lockQueues(ctx, tx, hosts...)
 }
 
-// placeReleasedAuto places a run on host auto whose dependencies are done, before its release
-// checks its repository on its host: on the first connected, available host with its repository
-// and room (its own first), else such a host without room (where it queues), else, with none
+// hintedRepo is repos, or for a queued run without any whose input opens with a "Repo:" line, the
+// repository that names. Its finder still chooses the project, so the line chooses among permanent hosts
+// only, never a burst devbox (devboxAllows): among is that repository when one of those reports it, and
+// repos when none does. wait, for finderHome, is that repository when any host of the account's reports it.
+func hintedRepo(ctx context.Context, tx pgx.Tx, r run, repos []repoRef) (among, wait []repoRef, _ error) {
+	repo := extractRequestedRepoPrefix(r.Input)
+	if len(repos) > 0 || r.Status != Queued || repo == "" || r.Def.normalized().Project.Mode != ProjectMatch {
+		return repos, repos, nil
+	}
+	hint := []repoRef{{r.Def.Host, repo}}
+	reporting, err := reportingHosts(ctx, tx, r.Account, hint)
+	if err != nil || len(reporting) == 0 {
+		return repos, repos, err
+	}
+	for _, h := range reporting {
+		if box, err := IsDevbox(ctx, tx, h); err != nil || !box {
+			return hint, hint, err
+		}
+	}
+	return repos, hint, nil
+}
+
+// placedOnRelease says whether r, which waits on dependencies, is placed when they are done
+// (placeReleased): nobody named its host, and its routes are not read from Git on that host.
+func (r run) placedOnRelease() bool {
+	return r.HostAuto || r.unpinned() && r.Def.Project.TreeSource == nil
+}
+
+// placeReleased places a run nobody named a host for whose dependencies are done, before its release
+// checks its repository on its host: on the connected, available host with its repository that has the
+// most room (mostRoom), else such a host without room (its own first), where it queues, else, with none
 // connected, a host of the account's that reports it. It stays when its host is one of those, or
 // when no host of the account's reports the repository (the release then fails it, saying so).
 // The caller holds lockReleaseQueues and the run's row.
-func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, error) {
-	if !r.HostAuto {
+func (e *Engine) placeReleased(ctx context.Context, tx pgx.Tx, r run) (run, error) {
+	if !r.placedOnRelease() {
 		return r, nil
 	}
-	repos, err := runPlacementRepos(ctx, tx, r)
-	if err != nil || len(repos) == 0 {
-		return r, err // a finder run needs no repository: any host does
+	if r.Priority == PriorityImmediate && !r.HostAuto && r.Host == r.Def.Host {
+		if off, err := e.onlyDisconnected(ctx, tx, r.Host); err != nil || off {
+			return r, err
+		}
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, r.work(repos))
+	repos, err := runPlacementRepos(ctx, tx, r)
 	if err != nil {
 		return r, err
 	}
-	target := ""
+	w := r.work(repos)
+	if !r.HostAuto && !r.ProjectSelected && r.Def.normalized().Project.Mode == ProjectMatch {
+		_, explicit, err := requestedRepoForRunTx(ctx, tx, r)
+		if err != nil {
+			return r, err
+		}
+		w.unchosen = !explicit // only host auto lets its "Repo:" line put it on a burst devbox here
+	}
+	hosts, err := e.eligibleHosts(ctx, tx, w)
+	if err != nil {
+		return r, err
+	}
+	target, why := "", ""
 	if len(hosts) > 0 {
 		if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, r.Account, r.WorkflowID, e.Now()); err != nil {
 			return r, err
@@ -197,16 +249,23 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 		if err != nil {
 			return r, err
 		}
-		if target, err = e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), runModelNeeds(r), r.Account, r.ID, r.WorkflowID, repos[0], true, r.Priority, rk.Tier); err != nil {
+		var ref repoRef
+		if len(repos) > 0 {
+			ref = repos[0]
+		}
+		if target, why, err = e.mostRoom(ctx, tx, hosts, r.Def.Host, r.asks(ref, len(repos) > 0, r.Priority, rk.Tier)); err != nil {
 			return r, err
 		}
 		if target == "" {
 			target = preferring(hosts, r.Host)[0]
+			why = target + " can take it, but has no room yet"
 		}
+	} else if len(repos) == 0 {
+		return r, nil // its finder needs no repository: its own host will do once connected
 	} else {
 		reporting, err := reportingHosts(ctx, tx, r.Account, repos)
 		if err == nil {
-			reporting, err = allowedHosts(ctx, tx, reporting, r.work(repos))
+			reporting, err = allowedHosts(ctx, tx, reporting, w)
 		}
 		if err == nil {
 			reporting, err = e.withoutUnreadyBoxes(ctx, tx, reporting)
@@ -215,6 +274,7 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 			return r, err
 		}
 		target = reporting[0]
+		why = fmt.Sprintf("%s reports %s", target, strings.Join(repoDirs(repos), " and "))
 		if err := lockQueue(ctx, tx, target); err != nil {
 			return r, err
 		}
@@ -222,8 +282,7 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 	if target == r.Host {
 		return r, nil
 	}
-	if err := e.moveRunHost(ctx, tx, r, target, "auto",
-		fmt.Sprintf("host auto, released from its dependencies: %s reports %s", target, strings.Join(repoDirs(repos), " and "))); err != nil {
+	if err := e.moveRunHost(ctx, tx, r, target, "auto", "nobody named a machine for it, released from its dependencies: "+why); err != nil {
 		return r, err
 	}
 	return scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID))
@@ -232,16 +291,58 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 // eligibleHosts are w's account's hosts, by name, that can take a placed run now: connected (a stream
 // seen in the last minute, as host_status.online), not draining or away (hostAway), with every
 // project w works in (repo_places.go), no laptop but w's own, and no burst devbox unless w may go to
-// one (devbox_logins.go). Every path that places or moves a run by itself chooses among these.
+// one (devbox_logins.go). When w names no project, its finder may pick any its workflow's host has, so
+// only a host with all of those will do. Every path that places or moves a run by itself chooses among
+// these.
 func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, w devboxWork) ([]string, error) {
-	var places repoPlaces
-	if len(w.repos) > 0 {
-		var err error
-		if places, err = loadRepoPlaces(ctx, tx, w.account); err != nil {
-			return nil, err
-		}
+	places, err := loadRepoPlaces(ctx, tx, w.account)
+	if err != nil {
+		return nil, err
 	}
-	return e.availableHosts(ctx, tx, w, func(h string) bool { return places.has(h, w.repos) })
+	return e.availableHosts(ctx, tx, w, func(h string) bool {
+		if len(w.repos) == 0 {
+			return places.hasAllOf(h, w.own[0])
+		}
+		return places.has(h, w.repos)
+	})
+}
+
+// finderHome is where r waits on host auto: its own host, unless r works in no repository yet (repos, as
+// eligibleHosts is given them) and that lacks one its workflow's host reports, which its finder may pick.
+// Then it is its workflow's host or, when that is a burst devbox r may not use, the permanent one a new
+// run would go to ("" when there is none). has says whether home has them all.
+func finderHome(ctx context.Context, tx pgx.Tx, r run, repos []repoRef) (home string, has bool, _ error) {
+	if len(repos) > 0 {
+		return r.Host, true, nil
+	}
+	places, err := loadRepoPlaces(ctx, tx, r.Account)
+	if err != nil || places.hasAllOf(r.Host, r.Def.Host) {
+		return r.Host, true, err
+	}
+	if box, err := IsDevbox(ctx, tx, r.Def.Host); err != nil || !box {
+		return r.Def.Host, true, err
+	}
+	if ok, err := devboxAllows(ctx, tx, r.work(nil)); err != nil || ok {
+		return r.Def.Host, true, err
+	}
+	home, _, err = resolveHomeHost(ctx, tx, run{Account: r.Account, Host: r.Def.Host, Def: r.Def}, nil)
+	return home, places.hasAllOf(home, r.Def.Host), err
+}
+
+// lacksRepositoryOf says why a finder run leaves host for home (finderHome).
+func lacksRepositoryOf(host, home string) string {
+	return fmt.Sprintf("%s lacks a repository that %s, its workflow's own, has", host, home)
+}
+
+// onlyDisconnected says whether host would take new work (hostAway) but is not connected now.
+func (e *Engine) onlyDisconnected(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
+	var off bool
+	if err := tx.QueryRow(ctx, "SELECT NOT EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND stream_id IS NOT NULL AND last_seen > $2)",
+		host, e.Now().Add(-time.Minute)).Scan(&off); err != nil || !off {
+		return false, err
+	}
+	away, err := e.hostAway(ctx, tx, host)
+	return away == "", err
 }
 
 // availableHosts are eligibleHosts, with the hosts that have w's projects chosen by has.
@@ -316,56 +417,55 @@ func preferring(hosts []string, first string) []string {
 	return out
 }
 
-// firstWithRoom is the first of hosts that can run needs (catalogReason) and whose own admission
-// check (room, or for an immediate run only its hard guardrails) admits the run (candidateID: "" for
-// one not made yet) in its own folder for ref, or "". Call it holding every host's queue lock.
-func (e *Engine) firstWithRoom(ctx context.Context, tx pgx.Tx, hosts []string, needs []modelNeed, account int64, candidateID, workflowID string, ref repoRef, selected bool, priority string, candidateTier int) (string, error) {
-	var places repoPlaces
-	for _, h := range hosts {
-		if why, err := catalogReason(ctx, tx, h, needs); err != nil || why != "" {
-			if err != nil {
-				return "", err
-			}
-			continue
-		}
-		repo := ref.dir
-		if repo != "" && h != ref.host {
-			if places == nil {
-				var err error
-				if places, err = loadRepoPlaces(ctx, tx, account); err != nil {
-					return "", err
-				}
-			}
-			repo, _ = places.on(h, ref)
-		}
-		est, err := repositoryMemory(ctx, tx, account, h, workflowID, repo, selected)
-		if err != nil {
-			return "", err
-		}
-		var why string
-		if priority == PriorityImmediate {
-			why, err = e.roomImmediate(ctx, tx, h, candidateID, workflowID, repo, est)
-		} else {
-			why, _, err = e.roomDecision(ctx, tx, h, candidateID, workflowID, repo, est, candidateTier)
-		}
-		if err != nil {
-			return "", err
-		}
-		if why == "" {
-			return h, nil
-		}
-	}
-	return "", nil
+type launchReposKey struct{}
+
+// withLaunchRepos limits where ctx's new run is placed to repos, the only repositories the agent token
+// that launches it may launch in (none: no limit).
+func withLaunchRepos(ctx context.Context, repos []string) context.Context {
+	return context.WithValue(ctx, launchReposKey{}, repos)
 }
 
-// placeNewRun chooses the host for a new run of d (workflow's own host defHost) for host auto: the
-// first eligible host with room, the workflow's own first; with none, the workflow's own when it is
-// eligible, else the first eligible, where the run queues until one has room. It holds every
-// eligible host's queue lock. With deps, the run waits for them, not for room: it is only placed.
-func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d Definition, workflowID, input, explicitRepo, priority string, candidateTier int, deps bool) (string, error) {
+// launchableHosts are those of hosts where a new run in repos would work in a repository its token
+// lists (withLaunchRepos), by the check LaunchWithAgentToken makes once it has started: a run on a host
+// is known by its folder there, so another folder for the same repository is refused.
+func launchableHosts(ctx context.Context, tx pgx.Tx, account int64, hosts []string, repos []repoRef) ([]string, error) {
+	allowed, _ := ctx.Value(launchReposKey{}).([]string)
+	if len(allowed) == 0 || len(repos) == 0 {
+		return hosts, nil
+	}
+	places, err := loadRepoPlaces(ctx, tx, account)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(hosts), func(h string) bool {
+		dir, _ := places.on(h, repos[0])
+		return !slices.Contains(allowed, runAgentTokenRepo(dir, ""))
+	}), nil
+}
+
+// placeNewRun chooses the host for a new run of d that nobody named one for (auto: for host auto): the
+// eligible host with the most room (mostRoom); with none that has room, the workflow's own, else for
+// host auto the first eligible, where the run queues until one has room. why says why, in words ("" when
+// there was nothing to choose); waits does instead when none has room, for a run that then queues (its
+// workflow's own may start it all the same). It holds the queue locks of every host it chose among and
+// of the one where the run ends up waiting, all taken in name order. With deps, the run waits for them,
+// not for room: it is only placed. A run not on auto that no host can be chosen for keeps its
+// workflow's, and what that host lacks is said there; so does one on auto that names no repository, when
+// no available host has all its workflow's has. Immediate work whose own machine is only disconnected
+// stays there too: that is brief, and it may need a login kept there. An agent token's launch limit
+// leaves out the hosts it would be refused on (launchableHosts).
+func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d Definition, workflowID, input, explicitRepo, priority string, candidateTier int, auto, deps bool) (host, why, waits string, _ error) {
+	if priority == PriorityImmediate && !auto {
+		if off, err := e.onlyDisconnected(ctx, tx, d.Host); err != nil || off {
+			return d.Host, "", "", err
+		}
+	}
 	required, optional, err := placementRepos(d, input, explicitRepo)
 	if err != nil {
-		return "", err
+		if !auto {
+			return d.Host, "", "", nil
+		}
+		return "", "", "", err
 	}
 	repos := required
 	if optional != "" {
@@ -373,51 +473,83 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	}
 	hosts, err := e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, d.Host, repos))
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
-	if len(hosts) == 0 && optional != "" { // no host has the named repository: the finder picks one
-		repos = nil
-		if hosts, err = e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, d.Host, nil)); err != nil {
-			return "", err
+	if len(hosts) == 0 && optional != "" {
+		reporting, err := reportingHosts(ctx, tx, account, repos)
+		if err != nil {
+			return "", "", "", err
 		}
+		if len(reporting) == 0 { // no host has the named repository, not even one that is down: the finder picks one
+			repos = nil
+			if hosts, err = e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, d.Host, nil)); err != nil {
+				return "", "", "", err
+			}
+		}
+	}
+	if hosts, err = launchableHosts(ctx, tx, account, hosts, repos); err != nil {
+		return "", "", "", err
 	}
 	if len(hosts) > 0 {
 		if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, workflowID, e.Now()); err != nil {
-			return "", err
+			return "", "", "", err
 		}
 	}
 	if len(hosts) == 0 {
-		if deps {
-			return d.Host, nil // an upstream run may yet set the repository up: placeReleasedAuto places it when released
+		if deps || !auto {
+			return d.Host, "", "", nil // an upstream run may yet set the repository up: placeReleased places it when released
 		}
-		return "", noEligibleHost(repos)
+		if len(repos) == 0 {
+			available, err := e.availableHosts(ctx, tx, newWork(ctx, account, workflowID, d.Host, nil), func(string) bool { return true })
+			if err != nil || len(available) > 0 {
+				return d.Host, "", "", err
+			}
+		}
+		return "", "", "", noEligibleHost(repos)
 	}
 	// Only a host that can run the plan's models; with none, the run queues on one of the others,
 	// saying which provider is missing, until one can.
 	needs := d.modelNeeds(account, d.Project.Mode == ProjectMatch && explicitRepo == "")
 	capable, err := capableHosts(ctx, tx, hosts, needs)
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	if len(capable) > 0 {
 		hosts = capable
 	}
 	hosts = preferring(hosts, d.Host)
 	if deps {
-		return hosts[0], nil
+		return hosts[0], "", "", nil
 	}
-	if err := lockQueues(ctx, tx, hosts...); err != nil {
-		return "", err
+	// Where it waits when none has room, which need not be a host it may start on now: its workflow's, or
+	// where that sends it home to, by the rule its start goes by, so the start locks no other queue later.
+	wait := hosts[0]
+	if !auto {
+		var refusal *Refusal
+		if wait, _, err = e.newRunHost(ctx, tx, account, workflowID, d, d.Host, "", input, explicitRepo); errors.As(err, &refusal) {
+			wait = d.Host // the start is refused, if it comes to that
+		} else if err != nil {
+			return "", "", "", err
+		}
+	}
+	if err := lockQueues(ctx, tx, append([]string{wait}, hosts...)...); err != nil {
+		return "", "", "", err
 	}
 	var repo repoRef
 	if len(repos) > 0 {
 		repo = repos[0]
 	}
-	h, err := e.firstWithRoom(ctx, tx, hosts, needs, account, "", workflowID, repo, len(repos) > 0, priority, candidateTier)
-	if err != nil || h != "" {
-		return h, err
+	a := asking{needs: needs, account: account, workflowID: workflowID, ref: repo, selected: len(repos) > 0, priority: priority, tier: candidateTier}
+	if host, why, err = e.mostRoom(ctx, tx, hosts, d.Host, a); err != nil || host != "" {
+		if len(hosts) == 1 {
+			why = ""
+		}
+		return host, why, "", err
 	}
-	return hosts[0], nil
+	if len(hosts) == 1 && hosts[0] == wait {
+		return wait, "", "", nil
+	}
+	return wait, "", waitsHere(wait, d.Host), nil
 }
 
 // movableReason says why queued run id cannot change host ("" when it can): only a run that has
@@ -505,7 +637,10 @@ func (r run) reposOn(ctx context.Context, q repoQuerier, to string) (repo, reque
 	return repo, requested, "", nil
 }
 
-// MoveRunHost moves account's queued run to host to ("auto": to whichever eligible host has room,
+// errMovedMeanwhile ends a try of MoveRunHost whose run moved, or was released, before it held the queues.
+var errMovedMeanwhile = errors.New("the run moved meanwhile")
+
+// MoveRunHost moves account's queued run to host to ("auto": to the eligible host with the most room,
 // and from then on wherever the queue finds room; a burst devbox by name only WithDevboxAccepted),
 // in place: the same run, the same approval, its place on its old host's queue released in the same
 // transaction. A run that has started is never moved. It returns what happened, in words.
@@ -522,7 +657,7 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var msg string
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	move := func(tx pgx.Tx) error {
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2", runID, account))
 		if err != nil {
 			return err
@@ -540,13 +675,24 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			return err
 		}
 		var hosts []string
+		var home string // on auto, where it waits when none has room
 		var toBox bool
 		if to == HostAuto {
-			if hosts, err = e.eligibleHosts(ctx, tx, r.work(repos)); err != nil {
+			among, wait, err := hintedRepo(ctx, tx, r, repos)
+			if err != nil {
+				return err
+			}
+			if hosts, err = e.eligibleHosts(ctx, tx, r.work(among)); err != nil {
 				return err
 			}
 			if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, r.WorkflowID, e.Now()); err != nil {
 				return err
+			}
+			if home, _, err = finderHome(ctx, tx, r, wait); err != nil {
+				return err
+			}
+			if home == "" {
+				return noEligibleHost(nil)
 			}
 		} else {
 			if err := ownsHost(ctx, tx, account, to); err != nil {
@@ -583,10 +729,10 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 					return bad("host %s has not reported the repository %s, which this run works in%s", to, repo.dir, hint)
 				}
 			}
-			hosts = []string{to}
+			hosts, home = []string{to}, to
 		}
 		// Queue locks before the run's row, as everywhere else; several, in name order.
-		if err := lockQueues(ctx, tx, append([]string{r.Host}, hosts...)...); err != nil {
+		if err := lockQueues(ctx, tx, append([]string{r.Host, home}, hosts...)...); err != nil {
 			return err
 		}
 		if why, err := movableReason(ctx, tx, r.ID); err != nil || why != "" {
@@ -595,8 +741,12 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			}
 			return conflict("%s", why)
 		}
+		before := r
 		if r, err = scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID)); err != nil {
 			return err
+		}
+		if r.Host != before.Host || r.Status != before.Status {
+			return errMovedMeanwhile // what was chosen, and the queues locked, were for where it was
 		}
 		if r.Host == to {
 			if !r.HostAuto && !r.unpinned() {
@@ -623,32 +773,50 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET host_auto = true, host_named = false, updated_at = $2 WHERE id = $1", r.ID, e.Now()); err != nil {
 			return err
 		}
+		goHome := func() error {
+			why := lacksRepositoryOf(r.Host, r.Def.Host)
+			msg = fmt.Sprintf("set to host auto and moved from %s to %s, where it waits: %s", r.Host, home, why)
+			return e.moveRunHost(ctx, tx, r, home, "auto", "host auto, set by "+moverWords(ctx)+": "+why)
+		}
 		if r.Status == WaitingDependency {
-			// Placed for good when its dependencies are done (placeReleasedAuto); meanwhile on a
+			// Placed for good when its dependencies are done (placeReleased); meanwhile on a
 			// connected host with its repository, when its own is not one.
 			if len(hosts) > 0 && !slices.Contains(hosts, r.Host) {
 				msg = fmt.Sprintf("set to host auto and moved from %s to %s, which has its repository; it is placed again when its dependencies are done", r.Host, hosts[0])
 				return e.moveRunHost(ctx, tx, r, hosts[0], "auto", "host auto, set by "+moverWords(ctx)+": "+hosts[0]+" has its repository")
 			}
+			if len(hosts) == 0 && home != r.Host {
+				return goHome()
+			}
 			msg = fmt.Sprintf("set to host auto: it waits on its dependencies on %s, and is placed on a host with its repository when they are done", r.Host)
 			return e.event(ctx, tx, r, "moved", nil, nil, msg)
 		}
-		// Stay where there is room; else go to the first other eligible host with room.
 		rk, err := runQueueRankTx(ctx, tx, r.ID)
 		if err != nil {
 			return err
 		}
-		h, err := e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), runModelNeeds(r), account, r.ID, r.WorkflowID, repoRef{r.Host, r.Repo}, r.ProjectSelected, r.Priority, rk.Tier)
+		h, why, err := e.mostRoom(ctx, tx, hosts, r.Def.Host, r.asks(repoRef{r.Host, r.Repo}, r.ProjectSelected, r.Priority, rk.Tier))
 		if err != nil {
 			return err
 		}
+		if h == "" && home != r.Host {
+			return goHome()
+		}
 		if h == "" || h == r.Host {
-			msg = fmt.Sprintf("set to host auto: it waits on %s and moves to the first host with its repository that has room", r.Host)
+			msg = fmt.Sprintf("set to host auto: it waits on %s, and goes to the machine with its repository that has the most room once any can start it", r.Host)
 			return e.event(ctx, tx, r, "moved", nil, nil, msg)
 		}
-		msg = fmt.Sprintf("set to host auto and moved from %s to %s, which has room", r.Host, h)
-		return e.moveRunHost(ctx, tx, r, h, "auto", "host auto, set by "+moverWords(ctx)+": "+h+" has room")
-	})
+		msg = fmt.Sprintf("set to host auto and moved from %s to %s: %s", r.Host, h, why)
+		return e.moveRunHost(ctx, tx, r, h, "auto", "host auto, set by "+moverWords(ctx)+": "+why)
+	}
+	// Each try is a new transaction, so it takes its queue locks in name order from none.
+	err := errMovedMeanwhile
+	for try := 0; try < 5 && errors.Is(err, errMovedMeanwhile); try++ {
+		err = pgx.BeginFunc(ctx, e.p, move)
+	}
+	if errors.Is(err, errMovedMeanwhile) {
+		err = conflict("this run is being moved by something else too: try again")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -736,10 +904,29 @@ const mayOverflowSQL = `(r.host_named IS FALSE AND r.step = 0 AND r.burst_barred
 const unbegunSQL = `(r.runtime = 'paseo' AND NOT r.start_retry_queued AND r.start_retry_at IS NULL AND r.launched_at IS NULL
 	AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND (NOT r.started_by_hand OR r.host_auto))`
 
-// keptByUnclearProject says, for a run r that waits on its host and that the queue may move at once,
-// which other hosts cannot take it only because it is not clear which of several folders is its
-// project (repoPlaces.unclear), or "". They are the hosts replaceOne would choose among otherwise.
-// places are r's account's.
+// whyHere is what a run r that waits on its host, and that the queue may move at once, adds to why it
+// waits ("" for any other): which other hosts cannot take it only because it is not clear which of
+// several folders is its project (repoPlaces.unclear), and that it waits there though nobody named the
+// host. They are the hosts replaceOne would choose among otherwise. places are r's account's.
+func (e *Engine) whyHere(ctx context.Context, tx pgx.Tx, r run, places repoPlaces) (string, error) {
+	if r.Status != Queued || len(places) < 2 {
+		return "", nil
+	}
+	var movable bool
+	if err := tx.QueryRow(ctx, "SELECT "+unbegunSQL+" AND (r.host_auto OR "+mayOverflowSQL+") FROM workflow_runs r WHERE r.id = $1", r.ID).Scan(&movable); err != nil || !movable {
+		return "", err
+	}
+	unclear, err := e.keptByUnclearProject(ctx, tx, r, places)
+	if err != nil {
+		return "", err
+	}
+	if unclear != "" {
+		unclear = "; " + unclear
+	}
+	return unclear + waitsHere(r.Host, r.Def.Host), nil
+}
+
+// keptByUnclearProject says which other hosts cannot take r only because its project is unclear, or "".
 func (e *Engine) keptByUnclearProject(ctx context.Context, tx pgx.Tx, r run, places repoPlaces) (string, error) {
 	repos, err := runPlacementRepos(ctx, tx, r)
 	if err != nil {
@@ -753,10 +940,6 @@ func (e *Engine) keptByUnclearProject(ctx context.Context, tx pgx.Tx, r run, pla
 	}
 	if len(why) == 0 {
 		return "", nil
-	}
-	var movable bool
-	if err := tx.QueryRow(ctx, "SELECT "+unbegunSQL+" AND (r.host_auto OR "+mayOverflowSQL+") FROM workflow_runs r WHERE r.id = $1", r.ID).Scan(&movable); err != nil || !movable {
-		return "", err
 	}
 	hosts, err := e.availableHosts(ctx, tx, r.work(repos), func(h string) bool { return why[h] != "" })
 	if err != nil {
@@ -795,6 +978,7 @@ func (e *Engine) readyBurstHosts(ctx context.Context, tx pgx.Tx, account int64, 
 }
 
 func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
+	ctx = withCPUReads(ctx)
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -806,19 +990,34 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if err != nil {
 		return err
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, r.work(repos))
+	among, wait, err := hintedRepo(ctx, tx, r, repos)
+	if err != nil {
+		return err
+	}
+	hosts, err := e.eligibleHosts(ctx, tx, r.work(among))
 	if err != nil {
 		return err
 	}
 	others := slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return h == r.Host })
-	needs := runModelNeeds(r)
-	if others, err = capableHosts(ctx, tx, others, needs); err != nil || len(others) == 0 {
+	// A finder run nobody named a host for leaves one without its workflow's host's repositories, room or
+	// not, unless where it would wait lacks one too (finderHome): then no host it may use has them all.
+	home, leaves := r.Host, false
+	if r.HostAuto || r.unpinned() {
+		var has bool
+		if home, has, err = finderHome(ctx, tx, r, wait); err != nil {
+			return err
+		}
+		if leaves = has && home != r.Host; !leaves {
+			home = r.Host
+		}
+	}
+	if others, err = capableHosts(ctx, tx, others, runModelNeeds(r)); err != nil || len(others) == 0 && !leaves {
 		return err
 	}
-	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, e.Now()); err != nil || len(others) == 0 {
+	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, e.Now()); err != nil || len(others) == 0 && !leaves {
 		return err
 	}
-	if err := lockQueues(ctx, tx, append([]string{r.Host}, others...)...); err != nil {
+	if err := lockQueues(ctx, tx, append([]string{r.Host, home}, others...)...); err != nil {
 		return err
 	}
 	if why, err := movableReason(ctx, tx, r.ID); err != nil || why != "" {
@@ -854,17 +1053,24 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if err != nil {
 		return err
 	}
-	repo := repoRef{r.Host, r.Repo}
+	ask := r.asks(repoRef{r.Host, r.Repo}, r.ProjectSelected, priority, rk.Tier)
+	if leaves && (r.HostAuto || overflows) {
+		h, _, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
+		if err != nil {
+			return err
+		}
+		return e.moveRunHost(ctx, tx, r, cmp.Or(h, home), "auto", "nobody named a machine for it: "+lacksRepositoryOf(r.Host, r.Def.Host))
+	}
 	// A run its own host has room for stays: the queue starts it there.
-	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, needs, r.Account, r.ID, r.WorkflowID, repo, r.ProjectSelected, priority, rk.Tier); err != nil || h != "" {
+	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, ask); err != nil || h != "" {
 		return err
 	}
 	if r.HostAuto {
-		h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, repo, r.ProjectSelected, priority, rk.Tier)
+		h, why, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
 		if err != nil || h == "" {
 			return err
 		}
-		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("host auto: %s has no room, %s has", r.Host, h))
+		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("host auto: %s has no room, and %s", r.Host, why))
 	}
 	// Re-home unlaunched queued runs from primary hosts immediately onto any ready burst devbox
 	// that reports the required repository, has room, and has enough remaining lifetime.
@@ -874,7 +1080,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 			return err
 		}
 		if len(burstOthers) > 0 {
-			h, err := e.firstWithRoom(ctx, tx, burstOthers, needs, r.Account, r.ID, r.WorkflowID, repo, r.ProjectSelected, priority, rk.Tier)
+			h, err := e.firstWithRoom(ctx, tx, burstOthers, ask)
 			if err != nil {
 				return err
 			}
@@ -884,18 +1090,18 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		}
 	}
 	if overflows {
-		h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, repo, r.ProjectSelected, priority, rk.Tier)
+		h, why, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
 		if err != nil || h == "" {
 			return err
 		}
-		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("nobody named a host for it: %s has no room, %s has", r.Host, h))
+		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("nobody named a machine for it: %s has no room, and %s", r.Host, why))
 	}
 	if replaced || e.Limits.ReplaceAfter <= 0 || e.Now().Before(queuedAt.Add(e.Limits.ReplaceAfter)) {
 		return nil
 	}
-	h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, repo, r.ProjectSelected, priority, rk.Tier)
+	h, why, err := e.mostRoom(ctx, tx, others, r.Def.Host, ask)
 	if err != nil || h == "" {
 		return err
 	}
-	return e.moveRunHost(ctx, tx, r, h, "replace", fmt.Sprintf("queued on %s for longer than %.0f minutes; %s has room", r.Host, e.Limits.ReplaceAfter.Minutes(), h))
+	return e.moveRunHost(ctx, tx, r, h, "replace", fmt.Sprintf("queued on %s for longer than %.0f minutes; %s", r.Host, e.Limits.ReplaceAfter.Minutes(), why))
 }

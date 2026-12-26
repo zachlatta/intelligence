@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -786,4 +787,28 @@ func TestAPinnedScheduleStaysUntilItsHostIsCleared(t *testing.T) {
 	f.loads(t, 97, 5, 97)
 	f.in(t, free, "host-2", macApp)
 	f.in(t, pinned, "host-1", linuxApp)
+}
+
+// A "Repo:" line is the workflow's own machine's path. A run nobody named a machine for, released onto
+// another, works in that one's folder of the same repository, not in another repository at the same path.
+func TestAReleasedRunNeverWorksInAnotherRepositoryAtTheSamePath(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{"", "auto"} {
+		t.Run("host "+cmp.Or(host, "not named"), func(t *testing.T) {
+			t.Parallel()
+			f := newCrossFleet(t)
+			f.folders["host-2"] = map[string]string{linuxApp: httpsOther, macApp: httpsApp}
+			f.loads(t, 97, 97, 97)
+			up := f.start(t, map[string]any{"workflowId": f.wf, "input": "First", "host": "host-1"})
+			f.queued(t, up, true)
+			run := startDependent(t, f.h, f.match, "Repo: "+linuxApp+"\n\nFix it", host, "", up)
+			f.loads(t, 97, 5, 97)
+			if rec := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+up+"/cancel", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+				t.Fatalf("cancel = %d %s", rec.Code, rec.Body)
+			}
+			if h, repo := runField(t, f.h, run, "host"), runField(t, f.h, run, "repo"); h != "host-2" || repo != macApp {
+				t.Errorf("it works on %v in %v, want host-2 and %s", h, repo, macApp)
+			}
+		})
+	}
 }

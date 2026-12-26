@@ -1370,8 +1370,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil {
 		return false, err
 	}
-	// reasonFor adds to why a run waits here what keeps it from another host, when that is only that its
-	// project is unclear: nothing else says so, and it waits until someone clears it up.
+	// reasonFor adds to why a run waits what it has to do with this host (whyHere).
 	accounts := map[int64]repoPlaces{}
 	reasonFor := func(r run, reason string) (string, error) {
 		places, ok := accounts[r.Account]
@@ -1382,11 +1381,8 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			}
 			accounts[r.Account] = places
 		}
-		kept, err := e.keptByUnclearProject(ctx, tx, r, places)
-		if err != nil || kept == "" {
-			return reason, err
-		}
-		return reason + "; " + kept, nil
+		here, err := e.whyHere(ctx, tx, r, places)
+		return reason + here, err
 	}
 	if c.away != "" {
 		// Nothing starts on a host that is away, not even a run started by hand or at immediate

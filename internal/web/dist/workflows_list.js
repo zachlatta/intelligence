@@ -301,7 +301,7 @@
     const host = taskWorkflow?.selectedOptions?.[0]?.dataset.host;
     const first = taskHost?.options?.[0];
     if (first)
-      first.textContent = `Workflow’s host${host ? ` (${host})` : ""}, or another when it is full`;
+      first.textContent = `The machine with the most room${host ? ` (workflow’s: ${host})` : ""}`;
   };
   taskWorkflow?.addEventListener("change", taskHostDefault);
   taskHostDefault();

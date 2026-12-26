@@ -34,9 +34,9 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
 
 A workflow schedule starts a run of a workflow, with the same input each time, on a cadence: a
 five-field cron expression in a time zone (default UTC), an interval of at least 1m, or once at an
-instant. Each run is a normal workflow run: queued, placed (--host: by default the workflow's host,
-or another with the repository and room when that one is full; a named host is waited for; auto is
-any connected host with the repository and room) and alerted like any other;
+instant. Each run is a normal workflow run: queued, placed (--host: by default, and with auto, the
+connected host with the repository that has the most room; a named host is waited for) and alerted
+like any other;
 --repo names the repository of a workflow that finds its project. Intelligence fires them, so a
 schedule outlives any one host.
 

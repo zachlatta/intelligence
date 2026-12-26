@@ -159,7 +159,7 @@ func TestWorkflowQueueDiskFloorUsesFreshestRootOrCapacityAndSupportsOverrideAndR
 	}
 
 	// A named-host run on host-1 queues with the root filesystem free space.
-	run1 := startRun(t, h, wf1, "Named host low root")
+	run1 := startNamed(t, h, wf1, "Named host low root", "host-1")
 	if s := runField(t, h, run1, "status"); s != "queued" {
 		t.Fatalf("run1 status = %v, want queued", s)
 	}

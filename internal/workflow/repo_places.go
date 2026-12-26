@@ -216,6 +216,20 @@ func (p repoPlaces) has(host string, refs []repoRef) bool {
 	return true
 }
 
+// hasAllOf says whether host has a clone of every repository home reports, whatever folder it is in
+// (without a known origin, the same path).
+func (p repoPlaces) hasAllOf(host, home string) bool {
+	for dir, f := range p[home] {
+		if f.aside || f.repository != "" && len(p.folders(host, f.repository)) > 0 {
+			continue
+		}
+		if _, ok := p.on(host, repoRef{home, dir}); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // repoOn is repoPlaces.on for one directory: host's own for the project ref names, and whether it
 // has it.
 func repoOn(ctx context.Context, q repoQuerier, account int64, host string, ref repoRef) (string, bool, error) {

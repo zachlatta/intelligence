@@ -822,7 +822,7 @@ function modelAsked(s: Row): string {
 
 function schedulePlace(s: Row): string {
   const host = str(s.host);
-  return host === "auto" ? "any host with room" : host || "the workflow's host";
+  return host === "auto" ? "any host with room" : host || "the machine with the most room";
 }
 
 // prefillSQL reads the prefill this result made, or else the newest still-active one on the

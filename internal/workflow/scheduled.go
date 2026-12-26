@@ -17,7 +17,7 @@ type ScheduledRun struct {
 	WorkflowID    string
 	Title         string               // the run's title: the schedule's name
 	Input         func(v2 bool) string // what the run is told, for a V2 run or a V1 one
-	Host          string               // "" (the workflow's host), HostAuto, or one of the account's hosts
+	Host          string               // "" (the one with the most room), HostAuto, or one of the account's hosts
 	Repo          string               // explicit repository for a match-project workflow, or ""
 	Override      OrchestratorOverride
 	DependsOn     []string // runs it waits for (on_any_finish): the overlap policy "queue"

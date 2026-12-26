@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -82,8 +83,8 @@ func (e *Engine) workflowCores(ctx context.Context, tx pgx.Tx, host, workflowID 
 	c.mu.Lock()
 	values, at := c.values, c.at
 	c.mu.Unlock()
-	if len(values) == 0 || e.Now().Sub(at) > 5*time.Minute {
-		return loadWorkflowCores(ctx, tx, ids)
+	if e.Now().Sub(at) > 5*time.Minute {
+		values = nil
 	}
 	cores := make(map[string]float64)
 	var missing []string
@@ -95,11 +96,50 @@ func (e *Engine) workflowCores(ctx context.Context, tx pgx.Tx, host, workflowID 
 		}
 	}
 	if len(missing) > 0 {
-		direct, err := loadWorkflowCores(ctx, tx, missing)
+		direct, err := loadCoresOnce(ctx, tx, missing)
 		if err != nil {
 			return nil, err
 		}
 		maps.Copy(cores, direct)
+	}
+	return cores, nil
+}
+
+type cpuReadsKey struct{}
+
+// withCPUReads makes ctx, of one transaction, remember the estimates it reads directly: one that chooses
+// among hosts checks each of them, and then the one it chose, holding all their queue locks.
+func withCPUReads(ctx context.Context) context.Context {
+	if ctx.Value(cpuReadsKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, cpuReadsKey{}, map[string]workflowCPU{})
+}
+
+// loadCoresOnce is loadWorkflowCores, without those that ctx remembers (withCPUReads).
+func loadCoresOnce(ctx context.Context, tx pgx.Tx, ids []string) (map[string]float64, error) {
+	read, ok := ctx.Value(cpuReadsKey{}).(map[string]workflowCPU)
+	if !ok {
+		return loadWorkflowCores(ctx, tx, ids)
+	}
+	unread := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { _, ok := read[id]; return ok })
+	if len(unread) > 0 {
+		direct, err := loadWorkflowCores(ctx, tx, unread)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range unread {
+			read[id] = workflowCPU{} // too few runs, unless read
+			if cores, ok := direct[id]; ok {
+				read[id] = workflowCPU{cores: cores, runs: minCPURuns}
+			}
+		}
+	}
+	cores := make(map[string]float64)
+	for _, id := range ids {
+		if v := read[id]; v.runs >= minCPURuns {
+			cores[id] = v.cores
+		}
 	}
 	return cores, nil
 }

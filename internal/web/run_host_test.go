@@ -37,6 +37,16 @@ func startRunOn(t *testing.T, h http.Handler, wf, input, host string) (int, stri
 	return rec.Code, rec.Body.String()
 }
 
+// startNamed is startRun on host, which the run then keeps.
+func startNamed(t *testing.T, h http.Handler, wf, input, host string) string {
+	t.Helper()
+	code, run := startRunOn(t, h, wf, input, host)
+	if code != http.StatusCreated {
+		t.Fatalf("start on %s = %d %s", host, code, run)
+	}
+	return run
+}
+
 func runHost(t *testing.T, h http.Handler, run string) (string, bool) {
 	t.Helper()
 	code, r := sqlPost(t, h, q(`SELECT host, host_chosen FROM workflow_runs WHERE id = '`+run+`'`))
@@ -238,7 +248,7 @@ func TestTheTaskComposerOffersTheHostsThatCanRunIt(t *testing.T) {
 	sendReport(t, h, hostReport("host-2", "/w/app"))
 	createWorkflow(t, h, workflow.Starting)
 	page := get(t, h, "/workflows", nil).Body.String()
-	for _, want := range []string{`<select id="task-host"`, `<option value="">Workflow’s host, or another when it is full</option>`,
+	for _, want := range []string{`<select id="task-host"`, `<option value="">The machine with the most room</option>`,
 		`<option value="auto">Any host with room</option>`,
 		`<option value="host-1">host-1</option>`, `<option value="host-2">host-2</option>`, `src="/workflows_list.js"`} {
 		if !strings.Contains(page, want) {
