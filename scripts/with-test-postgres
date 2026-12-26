@@ -28,6 +28,10 @@
 # Docker picks a free address on its default network instead, so two containers never share one.
 #
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
+# For that container only, INTELLIGENCE_TEST_PG_MEMORY sets Docker's --memory (default 6g) and
+# INTELLIGENCE_TEST_PG_MEMORY_SWAP sets --memory-swap (memory plus swap, default 10g).
+# The warm container has no cap. A full suite in a one-shot container may need more, e.g.
+#   INTELLIGENCE_TEST_PG_EPHEMERAL=1 INTELLIGENCE_TEST_PG_MEMORY=10g INTELLIGENCE_TEST_PG_MEMORY_SWAP=21g make test
 # Without Docker, or with INTELLIGENCE_TEST_PG_LOCAL=1, it runs a private local Postgres instead (below).
 # To start the wrapper, go run needs a writable temporary directory (GOTMPDIR,
 # otherwise TMPDIR or the system default). After startup, only local Postgres
@@ -61,14 +65,16 @@ pg_net="${INTELLIGENCE_TEST_PG_NETWORK:-intelligence-test-pg}"
 pg_subnet="${INTELLIGENCE_TEST_PG_SUBNET:-10.217.54}"
 
 # start_container runs container $1 from image $2, published as $3, at $pg_subnet.$4 if that is free,
-# else at an address Docker picks on its default network.
+# else at an address Docker picks on its default network. Any further arguments are docker run options
+# for both.
 start_container() {
   local name=$1 image=$2 publish=$3 host=$4
+  shift 4
   local args=(-d --rm --name "$name"
     --tmpfs /var/lib/postgresql/18/docker:rw,size=4g
     --shm-size=1g
     -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1"
-    -p "$publish")
+    -p "$publish" "$@")
   docker network inspect "$pg_net" >/dev/null 2>&1 ||
     docker network create --subnet "$pg_subnet.0/24" --gateway "$pg_subnet.1" "$pg_net" >/dev/null 2>&1 || true
   if docker run "${args[@]}" --network "$pg_net" --ip "$pg_subnet.$host" "$image" "${pg_args[@]}" >/dev/null 2>&1; then
@@ -186,7 +192,9 @@ pg_image=postgres:18-bookworm
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"
   start_one_shot() {
-    start_container "$name" "$pg_image" 127.0.0.1::5432 10
+    start_container "$name" "$pg_image" 127.0.0.1::5432 10 \
+      --memory="${INTELLIGENCE_TEST_PG_MEMORY:-6g}" \
+      --memory-swap="${INTELLIGENCE_TEST_PG_MEMORY_SWAP:-10g}"
   }
   if [ -n "${INTELLIGENCE_TEST_PG_CLEANUP:-}" ]; then
     # Own the container outside the victim group from before creation

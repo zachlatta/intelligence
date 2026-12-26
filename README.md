@@ -8746,7 +8746,15 @@ from Alpine to Bookworm). Both kinds ask for a fixed address on a Docker network
 (`intelligence-test-pg`), so a recreated warm container and the next one-shot container have the
 `TEST_DATABASE_URL` of the one before and unchanged database packages stay `(cached)`. When the
 address is taken, as by another one-shot container running at the same time, or the network cannot
-be made, the container gets an address of its own on Docker's default network. Without Docker (a V2 run
+be made, the container gets an address of its own on Docker's default network.
+
+To limit how much of the host's memory the one-shot Postgres can use,
+`INTELLIGENCE_TEST_PG_MEMORY` sets Docker's `--memory` (default `6g`) and
+`INTELLIGENCE_TEST_PG_MEMORY_SWAP` sets `--memory-swap` (memory plus swap, default `10g`).
+The warm container has no cap. A full suite in a one-shot container may need more:
+`INTELLIGENCE_TEST_PG_EPHEMERAL=1 INTELLIGENCE_TEST_PG_MEMORY=10g INTELLIGENCE_TEST_PG_MEMORY_SWAP=21g make test`.
+
+Without Docker (a V2 run
 container, which is never given the host's socket), or with `INTELLIGENCE_TEST_PG_LOCAL=1`, it runs a
 private Postgres from the server binaries instead (`initdb` on `PATH`, else
 `/usr/lib/postgresql/<major>/bin`, which the runtime image has): its data in its own directory under

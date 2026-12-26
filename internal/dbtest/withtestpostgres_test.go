@@ -9,10 +9,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // pgBinDir is the directory holding the Postgres server's initdb, as scripts/with-test-postgres
@@ -158,10 +160,9 @@ stop|rm)
 esac
 `
 
-// newFakeDocker is the environment that runs scripts/with-test-postgres on a fakeDocker, whose
-// containers' addresses are in a loopback /24 of the test's own, and its state directory. Something
-// listens on the ones the tests reach, since the script looks whether Postgres answers there.
-func newFakeDocker(t *testing.T) (env []string, state, subnet string) {
+// fakeDockerEnv is the environment that runs scripts/with-test-postgres on a fakeDocker, whose
+// containers' addresses are in subnet and published port is port, and its state directory.
+func fakeDockerEnv(t *testing.T, subnet, port string) (env []string, state string) {
 	t.Helper()
 	bin, state := t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fakeDocker), 0o755); err != nil { //nolint:gosec // a command must be executable
@@ -173,6 +174,19 @@ func newFakeDocker(t *testing.T) (env []string, state, subnet string) {
 	if err := os.WriteFile(filepath.Join(state, "containers", "none"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return append(os.Environ(), "PATH="+bin+string(filepath.ListSeparator)+os.Getenv("PATH"),
+		"FAKE_DOCKER="+state, "FAKE_SUBNET="+subnet, "FAKE_PORT="+port, "XDG_RUNTIME_DIR="+t.TempDir(),
+		"INTELLIGENCE_TEST_PG_NETWORK=fake", "INTELLIGENCE_TEST_PG_SUBNET="+subnet, "INTELLIGENCE_TEST_PG_PORT="+port,
+		"INTELLIGENCE_TEST_CAPACITY_HELD=1", "INTELLIGENCE_TEST_PG_LOCAL=", "INTELLIGENCE_TEST_PG_VIA_PORT=",
+		"INTELLIGENCE_TEST_PG_NAME=fake-warm", "INTELLIGENCE_TEST_PG_EPHEMERAL=", "INTELLIGENCE_TEST_PG_RESET=",
+		"INTELLIGENCE_TEST_PG_MEMORY=", "INTELLIGENCE_TEST_PG_MEMORY_SWAP=",
+		"INTELLIGENCE_TEST_PG_CLEANUP="), state // set by a package limit; it stops containers after the script ends
+}
+
+// newFakeDocker is a fakeDockerEnv whose subnet is a loopback /24 of the test's own. Something
+// listens on the addresses the tests reach, since the script looks whether Postgres answers there.
+func newFakeDocker(t *testing.T) (env []string, state, subnet string) {
+	t.Helper()
 	listen := func(addr string) (net.Listener, error) {
 		ln, err := net.Listen("tcp", addr)
 		if err == nil {
@@ -202,12 +216,8 @@ func newFakeDocker(t *testing.T) (env []string, state, subnet string) {
 			t.Fatal(err)
 		}
 	}
-	return append(os.Environ(), "PATH="+bin+string(filepath.ListSeparator)+os.Getenv("PATH"),
-		"FAKE_DOCKER="+state, "FAKE_SUBNET="+subnet, "FAKE_PORT="+port, "XDG_RUNTIME_DIR="+t.TempDir(),
-		"INTELLIGENCE_TEST_PG_NETWORK=fake", "INTELLIGENCE_TEST_PG_SUBNET="+subnet, "INTELLIGENCE_TEST_PG_PORT="+port,
-		"INTELLIGENCE_TEST_CAPACITY_HELD=1", "INTELLIGENCE_TEST_PG_LOCAL=", "INTELLIGENCE_TEST_PG_VIA_PORT=",
-		"INTELLIGENCE_TEST_PG_NAME=fake-warm", "INTELLIGENCE_TEST_PG_EPHEMERAL=", "INTELLIGENCE_TEST_PG_RESET=",
-		"INTELLIGENCE_TEST_PG_CLEANUP="), state, subnet // set by a package limit; it stops containers after the script ends
+	env, state = fakeDockerEnv(t, subnet, port)
+	return env, state, subnet
 }
 
 // testDatabaseHosts runs script under scripts/with-test-postgres and returns the host:port of each
@@ -293,5 +303,100 @@ func TestWithTestPostgresWithoutItsOwnNetwork(t *testing.T) {
 	got := testDatabaseHosts(t, append(env, "INTELLIGENCE_TEST_PG_VIA_PORT=1"), printURL)
 	if len(got) != 1 || !strings.HasPrefix(got[0], "127.0.0.1:") {
 		t.Errorf("with INTELLIGENCE_TEST_PG_VIA_PORT=1 the container is at %v, want its published port", got)
+	}
+}
+
+// A one-shot container is capped at 6 GB of memory and 10 GB of memory plus swap by default, which
+// INTELLIGENCE_TEST_PG_MEMORY and INTELLIGENCE_TEST_PG_MEMORY_SWAP change: at its fixed address, on
+// Docker's default network, and started by the separate owner a package limit needs. The shared warm
+// container has no cap on either network.
+func TestWithTestPostgresCapsOneShotContainerMemory(t *testing.T) {
+	t.Parallel()
+	const oneShot = "INTELLIGENCE_TEST_PG_EPHEMERAL=1"
+	set := []string{"INTELLIGENCE_TEST_PG_MEMORY=3g", "INTELLIGENCE_TEST_PG_MEMORY_SWAP=5g"}
+	byDefault, changed := []string{"--memory=6g", "--memory-swap=10g"}, []string{"--memory=3g", "--memory-swap=5g"}
+	cases := []struct {
+		name      string
+		env       []string
+		noNetwork bool // the fixed address fails, so a second docker run follows
+		owned     bool
+		want      []string
+	}{
+		{name: "one-shot default", env: []string{oneShot}, want: byDefault},
+		{name: "one-shot overridden", env: append([]string{oneShot}, set...), want: changed},
+		{name: "one-shot without its network", env: []string{oneShot}, noNetwork: true, want: byDefault},
+		{name: "one-shot under a package limit", env: []string{oneShot}, owned: true, want: byDefault},
+		{name: "one-shot under a package limit without its network", env: []string{oneShot}, noNetwork: true, owned: true, want: byDefault},
+		{name: "warm", env: set},
+		{name: "warm without its network", env: set, noNetwork: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			if c.owned && runtime.GOOS != "linux" {
+				t.Skip("only Linux has package limits")
+			}
+			// nothing need listen: with the published port, the script reaches for no container address
+			env, state := fakeDockerEnv(t, "127.0.0", "15999")
+			env = append(append(env, "INTELLIGENCE_TEST_PG_VIA_PORT=1"), c.env...)
+			runs := 1
+			if c.noNetwork {
+				runs = 2
+				if err := os.WriteFile(filepath.Join(state, "no-networks"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cleanup := t.TempDir()
+			if c.owned {
+				env = append(env, "INTELLIGENCE_TEST_PG_CLEANUP="+cleanup)
+			}
+			testDatabaseHosts(t, env, "true")
+			if c.owned {
+				if _, err := os.Stat(filepath.Join(cleanup, "cgroup.procs")); err != nil {
+					t.Errorf("no separate owner started the container: %v", err)
+				}
+				waitForNoContainers(t, state)
+			}
+			log, err := os.ReadFile(filepath.Join(state, "log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for line := range strings.Lines(string(log)) {
+				args := strings.Fields(line)
+				if args[0] != "run" {
+					continue
+				}
+				runs--
+				var caps []string
+				for _, a := range args {
+					if strings.HasPrefix(a, "--memory") {
+						caps = append(caps, a)
+					}
+				}
+				if !slices.Equal(caps, c.want) {
+					t.Errorf("docker run has memory caps %q, want %q: %s", caps, c.want, line)
+				}
+			}
+			if runs != 0 {
+				t.Errorf("%d docker runs too few:\n%s", runs, log)
+			}
+		})
+	}
+}
+
+// waitForNoContainers waits for the separate owner, which outlives the script, to stop its container.
+func waitForNoContainers(t *testing.T, state string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		left, err := os.ReadDir(filepath.Join(state, "containers"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(left) == 1 { // the "none" placeholder
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("one-shot containers left behind: %v", left)
+		}
 	}
 }
