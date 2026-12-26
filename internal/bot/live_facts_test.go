@@ -216,6 +216,42 @@ func TestNoOtherTurnHasLiveFacts(t *testing.T) {
 	})
 }
 
+// errorsNotNaming is each error joined in err, however deep, that does not itself name the relation.
+func errorsNotNaming(err error, relation string) []error {
+	if err == nil {
+		return nil
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var out []error
+		for _, e := range joined.Unwrap() {
+			out = append(out, errorsNotNaming(e, relation)...)
+		}
+		return out
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return errorsNotNaming(inner, relation)
+	}
+	if strings.Contains(err.Error(), relation) {
+		return nil
+	}
+	return []error{err}
+}
+
+func TestErrorsNotNamingFindsTheOtherErrors(t *testing.T) {
+	t.Parallel()
+	named, other := errors.New("no needs_you"), errors.New("another sweep broke")
+	for _, err := range []error{nil, named, errors.Join(named, fmt.Errorf("sweep: %w", named))} {
+		if got := errorsNotNaming(err, "needs_you"); len(got) != 0 {
+			t.Errorf("%v: found %v, want none", err, got)
+		}
+	}
+	for _, err := range []error{other, errors.Join(named, other), fmt.Errorf("needs_you: %w", errors.Join(named, errors.Join(other)))} {
+		if got := errorsNotNaming(err, "needs_you"); len(got) != 1 || got[0] != other {
+			t.Errorf("%v: found %v, want the other error", err, got)
+		}
+	}
+}
+
 // A source that cannot be read says so, and the turn starts: the reads are outside its transaction.
 func TestAFailedLiveFactNeverStopsTheTurn(t *testing.T) {
 	t.Parallel()
@@ -234,7 +270,16 @@ func TestAFailedLiveFactNeverStopsTheTurn(t *testing.T) {
 				kind = "TABLE"
 			}
 			f.breaks(kind, c.view)
-			a := f.askChief("What needs me?")
+			// Other sweeps of the pass read the view too. Only their own work may fail with it, and the turn starts.
+			turn := f.post("chief", "What needs me?").TurnID
+			f.exec(`UPDATE hosts SET last_seen = $1, report_received_at = $1`, f.clock.Now()) // as pass does
+			for _, err := range errorsNotNaming(f.e.Pass(f.ctx), c.view) {
+				t.Fatalf("the pass failed with more than %s: %v", c.view, err)
+			}
+			_, a, ok := f.started(turn)
+			if !ok {
+				t.Fatal("the turn has not started")
+			}
 			got := factsIn(a.TurnPrompt)
 			wantAll(t, c.view, got, c.want, "Outliner proposals")
 			if n := notChecked(got); n != 2 { // it, and the Outliner

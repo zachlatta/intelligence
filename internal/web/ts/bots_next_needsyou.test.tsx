@@ -37,6 +37,7 @@ class FakeResizeObserver {
   }
 }
 
+const ASKED_AT = new Date(Date.now() - 10 * 60_000).toISOString(); // one time for all: the rows sort by it
 const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   kind: "proposal",
   id,
@@ -56,7 +57,7 @@ const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   text: `ask ${id}`,
   action: "decide",
   revision: 1,
-  askedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+  askedAt: ASKED_AT,
   older: false,
   waiting: 0,
   adviceBotName: "",
