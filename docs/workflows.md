@@ -1954,9 +1954,11 @@ in its inline card (Inline review cards in MCP Apps hosts, above), with the acco
 
 Workflow prompts tell orchestrators to pass credentials by environment variable name or a
 0600 file path on the worker's host, never by value. Intelligence does not issue PDW credentials.
-Prompt rendering and host command validation refuse PDW access tokens, Intelligence host keys
-and Intelligence MCP keys in agent text, returning an error without repeating the credential.
-This includes step transitions, replies, additional messages and schedule prompts.
+Prompt rendering and host command validation refuse PDW access tokens and every kind of secret
+Intelligence issues (host, MCP and workflow API keys, approval tokens, presigned embed and panel tokens and the
+rest, listed in `internal/agenttext`) in agent text, returning an error without repeating the credential.
+This includes step transitions, replies, additional messages and schedule prompts. A test fails when
+the code makes a secret with a prefix that list lacks.
 Email input names the receiving Gmail connection's address, rather than a recipient alias.
 For the zrl-bot mailbox it gives the mailbox control tool's exact thread read command; other
 mailboxes get a SQL command for their received messages in Intelligence. PDW sync status is
