@@ -5,6 +5,7 @@
 package resources
 
 import (
+	"cmp"
 	"errors"
 	"math"
 	"strconv"
@@ -13,7 +14,8 @@ import (
 )
 
 // Sample is one reading of the host. A nil pointer is a value this host does not have (macOS has
-// no pressure or cgroups) or could not read.
+// no pressure or cgroups) or could not read; so is a zero CPUs, Load, MemTotal or SwapTotal, and a
+// zero MemAvailable without a pressure reading (Linux, which has one, can truly have none available).
 type Sample struct {
 	At            time.Time
 	CPUs          int
@@ -42,22 +44,23 @@ type Sample struct {
 	PaseoOOMKills *uint64
 }
 
-// Minute is a minute of samples: averages, extremes, and the change in the kernel's counters.
+// Minute is a minute of samples: averages, extremes, and the change in the kernel's counters. A
+// value no sample could read is left out. Clients before 2026-12-25 send 0 for it.
 type Minute struct {
 	Minute           time.Time    `json:"minute"`
 	Samples          int          `json:"samples"`
-	CPUs             int          `json:"cpus"`
+	CPUs             int          `json:"cpus,omitempty"`
 	CPUAvgPct        *float64     `json:"cpuAvgPct,omitempty"`
 	CPUMaxPct        *float64     `json:"cpuMaxPct,omitempty"`
 	CPUStealAvgPct   *float64     `json:"cpuStealAvgPct,omitempty"`
 	CPUStealMaxPct   *float64     `json:"cpuStealMaxPct,omitempty"`
-	Load1            float64      `json:"load1"`
-	Load5            float64      `json:"load5"`
-	Load15           float64      `json:"load15"`
-	MemTotal         uint64       `json:"memTotal"`
-	MemAvailableMin  uint64       `json:"memAvailableMin"`
-	SwapTotal        uint64       `json:"swapTotal"`
-	SwapUsedMax      uint64       `json:"swapUsedMax"`
+	Load1            float64      `json:"load1,omitempty"`
+	Load5            float64      `json:"load5,omitempty"`
+	Load15           float64      `json:"load15,omitempty"`
+	MemTotal         uint64       `json:"memTotal,omitempty"`
+	MemAvailableMin  uint64       `json:"memAvailableMin,omitempty"`
+	SwapTotal        uint64       `json:"swapTotal,omitempty"`
+	SwapUsedMax      uint64       `json:"swapUsedMax,omitempty"`
 	DiskTotal        uint64       `json:"diskTotal"`
 	DiskAvailableMin uint64       `json:"diskAvailableMin"`
 	DiskReadBps      *float64     `json:"diskReadBps,omitempty"` // averages of the minute's samples
@@ -89,14 +92,18 @@ func aggregate(m time.Time, samples []Sample, before Sample) Minute {
 	var cpu, cpuSteal, read, write, iops, busy mean
 	out.MemAvailableMin, out.DiskAvailableMin = math.MaxUint64, math.MaxUint64
 	for _, s := range samples {
-		out.CPUs = s.CPUs
+		out.CPUs = cmp.Or(s.CPUs, out.CPUs)
 		cpu.add(s.CPUPct)
 		out.CPUMaxPct = maxF(out.CPUMaxPct, s.CPUPct)
 		cpuSteal.add(s.CPUStealPct)
 		out.CPUStealMaxPct = maxF(out.CPUStealMaxPct, s.CPUStealPct)
-		out.Load1, out.Load5, out.Load15 = s.Load[0], s.Load[1], s.Load[2]
-		out.MemTotal, out.SwapTotal, out.DiskTotal = s.MemTotal, s.SwapTotal, s.DiskTotal
-		out.MemAvailableMin = min(out.MemAvailableMin, s.MemAvailable)
+		if s.Load != [3]float64{} {
+			out.Load1, out.Load5, out.Load15 = s.Load[0], s.Load[1], s.Load[2]
+		}
+		out.MemTotal, out.SwapTotal, out.DiskTotal = cmp.Or(s.MemTotal, out.MemTotal), cmp.Or(s.SwapTotal, out.SwapTotal), s.DiskTotal
+		if s.MemAvailable > 0 || s.MemTotal > 0 && s.PSIMemSome != nil {
+			out.MemAvailableMin = min(out.MemAvailableMin, s.MemAvailable)
+		}
 		out.DiskAvailableMin = min(out.DiskAvailableMin, s.DiskAvailable)
 		out.SwapUsedMax = max(out.SwapUsedMax, s.SwapUsed)
 		out.PSICPUSome = maxF(out.PSICPUSome, s.PSICPUSome)
@@ -116,6 +123,9 @@ func aggregate(m time.Time, samples []Sample, before Sample) Minute {
 		if s.Filesystems != nil {
 			out.Filesystems = s.Filesystems
 		}
+	}
+	if out.MemAvailableMin == math.MaxUint64 {
+		out.MemAvailableMin = 0 // no sample could read it
 	}
 	out.CPUAvgPct, out.CPUStealAvgPct = cpu.avg(), cpuSteal.avg()
 	out.DiskReadBps, out.DiskWriteBps, out.DiskIOPS, out.DiskBusyAvgPct = read.avg(), write.avg(), iops.avg(), busy.avg()

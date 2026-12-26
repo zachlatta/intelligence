@@ -111,6 +111,23 @@ func (r *Registry) PruneHosts(ctx context.Context, before time.Time) error {
 	})
 }
 
+// CompleteMinute is true of a host_minutes row that measures its host: with its total and available
+// memory, CPU count and CPU use. What a host could not read is stored as 0 (its CPU use as null). No
+// memory available beside a reading of memory pressure (Linux) is no failed reading: that host is
+// out of memory, which its minute says whatever else it lacks, so no older one may count instead.
+// Its cpus and cpu_avg_pct may still be missing then.
+const CompleteMinute = `(mem_total > 0 AND CASE WHEN mem_available_min > 0 THEN cpus > 0 AND cpu_avg_pct IS NOT NULL ELSE psi_mem_some IS NOT NULL END)`
+
+// HasMemory says whether the host could read its memory in the minute (as CompleteMinute).
+func (m *HostMinute) HasMemory() bool {
+	return m.MemTotal > 0 && (m.MemAvailableMin > 0 || m.PSIMemSome != nil)
+}
+
+// HasLoad says whether the host could read its load in the minute.
+func (m *HostMinute) HasLoad() bool {
+	return m.Load1 != 0 || m.Load5 != 0 || m.Load15 != 0 || m.PSICPUSome != nil
+}
+
 type HostMinute struct {
 	Minute           time.Time `json:"minute"`
 	CPUs             int       `json:"cpus"`

@@ -54,7 +54,7 @@ func mbps(b float64) string { return fmt.Sprintf("%.1f MB/s", b/(1<<20)) }
 
 // perCPU is a minute's 1-minute load per CPU, as text ("" without CPUs).
 func perCPU(m *fleet.HostMinute) string {
-	if m == nil || m.CPUs <= 0 {
+	if m == nil || m.CPUs <= 0 || !m.HasLoad() {
 		return ""
 	}
 	return fmt.Sprintf("%.2f per CPU", m.Load1/float64(m.CPUs))
@@ -68,7 +68,8 @@ func cpuBreakdown(m *fleet.HostMinute) string {
 	return fmt.Sprintf("CPU %.0f%% executing · %.0f%% steal", max(0, *m.CPUAvgPct-*m.CPUStealAvgPct), *m.CPUStealAvgPct)
 }
 
-// hostLine is a host's newest minute in a line: CPU, load, memory, disk, pressure.
+// hostLine is a host's newest minute in a line: CPU, load, memory, disk, pressure. CPU, load or
+// memory the host could not read says "no reading".
 func hostLine(h *fleet.HostNow) template.HTML {
 	if h == nil || h.Minute == nil {
 		return ""
@@ -82,11 +83,17 @@ func hostLine(h *fleet.HostNow) template.HTML {
 		} else {
 			parts = append(parts, fmt.Sprintf("CPU %.0f%%", *m.CPUAvgPct))
 		}
+	} else {
+		parts = append(parts, "CPU no reading")
 	}
-	if m.CPUs > 0 {
+	if m.HasLoad() {
 		parts = append(parts, fmt.Sprintf("load %.1f", m.Load1))
+	} else {
+		parts = append(parts, "load no reading")
 	}
-	if m.MemTotal > 0 {
+	if !m.HasMemory() {
+		parts = append(parts, "RAM no reading")
+	} else {
 		parts = append(parts, fmt.Sprintf("RAM %.1f/%s", float64(m.MemTotal-m.MemAvailableMin)/(1<<30), gb(m.MemTotal)))
 	}
 	if m.DiskTotal > 0 {
@@ -228,7 +235,7 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 				if m.CPUStealAvgPct != nil {
 					cpuSteal.Points = append(cpuSteal.Points, fleet.Point{At: m.Minute, Used: *m.CPUStealAvgPct})
 				}
-				if m.MemTotal > 0 {
+				if m.HasMemory() {
 					mem.Points = append(mem.Points, fleet.Point{At: m.Minute, Used: 100 * float64(m.MemTotal-m.MemAvailableMin) / float64(m.MemTotal)})
 					if m.PaseoMemMax != nil {
 						paseo.Points = append(paseo.Points, fleet.Point{At: m.Minute, Used: 100 * float64(*m.PaseoMemMax) / float64(m.MemTotal)})
@@ -268,7 +275,7 @@ func loadAndDiskCharts(hist []fleet.HostMinute, from, now time.Time) (load, busy
 	read.Window, write.Window = "read", "written"
 	loadTop, rateTop := 1.0, 1.0
 	for _, m := range hist {
-		if m.CPUs > 0 {
+		if m.CPUs > 0 && m.HasLoad() {
 			l1.Points = append(l1.Points, fleet.Point{At: m.Minute, Used: m.Load1})
 			l15.Points = append(l15.Points, fleet.Point{At: m.Minute, Used: m.Load15})
 			loadTop = max(loadTop, float64(m.CPUs), m.Load1, m.Load15)

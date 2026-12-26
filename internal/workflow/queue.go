@@ -47,7 +47,9 @@ type Limits struct {
 	// Fresh is how old the newest minute may be and still say how busy the host is. With an older
 	// one, runs wait for a fresh one. Once the newest is Unmonitored old, a host that is connected
 	// is treated as one that never sent its resources (its monitoring stopped), whose runs start;
-	// one that is away keeps holding until it reports again.
+	// one that is away keeps holding until it reports again. A minute that is not complete
+	// (fleet.CompleteMinute) measures nothing: the newest complete one counts, while it is fresh. A
+	// host with a floor of its own (overrideFlags.floor) always waits for one.
 	Fresh, Unmonitored time.Duration
 	// MemCeilingWindow is how far back in host_minutes to look for the observed maximum mem_total
 	// when a host has no explicit hosts.mem_ceiling_bytes configured. On a KVM guest whose balloon
@@ -99,6 +101,14 @@ type overrideFlags struct {
 func (f overrideFlags) any() bool {
 	return f.maxConcurrentRuns || f.cpuPct || f.memPct || f.memPeakPct || f.loadPerCPU || f.reservedMemory || f.reservedCPUs || f.minDiskFree
 }
+
+// floor reports whether the host has a floor of free memory or CPUs of its own, which only a fresh
+// measurement can show is kept.
+func (f overrideFlags) floor(l Limits) bool {
+	return f.reservedMemory && l.ReservedMemoryBytes > 0 || f.cpuFloor(l)
+}
+
+func (f overrideFlags) cpuFloor(l Limits) bool { return f.reservedCPUs && l.ReservedCPUs > 0 }
 
 // hasHardGuardrails reports whether this host has any non-bypassable headroom or concurrency
 // overrides (max_concurrent_runs, reserved_memory_bytes, or reserved_cpus > 0).
@@ -255,6 +265,37 @@ type minute struct {
 	CPU, CPUSteal                *float64
 	Load1                        float64
 	MemTotal, MemCeiling, MemMin int64
+	Complete                     bool // fleet.CompleteMinute
+}
+
+// unread says, in words, what the minute has no reading of.
+func (m minute) unread() string {
+	var out []string
+	for _, v := range []struct {
+		missing bool
+		name    string
+	}{{m.MemTotal <= 0, "total memory"}, {m.MemMin <= 0 && !m.Complete, "available memory"}, {m.CPUs <= 0, "CPU count"}, {m.CPU == nil, "CPU use"}} {
+		if v.missing {
+			out = append(out, v.name)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// loadMinute reads host's newest minute, or with complete its newest complete one, since since.
+func loadMinute(ctx context.Context, tx pgx.Tx, host string, l Limits, now, since time.Time, complete bool) (m minute, err error) {
+	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.cpu_steal_avg_pct, m.load1, m.mem_total, m.mem_available_min,
+			CASE
+				WHEN coalesce(h.mem_ceiling_bytes, 0) > 0 THEN GREATEST(h.mem_ceiling_bytes, m.mem_total)
+				WHEN $2::boolean THEN GREATEST(coalesce((SELECT max(hm.mem_total) FROM host_minutes hm WHERE hm.host = $1 AND hm.minute >= $3), 0), m.mem_total)
+				ELSE m.mem_total
+			END, m.complete
+		FROM (SELECT *, `+fleet.CompleteMinute+` AS complete FROM host_minutes
+			WHERE host = $1 AND minute >= $4 AND (NOT $5 OR `+fleet.CompleteMinute+`) ORDER BY minute DESC LIMIT 1) m
+		LEFT JOIN hosts h ON h.name = m.host`,
+		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow), since, complete).
+		Scan(&m.At, &m.CPUs, &m.CPU, &m.CPUSteal, &m.Load1, &m.MemTotal, &m.MemMin, &m.MemCeiling, &m.Complete)
+	return m, err
 }
 
 // hostRun is one of a host's runs as its capacity sees it.
@@ -289,9 +330,10 @@ type capacity struct {
 	host      string
 	limits    Limits
 	overrides overrideFlags
-	// hold is why every run waits whatever its size (no fresh measurement); open says there is no
-	// measurement to judge by (a host that never sent one, or connected but no longer sending),
-	// so every run has room (subject to MaxConcurrentRuns if configured).
+	// hold is why every run waits whatever its size (no fresh complete measurement); open says there
+	// is no measurement to judge by (a host without a floor of its own that never sent one, or
+	// connected but no longer sending), so every run has room (subject to MaxConcurrentRuns if
+	// configured).
 	hold string
 	open bool
 	// away is why the host takes no new work at all, whatever its load or a run's priority: it
@@ -322,6 +364,16 @@ func loadActiveRuns(ctx context.Context, tx pgx.Tx, host string) ([]hostRun, err
 		r.Active = true
 		return r, row.Scan(&r.ID, &r.Created)
 	})
+}
+
+// openUnlessFloor decides for a host that sends no measurements: open, or, with a floor of its own, a
+// hold.
+func (c *capacity) openUnlessFloor() {
+	if c.open = !c.overrides.floor(c.limits); c.open {
+		return
+	}
+	c.hold = fmt.Sprintf("%s takes no work: it keeps memory or CPUs free for other work, and has sent no measurement in the last %.0f minutes to show it has them",
+		c.host, c.limits.Unmonitored.Minutes())
 }
 
 // unmeasured finishes a capacity with no fresh minute to judge by (open or hold): it reads only
@@ -400,18 +452,9 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		return nil, err
 	}
 	c.diskFree = diskFree
-	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.cpu_steal_avg_pct, m.load1, m.mem_total, m.mem_available_min,
-			CASE
-				WHEN coalesce(h.mem_ceiling_bytes, 0) > 0 THEN GREATEST(h.mem_ceiling_bytes, m.mem_total)
-				WHEN $2::boolean THEN GREATEST(coalesce((SELECT max(hm.mem_total) FROM host_minutes hm WHERE hm.host = $1 AND hm.minute >= $3), 0), m.mem_total)
-				ELSE m.mem_total
-			END
-		FROM host_minutes m
-		LEFT JOIN hosts h ON h.name = m.host
-		WHERE m.host = $1 ORDER BY m.minute DESC LIMIT 1`,
-		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow)).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.CPUSteal, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin, &c.m.MemCeiling)
+	c.m, err = loadMinute(ctx, tx, host, l, now, time.Time{}, false)
 	if errors.Is(err, pgx.ErrNoRows) {
-		c.open = true
+		c.openUnlessFloor()
 		return c.unmeasured(ctx, tx)
 	}
 	if err != nil {
@@ -425,16 +468,39 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 			return nil, err
 		}
 		if connected {
-			c.open = true
+			c.openUnlessFloor()
 			return c.unmeasured(ctx, tx)
 		}
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for %s to report again (last measured %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
 		return c.unmeasured(ctx, tx)
 	}
+	if !c.m.Complete {
+		unread := c.m.unread()
+		c.m, err = loadMinute(ctx, tx, host, l, now, now.Add(-l.Unmonitored), true)
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.hold = fmt.Sprintf("%s takes no work: it has sent no complete measurement in the last %.0f minutes (its newest has no reading of its %s)",
+				host, l.Unmonitored.Minutes(), unread)
+			return c.unmeasured(ctx, tx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if c.m.At.Before(now.Add(-l.Fresh)) {
+			c.hold = fmt.Sprintf("%s has no room yet: waiting for a complete measurement from %s (its newest has no reading of its %s; its newest complete one is from %s)",
+				host, host, unread, c.m.At.UTC().Format(time.RFC3339))
+			return c.unmeasured(ctx, tx)
+		}
+	}
 	if c.m.At.Before(now.Add(-l.Fresh)) {
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for a fresh measurement from %s (its newest is from %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
+		return c.unmeasured(ctx, tx)
+	}
+	// A host out of memory is measured without a reading of its CPUs (fleet.CompleteMinute), but its
+	// floor of free CPUs is not. No older minute counts instead: the host had memory then.
+	if c.overrides.cpuFloor(l) && (c.m.CPUs <= 0 || c.m.CPU == nil) {
+		c.hold = fmt.Sprintf("%s takes no work: it keeps CPUs free for other work, and its newest measurement has no reading of its %s", host, c.m.unread())
 		return c.unmeasured(ctx, tx)
 	}
 	if c.cores, err = loadWorkflowCores(ctx, tx, host, workflowID); err != nil {
@@ -880,7 +946,7 @@ func (c *capacity) fitsHard(k candidate) string {
 	if f.maxConcurrentRuns && l.MaxConcurrentRuns > 0 && p.active >= l.MaxConcurrentRuns {
 		why = append(why, c.concurrencyReason(p.active))
 	}
-	cpuFloor := f.reservedCPUs && l.ReservedCPUs > 0
+	cpuFloor := f.cpuFloor(l)
 	memFloor := f.reservedMemory && l.ReservedMemoryBytes > 0
 	if (cpuFloor || memFloor) && c.hold != "" {
 		return c.hold

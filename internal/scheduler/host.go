@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
 // host is a container host of a pool as one pass sees it: what it can give (host_capacity), what
@@ -20,13 +22,16 @@ type host struct {
 	runtimes                                    []string
 	allocCPUs                                   float64
 	allocMem, allocDisk, diskFree               int64
-	// measuredMem is what the newest minute (of the last 3) had available less the reserves; valid
+	// measuredMem is what the newest complete minute (of the last 3) had available less the reserves; valid
 	// when measured.
 	measuredMem int64
-	slots       *int
-	activeRuns  int
-	pressure    float64 // max(PSI cpu some, PSI mem some) of the newest minute, %
-	gpus        []gpu
+	// unread: no minute of the last 3 is complete (fleet.CompleteMinute), though the host sent some or
+	// has its own floor of free memory or CPUs.
+	unread     bool
+	slots      *int
+	activeRuns int
+	pressure   float64 // max(PSI cpu some, PSI mem some) of the newest minute, %
+	gpus       []gpu
 	// What the host's placed, room-holding container runs booked; startingMem is the part of
 	// bookedMem of runs still starting, which the newest minute cannot have measured yet.
 	bookedCPUs            float64
@@ -50,11 +55,12 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 			c.labels, c.runtimes, c.capacity_at, coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
 			coalesce(c.allocatable_disk, 0), coalesce(c.disk_free, 0), m.mem_available_min IS NOT NULL,
 			coalesce(least(c.allocatable_mem, m.mem_available_min - (c.mem_total - c.allocatable_mem)), 0), c.slots, c.active_runs,
-			coalesce(greatest(m.psi_cpu_some, m.psi_mem_some), 0)
+			coalesce(greatest(m.psi_cpu_some, m.psi_mem_some), 0), coalesce(NOT m.complete, EXISTS (
+				SELECT 1 FROM host_admission_overrides o WHERE o.host = h.name AND (o.reserved_memory_bytes > 0 OR o.reserved_cpus > 0)))
 		FROM host_capacity c JOIN hosts h ON h.name = c.host
 		LEFT JOIN LATERAL (
-			SELECT hm.mem_available_min, hm.psi_cpu_some, hm.psi_mem_some FROM host_minutes hm
-			WHERE hm.host = h.name AND hm.minute > $3::timestamptz - interval '3 minutes' ORDER BY hm.minute DESC LIMIT 1
+			SELECT hm.mem_available_min, hm.psi_cpu_some, hm.psi_mem_some, `+fleet.CompleteMinute+` AS complete FROM host_minutes hm
+			WHERE hm.host = h.name AND hm.minute > $3::timestamptz - interval '3 minutes' ORDER BY complete DESC, hm.minute DESC LIMIT 1
 		) m ON c.capacity_at IS NOT NULL
 		WHERE c.pool = $2 AND c.runtime IN ('container', 'both')
 		  AND EXISTS (SELECT 1 FROM host_keys k WHERE k.host = h.name AND k.account_id = $1)
@@ -67,7 +73,7 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		var labels []byte
 		var pressure float64
 		err := row.Scan(&h.name, &h.lifecycle, &h.availability, &h.arch, &h.docker, &h.ephemeral, &labels, &h.runtimes, &h.capacityAt,
-			&h.allocCPUs, &h.allocMem, &h.allocDisk, &h.diskFree, &h.measured, &h.measuredMem, &h.slots, &h.activeRuns, &pressure)
+			&h.allocCPUs, &h.allocMem, &h.allocDisk, &h.diskFree, &h.measured, &h.measuredMem, &h.slots, &h.activeRuns, &pressure, &h.unread)
 		if err != nil {
 			return nil, err
 		}
@@ -206,6 +212,8 @@ func (h *host) reason(req Request) string {
 		return "is " + h.lifecycle
 	case h.availability != "available":
 		return "is " + h.availability
+	case h.unread:
+		return "has sent no complete measurement in the last 3 minutes"
 	case h.slots != nil && h.activeRuns >= *h.slots:
 		return fmt.Sprintf("has all %d run slot%s taken", *h.slots, plural(*h.slots))
 	case req.memory() > h.freeMem():

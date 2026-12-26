@@ -3729,7 +3729,10 @@ Every host measures itself (`internal/resources`) and sends each finished minute
   and the Paseo daemon's cgroup (all its agents: memory less page cache, its peak, its OOM kills). A
   minute keeps the average and peak CPU and steal (`cpu_steal_avg_pct`, `cpu_steal_max_pct`), the 1,
   5 and 15-minute load, the least memory and disk available, the most pressure, and the kills. macOS
-  hosts report CPU, load, memory, swap and disk (`sysctl`, `vm_stat`, `iostat`).
+  hosts report CPU, load, memory, swap and disk (`sysctl`, `vm_stat`, `iostat`). A tool that does
+  not finish in time, on a busy Mac, leaves its value out of that sample, and the minute's other
+  samples still give it. A value no sample of the minute could read is stored as 0 (CPU use as null),
+  and the hosts pages say "no reading".
 - Disk I/O, every 5 seconds: across the physical disks (`/proc/diskstats`, keeping the devices
   `/sys/block` gives a `device`, so partitions, device mapper, RAID and loop devices are not
   counted twice, and leaving out optical drives), bytes read and written a second, operations a second, and the busiest disk's
@@ -3799,8 +3802,10 @@ order (started by hand, immediate, runs whose host was lost, answered, oldest), 
 - **Filters** the pool's hosts with runtime `container` or `both`: lifecycle `ready`, `available`,
   a container engine, a capacity frame, the run's labels, architecture, OCI runtime and free GPUs,
   a free run slot, and room. Room is the tighter of the host's book (`host_capacity`'s allocatable
-  less what its placed, room-holding container runs booked, their services included) and its newest minute (memory available
-  less the reserves, less what runs still starting will take, less 5% of allocatable).
+  less what its placed, room-holding container runs booked, their services included) and its newest complete minute of the last 3 (memory available
+  less the reserves, less what runs still starting will take, less 5% of allocatable). A host that
+  sent minutes, none of them complete, takes no run, nor does one with its own memory or CPU floor
+  that sent none.
 - **Scores** the hosts that fit: 25 × fit (free memory left after it, of allocatable: spread on
   owned hosts, pack on ephemeral ones), 15 for an owned host, −20 × the newest minute's CPU or
   memory pressure, −30 for a host with free GPUs when the run needs none, +5 for the host of the
@@ -6131,8 +6136,18 @@ host that is away or has no fresh measurement, and the host's own overrides, a `
 light: a finder reserves 1 GiB, and a build may follow it. RAM estimates are not hard limits:
 unsampled spikes and processes outside recorded agent trees can be missed.
 
-Without fresh telemetry the server cannot know the host's capacity:
+Without fresh telemetry the server cannot know the host's capacity. A minute with no reading of the
+host's total memory, available memory, CPU count or CPU use is not a measurement: the newest complete
+minute counts instead, while it is fresh. (No memory available beside a reading of memory pressure is
+one, whatever else is missing: a Linux host with none left.)
 
+- a host whose minutes are not complete holds its runs, and the reason says what has no reading
+  ("waiting for a complete measurement from host-1", or, after 30 minutes without one, "host-1 takes
+  no work: it has sent no complete measurement in the last 30 minutes");
+- a host with its own floor of free memory or CPUs (`reservedMemoryBytes`, `reservedCpus`) takes no
+  run at all without a fresh complete minute, by hand or with immediate priority included, whichever
+  of the cases below it is in; one with a floor of free CPUs also needs that minute to have a reading
+  of its CPU count and use;
 - a newest minute 3 to 30 minutes old holds new and queued runs (“waiting for a fresh measurement
   from host-1”), so a host whose monitoring stops does not release its queue on no evidence;
 - a host that has sent none for 30 minutes and is away (not connected: no stream seen in the last
@@ -6140,7 +6155,7 @@ Without fresh telemetry the server cannot know the host's capacity:
   report again (last measured 2026-11-12T14:05:00Z)”, an instant the run page shows in the
   reader's own time): a host that went quiet because it was overloaded, or
   rebooted, or lost its network, would otherwise get every queued run at once when it came back;
-- a host that never sent its resources, or one connected now that has sent none for 30 minutes
+- any other host that never sent its resources, or is connected now and has sent none for 30 minutes
   (its monitoring stopped), gives no sign of being near capacity, so its runs start.
 
 In the workflow editor's Trigger panel, **Priority** chooses **Normal** (wait for capacity)

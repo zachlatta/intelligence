@@ -2,8 +2,15 @@ package resources
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseDarwin(t *testing.T) {
@@ -184,5 +191,86 @@ func TestResolveDarwinAgentsAndAggregate(t *testing.T) {
 	}
 	if a2 := got2["a2"]; a2.Processes != 1 || a2.Mem != 800 || a2.CPUTicks != 20 {
 		t.Errorf("walk2 a2 = %+v, want 1 proc, 800 mem, 20 ticks", a2)
+	}
+}
+
+// macTools answers as a Mac's tools do; a name in failed printed nothing in time.
+func macTools(calls *[]string, failed ...string) func(string, ...string) string {
+	out := map[string]string{
+		"hw.ncpu": "8\n", "vm.loadavg": "{ 1.50 1.20 1.00 }\n", "hw.memsize": "17179869184\n",
+		"vm_stat":      "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 100.\nPages inactive: 200.\nPages speculative: 50.\n",
+		"vm.swapusage": "total = 2048.00M  used = 1024.00M  free = 1024.00M\n",
+		"iostat":       "   us sy id   1m   5m   15m\n    5  3 92  1.5 1.2 1.0\n   10 10 80  1.5 1.2 1.0\n",
+	}
+	return func(name string, args ...string) string {
+		if name == "sysctl" {
+			name = args[1]
+		}
+		*calls = append(*calls, name)
+		if slices.Contains(failed, name) {
+			return ""
+		}
+		return out[name]
+	}
+}
+
+// TestAMacReadingThatFailsIsLeftOutOfItsMinute: a tool that does not finish in time leaves its value
+// out of the sample; the minute's other samples still give it, and none of them counts as 0.
+func TestAMacReadingThatFailsIsLeftOutOfItsMinute(t *testing.T) {
+	t.Parallel()
+	all := []string{"hw.ncpu", "vm.loadavg", "hw.memsize", "vm_stat", "vm.swapusage", "iostat"}
+	const avail = 350 * 16384
+	for _, failed := range append([][]string{all}, []string{all[0]}, []string{all[1]}, []string{all[2]}, []string{all[3]}, []string{all[4]}, []string{all[5]}) {
+		r := &Reader{Home: t.TempDir()}
+		var good, bad []string
+		samples := []Sample{
+			r.sampleDarwin(m0, macTools(&bad, failed...)),
+			r.sampleDarwin(m0.Add(5*time.Second), macTools(&good)),
+			r.sampleDarwin(m0.Add(10*time.Second), macTools(new([]string), failed...)),
+		}
+		m := aggregate(m0, samples, Sample{})
+		if m.Samples != 3 || m.CPUs != 8 || m.Load1 != 1.5 || m.Load15 != 1 || m.MemTotal != 16<<30 || m.MemAvailableMin != avail ||
+			m.SwapTotal != 2048<<20 || m.SwapUsedMax != 1024<<20 || m.CPUAvgPct == nil || *m.CPUAvgPct != 20 {
+			t.Errorf("%v failed in two of three samples: %+v", failed, m)
+		}
+		// Each tool is asked once a sample, whether or not others failed (vm_stat only once the total is known).
+		if n := len(slices.DeleteFunc(bad, func(s string) bool { return s == "df" })); n != len(good) && n != len(good)-1 {
+			t.Errorf("%v failed: asked %v, else %v", failed, bad, good)
+		}
+	}
+
+	r := &Reader{Home: t.TempDir()}
+	b, err := json.Marshal(aggregate(m0, []Sample{r.sampleDarwin(m0, macTools(new([]string), all...))}, Sample{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"cpus", "cpuAvgPct", "load1", "load5", "load15", "memTotal", "memAvailableMin", "swapTotal", "swapUsedMax"} {
+		if strings.Contains(string(b), `"`+key+`"`) {
+			t.Errorf("a minute with no reading of %s sends one: %s", key, b)
+		}
+	}
+	// An older client sends those as 0: the server reads both alike.
+	var omitted, zeros Minute
+	old := `{"minute":"2026-11-08T12:00:00Z","samples":1,"cpus":0,"load1":0,"load5":0,"load15":0,"memTotal":0,"memAvailableMin":0,"swapTotal":0,"swapUsedMax":0,"diskTotal":0,"diskAvailableMin":0}`
+	if err := errors.Join(json.Unmarshal(b, &omitted), json.Unmarshal([]byte(old), &zeros)); err != nil {
+		t.Fatal(err)
+	}
+	omitted.DiskTotal, omitted.DiskAvailableMin = 0, 0
+	if !reflect.DeepEqual(omitted, zeros) {
+		t.Errorf("omitted = %+v, zeros = %+v", omitted, zeros)
+	}
+}
+
+// TestAToolCutOffHasNoReading: iostat prints its average since boot first; cut off before the
+// current reading, that is not how busy the Mac is.
+func TestAToolCutOffHasNoReading(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if out := runTool(ctx, "sh", "-c", "echo '5 3 92'; exec sleep 5"); out != "" {
+		t.Errorf("a tool cut off read %q", out)
+	}
+	if out := runTool(t.Context(), "sh", "-c", "echo '5 3 92'"); out != "5 3 92\n" {
+		t.Errorf("a tool that finished read %q", out)
 	}
 }

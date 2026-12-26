@@ -513,3 +513,86 @@ func TestTheReadOnlyRoleReadsOnlyItsAccountsPlacements(t *testing.T) {
 		t.Error("the read-only role deleted placements")
 	}
 }
+
+// TestAContainerHostWithAFloorNeedsAMinute: a host with its own floor of free memory or CPUs takes no
+// run by its book alone; one without a floor does.
+func TestAContainerHostWithAFloorNeedsAMinute(t *testing.T) {
+	t.Parallel()
+	for floor, want := range map[string]string{"reserved_memory_bytes": "", "reserved_cpus": "", "max_concurrent_runs": "only"} {
+		t.Run(floor, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.host("only", hostSpec{})
+			f.exec(`INSERT INTO host_admission_overrides (host, ` + floor + `) VALUES ('only', 2)`)
+			run := f.enqueue("a", Request{CPUs: 1, Mem: gib}, time.Minute)
+			f.pass()
+			if got := f.placedOn(run); got != want {
+				t.Fatalf("placed on %q without a minute, want %q", got, want)
+			}
+			f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+				VALUES ('only', $1, 12, 16, 10, 1, $2, $2)`, f.now.Add(-time.Minute), 64*gib)
+			f.pass()
+			if got := f.placedOn(run); got != "only" {
+				t.Errorf("placed on %q with a fresh complete minute", got)
+			}
+		})
+	}
+}
+
+// TestAContainerHostOutOfMemoryTakesNoRun: no memory available beside a reading of memory pressure is
+// real, so the roomier minute before it does not count, nor when the CPU use has no reading.
+func TestAContainerHostOutOfMemoryTakesNoRun(t *testing.T) {
+	t.Parallel()
+	for name, floor := range map[string]string{"no floor": "NULL", "a CPU floor": "2"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.host("only", hostSpec{})
+			f.exec(`INSERT INTO host_admission_overrides (host, reserved_cpus) VALUES ('only', ` + floor + `)`)
+			f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min, psi_mem_some)
+				VALUES ('only', $1, 12, 16, 10, 1, $3, $3, 0), ('only', $2, 1, 16, NULL, 1, $3, 0, 97)`, f.now.Add(-90*time.Second), f.now.Add(-30*time.Second), 64*gib)
+			run := f.enqueue("a", Request{CPUs: 1, Mem: gib}, time.Minute)
+			f.pass()
+			if got := f.placedOn(run); got != "" {
+				t.Errorf("placed on %q, which is out of memory", got)
+			}
+		})
+	}
+}
+
+// TestAContainerHostNeedsACompleteMinute: the newest complete minute of the last 3 says what is free;
+// a host that sent minutes but none complete takes no run.
+func TestAContainerHostNeedsACompleteMinute(t *testing.T) {
+	t.Parallel()
+	for name, set := range map[string]string{
+		"total memory": "mem_total = 0, mem_available_min = 0", "available memory": "mem_available_min = 0",
+		"CPU count": "cpus = 0", "CPU use": "cpu_avg_pct = NULL",
+		"everything": "mem_total = 0, mem_available_min = 0, cpus = 0, cpu_avg_pct = NULL",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.host("only", hostSpec{})
+			minute := func(ago time.Duration) {
+				f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+					VALUES ('only', $1, 12, 16, 10, 1, $2, $2)`, f.now.Add(-ago), 64*gib)
+			}
+			minute(30 * time.Second)
+			f.exec(`UPDATE host_minutes SET ` + set)
+			a := f.enqueue("a", Request{CPUs: 1, Mem: gib}, time.Minute)
+			b := f.enqueue("b", Request{CPUs: 1, Mem: gib}, time.Minute)
+			f.pass()
+			if f.placedOn(a) != "" || f.placedOn(b) != "" {
+				t.Fatalf("placed on %q and %q from a minute with no reading", f.placedOn(a), f.placedOn(b))
+			}
+			if why := f.str(`SELECT queue_reason FROM run_placements WHERE run_id = $1`, a); !strings.Contains(why, "has sent no complete measurement in the last 3 minutes") {
+				t.Errorf("reason %q", why)
+			}
+			minute(90 * time.Second)
+			f.pass()
+			if f.placedOn(a) != "only" || f.placedOn(b) != "only" {
+				t.Errorf("placed on %q and %q with a fresh complete minute", f.placedOn(a), f.placedOn(b))
+			}
+		})
+	}
+}

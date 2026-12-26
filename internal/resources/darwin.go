@@ -1,14 +1,59 @@
 package resources
 
 import (
+	"context"
 	"encoding/binary"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// Parsers and process attribution helpers for macOS (sample_darwin.go, walk_darwin.go).
-// They build everywhere, so they are tested on Linux.
+// The reading, parsers and process attribution helpers for macOS (sample_darwin.go,
+// walk_darwin.go). They build everywhere, so they are tested on Linux.
+
+// runTool is what a tool printed, or "" if ctx ended first: half of what a tool prints is no reading
+// (iostat's first line is the average since boot).
+func runTool(ctx context.Context, name string, args ...string) string {
+	out, _ := exec.CommandContext(ctx, name, args...).Output()
+	if ctx.Err() != nil {
+		return ""
+	}
+	return string(out)
+}
+
+// sampleDarwin is Sample with run, which returns what a tool printed. What it cannot read stays zero
+// or nil, which aggregate leaves out of the minute.
+func (r *Reader) sampleDarwin(now time.Time, run func(name string, args ...string) string) Sample {
+	s := Sample{At: now}
+	s.CPUs, _ = strconv.Atoi(strings.TrimSpace(run("sysctl", "-n", "hw.ncpu")))
+	if l, ok := parseDarwinLoad(run("sysctl", "-n", "vm.loadavg")); ok {
+		s.Load = l
+	}
+	if total, err := strconv.ParseUint(strings.TrimSpace(run("sysctl", "-n", "hw.memsize")), 10, 64); err == nil {
+		s.MemTotal = total
+		if avail, ok := parseVMStat(run("vm_stat")); ok && avail <= total {
+			s.MemAvailable = avail
+		}
+	}
+	if total, used, ok := parseSwapUsage(run("sysctl", "-n", "vm.swapusage")); ok {
+		s.SwapTotal, s.SwapUsed = total, used
+	}
+	if p, ok := parseIostatCPU(run("iostat", "-c", "2", "-w", "1", "-n", "0")); ok {
+		s.CPUPct = &p
+	}
+	s.DiskTotal, s.DiskAvailable = DiskSpace(r.Home)
+	if text := run("ioreg", "-r", "-c", "IOBlockStorageDriver", "-w", "0"); text != "" {
+		r.setDiskIO(now, parseDarwinIoreg(text), &s)
+	}
+	if r.filesystemsDue(now) {
+		if fs := parseDarwinDf(run("df", "-kPl")); fs != nil {
+			s.Filesystems = fs
+		}
+	}
+	return s
+}
 
 func parseDarwinLoad(text string) ([3]float64, bool) {
 	var l [3]float64
