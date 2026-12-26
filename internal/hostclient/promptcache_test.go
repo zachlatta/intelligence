@@ -95,6 +95,19 @@ func TestBotTurnStartSetsThePromptCacheTTLByIsolation(t *testing.T) {
 	}
 }
 
+// A container bot's turn runs in a container of its own, removed after it, so no later turn can use
+// its cache, whatever its isolated_session says.
+func TestAContainerBotTurnGetsTheShortPromptCache(t *testing.T) {
+	t.Parallel()
+	for _, isolated := range []bool{false, true} {
+		env := botAgentEnv(BotTurnStartArgs{BotID: testBotID, TurnID: testTurnID, Provider: "claude", IsolatedSession: isolated,
+			Container: &BotContainerSpec{}}, "/work/bot")
+		if env[mainTTL] != "5m" || env[subagentTTL] != "5m" {
+			t.Errorf("isolated %v: env %v, want 5m for both", isolated, env)
+		}
+	}
+}
+
 // A warm session keeps the environment it was launched with, so one from before the TTL was set
 // must not be continued: the TTL is part of the launch environment's fingerprint.
 func TestBotEnvFingerprintCoversThePromptCacheTTL(t *testing.T) {

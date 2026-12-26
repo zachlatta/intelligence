@@ -1736,8 +1736,8 @@ each CLI behaves behind it.
 
   | Claude session | Lifetime | Set by |
   | --- | --- | --- |
-  | A bot's warm session (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
-  | A bot's isolated turn (`isolated_session`) | `5m` | the same |
+  | A bot's warm session on a Paseo host (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
+  | A bot's isolated turn (`isolated_session`), and every container bot's turn, which has a container of its own | `5m` | the same |
   | A run's orchestrator | `1h` | the host's launch (`hostclient.createAgent`) |
   | A run's project finder, an answer to a proposal question | `5m` | the same |
   | A worker that waits (a builder, a lander) | `1h` | the orchestrator's `paseo run --env`, as its prompt says |
@@ -1763,12 +1763,14 @@ each CLI behaves behind it.
   SELECT t.isolated_session, count(*) AS requests,
          sum(g.cache_write_5m_tokens) AS written_5m, sum(g.cache_write_1h_tokens) AS written_1h
   FROM gateway_requests g JOIN bot_turns t ON t.id = g.bot_turn_id
-  WHERE g.provider = 'claude' AND g.cache_write_tokens > 0 AND g.started_at > now() - interval '1 hour'
+  WHERE g.provider = 'claude' AND t.runtime = 'paseo' AND g.cache_write_tokens > 0
+    AND g.started_at > now() - interval '1 hour'
   GROUP BY 1;
   ```
 
   A warm session (`isolated_session` false) writes for an hour, with some 5-minute writes from its
-  subagents; an isolated one writes only for 5 minutes. **Rollout:** the server's migration adds the
+  subagents; an isolated one writes only for 5 minutes, as does every container turn
+  (`t.runtime = 'container'`), whatever its `isolated_session`. **Rollout:** the server's migration adds the
   columns and the hosts update themselves, but the gateway fills the columns only once it is released
   itself (a new `gateway-v<N>` tag, `deploy/gateway/README.md`). Until then new rows read 0 in both.
 - **Which agent made a call.** The gateway verifies a request's token, so each `gateway_requests`
