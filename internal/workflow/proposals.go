@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -78,7 +79,7 @@ type decidedTogetherKey struct{}
 // WithProposalFilerAgent attaches the server-observed filing agent identity (e.g. X-Paseo-Agent
 // header) to ctx so Propose records it in workflow_proposals.filed_by_agent_id.
 func WithProposalFilerAgent(ctx context.Context, agentID string) context.Context {
-	return context.WithValue(ctx, proposalFilerAgentKey{}, cleanAgentID(agentID))
+	return context.WithValue(ctx, proposalFilerAgentKey{}, caller.Clean(agentID))
 }
 
 func proposalFilerAgentOf(ctx context.Context) string {

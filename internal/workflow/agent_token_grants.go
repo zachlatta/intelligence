@@ -243,7 +243,6 @@ func (e *Engine) KnownRuns(ctx context.Context, t AgentToken, prefix string) ([]
 // one that could never start since such a run already failed is refused. Every attempt is recorded in
 // agent_approval_token_uses, never with the token.
 func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflowID string, req AgentTokenLaunchRequest, idem, agentID string) (AgentTokenResult, error) {
-	agentID = cleanAgentID(agentID)
 	workflowID = strings.ToLower(strings.TrimSpace(workflowID))
 	idem, ierr := cleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
@@ -255,6 +254,10 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 			}
 		}
 		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, AgentTokenLaunch, agentID, nil, wfRef, idem, err, "no such workflow in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if ierr != nil {
 		return refuse(ierr)
@@ -423,10 +426,13 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 // host checks and does nothing more: no run starts, an automatic trigger (email, voice memo or
 // API) is refused, the workflow is never the default and joins no launch grant.
 func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req AgentTokenCreateRequest, idem, agentID string) (AgentTokenResult, error) {
-	agentID = cleanAgentID(agentID)
 	idem, ierr := cleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
 		return AgentTokenResult{}, e.recordAgentTokenRefusal(ctx, t, AgentTokenCreate, agentID, nil, nil, idem, err, "not found")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if ierr != nil {
 		return refuse(ierr)
@@ -450,7 +456,7 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		return out, nil
 	}
 	var out AgentTokenResult
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err

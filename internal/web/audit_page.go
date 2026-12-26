@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/caller"
 )
 
 // The audit log page (GET /audit, linked from Account): audit_log, newest first, each row said in
@@ -258,6 +259,7 @@ type auditRow struct {
 	SessionID, Device, ClientAddr                            string
 
 	Who, Did, From, Why string // the sentence, in its parts
+	Caller              string // which agent used the token, when Who is an agent with one
 	Gone                string // what was deleted with it
 	Changed             string
 	Details             string // the summary as JSON
@@ -425,6 +427,23 @@ func auditWho(names auditNames, me, kind, id string) string {
 	return "Someone"
 }
 
+// auditCaller says which agent used a token, by the name it gave. The records that keep a name and
+// have none say so; the others say nothing.
+func auditCaller(a auditRow) string {
+	if a.ActorKind != audit.ActorAgentToken {
+		return ""
+	}
+	for _, key := range []string{"agent_id", "actor_agent_id"} {
+		if name, ok := a.Summary[key].(string); ok && name != "" {
+			return caller.Words(name)
+		}
+	}
+	if strings.HasPrefix(a.Action, "agent_token.use.") {
+		return "caller not recorded"
+	}
+	return ""
+}
+
 // auditObject is the object's name as a sentence names it.
 func auditObject(names auditNames, a auditRow) string {
 	if a.ObjectType == "bot_file" {
@@ -456,6 +475,7 @@ func auditObject(names auditNames, a auditRow) string {
 // say puts a in words: "You removed host example from Chrome on Mac".
 func (a *auditRow) say(names auditNames, me string) {
 	a.Who = auditWho(names, me, a.ActorKind, a.ActorID)
+	a.Caller = auditCaller(*a)
 	words, ok := auditWords[a.Action]
 	if !ok {
 		plain := strings.NewReplacer("_", " ", ".", ": ", "-", " ").Replace(a.Action)

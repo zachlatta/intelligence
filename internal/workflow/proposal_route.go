@@ -218,11 +218,14 @@ func (e *Engine) checkDecisionTurnTx(ctx context.Context, tx pgx.Tx, cur AgentTo
 
 // PassProposal hands a live assignment back to the owner without deciding it.
 func (e *Engine) PassProposal(ctx context.Context, t AgentToken, id string, rev int, reason, agentID string) error {
-	agentID = cleanAgentID(agentID)
 	id = strings.ToLower(strings.TrimSpace(id))
 	reason = strings.TrimSpace(reason)
 	refuse := func(err error) error {
 		return e.recordAgentTokenProposalRefusal(ctx, t, "proposal-pass", agentID, id, e.lookupProposalWorkflowRef(ctx, t.Account, id), err, "no such proposal in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if !uuidRe.MatchString(id) {
 		return refuse(ErrNotFound)
@@ -233,7 +236,7 @@ func (e *Engine) PassProposal(ctx context.Context, t AgentToken, id string, rev 
 	if t.BotID == "" || botTurnOf(ctx) == nil {
 		return refuse(forbidden("only the assigned bot may pass a proposal"))
 	}
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err

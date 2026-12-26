@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -145,7 +146,7 @@ func (s *Store) StartTurn(ctx context.Context, account int64, id, host, agentID 
 		if err := tx.QueryRow(ctx, `SELECT status FROM bots WHERE id = $1 AND deleted_at IS NULL`, t.BotID).Scan(&status); err != nil || status != StatusActive {
 			return conflict("the bot is not active")
 		}
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, agent_id = $3, started_at = $4 WHERE id = $1`, t.ID, host, cleanAgentID(agentID), now)
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, agent_id = $3, started_at = $4 WHERE id = $1`, t.ID, host, caller.Clean(agentID), now)
 		if isUnique(err, "bot_turns_one_active") {
 			return conflict("the bot is already running a turn of this thread or routine")
 		}

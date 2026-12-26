@@ -105,16 +105,16 @@ func TestWhoMaySwitchBotTurns(t *testing.T) {
 			return h, bearer(keyOf(t, h, "host-1"))
 		}, http.StatusForbidden, http.StatusNoContent, keyRefusal, "host_key", false},
 		"a token that may edit bots": {func(t *testing.T, h http.Handler, account int64) (http.Handler, map[string]string) {
-			return anon(h), bearer(botToken(t, h, account, "bot_edit"))
+			return anon(h), tokenJSON(botToken(t, h, account, "bot_edit"))
 		}, http.StatusNoContent, http.StatusNoContent, "", "agent_token", true},
 		"a token that may not edit bots": {func(t *testing.T, h http.Handler, account int64) (http.Handler, map[string]string) {
-			return anon(h), bearer(botToken(t, h, account, "create", "launch", "input", "bot_delete", "bot_unarchive"))
+			return anon(h), tokenJSON(botToken(t, h, account, "create", "launch", "input", "bot_delete", "bot_unarchive"))
 		}, http.StatusForbidden, http.StatusForbidden, "it needs bot_edit", "", true},
 		"a token for some workflows": {func(t *testing.T, h http.Handler, account int64) (http.Handler, map[string]string) {
-			return anon(h), bearer(scopedBotToken(t, h, account, "workflows", "", "bot_edit"))
+			return anon(h), tokenJSON(scopedBotToken(t, h, account, "workflows", "", "bot_edit"))
 		}, http.StatusForbidden, http.StatusForbidden, "scope all", "", true},
 		"a token that is none": {func(_ *testing.T, h http.Handler, _ int64) (http.Handler, map[string]string) {
-			return anon(h), bearer("iapt_0123456789abcdef")
+			return anon(h), tokenJSON("iapt_0123456789abcdef")
 		}, http.StatusUnauthorized, http.StatusUnauthorized, "", "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -208,6 +208,7 @@ func TestTheHostsCLISwitchesBotTurns(t *testing.T) {
 	allowed(false)
 
 	file := write("editor.token", editor)
+	env["PASEO_AGENT_ID"] = "agent-helper" // a token's use says who makes it; the key above needed no name
 	run(0, on, "host-1", "on", "--token-file", file)
 	allowed(true)
 	run(0, off, "--token-file="+file, "host-1", "off")

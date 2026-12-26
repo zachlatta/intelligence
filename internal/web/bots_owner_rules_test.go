@@ -57,7 +57,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 
 	// Agent token WITH bot_edit can GET, but MUST get 403 Forbidden on PUT.
 	editTok := botToken(t, h, acct, "bot_edit")
-	if rec := call(t, anon(h), http.MethodGet, "/api/bots/owner-rules", "", map[string]string{"Authorization": "Bearer " + editTok}); rec.Code != http.StatusOK {
+	if rec := call(t, anon(h), http.MethodGet, "/api/bots/owner-rules", "", tokenJSON(editTok)); rec.Code != http.StatusOK {
 		t.Fatalf("GET with bot_edit token = %d: %s", rec.Code, rec.Body)
 	}
 	if rec := call(t, anon(h), http.MethodPut, "/api/bots/owner-rules", `{"content":"- Injected by agent.","expectSha256":"`+got.SHA256+`"}`, tokenJSON(editTok)); rec.Code != http.StatusForbidden {
@@ -66,7 +66,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 
 	// Agent token without bot_edit can also GET, and gets 403 on PUT.
 	launchTok := botToken(t, h, acct, "launch")
-	if rec := call(t, anon(h), http.MethodGet, "/api/bots/owner-rules", "", map[string]string{"Authorization": "Bearer " + launchTok}); rec.Code != http.StatusOK {
+	if rec := call(t, anon(h), http.MethodGet, "/api/bots/owner-rules", "", tokenJSON(launchTok)); rec.Code != http.StatusOK {
 		t.Fatalf("GET with launch token = %d: %s", rec.Code, rec.Body)
 	}
 	if rec := call(t, anon(h), http.MethodPut, "/api/bots/owner-rules", `{"content":"nope"}`, tokenJSON(launchTok)); rec.Code != http.StatusForbidden {
@@ -74,7 +74,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	}
 
 	// A token for one repository only is refused both, each recorded as what it tried.
-	scoped := map[string]string{"Authorization": "Bearer " + scopedBotToken(t, h, acct, "repo", "example.com/acme/widgets", "bot_edit"), "Content-Type": "application/json"}
+	scoped := map[string]string{"Authorization": "Bearer " + scopedBotToken(t, h, acct, "repo", "example.com/acme/widgets", "bot_edit"), "Content-Type": "application/json", workflow.AgentHeader: "agent-helper"}
 	for _, try := range []struct{ method, body, action string }{
 		{http.MethodGet, "", bot.ActionBotOwnerRulesRead},
 		{http.MethodPut, `{"content":"nope"}`, bot.ActionBotOwnerRulesEdit},
@@ -116,7 +116,7 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": filepath.Join(dir, "key"), "HOME": dir}
+	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": filepath.Join(dir, "key"), "HOME": dir, "PASEO_AGENT_ID": "agent-helper"}
 	cli := func(args ...string) (int, string) {
 		t.Helper()
 		var out bytes.Buffer

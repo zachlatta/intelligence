@@ -1015,7 +1015,7 @@ func TestRetryTurnWithResumePermission(t *testing.T) {
 	// Token with only input (no bot_edit) -> 403, bot stays paused, no retry queued.
 	inputOnly := mintToken(`["input"]`)
 	rec := call(t, anon(h), http.MethodPost, "/api/bots/"+created.ID+"/turns/"+msg.TurnID+"/retry",
-		`{"resume":true}`, map[string]string{"Authorization": "Bearer " + inputOnly, "Content-Type": "application/json"})
+		`{"resume":true}`, map[string]string{"Authorization": "Bearer " + inputOnly, "Content-Type": "application/json", "X-Paseo-Agent-Id": "agent-1"})
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("input-only token resume+retry = %d %s, want 403", rec.Code, rec.Body.String())
 	}
@@ -1031,7 +1031,7 @@ func TestRetryTurnWithResumePermission(t *testing.T) {
 	// Token with input + bot_edit -> 200, bot becomes active, retry queued.
 	withEdit := mintToken(`["input","bot_edit"]`)
 	rec = call(t, anon(h), http.MethodPost, "/api/bots/"+created.ID+"/turns/"+msg.TurnID+"/retry",
-		`{"resume":true}`, map[string]string{"Authorization": "Bearer " + withEdit, "Content-Type": "application/json"})
+		`{"resume":true}`, map[string]string{"Authorization": "Bearer " + withEdit, "Content-Type": "application/json", "X-Paseo-Agent-Id": "agent-1"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("bot_edit token resume+retry = %d %s, want 200", rec.Code, rec.Body.String())
 	}

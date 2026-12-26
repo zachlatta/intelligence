@@ -14,10 +14,12 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/zachlatta/intelligence/internal/attachment"
+	"github.com/zachlatta/intelligence/internal/caller"
 )
 
-// AgentHeader names the calling Paseo agent (PASEO_AGENT_ID) on host-key CLI requests.
-const AgentHeader = "X-Paseo-Agent-Id"
+// AgentHeader names the calling Paseo agent (PASEO_AGENT_ID) on host-key CLI requests, and whoever uses
+// or asks for an agent approval token (caller.FromEnv).
+const AgentHeader = caller.Header
 
 // HostKeyHeader and BotTurnHeader go with a message an agent sends a bot with its approval token
 // (`intelligence bot message` in a bot's turn): this host's key and the turn, which show where it comes from.

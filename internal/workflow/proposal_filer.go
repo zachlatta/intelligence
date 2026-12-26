@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/caller"
 )
 
 // Who filed, edited and approves a proposal, when an agent token or bot session would approve it. An approval
@@ -41,7 +43,7 @@ func WithTurnContainer(ctx context.Context, container string) context.Context {
 // WithTurnCallerAgent keeps in ctx the agent that a bot turn's request says it is from.
 func WithTurnCallerAgent(ctx context.Context, agent string) context.Context {
 	c, _ := ctx.Value(turnCallerKey{}).(turnCaller)
-	c.agent = cleanAgentID(agent)
+	c.agent = caller.Clean(agent)
 	return context.WithValue(ctx, turnCallerKey{}, c)
 }
 
@@ -82,7 +84,7 @@ func partyTx(ctx context.Context, tx pgx.Tx, account int64, host, agent string) 
 	if err != nil {
 		return p, err
 	}
-	p.recorded = host != ""
+	p.recorded = host != "" && !caller.IsSession(agent)
 	maybe := map[string][]string{}
 	known := map[string]bool{}
 	var id, bot string
@@ -140,7 +142,10 @@ func approverTx(ctx context.Context, tx pgx.Tx, t AgentToken, agentID string) (a
 		if a.party, err = partyTx(ctx, tx, t.Account, host, t.RequestedAgentID); err != nil {
 			return a, err
 		}
-		if !a.recorded {
+		switch {
+		case caller.IsSession(agentID):
+			a.unknown = forbidden("Intelligence has no record of whose coding session this is, so Zach must approve this proposal in Intelligence. Only a Paseo agent on record, or a bot's session, approves proposals")
+		case !a.recorded:
 			a.unknown = forbidden("Intelligence has no record of the agent that asked for this approval token, so Zach must approve this proposal in Intelligence. Ask for the token with the intelligence CLI in the agent's own session")
 		}
 	} else {
@@ -312,7 +317,7 @@ func proposalByTx(ctx context.Context, tx pgx.Tx, account int64, proposalID, pro
 			if out.party, err = partyTx(ctx, tx, account, e.Host, e.Asked); err != nil {
 				return by, err
 			}
-			out.known = out.recorded
+			out.known = out.recorded && !caller.IsSession(e.Says)
 			said, err := partyTx(ctx, tx, account, e.Host, e.Says)
 			if err != nil {
 				return by, err

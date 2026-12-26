@@ -338,7 +338,7 @@ func TestAgentTokenRowsTellUnnamedAskersApart(t *testing.T) {
 		state, set := step.state, step.set
 		needsExec(t, d, `UPDATE agent_approval_tokens SET `+set)
 		page := tokenPage(t, h, "/agent-tokens")
-		for id, who := range map[string]string{unnamed: "An agent on host-1", untitled: "Agent " + short("untitled-agent")} {
+		for id, who := range map[string]string{unnamed: "An agent on host-1", untitled: "Paseo agent " + short("untitled-agent")} {
 			row := tokenOn(t, page, id)
 			if got := shownText(htmlFind(row, "id", "who-"+id)); got != who {
 				t.Errorf("%s: the heading is %q, want %q", state, got, who)
@@ -454,7 +454,7 @@ func TestAgentTokenEveryUseLinksToItsToken(t *testing.T) {
 			a := n.FirstChild
 			href, _ := htmlAttr(a, "href")
 			got = append(got, strings.TrimPrefix(href, "#token-"))
-			if shownText(a) == "An agent" {
+			if shownText(a) == "Not recorded" {
 				unnamed++
 			}
 		}

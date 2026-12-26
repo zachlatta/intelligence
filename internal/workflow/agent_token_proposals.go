@@ -156,11 +156,14 @@ func (e *Engine) lookupProposalWorkflowRef(ctx context.Context, account int64, p
 // RejectProposalWithAgentToken rejects a pending proposal in scope using token t, requiring a
 // reason stored as reject_reason and recording the token/session in the proposal's history.
 func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken, proposalID, reason, agentID string) (AgentTokenProposalResult, error) {
-	agentID = cleanAgentID(agentID)
 	proposalID = strings.ToLower(strings.TrimSpace(proposalID))
 	reason = strings.TrimSpace(reason)
 	refuse := func(err error) (AgentTokenProposalResult, error) {
 		return AgentTokenProposalResult{}, e.recordAgentTokenProposalRefusal(ctx, t, AgentTokenProposalReject, agentID, proposalID, e.lookupProposalWorkflowRef(ctx, t.Account, proposalID), err, "no such proposal in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if !uuidRe.MatchString(proposalID) {
 		return refuse(ErrNotFound)
@@ -173,7 +176,7 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 	}
 	var out AgentTokenProposalResult
 	var refusal error
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err
@@ -265,11 +268,14 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 // WithdrawProposalWithAgentToken withdraws any pending proposal in scope using token t, requiring
 // a reason stored as withdraw_reason and recording the token/session in the proposal's history.
 func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToken, proposalID, reason, agentID string) (AgentTokenProposalResult, error) {
-	agentID = cleanAgentID(agentID)
 	proposalID = strings.ToLower(strings.TrimSpace(proposalID))
 	reason = strings.TrimSpace(reason)
 	refuse := func(err error) (AgentTokenProposalResult, error) {
 		return AgentTokenProposalResult{}, e.recordAgentTokenProposalRefusal(ctx, t, AgentTokenProposalWithdraw, agentID, proposalID, e.lookupProposalWorkflowRef(ctx, t.Account, proposalID), err, "no such proposal in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if !uuidRe.MatchString(proposalID) {
 		return refuse(ErrNotFound)
@@ -281,7 +287,7 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 		return refuse(bad("withdraw reason cannot contain a NUL character"))
 	}
 	var out AgentTokenProposalResult
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err
@@ -373,10 +379,13 @@ func keepFirstRevisionTx(ctx context.Context, tx pgx.Tx, proposalID string) erro
 // using token t. It records a new revision in workflow_proposal_revisions, resets any prior
 // approval, and records the edit in workflow_proposal_events and agent_approval_token_uses.
 func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, proposalID string, req AgentTokenProposalEditRequest, agentID string) (AgentTokenProposalResult, error) {
-	agentID = cleanAgentID(agentID)
 	proposalID = strings.ToLower(strings.TrimSpace(proposalID))
 	refuse := func(err error) (AgentTokenProposalResult, error) {
 		return AgentTokenProposalResult{}, e.recordAgentTokenProposalRefusal(ctx, t, AgentTokenProposalEdit, agentID, proposalID, e.lookupProposalWorkflowRef(ctx, t.Account, proposalID), err, "no such proposal in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if !uuidRe.MatchString(proposalID) {
 		return refuse(ErrNotFound)
@@ -385,7 +394,7 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 		return refuse(bad("edit requires at least one of summary, input, repo or proposedState"))
 	}
 	var out AgentTokenProposalResult
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err
@@ -630,10 +639,13 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 //   - privileged proposals (creating/changing a workflow, schedule, secret, or token) require the
 //     separate proposal-approve-privileged permission
 func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken, proposalID, agentID string) (AgentTokenProposalResult, error) {
-	agentID = cleanAgentID(agentID)
 	proposalID = strings.ToLower(strings.TrimSpace(proposalID))
 	refuse := func(err error) (AgentTokenProposalResult, error) {
 		return AgentTokenProposalResult{}, e.recordAgentTokenProposalRefusal(ctx, t, AgentTokenProposalApprove, agentID, proposalID, e.lookupProposalWorkflowRef(ctx, t.Account, proposalID), err, "no such proposal in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return refuse(err)
 	}
 	if !uuidRe.MatchString(proposalID) {
 		return refuse(ErrNotFound)
@@ -668,7 +680,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var out AgentTokenProposalResult
 	var refusal error
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err

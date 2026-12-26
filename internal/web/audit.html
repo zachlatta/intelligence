@@ -52,7 +52,7 @@
 </form>
 {{if .Rows}}<div class="card"><ol class="audit-list" id="audit-list">{{range .Rows}}
   <li data-action="{{.Action}}">
-    <div class="audit-say"><a href="{{.WhoURL}}" title="Everything by the same actor">{{.Who}}</a> {{.Did}}{{.From}}{{if .Why}} <span class="badge red">{{.Why}}</span>{{end}}</div>
+    <div class="audit-say"><a href="{{.WhoURL}}" title="Everything by the same actor">{{.Who}}</a>{{with .Caller}} ({{.}}){{end}} {{.Did}}{{.From}}{{if .Why}} <span class="badge red">{{.Why}}</span>{{end}}</div>
     {{with .Gone}}<div class="audit-note">Deleted with it: {{.}}</div>{{end}}{{with .Changed}}<div class="audit-note">Changed: {{.}}</div>{{end}}
     <details><summary title="Details">{{at .At "minute"}}</summary>
       <dl><dt>Action</dt><dd><code>{{.Action}}</code></dd>

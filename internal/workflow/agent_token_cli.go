@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/caller"
 )
 
 // AgentTokenCLIUsage is `intelligence agent-token`'s help.
@@ -103,7 +105,10 @@ stored encrypted as one, not sent as text, and the answer then says so.
 
 The token comes from INTELLIGENCE_AGENT_TOKEN, --token-file <path>, --token <request id>, or the
 only token saved in ~/.config/intelligence/agent-tokens. --run takes a prefix of the id. What you
-send reaches the orchestrator as this agent's, with Zach's token, never as Zach's own words.`
+send reaches the orchestrator as this agent's, with Zach's token, never as Zach's own words.
+
+Every use but status and revoke says who made it, or is refused: your Paseo agent (PASEO_AGENT_ID),
+else your Claude Code session (CLAUDE_CODE_SESSION_ID), else your Codex one (CODEX_THREAD_ID).`
 
 // AgentTokenCLI runs `intelligence agent-token args...` and returns its exit code. sleep waits
 // between claims (time.Sleep; tests pass their own).
@@ -451,6 +456,11 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	if err != nil {
 		return agentTokenAnswer{err: err}
 	}
+	// Only a token's use, and asking for one, may name a session outside Paseo: a bot's turn has its own agent.
+	agent := strings.TrimSpace(c.getenv("PASEO_AGENT_ID"))
+	if auth != "" || path == "/api/agent-tokens" {
+		agent = caller.FromEnv(c.getenv)
+	}
 	if auth == "" {
 		auth = key
 	}
@@ -471,7 +481,8 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	if auth != "" { // through an agent socket there is none: the host adds its own
 		req.Header.Set("Authorization", "Bearer "+auth)
 	}
-	if agent := strings.TrimSpace(c.getenv("PASEO_AGENT_ID")); agent != "" {
+	req.Header.Set("User-Agent", caller.UserAgent)
+	if agent != "" {
 		req.Header.Set(AgentHeader, agent)
 	}
 	if c.botTurn != "" {

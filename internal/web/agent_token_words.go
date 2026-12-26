@@ -284,6 +284,7 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	workflow.AgentTokenProposalReject:   {"Rejected the proposal", "reject the proposal", "proposal"},
 	workflow.AgentTokenProposalEdit:     {"Rewrote the proposal", "rewrite the proposal", "proposal"},
 	workflow.AgentTokenProposalWithdraw: {"Withdrew the proposal", "withdraw the proposal", "proposal"},
+	"proposal-pass":                     {"Passed to you the proposal", "pass to you the proposal", "proposal"},
 
 	bot.ActionBotCreate:          {"Made the bot", "make a bot", "bot"},
 	bot.ActionBotUpdate:          {"Changed the bot", "change the bot", "bot"},

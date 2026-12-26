@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/caller"
 )
 
 // What comes back (README, Bots: The main chat). A bot's answer to another bot goes back to it by itself,
@@ -47,7 +49,7 @@ func askingTurnTx(ctx context.Context, tx pgx.Tx, account int64, actor Actor, to
 		return "", 0, "", err
 	case others:
 		return "", 0, "its token was asked for by another bot than the one whose turn it names", nil
-	case agent != "" && agent != cleanAgentID(actor.AgentID):
+	case agent != "" && agent != caller.Clean(actor.AgentID):
 		return "", 0, "the turn it names is another agent's", nil
 	case !live:
 		return "", 0, "the turn it names has ended", nil

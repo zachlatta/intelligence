@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/needshistory"
 )
@@ -505,7 +506,7 @@ func (e *Engine) lateStartTx(ctx context.Context, tx pgx.Tx, t Turn, c commandRo
 	if !uncertain || t.AgentID != "" || runtime != RuntimePaseo {
 		return nil
 	}
-	agent := cleanAgentID(c.result.AgentID)
+	agent := caller.Clean(c.result.AgentID)
 	if busy || t.Kind == "goal" {
 		if err := stopAgentTx(ctx, tx, host, agent, now); err != nil {
 			return err
@@ -543,7 +544,7 @@ func (e *Engine) strayStartTx(ctx context.Context, tx pgx.Tx, commandID string, 
 	switch {
 	case c.result.AgentID == "":
 	case !container:
-		err = stopAgentTx(ctx, tx, host, cleanAgentID(c.result.AgentID), now)
+		err = stopAgentTx(ctx, tx, host, caller.Clean(c.result.AgentID), now)
 	case host != turnHost:
 		// On the turn's own host the retry's container replaces this one.
 		_, err = e.launcher(RuntimeContainer).CollectWorkspace(ctx, tx, CollectSpec{Account: account, Host: host, Now: now,
@@ -582,7 +583,7 @@ func turnRunsTx(ctx context.Context, tx pgx.Tx, id string, c commandRow, now tim
 			session_break_reason = CASE WHEN $4 THEN '' WHEN $6 <> '' THEN $6 ELSE session_break_reason END,
 			handoff_included = handoff_included AND NOT $4,
 			error = '', start_retry_at = NULL, start_failed = false, start_uncertain = false, start_delayed_since = NULL
-		WHERE id = $1`, id, cleanAgentID(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, now, skipReason); err != nil {
+		WHERE id = $1`, id, caller.Clean(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, now, skipReason); err != nil {
 		return err
 	}
 	if err := oneTimeRanTx(ctx, tx, id, now); err != nil {

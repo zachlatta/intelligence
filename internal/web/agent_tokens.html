@@ -173,7 +173,7 @@ intelligence agent-token revoke</pre></details>
 </html>
 {{end}}
 
-{{define "tk-who"}}{{if .BotSlug}}bot, <a href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>, for its own turns only{{else}}agent{{if .RequestedAgentID}} <span class="mono" title="{{.RequestedAgentID}}">{{short .RequestedAgentID}}</span>{{end}} on <span class="mono">{{.RequestedHost}}</span>{{end}}{{end}}
+{{define "tk-who"}}{{if .BotSlug}}bot, <a href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>, for its own turns only{{else}}{{if .RequestedAgentID}}<span title="{{.RequestedAgentID}}">{{callerWords .RequestedAgentID}}</span>{{else}}agent{{end}} on <span class="mono">{{.RequestedHost}}</span>{{end}}{{end}}
 
 {{/* the start of an unnamed asker's reason, on one line; the whole is in Details */}}
 {{define "tk-quote"}}{{if not .Named}}{{with .Reason}}

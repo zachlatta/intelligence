@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
@@ -1541,7 +1542,7 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 				return nil, err
 			}
 		case t.Status == TurnCanceled && started:
-			return nil, stopLateAgent(ctx, tx, t.ID, cleanAgentID(c.result.AgentID), now)
+			return nil, stopLateAgent(ctx, tx, t.ID, caller.Clean(c.result.AgentID), now)
 		case t.Status != TurnStarting && t.Status != TurnRunning:
 			return nil, nil
 		case started:

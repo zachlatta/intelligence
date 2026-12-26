@@ -90,7 +90,7 @@ func (s *Store) profileTurn(ctx context.Context, c TurnCaller, fn func(tx pgx.Tx
 		if err != nil {
 			return err
 		}
-		if agent := cleanAgentID(c.Agent); b.Runtime == RuntimePaseo && agent != "" && t.AgentID != "" && agent != t.AgentID {
+		if agent := strings.TrimSpace(c.Agent); b.Runtime == RuntimePaseo && agent != "" && t.AgentID != "" && agent != t.AgentID {
 			return forbidden("turn %s is another agent's: use your own", t.ID)
 		}
 		return fn(tx, *t, b, now)

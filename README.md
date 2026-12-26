@@ -5517,6 +5517,21 @@ the browser or through a review card's link (Threat model, above), are not check
   filed or edited, none of them approves.
 - *What the filer wrote.* When `proposed_by` names the approving bot (`bot:<slug>`, `bot/<slug>`, either with its
   turn, the bare slug or name, or one of its turns), that refuses the approval; no name in it ever allows one.
+- *A coding session outside Paseo* (Who used it, below) is on no host's record, so it approves no proposal, whoever
+  asked for the token, and what it edited with a token no other token or session approves.
+
+**Who used it.** Every use of a token says who made it, by one rule for runs, workflows, proposals and bots
+(`internal/caller`). The name is in the `X-Paseo-Agent-Id` header: a Paseo agent's id, `claude-session:<session id>`
+or `codex-session:<thread id>`, at most 200 characters. The CLI takes it from `PASEO_AGENT_ID`, else
+`CLAUDE_CODE_SESSION_ID`, else `CODEX_THREAD_ID` (with both of the last two set, one runs inside the other and
+nothing says which, so Claude Code's is taken), when it uses a token and when it asks for one. The server names a
+bot's session itself, by bot and turn; a caller cannot call itself a bot. A use with no name or a malformed one is
+refused (400) before it does anything, and recorded as refused in `agent_approval_token_uses` and so in `audit_log`.
+Reading a token's status and revoking it need no name. A name is the caller's own word: it is kept for the record and
+never allows anything. **Agent tokens** and the audit log say it in words; uses from before this rule read "Not
+recorded". CLIs from before it send no session and Go's own `User-Agent` (`Go-http-client/`); until 2027-01-02 00:00
+UTC (`caller.OldCLIsUntil`) their uses with no name still go through, recorded without one, so that hosts that are
+away can update first (Self-update). Any other caller with no name is refused already.
 
 **A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by
 UUID; none deleted, none another account's: each is refused, 400, naming it, when asked for and
@@ -5696,7 +5711,7 @@ stands: `pending`, `request_expired`, `denied`, `approved` until claimed, `activ
 `launch_repos`), `agent_approval_token_workflows` (each workflow a token names, with its name,
 whether deleted, asked for, granted and `launchable`), `agent_approval_token_uses` (each use:
 approve, deny, reply, input, launch or create, allowed or refused and why, with the run, the
-workflow, the agent's `PASEO_AGENT_ID` and a launch's idempotency key; never the token or claim
+workflow, who used it (`agent_id`; Who used it, above) and a launch's idempotency key; never the token or claim
 secret), `workflow_run_events.agent_token_id` with `actor_agent_id`, `workflow_runs.agent_token_id`
 and `workflows.created_by_agent_token_id`. For example:
 `SELECT u.at, u.action, u.allowed, u.refusal, u.run_id, t.scope, t.scope_value FROM
@@ -9287,7 +9302,8 @@ There a run that another took over from says "Replaced by" and that run's title:
 into run <id>", "Continued by", "Superseded by"; the first digits of an id do). Any other run id in a
 reason, an error or a title is shown as that run's title, or as "another run" (`run_refs.go`).
 Every `cancel` event says who canceled: an API key, an agent token, a host's key, or in `caller` the
-signed-in browser, or `server` for what the server cancels by itself.
+signed-in browser, or `server` for what the server cancels by itself. With an agent token, the notice and page name
+who used it, as the Agent tokens page does (Agent approval tokens: Who used it).
 
 ### Silent hosts
 

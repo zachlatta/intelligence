@@ -559,9 +559,18 @@ func TestTheDigestSaysWhichAgentCanceled(t *testing.T) {
 		t.Fatalf("digest %+v", got)
 	}
 	page := f.page("/ended-runs/2027-03-02")
-	for want, times := range map[string]int{own: 1, launched.RunID: 1, told: 0, "Its own agent canceled it: It rained": 1, "An agent canceled it: No paint left": 1} {
+	for want, times := range map[string]int{own: 1, launched.RunID: 1, told: 0, "Its own agent canceled it: It rained": 1, "Paseo agent agent-1 canceled it: No paint left": 1} {
 		if n := strings.Count(page, want); n != times {
 			t.Errorf("page has %q %d times, want %d", want, n, times)
+		}
+	}
+	// Who used the token is said as on the Agent tokens page: a session, an agent by its title, or that no name is on record.
+	f.exec(`UPDATE agent_approval_tokens SET requested_host = 'host-1' WHERE id = $1`, asked.ID)
+	for name, who := range map[string]string{"claude-session:00000000-0000-4000-8000-0000000000c1": "Claude Code session 00000000-000",
+		"codex-session:00000000-0000-4000-8000-0000000000c1": "Codex session 00000000-000", knownFiler: "Write notes", "": "An agent whose name was not recorded"} {
+		f.exec(`UPDATE workflow_run_events SET actor_agent_id = nullif($2, '') WHERE run_id = $1 AND kind = 'cancel'`, launched.RunID, name)
+		if page := f.page("/ended-runs/2027-03-02"); !strings.Contains(page, who+" canceled it: No paint left") {
+			t.Errorf("a cancel by %q is not said to be by %q", name, who)
 		}
 	}
 	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE conversation_id = ANY($1)`, []string{"workflow-" + own, "workflow-" + launched.RunID}); n != 0 {

@@ -899,7 +899,7 @@ func TestProposalApprovalNeedsARecordedApproverAndEditor(t *testing.T) {
 	nameless, unreported, elsewhere := token("host-1", ""), token("host-1", "agent-nobody-reported"), token("host-2", other)
 	reported, childs, tops := token("host-1", other), token("host-1", "agent-child"), token("host-1", "agent-top")
 
-	for _, agent := range []string{"", "a-name", other} {
+	for _, agent := range []string{"a-name", other} {
 		approve("token that names no agent, used as "+agent, file(knownFiler), nameless, agent, 403)
 		approve("token of an agent never reported, used as "+agent, file(knownFiler), unreported, agent, 403)
 		approve("token of an agent another host reported, used as "+agent, file(knownFiler), elsewhere, agent, 403)
@@ -928,19 +928,19 @@ func TestProposalApprovalNeedsARecordedApproverAndEditor(t *testing.T) {
 	edited := func() string {
 		t.Helper()
 		id := file(knownFiler)
-		if code, body := act(id, "edit", `{"summary":"Edited"}`, childs, ""); code != 200 {
+		if code, body := act(id, "edit", `{"summary":"Edited"}`, childs, "a-name"); code != 200 {
 			t.Fatalf("edit = %d %s", code, body)
 		}
 		return id
 	}
 	family := func(when string) {
 		t.Helper()
-		approve(when+": the child's token, its starter's proposal", file("agent-top"), childs, "", 403)
-		approve(when+": the starter's token, its child's proposal", file("agent-child"), tops, "", 403)
-		approve(when+": the starter's token, what its child edited", edited(), tops, "", 403)
+		approve(when+": the child's token, its starter's proposal", file("agent-top"), childs, "a-name", 403)
+		approve(when+": the starter's token, its child's proposal", file("agent-child"), tops, "a-name", 403)
+		approve(when+": the starter's token, what its child edited", edited(), tops, "a-name", 403)
 	}
 	family("all on record")
-	approve("a child's token, another agent's proposal", file(knownFiler), childs, "", 200)
+	approve("a child's token, another agent's proposal", file(knownFiler), childs, "a-name", 200)
 	needsExec(t, d, `DELETE FROM agents WHERE id = 'agent-middle'`)
 	family("the agent between them gone")
 	needsExec(t, d, `DELETE FROM agents WHERE id = 'agent-child'`)

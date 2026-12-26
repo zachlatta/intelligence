@@ -11,6 +11,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -179,7 +180,10 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 			return
 		}
 		signedInAs(r, t.Account)
-		actor := bot.Token(t.ID, r.Header.Get(workflow.AgentHeader))
+		actor, ok := a.tokenActor(w, r, t, action)
+		if !ok {
+			return
+		}
 		if err := bot.TokenScopeAllows(t.Scope); err != nil {
 			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
 			return
@@ -190,12 +194,25 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 			return
 		}
 		rec := &statusRecorder{ResponseWriter: w}
-		actAs(r, t.Account, audit.Actor{Kind: audit.ActorAgentToken, ID: t.ID, ClientAddr: audit.ClientAddr(r)})
+		actAs(r, t.Account, audit.Actor{Kind: audit.ActorAgentToken, ID: t.ID, AgentID: actor.AgentID, ClientAddr: audit.ClientAddr(r)})
 		h(t.Account, actor)(rec, r)
 		if rec.status == http.StatusForbidden && rec.err != nil {
 			_ = a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), rec.err)
 		}
 	}
+}
+
+// tokenActor is who uses t for a bot route, by the name they give. A use that caller.ForUse refuses is
+// recorded as action and answered here, before the route reads or does anything.
+func (a *app) tokenActor(w http.ResponseWriter, r *http.Request, t workflow.AgentToken, action string) (bot.Actor, bool) {
+	name, err := caller.ForUse(caller.WithUserAgent(r.Context(), r.UserAgent()), r.Header.Get(workflow.AgentHeader), a.cfg.Now())
+	actor := bot.Token(t.ID, name)
+	if err != nil {
+		err = &bot.Error{Status: http.StatusBadRequest, Msg: err.Error()}
+		botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
+		return actor, false
+	}
+	return actor, true
 }
 
 // statusRecorder keeps the status a bot route answered and the refusal it answered with.

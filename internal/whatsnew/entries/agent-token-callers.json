@@ -1,0 +1,8 @@
+{
+  "id": "agent-token-callers",
+  "released": "2026-12-26",
+  "title": "See which agent or session used an agent token",
+  "summary": "Agent tokens (/agent-tokens) and the audit log (Account, then Audit log) now say who made each use of an agent token: a bot, a Paseo agent, or a Claude Code or Codex session outside Paseo. A use that does not say who makes it is refused before it does anything, and shows as refused. Older intelligence command lines still get through without a name until January 2, 2027, so every computer has time to update. Uses from before this say Not recorded.",
+  "media": "agent-token-callers.png",
+  "mediaAlt": "What tokens did, on the Agent tokens page of a local instance with throwaway data: a reply by a Claude Code session, an approval by a Codex session, a refused input that did not say who made it, and older uses marked Not recorded."
+}

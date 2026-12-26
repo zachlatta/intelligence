@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -40,6 +41,7 @@ const (
 type Actor struct {
 	Kind       string
 	ID         string
+	AgentID    string // the name the agent using a token gave itself (internal/caller), kept in the summary
 	SessionID  string // non-secret sessions.id UUID for browser sessions
 	Device     string // plain-English browser/device description (e.g. "Chrome on Mac")
 	ClientAddr string // normalized client IP address
@@ -137,6 +139,13 @@ func insert(ctx context.Context, q interface {
 	at := e.CreatedAt
 	if at.IsZero() {
 		at = time.Now().UTC()
+	}
+	if actor.AgentID != "" {
+		e.Summary = maps.Clone(e.Summary)
+		if e.Summary == nil {
+			e.Summary = map[string]any{}
+		}
+		e.Summary["agent_id"] = actor.AgentID
 	}
 	summary := SanitizeSummary(e.Summary)
 	summaryJSON, err := json.Marshal(summary)

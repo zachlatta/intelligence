@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -130,7 +131,7 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 		return nil, forbidden("this agent approval token does not allow %s: it needs %s", action, strings.Join(TokenGrants[action], " or "))
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, bot_id, action, agent_id, at, allowed)
-		VALUES ($1, $2, nullif($3, '')::uuid, $4, $5, $6, true)`, actor.TokenID, account, botID, action, cleanAgentID(actor.AgentID), now); err != nil {
+		VALUES ($1, $2, nullif($3, '')::uuid, $4, $5, $6, true)`, actor.TokenID, account, botID, action, caller.Clean(actor.AgentID), now); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, actor.TokenID, now); err != nil {
@@ -175,18 +176,8 @@ func (s *Store) RecordTokenRefusal(ctx context.Context, account int64, actor Act
 		why = why[:500]
 	}
 	if _, lerr := s.DB.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, bot_id, action, agent_id, at, allowed, refusal)
-		VALUES ($1, $2, $3, $4, $5, $6, false, $7)`, actor.TokenID, account, botRef, action, cleanAgentID(actor.AgentID), s.now(), why); lerr != nil {
+		VALUES ($1, $2, $3, $4, $5, $6, false, $7)`, actor.TokenID, account, botRef, action, caller.Clean(actor.AgentID), s.now(), why); lerr != nil {
 		return errors.Join(err, lerr)
 	}
 	return err
-}
-
-// cleanAgentID is the PASEO_AGENT_ID an agent named, or "" when it is not one line of at most
-// 200 characters.
-func cleanAgentID(agentID string) string {
-	agentID = strings.TrimSpace(agentID)
-	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
-		return ""
-	}
-	return agentID
 }

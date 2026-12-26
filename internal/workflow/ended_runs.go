@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -157,7 +158,8 @@ type Querier interface {
 func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]EndedRun, error) {
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.title, r.task_summary, r.status, r.error, r.orchestrator_id = '' AND r.project_agent_id = '',
 			w.deleted_at IS NOT NULL, coalesce(next.id::text, ''), coalesce(next.title, ''),
-			coalesce(c.text, ''), c.step IS NOT NULL, coalesce(c.caller->>'kind', ''), coalesce(k.name, ''), c.agent_token_id IS NOT NULL, coalesce(b.name, '')
+			coalesce(c.text, ''), c.step IS NOT NULL, coalesce(c.caller->>'kind', ''), coalesce(k.name, ''), c.agent_token_id IS NOT NULL, coalesce(b.name, ''), coalesce(c.actor_agent_id, ''),
+			coalesce((SELECT a.title FROM recorded_agents a WHERE a.host = t.requested_host AND a.id = nullif(c.actor_agent_id, '') LIMIT 1), '')
 		FROM ended_run_digest_runs d
 		JOIN workflow_runs r ON r.id = d.run_id
 		JOIN workflows w ON w.id = r.workflow_id
@@ -184,7 +186,7 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 		var r ended
 		var title, summary string
 		err := row.Scan(&r.ID, &title, &summary, &r.status, &r.errText, &r.nothingRan, &r.deleted, &r.ReplacedBy, &r.ReplacedByTitle,
-			&r.c.text, &r.c.byOrchestrator, &r.c.caller, &r.c.apiKey, &r.c.agentToken, &r.c.bot)
+			&r.c.text, &r.c.byOrchestrator, &r.c.caller, &r.c.apiKey, &r.c.agentToken, &r.c.bot, &r.c.agent, &r.c.agentTitle)
 		r.Title = runPushLabel(summary, title)
 		return r, err
 	})
@@ -239,6 +241,7 @@ func EndedRuns(ctx context.Context, q Querier, account int64, day string) ([]End
 // canceledBy is who canceled a run, from its cancel event, and the reason they gave.
 type canceledBy struct {
 	text, caller, apiKey, bot  string
+	agent, agentTitle          string // who used the agent token: the name it gave (internal/caller), and that agent's title
 	agentToken, byOrchestrator bool
 }
 
@@ -250,7 +253,14 @@ func (c canceledBy) why() string {
 	case c.bot != "":
 		who = "The bot " + c.bot + " canceled it"
 	case c.agentToken:
-		who = "An agent canceled it"
+		switch title := webpush.PlainTitle(c.agentTitle); {
+		case title != "":
+			who = clipRunes(title, 60) + " canceled it"
+		case c.agent != "":
+			who = caller.Words(c.agent) + " canceled it"
+		default:
+			who = "An agent whose name was not recorded canceled it"
+		}
 	case c.byOrchestrator:
 		who = "Its own agent canceled it"
 	case c.caller == "browser":

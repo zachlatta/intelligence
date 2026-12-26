@@ -180,7 +180,7 @@ with sync_playwright() as p:
             hit = """(e, x) => { const b = e.getBoundingClientRect(); return document.elementFromPoint(b.left + b.width * x, b.top + b.height / 2)?.closest('a')?.getAttribute('href') }"""
             expect(by.evaluate(hit, 0.95) == f"#token-{tok(15)}", "the lower half of a row does not go to its token")
             expect((row.locator(".did").evaluate(hit, 0.95) or "").startswith("/workflow-runs/"), "the upper half of a row does not go to the run")
-        by.get_by_role("link", name="An agent").click()
+        by.get_by_role("link", name="Not recorded").click()
         page.wait_for_selector(f"#live #token-{tok(15)}.linked")
         expect("thirty shelves" in page.locator(f"#token-{tok(15)} .body").inner_text(), "the token a use links to is not opened")
         page.context.close()

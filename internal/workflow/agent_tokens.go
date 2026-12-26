@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/caller"
 )
 
 // Agent approval tokens (README, Agent approval tokens): an agent on an enrolled host asks Zach
@@ -426,10 +427,7 @@ func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, age
 	if err != nil {
 		return AgentToken{}, "", err
 	}
-	agentID = strings.TrimSpace(agentID)
-	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
-		agentID = ""
-	}
+	agentID = caller.Clean(agentID)
 	secret, err := randomSecret("iaptc_")
 	if err != nil {
 		return AgentToken{}, "", err
@@ -705,7 +703,7 @@ func (e *Engine) RevokeOwnAgentToken(ctx context.Context, raw, agentID string) (
 		return t, err
 	}
 	by := "agent"
-	if a := strings.TrimSpace(agentID); a != "" && len(a) <= 200 {
+	if a := caller.Clean(agentID); a != "" { // named or not, an agent may always end its token
 		by = "agent:" + a
 	}
 	return t, e.RevokeAgentToken(ctx, t.Account, t.ID, by, "revoked by the agent holding it")
@@ -851,9 +849,19 @@ func agentTokenWho(a agentTokenActor) string {
 // (ownerOnlyAsk) takes no approval, denial or reply from a token: each would end the ask before Zach
 // saw it. storedAsSecret says the text looked like a secret and was stored as one, not sent as text.
 func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, action, text, agentID string) (storedAsSecret bool, _ error) {
-	agentID = strings.TrimSpace(agentID)
-	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
-		agentID = ""
+	refuse := func(err error) error {
+		var runRef, wfRef any
+		if uuidRe.MatchString(runID) {
+			var wf string
+			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
+				runRef, wfRef = runID, wf
+			}
+		}
+		return e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
+	}
+	agentID, err := e.tokenCaller(ctx, agentID)
+	if err != nil {
+		return false, refuse(err)
 	}
 	if action == AgentTokenEscalate {
 		return false, e.escalateWithAgentToken(ctx, t, runID, text, agentID)
@@ -861,7 +869,7 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 	if action == AgentTokenCancel {
 		return false, e.cancelWithAgentToken(ctx, t, runID, text, agentID)
 	}
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
 			return err
@@ -950,14 +958,7 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		return err
 	})
 	if err != nil {
-		var runRef, wfRef any
-		if uuidRe.MatchString(runID) {
-			var wf string
-			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
-				runRef, wfRef = runID, wf
-			}
-		}
-		return false, e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
+		return false, refuse(err)
 	}
 	return storedAsSecret, nil
 }
@@ -979,12 +980,16 @@ func (e *Engine) recordAgentTokenRefusal(ctx context.Context, t AgentToken, acti
 	return err
 }
 
-// cleanAgentID is the PASEO_AGENT_ID a request names, or "" when it is not one line of at most
-// 200 characters.
-func cleanAgentID(agentID string) string {
-	agentID = strings.TrimSpace(agentID)
-	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
-		return ""
+// tokenCaller is the name to record for a token's use, or why the use is refused before it does anything
+// (caller.ForUse). A bot's session has its turn here, and its name from the server
+// (BotSessionAgentID), not from the caller.
+func (e *Engine) tokenCaller(ctx context.Context, agentID string) (string, error) {
+	if botTurnOf(ctx) != nil {
+		return agentID, nil
 	}
-	return agentID
+	name, err := caller.ForUse(ctx, agentID, e.Now())
+	if err != nil {
+		return "", bad("%s", err)
+	}
+	return name, nil
 }

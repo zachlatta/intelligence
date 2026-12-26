@@ -16,6 +16,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -211,7 +212,8 @@ func (a *app) agentTokenCaller(h func(workflow.AgentToken) http.HandlerFunc) htt
 			return
 		}
 		signedInAs(r, t.Account)
-		actAs(r, t.Account, audit.Actor{Kind: audit.ActorAgentToken, ID: t.ID, ClientAddr: audit.ClientAddr(r)})
+		actAs(r, t.Account, audit.Actor{Kind: audit.ActorAgentToken, ID: t.ID, AgentID: caller.Clean(r.Header.Get(workflow.AgentHeader)), ClientAddr: audit.ClientAddr(r)})
+		*r = *r.WithContext(caller.WithUserAgent(r.Context(), r.UserAgent()))
 		h(t)(w, r)
 	}
 }
@@ -624,12 +626,7 @@ func (a *app) agentTokenProposalAction(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		action := strings.ToLower(strings.TrimSpace(r.PathValue("action")))
 		switch action {
-		case "approve", "reject", "edit", "withdraw":
-		case "pass":
-			if t.BotID == "" {
-				workflowMessage(w, http.StatusNotFound, "only a bot turn can pass a proposal")
-				return
-			}
+		case "approve", "reject", "edit", "withdraw", "pass": // pass is a bot turn's: PassProposal refuses and records any other
 		default:
 			workflowMessage(w, http.StatusNotFound, "unknown proposal action: want approve, reject, edit or withdraw")
 			return

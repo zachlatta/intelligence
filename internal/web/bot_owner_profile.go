@@ -69,7 +69,7 @@ func (a *app) botOwnerRulesGet(w http.ResponseWriter, r *http.Request) {
 			return func(http.ResponseWriter, *http.Request) { answer(v.acct.ID) }
 		})(w, r)
 	case strings.HasPrefix(raw, workflow.AgentTokenPrefix):
-		if t, actor, ok := a.profileToken(w, r, raw); ok {
+		if t, actor, ok := a.profileToken(w, r, raw, bot.ActionBotOwnerRulesRead); ok {
 			if err := bot.TokenScopeAllows(t.Scope); err != nil {
 				botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, bot.ActionBotOwnerRulesRead, "", err))
 				return
@@ -83,8 +83,9 @@ func (a *app) botOwnerRulesGet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// profileToken is the live agent approval token raw and its actor; it answers when raw is none.
-func (a *app) profileToken(w http.ResponseWriter, r *http.Request, raw string) (workflow.AgentToken, bot.Actor, bool) {
+// profileToken is the live agent approval token raw and its actor; it answers when raw is none, or when
+// its use for action does not say who makes it (tokenActor).
+func (a *app) profileToken(w http.ResponseWriter, r *http.Request, raw, action string) (workflow.AgentToken, bot.Actor, bool) {
 	t, err := a.wf.AgentTokenByToken(r.Context(), raw)
 	if errors.Is(err, workflow.ErrAgentTokenInvalid) {
 		workflowMessage(w, http.StatusUnauthorized, err.Error())
@@ -95,7 +96,8 @@ func (a *app) profileToken(w http.ResponseWriter, r *http.Request, raw string) (
 		return t, bot.Actor{}, false
 	}
 	signedInAs(r, t.Account)
-	return t, bot.Token(t.ID, r.Header.Get(workflow.AgentHeader)), true
+	actor, ok := a.tokenActor(w, r, t, action)
+	return t, actor, ok
 }
 
 // ownerOnly serves h to the owner's browser session alone. Whoever sends a token or key (an agent
@@ -115,7 +117,7 @@ func (a *app) ownerOnly(action string, h botHandler) http.HandlerFunc {
 			botAnswer(w, refusal)
 			return
 		}
-		if t, actor, ok := a.profileToken(w, r, raw); ok {
+		if t, actor, ok := a.profileToken(w, r, raw, action); ok {
 			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, "", refusal))
 		}
 	}

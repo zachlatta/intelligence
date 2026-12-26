@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/caller"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -30,7 +31,7 @@ var agentTokensJS []byte
 
 var (
 	agentTokensTmpl = template.Must(template.New("agent-tokens").Funcs(localFuncs).Funcs(template.FuncMap{
-		"short": short, "deref": derefTime, "join": strings.Join, "ttlLabel": ttlLabel,
+		"short": short, "deref": derefTime, "join": strings.Join, "ttlLabel": ttlLabel, "callerWords": caller.Words,
 		"plural": plural, "workflowName": workflowName,
 	}).Parse(agentTokensHTML + layoutHTML))
 	agentTokensScript = asset("agent_tokens.js", "text/javascript; charset=utf-8", agentTokensJS)
@@ -220,7 +221,7 @@ func (t agentTokenView) Who() string {
 	case t.AgentTitle != "":
 		return t.AgentTitle
 	case t.RequestedAgentID != "":
-		return "Agent " + short(t.RequestedAgentID)
+		return caller.Words(t.RequestedAgentID)
 	}
 	return "An agent on " + t.RequestedHost
 }
@@ -529,10 +530,7 @@ func agentTokenUses(ctx context.Context, pool *pgxpool.Pool, from string, args .
 		err := row.Scan(&u.TokenID, &u.Action, &u.Refusal, &u.At, &u.Allowed, &u.Who, &agent, &u.RunID, &u.RunName,
 			&u.WorkflowID, &u.WorkflowName, &u.ProposalID, &u.ProposalName, &u.BotID, &u.BotSlug, &u.BotName)
 		if u.Who == "" {
-			u.Who = "An agent"
-			if agent != "" {
-				u.Who = "Agent " + short(agent)
-			}
+			u.Who = caller.Words(agent)
 		}
 		name := func(s, kind, id string) string {
 			if s = nameLine(s); s == "" && id != "" {
