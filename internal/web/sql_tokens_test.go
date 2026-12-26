@@ -173,7 +173,7 @@ func TestChangingThePasswordRevokesSQLReadTokens(t *testing.T) {
 			t.Fatalf("change password: %d %s, want %d", rec.Code, rec.Body, want)
 		}
 		for _, c := range rec.Result().Cookies() {
-			ts.cookie = c // the browser that changed it stays signed in
+			ts.shared.Cookie = c // the browser that changed it stays signed in
 		}
 	}
 
