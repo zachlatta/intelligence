@@ -669,7 +669,10 @@ one repository and to a profile's least permissions, never `workflows`, `adminis
   /api/repository-access?repo=github.com/<owner>/<repo>` (Check GitHub access, on
   `/proxy-secrets#repos`), 502 when GitHub or the broker did not answer, and asks it before a Set up
   a repository run starts (Repository environments, below). A broker from before this route answers
-  404, which reads as unanswered: deploy the broker with the server.
+  404, which reads as unanswered. So deploy the secret broker first, check it (its `/healthz` answers
+  and this route does not answer 404), and only then deploy the server: a push to `main` deploys the
+  server by itself, so the broker goes out before that push. An older broker also does not know to
+  refuse a repository's request for another repository or for PDW (Repository secrets, above).
 - **Two routes on the broker's socket.** `POST /v1/github/credential {run_token, host,
   container_id, repo}` gives a container a `read` token (delivery `credential_helper`); it takes no
   other profile, so a write token never reaches a container. `POST /v1/github/proxy
