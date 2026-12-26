@@ -52,6 +52,9 @@ test:
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
 # Start long packages first, as in the image build. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/web/browsertest ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
+# CI runs the race suite in shards, TEST_SHARD=2/4 the second of four (internal/testshard). Anywhere
+# else the suite is whole.
+TEST_SHARD_CMD = $(if $(TEST_SHARD),$(if $(CI),go run ./cmd/testshard $(TEST_SHARD),$(error TEST_SHARD runs part of the suite: it is for CI)))
 # The pinned Bun (.bun-version), fetched when the machine's own is another version or missing.
 BUN := scripts/bun
 # Share one frozen, script-free install prerequisite across test-race and test-checks so neither job
@@ -68,9 +71,9 @@ test-checks: typecheck-if-available
 
 test-race: $(WEB_DEPS)
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
-		$(GO_TEST_ENV) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
+		$(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	else \
-		scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
+		scripts/with-test-postgres env $(GO_TEST_ENV) $(TEST_SHARD_CMD) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	fi
 
 # gofmt and go vet over every package. make test skips them when no Go file, go.mod, go.sum or this

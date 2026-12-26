@@ -8,6 +8,14 @@ permissions:
   contents: read
 jobs:
   test:
+    # The race suite's tests, each in one shard (internal/testshard). A free account runs 20 jobs at
+    # once: two pushes' 10 jobs each fit (README, CI).
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      TEST_SHARD: ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
     # The lint job runs these steps too, and the last one tells the two apart. The race suite has the
     # formal state-machine models in it (internal/workflow, TestFormalModel...).

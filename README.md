@@ -8959,6 +8959,15 @@ leaves out type-checking and the browser script tests on a machine that cannot h
 image build require them.
 The race suite starts long packages first and includes every package matched by `./...`.
 
+CI runs the race suite in 4 jobs, each with its own shard: `cmd/testshard 2/4 go test ... ./...` runs
+the second of four (`make test-race` with `TEST_SHARD=2/4`, which fails outside CI, so `make test` on a
+host is always the whole suite). A package goes to one shard, but for the two slowest, `internal/web`
+and `internal/bot`, whose tests are dealt out to all of them from the list the test binary itself
+gives. So a new test or package needs no change to run, once; with `-list .` a shard lists its tests
+instead. `TestCIRunsEveryShard` checks that CI runs them all. GitHub runs 20 jobs at once for a free
+account, over all its repositories, so a push stays at 10 jobs: two close pushes do not wait for each
+other. To add shards, change `shard` and `TEST_SHARD` in `ci.yml`.
+
 The tests that drive pages in headless Chromium through uv and Playwright and live in a
 `*_browser_test.go` file are a package of their own, `internal/web/browsertest`, with their drivers in
 its `testdata`: after a change to one, `make test` runs that package again and takes `internal/web`'s
