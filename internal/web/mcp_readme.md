@@ -54,6 +54,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |
 | Released features (What's New) and which this account has not seen | `whats_new`, `whats_new_unseen` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
+| Weekly cards closed without owner action, by Monday UTC week of closure | `needs_you_weekly` (zero if absent), `needs_you_history` for individual outcomes |
 | What waits on the owner now, in one list: asks, proposals, permissions, runs, unanswered messages | `needs_you` (`NOT older` for the last 7 days) |
 | Bots: identity, models, runtime, policy, counts and active turn | `bot_status` (`deleted_at IS NULL` for live bots), `bots` |
 | A bot's own files and their history (siloed per bot) | `bot_files` (filter `bot_id`; full-text: `to_tsvector('english', path \|\| ' ' \|\| content) @@ websearch_to_tsquery('english', ...)`), `bot_file_revisions` |

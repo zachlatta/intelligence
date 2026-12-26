@@ -200,6 +200,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/bots/{id}/turns/{tid}/dismiss":                {ExemptReason: "ephemeral UI dismissal of a failed turn notice"},
 	"POST /api/bots/{id}/routines/{rid}/test-gate":           {ExemptReason: "stateless dry-run gate command test; mutates no persisted state"},
 	"POST /api/bots/{id}/test-gate":                          {ExemptReason: "stateless dry-run gate command test; mutates no persisted state"},
+	"POST /api/bots/needs-shown":                             {ExemptReason: "presentation recorded directly in needs_you_history"},
 	"POST /api/bots/{id}/read":                               {ExemptReason: "high-frequency UI unread cursor update (~1000/day)"},
 	"POST /api/bots/{id}/posts/{post}/dismiss":               {ExemptReason: "ephemeral UI dismissal of a bot post"},
 	"POST /api/bots/mcp/tools/call":                          {ExemptReason: "MCP App tool invocation recorded in bot_mcp_app_invocations"},

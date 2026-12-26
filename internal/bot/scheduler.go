@@ -13,6 +13,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/needshistory"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -153,7 +154,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 	}
 	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.tellSilentEnds(ctx), e.tellTurnsOut(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
 		e.tendPosts(ctx), e.alertDelayed(ctx), e.alertAway(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx),
-		webpush.CloseCards(ctx, e.Store.DB, e.Store.Push))
+		webpush.CloseCards(ctx, e.Store.DB, e.Store.Push), needshistory.Reconcile(ctx, e.Store.DB))
 	return errors.Join(errs...)
 }
 

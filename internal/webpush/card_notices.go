@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/needshistory"
 )
 
 // LinkCard binds an event to the exact question that produced it in the sender's
@@ -20,14 +21,14 @@ func LinkCard(ctx context.Context, tx pgx.Tx, account, event int64, kind, id, po
 	_, err := tx.Exec(ctx, `UPDATE notification_events SET card_kind=$3, card_id=$4,
    card_post_id=nullif($5,'')::uuid, card_revision=CASE $3
     WHEN 'proposal' THEN (SELECT revision FROM workflow_proposals WHERE id=$4 AND account_id=$1)
-    WHEN 'run' THEN coalesce((SELECT max(id) FROM workflow_run_events WHERE run_id=$4 AND account_id=$1),0)
+    WHEN 'run' THEN coalesce((SELECT max(id) FROM workflow_run_events WHERE run_id=$4 AND account_id=$1 AND kind='ask'),0)
     WHEN 'goal' THEN coalesce((SELECT max(id) FROM bot_goal_events WHERE goal_id=$4 AND kind='needs_input' AND account_id=$1),0)
     ELSE 0 END
    WHERE account_id=$1 AND id=$2`, account, event, kind, id, post)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("event:%d", event), nil
+	return fmt.Sprintf("event:%d", event), needshistory.Phone(ctx, tx, account, event)
 }
 
 // A post can follow a still-pending member when its group changes lead. In

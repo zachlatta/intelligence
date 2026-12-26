@@ -31,6 +31,7 @@ const maxBotRequest = 2 << 20
 
 func (a *app) botRoutes(mux *http.ServeMux) {
 	a.ownerProfileRoutes(mux)
+	mux.HandleFunc("POST /api/bots/needs-shown", a.write(a.botOwner(a.needsShown)))
 	mux.HandleFunc("POST /api/bots", a.botCaller(bot.ActionBotCreate, a.createBot))
 	mux.HandleFunc("PUT /api/bots/{id}", a.botCaller(bot.ActionBotUpdate, a.updateBot))
 	mux.HandleFunc("DELETE /api/bots/{id}", a.botCaller(bot.ActionBotDelete, a.deleteBot))

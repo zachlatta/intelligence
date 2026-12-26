@@ -147,6 +147,63 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     });
   };
 
+  test("only intersecting current cards are reported once", async () => {
+    const saved = globalThis.fetch;
+    const observer = globalThis.IntersectionObserver;
+    const calls: string[] = [];
+    const visible = new Set<Element>();
+    let report = (): void => {};
+    globalThis.IntersectionObserver = class {
+      constructor(cb: IntersectionObserverCallback) {
+        report = () => cb([...visible].map((target) => ({ target, isIntersecting: true, intersectionRatio: 1 }) as IntersectionObserverEntry), this as unknown as IntersectionObserver);
+      }
+      observe(el: Element): void { visible.add(el); }
+      disconnect(): void { visible.clear(); }
+    } as unknown as typeof IntersectionObserver;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (url === "/api/bots/needs-shown") calls.push(String(init?.body));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      container.setAttribute("data-roster", "");
+      container.hidden = true;
+      renderNeeds([need("a"), need("b"), need("c"), need("folded"), need("old", { older: true })]);
+      report();
+      expect(calls.length).toBe(0);
+      container.hidden = false;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(calls.length).toBe(1);
+      report();
+      await Promise.resolve();
+      expect(calls.length).toBe(1);
+      expect(JSON.parse(calls[0]!).cards.map((c: { id: string }) => c.id)).toEqual(["a", "b", "c"]);
+      renderNeeds([need("a", { revision: 2 }), need("b")]);
+      report();
+      expect(JSON.parse(calls[1]!).cards).toEqual([{ kind: "proposal", id: "a", revision: 2 }]);
+    } finally {
+      globalThis.fetch = saved;
+      globalThis.IntersectionObserver = observer;
+    }
+  });
+
+  test("the standalone empty view reads the weekly result through SQL", async () => {
+    const saved = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      calls.push(String(init?.body));
+      return Response.json({ rows: [[1, "Already planted"]] });
+    }) as typeof fetch;
+    try {
+      engine.store.set({ route: { ...engine.store.get().route, needs: true } });
+      renderNeeds([]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(calls.some((s) => s.includes("needs_you_weekly"))).toBe(true);
+      expect(container.textContent).toContain("Closed without your action this week");
+      expect(container.textContent).toContain("Already planted");
+      expect(container.textContent).toContain("Target 0");
+    } finally { globalThis.fetch = saved; }
+  });
+
   test("clipped row stays on Read after <a> -> <button> swap, ResizeObserver delivery, and list updates", () => {
     const longText = "Run the full release checklist across every repository and verify all deployment gates pass before tagging.";
     const shortText = "Restart staging worker";

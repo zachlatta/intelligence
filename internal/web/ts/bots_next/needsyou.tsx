@@ -7,6 +7,7 @@ import { querySQLRows } from "../api/client";
 import { botSummaries, botWords, longChange, NO_REASON, type LongChange } from "../lib/botchange";
 import type { BotRosterRow, NeedsYouBotChange, NeedsYouBotMember, NeedsYouBotUpdate } from "../api/types.gen";
 import { Engine } from "./engine";
+import { useShownCards, WeeklyClosures } from "./history";
 import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, Time, useApp, useEngine } from "./ui";
@@ -81,6 +82,11 @@ export function NeedsYou(): ReactNode {
   }, [lists, runAnswerDrafts]);
   const fold = foldNeeds(lists, { all, olderOpen, touched, active });
   const order = [...fold.shown, ...(fold.showOlder && olderOpen ? fold.older : [])].map((n) => n.key).join(" ");
+  const section = useRef<HTMLElement>(null);
+  const shown = [...fold.shown, ...(olderOpen ? fold.older : [])]
+    .map((n) => [n.kind, n.id, n.exposureRevision ?? n.revision].join(":")).join(" ");
+  useShownCards(section, !offlineSnapshot, shown);
+  const weekly = alone && !offlineSnapshot ? <WeeklyClosures rows={shown} /> : null;
   const moved = useRef(0);
   const first = useRef(true);
   useLayoutEffect(() => {
@@ -127,10 +133,11 @@ export function NeedsYou(): ReactNode {
   const olderCount = lists.olderCount - (lists.older.length - fold.older.length);
   if (!count && !lists.olderCount && outcomes.length === 0) {
     if (offlineSnapshot) return null;
-    return <p data-needs data-needs-none role="status" className="px-2.5 pb-2 text-[13px] text-muted">Nothing needs you</p>;
+    return <>{weekly}<p data-needs data-needs-none role="status" className="px-2.5 pb-2 text-[13px] text-muted">Nothing needs you</p></>;
   }
   return (
-    <section data-needs aria-label="Needs you" className="pb-1">
+    <section ref={section} data-needs aria-label="Needs you" className="pb-1">
+      {weekly}
       <h2 className={cx("flex items-center gap-2 px-2.5 pb-1 text-[13px] font-semibold text-muted", count > 0 && "max-md:sr-only")}>{/* on a phone the switch above says it */}
         {count ? <>Needs you <span data-needs-count className="tabular-nums text-orange">{count}</span></> : "Nothing new needs you"}
       </h2>
@@ -568,7 +575,7 @@ function BotUpdateNeedRow({ need: n, update, now, steady, use, onOutcome }: {
   const summaries = botSummaries(activeMembers);
 
   return (
-    <li data-need="proposal" data-need-op="bot_update" data-need-id={n.id} data-group-count={activeMembers.length}
+    <li data-need="proposal" data-need-op="bot_update" data-need-id={n.id} data-revision={n.exposureRevision ?? n.revision} data-group-count={activeMembers.length}
       className="flex flex-col gap-2 rounded-[14px] border border-solid border-line bg-raised px-3 py-2.5">
       <div className="flex flex-col gap-1.5">
         <AskerHeader need={n} wait={wait} />
@@ -780,7 +787,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const main = expandable ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
     : card ? <a href={card} onClick={open} className={body}>{what}</a> : chat ? <Link to={chat} className={body}>{what}</Link> : <div className={body}>{what}</div>;
   return (
-    <li data-need={n.kind} data-need-id={n.id} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
+    <li data-need={n.kind} data-need-id={n.id} data-revision={n.exposureRevision ?? n.revision} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
       {n.postText ? <div className="flex min-w-0 flex-col gap-1">{main}<PostWords need={n} />{more}</div> : main}
       {topic && (cut || opened) && (
         <button type="button" data-more-words aria-expanded={opened} onClick={toggle}

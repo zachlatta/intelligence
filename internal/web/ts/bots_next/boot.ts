@@ -8,7 +8,8 @@ const BOOT: Required<Omit<BotsNextBoot, "outliner">> = {
   version: "", account: "", roster: { bots: [] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 30_000,
 };
 const NEEDS: Required<NeedsYou> = BOOT.needs;
-const NEED: Required<NeedsYouRow> = {
+// A zero exposure revision is omitted, as on older pages.
+const NEED: Required<Omit<NeedsYouRow, "exposureRevision">> = {
   kind: "", id: "", botId: "", threadId: "", asker: "", askerKind: "", askerVerified: false, askerRunId: "", askerHost: "", askerClaimed: "",
   reason: "", operation: "", groupKey: "", groupCount: 0, botUpdate: null, text: "", action: "", revision: 0, askedAt: "", older: false,
   adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "",

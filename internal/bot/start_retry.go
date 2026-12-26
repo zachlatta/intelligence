@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/needshistory"
 )
 
 // A turn that cannot start (README, Bots: a turn that cannot start). While it is certain that no
@@ -752,6 +753,11 @@ func (s *Store) changeBotTurn(ctx context.Context, account int64, actor Actor, a
 		}
 		if err := fn(tx, b, t, s.now()); err != nil {
 			return err
+		}
+		if action == ActionBotTurnRetry && t.Kind == "message" {
+			if err := needshistory.Retried(ctx, tx, account, t.ID, actor.TokenID != "", s.now()); err != nil {
+				return err
+			}
 		}
 		if err := s.useToken(ctx, tx, account, actor, action, b.ID); err != nil {
 			return err

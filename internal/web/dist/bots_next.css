@@ -1811,6 +1811,10 @@ body.bots-next-body {
 #bots-next .font-sans {
   font-family: var(--font);
 }
+#bots-next .text-3xl {
+  font-size: var(--text-3xl, 1.875rem);
+  line-height: var(--tw-leading, var(--text-3xl--line-height, calc(2.25 / 1.875)));
+}
 #bots-next .text-base {
   font-size: var(--text-base, 1rem);
   line-height: var(--tw-leading, var(--text-base--line-height, calc(1.5 / 1)));

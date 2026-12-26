@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/needshistory"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -134,33 +135,34 @@ func groupReasons(members []needsYouBotMember) []botReason {
 
 // needsYouRow is one thing that waits on the owner.
 type needsYouRow struct {
-	Kind            string             `json:"kind"` // goal, decision, proposal, permission, run, failed or topic
-	ID              string             `json:"id"`   // the goal, post, proposal, token, run, turn or topic
-	BotID           string             `json:"botId"`
-	ThreadID        string             `json:"threadId"`
-	Asker           string             `json:"asker"`
-	AskerKind       string             `json:"askerKind"`     // bot, run, agent, claimed, or unknown
-	AskerVerified   bool               `json:"askerVerified"` // false for claimed or unknown
-	AskerRunID      string             `json:"askerRunId"`    // the run that asks, or that a claimed asker names
-	AskerHost       string             `json:"askerHost"`
-	AskerClaimed    string             `json:"askerClaimed"`
-	Reason          string             `json:"reason"` // "" too when a group's differ: each member has its own
-	Operation       string             `json:"operation"`
-	GroupKey        string             `json:"groupKey"`
-	GroupCount      int                `json:"groupCount"`
-	BotUpdate       *needsYouBotUpdate `json:"botUpdate"`
-	Text            string             `json:"text"`   // what is asked, as plain text on one line
-	Action          string             `json:"action"` // answer, answer_post, decide, preview, review or retry (needs_you.action)
-	Revision        int                `json:"revision"`
-	AskedAt         time.Time          `json:"askedAt" tstype:"string"`
-	Older           bool               `json:"older"` // for over 7 days: folded
-	AdviceBotName   string             `json:"adviceBotName"`
-	AdviceVerdict   string             `json:"adviceVerdict"` // approve, not_now, look_first
-	AdviceReason    string             `json:"adviceReason"`
-	AdviceAboutSelf bool               `json:"adviceAboutSelf"`
-	FromPrimaryBot  bool               `json:"fromPrimaryBot"`
-	Waiting         int                `json:"waiting"` // more decisions of the bot that wait for this one
-	Link            string             `json:"link"`    // where a topic is read; "" for the rest
+	ExposureRevision int64              `json:"exposureRevision,omitempty"`
+	Kind             string             `json:"kind"` // goal, decision, proposal, permission, run, failed or topic
+	ID               string             `json:"id"`   // the goal, post, proposal, token, run, turn or topic
+	BotID            string             `json:"botId"`
+	ThreadID         string             `json:"threadId"`
+	Asker            string             `json:"asker"`
+	AskerKind        string             `json:"askerKind"`     // bot, run, agent, claimed, or unknown
+	AskerVerified    bool               `json:"askerVerified"` // false for claimed or unknown
+	AskerRunID       string             `json:"askerRunId"`    // the run that asks, or that a claimed asker names
+	AskerHost        string             `json:"askerHost"`
+	AskerClaimed     string             `json:"askerClaimed"`
+	Reason           string             `json:"reason"` // "" too when a group's differ: each member has its own
+	Operation        string             `json:"operation"`
+	GroupKey         string             `json:"groupKey"`
+	GroupCount       int                `json:"groupCount"`
+	BotUpdate        *needsYouBotUpdate `json:"botUpdate"`
+	Text             string             `json:"text"`   // what is asked, as plain text on one line
+	Action           string             `json:"action"` // answer, answer_post, decide, preview, review or retry (needs_you.action)
+	Revision         int                `json:"revision"`
+	AskedAt          time.Time          `json:"askedAt" tstype:"string"`
+	Older            bool               `json:"older"` // for over 7 days: folded
+	AdviceBotName    string             `json:"adviceBotName"`
+	AdviceVerdict    string             `json:"adviceVerdict"` // approve, not_now, look_first
+	AdviceReason     string             `json:"adviceReason"`
+	AdviceAboutSelf  bool               `json:"adviceAboutSelf"`
+	FromPrimaryBot   bool               `json:"fromPrimaryBot"`
+	Waiting          int                `json:"waiting"` // more decisions of the bot that wait for this one
+	Link             string             `json:"link"`    // where a topic is read; "" for the rest
 	// The newest decision a bot posted about this request, or one of its group: why it asks, in its words. Empty when none.
 	PostID      string `json:"postId"`
 	PostBotName string `json:"postBotName"`
@@ -187,9 +189,9 @@ var needsYouQuery = `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce
 		CASE WHEN (SELECT count(*) FROM unnest(group_ids) g WHERE position('/workflow-proposals/' || g IN lower(post_title || ' ' || post_body)) > 0) > 1 THEN ''
 			ELSE coalesce(post_request_id::text, '') END,
 		asker_kind, asker_verified, coalesce(asker_run_id::text, ''), asker_host, asker_claimed, reason, operation, group_key, group_count,
-		coalesce((SELECT d.pass_reason FROM workflow_proposal_routes d WHERE needs_you.kind='proposal'
-          AND d.proposal_id=needs_you.id AND d.revision=needs_you.revision),''),
-		count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT ` + strconv.Itoa(needsYouMost)
+		coalesce((SELECT d.pass_reason FROM workflow_proposal_routes d WHERE n.kind='proposal'
+          AND d.proposal_id=n.id AND d.revision=n.revision),''),
+		` + needshistory.RevisionSQL + `, count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you n ORDER BY older, asked_at DESC, id LIMIT ` + strconv.Itoa(needsYouMost)
 
 func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	rows, err := p.Query(ctx, needsYouQuery)
@@ -205,7 +207,7 @@ func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 		&r.AdviceBotName, &r.AdviceVerdict, &r.AdviceReason, &r.AdviceAboutSelf, &r.FromPrimaryBot, &r.Waiting, &r.Link,
 		&r.PostID, &r.PostBotName, &postTitle, &postBody, &r.PostRequestID,
 		&r.AskerKind, &r.AskerVerified, &r.AskerRunID, &r.AskerHost, &r.AskerClaimed, &r.Reason, &r.Operation, &r.GroupKey, &r.GroupCount,
-		&passReason, &out.Total, &out.Recent}, func() error {
+		&passReason, &r.ExposureRevision, &out.Total, &out.Recent}, func() error {
 		r.AskedAt = r.AskedAt.UTC()
 		r.Text = needsYouText(r.Kind, title, detail)
 		if passReason != "" {

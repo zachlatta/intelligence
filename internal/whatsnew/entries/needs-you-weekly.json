@@ -1,0 +1,8 @@
+{
+  "id": "needs-you-weekly",
+  "released": "2026-12-26",
+  "title": "See how many questions closed on their own",
+  "summary": "In Bots, open Needs you to see how many cards you were shown that closed without your action this week. Withdrawn questions still count, and you can see why they were withdrawn.",
+  "media": "needs-you-weekly.png",
+  "mediaAlt": "Needs you shows one question closed without your action this week and explains why a garden plan was withdrawn."
+}

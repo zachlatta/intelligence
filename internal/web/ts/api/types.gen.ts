@@ -696,7 +696,18 @@ export interface NeedsYouBotUpdate {
   members: NeedsYouBotMember[];
 }
 
+export interface ShownCard {
+  kind: string;
+  id: string;
+  revision: number;
+}
+
+export interface NeedsShownRequest {
+  cards: ShownCard[];
+}
+
 export interface NeedsYouRow {
+  exposureRevision?: number;
   kind: string;
   id: string;
   botId: string;

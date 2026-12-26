@@ -7650,6 +7650,16 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   (`POST /api/bot-turns/{id}/proposals/{proposal}/pass` with `revision` and `reason`).
   Use `--revision` on approve and reject to decide only the revision reviewed.
 
+  **Closed without your action this week** on `/bots?needs=1` counts cards a bot or a state
+  change settled since Monday at 00:00 UTC. The target is zero. A withdrawal counts even
+  when the request originally needed you. Its explanation comes from the source.
+  The browser posts visible card identities to `POST /api/bots/needs-shown`.
+  The server checks them against `needs_you` and records the earliest display or issued
+  phone notice in `needs_you_history`. A phone notice does not imply delivery. A grouped
+  change counts once. Each new proposal revision, run ask or goal question counts separately.
+  For previous weeks use `SELECT week_start, closed_without_owner FROM needs_you_weekly ORDER BY week_start DESC`.
+  Weeks with no closures have no row. Topic history is excluded.
+
   | `kind` | what waits | settled by |
   | --- | --- | --- |
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |

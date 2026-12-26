@@ -10,6 +10,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/needshistory"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -118,6 +119,8 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "NeedsYouBotChange", goType: reflect.TypeFor[needsYouBotChange]()},
 	{tsName: "NeedsYouBotMember", goType: reflect.TypeFor[needsYouBotMember]()},
 	{tsName: "NeedsYouBotUpdate", goType: reflect.TypeFor[needsYouBotUpdate]()},
+	{tsName: "ShownCard", goType: reflect.TypeFor[needshistory.Card]()},
+	{tsName: "NeedsShownRequest", goType: reflect.TypeFor[needsShownRequest]()},
 	{tsName: "NeedsYouRow", goType: reflect.TypeFor[needsYouRow]()},
 	{tsName: "NeedsYou", goType: reflect.TypeFor[needsYou]()},
 	{tsName: "BotsNextPreset", goType: reflect.TypeFor[botsNextPreset]()},
