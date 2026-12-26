@@ -58,7 +58,7 @@ func askInTopicTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, 
 	if t.TopicID == nil {
 		return ownerPost{}, conflict("the topic of this turn is gone")
 	}
-	from := commsSender{actor: turnActor(t), bot: b, turn: &t, asks: &ownerPost{Title: n.Title, Body: n.Body, Urgency: n.Urgency, Named: n.Request}}
+	from := commsSender{actor: turnActor(t), bot: b, turn: &t, asks: &ownerPost{Title: n.Title, Body: n.Body, Urgency: n.Urgency, Kind: namedKind(n.Kind), Named: n.Request}}
 	out, err := postTopicTx(ctx, tx, account, from, CommsPost{Topic: *t.TopicID, Text: postText(n.Title, n.Body), Escalate: true, New: n.New}, now)
 	return out.record, err
 }
@@ -114,8 +114,8 @@ func topicAskedTx(ctx context.Context, tx pgx.Tx, topic string) (int64, error) {
 func (in PromptInput) topicRules() string {
 	var b strings.Builder
 	b.WriteString("\nThe owner can read this topic, and is told of nothing in it unless it waits on them. ")
-	fmt.Fprintf(&b, "What only they can decide, ask here: write @owner, or run `intelligence bot notify --reason decision --title <t> --body <b>`, "+
-		"which tells their phone too. Either asks it once, in this topic and in your main chat; their answer in either place comes here. "+
+	b.WriteString("What only they can decide, ask here: write @owner, or run `intelligence bot notify --reason decision --title <t> --body <b>`, " +
+		"which tells their phone too" + in.Bot.told(", either with its `--kind`") + ". Either asks it once, in this topic and in your main chat; their answer in either place comes here. " +
 		"Once your question needs them no more, `intelligence bot comms withdraw` it, or `settle` it with their message that answers it. ")
 	if in.Turn.AskedMessageID != 0 && in.Other.Asked != nil {
 		switch {

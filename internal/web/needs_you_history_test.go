@@ -55,7 +55,7 @@ func TestNeedsHistoryPhoneAndClamp(t *testing.T) {
 	t.Parallel()
 	r := newPostRig(t)
 	turn := r.turn(r.bot)
-	p := r.notify(turn, map[string]any{"reason": "decision", "title": "Which bed?", "body": "Choose a bed"}, 200)
+	p := r.notify(turn, map[string]any{"reason": "decision", "new": true, "kind": "money", "title": "Which bed?", "body": "Choose a bed"}, 200)
 	r.notify(turn, map[string]any{"withdraw": p.PostID, "withdrawReason": "Already planted"}, 200)
 	needsExec(t, r.d, "UPDATE bot_owner_posts SET closed_at=posted_at-interval '1 second' WHERE id=$1", p.PostID)
 	r.pass()

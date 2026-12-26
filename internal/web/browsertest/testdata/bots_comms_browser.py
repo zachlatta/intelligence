@@ -359,7 +359,7 @@ def posts(browser):
     expect(thread.locator("[data-sender=owner]").last).to_contain_text("Move it now, please")
     expect(thread.locator("[data-at-work]")).to_contain_text("Chief, Scout will answer once free")
     turn = control("start", thread=hidden[0][0])
-    notify(turn, title="Keep the old copy?", body="It costs $2 a month. I would not.", reason="decision")
+    notify(turn, title="Keep the old copy?", body="It costs $2 a month. I would not.", reason="decision", new=True, kind="money")
     control("finish", turn=turn, status="succeeded")
     expect(thread.locator("[data-status=waiting_owner]")).to_be_visible()
     expect(thread.locator("[data-sender=scout]").last).to_contain_text("Keep the old copy?")

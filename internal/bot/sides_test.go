@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"encoding/json"
 	"regexp"
 	"slices"
@@ -129,7 +130,9 @@ func hasNot(t *testing.T, what, text string, not ...string) {
 // notify says of a decision that it is new, which is not what most tests are about (question_joins_test.go).
 func (f *engineFixture) notify(turn string, n Notice) Notified {
 	f.t.Helper()
-	n.New = n.Reason == ReasonDecision
+	if n.Reason == ReasonDecision {
+		n.New, n.Kind = true, cmp.Or(n.Kind, "cannot_be_undone")
+	}
 	out, err := f.s.Notify(f.ctx, f.ann, "host-1", turn, n)
 	if err != nil {
 		f.t.Fatal(err)
@@ -398,8 +401,8 @@ func TestBackgroundWorkReachesTheOwnerAsAPostWithAReason(t *testing.T) {
 	work := f.post1("helper", agent, NewMessage{Text: "The tap drips"})
 	f.pass()
 	f.run(work.TurnID, "agent-bg")
-	for _, n := range []Notice{{Title: "Hm"}, {Title: "Hm", Reason: "because"}, {Title: "Hm", Reason: "decision"}, {Title: "Hm", Reason: "asked"},
-		{Title: "Hm", Reason: "asked", Asked: work.ID}, {Title: "Hm", Body: "x", Reason: "decision", About: []int64{999999}}} {
+	for _, n := range []Notice{{Title: "Hm"}, {Title: "Hm", Reason: "because"}, {Title: "Hm", Reason: "decision", Kind: "money"}, {Title: "Hm", Reason: "asked"},
+		{Title: "Hm", Reason: "asked", Asked: work.ID}, {Title: "Hm", Body: "x", Reason: "decision", Kind: "money", About: []int64{999999}}} {
 		_, err := f.s.Notify(f.ctx, f.ann, "host-1", work.TurnID, n)
 		wantStatus(t, err, 400)
 		if n.Reason == "" {

@@ -67,7 +67,7 @@ func (f *engineFixture) working(slug string) string {
 
 func (f *engineFixture) tells(turn, topic, text string) CommsPosted {
 	f.t.Helper()
-	p, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: topic, Text: text, New: true})
+	p, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: topic, Text: text, New: true, Kind: "cannot_be_undone"})
 	if err != nil {
 		f.t.Fatal(err)
 	}

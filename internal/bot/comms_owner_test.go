@@ -107,7 +107,7 @@ func TestOneQuestionIsAskedInOnePlace(t *testing.T) {
 	f.atWork(first, "agent-1")
 	n := f.notify(first, Notice{Title: "Spend 20?", Body: "I would.", Reason: ReasonDecision})
 	post := func(turn, text string, escalate bool) error {
-		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: "Budget", Text: text, Escalate: escalate, New: true})
+		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: "Budget", Text: text, Escalate: escalate, New: true, Kind: "money"})
 		return err
 	}
 	for _, err := range []error{post(first, "@owner may I spend 20?", false), post(first, "May I spend 20?", true)} {
@@ -127,7 +127,7 @@ func TestOneQuestionIsAskedInOnePlace(t *testing.T) {
 	if err := post(second, "@owner may I spend 30?", false); err != nil {
 		t.Fatal(err)
 	}
-	_, err := f.s.Notify(f.ctx, f.ann, "host-1", second, Notice{Title: "Spend 30?", Body: "I would.", Reason: ReasonDecision, New: true})
+	_, err := f.s.Notify(f.ctx, f.ann, "host-1", second, Notice{Title: "Spend 30?", Body: "I would.", Reason: ReasonDecision, New: true, Kind: "money"})
 	wantStatus(t, err, 409)
 	if err != nil && !strings.Contains(err.Error(), `"Budget"`) {
 		t.Errorf("%v does not name the topic", err)

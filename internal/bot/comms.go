@@ -166,6 +166,7 @@ type CommsPost struct {
 	Refs     []Ref  `json:"refs,omitempty"`
 	Escalate bool   `json:"escalate,omitempty"` // the topic waits on the owner
 	Owner    string `json:"owner,omitempty"`    // the slug of the bot that carries the topic; else the first a post there wakes
+	Kind     string `json:"kind,omitempty"`     // why only the owner can decide what it asks them (question_kinds.go)
 	New      bool   `json:"new,omitempty"`      // what it asks the owner is none of what they are asked already (question_joins.go)
 }
 
@@ -789,7 +790,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		}
 	}
 	if out.Escalated && !from.final && from.asks == nil { // a decision with a notice was looked at there (Notify)
-		if out.refusal, err = sentBackTx(ctx, tx, from.bot, *from.turn, asking{body: text, isNew: p.New}, now); err != nil || out.refusal != nil {
+		if out.refusal, err = sentBackTx(ctx, tx, from.bot, *from.turn, asking{body: text, kind: p.Kind, isNew: p.New}, now); err != nil || out.refusal != nil {
 			return out, err
 		}
 	}
@@ -849,7 +850,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		if err := lockAskersTx(ctx, tx, nil, append(targetIDs(wake), from.bot.ID)...); err != nil {
 			return out, err
 		}
-		if out.record, err = askTx(ctx, tx, from, &t, id, text, p.New, now); err != nil {
+		if out.record, err = askTx(ctx, tx, from, &t, id, p, text, now); err != nil {
 			return out, err
 		}
 	}

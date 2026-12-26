@@ -455,7 +455,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/"+v("path"), json.RawMessage(v("body")))
 	case "comms": // the turn posts in a topic of Channels
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/comms/post", map[string]any{"channel": v("channel"), "topic": v("topic"), "text": v("text"),
-			"refs": json.RawMessage(cmp.Or(v("refs"), "[]"))})
+			"refs": json.RawMessage(cmp.Or(v("refs"), "[]")), "new": true, "kind": "cannot_be_undone"}) // what it asks the owner, if it does
 	case "propose_bot": // an agent proposes a change to a bot
 		return "", demo.asHost(ctx, "/api/workflow-proposals", json.RawMessage(v("body")))
 	case "propose": // a bot proposes a run

@@ -28,7 +28,7 @@ func TestCardNoticeDecision(t *testing.T) {
 			t.Parallel()
 			r := newPostRig(t)
 			turn := r.turn(r.bot)
-			p := r.notify(turn, map[string]any{"reason": "decision", "title": "Which bed?", "body": "North or south?"}, 200)
+			p := r.notify(turn, map[string]any{"reason": "decision", "new": true, "kind": "money", "title": "Which bed?", "body": "North or south?"}, 200)
 			r.wantNotice(p.EventID, false)
 			other := needsValue[int64](t, r.d, `INSERT INTO notification_events(account_id,kind,conversation_id,conversation_title,title,body,url,created_at)
    SELECT account_id,kind,conversation_id,conversation_title,title,body,url,created_at FROM notification_events WHERE id=$1 RETURNING id`, p.EventID)

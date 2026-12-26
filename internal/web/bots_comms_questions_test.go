@@ -29,7 +29,7 @@ func TestATopicsQuestionIsWholeAndEnds(t *testing.T) {
 	}
 	post := func(text string) bot.CommsPosted {
 		t.Helper()
-		code, body := do("post", map[string]any{"channel": "general", "topic": "Fence", "text": text})
+		code, body := do("post", map[string]any{"channel": "general", "topic": "Fence", "text": text, "new": true, "kind": "money"})
 		var p bot.CommsPosted
 		if err := json.Unmarshal([]byte(body), &p); code != http.StatusCreated || err != nil {
 			t.Fatalf("post = %d %s", code, body)

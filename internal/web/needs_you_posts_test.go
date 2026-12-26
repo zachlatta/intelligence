@@ -85,7 +85,7 @@ func (r *postRig) notify(turn string, body map[string]any, want int) bot.Notifie
 // asks posts a decision of b's and returns the post.
 func (r *postRig) asks(b bot.Bot, title, body, request string) bot.Notified {
 	r.t.Helper()
-	req := map[string]any{"title": title, "body": body, "reason": "decision", "new": true}
+	req := map[string]any{"title": title, "body": body, "reason": "decision", "new": true, "kind": "cannot_be_undone"}
 	if request != "" {
 		req["request"] = request
 	}

@@ -75,11 +75,11 @@ func askedQuestionsTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) ([]a
 
 // asking is a decision that a bot is about to put to the owner.
 type asking struct {
-	title, body, urgency, request string
-	isNew                         bool
+	title, body, urgency, kind, request string
+	isNew                               bool
 }
 
-// sentBackTx sends a decision of b's turn t back, once a turn, when there is something to join or to say first. The
+// sentBackTx sends a decision of b's turn t back, once a turn, when there is something to join, or it names none of the four kinds. The
 // caller writes nothing of the decision and commits before it answers with the refusal. What cannot wait is never
 // sent back, nor what is about a request, which is one question by itself, nor anything of a bot with its legacy
 // prompt, which was told of none of this.
@@ -103,6 +103,9 @@ func sentBackTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, a asking, now tim
 		if len(list) > 0 {
 			why = append(why, questionsNote(list, more))
 		}
+	}
+	if namedKind(a.kind) == kindNone {
+		why = append(why, kindNote)
 	}
 	if len(why) == 0 {
 		return nil, nil

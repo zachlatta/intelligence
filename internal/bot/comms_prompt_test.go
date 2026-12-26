@@ -60,23 +60,24 @@ func promptCases() map[string]PromptInput {
 // they wake it (run_wakes.go).
 // All but legacy_prompt were recorded again for the routine command (routineLine), which got --too-late-after, and for the answers an
 // owner can tap (ownerReplyRules), with the words cut to make room for them: with main's lines they are as they were.
+// And once more for the kind of a decision (kindRule, and told in the turn's rules), with the words cut to make room for it.
 var promptsBeforeChannels = map[string]string{
-	"chat":                        "09357b6e108bf6bfff640ab53245280993a08178644d3c3dd631b4c3e2a7749e",
-	"container":                   "23c9c6fa59415bbc8f03c776852c6642fe107679577139148a1ae93dfdbc0df8",
-	"heartbeat":                   "8a35670dddc59a90e979e678256c4a314dd4c4c95b59fa52a89370876f3275a7",
-	"lanes":                       "94a611e97b2c251052aed744050cebd678b703baba2ec13d87ec2283e8a9c98d",
-	"primary":                     "712d5e2d4bc1d280eb84cfdf3dd4991c292f26f6723d414036a84a8199450f3b",
-	"routine":                     "e1d92f74b011a8c95e6c8c4d02296620da24c44b35e167ae2384b463e95c27bb",
+	"chat":                        "e850cd4ea0e01d70ffa456b30e6f5286c921fb3fca68ded399ca47e7bc468d48",
+	"container":                   "e73327c9b3a1e13ce820155a165fbebb7601d79b34f7caeb450bc0295c1cf602",
+	"heartbeat":                   "0e0255a52b0e076cccdecc74d589ff4badafa1d0347cfd52bd457f614b6b8dc9",
+	"lanes":                       "28ccf6e5d420fd4ae1476782b837765a859604c0a8b91f7c65673d530019f7a6",
+	"primary":                     "c7ffda76ef63d8d85df6060b8626d2764a4b8afaf59adda0a657ea9a409060b0",
+	"routine":                     "6a4cbab6b7776be5617cc4fcbd7529376a5ffd06f72358002b81c62c3f13f3eb",
 	"legacy_prompt":               "259db43243171a9a8aa79ad9dda2bc80d0481b3e84f007403994bb26118c797c",
-	"owner_rules":                 "67311e5c6f3ca7e976ee888fc2777ce547dcff09348df01eb8c8a16b21e6bc04",
-	"owner_main, container":       "213026f5cff758e637e6f56aacc855aca7019536ecebeefbd137c84478729842",
-	"owner_main, just turned off": "190c0bf72942391ca2162356f824618a3e19023eef179b6f82c66fcc63b75a86",
-	"broken lines":                "ef5f6daf002faf5e581e0db58b354d3d8038c696438f2ea43f527e04e68aa822",
-	"owner_main, background":      "6e08677b54217789ab9ba91e2cd8669b075b4fe8b2fc9d514a3394c4b7b532c5",
-	"owner_main, goes on":         "5e252b92456149ce3ebae2f0ec4206aad4e5c406832b98b5849ecc192bb4f1dd",
-	"owner_main, for another":     "dd026a7860d017ae75db4a586b3d4bd699fce17ee57546c7899530fef55309d7",
-	"owner_main, routine":         "0e6bbdbb6ce44101422d5dbbb9acb5becbdcd0b069bb020ea4181f28ccf292ea",
-	"owner_main, main":            "51a4fb4d85aad477b58183ac40c667fd2327fa1dc6e1fa0cda2bd42554df8edf",
+	"owner_rules":                 "12d3358ca85508f671a8581244ffa371e436e76db29c7f92ecf0ce1884250bbb",
+	"owner_main, container":       "a72721c4ac4dd9a04b26323427dbfb2b610da345283485ded9418d19d5f978c0",
+	"owner_main, just turned off": "c32816c55763a1ea9c5c49e84ffdb1f693f5f86a8aae81f126889bddfa5f167e",
+	"broken lines":                "6a4e5063a1c19dc5f00e8c21debc4411f52993fdf9dd7acbffdcd36ce7e18c2d",
+	"owner_main, background":      "90388da0ff366e58584268e2c43f858e4d4bfcb05c70b550072bf5d76ca77af6",
+	"owner_main, goes on":         "85a100f66e1ddbae14089838cb5f1c43abf69b479c948571d264fe61313d0af3",
+	"owner_main, for another":     "c7058c1b1f43e605a50e8551e500401f884e3084d7ef09383fdcb38022094a31",
+	"owner_main, routine":         "5f166bf3690d13f8289635e315bdb382de9b1c765cb16bec01ab828b5010c726",
+	"owner_main, main":            "d10fde9cfe747d5647b6c38db3dd682ca0634bdd86df643eef6592709b4a4da1",
 }
 
 // finalNote is what a message turn is told of its final answer, but to a bot with LegacyPrompt.

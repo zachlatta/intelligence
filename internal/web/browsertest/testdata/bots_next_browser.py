@@ -4045,7 +4045,7 @@ def saved_posts(browser):
     back = sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'scout'")[0][0]
     api("POST", "/api/bots/scout/messages", {"text": "Look into both", "threadId": back})
     turn = control("start", thread=back)
-    for post in [{"title": "Which place for the picnic?", "body": "Maple Park or the boathouse?", "reason": "decision"}, {"title": "The van needs its form today", "body": "The office closes at 18:00.", "reason": "urgent"}]:
+    for post in [{"title": "Which place for the picnic?", "body": "Maple Park or the boathouse?", "reason": "decision", "new": True, "kind": "money"}, {"title": "The van needs its form today", "body": "The office closes at 18:00.", "reason": "urgent"}]:
         control("host", turn=turn, path="notify", body=json.dumps(post))
     app = App(browser, f"{ROOT}/scout", **SMALL_PHONE)
     decision, urgent = app.chat.locator("[data-post=decision]"), app.chat.locator("[data-post=urgent]")
@@ -5283,10 +5283,10 @@ def owner_main(browser):
     notify(turn, title="The van is lost unless the form is sent today", body="The office closes at 18:00. The form is ready: it only needs your signature.", reason="urgent")
     control("finish", turn=turn, status="succeeded")
     turn = work("Book the picnic place for the example team.")
-    notify(turn, title="Which place for the picnic?", body="**Maple Park** is free and 10 minutes away. **The boathouse** has a roof, for $60.\n\nI would take the boathouse: rain is likely.", reason="decision")
+    notify(turn, title="Which place for the picnic?", body="**Maple Park** is free and 10 minutes away. **The boathouse** has a roof, for $60.\n\nI would take the boathouse: rain is likely.", reason="decision", new=True, kind="money")
     control("finish", turn=turn, status="succeeded")
     turn = work("Pick the picnic music.")
-    notify(turn, title="Which music?", body="Jazz or folk?", reason="decision")  # it waits behind the first
+    notify(turn, title="Which music?", body="Jazz or folk?", reason="decision", new=True, kind="money")  # it waits behind the first
 
     # Chief's advice on a request, from its background, stands beside the decision
     api("POST", "/api/bots/chief/messages", {"text": "Look at what waits."})
@@ -5456,7 +5456,7 @@ def requests(browser):
         def ask(title, body, request=""):
             api("POST", "/api/bots/scout/messages", {"text": "Look after the garden.", "threadId": back})
             turn = control("start", thread=back)
-            control("host", turn=turn, path="notify", body=json.dumps({"title": title, "body": body, "reason": "decision", **({"request": request} if request else {})}))
+            control("host", turn=turn, path="notify", body=json.dumps({"title": title, "body": body, "reason": "decision", "new": True, "kind": "money", **({"request": request} if request else {})}))
             control("finish", turn=turn, status="succeeded")
 
         def fits(what):

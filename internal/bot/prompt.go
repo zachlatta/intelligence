@@ -258,10 +258,10 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	}
 
 	rulesLead, goalsLead := skillRules(bt, in.Turn)+"\n"+profileRule(bt, in.NoSteward), goalRules
-	ownerLines, notifyReason := ownerReplyRules, "--reason decision|asked|urgent "
+	ownerLines, notifyReason, needed := ownerReplyRules, "--reason decision|asked|urgent ", "needed"+kindRule
 	if bt.LegacyPrompt {
 		goalsLead = legacyGoalRules
-		ownerLines, notifyReason = legacyOwnerReplyRules, ""
+		ownerLines, notifyReason, needed = legacyOwnerReplyRules, "", "something needs them"
 		rulesLead = "- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or\n" +
 			"  `intelligence bot file write`), never another's.\n" +
 			legacySkillRules(bt, in.Turn)
@@ -298,9 +298,9 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
   ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing`)
 	if bt.AllowEmergencyNotices {
-		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them. Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
+		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when " + needed + ". Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
 	} else {
-		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them")
+		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when " + needed)
 	}
 	routines := routineLine
 	if bt.LegacyPrompt {
@@ -725,11 +725,11 @@ func skillRules(bt Bot, tr Turn) string {
 	if tr.ID != "" {
 		turnRef = tr.ID
 	}
-	return "- **Shared skills** (fleet-wide: tools, APIs/hosts/repos, all-agent rules): " +
+	return "- **Shared skills** (fleet-wide: tools, APIs, rules): " +
 		"PDW (`skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write`, `skills__skill_delete`), " +
 		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <reason>`.\n" +
-		"- **Individual skills** & files (yours alone): procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
-		"(YAML `name`/`description`, companion files), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
+		"- **Individual skills** & files (yours alone): `" + hostclient.BotSkillPath("<name>") + "` " +
+		"(YAML `name`/`description`, companion files), identity `SOUL.md`, rules `AGENTS.md`, people `USER.md`, " +
 		"state `MEMORY.md`+`memory/YYYY-MM-DD.md`, trackers `pages/<slug>.md`, `state/*.json`."
 }
 
@@ -749,8 +749,7 @@ func profileRule(bt Bot, noSteward bool) string {
 
 // goalRules and legacyGoalRules (kept for bots with LegacyPrompt, byte for byte) say when to make a goal.
 const (
-	goalRules = "For multi-step objectives (owner's or routine's), not quick questions, you may create a goal with verifiable\n" +
-		"finish criteria without approval."
+	goalRules       = "For multi-step work you may create a goal with checkable finish criteria, no approval."
 	legacyGoalRules = "When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may\n" +
 		"create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one."
 )

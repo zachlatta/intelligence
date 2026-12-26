@@ -114,6 +114,7 @@ func TestEmergencyNoticePermissionAndHoldingBack(t *testing.T) {
 		Title:   "First decision",
 		Body:    "Should we paint the fence blue or green?",
 		Reason:  ReasonDecision,
+		Kind:    "money",
 		Urgency: UrgencyNormal,
 	})
 	if err != nil || d1.Post != PostPosted || d1.Notified {

@@ -189,7 +189,7 @@ func TestChannelsTurnRoutes(t *testing.T) {
 	if code, body := do("/comms/channels", `{}`); code != 200 || !strings.Contains(body, `"slug":"general"`) {
 		t.Fatalf("channels = %d %s", code, body)
 	}
-	rec := call(t, anon(h), http.MethodPost, base+"/comms/post", `{"channel":"general","topic":"Feed","text":"@beta-bot look","escalate":true}`, host)
+	rec := call(t, anon(h), http.MethodPost, base+"/comms/post", `{"channel":"general","topic":"Feed","text":"@beta-bot look","escalate":true,"kind":"money"}`, host)
 	var p bot.CommsPosted
 	decodeBotBody(t, rec.Body.Bytes(), &p)
 	if rec.Code != http.StatusCreated || !p.Escalated || p.Topic.Status != bot.TopicWaitingOwner || p.Message.Bot != "alpha-bot" || len(p.Wakes) != 1 || p.Wakes[0].Status != bot.WakeQueued {
@@ -306,7 +306,7 @@ func TestNeedsYouHasATopicThatWaits(t *testing.T) {
 	t.Parallel()
 	h, turn, host := commsDemo(t)
 	for _, text := range []string{"@owner may I restart it?", "@owner still waiting"} {
-		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Restart","text":"`+text+`","new":true}`, host); rec.Code != http.StatusCreated {
+		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Restart","text":"`+text+`","new":true,"kind":"money"}`, host); rec.Code != http.StatusCreated {
 			t.Fatalf("post = %d %s", rec.Code, rec.Body)
 		}
 	}
@@ -414,7 +414,7 @@ func TestABotJoinsAQuestionOverItsRoute(t *testing.T) {
 	if got := do("/comms/post", ask+`}`, http.StatusUnprocessableEntity); !strings.Contains(got, post) || !strings.Contains(got, "--new") {
 		t.Errorf("sent back with %s", got)
 	}
-	do("/comms/post", ask+`,"new":true}`, http.StatusCreated)
+	do("/comms/post", ask+`,"new":true,"kind":"money"}`, http.StatusCreated)
 	if got := do("/notify", `{"join":"`+post+`"}`, http.StatusOK); !strings.Contains(got, `"postStatus":"posted"`) {
 		t.Errorf("joined: %s", got)
 	}
@@ -440,7 +440,7 @@ func TestAQuestionAskedInATopicIsAPostThatLinksToIt(t *testing.T) {
 		t.Fatalf("switch = %d %s", rec.Code, rec.Body)
 	}
 	var p bot.CommsPosted
-	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Feed","text":"@owner may I restart it?"}`, host)
+	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Feed","text":"@owner may I restart it?","kind":"cannot_be_undone"}`, host)
 	decodeBotBody(t, rec.Body.Bytes(), &p)
 	_, r := openBotStream(t, serve(t, h), ts.cookie, "/api/bots/alpha-bot/stream", "")
 	var log runStreamLog

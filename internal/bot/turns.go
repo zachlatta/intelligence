@@ -465,6 +465,7 @@ type Notice struct {
 	WithdrawReason string  `json:"withdrawReason,omitempty"`
 	Withdraw       string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
 	PassOn         string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
+	Kind           string  `json:"kind"`     // why only they can make a decision: one of decisionKinds (question_kinds.go)
 	New            bool    `json:"new"`      // a decision that is none of what the owner is asked already (question_joins.go)
 	Join           string  `json:"join"`     // a question of the account's whose answer the turn waits for as well (JoinQuestion), and nothing else
 	Settle         string  `json:"settle"`   // a question of the account's that the owner's own message Ref answered (SettlePost), and nothing else
@@ -599,7 +600,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return &Error{Status: 429, Msg: "a turn sends at most 1 ordinary notice (an urgent notice is still allowed)"}
 		}
 		if reason == ReasonDecision {
-			if refusal, err = sentBackTx(ctx, tx, b, *t, asking{title: title, body: body, urgency: urgency, request: n.Request, isNew: n.New}, now); err != nil || refusal != nil {
+			if refusal, err = sentBackTx(ctx, tx, b, *t, asking{title: title, body: body, urgency: urgency, kind: n.Kind, request: n.Request, isNew: n.New}, now); err != nil || refusal != nil {
 				return err
 			}
 		}
@@ -611,7 +612,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		thread, msgID := t.ThreadID, int64(0)
 		var cardKind, cardID string
 		if t.Kind == KindComms && reason == ReasonDecision {
-			p, err := askInTopicTx(ctx, tx, account, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Request: n.Request, New: n.New}, now)
+			p, err := askInTopicTx(ctx, tx, account, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Kind: n.Kind, Request: n.Request, New: n.New}, now)
 			if err != nil {
 				return err
 			}
@@ -628,7 +629,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				thread, msgID = b.DefaultThreadID, p.Message
 			}
 		} else if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
-			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked, Request: n.Request, New: n.New}, now)
+			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, Kind: n.Kind, About: n.About, Asked: n.Asked, Request: n.Request, New: n.New}, now)
 			if err != nil {
 				return err
 			}

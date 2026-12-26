@@ -75,7 +75,7 @@ func TestBotOwnerMainOverTheAPI(t *testing.T) {
 
 	turn(work.TurnID, "/notify", `{"title":"Which day?","body":"Friday or Monday?"}`, http.StatusBadRequest, nil) // no reason
 	var n bot.Notified
-	turn(work.TurnID, "/notify", `{"title":"Which day?","body":"Friday or Monday?","reason":"decision"}`, http.StatusOK, &n)
+	turn(work.TurnID, "/notify", `{"title":"Which day?","body":"Friday or Monday?","reason":"decision","kind":"money"}`, http.StatusOK, &n)
 	if n.PostID == "" || n.Post != bot.PostPosted {
 		t.Fatalf("notify = %+v, want an open post", n)
 	}

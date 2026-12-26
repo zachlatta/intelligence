@@ -52,6 +52,7 @@ type ownerPost struct {
 	CreatedAt                                time.Time
 	Request                                  postRequest // what a decision is about, when that waits by itself
 	Named                                    string      // the request the bot named, not yet looked up (newPostTx)
+	Kind                                     string      // why only the owner can decide it, as the bot named it, or none; "" of a goal's question
 	Outcome                                  string      // what became of Request, when that closed the post
 	Again                                    bool        // it was there already, about the same group of bot changes
 	Joined                                   bool        // GoalID asked about its group while it was open for another (joinedPost)
@@ -127,6 +128,11 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 		if p.Request, err = postRequestTx(ctx, tx, b.Account, p.Named, p.Title+"\n"+p.Body); err != nil {
 			return p, err
 		}
+		if p.Request.ID != "" {
+			if p.Kind, err = requestKindTx(ctx, tx, b.Account, p.Request); err != nil {
+				return p, err
+			}
+		}
 	}
 	p.Urgency = cmp.Or(p.Urgency, UrgencyNormal)
 	if p.About == nil {
@@ -134,11 +140,11 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 	}
 	p.About = slices.DeleteFunc(p.About, func(id int64) bool { return id == 0 })
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, urgency, turn_id, thread_id, goal_id,
-			about_message_ids, asked_message_id, created_at, request_kind, request_id, request_ask_id, topic_id, topic_message_id)
+			about_message_ids, asked_message_id, created_at, request_kind, request_id, request_ask_id, topic_id, topic_message_id, decision_kind)
 		VALUES ($1, $2, $3, CASE WHEN $18 THEN 'released' ELSE 'waiting' END, $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, nullif($9, '')::uuid, $10, nullif($11, 0), $12,
-			$13, nullif($14, '')::uuid, $15, nullif($16, '')::uuid, nullif($17, 0)) RETURNING id::text`,
+			$13, nullif($14, '')::uuid, $15, nullif($16, '')::uuid, nullif($17, 0), nullif($19, '')) RETURNING id::text`,
 		b.Account, b.ID, p.Reason, p.Title, p.Body, p.Urgency, p.TurnID, p.ThreadID, p.GoalID, p.About, p.Asked, now,
-		p.Request.Kind, p.Request.ID, p.Request.Ask, p.TopicID, p.TopicMessage, released).Scan(&p.ID); err != nil {
+		p.Request.Kind, p.Request.ID, p.Request.Ask, p.TopicID, p.TopicMessage, released, p.Kind).Scan(&p.ID); err != nil {
 		return p, err
 	}
 	if p.Status == PostPosted {
@@ -194,6 +200,9 @@ func postNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread, body str
 // turnPostTx is the post turn t of b brings to the owner with notice n, whose title and body are checked.
 func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now time.Time) (ownerPost, error) {
 	p := ownerPost{Reason: n.Reason, Title: n.Title, Body: n.Body, Urgency: n.Urgency, TurnID: t.ID, ThreadID: t.ThreadID, About: n.About, Named: n.Request}
+	if p.Reason == ReasonDecision {
+		p.Kind = namedKind(n.Kind)
+	}
 	var emergency, urgent, ordinary int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE urgency = 'emergency'), count(*) FILTER (WHERE urgency = 'urgent'), count(*) FILTER (WHERE urgency NOT IN ('urgent', 'emergency')) FROM bot_owner_posts WHERE turn_id = $1 AND topic_message_id IS NULL`,
 		t.ID).Scan(&emergency, &urgent, &ordinary); err != nil {

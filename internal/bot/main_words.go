@@ -387,7 +387,7 @@ func (in PromptInput) backgroundRules() string {
 		b.WriteString("\n")
 	}
 	b.WriteString("Bring something to the owner only when it needs them, as a short post in your main chat that they can answer on the spot: " + notifyCommand +
-		" (`decision`: only they can decide it, one at a time, the next waits; `asked`: the outcome of something they asked for; `urgent`: harm or a missed deadline if they do not see it today). " +
+		" (`decision`: only they can decide it" + in.Bot.told(", with its `--kind`") + ", one at a time, the next waits; `asked`: the outcome of something they asked for; `urgent`: harm or a missed deadline if they do not see it today). " +
 		"Their answer comes back here. A decision about a proposal, a permission request or a run's sign-off that waits for them names it: `--request <id>`. " +
 		"They then have one row for both, settle it there, and the post closes by itself.")
 	if in.Goal != nil {

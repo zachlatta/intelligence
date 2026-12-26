@@ -35,7 +35,7 @@ func joinFixture(t *testing.T) (*engineFixture, string) {
 	f, _, _ := ownerFixture(t)
 	f.ownerMain("gamma-bot", true)
 	turn := f.background("gamma-bot")
-	n := f.notify(turn, Notice{Title: "Which park?", Body: "Maple Park or the boathouse.", Reason: ReasonDecision})
+	n := f.notify(turn, Notice{Title: "Which park?", Body: "Maple Park or the boathouse.", Reason: ReasonDecision, Kind: "money"})
 	f.says(turn, "Asked.")
 	return f, n.PostID
 }
@@ -45,7 +45,7 @@ func joinFixture(t *testing.T) (*engineFixture, string) {
 func TestADecisionIsSentBackOnceWithTheQuestionsThereAre(t *testing.T) {
 	t.Parallel()
 	f, park := joinFixture(t)
-	ask := Notice{Title: "Which boat?", Body: "The red one or the blue one.", Reason: ReasonDecision}
+	ask := Notice{Title: "Which boat?", Body: "The red one or the blue one.", Reason: ReasonDecision, Kind: "money"}
 	turn := f.background("alpha-bot")
 	_, err := f.tryNotify(turn, ask)
 	wantStatus(t, err, 422)
@@ -58,17 +58,17 @@ func TestADecisionIsSentBackOnceWithTheQuestionsThereAre(t *testing.T) {
 
 	f.post1("gamma-bot", owner, NewMessage{Text: "Maple Park.", PostID: park})
 	turn = f.background("beta-bot")
-	_, err = f.tryNotify(turn, Notice{Title: "Which bridge?", Body: "Old or new.", Reason: ReasonDecision})
+	_, err = f.tryNotify(turn, Notice{Title: "Which bridge?", Body: "Old or new.", Reason: ReasonDecision, Kind: "money"})
 	wantStatus(t, err, 422)
 	has(t, "the refusal", err.Error(), "Which park?", "answered", "Maple Park.", "Which boat?")
-	if n, err := f.tryNotify(turn, Notice{Title: "Which bridge?", Body: "Old or new.", Reason: ReasonDecision, New: true}); err != nil || n.Post != PostPosted {
+	if n, err := f.tryNotify(turn, Notice{Title: "Which bridge?", Body: "Old or new.", Reason: ReasonDecision, New: true, Kind: "money"}); err != nil || n.Post != PostPosted {
 		t.Fatalf("a new one = %+v, %v", n, err)
 	}
 	f.says(turn, "Asked.")
 
 	// one that says so at once is asked at once; and after a day an answer is not shown any more
 	f.exec(`UPDATE bot_owner_posts SET status = 'answered', closed_at = $1`, f.clock.Now().Add(-25*time.Hour))
-	if n, err := f.tryNotify(f.background("beta-bot"), Notice{Title: "Which road?", Body: "Long or short.", Reason: ReasonDecision}); err != nil || n.Post != PostPosted {
+	if n, err := f.tryNotify(f.background("beta-bot"), Notice{Title: "Which road?", Body: "Long or short.", Reason: ReasonDecision, Kind: "money"}); err != nil || n.Post != PostPosted {
 		t.Fatalf("with nothing to join = %+v, %v", n, err)
 	}
 }
@@ -79,7 +79,7 @@ func TestAQuestionInATopicIsSentBackOnce(t *testing.T) {
 	f, park := joinFixture(t)
 	turn := f.working("alpha-bot")
 	post := func(isNew bool) error {
-		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: "Boats", Text: "@owner red or blue?", New: isNew})
+		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: "Boats", Text: "@owner red or blue?", New: isNew, Kind: "money"})
 		return err
 	}
 	err := post(false)
@@ -93,7 +93,7 @@ func TestAQuestionInATopicIsSentBackOnce(t *testing.T) {
 	}
 	f.clock.Add(time.Minute)
 	turn = f.working("beta-bot")
-	if _, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: "Oars", Text: "@owner long or short?", New: true}); err != nil {
+	if _, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: "Oars", Text: "@owner long or short?", New: true, Kind: "money"}); err != nil {
 		t.Fatal(err)
 	}
 	f.wantPosts("asked", "posted Which park?; posted Boats; posted Oars")
@@ -245,7 +245,7 @@ func TestAReleasedQuestionIsOpenWhileItsTopicWaits(t *testing.T) {
 		t.Fatalf("the record is %s", got)
 	}
 	beta := f.background("beta-bot")
-	_, err := f.tryNotify(beta, Notice{Title: "May I spend?", Body: "20 or so.", Reason: ReasonDecision})
+	_, err := f.tryNotify(beta, Notice{Title: "May I spend?", Body: "20 or so.", Reason: ReasonDecision, Kind: "money"})
 	wantStatus(t, err, 422)
 	has(t, "the refusal", err.Error(), n.PostID, "Spend 20?", "open")
 	thread := f.count1(`SELECT thread_id::text FROM bot_turns WHERE id = '` + beta + `'`)
@@ -270,7 +270,7 @@ func TestAContainerBotSeesNoOtherBotsChat(t *testing.T) {
 	f.exec(`UPDATE bots SET runtime = 'container' WHERE slug = 'alpha-bot'`)
 	alpha := f.working("alpha-bot")
 	f.exec(`UPDATE bot_turns SET thread_id = (SELECT id FROM bot_threads h WHERE h.bot_id = bot_turns.bot_id AND h.is_background), runtime = 'container' WHERE id = $1`, alpha)
-	_, err := f.tryNotify(alpha, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision})
+	_, err := f.tryNotify(alpha, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision, Kind: "money"})
 	wantStatus(t, err, 422)
 	has(t, "the refusal", err.Error(), budget.PostID, "Spend 20?")
 	hasNot(t, "the refusal", err.Error(), park, "Which park?", "gamma")
@@ -281,7 +281,7 @@ func TestAContainerBotSeesNoOtherBotsChat(t *testing.T) {
 		f.exec(`UPDATE bot_owner_posts SET status = 'answered', closed_at = $2 WHERE id = $1`, park, f.clock.Now())
 	}
 	f.joins(alpha, budget.PostID)
-	if n, err := f.tryNotify(alpha, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision}); err != nil {
+	if n, err := f.tryNotify(alpha, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision, Kind: "money"}); err != nil {
 		t.Fatal(err)
 	} else {
 		f.exec(`UPDATE bot_turns SET status = 'succeeded', finished_at = $2 WHERE id = $1`, alpha, f.clock.Now())
@@ -298,13 +298,13 @@ func TestAContainerBotSeesNoOtherBotsChat(t *testing.T) {
 func TestABotDoesNotAskTheSameTwice(t *testing.T) {
 	t.Parallel()
 	f, _, _ := ownerFixture(t)
-	ask := Notice{Title: "Spend 20?", Body: "I would.", Reason: ReasonDecision, New: true}
+	ask := Notice{Title: "Spend 20?", Body: "I would.", Reason: ReasonDecision, New: true, Kind: "money"}
 	one := f.background("alpha-bot")
 	f.exec(`UPDATE bot_turns SET own_folder = true`)
 	two := f.working("alpha-bot") // the same question by a notice, and in a topic of that title
 	got := make(chan error, 2)
 	atOnce(t, func() error { _, err := f.tryNotify(one, ask); got <- err; return nil }, func() error {
-		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", two, CommsPost{Channel: "general", Topic: ask.Title, Text: ask.Body, Escalate: true, New: true})
+		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", two, CommsPost{Channel: "general", Topic: ask.Title, Text: ask.Body, Escalate: true, New: true, Kind: ask.Kind})
 		got <- err
 		return nil
 	})
@@ -323,7 +323,7 @@ func TestABotDoesNotAskTheSameTwice(t *testing.T) {
 	f.exec(`UPDATE bot_turns SET status = 'succeeded', finished_at = $1 WHERE status = 'running'`, f.clock.Now())
 	again := f.working("alpha-bot")
 	ask2 := func(isNew bool) error {
-		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", again, CommsPost{Channel: "general", Topic: ask.Title, Text: "I  would.\n", Escalate: true, New: isNew})
+		_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", again, CommsPost{Channel: "general", Topic: ask.Title, Text: "I  would.\n", Escalate: true, New: isNew, Kind: ask.Kind})
 		return err
 	}
 	err := ask2(true)
@@ -355,7 +355,7 @@ func TestWhatIsNotJoined(t *testing.T) {
 		_, err := f.s.JoinQuestion(f.ctx, f.ann, "host-1", c.turn, c.post)
 		wantStatus(t, err, c.status)
 	}
-	own := f.notify(turn, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision})
+	own := f.notify(turn, Notice{Title: "Which boat?", Body: "Red or blue.", Reason: ReasonDecision, Kind: "money"})
 	_, err := f.s.JoinQuestion(f.ctx, f.ann, "host-1", turn, own.PostID)
 	wantStatus(t, err, 409)
 	if err := f.s.DismissPost(f.ctx, f.ann, owner, "gamma-bot", park); err != nil {

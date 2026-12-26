@@ -8893,6 +8893,14 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   `container` bot has only its own and, let into Channels, those asked in topics; another bot's chat answers 403. Urgent and emergency
   decisions are never sent back or refused, a bot with `legacy_prompt` is never sent one back, nor is a decision about
   a request, and a goal, whose question is its checkpoint's, joins none.
+- *A decision has its kind* (`internal/bot/question_kinds.go`). What a bot puts to the owner names why only they can decide it, `--kind`:
+  `money`, `message` (to a person), `new_access` or `cannot_be_undone` (`bot_owner_posts.decision_kind`). Without one of the four it is sent
+  back (422) with "decide, do it, say what you did", in the same refusal, once a turn, as the list of what may be joined; a second
+  try is asked, and its kind is `none`. Both the refusal and the prompt say that a bot's own files come first: one told to ask still asks. The server reads no kind out of the words. A decision about a request has that one's kind: a
+  permission's is `new_access`, a proposal's what its filer said the owner is needed for (`owner_need`), and `request` for any other
+  and for a sign-off. It is never sent back for its kind, nor is what is urgent or an emergency, nor what a bot with `legacy_prompt` asks: that
+  is recorded as `none`. A goal's question (`needs_input`) has no kind, and a question in a final answer is not looked at. A decision of a
+  bot with one chat for all, outside a topic, is no post, so its kind is asked for but kept nowhere.
 - *A question is settled by the owner's words* (`internal/bot/question_settle.go`). When the owner answers an open question somewhere
   else, any bot of the account that may see it closes it with their message: `bot notify --settle <id> --ref owner_message:<id>`
   (`m<id>` for one in a topic), or `comms settle` for a topic's. The server looks the message up: the owner of this account wrote
