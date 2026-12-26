@@ -13,14 +13,14 @@ import (
 )
 
 // How long a turn may run. The messages of a chat wait behind its running turn, so one that takes on
-// heavy work itself keeps the owner waiting: at wrapUpAfter it is told to hand the rest on and answer, and
-// at its limit it is stopped and the owner hears of it. A goal's round and a reflection are work meant to
-// take long, with nobody waiting in their chat, and keep goalTurnLimit.
+// heavy work itself keeps the owner waiting: at wrapUpAfter it is told to save what it found, hand
+// the rest on and answer, and at its limit it is stopped and the owner hears of it. A goal's round and a
+// reflection are work meant to take long, with nobody waiting in their chat, and keep goalTurnLimit.
 const (
 	chatTurnLimit = 20 * time.Minute // a chat, routine or topic turn, unless it or its bot has a limit of its own
 	goalTurnLimit = 2 * time.Hour
-	wrapUpAfter   = 10 * time.Minute // or half its limit, when that is longer
-	wrapUpRetry   = 2 * time.Minute  // word to wrap up that did not arrive is sent again after this
+	wrapUpAfter   = 8 * time.Minute // or half its limit, when that is above chatTurnLimit (wrapUpDelay)
+	wrapUpRetry   = 2 * time.Minute // word to wrap up that did not arrive is sent again after this
 
 	minTurnLimitMinutes = 15
 	maxTurnLimitMinutes = 240
@@ -62,6 +62,14 @@ func timedOutAfter(limit time.Duration) string {
 	return fmt.Sprintf(timedOutPrefix+"%d minutes", int(limit.Minutes()))
 }
 
+// wrapUpDelay is how long a turn with this limit runs before it is told to wrap up.
+func wrapUpDelay(limit time.Duration) time.Duration {
+	if limit > chatTurnLimit {
+		return limit / 2
+	}
+	return wrapUpAfter
+}
+
 // wrapUpDue: x has run long enough to be told to wrap up, and its agent, still at work, was not yet. A
 // container's agent cannot be told: nothing is steered into one. What the turn did so far is no reason to
 // leave it be: one that replied, notified or kept quiet holds up its lane as long as its agent works on.
@@ -69,7 +77,7 @@ func (e *Engine) wrapUpDue(x running, now time.Time) bool {
 	ran, limit := now.Sub(x.since), e.limit(x)
 	return !x.long() && x.runtime == RuntimePaseo && x.agentID != "" && x.agentStatus == "running" &&
 		x.wrapUpAt == nil && !x.steerPending && (x.wrapUpTried == nil || now.Sub(*x.wrapUpTried) >= wrapUpRetry) &&
-		ran >= max(wrapUpAfter, limit/2) && ran < limit
+		ran >= wrapUpDelay(limit) && ran < limit
 }
 
 // wrapUp steers word to wrap up into x's agent, once it is due.
@@ -104,7 +112,8 @@ func (e *Engine) wrapUp(ctx context.Context, x running, now time.Time) error {
 func wrapUpText(b Bot, t Turn, ran, limit time.Duration) string {
 	return fmt.Sprintf("--- Time check for your turn %s (bot %s) ---\n\n"+
 		"This turn has run for %d minutes, and other messages may be waiting behind it. It is stopped at %d minutes, and what you have not posted by then is lost. Wrap up now:\n\n"+
-		"- Start nothing new here. Hand what is heavy or slow (a build, a merge, a long browser task) to a Factory Task, with what you found so far; if you cannot start one, leave it undone and say so.\n"+
+		"- Save what you found so far, and start nothing new here.\n"+
+		"- Hand longer work (a build, a merge, a long browser task) to a workflow run, with what you found; if you cannot start one, leave it undone and say so.\n"+
 		"- Leave nothing half changed.\n"+
 		"- Then reply now: what is done, what is not, and what you handed on. If your whole answer is already sent, or a routine has nothing to tell, answer exactly "+NoReply+".\n\n"+
 		"Your last message of the turn is posted, after a `bot reply` too: give your answer in full.\n",

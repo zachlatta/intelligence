@@ -7945,13 +7945,13 @@ turn settling asks for the next as soon as it is due:
   again, which a one-time, paused or ended one does not). It has normal urgency:
   quiet hours hold it until they end, and `notify_policy` `urgent_only` lets it through all the same. With
   `none` no alert is sent, as for any other notice: the failed turn shows only in the app and in
-  `bot_turns`. At 10 minutes its agent is told once, by a steer, to hand heavy work to a
-  Factory Task, and to reply now (`wrap_up_at`; one that does not arrive is sent again), also when it has
-  replied, notified or kept quiet by then and works on. A retry keeps the turn's own limit. A container's
+  `bot_turns`. At 8 minutes its agent is told once, by a steer, to save what it
+  found, hand longer work to a workflow run, and reply now (`wrap_up_at`; one that does not arrive is
+  sent again), also when it has replied, notified or kept quiet by then and works on. A retry keeps the turn's own limit. A container's
   agent cannot be steered, so it gets no word before it is stopped. A bot whose turns must be longer has a limit of its
   own: `bots.turn_limit_minutes`, 15 to 240 (`PUT /api/bots/{id} {"turnLimitMinutes": 60}`, `intelligence bot
-  update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is then told at half of it. The
-  owner alone can give one unfinished turn its own (`POST /api/bots/{id}/turns/{tid}/limit`). A goal's
+  update <bot> --turn-limit 60`, or a proposal; 0 for the default), and it is told at 8 minutes, or at half a limit
+  above 20. The owner alone can give one unfinished turn its own (`POST /api/bots/{id}/turns/{tid}/limit`). A goal's
   round and a reflection, which are meant to take long, keep 2 hours; workflow runs are no turns and have no such limit.
   A turn whose agent has ended it by itself is not stopped at its limit: only the end of its transcript is waited for (Reconciling, above), and its answer is posted.
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's

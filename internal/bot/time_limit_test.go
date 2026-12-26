@@ -54,23 +54,23 @@ func (f *engineFixture) alerted() []string {
 	return out
 }
 
-// A chat turn is told once, at 10 minutes, to wrap up; at 20 its agent is stopped and the owner is told.
+// A chat turn is told once, at 8 minutes, to wrap up; at 20 its agent is stopped and the owner is told.
 func TestAChatTurnIsToldToWrapUpThenStopped(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.bot(f.ann, "example-bot")
 	m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
 
-	f.works("agent-1", 9*time.Minute)
+	f.works("agent-1", 7*time.Minute)
 	if texts, _ := f.steers("agent-1"); len(texts) != 0 {
-		t.Fatalf("steered before 10 minutes: %q", texts)
+		t.Fatalf("steered before 8 minutes: %q", texts)
 	}
 	f.works("agent-1", 2*time.Minute)
 	texts, ids := f.steers("agent-1")
 	if len(texts) != 1 {
-		t.Fatalf("steers at 10 minutes = %q, want one", texts)
+		t.Fatalf("steers at 8 minutes = %q, want one", texts)
 	}
-	for _, want := range []string{m.TurnID, "10 minutes", "stopped at 20", "Factory Task", "reply now"} {
+	for _, want := range []string{m.TurnID, "run for 8 minutes", "stopped at 20", "Save what you found", "longer work", "workflow run", "reply now", "If your whole answer is already sent", "give your answer in full"} {
 		if !strings.Contains(texts[0], want) {
 			t.Errorf("the warning lacks %q:\n%s", want, texts[0])
 		}
@@ -79,7 +79,7 @@ func TestAChatTurnIsToldToWrapUpThenStopped(t *testing.T) {
 	if _, row := f.turn(m.TurnID); row["wrap_up_at"] == nil || row["wrap_up_command_id"] != nil {
 		t.Errorf("after the warning arrived: at %v, on its way %v", row["wrap_up_at"], row["wrap_up_command_id"])
 	}
-	f.works("agent-1", 8*time.Minute)
+	f.works("agent-1", 10*time.Minute)
 	if texts, _ := f.steers("agent-1"); len(texts) != 1 {
 		t.Fatalf("warned %d times, want once", len(texts))
 	}
@@ -108,7 +108,7 @@ func TestATurnThatWrapsUpEndsAsUsual(t *testing.T) {
 	f := newEngineFixture(t)
 	f.bot(f.ann, "example-bot")
 	m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
-	f.works("agent-1", 11*time.Minute)
+	f.works("agent-1", 9*time.Minute)
 	_, ids := f.steers("agent-1")
 	if len(ids) != 1 {
 		t.Fatalf("steers = %d", len(ids))
@@ -166,13 +166,13 @@ func TestATurnThatEndedBeforeItsLimitIsNotStopped(t *testing.T) {
 			f := newEngineFixture(t)
 			f.bot(f.ann, "example-bot")
 			m, _ := f.startChat("example-bot", "Tidy the shed.", "agent-1")
-			f.works("agent-1", 11*time.Minute)
+			f.works("agent-1", 9*time.Minute)
 			_, ids := f.steers("agent-1")
 			if len(ids) != 1 {
 				t.Fatalf("steers = %d", len(ids))
 			}
 			f.finish(ids[0], hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
-			f.works("agent-1", 8*time.Minute)
+			f.works("agent-1", 10*time.Minute)
 
 			f.clock.Add(50 * time.Second)
 			now := f.clock.Now()
@@ -203,7 +203,7 @@ func TestAWarningNotDeliveredIsSentAgain(t *testing.T) {
 	f := newEngineFixture(t)
 	f.bot(f.ann, "example-bot")
 	f.startChat("example-bot", "Tidy the shed.", "agent-1")
-	f.works("agent-1", 10*time.Minute)
+	f.works("agent-1", 8*time.Minute)
 	_, ids := f.steers("agent-1")
 	if len(ids) != 1 {
 		t.Fatalf("steers = %d, want 1", len(ids))
@@ -258,13 +258,15 @@ func TestTurnLimits(t *testing.T) {
 		warned int           // the minute it is told at; 0: never
 	}{
 		"the bot's":             {`UPDATE bots SET turn_limit_minutes = 45`, 44 * time.Minute, "timed out after 45 minutes", 22},
-		"the shortest":          {`UPDATE bots SET turn_limit_minutes = 15`, 14 * time.Minute, "timed out after 15 minutes", 10},
+		"just over the default": {`UPDATE bots SET turn_limit_minutes = 22`, 21 * time.Minute, "timed out after 22 minutes", 11},
+		"the shortest":          {`UPDATE bots SET turn_limit_minutes = 15`, 14 * time.Minute, "timed out after 15 minutes", 8},
 		"the turn's own":        {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET turn_limit_minutes = 30`, 29 * time.Minute, "timed out after 30 minutes", 15},
 		"a goal's round":        {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'goal'`, 119 * time.Minute, "timed out after 120 minutes", 0},
 		"a reflection":          {`UPDATE bots SET turn_limit_minutes = 15; UPDATE bot_turns SET kind = 'reflect'`, 119 * time.Minute, "timed out after 120 minutes", 0},
 		"a goal's with its own": {`UPDATE bot_turns SET kind = 'goal', turn_limit_minutes = 30`, 29 * time.Minute, "timed out after 30 minutes", 0},
 		"a turn in a container": {`UPDATE bot_turns SET runtime = 'container'`, 19 * time.Minute, "timed out after 20 minutes", 0},
-		"a turn in a topic":     {`UPDATE bot_turns SET kind = 'comms'`, 19 * time.Minute, "timed out after 20 minutes", 10},
+		"a turn in a topic":     {`UPDATE bot_turns SET kind = 'comms'`, 19 * time.Minute, "timed out after 20 minutes", 8},
+		"a routine's":           {`UPDATE bot_turns SET kind = 'routine'`, 19 * time.Minute, "timed out after 20 minutes", 8},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -407,9 +409,9 @@ func TestATurnThatWorksOnAfterItAnsweredIsWarned(t *testing.T) {
 				if turn, _ := f.turn(m.TurnID); turn.Outcome != outcome {
 					t.Fatalf("outcome = %q, want %q", turn.Outcome, outcome)
 				}
-				f.works("agent-1", 9*time.Minute)
+				f.works("agent-1", 7*time.Minute)
 				if texts, _ := f.steers("agent-1"); len(texts) != 0 {
-					t.Fatalf("warned before 10 minutes")
+					t.Fatalf("warned before 8 minutes")
 				}
 				f.works("agent-1", 2*time.Minute)
 				texts, ids := f.steers("agent-1")
@@ -417,7 +419,7 @@ func TestATurnThatWorksOnAfterItAnsweredIsWarned(t *testing.T) {
 					t.Fatalf("warnings = %q, want one", texts)
 				}
 				f.finish(ids[0], hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
-				f.works("agent-1", 7*time.Minute)
+				f.works("agent-1", 9*time.Minute)
 				if _, ids := f.steers("agent-1"); len(ids) != 1 {
 					t.Errorf("warned %d times, want once", len(ids))
 				}
