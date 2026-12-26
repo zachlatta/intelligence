@@ -1,0 +1,8 @@
+{
+  "id": "pre-approved-proposals",
+  "released": "2026-12-26",
+  "title": "Let an agent do what it proposes, within limits you set",
+  "summary": "On Agent tokens (/agent-tokens) you can now let a bot or agent start the runs it proposes itself, for one repository or the workflows you pick, without asking you or another bot each time. Letting it change those workflows too is a separate choice, off unless you give it. Each change stays in Proposals with who made it and the token that allowed it, and you can undo a change. Secrets, sign-offs and what starts a workflow are still yours to approve.",
+  "media": "pre-approved-proposals.png",
+  "mediaAlt": "A request on Agent tokens on a local instance with throwaway data: Docs Bot wants to start the runs it proposes itself in one repository, with what that allows in plain words and a High risk mark."
+}

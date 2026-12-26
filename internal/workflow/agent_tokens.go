@@ -70,7 +70,8 @@ const (
 var AgentTokenActions = []string{
 	AgentTokenApprove, AgentTokenDeny, AgentTokenInput, AgentTokenLaunch, AgentTokenCreate,
 	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
-	AgentTokenProposalApprovePrivileged, AgentTokenBotEdit, AgentTokenBotDelete, AgentTokenBotUnarchive,
+	AgentTokenProposalApprovePrivileged, AgentTokenProposalAutoApprove, AgentTokenProposalAutoApprovePrivileged,
+	AgentTokenBotEdit, AgentTokenBotDelete, AgentTokenBotUnarchive,
 }
 
 // AgentTokenRunActions are the actions that decide on an existing run.
@@ -79,7 +80,7 @@ var AgentTokenRunActions = []string{AgentTokenApprove, AgentTokenDeny, AgentToke
 // AgentTokenProposalActions are off by default unless granted on /agent-tokens and follow the token's workflow/repo scope.
 var AgentTokenProposalActions = []string{
 	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
-	AgentTokenProposalApprovePrivileged,
+	AgentTokenProposalApprovePrivileged, AgentTokenProposalAutoApprove, AgentTokenProposalAutoApprovePrivileged,
 }
 
 const (
@@ -345,6 +346,13 @@ func normalizeAgentTokenShape(ctx context.Context, q pgx.Tx, account int64, scop
 	}
 	if slices.Contains(out.actions, AgentTokenProposalApprovePrivileged) && !slices.Contains(out.actions, AgentTokenProposalApprove) {
 		return out, bad("proposal-approve-privileged requires proposal-approve")
+	}
+	own := slices.Contains(out.actions, AgentTokenProposalAutoApprove)
+	if slices.Contains(out.actions, AgentTokenProposalAutoApprovePrivileged) && !own {
+		return out, bad("proposal-auto-approve-privileged requires proposal-auto-approve")
+	}
+	if own && (out.scope == AgentTokenScopeAll || out.scope == AgentTokenScopeRun) {
+		return out, bad("proposal-auto-approve needs a repository or the exact workflows it is for: a repo, workflow or workflows scope, not %s", out.scope)
 	}
 	if len(launchRepos) > MaxAgentTokenLaunchRepos {
 		return out, bad("at most %d launch repositories", MaxAgentTokenLaunchRepos)

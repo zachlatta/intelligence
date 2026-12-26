@@ -15,7 +15,7 @@ func proposalMCPTools() []mcpTool {
 	_ = json.Unmarshal(proposalSchema, &schema)
 	return []mcpTool{
 		{"comment_proposal", "Post an answer or comment in a proposal discussion. Include questionId to complete a dispatched answer job idempotently. Read workflow_proposal_comments and workflow_proposal_question_status with query first. Does not approve or change workflows.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "text"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string", "minLength": 1, "maxLength": 20000}, "questionId": map[string]any{"type": "integer", "minimum": 1, "description": "Optional dispatched reviewer question id; links one answer and completes its job"}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot after approval. Returns id, approvalURL, and (when PUBLIC_URL is configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, approval requires opening approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
+		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Returns id, status, approvalURL, and (when PUBLIC_URL is configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, approval requires opening approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
 		{"withdraw_mutation", "Withdraw this MCP token's pending proposal with a required reason; cannot withdraw another token's or host's proposal.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "reason"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string", "minLength": 1, "maxLength": 2000}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
 		{"show_proposal", "Show an existing workflow proposal in this account again, by id or unique prefix, for the human to review: when they ask to see a proposal or what still needs their input, call this for each pending proposal instead of proposing it again. Returns id, status (workflow_proposal_status.effective_status), approvalURL and, while the proposal is pending and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that proposal, so the MCP App card frames inline Approve and Reject. It creates no proposal and changes no proposal or suggested edit.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_proposals.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules, SQL discovery guidance and the queries and links for what needs owner input.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
@@ -83,8 +83,14 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		}
 		var res proposedAnswer
 		propCtx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
-		if res, err = a.propose(propCtx, r, acct.ID, proposer, req); err == nil {
-			res.EmbedURL = a.embedProposalURL(r, acct.ID, res.ID)
+		var with workflow.Preapproval
+		if with, err = a.tokenPreapproval(r, acct.ID); err != nil {
+			break
+		}
+		if res, err = a.propose(propCtx, r, acct.ID, proposer, req, with); err == nil {
+			if res.Status == "pending" {
+				res.EmbedURL = a.embedProposalURL(r, acct.ID, res.ID)
+			}
 			result = res
 		}
 	case "show_proposal":
@@ -372,6 +378,21 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`runId (workflow run identity), ` +
 	`and replacesId; replacement atomically withdraws this MCP token's old pending, unexpired proposal with a recorded reason. ` +
 	`Setting the default workflow is not proposable; updates preserve the default while the trigger remains task. ` +
+	`To have a change applied at once under a grant the owner already made, send the agent approval token as the header X-Intelligence-Agent-Token of the MCP request ` +
+	`(never as an argument, and never in a proposal's text); ` +
+	`a client that cannot set headers files with the CLI instead: intelligence workflow propose <file> --auto-approve [--token <id>]. ` +
+	`When the token covers all of the change (launch: runs of its workflows; ` +
+	`create: a new workflow or bot; ` +
+	`bot_edit, bot_delete, bot_unarchive: bots; ` +
+	`proposal-auto-approve: runs in its repository or workflows; ` +
+	`proposal-auto-approve-privileged: changes to workflows there), ` +
+	`the answer has status applied, autoApproved true, agentTokenId, grant and startedRunId, workflowId or botId; ` +
+	`the proposal, its snapshots and Undo are kept as for any other. ` +
+	`Without a token, or outside what it covers, the proposal waits (status pending, autoApprovalNote says why). ` +
+	`autoApprove true claims the approval: the request is refused and nothing is filed when no grant covers it. ` +
+	`autoApprove false has the owner review it all the same. ` +
+	`Never pre-approved: secret slots, automatic triggers, secrets or data access, another project, host or runtime, and a changed sign-off. ` +
+	`idempotencyKey (or the Idempotency-Key header) makes a retry safe: the same request with the same key returns the first proposal (replayed true) and starts nothing twice. ` +
 	`There is no MCP tool to approve, reject or undo a proposal (undo always requires a signed-in browser).`
 
 var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":[` +
@@ -468,6 +489,9 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"replacesId":{"type":"string","description":"Your pending proposal UUID to withdraw atomically when this proposal is created"},` +
 	`"host":{"type":"string","maxLength":100,"description":"Optional, run proposals only: one of the account's hosts to start the run on instead of the workflow's, or \"auto\" to let the queue place it on any connected host with its repository and room; empty means the same, the one with the most room, and a named host is waited for"},` +
 	`"repo":{"type":"string","maxLength":1000,"description":"Optional, run proposals only: explicit repository directory on the target host; skips the project finder for match-mode workflows"},` +
+	`"autoApprove":{"type":"boolean","description":"Optional: true claims the owner's pre-approval (an agent approval token in the X-Intelligence-Agent-Token header) and is refused without one that covers this; ` +
+	`false always waits for the owner; left out, it applies when covered and waits otherwise"},` +
+	`"idempotencyKey":{"type":"string","maxLength":255,"description":"Optional: a key of yours for this request; sending the same request with it again returns the first proposal and does nothing twice"},` +
 	`"dependsOn":{"type":"array","items":{"type":"string"},"description":"Optional, run proposals only: upstream run or run-proposal UUIDs to wait on after approval"},` +
 	`"dependencyCondition":{"type":"string","enum":[` +
 	`"on_success",` +

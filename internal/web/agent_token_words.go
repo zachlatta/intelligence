@@ -160,6 +160,10 @@ func agentTokenDo(action, scope string, session bool) (do, risk string) {
 		return "approve proposed runs", tokenHighRisk
 	case workflow.AgentTokenProposalApprovePrivileged:
 		return pick("approve changes to workflows and bots", "approve changes to workflows"), tokenHighRisk
+	case workflow.AgentTokenProposalAutoApprove:
+		return "start the runs it proposes itself", tokenHighRisk
+	case workflow.AgentTokenProposalAutoApprovePrivileged:
+		return "make the workflow changes it proposes itself", tokenHighRisk
 	case workflow.AgentTokenProposalReject:
 		return "reject proposals", ""
 	case workflow.AgentTokenProposalEdit:
@@ -258,6 +262,22 @@ func agentTokenText(action, scope string, session bool) string {
 			return "Also approves proposals that create, change or delete a workflow that works only in that repository." + never
 		}
 		return "Also approves proposals that change or delete " + proposals + "." + never
+	case workflow.AgentTokenProposalAutoApprove, workflow.AgentTokenProposalAutoApprovePrivileged:
+		if all {
+			return "Works only for one repository or named workflows: the server refuses it with this scope."
+		}
+		if action == workflow.AgentTokenProposalAutoApprovePrivileged {
+			what := "change or delete " + proposals
+			if scope == workflow.AgentTokenScopeRepo {
+				what = "create, change or delete a workflow that works only in that repository"
+			}
+			return "Its own proposals to " + what + " are made at once, without asking you. You can undo each. Never one that changes where the workflow works, what starts it, its secrets and data, or a sign-off."
+		}
+		of := "a run of " + proposals
+		if scope == workflow.AgentTokenScopeRepo {
+			of = "a run in that repository"
+		}
+		return "Its own proposals to start " + of + " start at once, without asking you. Each stays on record with this token. Never one that asks you for secrets or picks its own computer."
 	case workflow.AgentTokenProposalReject:
 		return "Rejects a waiting proposal for " + proposals + ", with a reason you can read."
 	case workflow.AgentTokenProposalEdit:
@@ -285,6 +305,9 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	workflow.AgentTokenProposalEdit:     {"Rewrote the proposal", "rewrite the proposal", "proposal"},
 	workflow.AgentTokenProposalWithdraw: {"Withdrew the proposal", "withdraw the proposal", "proposal"},
 	"proposal-pass":                     {"Passed to you the proposal", "pass to you the proposal", "proposal"},
+
+	workflow.AgentTokenProposalAutoApprove:           {"Started what it proposed in", "start what it proposed in", "proposal"},
+	workflow.AgentTokenProposalAutoApprovePrivileged: {"Made the change it proposed in", "make the change it proposed in", "proposal"},
 
 	bot.ActionBotCreate:          {"Made the bot", "make a bot", "bot"},
 	bot.ActionBotUpdate:          {"Changed the bot", "change the bot", "bot"},

@@ -772,7 +772,16 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		if err != nil {
 			return err
 		}
-		return auditBot(ctx, tx, "bot.create", nil, out, now)
+		if err := auditBot(ctx, tx, "bot.create", nil, out, now); err != nil {
+			return err
+		}
+		given := map[string]string{}
+		for _, f := range seeds {
+			if f.origin == actor.Origin {
+				given[f.path] = f.content
+			}
+		}
+		return s.recordDirect(ctx, tx, account, actor, actions, ActionBotCreate, ActionBotCreate, "Make the bot "+out.Name, nil, snapshotFromBot(out, false, given))
 	})
 	return out, err
 }
@@ -824,6 +833,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 			return err
 		}
 		before := b
+		var demoted string
 		var quiet QuietHours
 		_ = json.Unmarshal(b.QuietHours, &quiet)
 		set := func(dst *string, v *string) {
@@ -897,7 +907,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		}
 		if b.Primary {
 			// Promoting this bot to primary cleanly demotes any previous primary bot in one transaction.
-			if _, err := demoteOtherPrimary(ctx, tx, account, b.ID, s.now()); err != nil {
+			if demoted, err = demoteOtherPrimary(ctx, tx, account, b.ID, s.now()); err != nil {
 				return err
 			}
 		}
@@ -913,7 +923,8 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotUpdate, b.ID)
+		if err != nil {
 			return err
 		}
 		if err := publish(ctx, tx, account, b.ID); err != nil {
@@ -923,7 +934,12 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if err != nil {
 			return err
 		}
-		return auditBot(ctx, tx, "bot.update", &before, out, s.now())
+		if err := auditBot(ctx, tx, "bot.update", &before, out, s.now()); err != nil {
+			return err
+		}
+		was, is := snapshotFromBot(before, false, nil), snapshotFromBot(out, false, nil)
+		is.PreviousPrimaryBotID = demoted
+		return s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, ActionBotUpdate, "Change the bot "+out.Name, &was, is)
 	})
 	return out, err
 }
@@ -937,11 +953,19 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 		if err != nil {
 			return err
 		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotDelete, b.ID); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotDelete, b.ID)
+		if err != nil {
 			return err
 		}
-		_, err = archiveBot(ctx, tx, account, b.ID, actor.Name, s.now())
-		return err
+		now := s.now()
+		ended, err := archiveBot(ctx, tx, account, b.ID, actor.Name, now)
+		if err != nil {
+			return err
+		}
+		was, at := snapshotFromBot(b, false, nil), now.UTC()
+		is := was
+		is.Deleted, is.Status, is.Primary, is.UpdatedAt, is.EndedRoutines = true, StatusArchived, false, &at, ended
+		return s.recordDirect(ctx, tx, account, actor, actions, ActionBotDelete, ActionBotDelete, "Archive the bot "+b.Name, &was, is)
 	})
 }
 

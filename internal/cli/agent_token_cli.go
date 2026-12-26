@@ -29,7 +29,7 @@ time he allows (README, Agent approval tokens).
 
   request --scope all|repo|workflow|workflows|run [--repo <path>|.|origin|<host/owner/name>]
           [--workflow <id>[,<id>...]]... [--run <id>]
-          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,bot_edit,bot_delete,bot_unarchive
+          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,proposal-auto-approve,proposal-auto-approve-privileged,bot_edit,bot_delete,bot_unarchive
           [--launch-repo <repo>]...
           [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The
@@ -44,7 +44,11 @@ time he allows (README, Agent approval tokens).
                                 (intelligence hosts bot-turns), and requires --scope all.
                                 bot_delete archives/deletes bots and requires --scope all.
                                 bot_unarchive brings archived bots back, which bot_delete does not
-                                allow, and requires --scope all. All asked
+                                allow, and requires --scope all. proposal-auto-approve has your own
+                                proposals to start runs in scope apply as you file them (intelligence
+                                workflow propose --auto-approve), and proposal-auto-approve-privileged
+                                your workflow changes too; both need a repository or named workflows,
+                                not --scope all. All asked
                                 actions start checked in Zach's review; he may uncheck any. --repo names
                                 exactly one repository: . is this checkout's path (what a V1 run's selected checkout matches), origin its remote
                                 as host/owner/name (what a V2 run's repository URL matches); a bare
@@ -418,6 +422,7 @@ type agentTokenClient struct {
 	stdout, stderr io.Writer
 	client         *http.Client
 	sleep          func(time.Duration)
+	approval       string // an agent approval token shown beside the host's key (AgentTokenHeader)
 	botTurn        string // the bot's turn it runs in, shown with this host's key beside a token (HostKeyHeader)
 }
 
@@ -495,6 +500,9 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	req.Header.Set("User-Agent", caller.UserAgent)
 	if agent != "" {
 		req.Header.Set(workflow.AgentHeader, agent)
+	}
+	if c.approval != "" {
+		req.Header.Set(workflow.AgentTokenHeader, c.approval)
 	}
 	if c.botTurn != "" {
 		req.Header.Set(workflow.HostKeyHeader, key)

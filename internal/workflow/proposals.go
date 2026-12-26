@@ -55,7 +55,7 @@ type ProposalRequest struct {
 	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete, bot_unarchive).
 	BotID         string          `json:"botId,omitempty"`
 	BotSlug       string          `json:"botSlug,omitempty"`
-	BotIDs        []string        `json:"botIds,omitempty"` // of a bot_update for several, ids or slugs: ProposeEach
+	BotIDs        []string        `json:"botIds,omitempty"` // of a bot_update for several, ids or slugs: File
 	BaseUpdatedAt string          `json:"baseUpdatedAt,omitempty"`
 	Bot           json.RawMessage `json:"bot,omitempty"`
 	Post          json.RawMessage `json:"post,omitempty"` // of a channel_post: bot.ProposedPost
@@ -80,6 +80,12 @@ type ProposalRequest struct {
 	SecretSlots []SecretRequest `json:"secretSlots,omitempty"`
 	// Check is the check that a bot's turn made of it first (README, Bots: Check before asking). It grants nothing.
 	Check string `json:"check,omitempty"`
+	// AutoApprove says what becomes of a proposal that a grant shown with it could pre-approve (File): true claims
+	// the approval, so the request is refused without it; false has it wait for the owner all the same; left out,
+	// it is applied when a grant covers it and waits when none does.
+	AutoApprove *bool `json:"autoApprove,omitempty"`
+	// IdempotencyKey, once used, gives the same agent's same request the proposal it filed then.
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 }
 
 type proposalFilerAgentKey struct{}
@@ -175,10 +181,7 @@ func (e *Engine) auditProposal(ctx context.Context, tx pgx.Tx, account int64, id
 // MaxBotsAtOnce is the most bots that one request proposes a change for, and one decision takes.
 const MaxBotsAtOnce = 100
 
-// FiledProposal is a proposal of a request for several bots, and the bot it is for as the request names it.
-type FiledProposal struct{ Bot, ID string }
-
-// Propose records a reviewed workflow edit or run request without applying it.
+// Propose records a reviewed workflow edit or run request without applying it, whatever the filer may do (File).
 func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r ProposalRequest) (string, error) {
 	if r.BotIDs != nil {
 		return "", bad("one proposal is for one bot: botIds files several")
@@ -190,45 +193,6 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 		return err
 	})
 	return id, err
-}
-
-// ProposeEach proposes the bot_update r for each bot that r.BotIDs names: for all of them or for none.
-func (e *Engine) ProposeEach(ctx context.Context, account int64, proposer string, r ProposalRequest) ([]FiledProposal, error) {
-	switch {
-	case r.Operation != "bot_update":
-		return nil, bad("botIds is only supported for bot_update")
-	case r.BotID != "" || r.BotSlug != "":
-		return nil, bad("give either botIds, or botId or botSlug for one bot")
-	case r.BaseUpdatedAt != "" || r.ReplacesID != "":
-		return nil, bad("baseUpdatedAt and replacesId go with one bot, not with botIds")
-	case len(r.BotIDs) == 0 || len(r.BotIDs) > MaxBotsAtOnce:
-		return nil, bad("botIds names 1 to %d bots", MaxBotsAtOnce)
-	}
-	refs := r.BotIDs
-	r.BotIDs = nil
-	filed := make([]FiledProposal, 0, len(refs))
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		named := map[string]string{} // by the bot's id, how the request names it
-		for _, ref := range refs {
-			if r.BotID = strings.TrimSpace(ref); r.BotID == "" {
-				return bad("botIds names each bot by its id or slug")
-			}
-			id, botID, err := e.proposeTx(ctx, tx, account, proposer, r)
-			if err != nil {
-				return ofBot(r.BotID, err)
-			}
-			if other, twice := named[botID]; twice {
-				return bad("botIds names one bot twice: %s and %s", other, r.BotID)
-			}
-			named[botID] = r.BotID
-			filed = append(filed, FiledProposal{Bot: r.BotID, ID: id})
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return filed, nil
 }
 
 // ofBot says which of several bots err is about, and that none was proposed for.
@@ -557,7 +521,8 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		var ownerBotID, ownerBotSlug string
 		if r.Operation == "run" {
 			var oerr error
-			ownerBotID, ownerBotSlug, oerr = resolveBotOwnerTx(ctx, tx, account, "", filedByAgent, r.ProposedBy, proposer)
+			sessionBot, _ := ownerBotFrom(ctx)
+			ownerBotID, ownerBotSlug, oerr = resolveBotOwnerTx(ctx, tx, account, sessionBot, filedByAgent, r.ProposedBy, proposer)
 			if oerr != nil {
 				return oerr
 			}

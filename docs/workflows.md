@@ -87,8 +87,8 @@ eligible host fails atomically and leaves the draft intact. Discussion never app
 }
 ```
 
-To propose a run, use the same route (or MCP `propose_mutation`, whose proposals only Zach approves, never an
-agent token or bot session: Who filed a proposal, below) with:
+To propose a run, use the same route (or MCP `propose_mutation`, whose proposals wait for Zach, never for another
+agent's token or bot's session: Who filed a proposal, below; one that a grant covers is applied at once: Pre-approved proposals, below) with:
 
 ```json
 {"operation":"run","workflowId":"<workflow UUID>","input":"The full task to perform","summary":"Why this run is needed"}
@@ -2147,7 +2147,7 @@ bot proposals have neither, so only an `all` scope covers them; a `workflow_upda
 every workflow it changes is, and no token or bot session approves a `schedule_update`).
 Each proposal permission is off by default and shown as its own checkbox with a one-line risk note
 on `/agent-tokens`. A token or bot session never approves a proposal its own agent or bot filed or
-edited itself, never approves a run proposal that declares secret slots (Zach approves it, and
+edited itself (what Zach granted for its own is applied as it is filed: Pre-approved proposals, below), never approves a run proposal that declares secret slots (Zach approves it, and
 may fill them, in Intelligence), never approves proposals that create or change a workflow,
 bot, schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
@@ -2202,6 +2202,45 @@ recorded". CLIs from before it send no session and Go's own `User-Agent` (`Go-ht
 UTC (`caller.OldCLIsUntil`) their uses with no name still go through, recorded without one, so that hosts that are
 away can update first (Self-update). Any other caller with no name is refused already.
 
+<a id="pre-approved-proposals"></a>
+**Pre-approved proposals** (`internal/workflow/proposal_preapproval.go`). Every change an agent makes is on one
+record, `workflow_proposals`. One that a grant of Zach's covers is approved and applied in the transaction that files
+it, on his behalf, so no other bot and no person is asked again; any other waits for him.
+
+- *Showing the grant.* An agent sends its token as `X-Intelligence-Agent-Token` beside its own credential, on
+  `POST /api/workflow-proposals` (host key) or on the MCP request that calls `propose_mutation`; it is never an
+  argument, and never kept. A bot shows none: `POST /api/bot-turns/{id}/proposals`, or `X-Intelligence-Bot-Turn` on
+  the first route for a bot that is not in a container, uses its live session. `intelligence workflow propose <file>|-` and `intelligence
+  bot propose` do it with `--token`, `--token-file`, `INTELLIGENCE_AGENT_TOKEN`, or the turn they run in.
+- *What covers what.* The direct grants cover the same change as a proposal: `launch` a run of its workflows (in its
+  launch repositories), `create` a new workflow or non-primary bot, and, with scope `all`, `bot_edit`, `bot_delete` and
+  `bot_unarchive` theirs. `proposal-auto-approve` covers the agent's own runs in its repository or
+  workflows, and `proposal-auto-approve-privileged` (which needs it) its own changes to workflows there, and a new
+  workflow fixed to that repository. Both are asked for and granted by name, only for a `repo`,
+  `workflow` or `workflows` scope (400 otherwise), and a bot's session may hold them. `proposal-approve` never
+  covers an agent's own proposal. A session never covers a change to a bot.
+- *Never pre-approved, whatever the grant.* Secret slots; a host the agent picks; an automatic trigger; new or changed `secrets` or
+  `pdw`, project, host or runtime; a changed sign-off policy or sign-off step, or steps added, dropped or moved before the
+  last one; a workflow with model variants outside the scope; About you and emergency notices of a bot. No proposal
+  makes, changes or approves a token, so no grant can widen itself or make another.
+- *`autoApprove`.* Left out, the proposal is applied when covered and waits otherwise, with why in
+  `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
+  filed (401 for an expired or revoked token or no session, 403 out of scope), and the refusal is in
+  `agent_approval_token_uses` when the token is known. `false` has Zach review it all the same.
+- *Retries.* `idempotencyKey`, or an `Idempotency-Key` header, makes the same request from the same agent answer with
+  the proposal it filed first (200, `replayed`); for another request it is refused (409).
+- *The answer.* `status` (`applied` or `pending`), `autoApproved`, `onBehalfOf`, `agentTokenId`, `grant`, and
+  `startedRunId`, `workflowId` or `botId`.
+- *On record.* `workflow_proposals.auto_approved_action` is the grant, with `decided_agent_token_id`, `decided_agent_id`,
+  `filed_by_agent_id`, `before_state` and `after_state`; its `approved` event has `on_behalf_of`, the token, and the bot and turn; the
+  token's use names the proposal. Undo works as for any other. A bot's files written so are kept as an agent's words, not the owner's.
+- *Direct routes.* A launch, a workflow made with `create`, and a token's change to a bot's settings, files or archive leave the
+  same record (`proposer` `agent-token:<id>`). Routines are not proposals yet: `agent_approval_token_uses` has them.
+
+What agents approved of their own, and the grant for each:
+`SELECT id, operation, filed_by_agent_id, auto_approved_action, decided_agent_token_id FROM workflow_proposal_status
+WHERE auto_approved_action <> '' ORDER BY decided_at DESC`.
+
 **A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by
 UUID; none deleted, none another account's: each is refused, 400, naming it, when asked for and
 when approved). It covers every run of those workflows: runs already in progress, including one
@@ -2252,7 +2291,7 @@ belongs to the bot, is live from Zach's approval with nothing to claim, and only
 turns use (Bots, Agent sessions, below).
 
 **Upgrades never widen.** Tokens and requests from before `launch`, `create`, `bot_edit`,
-`bot_delete` and `bot_unarchive` keep exactly the scope and actions they had; approving a request as asked grants only
+`bot_delete`, `bot_unarchive` and `proposal-auto-approve` keep exactly the scope and actions they had; approving a request as asked grants only
 the actions it asked for (and narrowing a request's scope off `all` refuses `bot_edit`/`bot_delete`/`bot_unarchive`).
 
 **One repository means one.** A repo scope names exactly one repository, kept in one of two
@@ -2269,7 +2308,7 @@ selected its repository yet is covered by no repo scope.
 
 1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|workflows|run
    [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>[,<id>...]]... [--run <id>]
-   --actions approve,deny,input,launch,create,bot_edit,bot_delete,bot_unarchive [--launch-repo <repo>]... [--ttl 1h]
+   --actions approve,deny,input,launch,create,proposal-auto-approve,bot_edit,bot_delete,bot_unarchive [--launch-repo <repo>]... [--ttl 1h]
    [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key, JSON
    `{"scope", "scopeValue", "workflows", "actions", "launchRepos", "ttl", "reason"}`). The
    scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out; several

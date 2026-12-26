@@ -109,6 +109,10 @@ include --reason saying which request of the owner's this belongs to, and make t
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
   intelligence bot propose delete <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>]
   intelligence bot propose unarchive <bot> --summary <text> [--slug <new slug>] [--base-updated-at <RFC3339>]
+      Each takes [--auto-approve] [--token <id>] [--token-file <path>] [--idempotency-key <key>]: with an agent
+      approval token (also $INTELLIGENCE_AGENT_TOKEN) of scope all that covers the change (create, bot_edit,
+      bot_delete, bot_unarchive), it is applied at once (status applied). --auto-approve refuses it otherwise;
+      without that flag it waits for the owner. A bot's own session never covers a change to a bot.
   intelligence bot propose post --channel <channel> --topic <title> --text <text>|@<file>|- --summary <text> [--ref <ref>]... [--owner <bot>] [--reason <text>] [--check <id>]
   intelligence bot propose post --topic-id <topic id> --text <text>|@<file>|- --summary <text> [--ref <ref>]... [--check <id>]
       A message for Channels that the owner posts in their name by approving it (only they can): @<slug> in it wakes that
@@ -228,7 +232,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
 
 The bot's agent session, inside a turn (README, Bots: Agent sessions): ask the owner once, send them the
 approval link, and once they approve it every later turn of this bot manages runs and proposals within it. No token to keep:
-  intelligence bot session request --turn <id> --actions approve,deny,input[,launch,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged]
+  intelligence bot session request --turn <id> --actions approve,deny,input[,launch,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,proposal-auto-approve,proposal-auto-approve-privileged]
       (--scope all | --workflow <id>[,<id>...]... | --repo <path>|.|origin|<host/owner/name> | --run <id>)
       [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
   intelligence bot session status|revoke --turn <id>
@@ -261,6 +265,9 @@ approval link, and once they approve it every later turn of this bot manages run
   intelligence bot queue stop|start --turn <id> --repo <host/owner/name> [--why <text>|@<file>|-]
       Only a bot the owner named for it on /queue may do these, one list for stop and start, another for first.
       All need a session that allows input.
+  intelligence workflow propose --turn <id> <file.json>|- [--auto-approve]
+      Your own proposal, applied at once when the session covers it (launch, or proposal-auto-approve in its scope).
+      No other bot needs to approve it, and none is asked to. What the session does not cover waits for the owner.
   intelligence bot proposals approve --turn <id> --proposal <id or prefix> [--revision <n>]
   intelligence bot proposals pass --turn <id> --proposal <id or prefix> --revision <n> --why <text>|@<file>|-
   intelligence bot proposals reject --turn <id> --proposal <id or prefix> [--revision <n>] --why <text>|@<file>|-
@@ -334,8 +341,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"ls", "list", "show", "reply", "request", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: ls, show, reply, request, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
+	if inContainer && !slices.Contains([]string{"ls", "list", "show", "reply", "request", "advise", "delegate", "goal", "quiet", "check", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "propose", "proposals", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: ls, show, reply, request, advise, delegate, goal, quiet, check, notify, file, routine, profile, done, fail, session, runs, queue, propose, proposals, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -363,6 +370,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	baseUpdatedAt := str("base-updated-at")
 	primary := fs.Bool("primary", false, "")
 	ownerMain, postsToMain := fs.Bool("owner-main", false, ""), fs.Bool("posts-to-main", false, "")
+	autoApprove := fs.Bool("auto-approve", false, "")
 	allowEmergency := fs.Bool("allow-emergency", false, "")
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
 	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
@@ -788,7 +796,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		default:
 			return usage(fmt.Errorf("propose %q: want create, update, delete, unarchive or post", sub))
 		}
-		return c.printJSON(c.do(http.MethodPost, "/api/workflow-proposals", "", req))
+		a, err := c.propose(req, proposeFlags{auto: *autoApprove, autoGiven: visited["auto-approve"], tokenFile: *tokenFile, tokenID: *tokenID, idempotencyKey: *idem, turn: *turn})
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return c.printJSON(a)
 	case "message":
 		ref, err := bot()
 		if err != nil {

@@ -378,30 +378,28 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 					"Launch it with --after-condition on_any_finish if it should run all the same, or after another run", strings.TrimRight(oneLine(formatBlockedDepsReason(ev.blocked)), "."))
 			}
 		}
-		if len(cur.LaunchRepos) > 0 {
-			var runRepo, repoURL, requested string
-			if err := tx.QueryRow(ctx, `SELECT coalesce(repo, ''), coalesce(repo_url, ''), coalesce(requested_repo, '') FROM workflow_runs WHERE id = $1`, runID).Scan(&runRepo, &repoURL, &requested); err != nil {
-				return err
-			}
-			have := runAgentTokenRepo(runRepo, repoURL)
-			if have == "" {
-				have = runAgentTokenRepo(requested, "")
-			}
-			if have == "" && len(deps) > 0 { // known only when it is released, which no one checks against the token
-				return forbidden("this agent approval token launches only in %s, and this run's repository would be chosen only once it starts: name it (repo), or launch it when the runs before it have ended", strings.Join(cur.LaunchRepos, ", "))
-			}
-			if have == "" {
-				return forbidden("this agent approval token launches only in %s: name the repository (repo)", strings.Join(cur.LaunchRepos, ", "))
-			}
-			if !slices.Contains(cur.LaunchRepos, have) {
-				return forbidden("this agent approval token launches only in %s; this run would work in %s", strings.Join(cur.LaunchRepos, ", "), have)
-			}
+		have, waits, err := runRepoTx(ctx, tx, runID)
+		if err != nil {
+			return err
+		}
+		if err := cur.checkLaunchRepo(have, waits); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, idempotency_key, request_hash, bot_turn_id)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10)`, cur.ID, cur.Account, runID, workflowID, AgentTokenLaunch, agentID, e.Now(), idem, hash, botTurnOf(ctx)); err != nil {
+			return err
+		}
+		state, err := workflowState(ctx, tx, cur.Account, workflowID)
+		if err != nil {
+			return err
+		}
+		snap, _ := json.Marshal(state)
+		if err := RecordDirectWriteTx(ctx, tx, e.Now(), DirectWrite{Account: cur.Account, TokenID: cur.ID, TokenBotID: cur.BotID, AgentID: agentID, Grant: AgentTokenLaunch,
+			Operation: "run", Summary: input, Input: input, Repo: repo, WorkflowID: workflowID, RunID: runID, Before: snap, Proposed: snap, After: snap,
+			OwnerBotID: ownerBotID, OwnerBotSlug: ownerBotSlug}); err != nil {
 			return err
 		}
 		out = AgentTokenResult{RunID: runID, WorkflowID: workflowID, Note: note}
@@ -482,7 +480,7 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
 		}
-		id, _, err := e.applyWorkflowState(ctx, tx, cur.Account, "", nil, &WorkflowState{Name: req.Name, Description: req.Description, Definition: d})
+		id, made, err := e.applyWorkflowState(ctx, tx, cur.Account, "", nil, &WorkflowState{Name: req.Name, Description: req.Description, Definition: d})
 		if err != nil {
 			return err
 		}
@@ -494,6 +492,11 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, workflow_id, action, agent_id, at, allowed, idempotency_key, request_hash)
 			VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8)`, cur.ID, cur.Account, id, AgentTokenCreate, agentID, e.Now(), idem, hash); err != nil {
+			return err
+		}
+		snap, _ := json.Marshal(made)
+		if err := RecordDirectWriteTx(ctx, tx, e.Now(), DirectWrite{Account: cur.Account, TokenID: cur.ID, AgentID: agentID, Grant: AgentTokenCreate,
+			Operation: "create", Summary: "Make the workflow " + made.Name, WorkflowID: id, Proposed: snap, After: snap}); err != nil {
 			return err
 		}
 		out = AgentTokenResult{WorkflowID: id}

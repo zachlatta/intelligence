@@ -432,7 +432,8 @@ func (s *Store) Unarchive(ctx context.Context, account int64, actor Actor, ref, 
 		if err != nil {
 			return err
 		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotUnarchive, b.ID); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotUnarchive, b.ID)
+		if err != nil {
 			return err
 		}
 		if !archived {
@@ -444,7 +445,9 @@ func (s *Store) Unarchive(ctx context.Context, account int64, actor Actor, ref, 
 			return err
 		}
 		out.Notes = c.notes()
-		return nil
+		was, is := snapshotFromBot(b, true, nil), snapshotFromBot(out.Bot, false, nil)
+		is.ComesBack, is.StaysEnded = c.back(), c.notes()
+		return s.recordDirect(ctx, tx, account, actor, actions, ActionBotUnarchive, ActionBotUnarchive, "Bring back the bot "+b.Name, &was, is)
 	})
 	if err != nil {
 		return Unarchived{}, err

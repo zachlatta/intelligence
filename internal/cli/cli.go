@@ -142,8 +142,14 @@ The agents of a workflow run move it with these, on the run's host:
   saved-work --run <id> --out <file>   on the home host of a run that stopped on its way off a burst devbox: write the
                                        branch Intelligence keeps of it to a new git bundle
 
-  propose <file.json>|-                propose a workflow change or run; prints its approval URL, and a
+  propose <file.json>|- [--auto-approve] [--token <id>] [--token-file <path>] [--idempotency-key <key>] [--turn <id>]
+                                      propose a workflow change or run; prints its approval URL, and a
                                       warning when the run names a burst devbox, which has no PDW or vault login
+                                      It is applied at once (status applied) when an agent approval token (named, or in
+                                      $INTELLIGENCE_AGENT_TOKEN) or, in a bot's turn, the bot's session covers it, and
+                                      waits for the owner otherwise. --auto-approve refuses it instead of waiting;
+                                      --auto-approve=false has the owner review it all the same. A retry with one key
+                                      files it once
   withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
   answer-proposal --proposal <id> --question <id> --note <file>|- [--reopen]
                                       post a dispatched question's Markdown answer
@@ -196,8 +202,10 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		}
 	} else if len(args) > 0 && args[0] == "answer-proposal" {
 		path, body, err = parseAnswerProposalCLI(args[1:], stdin)
-	} else if len(args) > 0 && (args[0] == "propose" || args[0] == "withdraw") {
-		path, body, warnings, err = parseProposalCLI(args, stdin)
+	} else if len(args) > 0 && args[0] == "propose" {
+		return proposeCLI(ctx, args[1:], getenv, stdin, stdout, stderr, client)
+	} else if len(args) > 0 && args[0] == "withdraw" {
+		path, body, warnings, err = parseWithdrawCLI(args, stdin)
 	} else {
 		var m moveRequest
 		var run string
@@ -457,31 +465,7 @@ func parseAnswerProposalCLI(args []string, stdin io.Reader) (string, []byte, err
 	return "/api/workflow-proposals/" + *proposal + "/comments/agent", body, nil
 }
 
-func parseProposalCLI(args []string, stdin io.Reader) (string, []byte, []string, error) {
-	if args[0] == "propose" {
-		if len(args) != 2 {
-			return "", nil, nil, errors.New("propose needs <file.json> (or - for standard input)")
-		}
-		var b []byte
-		var err error
-		if args[1] == "-" {
-			b, err = io.ReadAll(io.LimitReader(stdin, 1<<20+1))
-		} else {
-			var f *os.File
-			f, err = os.Open(args[1])
-			if err == nil {
-				defer f.Close()
-				b, err = io.ReadAll(io.LimitReader(f, 1<<20+1))
-			}
-		}
-		if err != nil {
-			return "", nil, nil, err
-		}
-		if len(b) > 1<<20 || !json.Valid(b) {
-			return "", nil, nil, errors.New("proposal must be JSON, at most 1 MiB")
-		}
-		return "/api/workflow-proposals", b, nil, nil
-	}
+func parseWithdrawCLI(args []string, stdin io.Reader) (string, []byte, []string, error) {
 	var id, reason string
 	fs := flag.NewFlagSet("withdraw", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

@@ -209,10 +209,12 @@ document.addEventListener("change", (event) => {
   // Approving changes needs approving runs, so the two go together.
   if (target instanceof HTMLInputElement && target.name === "actions") {
     const pair = (value: string): HTMLInputElement | undefined => boxes(form, "actions").find((b) => b.value === value);
-    const runs = pair("proposal-approve");
-    const changes = pair("proposal-approve-privileged");
-    if (runs && changes && target === runs && !runs.checked) changes.checked = false;
-    if (runs && changes && target === changes && changes.checked) runs.checked = true;
+    for (const base of ["proposal-approve", "proposal-auto-approve"]) {
+      const runs = pair(base);
+      const changes = pair(base + "-privileged");
+      if (runs && changes && target === runs && !runs.checked) changes.checked = false;
+      if (runs && changes && target === changes && changes.checked) runs.checked = true;
+    }
   }
   if (target instanceof HTMLSelectElement && target.name === "scope") {
     // The value asked for names something only at the scope asked for.

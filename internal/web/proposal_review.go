@@ -365,6 +365,7 @@ func (p proposalView) AdviceSpeaker() string {
 
 type proposalEventView struct {
 	Kind, Actor, ActorAgentID, AgentTokenID, Reason string
+	Grant                                           string // of an approval as it was filed: the action that pre-approved it
 	Revision                                        int
 	OnBehalfOf                                      bool
 	At                                              time.Time
@@ -763,7 +764,8 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		rows, err = v.pool.Query(r.Context(), `SELECT kind, actor, actor_agent_id, coalesce(agent_token_id::text, ''), coalesce(revision, 0), reason, on_behalf_of, at
+		rows, err = v.pool.Query(r.Context(), `SELECT kind, actor, actor_agent_id, coalesce(agent_token_id::text, ''), coalesce(revision, 0), reason, on_behalf_of, at,
+				CASE WHEN kind = 'approved' THEN (SELECT p.auto_approved_action FROM workflow_proposals p WHERE p.id = proposal_id) ELSE '' END
 			FROM workflow_proposal_events WHERE proposal_id = $1 ORDER BY id`, id)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -771,7 +773,7 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		ps[0].Events, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalEventView, error) {
 			var ev proposalEventView
-			err := row.Scan(&ev.Kind, &ev.Actor, &ev.ActorAgentID, &ev.AgentTokenID, &ev.Revision, &ev.Reason, &ev.OnBehalfOf, &ev.At)
+			err := row.Scan(&ev.Kind, &ev.Actor, &ev.ActorAgentID, &ev.AgentTokenID, &ev.Revision, &ev.Reason, &ev.OnBehalfOf, &ev.At, &ev.Grant)
 			return ev, err
 		})
 		if err != nil {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -17,14 +18,25 @@ func (a *app) proposalURL(r *http.Request, id string) string {
 	return requestOrigin(a.cfg, r) + "/workflow-proposals/" + id
 }
 
-// proposedAnswer is what the proposer hears: the proposal, and where the owner decides it. Of a change for
-// several bots (botIds) it is the first one, whose page shows all that are the same change, with each in Proposals.
+// proposedAnswer is what the proposer hears: the proposal, and where the owner decides it, or, when a grant of
+// the owner's pre-approved it, what it made. Of a change for several bots (botIds) it is the first one, whose
+// page shows all that are the same change, with each in Proposals.
 type proposedAnswer struct {
-	ID          string        `json:"id"`
-	ApprovalURL string        `json:"approvalURL"`
-	EmbedURL    string        `json:"embedURL,omitempty"` // the MCP tool's, for the card in the chat
-	Warning     string        `json:"warning,omitempty"`
-	Proposals   []proposedBot `json:"proposals,omitempty"`
+	ID           string        `json:"id"`
+	Status       string        `json:"status"` // pending, or applied when autoApproved
+	ApprovalURL  string        `json:"approvalURL"`
+	EmbedURL     string        `json:"embedURL,omitempty"` // the MCP tool's, for the card in the chat
+	Warning      string        `json:"warning,omitempty"`
+	AutoApproved bool          `json:"autoApproved"`
+	OnBehalfOf   bool          `json:"onBehalfOf,omitempty"` // approved for the owner, with agentTokenId and its action grant
+	AgentTokenID string        `json:"agentTokenId,omitempty"`
+	Grant        string        `json:"grant,omitempty"`
+	StartedRunID string        `json:"startedRunId,omitempty"`
+	WorkflowID   string        `json:"workflowId,omitempty"`
+	BotID        string        `json:"botId,omitempty"`
+	Replayed     bool          `json:"replayed,omitempty"`         // filed by an earlier request with the same idempotency key
+	Note         string        `json:"autoApprovalNote,omitempty"` // why it waits, when it might have been pre-approved
+	Proposals    []proposedBot `json:"proposals,omitempty"`
 }
 
 type proposedBot struct {
@@ -33,27 +45,35 @@ type proposedBot struct {
 	ApprovalURL string `json:"approvalURL"`
 }
 
-// propose files req as proposer's, for each bot when it names several.
-func (a *app) propose(ctx context.Context, r *http.Request, account int64, proposer string, req workflow.ProposalRequest) (proposedAnswer, error) {
+// propose files req as proposer's, for each bot when it names several, and applies it at once when with covers it.
+func (a *app) propose(ctx context.Context, r *http.Request, account int64, proposer string, req workflow.ProposalRequest, with workflow.Preapproval) (proposedAnswer, error) {
+	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
+		if named := strings.TrimSpace(req.IdempotencyKey); named != "" && named != key {
+			return proposedAnswer{}, &workflow.Refusal{Msg: "idempotencyKey and the Idempotency-Key header differ: send one"}
+		}
+		req.IdempotencyKey = key
+	}
+	filing, err := a.wf.File(ctx, account, proposer, req, with)
+	if err != nil {
+		return proposedAnswer{}, err
+	}
+	first := filing.Proposals[0]
+	out := proposedAnswer{ID: first.ID, Status: first.Status, ApprovalURL: a.proposalURL(r, first.ID),
+		AutoApproved: filing.Grant != "", OnBehalfOf: filing.Grant != "", AgentTokenID: filing.TokenID, Grant: filing.Grant,
+		StartedRunID: first.StartedRunID, WorkflowID: first.WorkflowID, BotID: first.BotID, Replayed: filing.Replayed, Note: filing.Note}
 	if req.BotIDs == nil {
-		id, err := a.wf.Propose(ctx, account, proposer, req)
-		if err != nil {
-			return proposedAnswer{}, err
-		}
-		return proposedAnswer{ID: id, ApprovalURL: a.proposalURL(r, id), Warning: a.proposalHostWarning(ctx, req)}, nil
+		out.Warning = a.proposalHostWarning(ctx, req)
+		return out, nil
 	}
-	filed, err := a.wf.ProposeEach(ctx, account, proposer, req)
-	var out proposedAnswer
-	for i, p := range filed {
-		one := proposedBot{Bot: p.Bot, ID: p.ID, ApprovalURL: a.proposalURL(r, p.ID)}
-		if i == 0 {
-			out.ID, out.ApprovalURL = one.ID, one.ApprovalURL
-		}
-		out.Proposals = append(out.Proposals, one)
+	for _, p := range filing.Proposals {
+		out.Proposals = append(out.Proposals, proposedBot{Bot: p.Bot, ID: p.ID, ApprovalURL: a.proposalURL(r, p.ID)})
 	}
-	return out, err
+	return out, nil
 }
 
+// proposeWorkflow: POST /api/workflow-proposals (workflow.ProposalRequest) with a host's key, and an agent
+// approval token (X-Intelligence-Agent-Token) or the bot turn it is from (X-Intelligence-Bot-Turn) for a change
+// that a grant pre-approves: 201, or 200 for a request made before with the same idempotency key.
 func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req workflow.ProposalRequest
@@ -65,17 +85,96 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 			botAnswer(w, err)
 			return
 		}
-		ctx = workflow.WithProposalFilerAgent(ctx, r.Header.Get(workflow.AgentHeader))
-		out, err := a.propose(ctx, r, acct.ID, "host:"+host, req)
+		ctx, with, err := a.hostPreapproval(r.WithContext(ctx), acct.ID, host, &req)
 		if err != nil {
 			workflowError(w, err)
 			return
 		}
-		w.Header().Set("Location", out.ApprovalURL)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(201)
-		_ = json.NewEncoder(w).Encode(out)
+		a.answerProposed(w, r.WithContext(ctx), acct.ID, host, req, with)
 	}
+}
+
+// answerProposed files req from host's agent and answers with what became of it.
+func (a *app) answerProposed(w http.ResponseWriter, r *http.Request, account int64, host string, req workflow.ProposalRequest, with workflow.Preapproval) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
+	out, err := a.propose(ctx, r, account, "host:"+host, req, with)
+	switch {
+	case errors.Is(err, workflow.ErrAgentTokenInvalid) || errors.Is(err, workflow.ErrNoBotAgentSession):
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	case err != nil:
+		workflowError(w, err)
+		return
+	}
+	w.Header().Set("Location", out.ApprovalURL)
+	w.Header().Set("Content-Type", "application/json")
+	if !out.Replayed {
+		w.WriteHeader(http.StatusCreated)
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// tokenPreapproval is the agent approval token r shows beside its own credential, for account.
+func (a *app) tokenPreapproval(r *http.Request, account int64) (workflow.Preapproval, error) {
+	raw := strings.TrimSpace(r.Header.Get(workflow.AgentTokenHeader))
+	if raw == "" {
+		return workflow.Preapproval{}, nil
+	}
+	t, err := a.wf.AgentTokenByToken(r.Context(), raw)
+	if err != nil && !errors.Is(err, workflow.ErrAgentTokenInvalid) {
+		return workflow.Preapproval{}, err
+	}
+	if t.Account != account { // another account's is no more than an unknown one, and leaves no trace there
+		t, err = workflow.AgentToken{}, workflow.ErrAgentTokenInvalid
+	}
+	return workflow.Preapproval{Token: t, AgentID: r.Header.Get(workflow.AgentHeader), Err: err}, nil
+}
+
+// hostPreapproval is what a request with host's key shows for having its proposal approved at once: a token, or
+// the turn of a bot that host runs, whose session then counts.
+func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *workflow.ProposalRequest) (context.Context, workflow.Preapproval, error) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.Header.Get(workflow.BotTurnHeader))
+	if r.Header.Get(workflow.AgentTokenHeader) != "" || id == "" {
+		with, err := a.tokenPreapproval(r, account)
+		return ctx, with, err
+	}
+	nothing := func(err error) (context.Context, workflow.Preapproval, error) {
+		var no *bot.Error
+		if errors.Is(err, bot.ErrNotFound) || errors.As(err, &no) {
+			return ctx, workflow.Preapproval{Err: &workflow.Refusal{Forbidden: true, Msg: "no bot's session pre-approves this: " + err.Error()}}, nil
+		}
+		return ctx, workflow.Preapproval{}, err
+	}
+	turn, err := a.bots.OutwardTurn(ctx, account, host, id)
+	if err != nil {
+		return nothing(err)
+	}
+	if runtime, _, err := a.bots.TurnContainer(ctx, account, host, id); err != nil {
+		return nothing(err)
+	} else if runtime == bot.RuntimeContainer { // only its own route binds the caller to its container
+		return nothing(&bot.Error{Status: http.StatusForbidden, Msg: "a container turn files with its own route"})
+	}
+	b, err := a.bots.Get(ctx, account, turn.BotID)
+	if err != nil {
+		return nothing(err)
+	}
+	return a.turnPreapproval(r, account, turn, b, req)
+}
+
+// turnPreapproval is the live session of b, whose turn files req.
+func (a *app) turnPreapproval(r *http.Request, account int64, turn bot.Turn, b bot.Bot, req *workflow.ProposalRequest) (context.Context, workflow.Preapproval, error) {
+	ctx := workflow.WithTurnCallerAgent(workflow.WithBotTurn(r.Context(), turn.ID), r.Header.Get(workflow.AgentHeader))
+	as := workflow.BotSessionAgentID(b.Slug)
+	if strings.TrimSpace(req.ProposedBy) == "" {
+		req.ProposedBy = as
+	}
+	t, err := a.wf.BotAgentSession(ctx, account, b.ID)
+	if err != nil && !errors.Is(err, workflow.ErrNoBotAgentSession) {
+		return ctx, workflow.Preapproval{}, err
+	}
+	return ctx, workflow.Preapproval{Token: t, AgentID: as, Err: err}, nil
 }
 
 // proposalHostWarning is what the proposer of a run on a burst devbox is told ("" for any other):

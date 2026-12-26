@@ -180,10 +180,17 @@ func (s *Store) PutFile(ctx context.Context, account int64, actor Actor, ref, pa
 		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
 		}
+		had, err := loadBotFileContentsTx(ctx, tx, b.ID, []string{path})
+		if err != nil {
+			return err
+		}
 		if out, err = writeFile(ctx, tx, account, b.ID, actor, path, content, strings.TrimSpace(expectSHA256), s.now()); err != nil {
 			return err
 		}
-		return publish(ctx, tx, account, b.ID)
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		return s.recordFile(ctx, tx, account, actor, actions, ActionBotFilePut, "Write "+path+" of the bot "+b.Name, b, had, map[string]string{path: content})
 	})
 	return out, err
 }
@@ -207,11 +214,31 @@ func (s *Store) DeleteFile(ctx context.Context, account int64, actor Actor, ref,
 		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
 		}
+		had, err := loadBotFileContentsTx(ctx, tx, b.ID, []string{path})
+		if err != nil {
+			return err
+		}
 		if err := deleteFile(ctx, tx, account, b.ID, actor, path, s.now()); err != nil {
 			return err
 		}
-		return publish(ctx, tx, account, b.ID)
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		return s.recordFile(ctx, tx, account, actor, actions, ActionBotFileDelete, "Delete "+path+" of the bot "+b.Name, b, had, nil)
 	})
+}
+
+// recordFile is recordDirect for a change to one of b's files, was and is its content before and after (none: no file).
+func (s *Store) recordFile(ctx context.Context, tx pgx.Tx, account int64, actor Actor, actions []string, what, summary string, b Bot, was, is map[string]string) error {
+	if actor.TokenID == "" {
+		return nil
+	}
+	now, err := loadBot(ctx, tx, account, b.ID, false)
+	if err != nil {
+		return err
+	}
+	before := snapshotFromBot(b, false, was)
+	return s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, what, summary, &before, snapshotFromBot(now, false, is))
 }
 
 func deleteFile(ctx context.Context, tx pgx.Tx, account int64, botID string, actor Actor, path string, now time.Time) error {

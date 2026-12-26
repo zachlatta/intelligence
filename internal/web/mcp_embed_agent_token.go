@@ -46,19 +46,21 @@ func (a *app) embedAgentTokenURL(r *http.Request, accountID int64, tokenID strin
 
 // agentTokenActionText says what each action lets the agent do, as the panel and card show it.
 var agentTokenActionText = map[string]string{
-	workflow.AgentTokenApprove:                   "Approve a waiting run’s sign-off step",
-	workflow.AgentTokenDeny:                      "Deny what a waiting run asked (an ask or a sign-off)",
-	workflow.AgentTokenInput:                     "Reply to a run’s ask, or send a live run more input",
-	workflow.AgentTokenLaunch:                    "Launch a run of a selected workflow (Factory Task included) with its input, in its project, and cancel live runs this token started (or its bot owns) with a reason",
-	workflow.AgentTokenCreate:                    "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
-	workflow.AgentTokenProposalApprove:           "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals, nor one with no filer on record; the agents on a host share its V1 host key, so the filer is the agent’s own word)",
-	workflow.AgentTokenProposalReject:            "Reject pending proposals in scope with a recorded reason",
-	workflow.AgentTokenProposalEdit:              "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
-	workflow.AgentTokenProposalWithdraw:          "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
-	workflow.AgentTokenProposalApprovePrivileged: "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
-	workflow.AgentTokenBotEdit:                   "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
-	workflow.AgentTokenBotDelete:                 "Archive/delete any bot (requires scope all)",
-	workflow.AgentTokenBotUnarchive:              "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
+	workflow.AgentTokenApprove:                       "Approve a waiting run’s sign-off step",
+	workflow.AgentTokenDeny:                          "Deny what a waiting run asked (an ask or a sign-off)",
+	workflow.AgentTokenInput:                         "Reply to a run’s ask, or send a live run more input",
+	workflow.AgentTokenLaunch:                        "Launch a run of a selected workflow (Factory Task included) with its input, in its project, and cancel live runs this token started (or its bot owns) with a reason",
+	workflow.AgentTokenCreate:                        "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
+	workflow.AgentTokenProposalApprove:               "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals, nor one with no filer on record; the agents on a host share its V1 host key, so the filer is the agent’s own word)",
+	workflow.AgentTokenProposalReject:                "Reject pending proposals in scope with a recorded reason",
+	workflow.AgentTokenProposalEdit:                  "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
+	workflow.AgentTokenProposalWithdraw:              "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
+	workflow.AgentTokenProposalApprovePrivileged:     "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
+	workflow.AgentTokenProposalAutoApprove:           "High risk: its own run proposals in scope start at once, without asking you (never one with secret slots or a host of its choosing)",
+	workflow.AgentTokenProposalAutoApprovePrivileged: "High risk: its own workflow changes in scope are made at once, without asking you; you can undo each (never its triggers, project, secrets, data access or sign-offs)",
+	workflow.AgentTokenBotEdit:                       "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
+	workflow.AgentTokenBotDelete:                     "Archive/delete any bot (requires scope all)",
+	workflow.AgentTokenBotUnarchive:                  "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
 }
 
 // embedAgentTokenAction is one action; Default says whether the panel checks it as it opens:

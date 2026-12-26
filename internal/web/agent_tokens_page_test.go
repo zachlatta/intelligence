@@ -167,12 +167,16 @@ func TestAgentTokenPendingCardHidesNothingAsked(t *testing.T) {
 	wf := createWorkflow(t, h, workflow.Starting)
 	for _, action := range workflow.AgentTokenActions {
 		scope, value := "all", ""
-		if action == workflow.AgentTokenLaunch {
+		switch action { // never for the whole account
+		case workflow.AgentTokenLaunch, workflow.AgentTokenProposalAutoApprove, workflow.AgentTokenProposalAutoApprovePrivileged:
 			scope, value = "workflow", wf
 		}
 		asked := []string{action}
-		if action == workflow.AgentTokenProposalApprovePrivileged {
-			asked = append(asked, workflow.AgentTokenProposalApprove) // never one without the other
+		switch action { // never one without the other
+		case workflow.AgentTokenProposalApprovePrivileged:
+			asked = append(asked, workflow.AgentTokenProposalApprove)
+		case workflow.AgentTokenProposalAutoApprovePrivileged:
+			asked = append(asked, workflow.AgentTokenProposalAutoApprove)
 		}
 		id := insertTokenAsk(t, d, acct, scope, value, asked)
 		card := tokenOn(t, tokenPage(t, h, "/agent-tokens"), id)

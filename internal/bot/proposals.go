@@ -587,6 +587,10 @@ func (s *Store) StaleUpdateTx(ctx context.Context, tx pgx.Tx, account int64, bot
 // ApplyProposalTx applies an approved bot_create, bot_update, bot_delete or bot_unarchive proposal atomically.
 func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (string, []byte, bool, error) {
 	actor := Actor{Name: actorName, Origin: OriginOwner}
+	var tokenRef any
+	if id := workflow.PreapprovedBy(ctx); id != "" { // an agent's words that no one read are not the owner's
+		actor.Origin, tokenRef = OriginExternalUntrusted, id
+	}
 	now := s.now()
 	switch op {
 	case "bot_create":
@@ -611,9 +615,9 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model,
-				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals, comms_wakes_enabled)
+				allow_emergency_notices, max_turns, reflect_enabled, reflect_every_hours, avatar_shape, avatar_color, owner_main, turn_limit_minutes, max_goals, comms_wakes_enabled, created_by_agent_token_id)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21,
-				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, nullif($27, 0), $28, $29, coalesce($30, ''), coalesce($31, ''), $32, nullif($33::int, 0), nullif($34::int, 0), true)
+				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26, nullif($27, 0), $28, $29, coalesce($30, ''), coalesce($31, ''), $32, nullif($33::int, 0), nullif($34::int, 0), true, $35)
 			RETURNING id::text`,
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,
@@ -621,7 +625,7 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel,
 			proposed.AllowEmergencyNotices, proposed.MaxTurns,
 			proposed.ReflectEnabled == nil || *proposed.ReflectEnabled, cmp.Or(proposed.ReflectEveryHours, DefaultReflectEveryHours),
-			proposed.AvatarShape, proposed.AvatarColor, proposed.OwnerMain, proposed.TurnLimitMinutes, proposed.MaxGoals).Scan(&id)
+			proposed.AvatarShape, proposed.AvatarColor, proposed.OwnerMain, proposed.TurnLimitMinutes, proposed.MaxGoals, tokenRef).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return "", nil, false, toWorkflowErr(conflict("this account already has a bot named %s", proposed.Slug))
@@ -919,4 +923,25 @@ func (s *Store) CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int
 		}
 	}
 	return true, nil
+}
+
+// recordDirect keeps a change an agent's token made directly (op, allowed by the token action that grants what) as
+// a proposal that grant pre-approved, so every change is on one record; anyone else's leaves none here. before is nil for
+// a new bot.
+func (s *Store) recordDirect(ctx context.Context, tx pgx.Tx, account int64, actor Actor, actions []string, op, what, summary string, before *BotSnapshot, after BotSnapshot) error {
+	if actor.TokenID == "" {
+		return nil
+	}
+	w := workflow.DirectWrite{Account: account, TokenID: actor.TokenID, AgentID: actor.AgentID, Operation: op, Summary: summary, BotID: after.ID}
+	for _, grant := range TokenGrants[what] { // the last that it holds: for a bot's files bot_edit, before create
+		if slices.Contains(actions, grant) {
+			w.Grant = grant
+		}
+	}
+	w.Before, _ = json.Marshal(before)
+	w.After, _ = json.Marshal(after)
+	proposed := after
+	proposed.UpdatedAt = nil
+	w.Proposed, _ = json.Marshal(proposed)
+	return workflow.RecordDirectWriteTx(ctx, tx, s.now(), w)
 }

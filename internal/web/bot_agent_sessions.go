@@ -15,7 +15,8 @@ import (
 // running turn asks the owner for an agent session, reads where it stands and gives it up
 // (/api/bot-turns/{id}/agent-session), and, once the owner approves it on /agent-tokens, acts on
 // runs with it: approve, deny, reply, input and escalate (/api/bot-turns/{id}/runs/{run}/{action}) and
-// launch (/api/bot-turns/{id}/workflows/{workflow}/runs). The server finds the bot from the turn
+// launch (/api/bot-turns/{id}/workflows/{workflow}/runs). What the turn proposes and the session covers applies at
+// once (/api/bot-turns/{id}/proposals; workflow/proposal_preapproval.go). The server finds the bot from the turn
 // and its session from the bot: the caller names neither, and no token is ever sent. The run
 // routes are the agent token routes' own handlers, with the bot as the agent (bot:<slug>) and
 // each use recorded with the turn.
@@ -24,6 +25,7 @@ func (a *app) botAgentSessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/bot-turns/{id}/agent-session", a.hostRead(a.botTurnBound(a.botSessionGet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/agent-session", a.hostWrite(a.botTurnBound(a.botSessionPost)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/runs/{run}/{action}", a.hostWrite(a.botTurnBound(a.botSessionRunAction)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/proposals", a.hostWrite(a.botTurnBound(a.botTurnPropose)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/proposals/{proposal}/{action}", a.hostWrite(a.botTurnBound(a.botSessionProposalAction)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/workflows/{workflow}/runs", a.hostWrite(a.botTurnBound(a.botSessionLaunch)))
 }
@@ -222,6 +224,27 @@ func (a *app) botSessionProposalAction(acct accounts.Account, host string) http.
 			return
 		}
 		a.actAsBot(acct, host, "proposal", a.agentTokenProposalAction)(w, r)
+	}
+}
+
+// botTurnPropose: POST /api/bot-turns/{id}/proposals (workflow.ProposalRequest): as POST /api/workflow-proposals,
+// for the turn's bot. What its live session covers is applied at once; anything else waits for the owner.
+func (a *app) botTurnPropose(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req workflow.ProposalRequest
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		turn, b, ok := a.sessionTurn(w, r, acct.ID, host)
+		if !ok {
+			return
+		}
+		ctx, with, err := a.turnPreapproval(r, acct.ID, turn, b, &req)
+		if err != nil {
+			workflowError(w, err)
+			return
+		}
+		a.answerProposed(w, r.WithContext(ctx), acct.ID, host, req, with)
 	}
 }
 

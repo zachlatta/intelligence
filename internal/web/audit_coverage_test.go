@@ -321,6 +321,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"DELETE /api/ssh-targets/{id}":                       {Trail: "audit_events"},
 	"POST /api/ssh-grants":                               {Trail: "audit_events"},
 	"POST /api/ssh-grants/{id}/revoke":                   {Trail: "audit_events"},
+	"POST /api/bot-turns/{id}/proposals":                 {Trail: "audit_events"},
 
 	// --- Email triggers ---
 	"POST /api/gmail/sign-in": {ExemptReason: "starts stateless Google OAuth consent flow; completion writes audit_events"},

@@ -425,6 +425,8 @@ const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   "proposal-edit": "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
   "proposal-withdraw": "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
   "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
+  "proposal-auto-approve": "High risk: its own run proposals in scope start at once, without asking you (never one with secret slots or a host of its choosing)",
+  "proposal-auto-approve-privileged": "High risk: its own workflow changes in scope are made at once, without asking you; you can undo each (never its triggers, project, secrets, data access or sign-offs)",
   bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines, and say which computers bots may run on (requires scope all)",
   bot_delete: "Archive/delete any bot (requires scope all)",
   bot_unarchive: "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
@@ -1490,6 +1492,8 @@ const SHORT_ACTION: Record<string, string> = {
   "proposal-edit": "edit proposals",
   "proposal-withdraw": "withdraw proposals",
   "proposal-approve-privileged": "approve privileged changes",
+  "proposal-auto-approve": "start the runs it proposes",
+  "proposal-auto-approve-privileged": "make the workflow changes it proposes",
   bot_edit: "edit any bot",
   bot_delete: "delete any bot",
   bot_unarchive: "bring back any archived bot",
@@ -1580,6 +1584,9 @@ function compactRisks(t: Target, d: Row, s: Row): Array<{ danger: boolean; text:
     }
     if (actions.includes("proposal-approve-privileged")) {
       risks.push({ danger: true, text: "Wide scope: can approve workflow, bot, schedule, secret, and token changes." });
+    }
+    if (actions.includes("proposal-auto-approve")) {
+      risks.push({ danger: true, text: "Does not ask you: the runs" + (actions.includes("proposal-auto-approve-privileged") ? " and workflow changes" : "") + " it proposes in scope happen at once." });
     }
     if (actions.includes("bot_edit")) {
       risks.push({ danger: true, text: "Wide scope: can edit any bot's model, files, and routines, and let bots run on any of your computers." });
