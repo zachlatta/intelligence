@@ -855,22 +855,10 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		actx := withAgentTokenActor(ctx, agentTokenActor{TokenID: cur.ID, AgentID: agentID, Deny: action == AgentTokenDeny})
 		switch action {
 		case AgentTokenApprove, AgentTokenDeny, "reply":
-			pending, err := pendingSecretNames(ctx, tx, r.ID)
-			if err != nil {
+			if err := onlyZachAnswers(ctx, tx, r); err != nil {
 				return err
 			}
-			if len(pending) > 0 {
-				return conflict("this run asks for secret(s) %s only Zach can give: answer it on its page", quotedNames(pending))
-			}
-			switch by, err := ownerOnlyAsk(ctx, tx, r); {
-			case err != nil:
-				return err
-			case by == "credential":
-				return conflict("this run asks for a credential only Zach can give: answer it on its page")
-			case by != "":
-				return conflict("this run's ask is blocked by %s (%s), which only Zach can answer, on its page: nothing was sent", by, blockedByMeaning[by])
-			}
-			err = e.replyTxRecording(actx, tx, cur.Account, r.ID, text, "", false, action == AgentTokenApprove)
+			err := e.replyTxRecording(actx, tx, cur.Account, r.ID, text, "", false, action == AgentTokenApprove)
 			if err != nil {
 				return err
 			}

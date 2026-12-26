@@ -25,7 +25,9 @@ and voice-memo filters all keep working alongside it.
   `workflow_run_events.api_key_id`. Messages delivered to the orchestrator explicitly name the API key
   (never "Zach replied"), and replies at a sign-off step state that the reply came from an API key and
   is not Zach's personal approval unless the workflow instructions authorize it. On a step with
-  `requireHumanSignoff: true`, API-key replies and input are refused (403) instead.
+  `requireHumanSignoff: true`, API-key replies and input are refused (403) instead. A question only Zach
+  may answer (`--blocked-by credential`, `money`, `destructive` or `security`), or one that asks for a secret,
+  takes no API-key reply (409), whether the run waits on it or asked it ahead: he answers it on the run's page.
 - **Why scoped read routes exist alongside `/api/sql`.** Intelligence's general read contract is
   account-scoped read-only SQL (`/api/sql`). A workflow API key is strictly narrower than an account:
   it may only touch runs and transcripts of its single workflow, never other workflows, hosts, or
@@ -62,7 +64,7 @@ curl -N "$INTELLIGENCE_URL/api/workflow-api/runs/$RUN_ID/stream" \
 curl -fsS "$INTELLIGENCE_URL/api/workflow-api/runs?status=active&limit=20" \
   -H "Authorization: Bearer $WORKFLOW_API_KEY"
 
-# When the run status is "waiting" on an ask, answer it with /reply (returns 409 if not waiting):
+# When the run status is "waiting" on an ask, answer it with /reply (returns 409 if not waiting, or if only Zach may answer):
 curl -fsS -X POST "$INTELLIGENCE_URL/api/workflow-api/runs/$RUN_ID/reply" \
   -H "Authorization: Bearer $WORKFLOW_API_KEY" \
   -H "Content-Type: application/json" \

@@ -361,3 +361,78 @@ func TestAgentsKeepToBothRules(t *testing.T) {
 	owner("/api/workflow-proposals/"+unfiled+"/approve", `{}`, http.StatusOK)
 	owner("/api/workflow-proposals/"+propose(knownFiler)+"/approve", `{}`, http.StatusOK)
 }
+
+// TestAPIKeyCannotAnswerTheOwnersAsks: a workflow API key answers a run's ordinary question, and not one
+// that is the owner's alone or that asks for a secret, whether the run waits on it or asked it ahead.
+func TestAPIKeyCannotAnswerTheOwnersAsks(t *testing.T) {
+	t.Parallel()
+	def := workflow.Starting
+	def.APITrigger = true
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build it."},
+		{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Land it."},
+	}
+	for _, tc := range []struct {
+		name  string
+		ask   workflow.Move
+		wants string // what the refusal names; "": the key may answer
+	}{
+		{"ordinary", workflow.Move{Note: "Which name?"}, ""},
+		{"scope change", workflow.Move{Note: "Which scope?", BlockedBy: "scope-change"}, ""},
+		{"guessed credential slot", workflow.Move{Note: "This may need your password later. Which name?"}, ""},
+		{"money", workflow.Move{Note: "May I spend it?", BlockedBy: "money"}, "money"},
+		{"destructive", workflow.Move{Note: "May I delete it?", BlockedBy: "destructive"}, "destructive"},
+		{"security", workflow.Move{Note: "May I open it?", BlockedBy: "security"}, "security"},
+		{"credential", workflow.Move{Note: "Which login?", BlockedBy: "credential"}, "only Zach can give"},
+		{"secret", workflow.Move{Note: "I need the key.", Secrets: []workflow.SecretRequest{{Name: "Example key"}}}, "Example key"},
+	} {
+		for _, ahead := range []bool{false, true} {
+			name := tc.name
+			if ahead {
+				name += " ahead"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				h, d := dbServerWithSecrets(t, testSecretBox(t))
+				host := sendReport(t, h, wfReport())
+				key := keyOf(t, h, "host-1")
+				wf := createWorkflow(t, h, def)
+				_, apiKey := issueAPIKey(t, h, wf, "caller")
+				run := startRun(t, h, wf, "Build the drill")
+				succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+				ask, status := tc.ask, workflow.Waiting
+				ask.Move = "ask"
+				if ahead {
+					ask.ForStep, status = "land", workflow.Running
+				}
+				if code, msg := moveAny(t, h, key, run, ask); code != http.StatusOK {
+					t.Fatalf("ask = %d %s", code, msg)
+				}
+				reply := func() *httptest.ResponseRecorder {
+					return callAPI(t, h, http.MethodPost, "/api/workflow-api/runs/"+run+"/reply", apiKey, `{"text":"Go ahead."}`)
+				}
+				rec := reply()
+				if tc.wants == "" {
+					if rec.Code != http.StatusOK {
+						t.Fatalf("reply = %d %s, want 200", rec.Code, rec.Body)
+					}
+					return
+				}
+				if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), tc.wants) || !strings.Contains(rec.Body.String(), "only Zach") {
+					t.Errorf("reply = %d %s, want 409 naming %q", rec.Code, rec.Body, tc.wants)
+				}
+				if n := countRows(t, d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('reply', 'secrets_dismissed')`, run); n != 0 {
+					t.Errorf("%d answers recorded, want none", n)
+				}
+				if got := runStatus(t, h, run); got != status {
+					t.Errorf("run is %s, want %s", got, status)
+				}
+				// The owner still answers it.
+				if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Go ahead."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+					t.Errorf("owner's reply = %d %s", rec.Code, rec.Body)
+				}
+			})
+		}
+	}
+}

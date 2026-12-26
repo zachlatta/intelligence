@@ -1883,9 +1883,8 @@ in its inline card (Inline review cards in MCP Apps hosts, above), with the acco
   field) as the primary action and **Send without them** next to it. With some fields filled in,
   Send asks to store them or clear them instead. When storage is not configured, the fields are
   disabled and Send goes straight through.
-- A reply that dismisses pending secret requests (from the page, the inline sign-off card, an email or
-  an API key) tells the
-  orchestrator in the same resume prompt: "Zach replied without providing the requested secret(s)
+- A reply that dismisses pending secret requests (from the page, the inline sign-off card or an email)
+  tells the orchestrator in the same resume prompt: "Zach replied without providing the requested secret(s)
   "A", "B"; they were dismissed. Ask again with --secret if you still need them." The run records a
   `secrets_dismissed` event, "Dismissed 2 requested secret(s) without values: "A", "B"" (names
   only, never values), shown on the run page and readable through `/api/sql`.

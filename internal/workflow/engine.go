@@ -3025,6 +3025,11 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if r.Status != Waiting && r.Status != Stalled && r.Status != ParkedSignoff && !ahead.Open {
 		return conflict("this run is not waiting for a reply (%s)", r.Status)
 	}
+	if actor.KeyID != "" {
+		if err := onlyZachAnswers(ctx, tx, r); err != nil {
+			return err
+		}
+	}
 	if wantAsk := expectedAskEventIDFrom(ctx); wantAsk > 0 {
 		var curAsk int64
 		if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, r.ID).Scan(&curAsk); err != nil {

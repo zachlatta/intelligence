@@ -67,6 +67,27 @@ func ownerOnlyAsk(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	return ownerOnlyReasonIn(ahead.Note), nil
 }
 
+// onlyZachAnswers refuses an answer to r's open ask, the one it waits on or one made ahead, from anyone but
+// Zach: when it asks for a secret, or is his alone (ownerOnlyAsk).
+func onlyZachAnswers(ctx context.Context, tx pgx.Tx, r run) error {
+	pending, err := pendingSecretNames(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	if len(pending) > 0 {
+		return conflict("this run asks for secret(s) %s only Zach can give: answer it on its page", quotedNames(pending))
+	}
+	switch by, err := ownerOnlyAsk(ctx, tx, r); {
+	case err != nil:
+		return err
+	case by == "credential":
+		return conflict("this run asks for a credential only Zach can give: answer it on its page")
+	case by != "":
+		return conflict("this run's ask is blocked by %s (%s), which only Zach can answer, on its page: nothing was sent", by, blockedByMeaning[by])
+	}
+	return nil
+}
+
 type ownerBotContext struct {
 	ID   string
 	Slug string
