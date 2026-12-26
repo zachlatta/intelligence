@@ -1496,3 +1496,190 @@ func (h *holdFirstList) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	return res, err
 }
+
+// marketWatch is a provider whose listings WatchMarket keeps fresh, on a clock the test moves.
+type marketWatch struct {
+	p     *devbox.RobotProvider
+	robot *fakeRobot
+	asked chan *http.Request // one for each listing of the auction, held until let
+	let   chan bool          // true lists it, false fails it
+	said  chan string        // what the provider logged
+	now   atomic.Pointer[time.Time]
+}
+
+func watchMarket(t *testing.T, every time.Duration) *marketWatch {
+	t.Helper()
+	box := newFakeBox(t)
+	w := &marketWatch{robot: newFakeRobot(t, box, nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000)),
+		asked: make(chan *http.Request, 100), let: make(chan bool), said: make(chan string, 100)}
+	w.p = newRobotProvider(t, w.robot, box)
+	w.p.MarketEvery = every
+	w.p.Logf = func(format string, args ...any) { w.said <- fmt.Sprintf(format, args...) }
+	w.at(testNow)
+	w.p.Now = func() time.Time { return *w.now.Load() }
+	w.robot.listMarket = func(r *http.Request) bool {
+		w.asked <- r
+		select {
+		case ok := <-w.let:
+			return ok
+		case <-r.Context().Done():
+			return false
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.p.WatchMarket(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		select { // with a listing still on its way, too
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("WatchMarket goes on after its context has ended")
+		}
+	})
+	return w
+}
+
+func (w *marketWatch) at(now time.Time) { w.now.Store(&now) }
+
+func (w *marketWatch) waitAsked(t *testing.T) {
+	t.Helper()
+	select {
+	case <-w.asked:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the auction is not being read")
+	}
+}
+
+// quote is a proposal's quote, which fails rather than wait for a listing the test holds.
+func (w *marketWatch) quote(t *testing.T) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := w.p.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
+	return err
+}
+
+// quoted waits for the listing just let go to be kept.
+func (w *marketWatch) quoted(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		_, err := w.p.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
+		cancel()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The listings are read again in the background before they are too old, so a quote never waits for
+// Hetzner: here every later reading is held while the quotes are made.
+func TestQuotesDoNotWaitForTheAuctionWhileItIsWatched(t *testing.T) {
+	t.Parallel()
+	w := watchMarket(t, 20*time.Millisecond)
+	w.waitAsked(t)
+	w.let <- true
+	w.quoted(t)
+	for round := range 3 {
+		w.waitAsked(t) // the next reading, on its way
+		w.at(testNow.Add(time.Duration(round+1) * 4 * time.Minute))
+		if err := w.quote(t); err != nil {
+			t.Fatalf("round %d: a quote waited for the auction: %v", round, err)
+		}
+		w.let <- true // kept as of the clock now, four minutes on
+		for deadline := time.Now().Add(20 * time.Second); len(w.asked) == 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the auction is not read again")
+			}
+		}
+	}
+}
+
+// A listing that sold clears the listings: they are read again at once, not at the next interval.
+func TestTheAuctionIsReadAgainOnceAListingSells(t *testing.T) {
+	t.Parallel()
+	w := watchMarket(t, time.Hour)
+	w.waitAsked(t)
+	w.let <- true
+	w.quoted(t)
+	sold := make(chan error, 1)
+	go func() {
+		sold <- w.p.CheckListing(context.Background(), devbox.CreateReq{Spec: devbox.Spec{ProductID: "999", HourlyUSD: 1, RAMGiB: 32}, SpendCapUSD: 5,
+			HardExpiresAt: testNow.Add(8 * time.Hour)})
+	}()
+	w.waitAsked(t) // one is CheckListing's own, live, for an equivalent; the other the watch's
+	w.waitAsked(t)
+	w.let <- true
+	w.let <- true
+	if err := <-sold; err != nil {
+		t.Errorf("CheckListing = %v", err)
+	}
+	w.quoted(t)
+	if n := len(w.asked); n != 0 {
+		t.Errorf("read the auction %d times more", n)
+	}
+}
+
+// When the auction cannot be read in the background, a quote does as it did without the watch: it
+// uses what is kept while that is fresh, then reads the auction itself, and says why it cannot.
+func TestQuotesReadTheAuctionThemselvesWhenTheWatchFails(t *testing.T) {
+	t.Parallel()
+	w := watchMarket(t, time.Hour)
+	w.waitAsked(t)
+	w.let <- false
+	select {
+	case line := <-w.said:
+		if !strings.Contains(line, "could not read the auction") || !strings.Contains(line, "503") {
+			t.Errorf("logged %q, want why the auction could not be read", line)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the failure is not logged")
+	}
+	failed := make(chan error, 1)
+	quote := func() {
+		_, err := w.p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
+		failed <- err
+	}
+	go quote()
+	w.waitAsked(t)
+	w.let <- false
+	var robotErr *devbox.RobotError
+	if err := <-failed; !errors.As(err, &robotErr) || robotErr.Status != http.StatusServiceUnavailable {
+		t.Errorf("quote = %v, want Hetzner's refusal", err)
+	}
+	go quote()
+	w.waitAsked(t)
+	w.let <- true
+	if err := <-failed; err != nil {
+		t.Errorf("once Hetzner answers: %v", err)
+	}
+	if err := w.quote(t); err != nil {
+		t.Errorf("from what is kept: %v", err)
+	}
+}
+
+// The reconciler watches its providers' markets while it runs, and stops with them.
+func TestTheReconcilerWatchesTheMarket(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000))
+	asked := make(chan struct{}, 100)
+	robot.listMarket = func(*http.Request) bool { asked <- struct{}{}; return true }
+	p := newRobotProvider(t, robot, box)
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{p.Name(): p}, Now: func() time.Time { return testNow }}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { rec.Run(ctx); close(done) }()
+	select {
+	case <-asked:
+	case <-time.After(20 * time.Second):
+		t.Error("the auction is not read")
+	}
+	cancel()
+	<-done
+}

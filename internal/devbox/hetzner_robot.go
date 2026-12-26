@@ -122,6 +122,7 @@ type RobotProvider struct {
 	WipeTimeout    time.Duration // one whole wipe job, and its WipeBudget; default DefaultRobotWipeTimeout
 	Now            func() time.Time
 	Logf           func(format string, args ...any)
+	MarketEvery    time.Duration // how often WatchMarket reads the auction; default marketRefreshEvery
 
 	mu    sync.Mutex
 	wipes map[string]*wipeJob
@@ -131,10 +132,19 @@ type RobotProvider struct {
 	marketProducts []RobotProduct
 	marketAt       time.Time
 	marketInflight *marketFetch
+	marketCleared  chan struct{} // tells WatchMarket the listings were dropped; nil without one
 }
 
 // marketCacheTTL is how long Quote reuses the auction's listings. An order always reads them live.
 const marketCacheTTL = 5 * time.Minute
+
+// marketRefreshEvery is how often WatchMarket reads the auction: with a minute to spare before the
+// listings it read last are too old. That is 15 requests an hour. Hetzner documents a limit of 500 an
+// hour for GET /order/server_market/product (https://robot.hetzner.com/doc/webservice/en.html).
+const marketRefreshEvery = 4 * time.Minute
+
+// marketClearedGap is the least time between two readings WatchMarket makes because a listing sold.
+const marketClearedGap = 10 * time.Second
 
 // marketFetch is one read of the auction that concurrent quotes share.
 type marketFetch struct {
@@ -150,7 +160,10 @@ type wipeJob struct {
 	err    error
 }
 
-var _ Provider = (*RobotProvider)(nil)
+var (
+	_ Provider      = (*RobotProvider)(nil)
+	_ MarketWatcher = (*RobotProvider)(nil)
+)
 
 func (p *RobotProvider) Name() string { return ProviderHetznerAuction }
 
@@ -360,7 +373,96 @@ func (p *RobotProvider) invalidateMarketCache() {
 	p.marketProducts = nil
 	p.marketAt = time.Time{}
 	p.marketInflight = nil
+	select {
+	case p.marketCleared <- struct{}{}:
+	default: // no watch, or it knows
+	}
 	p.marketMu.Unlock()
+}
+
+// WatchMarket reads the auction every MarketEvery, and at once when a sold listing cleared what was
+// kept, until ctx ends, so that a quote does not wait for Hetzner. While a reading fails it tries
+// again, sooner at first; quotes meanwhile use the last listings until those are marketCacheTTL old,
+// then read the auction themselves.
+func (p *RobotProvider) WatchMarket(ctx context.Context) {
+	cleared := make(chan struct{}, 1)
+	p.marketMu.Lock()
+	p.marketCleared = cleared
+	p.marketMu.Unlock()
+	every := orDefault(p.MarketEvery, marketRefreshEvery)
+	retry := every / 8
+	pause := func(d time.Duration, wake <-chan struct{}) (woken bool) {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		case <-wake:
+			return true
+		}
+		return false
+	}
+	var lastCleared time.Time
+	for ctx.Err() == nil {
+		next := every
+		if err := p.refreshMarket(ctx); err == nil {
+			retry = every / 8
+		} else if ctx.Err() == nil {
+			next, retry = retry, min(2*retry, every)
+			p.logf("devbox: could not read the auction in the background, trying again in %s: %v", next, err)
+		}
+		if pause(next, cleared) {
+			pause(time.Until(lastCleared.Add(marketClearedGap)), nil)
+			lastCleared = time.Now()
+		}
+	}
+}
+
+// refreshMarket reads the auction, however fresh the listings kept are, or waits for a reading that is
+// on its way. Its own reading ends with ctx, and before it returns.
+func (p *RobotProvider) refreshMarket(ctx context.Context) error {
+	p.marketMu.Lock()
+	call := p.marketInflight
+	joined := call != nil
+	if !joined {
+		call = p.fetchMarketLocked(ctx)
+	}
+	p.marketMu.Unlock()
+	if !joined {
+		<-call.done
+		return call.err
+	}
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// fetchMarketLocked starts reading the auction, which concurrent callers then share, and keeps the
+// listings unless they are cleared meanwhile. The caller holds marketMu.
+func (p *RobotProvider) fetchMarketLocked(ctx context.Context) *marketFetch {
+	call := &marketFetch{done: make(chan struct{})}
+	p.marketInflight = call
+	go func() {
+		fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		products, err := p.Robot.MarketProducts(fctx)
+		fetchedAt := p.now()
+		p.marketMu.Lock()
+		if p.marketInflight == call {
+			p.marketInflight = nil
+			if err == nil {
+				p.marketProducts = products
+				p.marketAt = fetchedAt
+			}
+		}
+		p.marketMu.Unlock()
+		call.products, call.err = products, err
+		close(call.done)
+	}()
+	return call
 }
 
 // cachedMarketProducts returns a cached auction snapshot for Quote within marketCacheTTL,
@@ -378,25 +480,7 @@ func (p *RobotProvider) cachedMarketProducts(ctx context.Context) ([]RobotProduc
 	}
 	call := p.marketInflight
 	if call == nil {
-		call = &marketFetch{done: make(chan struct{})}
-		p.marketInflight = call
-		go func() {
-			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			products, err := p.Robot.MarketProducts(fctx)
-			fetchedAt := p.now()
-			p.marketMu.Lock()
-			if p.marketInflight == call {
-				p.marketInflight = nil
-				if err == nil {
-					p.marketProducts = products
-					p.marketAt = fetchedAt
-				}
-			}
-			p.marketMu.Unlock()
-			call.products, call.err = products, err
-			close(call.done)
-		}()
+		call = p.fetchMarketLocked(context.WithoutCancel(ctx))
 	}
 	p.marketMu.Unlock()
 	select {

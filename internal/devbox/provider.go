@@ -159,6 +159,11 @@ type ListingChecker interface {
 	CheckListing(ctx context.Context, req CreateReq) error
 }
 
+// MarketWatcher is a provider that keeps what Quote reads fresh in the background, until ctx ends.
+type MarketWatcher interface {
+	WatchMarket(ctx context.Context)
+}
+
 // Provider abstracts a cloud or bare-metal provider for on-demand devboxes.
 type Provider interface {
 	Name() string

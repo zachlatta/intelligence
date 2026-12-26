@@ -417,7 +417,11 @@ what the server is. It must be lowercase letters, digits and hyphens, start and 
 or digit, and be at most 47 characters, so the whole name stays one 63-character DNS label; the
 server refuses to start with any other value.
 
-- **Quote** reads the live auction (`GET /order/server_market/product`) and keeps hourly-billed
+- **Quote** uses the auction's listings (`GET /order/server_market/product`), read at most 5 minutes
+  ago. The server reads them again in the background every 4 minutes, and at once when a listing turns
+  out to be sold, so a quote does not wait for Hetzner: about 15 requests an hour, of the 500 Hetzner
+  documents as that request's limit. While that fails it tries again after 30 seconds, then up to 4
+  minutes, and a quote that finds no fresh listings reads them itself. It keeps hourly-billed
   NVMe listings without a setup fee, in an allowed location (default `fsn1`, `nbg1`, `hel1`), with
   enough RAM (and a 32 GiB floor) and threads, at or under the price ceiling (default $2.50 / 8 h =
   $0.3125/h). Prices are Robot's euros, the with-VAT figure, at `DEVBOXES_EUR_USD` (default 1.20,

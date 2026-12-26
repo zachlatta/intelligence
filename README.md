@@ -9994,7 +9994,7 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   (`?topic=<id>`) and `/api/comms/...`: Channels, its live stream and its writes (Bots, Channels, above).
 - `POST /api/devbox/proposals` `{"reason"?, "repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
   "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the
-  detector's checks (a quote, from auction listings read at most 5 minutes ago, within the per-box spend cap, monthly budget headroom, the active-box
+  detector's checks (a quote, from auction listings read at most 5 minutes ago, which the server reads again in the background every 4, within the per-box spend cap, monthly budget headroom, the active-box
   limit, no other pending proposal) but needs no queue pressure, with no Web Push. `quote` overrides
   the account's saved defaults and the env's (`DEVBOXES_MIN_RAM_GIB` and the detector's RAM and
   CPUs, `DEVBOXES_MAX_HOURLY_USD`, `DEVBOXES_LOCATIONS`) for this proposal: whole numbers above 0, a

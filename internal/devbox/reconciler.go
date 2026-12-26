@@ -180,6 +180,13 @@ func (r *Reconciler) Run(ctx context.Context) {
 	r.mu.Lock()
 	r.runCtx = ctx
 	r.mu.Unlock()
+	var watches sync.WaitGroup
+	defer watches.Wait()
+	for _, p := range r.Providers {
+		if w, ok := p.(MarketWatcher); ok {
+			watches.Go(func() { w.WatchMarket(ctx) })
+		}
+	}
 	tick := time.NewTicker(Every)
 	defer tick.Stop()
 	for {

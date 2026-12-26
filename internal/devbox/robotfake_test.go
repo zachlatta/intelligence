@@ -110,6 +110,8 @@ type fakeRobot struct {
 	rescueBooted  map[int]bootedRescue // server -> the Rescue last booted
 	cancelErr     map[int]string       // server -> error code on cancellation
 	productGetErr int                  // status for GET product/{id}
+	// listMarket, if set, runs before the auction is listed, with nothing locked; false answers 503.
+	listMarket func(r *http.Request) bool
 }
 
 // bootedRescue is one Rescue boot: the keys its activation authorized and its host key.
@@ -211,6 +213,13 @@ func (f *fakeRobot) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
+	f.mu.Lock()
+	list := f.listMarket
+	f.mu.Unlock()
+	if list != nil && r.URL.Path == "/order/server_market/product" && !list(r) {
+		robotErr(w, http.StatusServiceUnavailable, "MAINTENANCE")
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reqs = append(f.reqs, robotReq{r.Method, r.URL.Path, r.PostForm})
