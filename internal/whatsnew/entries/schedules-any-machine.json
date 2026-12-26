@@ -1,0 +1,8 @@
+{
+  "id": "schedules-any-machine",
+  "released": "2026-12-26",
+  "title": "Work goes to the machine with the most room, and schedules can be set free",
+  "summary": "A run or schedule that names no machine now starts on the one with the most room, not first on its workflow's own. Work that names a machine stays there. An agent can ask to set a schedule free, or to move it to another machine, and say why: the schedule keeps running where it is, and /schedules lists every such change under New machines waiting for your approval. Approve or turn down one, or all of them at once. A change asked for again since you read it is never approved by accident.",
+  "media": "schedules-any-machine.png",
+  "mediaAlt": "The Schedules page of a local instance with throwaway data: New machines waiting for your approval lists four example schedules, each with its machine now, the one asked for and why, with Approve and Turn down beside each, and Approve all 4 and Turn down all 4 above."
+}

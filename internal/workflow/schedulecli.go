@@ -29,6 +29,7 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
                                     [--source <text>] [--paused] [--runs-may-end]
        intelligence schedule update <id> [any create flag] (only what it names changes; a new
                                     --cron keeps the zone, and --tz alone moves a cron schedule)
+       intelligence schedule update <id> --host <host>|auto|'' [--why <text>]
        intelligence schedule pause|resume|run|delete <id>
        intelligence schedule end <id> [--why <text>]     (only inside a V2 run the schedule started)
 
@@ -51,8 +52,9 @@ model group's token (read model_groups), asked for its best model at each run; -
 are a fixed one. Either replaces the other; on update an empty value ('') clears one.
 
 Made or changed with this host's key, a schedule waits for approval in a browser (/schedules)
-before it fires. An approved schedule whose model alone changes keeps firing with its approved model
-until the change is approved, so it misses no run. pause and delete always work with it (so a V1 run's
+before it fires. An approved schedule whose model alone or host alone changes keeps firing as approved
+until the change is approved, so it misses no run: --host '' asks for no named host (the one with the
+most room), and --why says why, on the list where changes of host are approved (/schedules). pause and delete always work with it (so a V1 run's
 stop condition can end its own schedule); resume and run only work on a schedule that was approved.
 create --paused stages one: approval keeps it paused, and resume starts it when you choose (a cutover
 from another scheduler).
@@ -195,6 +197,10 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 				fmt.Fprintf(stdout, "asked to change the model of schedule %s; approve it in a browser (/schedules/%s). An approved schedule keeps firing with its current model until then\n", id, id)
 				return 0
 			}
+			if hostOnly(body) {
+				fmt.Fprintf(stdout, "asked to change the host of schedule %s; approve it in a browser (/schedules#machine-changes). An approved schedule keeps firing where it does until then\n", id)
+				return 0
+			}
 			fmt.Fprintf(stdout, "updated schedule %s (a change made with a host key waits for approval in a browser)\n", id)
 			return 0
 		}
@@ -260,9 +266,17 @@ func modelOnly(body map[string]any) bool {
 	return len(body) > 0
 }
 
+// hostOnly says an update's body changes only the host.
+func hostOnly(body map[string]any) bool {
+	_, host := body["host"]
+	_, why := body["why"]
+	return host && (len(body) == 1 || why && len(body) == 2)
+}
+
 const scheduleListSQL = `SELECT id, name, status, workflow_name AS workflow,
   CASE WHEN cron <> '' THEN cron || ' ' || coalesce(nullif(timezone, ''), 'UTC') WHEN every_seconds IS NOT NULL THEN 'every ' || every_seconds || 's' ELSE 'once ' || run_at END AS cadence,
-  coalesce(nullif(host, ''), '(workflow''s)') AS host, repo,
+  coalesce(nullif(host, ''), '(most room)') AS host,
+  CASE WHEN pending_host IS NOT NULL THEN coalesce(nullif(pending_host->>'host', ''), '(most room)') END AS host_waiting_for_approval, repo,
   coalesce(nullif(orchestrator_model_group, ''), nullif(orchestrator_provider || '/' || orchestrator_model, '/'), '(workflow''s)') AS model,
   CASE WHEN pending_model IS NOT NULL THEN coalesce(nullif(pending_model->>'modelGroup', ''), nullif((pending_model->>'provider') || '/' || (pending_model->>'model'), '/'), '(workflow''s)') END AS model_waiting_for_approval,
   queue_priority, next_fire_at, last_outcome, last_run_status, started, skipped, missed, refused
@@ -278,7 +292,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	fs := flag.NewFlagSet("intelligence schedule "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	for _, name := range []string{"workflow", "name", "input", "cron", "tz", "every", "at", "host", "repo", "model-group", "provider", "model",
-		"thinking", "overlap", "queue-priority", "catch-up", "max-runs", "expires-at", "expires-in", "source"} {
+		"thinking", "overlap", "queue-priority", "catch-up", "max-runs", "expires-at", "expires-in", "source", "why"} {
 		fs.String(name, "", "")
 	}
 	paused := fs.Bool("paused", false, "")
@@ -295,7 +309,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	body := map[string]any{}
 	keys := map[string]string{"workflow": "workflowId", "name": "name", "cron": "cron", "tz": "timezone", "every": "every",
 		"host": "host", "repo": "repo", "model-group": "modelGroup", "provider": "provider", "model": "model", "thinking": "thinking", "overlap": "overlap",
-		"queue-priority": "queuePriority", "catch-up": "catchUp", "source": "source"}
+		"queue-priority": "queuePriority", "catch-up": "catchUp", "source": "source", "why": "why"}
 	for flagName, key := range keys {
 		if set[flagName] {
 			body[key] = strings.TrimSpace(strs[flagName])
@@ -372,6 +386,9 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 		}
 	} else if len(body) == 0 {
 		return nil, errors.New("update needs at least one change")
+	}
+	if set["why"] && (cmd == "create" || !hostOnly(body)) {
+		return nil, errors.New("--why goes with an update of only --host")
 	}
 	return body, nil
 }

@@ -30,11 +30,11 @@ ORDER BY r.updated_at DESC, r.id DESC LIMIT 50`
 
 // ownerInputSchedulesSQL lists the workflow schedules waiting for the owner's approval: made or
 // changed with a host key (pending_approval), staged paused and never approved, or with a change of
-// only their model waiting (pending_model).
+// only their model or only their host waiting (pending_model, pending_host).
 const ownerInputSchedulesSQL = `SELECT s.id, s.name, s.status, s.workflow_name, s.cron, s.timezone, s.every_seconds, s.run_at,
-       s.host, s.created_by, s.source, s.runs_may_end, s.pending_model
+       s.host, s.created_by, s.source, s.runs_may_end, s.pending_model, s.pending_host
 FROM workflow_schedule_status s
-WHERE s.status = 'pending_approval' OR (s.status = 'paused' AND s.approved_at IS NULL) OR s.pending_model IS NOT NULL
+WHERE s.status = 'pending_approval' OR (s.status = 'paused' AND s.approved_at IS NULL) OR s.pending_model IS NOT NULL OR s.pending_host IS NOT NULL
 ORDER BY s.name, s.id LIMIT 50`
 
 // ownerInputAgentTokensSQL lists the agents' requests for an approval token still waiting on the
@@ -64,7 +64,8 @@ func ownerInputGuide(origin string) string {
 		"```sql\n" + ownerInputRunsSQL + "\n```\n\n" +
 		"Workflow schedules an agent made or changed, which fire nothing until the owner approves them\n" +
 		"(`pending_approval`, or staged `paused` with `approved_at IS NULL`), and approved ones that keep firing\n" +
-		"while an agent's change of only their model waits (`pending_model`):\n\n" +
+		"while an agent's change of only their model (`pending_model`) or only their host (`pending_host`, with\n" +
+		"why; decided only at `" + origin + "/schedules#machine-changes`) waits:\n\n" +
 		"```sql\n" + ownerInputSchedulesSQL + "\n```\n\n" +
 		"Agents' requests for an approval token, which work only once the owner approves them\n" +
 		"(`agent_approval_token_status.effective_status = 'pending'`; `requested_ttl_seconds` counts from approval):\n\n" +

@@ -28,7 +28,7 @@ var schedulesHTML string
 
 var schedulesTmpl = template.Must(template.New("schedules").Funcs(localFuncs).Funcs(template.FuncMap{
 	"short": short, "ago": ago, "until": nextIn, "cadence": cadence, "dur": runDuration,
-	"localInput": localInput, "everyText": everyText,
+	"localInput": localInput, "everyText": everyText, "hostText": schedule.HostText,
 	"rfc3339": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
 }).Parse(spawnHTML + layoutHTML + schedulesHTML + workflowSchedulesHTML))
 
@@ -87,7 +87,7 @@ func schedulesPage(cfg Config, v viewer) http.HandlerFunc {
 			groups = append(groups, g)
 		}
 		renderSchedules(w, "schedules", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Hosts": groups,
-			"Count": len(list), "CommandSQL": scheduleCommandSQL, "WorkflowSchedules": workflowSchedules, "Pending": pending, "WaitingModels": waitingModels(workflowSchedules)})
+			"Count": len(list), "CommandSQL": scheduleCommandSQL, "WorkflowSchedules": workflowSchedules, "Pending": pending, "WaitingModels": waitingModels(workflowSchedules), "WaitingHosts": waitingHosts(workflowSchedules)})
 	}
 }
 

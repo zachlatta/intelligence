@@ -96,6 +96,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-schedules/{id}/resume":         {Trail: "audit_events"},
 	"POST /api/workflow-schedules/{id}/approve":        {Trail: "audit_events"},
 	"POST /api/workflow-schedules/{id}/keep-model":     {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/approve-host":   {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/keep-host":      {Trail: "audit_events"},
 	"POST /api/workflow-schedules/{id}/run":            {Trail: "workflow_run_events"},
 	"POST /embed/api/workflow-schedules/{id}/approve":  {Trail: "audit_events"},
 	"POST /embed/form/workflow-schedules/{id}/approve": {Trail: "audit_events"},

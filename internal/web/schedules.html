@@ -12,6 +12,7 @@
   .host-head .grow { flex: 1; }
   .sched-name { font-weight: 500; }
   .sched-prompt { color: var(--muted); max-width: 20rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sched-why { overflow-wrap: anywhere; }
   .sched-meta { max-width: 18rem; overflow-wrap: anywhere; }
   .when-col { min-width: 6.5rem; }
   .actions { white-space: nowrap; text-align: right; }
@@ -26,6 +27,7 @@
     .sched-table td[data-label]::before { content: attr(data-label); flex: 0 0 4.5rem; color: var(--muted); }
     .sched-table td[data-label] div.meta { flex-basis: 100%; padding-left: 5rem; }
     .sched-table tr:hover td { background: none; }
+    .sched-why { flex: 1; }
     .sched-prompt, .sched-meta { max-width: none; }
     .sched-table td.act { width: auto; margin-top: .65rem; }
     .sched-actions { justify-content: flex-start; }

@@ -75,14 +75,7 @@ type embedSchedulePageData struct {
 }
 
 func schedulePlace(host, repo string) string {
-	place := "the machine with the most room"
-	switch host {
-	case "":
-	case "auto":
-		place = "any host with room"
-	default:
-		place = host
-	}
+	place := schedule.HostText(host)
 	if repo != "" {
 		place += " · " + repo
 	}

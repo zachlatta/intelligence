@@ -229,3 +229,32 @@ func TestScheduleCLIAsksForAModelGroup(t *testing.T) {
 		t.Fatalf("calls %+v", cs)
 	}
 }
+
+func TestScheduleCLIAsksForAMachine(t *testing.T) {
+	t.Parallel()
+	srv, calls, getenv := scheduleCLIServer(t)
+	const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	run := func(args ...string) (int, string) {
+		var out, errBuf bytes.Buffer
+		code := ScheduleCLI(context.Background(), append([]string{"update", id}, args...), getenv, strings.NewReader(""), &out, &errBuf, srv.Client())
+		return code, out.String()
+	}
+	code, out := run("--host", "", "--why", "It needs no login")
+	if code != 0 || !strings.Contains(out, "keeps firing where it does") || !strings.Contains(out, "/schedules#machine-changes") {
+		t.Errorf("a change of only the host: exit %d %q", code, out)
+	}
+	if b := calls()[0].body; len(b) != 2 || b["host"] != "" || b["why"] != "It needs no login" {
+		t.Errorf("sent %+v, want no host and why", b)
+	}
+	if code, out := run("--host", "auto", "--overlap", "queue"); code != 0 || strings.Contains(out, "keeps firing") {
+		t.Errorf("a change of more than the host: exit %d %q", code, out)
+	}
+	for _, bad := range [][]string{{"--why", "x"}, {"--host", "auto", "--name", "n", "--why", "x"}} {
+		if code, _ := run(bad...); code != 2 {
+			t.Errorf("%v: exit %d, want 2 (usage)", bad, code)
+		}
+	}
+	if n := len(calls()); n != 2 {
+		t.Errorf("%d requests, want 2: a refused one sends nothing", n)
+	}
+}

@@ -37,14 +37,19 @@
     }
     return "";
   }
-  async function approveModels(button) {
-    const waiting = [...document.querySelectorAll("#model-changes button[data-ws-action=approve]")];
-    button.disabled = true;
+  async function decideAll(button) {
+    const action = button.dataset.wsAll ?? "";
+    const section = button.closest("section");
+    const waiting = [...section?.querySelectorAll(`button[data-ws-action="${action}"]`) ?? []];
+    const buttons = document.querySelectorAll("button[data-ws-all], button[data-ws-action]");
+    buttons.forEach((x) => {
+      x.disabled = true;
+    });
     const failed = [];
     for (const [i, b] of waiting.entries()) {
-      say(`Approving ${i + 1} of ${waiting.length}…`);
+      say(`${action.startsWith("keep") ? "Turning down" : "Approving"} ${i + 1} of ${waiting.length}…`);
       try {
-        await act("approve", b.dataset.schedule ?? "", b.dataset.version);
+        await act(action, b.dataset.schedule ?? "", b.dataset.version);
         b.closest("tr")?.remove();
       } catch (err) {
         failed.push(err instanceof Error ? err.message : String(err));
@@ -54,16 +59,20 @@
       location.reload();
       return;
     }
-    button.disabled = false;
-    say(`${failed.length} of ${waiting.length} not approved: ${failed.join("; ")}`, true);
+    buttons.forEach((x) => {
+      x.disabled = false;
+    });
+    say(`${failed.length} of ${waiting.length} not done: ${failed.join("; ")}`, true);
   }
   document.addEventListener("click", async (e) => {
     const target = e.target;
     if (!(target instanceof Element))
       return;
-    const all = target.closest("button[data-ws-approve-models]");
+    const all = target.closest("button[data-ws-all]");
     if (all) {
-      approveModels(all);
+      if (all.dataset.confirm && !confirm(all.dataset.confirm))
+        return;
+      decideAll(all);
       return;
     }
     const b = target.closest("button[data-ws-action]");

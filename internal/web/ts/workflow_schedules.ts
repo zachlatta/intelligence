@@ -43,16 +43,21 @@ async function act(action: string, id: string, version = ""): Promise<string> {
   return "";
 }
 
-// approveModels approves every change of model the page shows, one at a time, and says which could
-// not be: the rest stand.
-async function approveModels(button: HTMLButtonElement): Promise<void> {
-  const waiting = [...document.querySelectorAll<HTMLButtonElement>("#model-changes button[data-ws-action=approve]")];
-  button.disabled = true;
+// decideAll does button's action to every change its section shows, one at a time and each as shown,
+// and says which could not be done: the rest stand.
+async function decideAll(button: HTMLButtonElement): Promise<void> {
+  const action = button.dataset.wsAll ?? "";
+  const section = button.closest("section");
+  const waiting = [...(section?.querySelectorAll<HTMLButtonElement>(`button[data-ws-action="${action}"]`) ?? [])];
+  const buttons = document.querySelectorAll<HTMLButtonElement>("button[data-ws-all], button[data-ws-action]");
+  buttons.forEach((x) => {
+    x.disabled = true;
+  });
   const failed: string[] = [];
   for (const [i, b] of waiting.entries()) {
-    say(`Approving ${i + 1} of ${waiting.length}…`);
+    say(`${action.startsWith("keep") ? "Turning down" : "Approving"} ${i + 1} of ${waiting.length}…`);
     try {
-      await act("approve", b.dataset.schedule ?? "", b.dataset.version);
+      await act(action, b.dataset.schedule ?? "", b.dataset.version);
       b.closest("tr")?.remove();
     } catch (err) {
       failed.push(err instanceof Error ? err.message : String(err));
@@ -62,16 +67,19 @@ async function approveModels(button: HTMLButtonElement): Promise<void> {
     location.reload();
     return;
   }
-  button.disabled = false;
-  say(`${failed.length} of ${waiting.length} not approved: ${failed.join("; ")}`, true);
+  buttons.forEach((x) => {
+    x.disabled = false;
+  });
+  say(`${failed.length} of ${waiting.length} not done: ${failed.join("; ")}`, true);
 }
 
 document.addEventListener("click", async (e) => {
   const target = e.target;
   if (!(target instanceof Element)) return;
-  const all = target.closest<HTMLButtonElement>("button[data-ws-approve-models]");
+  const all = target.closest<HTMLButtonElement>("button[data-ws-all]");
   if (all) {
-    void approveModels(all);
+    if (all.dataset.confirm && !confirm(all.dataset.confirm)) return;
+    void decideAll(all);
     return;
   }
   const b = target.closest<HTMLButtonElement>("button[data-ws-action]");

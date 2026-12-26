@@ -2,7 +2,7 @@
 
 {{define "wsoutcome"}}{{if eq . "started"}}<span class="badge green">started</span>{{else if eq . "skipped"}}<span class="badge orange">skipped</span>{{else if eq . "missed"}}<span class="badge red">missed</span>{{else if eq . "refused"}}<span class="badge red">refused</span>{{else}}<span class="badge">{{.}}</span>{{end}}{{end}}
 
-{{define "wsplace"}}{{if eq .Host "auto"}}any host with room{{else if .Host}}{{.Host}}{{else}}the machine with the most room{{end}}{{if .Repo}} · <span class="mono">{{.Repo}}</span>{{end}}{{end}}
+{{define "wsplace"}}{{hostText .Host}}{{if .Repo}} · <span class="mono">{{.Repo}}</span>{{end}}{{end}}
 
 {{define "wsactions"}}{{/* . is a wsRow or a schedule.Schedule; until it is approved, an action names the version shown */}}
 {{if or (eq .Status "pending_approval") (and (eq .Status "paused") (not .ApprovedAt))}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}" data-version="{{.Version}}">Approve</button>{{end}}
@@ -15,6 +15,9 @@
 {{define "wsmodelactions"}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}" data-version="{{.Version}}">Approve</button>
 <button class="btn sm" data-ws-action="keep-model" data-schedule="{{.ID}}">Keep current</button>{{end}}
 
+{{define "wshostactions"}}<button class="btn sm primary" data-ws-action="approve-host" data-schedule="{{.ID}}" data-version="{{.HostChangeVersion}}">Approve</button>
+<button class="btn sm" data-ws-action="keep-host" data-schedule="{{.ID}}" data-version="{{.HostChangeVersion}}">Turn down</button>{{end}}
+
 {{define "wssection"}}{{/* the workflow schedules on /schedules */}}
 <div class="host-head" id="workflow-schedules">
   <h2>Workflow schedules</h2><span class="meta">{{len .WorkflowSchedules}} schedule{{if ne (len .WorkflowSchedules) 1}}s{{end}}</span>
@@ -26,11 +29,25 @@
 {{with .WaitingModels}}
 <section class="card" id="model-changes" aria-labelledby="model-changes-heading">
   <div class="card-head"><h2 id="model-changes-heading">New models waiting for your approval</h2><span class="grow"></span>
-    {{if gt (len .) 1}}<button class="btn sm primary" data-ws-approve-models>Approve all {{len .}}</button>{{end}}</div>
+    {{if gt (len .) 1}}<button class="btn sm primary" data-ws-all="approve">Approve all {{len .}}</button>{{end}}</div>
   <div class="card-body"><p class="meta">Nothing stops meanwhile: each schedule keeps running on its current model until you approve.</p>
   <div class="table-wrap"><table class="table"><thead><tr><th>Schedule</th><th>Now</th><th>Asked for</th><th></th></tr></thead><tbody>
   {{range .}}<tr><td><a href="/schedules/{{.ID}}">{{.Name}}</a></td><td>{{.ModelNow}}</td><td><b>{{.ModelAsked}}</b></td>
     <td class="act"><div class="sched-actions">{{template "wsmodelactions" .}}</div></td></tr>
+  {{end}}</tbody></table></div></div>
+</section>
+{{end}}
+{{with .WaitingHosts}}
+<section class="card" id="machine-changes" aria-labelledby="machine-changes-heading">
+  <div class="card-head"><h2 id="machine-changes-heading">New machines waiting for your approval</h2><span class="grow"></span>
+    {{if gt (len .) 1}}<div class="sched-actions"><button class="btn sm primary" data-ws-all="approve-host">Approve all {{len .}}</button>
+    <button class="btn sm" data-ws-all="keep-host" data-confirm="Turn down all {{len .}} new machines? The schedules stay where they are.">Turn down all {{len .}}</button></div>{{end}}</div>
+  <div class="card-body"><p class="meta">Nothing stops meanwhile: each schedule keeps running where it does now until you approve.</p>
+  <div class="table-wrap"><table class="table sched-table"><thead><tr><th>Schedule</th><th>Now</th><th>Asked for</th><th>Why</th><th></th></tr></thead><tbody>
+  {{range .}}<tr><td><a class="sched-name" href="/schedules/{{.ID}}">{{.Name}}</a></td><td class="when-col" data-label="Now">{{hostText .Host}}</td>
+    <td data-label="Asked for"><b>{{hostText .PendingHost.Host}}</b></td>
+    <td data-label="Why"><span class="sched-why">{{or .PendingHost.Why "no reason given"}}</span></td>
+    <td class="act"><div class="sched-actions">{{template "wshostactions" .}}</div></td></tr>
   {{end}}</tbody></table></div></div>
 </section>
 {{end}}
@@ -145,6 +162,9 @@
 {{if eq .S.Status "pending_approval"}}<p class="banner">An agent ({{.S.UpdatedBy}}) made or changed this schedule. It fires only once you approve it: read its input below first.</p>{{end}}
 {{if .S.PendingModel}}<div class="banner" id="model-change"><p>An agent ({{.S.PendingModel.By}}) asked for another model {{ago .Now .S.PendingModel.At}}: <b>{{.ModelAsked}}</b>, instead of {{.ModelNow}}. The schedule keeps running on its current model until you approve.</p>
 <div class="sched-actions">{{template "wsmodelactions" .S}}</div></div>{{end}}
+{{with .S.PendingHost}}<div class="banner" id="machine-change"><p>An agent ({{.By}}) asked for another machine {{ago $.Now .At}}: <b>{{hostText .Host}}</b>, instead of {{hostText $.S.Host}}.{{if .Why}} Why: {{.Why}}{{end}}</p>
+<p>The schedule keeps running where it does now until you approve.</p>
+<div class="sched-actions">{{template "wshostactions" $.S}}</div></div>{{end}}
 <section class="card">
   <dl class="facts">
     <dt>Workflow</dt><dd><a href="/workflows/{{.S.WorkflowID}}">{{or .WorkflowName .S.WorkflowID}}</a></dd>

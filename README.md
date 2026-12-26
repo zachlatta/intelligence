@@ -282,7 +282,8 @@ The hierarchy is hosts > workspaces > agents:
   policy, limits, status and next slot), `workflow_schedule_firings` (each slot it fired, skipped,
   missed or was refused, and the run it started; manual runs too) and the view
   `workflow_schedule_status` (each schedule with its workflow, newest firing, newest run and
-  counts, the model its runs use, and `pending_model`, a new one waiting for approval).
+  counts, the model its runs use, and `pending_model` and `pending_host`, a new model or host
+  waiting for approval).
   `workflow_runs.schedule_id` names the schedule that started a run.
   `workflow_schedules.revision` is the schedule's version and
   `workflow_schedule_firings.schedule_revision` the one a slot fired;
@@ -3705,7 +3706,7 @@ Ending from a run (below) says.
   on the machine with the most room (The most room, below), and never on a
   laptop by themselves. Schedules made before runs could overflow were pinned to their workflow's
   host, by name, since many look after that computer; clear the host on `/schedules` to set one
-  free. A pinned schedule stays where it is when its workflow's host changes.
+  free, or let an agent ask to (A new machine misses no slot, below). A pinned schedule stays where it is when its workflow's host changes.
 - **Overlap.** When a slot comes while the schedule's last run is still live: `skip` (default) the
   slot, `queue` a run that waits for it (a run dependency), or `allow` a second run.
 - **Catch-up.** After the server was down, the newest missed slot still runs when it is at most
@@ -3734,7 +3735,19 @@ Ending from a run (below) says.
   and what was asked for, and approves one, or all it lists at once; **Keep current**
   (`POST .../keep-model`) turns one down. An approval names the version shown, so a model asked for since is refused with `412`. Any
   other change with a host key, alone or with the model, still stops the schedule until it is
-  approved.
+  approved, but for a new machine alone:
+- **A new machine misses no slot.** The same holds when a host key changes only the `host` of an
+  approved schedule (to none, `auto` or another of the account's hosts): it keeps firing where it was
+  approved to, and the change waits beside it (`workflow_schedules.pending_host`), with a short `"why"`
+  (at most 300 characters, only with a change of the host alone). An agent asks with
+  `intelligence schedule update <id> --host '' --why '<reason>'` (`''` for no named host). `/schedules`
+  lists every such change in one list, with the machine now, the one asked for and why, and approves or
+  turns down one, or all it lists at once: `POST .../approve-host` and `POST .../keep-host`, each with
+  `{"version"}`, for the owner's own browser session only (a host key, an agent token or any other
+  `Authorization` header is `403`). The version is `pending_host`'s `at` in microseconds, a dot and
+  the schedule's `revision`. A change asked for again, or a schedule changed, since is `412`, and the
+  others are unaffected; a slot that fires meanwhile changes neither. `show_schedule`'s inline panel does
+  not decide a change of machine.
 
 `POST /api/workflow-schedules` with `{"workflowId", "name", "input", "cron", "timezone"}` (or
 `"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"modelGroup"` or `"provider"`, `"model"`,

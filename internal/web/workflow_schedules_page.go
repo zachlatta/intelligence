@@ -34,6 +34,24 @@ type wsRow struct {
 	PendingModel                                                                                   *schedule.ModelChange
 	UpdatedAt                                                                                      time.Time
 	ModelNow, ModelAsked                                                                           string // Uses and PendingModel, in words
+	PendingHost                                                                                    *schedule.HostChange
+	Revision                                                                                       int
+}
+
+// HostChangeVersion is what a decision on its change of host as shown names.
+func (r wsRow) HostChangeVersion() string {
+	return schedule.Schedule{PendingHost: r.PendingHost, Revision: r.Revision}.HostChangeVersion()
+}
+
+// waitingHosts are the schedules of rows with a change of host waiting for approval.
+func waitingHosts(rows []wsRow) []wsRow {
+	var out []wsRow
+	for _, r := range rows {
+		if r.PendingHost != nil {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // Version is what an approval of it as shown names.
@@ -87,7 +105,7 @@ func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error
 	rows, err := p.Query(ctx, `SELECT id::text, name, status, workflow_id::text, workflow_name, cron, timezone, every_seconds, run_at,
 		host, repo, overlap, queue_priority, next_fire_at, last_fired_at, fired_count, coalesce(last_outcome, ''), coalesce(last_run_id::text, ''),
 		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason, approved_at, runs_may_end,
-		orchestrator_model_group, orchestrator_provider, orchestrator_model, orchestrator_thinking, pending_model, updated_at
+		orchestrator_model_group, orchestrator_provider, orchestrator_model, orchestrator_thinking, pending_model, updated_at, pending_host, revision
 		FROM workflow_schedule_status
 		ORDER BY CASE WHEN status = 'pending_approval' OR approved_at IS NULL AND status = 'paused' THEN 0 ELSE CASE status WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END END, next_fire_at NULLS LAST, name`)
 	if err != nil {
@@ -98,7 +116,7 @@ func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error
 		err := r.Scan(&s.ID, &s.Name, &s.Status, &s.WorkflowID, &s.WorkflowName, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt,
 			&s.Host, &s.Repo, &s.Overlap, &s.QueuePriority, &s.NextFireAt, &s.LastFiredAt, &s.FiredCount, &s.LastOutcome, &s.LastRunID,
 			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason, &s.ApprovedAt, &s.RunsMayEnd,
-			&s.Uses.ModelGroup, &s.Uses.Provider, &s.Uses.Model, &s.Uses.Thinking, &s.PendingModel, &s.UpdatedAt)
+			&s.Uses.ModelGroup, &s.Uses.Provider, &s.Uses.Model, &s.Uses.Thinking, &s.PendingModel, &s.UpdatedAt, &s.PendingHost, &s.Revision)
 		return s, err
 	})
 	if err != nil {

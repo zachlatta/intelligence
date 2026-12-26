@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -52,6 +53,8 @@ func (a *app) routeWorkflowSchedules(mux *http.ServeMux) {
 	for _, action := range []string{"pause", "resume", "approve", "keep-model"} {
 		mux.HandleFunc("POST /api/workflow-schedules/{id}/"+action, a.scheduleRoute(a.scheduleAction(action)))
 	}
+	mux.HandleFunc("POST /api/workflow-schedules/{id}/approve-host", a.browserWrite(a.decideScheduleHost(a.schedules.ApproveHost)))
+	mux.HandleFunc("POST /api/workflow-schedules/{id}/keep-host", a.browserWrite(a.decideScheduleHost(a.schedules.KeepHost)))
 	mux.HandleFunc("POST /api/workflow-schedules/{id}/run", a.scheduleRoute(a.runScheduleNow))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/schedule/end", a.hostWrite(a.endRunSchedule))
 }
@@ -156,6 +159,27 @@ func (a *app) scheduleAction(action string) func(int64, schedule.Actor) http.Han
 				err = a.schedules.Delete(r.Context(), account, actor, id)
 			}
 			if err != nil {
+				scheduleError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}
+}
+
+// decideScheduleHost: POST /api/workflow-schedules/{id}/approve-host and /keep-host (turn it down) with
+// {"version"}, the change of host as the owner read it (schedule.HostChangeVersion): 204, or 412 when it
+// or its schedule changed since. Only the owner's own browser session may (browserWrite).
+func (a *app) decideScheduleHost(decide func(ctx context.Context, account int64, actor schedule.Actor, id, version string) error) func(viewer) http.HandlerFunc {
+	return func(v viewer) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Version string `json:"version"`
+			}
+			if !decodeJSON(w, r, &req) {
+				return
+			}
+			if err := decide(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, r.PathValue("id"), req.Version); err != nil {
 				scheduleError(w, err)
 				return
 			}

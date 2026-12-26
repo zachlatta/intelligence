@@ -53,14 +53,15 @@ const (
 
 // Limits and defaults.
 const (
-	Interval       = 15 * time.Second // how often the server looks for due slots
-	DefaultCatchUp = time.Hour        // how late a slot may still fire
-	MaxCatchUp     = 7 * 24 * time.Hour
-	MinEvery       = time.Minute
-	MaxInputBytes  = 1 << 20
-	maxNameRunes   = 200
-	maxSlotWalk    = 10000 // slots counted when coalescing late ones
-	tickBatch      = 100
+	Interval        = 15 * time.Second // how often the server looks for due slots
+	DefaultCatchUp  = time.Hour        // how late a slot may still fire
+	MaxCatchUp      = 7 * 24 * time.Hour
+	MinEvery        = time.Minute
+	MaxInputBytes   = 1 << 20
+	maxNameRunes    = 200
+	maxHostWhyRunes = 300   // of why a host should change
+	maxSlotWalk     = 10000 // slots counted when coalescing late ones
+	tickBatch       = 100
 )
 
 // Error is a refusal with the HTTP status it answers.
@@ -149,6 +150,14 @@ type Patch struct {
 	ExpiresAt     *string    `json:"expiresAt,omitempty"`
 	Source        *string    `json:"source,omitempty"`
 	RunsMayEnd    *bool      `json:"runsMayEnd,omitempty"`
+	Why           *string    `json:"why,omitempty"` // why only the host changes, for the owner who approves it
+}
+
+// onlyHost says p changes where its runs go and nothing else.
+func (p Patch) onlyHost() bool {
+	host := p.Host != nil
+	p.Host, p.Why = nil, nil
+	return host && p == Patch{}
 }
 
 // onlyModel says p changes the model its runs use and nothing else.
@@ -219,6 +228,25 @@ type ModelChange struct {
 	At time.Time `json:"at"`
 }
 
+// HostChange is a change of only the host that a host key asked for on an approved schedule, which
+// fires on where it was approved to until a browser approves the change.
+type HostChange struct {
+	Host string    `json:"host"` // as Schedule.Host
+	Why  string    `json:"why"`
+	By   string    `json:"by"`
+	At   time.Time `json:"at"`
+}
+
+func HostText(host string) string {
+	switch host {
+	case "":
+		return "the machine with the most room"
+	case workflow.HostAuto:
+		return "any host with room"
+	}
+	return host
+}
+
 // Schedule is a workflow_schedules row; exactly one of Cron, EverySeconds and RunAt is set.
 type Schedule struct {
 	ID             string     `json:"id"`
@@ -259,6 +287,18 @@ type Schedule struct {
 	Revision       int        `json:"revision"` // counted by the database (workflow_schedules_count_revision)
 	// PendingModel is a change of its model waiting for approval while it fires on without it.
 	PendingModel *ModelChange `json:"pendingModel"`
+	// PendingHost is a change of its host waiting the same way. It is decided only on /schedules
+	// (ApproveHost, KeepHost), so NeedsApproval, what Approve and the chat's panel decide, leaves it out.
+	PendingHost *HostChange `json:"pendingHost"`
+}
+
+// HostChangeVersion names the change of host waiting as it is read now, and the schedule it is a
+// change of; "" when none waits. Firing moves updated_at but neither of these.
+func (s Schedule) HostChangeVersion() string {
+	if s.PendingHost == nil {
+		return ""
+	}
+	return strconv.FormatInt(s.PendingHost.At.UnixMicro(), 10) + "." + strconv.Itoa(s.Revision)
 }
 
 func (s Schedule) Uses() Model { return Model{s.ModelGroup, s.Provider, s.Model, s.Thinking} }
@@ -280,7 +320,7 @@ const scheduleColumns = `id::text, account_id, workflow_id::text, name, input, h
 	orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, queue_priority, catch_up_seconds, max_runs, expires_at, status,
 	next_fire_at, fired_count, last_fired_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at,
 	approved_by, source, created_at, updated_at, runs_may_end, revision,
-	orchestrator_model_group, pending_model`
+	orchestrator_model_group, pending_model, pending_host`
 
 func scanSchedule(row pgx.Row) (Schedule, error) {
 	var s Schedule
@@ -288,7 +328,7 @@ func scanSchedule(row pgx.Row) (Schedule, error) {
 		&s.Thinking, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt, &s.Overlap, &s.QueuePriority, &s.CatchUpSeconds, &s.MaxRuns, &s.ExpiresAt,
 		&s.Status, &s.NextFireAt, &s.FiredCount, &s.LastFiredAt, &s.PausedAt, &s.EndedAt, &s.EndReason, &s.CreatedBy,
 		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt, &s.RunsMayEnd, &s.Revision,
-		&s.ModelGroup, &s.PendingModel)
+		&s.ModelGroup, &s.PendingModel, &s.PendingHost)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}
@@ -505,21 +545,8 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 		return bad("workflow %s is not one of this account's workflows", sc.WorkflowID)
 	}
 	sc.Host = strings.TrimSpace(sc.Host)
-	if sc.Host != "" && sc.Host != workflow.HostAuto {
-		if !hostclient.ValidName(sc.Host) {
-			return bad("%q is not a host's name", sc.Host)
-		}
-		if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)", sc.Host, account).Scan(&ok); err != nil {
-			return err
-		}
-		if !ok {
-			return bad("host %s is not one of this account's hosts", sc.Host)
-		}
-		if box, err := workflow.IsDevbox(ctx, q, sc.Host); err != nil {
-			return err
-		} else if box {
-			return bad("%v", workflow.ScheduleOnDevbox(sc.Host))
-		}
+	if err := checkHost(ctx, q, account, sc.Host); err != nil {
+		return err
 	}
 	sc.Repo = strings.TrimSpace(sc.Repo)
 	sc.Provider, sc.Model, sc.Thinking = strings.TrimSpace(sc.Provider), strings.TrimSpace(sc.Model), strings.TrimSpace(sc.Thinking)
@@ -588,6 +615,29 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 	return nil
 }
 
+// checkHost refuses a host a schedule of account may not name.
+func checkHost(ctx context.Context, q pgx.Tx, account int64, host string) error {
+	if host == "" || host == workflow.HostAuto {
+		return nil
+	}
+	if !hostclient.ValidName(host) {
+		return bad("%q is not a host's name", host)
+	}
+	var ok bool
+	if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)", host, account).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return bad("host %s is not one of this account's hosts", host)
+	}
+	if box, err := workflow.IsDevbox(ctx, q, host); err != nil {
+		return err
+	} else if box {
+		return bad("%v", workflow.ScheduleOnDevbox(host))
+	}
+	return nil
+}
+
 // activate makes sc active from now: its next slot, or ended when it has none left.
 func activate(sc *Schedule, now time.Time) {
 	sc.Status, sc.PausedAt, sc.EndedAt, sc.EndReason = StatusActive, nil, nil, ""
@@ -610,7 +660,7 @@ func activate(sc *Schedule, now time.Time) {
 }
 
 func end(sc *Schedule, now time.Time, reason string) {
-	sc.PendingModel = nil
+	sc.PendingModel, sc.PendingHost = nil, nil
 	sc.Status, sc.NextFireAt, sc.EndReason = StatusEnded, nil, reason
 	sc.EndedAt = &now
 }
@@ -708,12 +758,12 @@ func save(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
 		run_at = $13, overlap = $14, queue_priority = $15, catch_up_seconds = $16, max_runs = $17, expires_at = $18, status = $19, next_fire_at = $20,
 		paused_at = $21, ended_at = $22, end_reason = $23, updated_by = $24, approved_at = $25, approved_by = $26, source = $27,
 		fired_count = $28, last_fired_at = $29, updated_at = $30, runs_may_end = $31,
-		orchestrator_model_group = $32, pending_model = $33
+		orchestrator_model_group = $32, pending_model = $33, pending_host = $34
 		WHERE id = $1`,
 		sc.ID, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
 		sc.EverySeconds, sc.RunAt, sc.Overlap, sc.QueuePriority, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt,
 		sc.PausedAt, sc.EndedAt, sc.EndReason, sc.UpdatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, sc.FiredCount,
-		sc.LastFiredAt, now, sc.RunsMayEnd, sc.ModelGroup, sc.PendingModel)
+		sc.LastFiredAt, now, sc.RunsMayEnd, sc.ModelGroup, sc.PendingModel, sc.PendingHost)
 	return err
 }
 
@@ -734,11 +784,18 @@ func (s *Service) change(ctx context.Context, account int64, id string, fn func(
 
 // Update applies p. A browser's change keeps the schedule's status (an active one's next slot
 // is worked out again); a host key's sends it back for approval, firing nothing until then. But a
-// host key's change of only the model, on a schedule that was approved, waits beside it
-// (PendingModel) while it fires on as approved, so a change of model misses no slot.
+// host key's change of only the model or only the host, on a schedule that was approved, waits beside
+// it (PendingModel, PendingHost) while it fires on as approved, so such a change misses no slot.
 func (s *Service) Update(ctx context.Context, account int64, actor Actor, id string, p Patch) error {
+	if p.Why != nil && !p.onlyHost() {
+		return bad("why goes with a change of only the host")
+	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
 		before := *sc
+		approved := sc.ApprovedAt != nil && (sc.Status == StatusActive || sc.Status == StatusPaused)
+		if !actor.Browser && approved && p.onlyHost() {
+			return s.askHost(ctx, tx, account, actor, sc, p, now)
+		}
 		set := func(dst *string, v *string) {
 			if v != nil {
 				*dst = *v
@@ -747,11 +804,16 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		set(&sc.WorkflowID, p.WorkflowID)
 		set(&sc.Name, p.Name)
 		set(&sc.Input, p.Input)
-		set(&sc.Host, p.Host)
 		set(&sc.Repo, p.Repo)
-		approved := sc.ApprovedAt != nil && (sc.Status == StatusActive || sc.Status == StatusPaused)
 		if !actor.Browser && approved && p.onlyModel() {
 			return s.askModel(ctx, tx, account, actor, sc, p, now)
+		}
+		if sc.PendingHost != nil && !actor.Browser {
+			sc.Host, sc.PendingHost = sc.PendingHost.Host, nil // all of it waits for approval now
+		}
+		set(&sc.Host, p.Host)
+		if strings.TrimSpace(sc.Host) != before.Host {
+			sc.PendingHost = nil // the owner chose a host since
 		}
 		if sc.PendingModel != nil && !actor.Browser {
 			// All of it waits for approval now, the model asked for before too.
@@ -890,6 +952,78 @@ func (s *Service) KeepModel(ctx context.Context, account int64, actor Actor, id 
 		asked := sc.PendingModel.Model
 		sc.PendingModel, sc.UpdatedBy = nil, actor.label()
 		return s.auditModel(ctx, tx, *sc, "workflow_schedule.keep_model", asked, sc.Uses(), now)
+	})
+}
+
+// askHost keeps the host p asks for as sc's change waiting for approval; the one it has ends the wait.
+func (s *Service) askHost(ctx context.Context, tx pgx.Tx, account int64, actor Actor, sc *Schedule, p Patch, now time.Time) error {
+	host, why := strings.TrimSpace(*p.Host), ""
+	if p.Why != nil {
+		why = strings.TrimSpace(*p.Why)
+	}
+	if len([]rune(why)) > maxHostWhyRunes {
+		return bad("why: at most %d characters", maxHostWhyRunes)
+	}
+	if strings.ContainsRune(why, 0) {
+		return bad("why cannot contain a NUL character")
+	}
+	if err := agenttext.Validate(why); err != nil {
+		return bad("why: %v", err)
+	}
+	if err := checkHost(ctx, tx, account, host); err != nil {
+		return err
+	}
+	sc.PendingHost = nil
+	if host != sc.Host {
+		sc.PendingHost = &HostChange{Host: host, Why: why, By: actor.label(), At: now.Truncate(time.Microsecond)}
+	}
+	return s.auditHost(ctx, tx, *sc, "workflow_schedule.ask_host", sc.Host, host, now)
+}
+
+func (s *Service) auditHost(ctx context.Context, tx pgx.Tx, sc Schedule, action, from, to string, now time.Time) error {
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt: now, AccountID: audit.AccountID(sc.Account), Action: action, ObjectType: "workflow_schedule", ObjectID: sc.ID,
+		Summary: map[string]any{"name": sc.Name, "before": HostText(from), "after": HostText(to)},
+	})
+}
+
+// ApproveHost moves the schedule to the host asked for, from its next slot, and KeepHost turns that
+// down. Only a browser does either, naming the change it read (HostChangeVersion): one asked for, or a
+// schedule changed, since is refused (412, Stale).
+func (s *Service) ApproveHost(ctx context.Context, account int64, actor Actor, id, version string) error {
+	return s.decideHost(ctx, account, actor, id, version, func(tx pgx.Tx, sc *Schedule, asked string, now time.Time) error {
+		// Checked again: it may be gone since.
+		if err := checkHost(ctx, tx, account, asked); err != nil {
+			return err
+		}
+		from := sc.Host
+		sc.Host, sc.ApprovedAt, sc.ApprovedBy = asked, &now, actor.Name
+		return s.auditHost(ctx, tx, *sc, "workflow_schedule.approve_host", from, asked, now)
+	})
+}
+
+// KeepHost: see ApproveHost.
+func (s *Service) KeepHost(ctx context.Context, account int64, actor Actor, id, version string) error {
+	return s.decideHost(ctx, account, actor, id, version, func(tx pgx.Tx, sc *Schedule, asked string, now time.Time) error {
+		return s.auditHost(ctx, tx, *sc, "workflow_schedule.keep_host", asked, sc.Host, now)
+	})
+}
+
+func (s *Service) decideHost(ctx context.Context, account int64, actor Actor, id, version string,
+	fn func(tx pgx.Tx, sc *Schedule, asked string, now time.Time) error) error {
+	if !actor.Browser {
+		return forbidden("only a signed-in browser decides a schedule's change of host")
+	}
+	if version == "" {
+		return ErrUnseen
+	}
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
+		if sc.PendingHost == nil || version != sc.HostChangeVersion() {
+			return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
+		}
+		asked := sc.PendingHost.Host
+		sc.PendingHost, sc.UpdatedBy = nil, actor.label()
+		return fn(tx, sc, asked, now)
 	})
 }
 
