@@ -892,6 +892,9 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if err != nil {
 			return err
 		}
+		if err := r.checkAgentInput(agentID); err != nil {
+			return err
+		}
 		var repoURL string
 		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL); err != nil {
 			return err

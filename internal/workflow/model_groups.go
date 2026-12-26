@@ -356,7 +356,16 @@ func (e *Engine) fillModels(ctx context.Context, tx pgx.Tx, r run, step int) (De
 		}
 		msg, ok := suggested[group]
 		if !ok {
-			if msg, err = e.suggestModel(ctx, tx, r, step, m[1], nil); err != nil {
+			var exclude []string
+			if r.quotaHeld() {
+				if err := tx.QueryRow(ctx, `SELECT coalesce(array_agg(distinct x),'{}') FROM (
+ SELECT unnest(exclude) x FROM workflow_model_suggestions WHERE run_id=$1 AND step=$2 AND group_id=$3 AND role=''
+ UNION SELECT unnest(exclude) FROM workflow_model_waits WHERE run_id=$1 AND group_id=$3 AND resolved_at IS NULL
+ ) routes`, r.ID, step, group).Scan(&exclude); err != nil {
+					return d, err
+				}
+			}
+			if msg, err = e.suggestModel(ctx, tx, r, step, m[1], exclude); err != nil {
 				return d, err
 			}
 			suggested[group] = msg
@@ -443,6 +452,10 @@ func (e *Engine) suggestModelFor(ctx context.Context, tx pgx.Tx, r run, step int
 		VALUES ($1, $2, $3, 'model_suggestion', $4, $5, $6)`, r.ID, r.Account, e.Now(), step, msg, id); err != nil {
 		return modelSuggestion{}, err
 	}
+	if r.quotaHeld() && role == roleOrchestrator {
+		// The replacement's own allocation must not close a worker's wait.
+		return modelSuggestion{Inline: inline, Note: msg, Eligible: chosen != nil, chosen: chosen}, nil
+	}
 	if chosen == nil && len(candidates) > 0 {
 		if err := e.openModelWaitFor(ctx, tx, r, step, role, group, token, exclude); err != nil {
 			return modelSuggestion{}, err
@@ -470,6 +483,9 @@ func (e *Engine) SuggestModel(ctx context.Context, host, id, token string, exclu
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id=$1 AND r.host=$2 FOR UPDATE OF r", id, host))
 		if err != nil {
+			return err
+		}
+		if err := r.checkWriter(ctx); err != nil {
 			return err
 		}
 		if r.Status != Running {

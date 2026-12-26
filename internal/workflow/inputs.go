@@ -165,21 +165,55 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	if r.Orchestrator == "" {
 		return nil
 	}
-	// A continued run's inputs may also have had a message that failed: the one queued behind a
-	// first prompt its earlier orchestrator never got.
-	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id),
+	prompt, ins, err := e.queuedInputs(ctx, tx, r, nil)
+	if err != nil || len(ins) == 0 {
+		return err
+	}
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCommand, Text: prompt})
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	if err != nil {
+		return err
+	}
+	return e.carried(ctx, tx, r, ins, "redelivery", &c.ID)
+}
+
+// Keep the event's original kind and redacted text. Its delivery prompt
+// belongs to the recovery until the first message carries it.
+func (e *Engine) queueQuotaMessage(ctx context.Context, tx pgx.Tx, r run, kind, recorded, prompt string) error {
+	id, err := e.eventID(ctx, tx, r, kind, ptr(r.Step), nil, recorded)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET orchestrator_recovery=jsonb_set(orchestrator_recovery,
+ '{pending}',coalesce(orchestrator_recovery->'pending','{}') || jsonb_build_object($2::bigint::text,$3::text)) WHERE id=$1`, r.ID, id, prompt)
+	return err
+}
+
+func (e *Engine) queuedInputs(ctx context.Context, tx pgx.Tx, r run, lost []input) (string, []input, error) {
+	// For a continued run, undeliveredInputs can already include queued
+	// inputs. A quota wake carries those first, exactly once.
+	carried := make([]int64, len(lost))
+	for i, in := range lost {
+		carried[i] = in.Event
+	}
+	var pending map[int64]string
+	if r.quotaHeld() {
+		pending = r.Recovery.Pending
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, coalesce($4::jsonb->>e.id::text,e.text),
+		NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id),
 		coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
 		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''),
 		coalesce(e.agent_token_id::text, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
-		WHERE e.run_id=$1 AND e.kind='input'
+		WHERE e.run_id=$1 AND (e.kind='input' OR $4::jsonb ? e.id::text) AND e.id <> ALL($5::bigint[])
 		  AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d LEFT JOIN commands c ON c.id=d.command_id
 		    WHERE d.event_id=e.id AND ($2 OR d.command_id IS NULL OR c.status='succeeded'
 		      OR (c.status IN ('queued','sent','running') AND c.expires_at>$3)))
-		ORDER BY e.id`, r.ID, r.ContinuedRun == "", e.Now())
+		ORDER BY e.id`, r.ID, r.ContinuedRun == "", e.Now(), pending, carried)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	type queuedItem struct {
 		in  input
@@ -191,7 +225,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		return q, err
 	})
 	if err != nil || len(items) == 0 {
-		return err
+		return "", nil, err
 	}
 	var prompt string
 	if len(items) == 1 {
@@ -209,16 +243,11 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		b.WriteString("\n\nTake all of the above additional input into account (oldest first) as you continue the run. If the run is waiting on an answer, keep waiting for the reply.")
 		prompt = b.String()
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCommand, Text: prompt})
-	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
-	if err != nil {
-		return err
-	}
 	ins := make([]input, len(items))
 	for i, q := range items {
 		ins[i] = q.in
 	}
-	return e.carried(ctx, tx, r, ins, "redelivery", &c.ID)
+	return prompt, ins, nil
 }
 
 // bufferedMessage is the newest message buffered in r's resume prompt (MessageTx), nil without one.

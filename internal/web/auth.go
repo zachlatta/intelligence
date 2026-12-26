@@ -16,6 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/audit"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // sessionCookie holds a signed-in browser's session token (accounts.Store.StartSession).
@@ -62,6 +63,7 @@ func (a *app) hostCaller(w http.ResponseWriter, r *http.Request) (accounts.Accou
 	}
 	signedInAs(r, acct.ID)
 	actAs(r, acct.ID, audit.Actor{Kind: audit.ActorHostKey, ID: host, ClientAddr: audit.ClientAddr(r)})
+	*r = *r.WithContext(workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader)))
 	return acct, host, true
 }
 

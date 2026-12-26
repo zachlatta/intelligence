@@ -29,14 +29,14 @@ const waitedRunSQL = `SELECT 1 FROM workflow_runs w WHERE w.account_id = r.accou
 // The watchdog reads Paseo agents, so it watches only paseo runs, and leaves alone a run waiting
 // on another live run (notWaitingOnLiveRun). It wakes nobody on a burst devbox being torn down: what an
 // agent commits there once its branch is pushed is lost with the box, and the run goes home.
-const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
+const stallEligible = `r.runtime='paseo' AND (r.status='running' OR (r.status='stalled' AND r.orchestrator_recovery->>'phase' IN ('waiting','archiving','creating'))) AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
  AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.name=r.host AND h.ephemeral AND h.draining)
  AND ` + notWaitingOnLiveRun
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
 // processing the batch. Run locks serialize recovery with moves, replies and cancellation.
-// It never advances a step or starts a replacement agent.
+// Only a confirmed quota failure can trigger a handoff. It never advances a step.
 func (e *Engine) ReconcileStalls(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r WHERE `+stallEligible+`
  ORDER BY r.stall_checked_at NULLS FIRST,r.id LIMIT 100`)
@@ -227,6 +227,12 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET stall_checked_at=$2 WHERE id=$1", r.ID, now); err != nil {
 		return err
 	}
+	if r.quotaHeld() {
+		return e.recheckQuota(ctx, tx, r)
+	}
+	if held, err := e.quotaHold(ctx, tx, r); err != nil || held {
+		return err
+	}
 	if err := dropStrandedSends(ctx, tx, r, now); err != nil {
 		return err
 	}
@@ -393,6 +399,12 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if r.Runtime != RuntimePaseo {
 			return conflict("this run is on the %s runtime, which Resume cannot continue", r.Runtime)
 		}
+		if r.quotaHeld() {
+			return conflict("Orchestrator quota recovery: %s", r.Recovery.Reason)
+		}
+		if held, err := e.quotaHold(ctx, tx, r); err != nil || held {
+			return err
+		}
 		var fresh, blocked, pending bool
 		var status, observation string
 		now := e.Now()
@@ -444,6 +456,9 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 // unstall records explicit activity, not another watchdog attempt. It must share
 // the caller's transaction so rejected input or invalid moves leave the stall intact.
 func (e *Engine) unstall(ctx context.Context, tx pgx.Tx, r run, why string) error {
+	if r.quotaHeld() {
+		return conflict("Orchestrator quota recovery is pending.")
+	}
 	if r.Status != Stalled {
 		return nil
 	}

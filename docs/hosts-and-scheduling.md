@@ -69,7 +69,7 @@ Intelligence resolving that plain ask by itself (model quota) leaves the ask ahe
 stay Zach's: an ask ahead is for what he must provide, never a decision an agent takes for him, and
 it is refused on a sign-off step.
 
-A server watchdog checks up to 100 running runs each minute, oldest checked first. For an
+A server watchdog checks up to 100 running or quota-recovering runs each minute, oldest checked first. For an
 unchanged eligible idle snapshot, attempts are due at two and ten minutes and the run becomes
 **Stalled** at twelve minutes, measured from `idle_since`. These are idle-window thresholds,
 not deadlines measured from the first detection of a stuck run.
@@ -83,7 +83,7 @@ minute 26. The minute worker and host reporting can add their normal scheduling 
 
 Running or initializing workers and permission blocks prevent automatic recovery. Worker or
 agent snapshot changes and stale/offline hosts reset the idle window; pending commands pause
-reconciliation until they clear. No gate is skipped and no replacement agent starts. Hosts send
+reconciliation until they clear. Ordinary idle recovery keeps the existing agent and every gate. Hosts send
 a full snapshot every 30 seconds; the watchdog requires a heartbeat and a report received within
 the last minute. Older host clients must update before their idle runs can be recovered.
 The same schedule applies when Paseo reports the orchestrator as `closed` or `error`. A failed
@@ -100,13 +100,29 @@ the host is a burst devbox being torn down (it wakes no idle orchestrator there 
 of the cases above that prevent recovery. Messages that wait for the failed one are failed with
 it, so that what they carry goes along with the retry.
 
+**Repeated provider exhaustion on Paseo.** For Antigravity's Claude/GPT pool the watchdog
+checks for two recent failed turns separated by a successful Intelligence continuation.
+The exact terminal warnings must agree with gateway refusals and fresh exhausted usage.
+The run becomes **Stalled** with a reason in `error` and a `model_wait` event. Read
+`workflow_runs.orchestrator_recovery` for the phase and command. Input and replies queue
+during this wait. Resume and other wakes cannot bypass it.
+
+An explicit model stays pinned. An eligible original model can resume when both windows
+recover. For a group, the watchdog can instead archive the idle agent once, verify the
+archive in a later report, and create a dormant agent on a fresh eligible alternative in
+the same workspace. Only after verification does it bind and prompt that agent at the
+saved step. Host-key moves, suggestions and answers then require the new agent's identity.
+A current-step tool call, unresolved permissions, pending work or an uncertain command
+blocks the handoff. The watchdog checks on its normal pass for up to a day. A switch
+requires evidence within ten minutes. A failed command or expired recovery needs inspection.
+
 `workflow_runs.idle_since`, `idle_observation`, `stall_checked_at`, status and error, and
 `workflow_run_continuations` (event, attempt, command and creation time) expose recovery through SQL.
 
 Zach's replies and later input reach the orchestrator as messages, which fail while its host's
 Paseo daemon is down. Use **Additional input** on a queued, starting, running or stalled run's page
 to send a follow-up to its orchestrator (inputs sent before the orchestrator starts are recorded and
-delivered in order once it starts). Sending a follow-up to a stalled run resumes it at its current step.
+delivered in order once it starts). Outside quota recovery, a follow-up resumes a stalled run at its current step.
 A waiting run shows the reply box. The note and delivery status appear under **What happened**.
 `workflow_run_input_deliveries` links each `reply`, `message` or `input` event to every message that
 carried it (`original`, `redelivery`, or `ask`), and the `started` event of an email follow-up whose
@@ -136,7 +152,7 @@ Attempts survive server restarts. Continuations expire after one minute; progres
 cancellation or completion invalidates them before delivery. An already delivered message cannot
 be recalled. The agent must check prior outcomes before repeating work.
 
-Stalled is a watchdog diagnosis, not a permission gate. Accepted run replies and forwarded
+For an ordinary idle stall, accepted run replies and forwarded
 thread messages clear the stalled reason, record a resume event and start a fresh recovery
 generation before sending the input to the existing orchestrator. An authenticated valid move
 also clears it in the same transaction, then applies normally; invalid moves roll everything

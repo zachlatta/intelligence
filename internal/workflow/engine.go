@@ -670,6 +670,7 @@ type run struct {
 	ResumePrompt                                 string
 	ResumeEventID                                *int64
 	Def                                          Definition
+	Recovery                                     *quotaRecovery
 }
 
 // estimate is the memory estimate r was charged and where it came from.
@@ -697,7 +698,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, 
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
-	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment, ` + runWaitsSQL + `
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking, r.host_named, r.orchestrator_model_group, r.schedule_id IS NOT NULL, r.without_environment, ` + runWaitsSQL + `, r.orchestrator_recovery
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -707,7 +708,7 @@ func scanRun(row pgx.Row) (run, error) {
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
-		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment, &r.Waits)
+		&ov.Provider, &ov.Model, &ov.Thinking, &r.HostNamed, &ov.Group, &r.Scheduled, &r.WithoutEnvironment, &r.Waits, &r.Recovery)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1465,6 +1466,79 @@ func admittedPDW(ctx context.Context, tx pgx.Tx, run string) (access string, awa
 	return access, awaiting, err
 }
 
+// Build the same contract at startup and after an in-place handoff.
+func (e *Engine) orchestratorPrompt(ctx context.Context, tx pgx.Tx, r run, start int, handoff string) (string, bool, error) {
+	d, err := e.fillModels(ctx, tx, r, start)
+	if err != nil {
+		return "", false, err
+	}
+	v, err := e.runVars(ctx, tx, r)
+	if err != nil {
+		return "", false, err
+	}
+	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
+		v.Dependencies = formatDependencyContext(outcomes)
+	}
+	if sec, serr := e.loadLaunchSecretsSection(ctx, tx, r); serr != nil {
+		return "", false, serr
+	} else if sec != "" {
+		v.LaunchSecrets = sec
+	}
+	v.StartStep = start
+	v.WithoutEnvironment = r.WithoutEnvironment
+	if r.Runtime != RuntimeContainer {
+		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
+			return "", false, err
+		}
+		if v.OnDevbox {
+			if v.DevboxPDW, err = hostReadsPDW(ctx, tx, r.Host, e.Now()); err != nil {
+				return "", false, err
+			}
+		}
+	} else if v.PDWAccess, v.PDWAwaiting, err = admittedPDW(ctx, tx, r.ID); err != nil {
+		return "", false, err
+	}
+	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
+		live, err := liveRuns(ctx, tx, r.Account, r.ID)
+		if err != nil {
+			return "", false, err
+		}
+		v.Live = &live
+	}
+	var rescheduled bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'
+	)`, r.ID).Scan(&rescheduled); err != nil {
+		return "", false, err
+	}
+	if rescheduled {
+		if r.Step >= 0 && r.Step < len(d.Steps) {
+			v.StartStep = r.Step
+		}
+		resumeCtx, err := loadRescheduledResumeContext(ctx, tx, r, d)
+		if err != nil {
+			return "", false, err
+		}
+		v.ResumeContext = resumeCtx
+	}
+	if lost, err := replacesLost(ctx, tx, r); err != nil {
+		return "", false, err
+	} else if lost {
+		if r.Step >= 0 && r.Step < len(d.Steps) {
+			v.StartStep = r.Step
+		}
+		if v.ResumeContext, err = e.lostContext(ctx, tx, r, d); err != nil {
+			return "", false, err
+		}
+	}
+	v.ResumeContext += handoff
+	prompt, err := OrchestratorPrompt(r.Name, d, v)
+	if err != nil {
+		return "", false, credentialRefusal(err)
+	}
+	return prompt, rescheduled, nil
+}
+
 func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
 	// A V2 run's orchestrator also starts again in each new container generation (a restore after
 	// Resume, a lost host, a restarted container): it goes on from the step the run is on, with
@@ -1481,74 +1555,11 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 			return nil, err
 		}
 	}
-	d, err := e.fillModels(ctx, tx, r, start)
+	prompt, rescheduled, err := e.orchestratorPrompt(ctx, tx, r, start, "")
 	if err != nil {
 		return nil, err
 	}
 	wsTitle, _ := runNames(r.ID, r.Name, r.Title)
-	v, err := e.runVars(ctx, tx, r)
-	if err != nil {
-		return nil, err
-	}
-	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
-		v.Dependencies = formatDependencyContext(outcomes)
-	}
-	if sec, serr := e.loadLaunchSecretsSection(ctx, tx, r); serr != nil {
-		return nil, serr
-	} else if sec != "" {
-		v.LaunchSecrets = sec
-	}
-	v.StartStep = start
-	v.WithoutEnvironment = r.WithoutEnvironment
-	if r.Runtime != RuntimeContainer {
-		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
-			return nil, err
-		}
-		if v.OnDevbox {
-			if v.DevboxPDW, err = hostReadsPDW(ctx, tx, r.Host, e.Now()); err != nil {
-				return nil, err
-			}
-		}
-	} else if v.PDWAccess, v.PDWAwaiting, err = admittedPDW(ctx, tx, r.ID); err != nil {
-		return nil, err
-	}
-	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
-		live, err := liveRuns(ctx, tx, r.Account, r.ID)
-		if err != nil {
-			return nil, err
-		}
-		v.Live = &live
-	}
-	var rescheduled bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'
-	)`, r.ID).Scan(&rescheduled); err != nil {
-		return nil, err
-	}
-	if rescheduled {
-		if r.Step >= 0 && r.Step < len(d.Steps) {
-			v.StartStep = r.Step
-		}
-		resumeCtx, err := loadRescheduledResumeContext(ctx, tx, r, d)
-		if err != nil {
-			return nil, err
-		}
-		v.ResumeContext = resumeCtx
-	}
-	if lost, err := replacesLost(ctx, tx, r); err != nil {
-		return nil, err
-	} else if lost {
-		if r.Step >= 0 && r.Step < len(d.Steps) {
-			v.StartStep = r.Step
-		}
-		if v.ResumeContext, err = e.lostContext(ctx, tx, r, d); err != nil {
-			return nil, err
-		}
-	}
-	prompt, err := OrchestratorPrompt(r.Name, d, v)
-	if err != nil {
-		return nil, credentialRefusal(err)
-	}
 	login := "" // a V2 run's agents use the gateway's logins
 	if r.Runtime != RuntimeContainer {
 		if login, err = plans.BrokerLogin(ctx, tx, r.Host, o.Provider); err != nil {
@@ -1932,6 +1943,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		}
 		if r.Host != host {
 			return ErrNotFound
+		}
+		if err := r.checkMoveWriter(ctx, tx, m.Move); err != nil {
+			return err
 		}
 		// An orchestrator that moves the run has its first prompt, whatever the host has said so far.
 		held, err := e.settleContinuation(ctx, tx, r, true)
@@ -3005,7 +3019,14 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		heading = "Zach replied to your note (WITHOUT approving sign-off):"
 		signoffNote = "\n\nNote: Zach sent a plain reply without clicking Approve sign-off. Do NOT advance past this sign-off step; apply requested changes (back), re-ask, or fail/cancel as instructed."
 	}
-	if r.Status == Stalled {
+	held, err := e.quotaHold(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if held && hold != "" {
+		return conflict("A sign-off hold cannot start during quota recovery.")
+	}
+	if r.Status == Stalled && !held {
 		if actor.KeyID != "" {
 			heading = fmt.Sprintf("API key %q replied for this workflow (this is an automated API caller, not Zach):", actor.KeyName)
 			if err := e.unstall(ctx, tx, r, fmt.Sprintf("Resumed: API key %q replied for the existing orchestrator.", actor.KeyName)); err != nil {
@@ -3054,6 +3075,18 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		prompt += fmt.Sprintf("\n\n%s replied without providing the requested secret(s) %s; they were dismissed. Ask again with --secret if you still need them.",
 			who, quotedNames(pendingNames))
+	}
+	if held {
+		if err := e.queueQuotaMessage(ctx, tx, r, "reply", recorded, prompt); err != nil {
+			return err
+		}
+		if err := e.recordDecision(ctx, tx, r, approve, recorded); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET note='',ask_blocked_by='',escalated_to_owner=false,escalated_reason='' WHERE id=$1", r.ID); err != nil {
+			return err
+		}
+		return e.dismissPendingSecrets(ctx, tx, r)
 	}
 	admit, err := e.needsWakeAdmission(ctx, tx, r)
 	if err != nil {
@@ -3461,6 +3494,11 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 		}
 	}
 	if hostActor := hostActorFrom(ctx); hostActor.Host != "" {
+		if hostActor.Host == r.Host {
+			if err := r.checkAgentInput(strings.TrimSpace(hostActor.AgentID)); err != nil {
+				return err
+			}
+		}
 		if stepRequiresHumanSignoff(r) {
 			return forbidden("an agent's input is refused during human sign-off; the human must respond in Intelligence")
 		}
@@ -3488,6 +3526,15 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 
 // sendInput records the new input and any redeliveries with their shared command.
 func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventText, prompt string, continuation *string) error {
+	if held, err := e.quotaHold(ctx, tx, r); err != nil || held {
+		if err != nil {
+			return err
+		}
+		if kind == "input" {
+			return e.recordQueuedInput(ctx, tx, r, eventText)
+		}
+		return e.queueQuotaMessage(ctx, tx, r, kind, eventText, prompt)
+	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return err

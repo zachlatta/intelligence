@@ -1,0 +1,448 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/plans"
+)
+
+// One durable handoff per run. Only the watchdog progresses it. All competing
+// wakes hold the same run lock and leave their input for the final message.
+type quotaRecovery struct {
+	Phase                   string `json:"phase"`
+	Old                     string
+	Step, Seq               int
+	At                      time.Time
+	Command, Reason, Member string
+	Model, Epoch            string
+	Pending                 map[int64]string `json:"pending,omitempty"`
+}
+
+func (r run) quotaHeld() bool {
+	return r.Recovery != nil && r.Recovery.Phase != "replaced" && r.Recovery.Phase != "resumed"
+}
+
+// The host authenticates the CLI. Require its agent header too once there
+// could be two generations. Check after locking, even on retries.
+func (r run) checkWriter(ctx context.Context) error {
+	if r.quotaHeld() || (r.Recovery != nil && r.Recovery.Phase == "replaced" && callerAgentIDFrom(ctx) != r.Orchestrator) {
+		return conflict("Orchestrator quota recovery: this agent cannot write the run.")
+	}
+	return nil
+}
+
+// An approval token authorizes independent reviewers. A superseded
+// orchestrator cannot use one to steer, approve or cancel its old run.
+func (r run) checkAgentInput(agent string) error {
+	if r.Recovery != nil && r.Recovery.Phase != "resumed" && (agent == "" || agent == r.Recovery.Old) {
+		return conflict("This agent cannot steer the recovering run.")
+	}
+	return nil
+}
+
+// Only a reviewer descended from the replacement may submit a review.
+// The normal gate and land checks still decide whether it is admissible.
+func (r run) checkMoveWriter(ctx context.Context, tx pgx.Tx, move string) error {
+	err := r.checkWriter(ctx)
+	if err == nil || move != "review" || r.Recovery == nil || r.quotaHeld() {
+		return err
+	}
+	var descendant bool
+	if queryErr := tx.QueryRow(ctx, `WITH RECURSIVE tree AS (
+ SELECT id FROM agents WHERE host=$1 AND parent_id=$2
+ UNION SELECT a.id FROM agents a JOIN tree t ON a.parent_id=t.id WHERE a.host=$1
+ ) SELECT EXISTS(SELECT FROM tree WHERE id=$3 AND id<>$4)`, r.Host, r.Orchestrator, callerAgentIDFrom(ctx), r.Recovery.Old).Scan(&descendant); queryErr != nil {
+		return queryErr
+	}
+	if !descendant {
+		return err
+	}
+	return nil
+}
+
+// Antigravity exposes the gateway's refusal as an assistant item. Never
+// search prose. Match only the last two distinct terminal turns separated by
+// their prompt, with a contemporaneous server-side rejection for each. V1
+// gateway credentials can be host-scoped. Require independent meter evidence.
+const quotaTurns = `WITH tail AS MATERIALIZED (
+ SELECT t.*,row_number() over(order by seq_start desc) n
+ FROM transcript_entries t WHERE host=$1 AND agent_id=$2 ORDER BY seq_start DESC LIMIT 3
+), failures AS (
+ SELECT * FROM tail WHERE n IN (1,3) AND kind='assistant_message' AND provider='antigravity' AND turn_id<>'' AND item->>'messageId' ~ '^step-[0-9]+$'
+ AND text ~ E'^\\n⚠ intelligence_no_login [(]code 429[)]: every antigravity subscription login is rate-limited until [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\n$'
+ AND at BETWEEN $3::timestamptz-interval '30 minutes' AND $3
+ AND abs(extract(epoch from (at-received_at)))<=60
+)
+SELECT a.seq_start,a.at,tr.epoch FROM failures a JOIN tail u ON u.n=2 JOIN failures b ON b.n=3
+ JOIN workflow_runs r ON r.id=$4
+ JOIN transcripts tr ON tr.host=r.host AND tr.agent_id=r.orchestrator_id
+ WHERE a.n=1 AND u.kind='user_message' AND u.turn_id=a.turn_id AND b.turn_id<>a.turn_id
+ AND EXISTS(SELECT FROM workflow_run_continuations k JOIN commands c ON c.id=k.command_id
+ WHERE k.run_id=r.id AND c.host=r.host AND c.status='succeeded' AND c.kind='send_message'
+ AND c.args->>'agentId'=r.orchestrator_id AND c.args->>'text'=u.text AND c.id::text=u.item->>'clientMessageId'
+ AND c.created_at BETWEEN b.at AND a.at)
+ AND a.at-b.at>=interval '1 minute' AND a.at>=$3-interval '10 minutes' AND b.at>=r.launched_at
+ AND NOT EXISTS (SELECT FROM workflow_run_events e WHERE e.run_id=r.id AND e.at>=b.at
+ AND NOT coalesce(r.orchestrator_recovery->'pending' ? e.id::text,false)
+ AND e.kind IN ('next','back','skip','resume','reply','ask'))
+ AND NOT EXISTS (SELECT FROM failures f WHERE NOT EXISTS (
+ SELECT FROM gateway_requests g WHERE g.account_id=r.account_id AND g.host=r.host AND g.provider=f.provider
+ AND g.status=429 AND g.error_type='intelligence_no_login'
+ AND g.started_at BETWEEN f.at-interval '2 seconds' AND f.at+interval '1 second'
+ AND (g.run_id IS NULL OR g.run_id=r.id) AND g.agent_id IN ('',r.orchestrator_id)))`
+
+// Only the measured third-party pool is supported. A reset without a
+// reading is unknown. A positive reading must clear both windows on one
+// login and be newer than the failure before the old agent can be woken.
+func quotaMeter(ctx context.Context, tx pgx.Tx, r run, now, failed time.Time) (empty, returned bool, err error) {
+	err = tx.QueryRow(ctx, `WITH meters AS (
+ SELECT u.account, bool_or(u.remaining_pct=0) empty,
+ count(*)=2 AND bool_and(coalesce(u.remaining_pct>model_group_reserve_pct() AND u.last_observed>$4,false)) ready
+ FROM usage_current u
+ WHERE u.provider='antigravity' AND u.window_id IN ('claude-gpt/5h','claude-gpt/7d')
+ AND NOT u.stale AND u.last_observed BETWEEN $3::timestamptz-interval '15 minutes' AND $3
+ AND u.resets_at>$3 AND (EXISTS (SELECT FROM broker_provider_logins p WHERE p.account_id=$1 AND p.enabled AND p.provider=u.provider AND p.login=u.account)
+ OR EXISTS (SELECT FROM usage_sources s WHERE s.host=$2 AND s.provider=u.provider AND s.account=u.account AND s.ok))
+ GROUP BY u.account)
+ SELECT coalesce(bool_and(empty),false),coalesce(bool_or(ready),false) FROM meters`, r.Account, r.Host, now, failed).Scan(&empty, &returned)
+	return
+}
+
+func (e *Engine) quotaHold(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
+	if r.Runtime != RuntimePaseo || (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
+		return false, nil
+	}
+	if r.quotaHeld() {
+		return true, nil
+	}
+	var model string
+	if err := tx.QueryRow(ctx, `SELECT model FROM agents WHERE host=$1 AND id=$2 AND workspace_id=$3 AND parent_id=''
+ AND provider='antigravity' AND (model LIKE 'claude-%' OR model LIKE 'gpt-%')`, r.Host, r.Orchestrator, r.WorkspaceID).Scan(&model); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	q := &quotaRecovery{Old: r.Orchestrator, Step: r.Step, Model: model}
+	err := tx.QueryRow(ctx, quotaTurns, r.Host, r.Orchestrator, e.Now(), r.ID).Scan(&q.Seq, &q.At, &q.Epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	empty, _, err := quotaMeter(ctx, tx, r, e.Now(), q.At)
+	if err != nil || !empty {
+		return false, err
+	}
+	if r.Recovery != nil {
+		return true, e.waitQuota(ctx, tx, r, q, "held", "Repeated exhaustion after recovery. Inspect the run before continuing.")
+	}
+	return true, e.waitQuota(ctx, tx, r, q, "waiting", "Checking the current step, workers and available models.")
+}
+
+func (e *Engine) waitQuota(ctx context.Context, tx pgx.Tx, r run, q *quotaRecovery, phase, why string) error {
+	if q.Phase == phase && q.Reason == why {
+		return nil
+	}
+	q.Phase, q.Reason = phase, why
+	reason := "Orchestrator quota exhausted. " + why
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='stalled',error=$2,orchestrator_recovery=$3,
+ idle_since=NULL,idle_observation='',updated_at=$4 WHERE id=$1`, r.ID, reason, q, e.Now()); err != nil {
+		return err
+	}
+	// Each new stall wakes the owning bot once. Phase changes share that stall.
+	if r.Status == Running {
+		return e.event(ctx, tx, r, "stalled", ptr(r.Step), nil, reason)
+	}
+	return e.event(ctx, tx, r, "model_wait", ptr(r.Step), nil, reason)
+}
+
+// Look for work since the last step boundary, including workers in other
+// workspaces. A completed shell call does not prove an external outcome.
+func quotaSafety(ctx context.Context, tx pgx.Tx, r run, now time.Time) (string, error) {
+	q := r.Recovery
+	var fresh, blocked, pending bool
+	var status, observation string
+	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, q.Old, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
+		return "", err
+	}
+	if !fresh || blocked || pending || (q.Phase == "waiting" && status != "idle") {
+		return "Waiting for a fresh report, idle agents, cleared permissions and no pending commands.", nil
+	}
+	var ambiguous, busy bool
+	err := tx.QueryRow(ctx, `WITH boundary AS (
+ SELECT max(at) at FROM workflow_run_events WHERE run_id=$1 AND kind IN ('workspace','next','back','skip')
+ ), members AS (
+ SELECT agent_id id FROM workflow_run_agents WHERE run_id=$1 AND host=$2
+ UNION SELECT id FROM agents WHERE host=$2 AND workspace_id=$3
+ UNION SELECT $4
+ )
+ SELECT (SELECT at IS NULL FROM boundary)
+ OR NOT EXISTS(SELECT FROM transcripts WHERE host=$2 AND agent_id=$4 AND epoch=$7)
+ OR EXISTS(SELECT FROM agents WHERE host=$2 AND id=$4 AND (provider<>'antigravity' OR model<>$8 OR workspace_id<>$3 OR parent_id<>''))
+ OR NOT EXISTS(SELECT FROM workspaces WHERE host=$2 AND id=$3 AND listed)
+ OR NOT EXISTS(SELECT FROM workflow_run_agents WHERE run_id=$1 AND host=$2 AND agent_id=$4)
+ OR (SELECT max(seq_start) FROM transcript_entries WHERE host=$2 AND agent_id=$4) IS DISTINCT FROM $5
+ OR EXISTS(SELECT FROM members m JOIN transcript_entries t ON t.host=$2 AND t.agent_id=m.id,boundary b
+ WHERE t.kind='tool_call' AND (t.at IS NULL OR t.at>=b.at OR t.status='running'))
+ OR EXISTS(SELECT FROM workflow_runs WHERE id=$1 AND (step<>$6 OR note<>'' OR pending_command IS NOT NULL OR workspace_id='')),
+ EXISTS(SELECT FROM members m JOIN agents a ON a.host=$2 AND a.id=m.id WHERE a.status NOT IN ('idle','closed') OR a.attention_reason='permission')
+ OR EXISTS(SELECT FROM permission_resolutions p JOIN members m ON m.id=p.agent_id WHERE p.host=$2 AND p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL)
+ OR EXISTS(SELECT FROM commands c JOIN members m ON m.id=c.args->>'agentId' WHERE c.host=$2 AND c.status IN ('queued','sent','running'))`,
+		r.ID, r.Host, r.WorkspaceID, q.Old, q.Seq, q.Step, q.Epoch, q.Model).Scan(&ambiguous, &busy)
+	if err != nil {
+		return "", err
+	}
+	if ambiguous {
+		return "Inspect current-step tools, pending asks and external outcomes before continuing. No work will be replayed.", nil
+	}
+	if busy {
+		return "Waiting for workers, commands and permissions.", nil
+	}
+	return "", nil
+}
+
+// Recheck without spending a continuation or suggestion. A failure or
+// missing acknowledgment never causes another archive or create.
+func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run) error {
+	q := r.Recovery
+	wait := func(phase, why string) error { return e.waitQuota(ctx, tx, r, q, phase, why) }
+	now := e.Now()
+	if r.Orchestrator != q.Old || r.Step != q.Step || now.Sub(q.At) > 24*time.Hour {
+		return wait("held", "Recovery expired or the run changed. Inspect the run before continuing.")
+	}
+	var agent, provider, model string
+	if q.Command != "" {
+		var status string
+		var verified bool
+		err := tx.QueryRow(ctx, `SELECT c.status,coalesce(c.result->>'agentId',''),coalesce(c.args->>'provider',''),coalesce(c.args->>'model',''),
+ coalesce(h.report_received_at>c.finished_at,false)
+ AND EXISTS(SELECT FROM workflow_run_agents a WHERE a.run_id=$1 AND a.host=h.name AND a.agent_id=$2 AND a.archived)
+ AND NOT EXISTS(SELECT FROM agents a WHERE a.host=h.name AND a.id=$2)
+ FROM commands c JOIN hosts h ON h.name=c.host WHERE c.id=$3 AND c.host=$4`, r.ID, q.Old, q.Command, r.Host).Scan(&status, &agent, &provider, &model, &verified)
+		if errors.Is(err, pgx.ErrNoRows) || status == "failed" || status == "expired" {
+			return wait("held", "Agent command failed or expired. Inspect the agents before continuing.")
+		}
+		if err != nil {
+			return err
+		}
+		if status != "succeeded" || !verified {
+			return wait(q.Phase, "Waiting for command success and a fresh report confirming the previous agent is archived.")
+		}
+	}
+	if why, err := quotaSafety(ctx, tx, r, now); err != nil {
+		return err
+	} else if why != "" {
+		return wait(q.Phase, why)
+	}
+	// A free-text instruction can narrow a group. Treat even an ambiguous
+	// provider or model reference in the task, current step or steering as
+	// a reason to keep the original agent.
+	var pinned bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM (
+ SELECT $2::text AS body UNION ALL SELECT text FROM workflow_run_events WHERE run_id=$1 AND kind IN ('input','reply','message')
+ UNION ALL SELECT jsonb_each_text.value FROM workflow_runs r, jsonb_each_text(r.orchestrator_recovery->'pending') WHERE r.id=$1
+ ) i WHERE body ~* '(antigravity|claude|codex|opus|sonnet|gpt-|--model|--provider|do not switch|same model)')`,
+		r.ID, r.Input+"\n"+r.Def.Steps[r.Step].Instructions+"\n"+r.Def.Orchestrator.Instructions).Scan(&pinned); err != nil {
+		return err
+	}
+	if pinned && q.Phase != "waiting" {
+		return wait("held", "Model instructions changed. Check the requested provider before continuing.")
+	}
+	if q.Phase != "waiting" && now.Sub(q.At) > 10*time.Minute {
+		return wait("held", "The handoff timed out. Inspect the agents before continuing.")
+	}
+	empty, returned, err := quotaMeter(ctx, tx, r, now, q.At)
+	if err != nil {
+		return err
+	}
+	if q.Phase != "waiting" && !empty {
+		return wait(q.Phase, "Waiting for fresh confirmation of exhaustion before switching.")
+	}
+	if q.Phase == "creating" {
+		var ready bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agents a WHERE a.host=$1 AND a.id=$2 AND a.workspace_id=$3 AND a.provider=$4 AND a.model=$5 AND a.parent_id='' AND a.status='idle'
+ AND NOT EXISTS(SELECT FROM transcript_entries t WHERE t.host=a.host AND t.agent_id=a.id))`, r.Host, agent, r.WorkspaceID, provider, model).Scan(&ready); err != nil {
+			return err
+		}
+		if !ready || agent == "" || agent == q.Old {
+			return wait(q.Phase, "Waiting for an unused replacement in the same workspace on the selected model.")
+		}
+		if err := lockModels(ctx, tx, r.Account); err != nil {
+			return err
+		}
+		var eligible bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM model_group_candidates c JOIN model_groups g ON g.id=c.group_id
+ WHERE c.account_id=$1 AND (g.token=$2 OR $2=ANY(g.token_aliases)) AND c.host=$3 AND c.provider=$4 AND c.model=$5
+ AND c.eligible AND c.reason='' AND c.id::text=$6)`, r.Account, GroupRef(r.Def.Orchestrator.ModelGroup), r.Host, provider, model, q.Member).Scan(&eligible); err != nil {
+			return err
+		}
+		why, err := hostModelReason(ctx, tx, r.Host, modelNeed{Provider: provider, Model: model, Who: roleOrchestrator})
+		if err != nil {
+			return err
+		}
+		if !eligible || why != "" {
+			return wait(q.Phase, "Waiting for the replacement model to be eligible again.")
+		}
+		return e.finishQuota(ctx, tx, r, agent)
+	}
+	group := GroupRef(r.Def.Orchestrator.ModelGroup)
+	if q.Phase == "waiting" {
+		if returned && group == "" {
+			return e.finishQuota(ctx, tx, r, q.Old)
+		}
+		if group == "" {
+			return wait("waiting", "The orchestrator is pinned. Waiting for fresh quota on its provider.")
+		}
+		if !empty && !returned {
+			return wait("waiting", "Waiting for fresh quota readings.")
+		}
+	}
+	if err := lockModels(ctx, tx, r.Account); err != nil {
+		return err
+	}
+	g, err := groupOnHost(ctx, tx, r.Host, modelNeed{Account: r.Account, Group: group, Who: roleOrchestrator})
+	if err != nil {
+		return err
+	}
+	var excluded []string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(array_agg(distinct x),'{}') FROM (
+ SELECT unnest(exclude) x FROM workflow_model_suggestions WHERE run_id=$1 AND (role='orchestrator' OR step=$2 AND role='')
+ UNION SELECT unnest(exclude) FROM workflow_model_waits WHERE run_id=$1 AND resolved_at IS NULL
+ ) routes`, r.ID, r.Step).Scan(&excluded); err != nil {
+		return err
+	}
+	excluded = append(excluded, g.refused...)
+	for _, raw := range g.raw {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return err
+		}
+		p := candidateString(m, "provider")
+		if q.Phase == "waiting" && returned && p == antigravity && candidateString(m, "model") == q.Model && m["eligible"] == true && m["reason"] == "" && !slices.Contains(excluded, candidateRoute(m)) {
+			return e.finishQuota(ctx, tx, r, q.Old)
+		}
+		if (p != "claude" && p != "codex") || m["reason"] == "Stale meter fallback" {
+			excluded = append(excluded, candidateRoute(m))
+		}
+	}
+	if pinned {
+		return wait("waiting", "A model is named in the instructions. Waiting for the original model.")
+	}
+	candidate, err := chooseCandidate(g.raw, excluded)
+	if err != nil {
+		return err
+	}
+	if candidate == nil {
+		return wait(q.Phase, "No eligible alternative in "+group+". Checking again on the next watchdog pass.")
+	}
+	if q.Phase == "waiting" {
+		if !empty || now.Sub(q.At) > 10*time.Minute {
+			return wait("waiting", "The exhaustion evidence is no longer current. Inspect the run before switching.")
+		}
+		// An epoch reset or corrected transcript can invalidate the signal
+		// while the run was waiting for its workers.
+		var seq int
+		var at time.Time
+		var epoch string
+		err := tx.QueryRow(ctx, quotaTurns, r.Host, q.Old, now, r.ID).Scan(&seq, &at, &epoch)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && (seq != q.Seq || epoch != q.Epoch || !at.Equal(q.At)) {
+			return wait("held", "The exhaustion evidence changed. Inspect the agent before continuing.")
+		}
+		if err != nil {
+			return err
+		}
+		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: q.Old})
+		c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.ArchiveAgentKind, args, 2*time.Minute)
+		if err != nil {
+			return err
+		}
+		q.Command = c.ID
+		return wait("archiving", "Archiving the idle orchestrator before replacement.")
+	}
+	s, err := e.suggestModelFor(ctx, tx, r, r.Step, roleOrchestrator, group, excluded)
+	if err != nil {
+		return err
+	}
+	if !s.Eligible {
+		return wait(q.Phase, "The selected model is no longer available.")
+	}
+	q.Member = fmt.Sprint(s.chosen["id"])
+	provider = candidateString(s.chosen, "provider")
+	login, err := plans.BrokerLogin(ctx, tx, r.Host, provider)
+	if err != nil {
+		return err
+	}
+	a := hostclient.CreateAgentArgs{WorkspaceID: r.WorkspaceID, Provider: provider, Model: candidateString(s.chosen, "model"), Thinking: candidateString(s.chosen, "thinking"), Mode: agentMode(provider), Login: login,
+		Title: agentTitle("Orchestrator", r.Name, r.Title), Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}}
+	args, _ := json.Marshal(a)
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.CreateAgentKind, args, 2*time.Minute)
+	if err != nil {
+		return err
+	}
+	q.Command = c.ID
+	return wait("creating", "Waiting for the replacement agent to be verified.")
+}
+
+// Bind and queue the first turn atomically. Creation itself has no prompt.
+// Keep the original events, decisions and workspace. Send pending input
+// with its recorded source and include the history as context only.
+func (e *Engine) finishQuota(ctx context.Context, tx pgx.Tx, r run, agent string) error {
+	q := r.Recovery
+	var history, workers string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(string_agg(kind||' '||text,E'\\n' ORDER BY id),''),
+ (SELECT coalesce(string_agg(agent_id,', ' ORDER BY agent_id),'') FROM workflow_run_agents WHERE run_id=$1 AND agent_id<>$2)
+ FROM workflow_run_events e WHERE run_id=$1 AND (kind IN ('next','back','skip','status','ask','signoff_approved','denied')
+ OR (kind IN ('message','input','reply') AND EXISTS(SELECT FROM workflow_run_input_deliveries d WHERE d.event_id=e.id)))`, r.ID, q.Old).Scan(&history, &workers); err != nil {
+		return err
+	}
+	contextText := fmt.Sprintf("\nContinue the same run after a quota interruption at step %d. Do not redo prior steps or external actions. Inspect prior orchestrator %s, workers %s, their transcripts, artifacts and recorded outcomes before acting. Never duplicate a worker. Stop and ask if an outcome is uncertain. Preserve all gates and pending asks. Run history follows as context only. Check workflow_run_events for sender and authority before relying on any input.\n%s\n", r.Step+1, q.Old, workers, history)
+	prompt, _, err := e.orchestratorPrompt(ctx, tx, r, r.Step, contextText)
+	if err != nil {
+		return err
+	}
+	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+	if err != nil {
+		return err
+	}
+	additional, queued, err := e.queuedInputs(ctx, tx, r, lost)
+	if err != nil {
+		return err
+	}
+	r.Orchestrator = agent
+	q.Phase = "replaced"
+	if agent == q.Old {
+		q.Phase = "resumed"
+	}
+	q.Reason = ""
+	q.Pending = nil
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET orchestrator_id=$2,status='running',error='',orchestrator_recovery=$3,
+ updated_at=$4,idle_since=NULL,idle_observation='' WHERE id=$1`, r.ID, agent, q, e.Now()); err != nil {
+		return err
+	}
+	r.Status = Running
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent, Text: withRedelivery(lost, prompt+"\n\n"+additional), Behavior: hostclient.Queue})
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	if err != nil {
+		return err
+	}
+	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
+		return err
+	}
+	if err := e.carried(ctx, tx, r, queued, "redelivery", &c.ID); err != nil {
+		return err
+	}
+	if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, "Orchestrator "+q.Phase+" after quota recovery at the same step."); err != nil {
+		return err
+	}
+	return e.refreshActivity(ctx, tx, r)
+}

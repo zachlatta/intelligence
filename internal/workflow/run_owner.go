@@ -299,6 +299,9 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 		if err != nil {
 			return err
 		}
+		if err := r.checkAgentInput(agentID); err != nil {
+			return err
+		}
 		var repoURL, ownerBotID, note string
 		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, ''), coalesce(owner_bot_id::text, ''), note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL, &ownerBotID, &note); err != nil {
 			return err
@@ -378,6 +381,9 @@ func (e *Engine) cancelWithAgentToken(ctx context.Context, t AgentToken, runID, 
 		}
 		r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
 		if err != nil {
+			return err
+		}
+		if err := r.checkAgentInput(agentID); err != nil {
 			return err
 		}
 		var ownerBotID, runTokenID string

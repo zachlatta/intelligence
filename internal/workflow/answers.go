@@ -40,6 +40,9 @@ func (e *Engine) RecordAnswer(ctx context.Context, host, id string, a Answer) er
 		if err != nil {
 			return err
 		}
+		if err := r.checkWriter(ctx); err != nil {
+			return err
+		}
 		var sentAt *time.Time
 		if !a.SentAt.IsZero() {
 			sentAt = &a.SentAt
@@ -124,6 +127,9 @@ func (e *Engine) RecordAnswerResolution(ctx context.Context, host, id string, a 
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id=$1 AND r.host=$2 FOR UPDATE OF r", id, host))
 		if err != nil {
+			return err
+		}
+		if err := r.checkWriter(ctx); err != nil {
 			return err
 		}
 		recorded, err := recordResolution(ctx, tx, r, a)
