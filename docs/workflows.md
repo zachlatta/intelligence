@@ -1043,7 +1043,8 @@ model; a parked run's container is not hibernated.
 A V2 run with a repository leaves a gate step (`next`, `skip` or `done`) only with the runner's
 mechanical checks passing at its current commit and a passing review recorded there by an agent
 that did not work on the build. An agent's say-so does not move a gate; a new commit, after either,
-blocks the move until both are given again at it. V1 runs and their gates are unchanged.
+blocks the move until both are given again at it. A V1 run's gates need the review alone (Gate
+verdicts (V1), below).
 `internal/workflow/gates.go` drives it, `internal/runner/gates.go` runs the checks.
 
 - **Declaring checks.** A repository lists its checks in `.intelligence/gates.yaml`:
@@ -1130,7 +1131,8 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   orchestrator always); leaving a gate step or recording a review records gate-step agents with
   `step_kind = 'gate'` so an archived gate helper keeps reliable first-step evidence without
   creating a verdict or being conflated with a builder. Already-recorded archived agents are not
-  re-recorded on later steps. Outside a gate step a review is refused (409); on a V1 run, 400.
+  re-recorded on later steps. Outside a gate step a review is refused (409). A V1 run's review
+  has rules of its own (Gate verdicts (V1), below).
   Guest-supplied agent ids (`X-Paseo-Agent-Id`) and session reports (`run_agent_sessions`) are
   never treated as authenticated identity and never override the host-stamped inventory.
   - **Publication order and coverage.** Deploy the server first (adds `step_kind`,
@@ -1154,6 +1156,68 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   review for the step there passes. While checks run it says so; a failure lists the failed checks
   with their output's tail and sends the run back to build; `next --recheck` runs failed checks
   again at the same commit, up to three runs per commit.
+
+#### Gate verdicts (V1)
+
+A V1 run leaves a gate forward (`next`, `skip` or `done`) only on a passing verdict recorded for that
+run, that gate and its exact work, by an agent that did none of it. It is the V2 review record: the
+same command and the same table (`gate_attestations`, `kind` review), with no mechanical checks and no
+runner. `internal/workflow/gate_reviews.go` drives it; `internal/cli/gate_work_cli.go` reads the work.
+
+- **Recording one.** The reviewer runs, in the run's worktree with everything committed:
+
+  ```sh
+  intelligence workflow review --run <id> --gate <step id> pass|fail --summary '<what it found>'
+  ```
+
+  `--gate` may name a gate the run has not reached yet (without it, the gate the run is at). Such a
+  verdict counts when the run gets there and the work has not changed since. Every gate's instructions
+  carry this rule and command (`V1GateRule`), also for saved workflows.
+- **The exact work** is the commit checked out where the command runs (`gate_attestations.sha`,
+  `work` commit). A run with no commits that origin's branch lacks (a report, an investigation, a plan)
+  has its report instead: `--report <file>`, on the review and on `next`, and the verdict is on the
+  SHA-256 of the file's text (`work` report, `report_name`). Any change ends it: a commit, an amend, a
+  rebase, an edit of the report. Uncommitted changes (tracked edits, new files Git does not ignore) are
+  refused, as no verdict covers them. A verdict from another folder of the repository counts when that
+  folder is at the same commit; `next` itself must run in the run's own worktree.
+- **The reviewer** is the calling agent, judged by what the host reports about the run's agents and
+  never by a name in a summary. Refused (403): the orchestrator; an agent that worked at a step that is
+  no gate, sign-off steps included (started during one, or active again in one:
+  `workflow_run_step_agents`); any agent such an agent started, at any depth; an archived agent, one from before the run, and one whose parents do not lead
+  to the orchestrator. An agent from before the step whose turn
+  ended within two minutes of the step's start may only have been finishing an earlier turn (a checker's
+  fail sends the run back while it still runs): it worked on the step if the work had changed in it by
+  then, by the checkout's reflog, which keeps commits a later amend replaced, else it may review. A report shows only when it
+  last changed, so there any such turn counts once the report changed. An agent started after the reviewed commit was made (or the report last written)
+  did none of it, whichever step the run was on: that is how a review begun before its gate is told from
+  a builder's. A review recorded while the run is at such a step counts the agents active in it so
+  far too, the caller among them. As the run leaves the gate, the verdict's reviewer and those that
+  started it are judged once more: a verdict from one that turns out to have worked does not count.
+  An agent that fixed something during a gate is not refused, as in a V2 run. The agent's
+  id is `PASEO_AGENT_ID`, as for every V1 command: a V1 agent has the host's own login, so this stops
+  mistakes and shortcuts, not an agent set on forging another's id.
+- **A fail** sends the run back to its build step at once, with the finding, and tells the
+  orchestrator. It stands on that work: another checker's pass on the same commit is refused until the
+  work has changed and has a new verdict. No reply, denial or approval lifts it, whoever gives it: when the
+  owner accepts a finding as a follow-up, a commit (or a line in the report) that records so is the change. A fail for a gate the run has not
+  reached moves nothing and blocks that gate the same way.
+- **What a gate was left on** is a `gate_passes` row: the verdict (`attestation_id`), or why none was
+  asked for (`unchecked`). A run's page lists both under **Gate verdicts**: who gave each verdict, on
+  which commit or report, and when the run left the gate on it.
+- **Safe start.** Only runs created by a server that has this rule, while the setting is on, are held
+  to it (`workflow_runs.gate_reviews`, set as the run is created). Runs under way when it goes live, and
+  runs an older server creates after a rollback, have it false and go on as before. A host whose client is
+  too old to read the work moves its runs on unchecked, and says so in `gate_passes`; hosts update
+  within a minute of a deploy. A run that moves to another machine keeps its verdicts, as they are on the
+  commit, and gets new ones from the agents there. A repeated `review` or `back` changes nothing, and a
+  repeated `next` stops at the next gate.
+- **Turning it off.** **Gate verdicts** on `/settings` (`PUT /api/gate-reviews`, table
+  `gate_review_settings`, on by default) needs no deploy. Off applies from the next move, also to runs
+  under way; runs created while it is off are never held to it. On again holds the runs created while it
+  was on. Only the owner can change it, in a browser, and each change is in `audit_log`.
+
+The review a V1 land asks to run again (Approved changes and holds, below) is a rule of its own and
+is unchanged.
 
 #### Land service (V2)
 

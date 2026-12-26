@@ -184,6 +184,8 @@ func stepRules(d Definition, i int, v Vars) string {
 		if d.Steps[i].ID == LandStepID && v.Repo != "" {
 			rules += "\n\n" + v.fill(LiveCheckRule)
 		}
+	} else if v.GateReviews && d.Steps[i].Kind == KindGate {
+		rules += "\n\n" + strings.ReplaceAll(v.fill(V1GateRule), "{{gate}}", d.Steps[i].ID)
 	}
 	return rules
 }

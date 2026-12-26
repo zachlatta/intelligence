@@ -368,7 +368,8 @@ func TestV2FreshReviewerPerGateAndParentChain(t *testing.T) {
 		t.Fatalf("next to ship: %d %s", code, msg)
 	}
 
-	// V1 runs remain unaffected: review is 400 and gate moves work without V2 attestations.
+	// A V1 run gets none of V2's rules: one not held to its own gate verdicts records nothing, and
+	// leaves its gate without attestations.
 	v1Def := d
 	v1Def.Runtime = workflow.RuntimePaseo
 	v1Run := g.start(g.workflow("V1TwoGate", v1Def), "V1 task")
@@ -385,8 +386,8 @@ func TestV2FreshReviewerPerGateAndParentChain(t *testing.T) {
 		anon(g.h).ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := v1Post(`{"move":"review","verdict":"pass"}`); code != http.StatusBadRequest {
-		t.Fatalf("V1 review status = %d, want 400", code)
+	if code := v1Post(`{"move":"review","verdict":"pass"}`); code != http.StatusOK || countRows(t, g.d, `SELECT count(*) FROM gate_attestations WHERE run_id = $1`, v1Run) != 0 {
+		t.Fatalf("V1 review status = %d, want 200 with nothing recorded", code)
 	}
 	if code := v1Post(`{"move":"next","summary":"v1 gate ok"}`); code != http.StatusOK {
 		t.Fatalf("V1 next out of gate status = %d, want 200", code)

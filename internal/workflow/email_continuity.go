@@ -141,6 +141,9 @@ func (e *Engine) continueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if err = e.event(ctx, tx, next, "started", nil, nil, input); err != nil {
 		return "", false, err
 	}
+	if err = holdToGateReviews(ctx, tx, next); err != nil {
+		return "", false, err
+	}
 	if err = e.applyStandingInputsTx(ctx, tx, next); err != nil {
 		return "", false, err
 	}

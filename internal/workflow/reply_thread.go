@@ -44,7 +44,8 @@ func (e *Engine) runVars(ctx context.Context, tx pgx.Tx, r run) (Vars, error) {
 		return v, err
 	}
 	v.ReplyThread = rt
-	return v, nil
+	_, v.GateReviews, err = gateReviews(ctx, tx, r)
+	return v, err
 }
 
 func (rt ReplyThread) readCommand() string {

@@ -106,6 +106,9 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
   another host's run, 409 for a commit the run asked no sign-off for, 503 without object storage.
 - `POST /api/queue/plans/{command}/bundles/{bundle}` `{}` with the key of the host that plan was asked
   of: 200 `{"url"}`, to read a bundle the plan names while it is made; 404 for any other.
+- `PUT /api/gate-reviews` `{"enforced": true}`: whether the account's V1 runs' gates need a recorded
+  verdict ([Gate verdicts (V1)](workflows.md#gate-verdicts-v1)). From the owner's browser only, as the devbox limits: 200 with what
+  was saved, 400 without `enforced`, 403 for another site or with an `Authorization` header.
 - `PUT /api/devbox/max-active` `{"count": 3, "confirm"?: true}`: saves how many of the account's
   devboxes may be active at once, 1 to 50; `"count": null` brings the server's value back. The same
   caller, answer (`maxActive`, `savedMaxActive`, `serverMaxActive`) and errors as the spend limits
@@ -722,10 +725,11 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/cancel` with `{}` or [cancel fields](hosts-and-scheduling.md#dropped-runs): ends the run and
   stops its agents (204; Stopping an ended run's agents, above).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
-  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check", "tag", "by", "nothing", "finish"}` and `Authorization: Bearer <the run's host's key>`:
-  `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch), `check` (how a V1 run's
-  rebased commit stands against the approved one) and `finish` (a V1 run's own commits against its base branch) from the
-  worktree. `tag` is a release tag's review with an `ask`, and its proof or result with a `land`
+  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check", "verdict", "gate", "work", "tag", "by", "nothing", "finish"}` and `Authorization: Bearer <the run's host's key>`:
+  `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch),
+  `check` (how a V1 run's rebased commit stands against the approved one), `work` (the commit or
+  report a V1 gate's verdict is on) and `finish` (a V1 run's own commits against its base branch) from
+  the worktree. `tag` is a release tag's review with an `ask`, and its proof or result with a `land`
   (see [Release tags](workflows.md#release-tags)).
   `landed` takes `by` (the run that landed this one's commits) or `nothing` (why nothing was to land). Answers
   `{"message"}`, what the agent reads next; 400 or 409 (with the reason as the message) for a move

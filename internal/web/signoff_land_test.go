@@ -130,6 +130,10 @@ func newSignoffRigOf(t *testing.T, name string, rep hostclient.Report, mod ...fu
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", mod...)
 	sendReport(t, h, rep)
+	// These runs are about their sign-off and land steps: gate_verdicts_test.go has the gates' verdicts.
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO gate_review_settings (account_id, enforced) SELECT id, false FROM accounts`); err != nil {
+		t.Fatal(err)
+	}
 	handing, serve := new(atomic.Int64), anon(h)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/change-bundle") {

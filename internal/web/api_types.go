@@ -163,6 +163,11 @@ type stopQueueRequest struct {
 	Why  string `json:"why,omitempty"`
 }
 
+// gateReviewsSetting is PUT /api/gate-reviews, and its answer: enforced is required.
+type gateReviewsSetting struct {
+	Enforced *bool `json:"enforced" tstype:"boolean"`
+}
+
 // saveDevboxMaxActiveRequest is PUT /api/devbox/max-active: count is required, and null brings the
 // server's value back. confirm answers a 409 with confirmNeeded.
 type saveDevboxMaxActiveRequest struct {

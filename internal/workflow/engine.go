@@ -1175,6 +1175,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
 				return err
 			}
+			if err := holdToGateReviews(ctx, tx, r); err != nil {
+				return err
+			}
 			if err := e.applyStandingInputsTx(ctx, tx, r); err != nil {
 				return err
 			}
@@ -1322,6 +1325,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
+			return err
+		}
+		if err := holdToGateReviews(ctx, tx, r); err != nil {
 			return err
 		}
 		if err := e.applyStandingInputsTx(ctx, tx, r); err != nil {
@@ -1941,12 +1947,17 @@ type Move struct {
 	BlockedBy string `json:"blockedBy,omitempty"`
 	// next, skip: the worktree's scripts/preflight result, run by the CLI; nil when it has none
 	Preflight *Preflight `json:"preflight,omitempty"`
-	// review: a V2 gate's reviewer's verdict, pass or fail (Summary says why)
+	// review: a gate's reviewer's verdict, pass or fail (Summary says why)
 	Verdict string `json:"verdict,omitempty"`
 	// review: the release (repo_merge_trains.id) whose second review this is, not a gate's, and the id of
 	// the request that asked for it (repo_merge_train_items.review_request)
 	TrainID string `json:"trainId,omitempty"`
 	Request string `json:"request,omitempty"`
+	// review: the id of the gate of a V1 run it is for, which the run may not have reached; "" is the one it is at
+	Gate string `json:"gate,omitempty"`
+	// next, skip, done and review of a V1 run: the work where the command ran, read by the CLI; nil from
+	// one too old to read it (gate_reviews.go)
+	Work *GateWork `json:"work,omitempty"`
 	// next: run a V2 gate's failed mechanical checks again at the same commit (a flaky failure)
 	Recheck bool `json:"recheck,omitempty"`
 	// landed: the push to the base branch a V1 run made itself, read by the CLI in its worktree
@@ -1972,13 +1983,15 @@ type Move struct {
 	Tag *ReleaseTag `json:"tag,omitempty"`
 	// land: the test command for a repository that declares no checks, which the CLI runs
 	Test string `json:"-"`
+	// next, skip, done, review: the report file of a V1 run with no commits of its own, which the CLI reads (Work)
+	Report string `json:"-"`
 }
 
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
 	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.ForStep, m.Token, m.Exclude,
-		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, m.Verdict, preflightOutput(m.Preflight), reportText(m)} {
+		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, m.Verdict, m.Gate, workReportName(m.Work), preflightOutput(m.Preflight), reportText(m)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
 		}
@@ -1992,6 +2005,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		m.Change = nil // no HEAD read: checkSignoffSkip says what to do when the step needs one
 	}
 	if err := validChange(m.Change); err != nil {
+		return "", err
+	}
+	if err := validGateWork(m.Work); err != nil {
 		return "", err
 	}
 	if !uuidRe.MatchString(runID) {
@@ -2257,6 +2273,20 @@ func (e *Engine) chooseProject(ctx context.Context, tx pgx.Tx, r run, m Move) (s
 	return fmt.Sprintf("Thanks: the project is %s. The orchestrator takes it from here. Stop now.", orNone(repo)), nil
 }
 
+// mayLeave refuses m, which leaves r's step forward, or with finishing ends r, while the step's work is
+// not reviewed or delivered.
+func (e *Engine) mayLeave(ctx context.Context, tx pgx.Tx, r run, m Move, finishing bool) error {
+	if err := e.requireVerdict(ctx, tx, r, m); err != nil { // a V1 run's gate (gate_reviews.go)
+		return err
+	}
+	// A V2 run with a land step does not end, or leave that step, with work the land service
+	// has not delivered (delivery.go).
+	if err := requireDelivery(ctx, tx, r, finishing); err != nil {
+		return err
+	}
+	return e.requireFinish(ctx, tx, r, m, finishing)
+}
+
 // moveOnce is move, before keepAheadAsk.
 func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	// A label is independent of the run's lifecycle, so historical and in-flight runs
@@ -2456,6 +2486,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err := recordStepAgents(ctx, tx, r); err != nil {
 			return "", err
 		}
+		if err := e.recordWorkers(ctx, tx, r); err != nil { // and a V1 run's (gate_reviews.go)
+			return "", err
+		}
 	}
 	switch m.Move {
 	case "review":
@@ -2530,12 +2563,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return "", err
 			}
 		}
-		// A V2 run with a land step does not end, or leave that step, with work the land service
-		// has not delivered (delivery.go).
-		if err := requireDelivery(ctx, tx, r, m.Move == "done" || r.Step >= last); err != nil {
-			return "", err
-		}
-		if err := e.requireFinish(ctx, tx, r, m, m.Move == "done" || r.Step >= last); err != nil {
+		if err := e.mayLeave(ctx, tx, r, m, m.Move == "done" || r.Step >= last); err != nil {
 			return "", err
 		}
 		text := m.Summary
@@ -2598,6 +2626,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		return done + "\n\n" + step + gateNote + reviewStale + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
+		if msg, ok, err := e.alreadyBack(ctx, tx, r, to); err != nil || ok {
+			return msg, err
+		}
 		if to < 0 || to >= r.Step {
 			return "", bad("back goes to an earlier step, by id: %s.", strings.Join(stepIDs(r.Def.Steps[:r.Step]), ", "))
 		}

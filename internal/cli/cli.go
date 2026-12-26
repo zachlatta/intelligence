@@ -35,14 +35,19 @@ The agents of a workflow run move it with these, on the run's host:
   summarize --run <id> --summary <text>|@<file>|-   save a short task summary without moving the run
   status    --run <id> --now <sentence>|@<file>|- [--eta <RFC3339>] [--waiting-on <who>] [--paused]   report current activity without advancing;
                                        --paused (with --waiting-on) says the run has stopped for now, until it reports again without it, moves or is told to go on
-  next      --run <id> [--summary <text>|@<file>|-] [--recheck]
+  next      --run <id> [--summary <text>|@<file>|-] [--report <file>] [--recheck]
                                        this step is done; prints the next step (after the last, finishes the run).
                                        Leaving a V2 run's gate needs its mechanical checks and a review passing at the
-                                       current commit; --recheck runs failed checks again at the same commit (a flaky failure)
-  review    --run <id> pass|fail [--summary <text>|@<file>|-]
-                                       a V2 gate's reviewer records its verdict at the run's current commit; refused for the
-                                       orchestrator and any agent that worked on a build step. At a land step (any run):
-                                       the verdict of the review that land asked to run again
+                                       current commit; --recheck runs failed checks again at the same commit (a flaky failure).
+                                       Leaving a V1 run's gate (next, skip or done) needs a passing review of its exact work, the
+                                       commit in its worktree; with no commits of its own, the report named with --report
+  review    --run <id> pass|fail [--gate <step id>] [--report <file>] [--summary <text>|@<file>|-]
+                                       a gate's reviewer records its verdict on the run's current work, from its worktree with
+                                       everything committed; refused for the orchestrator, any agent that worked on a build step
+                                       and any agent one of those started. In a V1 run, --gate names the gate, also before the
+                                       run reaches it, --report the report of a run with no commits of its own, and a fail
+                                       sends the run back to its build step. At a land step (any run): the verdict of the
+                                       review that land asked to run again
   review    --run <id> --train <release id> --request <id> pass|fail --summary <text>
                                        the verdict of the second review of this run's change that its release asked for, by a
                                        fresh sub-agent whose first message has that request. The summary is on the command line, not in a file
@@ -74,7 +79,7 @@ The agents of a workflow run move it with these, on the run's host:
                                        host's test slot. Tests whose pass is recorded do not run again. --test adds a required command
                                        alongside the declared checks. An identical required command runs once.
   back      --run <id> <step id> --why <text>|@<file>|-
-  skip      --run <id> --why <text>|@<file>|-
+  skip      --run <id> --why <text>|@<file>|- [--report <file>]
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
             [--blocked-by destructive|credential|security|money|scope-change|other [--why <one line>|@<file>|-]]
                                        ask Zach (Markdown). At a sign-off step, ask from the run's worktree with everything
@@ -240,6 +245,13 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 			m.Change = repoChange(ctx, getenv("PWD"))
 			if m.Move == "ask" && m.ForStep == "" && agentSock(getenv) == "" {
 				asked = m.Change
+			}
+		}
+		if err == nil && (m.Move == "next" || m.Move == "skip" || m.Move == "done" || m.Move == "review") {
+			if agentSock(getenv) == "" { // a V2 run's host reads its commit itself
+				m.Work, err = readGateWork(ctx, getenv("PWD"), m.Report)
+			} else if m.Report != "" {
+				err = errors.New("--report is for a V1 run: a V2 run's review is of its commit")
 			}
 		}
 		if err == nil && m.Test != "" && agentSock(getenv) != "" {
@@ -627,6 +639,8 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 	} else {
 		fs.BoolVar(&m.Train, "train", false, "land: hand this exact change to the train service")
 	}
+	fs.StringVar(&m.Gate, "gate", "", "review: the id of the gate it is for")
+	fs.StringVar(&m.Report, "report", "", "next, skip, done, review: the report a run with no commits of its own is checked on")
 	fs.StringVar(&m.Test, "test", "", "land: the test command of a repository that declares no checks")
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	fs.StringVar(&m.By, "by", "", "landed: the run that landed this run's commits")
@@ -785,6 +799,12 @@ func parseCLI(args []string, stdin io.Reader) (moveRequest, string, []string, er
 	}
 	if err == nil && m.Recheck && m.Move != "next" {
 		err = errors.New("--recheck goes with next")
+	}
+	if err == nil && m.Gate != "" && m.Move != "review" {
+		err = errors.New("--gate goes with review")
+	}
+	if err == nil && m.Report != "" && m.Move != "next" && m.Move != "skip" && m.Move != "done" && m.Move != "review" {
+		err = errors.New("--report goes with next, skip, done and review")
 	}
 	if err == nil && *landedRange != "" && m.Move != "landed" {
 		err = errors.New("--range goes with landed")

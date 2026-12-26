@@ -488,6 +488,7 @@ type Vars struct {
 	DevboxPDW                bool         // that box holds read-only PDW access (internal/pdwtokens)
 	ResumeContext            string       // optional handoff context when resuming a run moved off a devbox
 	PDWAccess                string       // a V2 run's PDW access as its container was admitted (none, read or write); "" when not recorded
+	GateReviews              bool         // a V1 run whose gates need a recorded verdict (gate_reviews.go)
 	PDWAwaiting              bool         // the owner has yet to approve PDW for the run: PDWAccess is what it has once they do
 }
 
@@ -647,6 +648,8 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"keep system, host, repository and user constraints. Only the orchestrator moves the run. ")
 	if d.IsV2() {
 		b.WriteString(V2ReviewerContract + " ")
+	} else if v.GateReviews {
+		b.WriteString(V1ReviewerContract + " ")
 	}
 	b.WriteString("Pass each sub-agent its role, current step, run id, task context and limits, including this workflow contract. " +
 		"Follow this workflow's model choices rather than a shared skill's default.\n\n" +

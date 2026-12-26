@@ -17,8 +17,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
-// Gate attestations (README, V2 workflow runs; doc 04 §2.3 b). V2 runs only: a V1 run's gates are
-// unchanged.
+// Gate attestations (README, V2 workflow runs; doc 04 §2.3 b). V2 runs only: a V1 run's gates need a
+// review too, by its own rules (gate_reviews.go).
 //
 //   - Checks: entering a gate step, and leaving one at a commit with no checks yet, queues a
 //     run_container_gate on the run's host: the runner runs the checks the repository declares in
@@ -401,7 +401,10 @@ func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 		return e.landReview(ctx, tx, r, m) // land_rule.go
 	}
 	if r.Runtime != RuntimeContainer {
-		return "", bad("review records a V2 run's gate verdict; this run is not V2: leave its gates to their instructions.")
+		return e.reviewV1(ctx, tx, r, m) // gate_reviews.go
+	}
+	if m.Gate != "" && (r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].ID != m.Gate) {
+		return "", conflict("A V2 run's review is for the gate the run is at, and that is not %q: leave --gate out.", m.Gate)
 	}
 	var again *landApproval // the approval whose review a land asked for again (land_rule.go)
 	if landApplies(r) {

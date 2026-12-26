@@ -206,18 +206,18 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 	}{
 		{[]string{"project", "--run", "r1", "/srv/dev/app"}, workflow.Move{Move: "project", Directory: "/srv/dev/app"}},
 		{[]string{"project", "--run", "r1", "none"}, workflow.Move{Move: "project", Directory: "none"}},
-		{[]string{"next", "--run", "r1", "--summary", "built it"}, workflow.Move{Move: "next", Summary: "built it"}},
+		{[]string{"next", "--run", "r1", "--summary", "built it"}, workflow.Move{Move: "next", Summary: "built it", Work: &workflow.GateWork{}}},
 		{[]string{"summarize", "--run", "r1", "--summary", "Summarize workflow run titles"}, workflow.Move{Move: "summarize", Summary: "Summarize workflow run titles"}},
 		{[]string{"status", "--run", "r1", "--now", "Stopped for room.", "--paused", "--waiting-on", "r2"}, workflow.Move{Move: "status", Now: "Stopped for room.", Paused: true, WaitingOn: "r2"}},
 		{[]string{"status", "--run", "r1", "--now", "Running checks.", "--eta", "2026-12-01T22:00:00Z"}, workflow.Move{Move: "status", Now: "Running checks.", ETA: "2026-12-01T22:00:00Z"}},
 		{[]string{"back", "--run", "r1", "build", "--why", "no test"}, workflow.Move{Move: "back", Step: "build", Why: "no test"}},
 		{[]string{"back", "--why", "no test", "--run", "r1", "build"}, workflow.Move{Move: "back", Step: "build", Why: "no test"}},
-		{[]string{"skip", "--run", "r1", "--why", "only what he asked"}, workflow.Move{Move: "skip", Why: "only what he asked"}},
+		{[]string{"skip", "--run", "r1", "--why", "only what he asked"}, workflow.Move{Move: "skip", Why: "only what he asked", Work: &workflow.GateWork{}}},
 		{[]string{"ask", "--run", "r1", "--note", note}, workflow.Move{Move: "ask", Note: "## A question"}},
 		{[]string{"ask", "--run", "r1", "--note", note, "--blocked-by", "money"}, workflow.Move{Move: "ask", Note: "## A question", BlockedBy: "money"}},
 		{[]string{"ask", "--run", "r1", "--blocked-by", "other", "--why", "the vendor is down", "--note", note}, workflow.Move{Move: "ask", Note: "## A question", BlockedBy: "other", Why: "the vendor is down"}},
 		{[]string{"ask", "--run", "r1", "--for-step", "land", "--note", note}, workflow.Move{Move: "ask", Note: "## A question", ForStep: "land"}},
-		{[]string{"done", "--run", "r1"}, workflow.Move{Move: "done"}},
+		{[]string{"done", "--run", "r1"}, workflow.Move{Move: "done", Work: &workflow.GateWork{}}},
 		{[]string{"fail", "--run", "r1", "--why", "no such repo"}, workflow.Move{Move: "fail", Why: "no such repo"}},
 		{[]string{"cancel", "--run", "r1", "--dropped-because", "human asked to stop"}, workflow.Move{Move: "cancel", Why: "human asked to stop"}},
 	} {
@@ -420,6 +420,14 @@ func TestCLILand(t *testing.T) {
 	if _, _, _, err := parseCLI([]string{"land", "--run", run, "main"}, nil); err == nil {
 		t.Error("land took a branch")
 	}
+	if m, _, _, err := parseCLI([]string{"review", "--run", run, "pass", "--gate", "fit", "--report", "report.md"}, nil); err != nil || m.Verdict != "pass" || m.Gate != "fit" || m.Report != "report.md" {
+		t.Fatalf("review --gate --report: %+v %v", m, err)
+	}
+	for _, args := range [][]string{{"next", "--run", run, "--gate", "fit"}, {"back", "--run", run, "build", "--why", "x", "--report", "report.md"}} {
+		if _, _, _, err := parseCLI(args, nil); err == nil {
+			t.Errorf("%v is taken", args)
+		}
+	}
 	if !strings.Contains(CLIUsage, "land      --run <id>") {
 		t.Error("the usage omits land")
 	}
@@ -439,7 +447,7 @@ func TestCLITextFlagsReadFromStdinAndFile(t *testing.T) {
 	if code != 0 || out != "moved: next\n" || errOut != "" {
 		t.Fatalf("next --summary -: %d %q %q", code, out, errOut)
 	}
-	if got := (*moves)[len(*moves)-1]; !reflect.DeepEqual(got, workflow.Move{Move: "next", Summary: "Booked for $569.00"}) {
+	if got := (*moves)[len(*moves)-1]; !reflect.DeepEqual(got, workflow.Move{Move: "next", Summary: "Booked for $569.00", Work: &workflow.GateWork{}}) {
 		t.Fatalf("next --summary - move = %+v, want Summary=%q", got, "Booked for $569.00")
 	}
 
@@ -455,18 +463,18 @@ func TestCLITextFlagsReadFromStdinAndFile(t *testing.T) {
 		args  []string
 		want  workflow.Move
 	}{
-		{"Booked for $569.00\n", []string{"next", "--run", "r", "--summary", "-"}, workflow.Move{Move: "next", Summary: "Booked for $569.00"}},
-		{"", []string{"next", "--run", "r", "--summary", "@" + textFile}, workflow.Move{Move: "next", Summary: "Saved $2,331 vs $1,042"}},
-		{"Closed at $568.55\n", []string{"done", "--run", "r", "--summary", "-"}, workflow.Move{Move: "done", Summary: "Closed at $568.55"}},
-		{"", []string{"done", "--run", "r", "--summary", "@" + textFile}, workflow.Move{Move: "done", Summary: "Saved $2,331 vs $1,042"}},
-		{"Verified $1,003 total\n", []string{"review", "--run", "r", "pass", "--summary", "-"}, workflow.Move{Move: "review", Verdict: "pass", Summary: "Verified $1,003 total"}},
-		{"", []string{"review", "--run", "r", "fail", "--summary", "@" + textFile}, workflow.Move{Move: "review", Verdict: "fail", Summary: "Saved $2,331 vs $1,042"}},
+		{"Booked for $569.00\n", []string{"next", "--run", "r", "--summary", "-"}, workflow.Move{Move: "next", Summary: "Booked for $569.00", Work: &workflow.GateWork{}}},
+		{"", []string{"next", "--run", "r", "--summary", "@" + textFile}, workflow.Move{Move: "next", Summary: "Saved $2,331 vs $1,042", Work: &workflow.GateWork{}}},
+		{"Closed at $568.55\n", []string{"done", "--run", "r", "--summary", "-"}, workflow.Move{Move: "done", Summary: "Closed at $568.55", Work: &workflow.GateWork{}}},
+		{"", []string{"done", "--run", "r", "--summary", "@" + textFile}, workflow.Move{Move: "done", Summary: "Saved $2,331 vs $1,042", Work: &workflow.GateWork{}}},
+		{"Verified $1,003 total\n", []string{"review", "--run", "r", "pass", "--summary", "-"}, workflow.Move{Move: "review", Verdict: "pass", Summary: "Verified $1,003 total", Work: &workflow.GateWork{}}},
+		{"", []string{"review", "--run", "r", "fail", "--summary", "@" + textFile}, workflow.Move{Move: "review", Verdict: "fail", Summary: "Saved $2,331 vs $1,042", Work: &workflow.GateWork{}}},
 		{"Compare $1,003 vs $1,042 quotes\n", []string{"summarize", "--run", "r", "--summary", "-"}, workflow.Move{Move: "summarize", Summary: "Compare $1,003 vs $1,042 quotes"}},
 		{"", []string{"summarize", "--run", "r", "--summary", "@" + textFile}, workflow.Move{Move: "summarize", Summary: "Saved $2,331 vs $1,042"}},
 		{"Missing $569 receipt\n", []string{"back", "--run", "r", "build", "--why", "-"}, workflow.Move{Move: "back", Step: "build", Why: "Missing $569 receipt"}},
 		{"", []string{"back", "--run", "r", "build", "--why", "@" + textFile}, workflow.Move{Move: "back", Step: "build", Why: "Saved $2,331 vs $1,042"}},
-		{"Under $500 threshold\n", []string{"skip", "--run", "r", "--why", "-"}, workflow.Move{Move: "skip", Why: "Under $500 threshold"}},
-		{"", []string{"skip", "--run", "r", "--why", "@" + textFile}, workflow.Move{Move: "skip", Why: "Saved $2,331 vs $1,042"}},
+		{"Under $500 threshold\n", []string{"skip", "--run", "r", "--why", "-"}, workflow.Move{Move: "skip", Why: "Under $500 threshold", Work: &workflow.GateWork{}}},
+		{"", []string{"skip", "--run", "r", "--why", "@" + textFile}, workflow.Move{Move: "skip", Why: "Saved $2,331 vs $1,042", Work: &workflow.GateWork{}}},
 		{"Charge $2,331 declined\n", []string{"fail", "--run", "r", "--why", "-"}, workflow.Move{Move: "fail", Why: "Charge $2,331 declined"}},
 		{"", []string{"fail", "--run", "r", "--why", "@" + textFile}, workflow.Move{Move: "fail", Why: "Saved $2,331 vs $1,042"}},
 		{"Human asked to cancel $2,331 order\n", []string{"cancel", "--run", "r", "--dropped-because", "-"}, workflow.Move{Move: "cancel", Why: "Human asked to cancel $2,331 order"}},

@@ -169,6 +169,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "RemoveFromQueueRequest", goType: reflect.TypeFor[removeFromQueueRequest]()},
 	{tsName: "StopQueueRequest", goType: reflect.TypeFor[stopQueueRequest]()},
 	{tsName: "QueueSettingsChange", goType: reflect.TypeFor[workflow.QueueSettingsChange]()},
+	{tsName: "GateReviewsSetting", goType: reflect.TypeFor[gateReviewsSetting]()},
 	{tsName: "SaveDevboxMaxActiveRequest", goType: reflect.TypeFor[saveDevboxMaxActiveRequest]()},
 	{tsName: "DevboxLargeActiveRaise", goType: reflect.TypeFor[devboxLargeActiveRaise]()},
 	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},

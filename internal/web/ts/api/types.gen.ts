@@ -1186,6 +1186,10 @@ export interface QueueSettingsChange {
   resolution?: string;
 }
 
+export interface GateReviewsSetting {
+  enforced?: boolean;
+}
+
 export interface SaveDevboxMaxActiveRequest {
   count: number | null;
   confirm?: boolean;
