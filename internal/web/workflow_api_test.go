@@ -557,11 +557,14 @@ func readSSE(r *bufio.Reader) (sseMessage, error) {
 func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// The deadline only ends a wait that would fail anyway: on a busy machine the whole test can take
+	// longer than 20 seconds with no step stuck.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	h := newServer(t, d, d.Owner, "test", func(c *Config) { c.Context = ctx })
 	ensureChanges(h)
-	h.srv.sseTerminalGrace = 2 * time.Second
+	h.srv.sseTerminalGrace = time.Hour // M2c: the window stays open however late the final transcript is
+	h.srv.sseKeepalive = time.Hour     // whose tick reads again, and would hide a missed wake
 	reg := fleet.New(d.Owner)
 	wfEng := workflow.NewEngine(d.Owner, nil)
 
@@ -682,21 +685,34 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 		t.Fatalf("M2d resumed transcript = (%+v, %v), want only 'After resume line'", m2, err)
 	}
 
+	// A second server on the same database, whose grace window is short, has a stream open too.
+	short := newServer(t, d, d.Owner, "test", func(c *Config) { c.Context = ctx })
+	ensureChanges(short)
+	short.srv.sseTerminalGrace = 50 * time.Millisecond
+	tsShort := httptest.NewServer(anon(short))
+	defer tsShort.Close()
+	reqShort, _ := http.NewRequestWithContext(ctx, http.MethodGet, tsShort.URL+"/api/workflow-api/runs/"+runA.ID+"/stream", nil)
+	reqShort.Header.Set("Authorization", "Bearer "+key)
+	respShort, err := http.DefaultClient.Do(reqShort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respShort.Body.Close()
+	rShort := bufio.NewReader(respShort.Body)
+	if m, err := readSSE(rShort); err != nil || m.Event != "run" || strings.Contains(m.Data, `"status":"succeeded"`) {
+		t.Fatalf("short-grace stream's first SSE = (%+v, %v), want the run still going", m, err)
+	}
+
 	// M2c: Finish the run (`done`), wait for the stream to observe the terminal status (entering
 	// the grace window without closing), then store "FINAL VERDICT" -> stream must deliver it BEFORE `done`!
 	if code, msg := move(t, h, hostKey, runA.ID, map[string]string{"move": "done", "summary": "All done"}); code != http.StatusOK {
 		t.Fatalf("move done = %d %s", code, msg)
 	}
 	storedFinal := false
-	sawFinal := false
-	sawDone := false
-	for {
+	for sawFinal := false; !sawFinal; {
 		m, err := readSSE(r2)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || m.Event == "done" {
+			t.Fatalf("M2c: SSE = (%+v, %v) before the final transcript (stored: %v)", m, err, storedFinal)
 		}
 		if !storedFinal && m.Event == "run" && strings.Contains(m.Data, `"status":"succeeded"`) {
 			storedFinal = true
@@ -709,15 +725,26 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if m.Event == "transcript" && strings.Contains(m.Data, "FINAL VERDICT") {
-			sawFinal = true
-		}
-		if m.Event == "done" {
-			sawDone = true
-		}
+		sawFinal = m.Event == "transcript" && strings.Contains(m.Data, "FINAL VERDICT")
 	}
-	if !storedFinal || !sawFinal || !sawDone {
-		t.Fatalf("M2c: storedFinal=%v sawFinal=%v sawDone=%v, want all true", storedFinal, sawFinal, sawDone)
+	if !storedFinal {
+		t.Fatal("M2c: the final transcript came before it was stored")
+	}
+	// Once the window ends, the stream says `done`, after the terminal status, and closes.
+	sawTerminal, sawDone := false, false
+	for {
+		m, err := readSSE(rShort)
+		if err == io.EOF {
+			break
+		}
+		if err != nil || sawDone {
+			t.Fatalf("M2c: short-grace stream SSE = (%+v, %v), done seen: %v", m, err, sawDone)
+		}
+		sawTerminal = sawTerminal || m.Event == "run" && strings.Contains(m.Data, `"status":"succeeded"`)
+		sawDone = m.Event == "done"
+	}
+	if !sawTerminal || !sawDone {
+		t.Fatalf("M2c: short-grace stream: sawTerminal=%v sawDone=%v, want both", sawTerminal, sawDone)
 	}
 
 	// Revocation closes an open stream immediately with event: error!
