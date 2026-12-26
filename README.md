@@ -6078,7 +6078,9 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 - **The risk list** is `.intelligence/landing.txt`, its one copy, read from the base branch's commit.
   `risk` lines name the files where a failure stops every bot and run; `uncounted` (README, What's
   New) and `built` (`internal/web/dist/`) lines name files that do not count as the run's. A risk list
-  file changed on the base branch matters only when the run changes one too.
+  file changed on the base branch matters only when the run changes one too. A comment has its own
+  line: a word that starts with `#` after a path is refused, with the line's number, and a list that
+  does not parse stops every land in its repository.
 - **Built files** (`internal/runner/rebuild.go`, V1 and V2). Two runs that change different scripts
   conflict in the bundles made of them, which nobody can merge by hand. When a rebase stops only on
   files the list calls `built`, `land` takes the base branch's copy of them and goes on. Once every

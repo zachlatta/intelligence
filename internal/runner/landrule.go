@@ -69,6 +69,9 @@ func ParseLandList(src []byte) (LandList, error) {
 		if len(f) < 2 {
 			return bad("want risk, uncounted or built, then a path")
 		}
+		if slices.ContainsFunc(f[2:], func(w string) bool { return strings.HasPrefix(w, "#") }) {
+			return bad("put the comment on its own line") // read as tables, it would switch the path off
+		}
 		e := LandListEntry{Path: f[1], Tables: f[2:]}
 		for _, p := range append([]string{strings.TrimSuffix(e.Path, "/")}, e.Tables...) {
 			if _, err := path.Match(p, ""); err != nil || path.Clean("/"+p) != "/"+p {

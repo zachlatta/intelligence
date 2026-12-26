@@ -231,6 +231,21 @@ func TestParseLandList(t *testing.T) {
 	}
 }
 
+// A comment after a path would be read as tables, and a risk path with tables counts only for SQL.
+func TestParseLandListRefusesACommentAfterAPath(t *testing.T) {
+	t.Parallel()
+	for _, line := range []string{"risk core/ # a reason", "risk core/ #reason", "risk core/ hosts # a reason", "uncounted news/ # a reason", "built dist/ # a reason"} {
+		_, err := ParseLandList([]byte("# a comment of its own\n" + line + "\n"))
+		if err == nil || !strings.Contains(err.Error(), "line 2: ") || !strings.Contains(err.Error(), "put the comment on its own line") {
+			t.Errorf("%q: %v", line, err)
+		}
+	}
+	l, err := ParseLandList([]byte("  # a reason\nrisk core/ hosts\n"))
+	if err != nil || len(l.Risk) != 1 || !slices.Equal(l.Risk[0].Tables, []string{"hosts"}) {
+		t.Errorf("a comment on its own line: %+v %v", l, err)
+	}
+}
+
 // The repository's own risk list names files that exist, so a move or rename cannot empty it.
 func TestThisRepositorysLandList(t *testing.T) {
 	t.Parallel()
