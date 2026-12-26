@@ -176,9 +176,13 @@ is. Publishing never moves the pointer before the upload checks out:
   manifest's, the `.sha256` object names the manifest's hash), then, in one transaction, retires
   the active image and activates this one. A retired image activates again as a rollback
   (`intelligence devbox-image activate <version>`).
-- Then it prunes: retired images beyond the newest `DEVBOXES_IMAGE_KEEP` (default 2), retired at
+- It answers with the images due to be pruned (`pruning`), and prunes them after that: retired images beyond the newest `DEVBOXES_IMAGE_KEEP` (default 2), retired at
   least 3 hours ago (past a presigned image URL's hour and a whole Create), and builds registered a
-  day ago and never activated, lose their objects (`.sha256` first) and become `pruned`.
+  day ago and never activated, lose their objects (`.sha256` first) and become `pruned`. A deletion
+  that fails is logged, says why in `last_error`, and is tried again after 5 and 30 seconds. One that
+  still fails, or that a restart of the server cut short, stays `retired` (or `uploading`) until the
+  next activation deletes it. An image cannot be activated while it is being deleted.
+  `intelligence devbox-image` waits up to 15 seconds and prints what became of each, from `/api/sql`.
 
 Both routes take only a host key, and only from a permanent (not ephemeral) host named in
 `DEVBOXES_IMAGE_PUBLISHERS` (comma-separated; empty: nobody may publish), so a devbox can never pick

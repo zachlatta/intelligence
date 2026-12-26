@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeImageServer is the two image routes plus presigned PUT targets on one test server.
@@ -23,6 +24,8 @@ type fakeImageServer struct {
 	calls     []string
 	activated string
 	auth      string
+	catalog   []string // /api/sql's answers in turn, the last one for good
+	queries   []string
 }
 
 func newFakeImageServer(t *testing.T) (*fakeImageServer, *httptest.Server) {
@@ -56,7 +59,19 @@ func newFakeImageServer(t *testing.T) (*fakeImageServer, *httptest.Server) {
 			f.puts[strings.TrimPrefix(r.URL.Path, "/s3/")] = b
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/activate"):
 			f.activated = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/devbox-images/"), "/activate")
-			_ = json.NewEncoder(w).Encode(map[string]any{"version": f.activated, "sha256": "x", "pruned": []string{"old-1"}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": f.activated, "sha256": "x", "pruning": []string{"old-1", "old-2"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/sql":
+			var q struct{ Query string }
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			f.queries = append(f.queries, q.Query)
+			if len(f.catalog) == 0 {
+				http.Error(w, "example outage", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, `{"rows":[`+f.catalog[0]+`]}`)
+			if len(f.catalog) > 1 {
+				f.catalog = f.catalog[1:]
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -91,6 +106,7 @@ func writeBuild(t *testing.T, dir, version string, tarball []byte, shaOverride s
 func TestDevboxImagePublishUploadsAndActivates(t *testing.T) {
 	t.Parallel()
 	f, srv := newFakeImageServer(t)
+	f.catalog = []string{`["old-1","retired",""],["old-2","pruned",""]`, `["old-1","pruned",""],["old-2","pruned",""]`}
 	dir := t.TempDir()
 	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile(t), "HOME": t.TempDir()}
 	getenv := func(k string) string { return env[k] }
@@ -120,12 +136,16 @@ func TestDevboxImagePublishUploadsAndActivates(t *testing.T) {
 	if f.activated != "ubuntu-26.04-20261204-0123456789ab" {
 		t.Errorf("activated = %q", f.activated)
 	}
-	if !strings.Contains(out.String(), "active") || !strings.Contains(out.String(), "old-1") {
+	if !strings.Contains(out.String(), "active") || !strings.Contains(out.String(), "pruned old-1, old-2\n") {
 		t.Errorf("stdout = %q", out.String())
+	}
+	if len(f.queries) != 2 || !strings.Contains(f.queries[0], "FROM devbox_images WHERE version IN ('old-1','old-2')") {
+		t.Errorf("read the deletions with %q", f.queries)
 	}
 
 	// --no-activate uploads only; activate <version> is the rollback.
 	f2, srv2 := newFakeImageServer(t)
+	f2.catalog = []string{`["old-1","pruned",""],["old-2","pruned",""]`}
 	env["HOST_SERVER"] = srv2.URL
 	out.Reset()
 	if code := DevboxImageCLI(context.Background(), []string{"publish", "--no-activate", man}, getenv, &out, &errb, srv2.Client()); code != 0 {
@@ -167,4 +187,32 @@ func keyFile(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// The server deletes old images after it has answered, so the command reads what became of each, and
+// says so of one that failed, is not done yet or cannot be read. None of that fails the activation.
+func TestDevboxImageActivateReportsUnfinishedDeletions(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		catalog []string
+		want    []string
+	}{
+		"failed and unfinished": {[]string{`["old-1","retired","DELETE: 503"],["old-2","retired",""]`},
+			[]string{"old-1 is not deleted yet (the server tries again): DELETE: 503\n", "old-2 is still being deleted\n", "last_error FROM devbox_images"}},
+		"one done":  {[]string{`["old-1","pruned",""],["old-2","retired",""]`}, []string{"pruned old-1\n", "old-2 is still being deleted\n"}},
+		"no answer": {nil, []string{"old-1 is still being deleted\n", "old-2 is still being deleted\n", "last_error FROM devbox_images"}},
+	} {
+		f, srv := newFakeImageServer(t)
+		f.catalog = c.catalog
+		api := imageAPI{server: srv.URL, key: "ibk_test", client: srv.Client(), pruneWait: 30 * time.Millisecond, pruneEvery: 5 * time.Millisecond}
+		var out bytes.Buffer
+		if err := api.activateAndReport(t.Context(), "new-1", &out); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		for _, want := range append(c.want, "new-1 is the active devbox image") {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%s: printed %q, want %q", name, out.String(), want)
+			}
+		}
+	}
 }

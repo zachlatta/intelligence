@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -56,6 +57,21 @@ type Images struct {
 	// Publishers are the hosts allowed to register and activate images (DEVBOXES_IMAGE_PUBLISHERS):
 	// permanent build hosts. None: publishing is off.
 	Publishers []string
+	// PruneRetries are the waits before PruneInBackground tries again; default DefaultImagePruneRetries.
+	PruneRetries []time.Duration
+	Logf         func(format string, args ...any) // default log.Printf
+}
+
+// DefaultImagePruneRetries outlast a short outage of the object storage. They fit in the two minutes
+// the server gives work it does after an answer.
+var DefaultImagePruneRetries = []time.Duration{5 * time.Second, 30 * time.Second}
+
+func (m *Images) logf(format string, args ...any) {
+	if m.Logf != nil {
+		m.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // MayPublish reports whether host may register and activate images.
@@ -86,15 +102,14 @@ type ImageUpload struct {
 	Uploads []ImageUploadURL `json:"uploads"`
 }
 
-// ImageActivation is Activate's answer. Pruned lists what this activation pruned; a prune that
-// failed leaves the image retired and says why in PruneError, and the next activation retries it.
+// ImageActivation is Activate's answer. Pruning lists the images due to be pruned now, which the
+// server does after it has answered (PruneInBackground): devbox_images says what became of each.
 type ImageActivation struct {
-	Version    string   `json:"version"`
-	Key        string   `json:"key"`
-	SHA256     string   `json:"sha256"`
-	Retired    string   `json:"retired,omitempty"` // the image active before, if any
-	Pruned     []string `json:"pruned"`
-	PruneError string   `json:"pruneError,omitempty"`
+	Version string   `json:"version"`
+	Key     string   `json:"key"`
+	SHA256  string   `json:"sha256"`
+	Retired string   `json:"retired,omitempty"` // the image active before, if any
+	Pruning []string `json:"pruning"`
 }
 
 func (m *Images) now() time.Time {
@@ -176,58 +191,70 @@ func (m *Images) Register(ctx context.Context, rawManifest []byte, publisher str
 // Activate makes version the image new boxes install, once its objects check out: the tarball
 // is there with the manifest's size and the .sha256 object names the manifest's sha256. The image
 // active before is retired. Activating a retired image is a rollback. Retired images beyond Keep
-// are then pruned (a prune failure is reported, not returned).
+// are then due to be pruned, which is left to the caller (PruneInBackground).
 func (m *Images) Activate(ctx context.Context, version, publisher string) (ImageActivation, error) {
-	var key, sha, state string
-	var size int64
-	err := m.DB.QueryRow(ctx, `SELECT object_key, sha256, compressed_bytes, state FROM devbox_images WHERE version = $1`,
-		version).Scan(&key, &sha, &size, &state)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ImageActivation{}, fmt.Errorf("%w: %s", ErrImageNotFound, version)
-	}
-	if err != nil {
-		return ImageActivation{}, err
-	}
-	switch state {
-	case "pruned":
-		return ImageActivation{}, fmt.Errorf("%w: %s", ErrImagePruned, version)
-	case "active":
-		return ImageActivation{Version: version, Key: key, SHA256: sha, Pruned: []string{}}, nil
-	}
-	if err := m.check(ctx, key, sha, size); err != nil {
-		if _, uerr := m.DB.Exec(ctx, `UPDATE devbox_images SET last_error = $2 WHERE version = $1`,
-			version, truncate([]byte(err.Error()), 1000)); uerr != nil {
-			return ImageActivation{}, errors.Join(err, uerr)
-		}
-		return ImageActivation{}, err
-	}
 	now := m.now()
-	res := ImageActivation{Version: version, Key: key, SHA256: sha, Pruned: []string{}}
-	err = pgx.BeginFunc(ctx, m.DB, func(tx pgx.Tx) error {
+	res := ImageActivation{Version: version, Pruning: []string{}}
+	var refused error
+	activated := false
+	err := pgx.BeginFunc(ctx, m.DB, func(tx pgx.Tx) error {
+		// Locked before it is checked, so that a prune cannot delete what the check finds: an image
+		// being pruned is waited for, and then is pruned.
+		var state string
+		var size int64
+		err := tx.QueryRow(ctx, `SELECT object_key, sha256, compressed_bytes, state FROM devbox_images WHERE version = $1 FOR UPDATE`,
+			version).Scan(&res.Key, &res.SHA256, &size, &state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrImageNotFound, version)
+		}
+		if err != nil {
+			return err
+		}
+		switch state {
+		case "pruned":
+			return fmt.Errorf("%w: %s", ErrImagePruned, version)
+		case "active":
+			return nil
+		}
+		if refused = m.check(ctx, res.Key, res.SHA256, size); refused != nil {
+			_, err := tx.Exec(ctx, `UPDATE devbox_images SET last_error = $2 WHERE version = $1`,
+				version, truncate([]byte(refused.Error()), 1000))
+			return err
+		}
 		if err := tx.QueryRow(ctx, `UPDATE devbox_images SET state = 'retired', retired_at = $1
 			WHERE state = 'active' RETURNING version`, now).Scan(&res.Retired); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE devbox_images SET state = 'active', activated_at = $2, retired_at = NULL,
+		if _, err := tx.Exec(ctx, `UPDATE devbox_images SET state = 'active', activated_at = $2, retired_at = NULL,
 			last_error = '', published_by = CASE WHEN $3 <> '' THEN $3 ELSE published_by END
-			WHERE version = $1`, version, now, publisher)
+			WHERE version = $1`, version, now, publisher); err != nil {
+			return err
+		}
+		activated = true
+		due, err := m.due(ctx, tx, now)
+		for _, d := range due {
+			res.Pruning = append(res.Pruning, d.version)
+		}
 		return err
 	})
-	if err != nil {
+	if err = errors.Join(refused, err); err != nil {
 		return ImageActivation{}, err
 	}
-	log.Printf("devbox: image %s is active (sha256 %s), retired %q", version, sha[:12], res.Retired)
-	pruned, err := m.Prune(ctx)
-	res.Pruned = append(res.Pruned, pruned...)
-	if err != nil {
-		res.PruneError = err.Error()
+	if activated {
+		m.logf("devbox: image %s is active (sha256 %s), retired %q, to be pruned: %q", version, res.SHA256[:12], res.Retired, res.Pruning)
 	}
 	return res, nil
 }
 
-// check verifies an uploaded build: the tarball's size, and the .sha256 object's hash.
+// check verifies an uploaded build: the tarball's size, and the .sha256 object's hash. It asks the
+// storage, a slow round trip each, for both at the same time.
 func (m *Images) check(ctx context.Context, key, sha string, size int64) error {
+	var line []byte
+	var lineErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { line, lineErr = m.Store.GetSmall(ctx, key+".sha256", 4096) })
 	got, ok, err := m.Store.Head(ctx, key)
+	wg.Wait()
 	if err != nil {
 		return err
 	}
@@ -237,9 +264,8 @@ func (m *Images) check(ctx context.Context, key, sha string, size int64) error {
 	if got != size {
 		return fmt.Errorf("%w: %s is %d bytes, the manifest says %d", ErrImageNotUploaded, key, got, size)
 	}
-	line, err := m.Store.GetSmall(ctx, key+".sha256", 4096)
-	if err != nil {
-		return fmt.Errorf("%w: %s.sha256 (the upload did not finish?): %w", ErrImageNotUploaded, key, err)
+	if lineErr != nil {
+		return fmt.Errorf("%w: %s.sha256 (the upload did not finish?): %w", ErrImageNotUploaded, key, lineErr)
 	}
 	if f := strings.Fields(string(line)); len(f) == 0 || f[0] != sha {
 		return fmt.Errorf("%w: %s.sha256 does not name %s", ErrImageNotUploaded, key, sha)
@@ -259,10 +285,18 @@ func (m *Images) Active(ctx context.Context) (key, sha string, ok bool, err erro
 	return key, sha, true, nil
 }
 
-// Prune deletes the objects of retired images beyond the newest Keep (retired at least
-// PruneAfter ago), and of builds registered a day ago and never activated, and marks them pruned.
-// It returns the versions it pruned.
-func (m *Images) Prune(ctx context.Context) ([]string, error) {
+// dueImage is an image to prune, as it was when it was found due.
+type dueImage struct {
+	version, key string
+	createdAt    time.Time
+	retiredAt    *time.Time
+}
+
+// due are the retired images beyond the newest Keep (retired at least PruneAfter ago), and the
+// builds registered a day ago and never activated.
+func (m *Images) due(ctx context.Context, q interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, now time.Time) ([]dueImage, error) {
 	keep := m.Keep
 	if keep <= 0 {
 		keep = DefaultImageKeep
@@ -271,58 +305,102 @@ func (m *Images) Prune(ctx context.Context) ([]string, error) {
 	if after <= 0 {
 		after = DefaultImagePruneAfter
 	}
-	now := m.now()
-	rows, err := m.DB.Query(ctx, `SELECT version, object_key FROM (
-			SELECT version, object_key, retired_at,
+	rows, err := q.Query(ctx, `SELECT version, object_key, created_at, retired_at FROM (
+			SELECT version, object_key, created_at, retired_at,
 			       row_number() OVER (ORDER BY retired_at DESC, version DESC) AS n
 			FROM devbox_images WHERE state = 'retired') r
 		WHERE n > $1 AND retired_at <= $2
 		UNION ALL
-		SELECT version, object_key FROM devbox_images WHERE state = 'uploading' AND created_at <= $3
+		SELECT version, object_key, created_at, retired_at FROM devbox_images WHERE state = 'uploading' AND created_at <= $3
 		ORDER BY 1`, keep, now.Add(-after), now.Add(-abandonedUploadAfter))
 	if err != nil {
 		return nil, err
 	}
-	type victim struct{ version, key string }
-	var victims []victim
-	for rows.Next() {
-		var v victim
-		if err := rows.Scan(&v.version, &v.key); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		victims = append(victims, v)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (dueImage, error) {
+		var d dueImage
+		return d, row.Scan(&d.version, &d.key, &d.createdAt, &d.retiredAt)
+	})
+}
+
+// Prune deletes the objects of the images that are due, and marks them pruned. It returns the
+// versions it pruned. One that fails stays due, with the reason in its last_error.
+func (m *Images) Prune(ctx context.Context) ([]string, error) {
+	due, err := m.due(ctx, m.DB, m.now())
+	if err != nil {
 		return nil, err
 	}
 	var pruned []string
 	var errs []error
-	for _, v := range victims {
-		base := strings.TrimSuffix(v.key, ".tar.zst")
-		var derr error
-		// The .sha256 first: without it an upload reads as unfinished, never as a usable image.
-		for _, k := range []string{v.key + ".sha256", v.key, base + ".manifest.json"} {
-			if err := m.Store.Delete(ctx, k); err != nil {
-				derr = err
-				break
+	for _, d := range due {
+		ok, err := m.prune(ctx, d)
+		if err != nil {
+			err = fmt.Errorf("prune %s: %w", d.version, err)
+			// also when it was ctx's end that stopped it
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if _, uerr := m.DB.Exec(rctx, `UPDATE devbox_images SET last_error = $2 WHERE version = $1 AND state IN ('retired', 'uploading')`,
+				d.version, truncate([]byte(err.Error()), 1000)); uerr != nil {
+				err = errors.Join(err, uerr)
 			}
-		}
-		if derr != nil {
-			errs = append(errs, fmt.Errorf("prune %s: %w", v.version, derr))
-			if _, err := m.DB.Exec(ctx, `UPDATE devbox_images SET last_error = $2 WHERE version = $1`,
-				v.version, truncate([]byte(derr.Error()), 1000)); err != nil {
-				errs = append(errs, err)
-			}
-			continue
-		}
-		if _, err := m.DB.Exec(ctx, `UPDATE devbox_images SET state = 'pruned', pruned_at = $2, last_error = ''
-			WHERE version = $1 AND state IN ('retired', 'uploading')`, v.version, now); err != nil {
+			cancel()
 			errs = append(errs, err)
 			continue
 		}
-		pruned = append(pruned, v.version)
+		if ok {
+			pruned = append(pruned, d.version)
+		}
 	}
 	return pruned, errors.Join(errs...)
+}
+
+// prune deletes one image, and reports whether it did. It holds the image's row meanwhile, so that
+// no rollback activates it half deleted; one that changed since it was found due, or that another
+// prune or an activation holds, is left alone.
+func (m *Images) prune(ctx context.Context, d dueImage) (done bool, err error) {
+	err = pgx.BeginFunc(ctx, m.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM devbox_images WHERE version = $1 AND state IN ('retired', 'uploading')
+			AND created_at = $2 AND retired_at IS NOT DISTINCT FROM $3 FOR UPDATE SKIP LOCKED`, d.version, d.createdAt, d.retiredAt)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		// The .sha256 first: without it an upload reads as unfinished, never as a usable image.
+		for _, k := range []string{d.key + ".sha256", d.key, strings.TrimSuffix(d.key, ".tar.zst") + ".manifest.json"} {
+			if err := m.Store.Delete(ctx, k); err != nil {
+				return err
+			}
+		}
+		done = true
+		_, err = tx.Exec(ctx, `UPDATE devbox_images SET state = 'pruned', pruned_at = $2, last_error = '' WHERE version = $1`, d.version, m.now())
+		return err
+	})
+	return done && err == nil, err
+}
+
+// PruneInBackground prunes, for a caller that does not wait: what it did and each failure go to the
+// log, and it tries again after each of PruneRetries. What still fails then stays due, with the
+// reason in last_error, and the next activation's prune takes it up again.
+func (m *Images) PruneInBackground(ctx context.Context) {
+	retries := m.PruneRetries
+	if retries == nil {
+		retries = DefaultImagePruneRetries
+	}
+	for try := 0; ; try++ {
+		pruned, err := m.Prune(ctx)
+		if len(pruned) > 0 {
+			m.logf("devbox: pruned images %s", strings.Join(pruned, ", "))
+		}
+		if err == nil {
+			return
+		}
+		if try >= len(retries) || ctx.Err() != nil {
+			m.logf("devbox: %v (left for the next activation)", err)
+			return
+		}
+		m.logf("devbox: %v (trying again in %s)", err, retries[try])
+		select {
+		case <-ctx.Done():
+			m.logf("devbox: stopped before pruning again (left for the next activation): %v", ctx.Err())
+			return
+		case <-time.After(retries[try]):
+		}
+	}
 }

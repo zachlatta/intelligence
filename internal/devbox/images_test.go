@@ -22,8 +22,9 @@ import (
 // memory.
 type fakeS3 struct {
 	mu      sync.Mutex
-	objects map[string][]byte // "/<bucket>/<key>"
-	log     []string          // "METHOD /<bucket>/<key>"
+	objects map[string][]byte           // "/<bucket>/<key>"
+	log     []string                    // "METHOD /<bucket>/<key>"
+	before  func(r *http.Request) error // runs first, unlocked; an error is a 503
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
@@ -33,6 +34,15 @@ func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
 		if r.URL.Query().Get("X-Amz-Signature") == "" {
 			http.Error(w, "unsigned", http.StatusForbidden)
 			return
+		}
+		f.mu.Lock()
+		before := f.before
+		f.mu.Unlock()
+		if before != nil {
+			if err := before(r); err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -64,6 +74,12 @@ func (f *fakeS3) put(path string, b []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.objects[path] = b
+}
+
+func (f *fakeS3) runsFirst(before func(r *http.Request) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.before = before
 }
 
 func (f *fakeS3) has(path string) bool {
@@ -184,9 +200,12 @@ func TestImagesRegisterActivateRollbackAndPrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep 1 retired image (v2) for rollback; v1, retired a day ago, is pruned with its objects.
-	if len(res.Pruned) != 1 || res.Pruned[0] != v1 {
-		t.Fatalf("pruned = %v, want [%s]", res.Pruned, v1)
+	// Keep 1 retired image (v2) for rollback; v1, retired a day ago, is to be pruned with its objects.
+	if len(res.Pruning) != 1 || res.Pruning[0] != v1 || !s3.has("/devboxes/devbox/devbox-"+v1+".tar.zst") {
+		t.Fatalf("pruning = %v, want [%s], and nothing deleted yet", res.Pruning, v1)
+	}
+	if pruned, err := imgs.Prune(ctx); err != nil || len(pruned) != 1 || pruned[0] != v1 {
+		t.Fatalf("pruned = %v, %v; want [%s]", pruned, err, v1)
 	}
 	for _, suffix := range []string{".tar.zst", ".tar.zst.sha256", ".manifest.json"} {
 		if s3.has("/devboxes/devbox/devbox-" + v1 + suffix) {
@@ -241,5 +260,170 @@ func TestImagesRegisterValidatesManifest(t *testing.T) {
 		if _, err := imgs.Register(context.Background(), []byte(m), "h"); err == nil {
 			t.Errorf("%s: Register accepted %s", name, m)
 		}
+	}
+}
+
+// imageRig is a catalog with an active image, a retired one kept for rollback, and an older retired
+// one that is due to be pruned (old).
+type imageRig struct {
+	imgs         *devbox.Images
+	s3           *fakeS3
+	publish      func(version string)
+	old, retired string
+}
+
+func newImageRig(t *testing.T) imageRig {
+	t.Helper()
+	f := setup(t)
+	s3, srv := newFakeS3(t)
+	now := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	rig := imageRig{s3: s3, old: "ubuntu-26.04-20240102-aaaaaaaaaaaa", retired: "ubuntu-26.04-20240103-bbbbbbbbbbbb"}
+	rig.imgs = &devbox.Images{DB: f.d.Owner, Keep: 1, Now: func() time.Time { return now }, PruneRetries: []time.Duration{time.Millisecond, time.Millisecond},
+		Store: devbox.ObjectStore{Endpoint: srv.URL, Region: "fsn1", Bucket: "devboxes", AccessKeyID: "test-id", SecretAccessKey: "test-secret", HTTP: srv.Client()}}
+	rig.publish = func(version string) {
+		t.Helper()
+		man := testManifest(version, 64, "0.18.2")
+		up, err := rig.imgs.Register(t.Context(), man, "builder-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		upload(t, srv.Client(), up, make([]byte, 64), man, up.SHA256)
+	}
+	for _, v := range []string{rig.old, rig.retired, "ubuntu-26.04-20240104-cccccccccccc"} {
+		rig.publish(v)
+		if _, err := rig.imgs.Activate(t.Context(), v, "builder-host"); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(24 * time.Hour)
+	}
+	return rig
+}
+
+func (r imageRig) row(t *testing.T, version string) (state, lastError string) {
+	t.Helper()
+	if err := r.imgs.DB.QueryRow(t.Context(), `SELECT state, last_error FROM devbox_images WHERE version = $1`, version).Scan(&state, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	return state, lastError
+}
+
+// The two checks of an upload go out together: each is held here until the other has come.
+func TestActivateChecksTheUploadAtTheSameTime(t *testing.T) {
+	t.Parallel()
+	rig := newImageRig(t)
+	rig.publish("ubuntu-26.04-20240105-dddddddddddd")
+	size, sha := make(chan struct{}), make(chan struct{})
+	rig.s3.runsFirst(func(r *http.Request) error {
+		mine, other := size, sha
+		switch {
+		case r.Method == http.MethodGet:
+			mine, other = sha, size
+		case r.Method != http.MethodHead:
+			return fmt.Errorf("%s before the image is active", r.Method)
+		}
+		close(mine)
+		select {
+		case <-other:
+			return nil
+		case <-time.After(5 * time.Second):
+			return errors.New("the other check waits for this one")
+		}
+	})
+	if _, err := rig.imgs.Activate(t.Context(), "ubuntu-26.04-20240105-dddddddddddd", "builder-host"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A deletion that fails is logged, says why on the image's row, and is tried again; one that goes on
+// failing leaves the image retired with the reason, for the next activation to delete.
+func TestPruneInBackgroundTriesAgainAndSaysWhy(t *testing.T) {
+	t.Parallel()
+	rig := newImageRig(t)
+	var logged []string
+	rig.imgs.Logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	failing, asked := 100, 0
+	rig.s3.runsFirst(func(r *http.Request) error {
+		if r.Method == http.MethodDelete {
+			if asked++; asked <= failing {
+				return errors.New("example outage")
+			}
+		}
+		return nil
+	})
+	rig.imgs.PruneInBackground(t.Context())
+	state, lastError := rig.row(t, rig.old)
+	if state != "retired" || !strings.Contains(lastError, "503") || asked != 3 {
+		t.Errorf("after %d failed deletions: state %q, last_error %q; want 3, retired and why", asked, state, lastError)
+	}
+	if all := strings.Join(logged, "\n"); strings.Count(all, "devbox: prune "+rig.old) != 3 || !strings.Contains(all, "503") {
+		t.Errorf("logged %q, want each failure", all)
+	}
+	failing, asked = 1, 0
+	rig.imgs.PruneInBackground(t.Context())
+	if state, lastError := rig.row(t, rig.old); state != "pruned" || lastError != "" {
+		t.Errorf("after the retry: state %q, last_error %q; want pruned", state, lastError)
+	}
+	if state, _ := rig.row(t, rig.retired); state != "retired" {
+		t.Errorf("the image kept for rollback is %s", state)
+	}
+}
+
+// A failure is on the row even when the work's own time ran out while it was deleting.
+func TestPruneSaysWhyWhenItsTimeRunsOut(t *testing.T) {
+	t.Parallel()
+	rig := newImageRig(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rig.s3.runsFirst(func(r *http.Request) error {
+		if r.Method == http.MethodDelete {
+			cancel()
+			<-r.Context().Done()
+		}
+		return nil
+	})
+	rig.imgs.PruneInBackground(ctx)
+	if state, lastError := rig.row(t, rig.old); state != "retired" || lastError == "" {
+		t.Errorf("state %q, last_error %q; want retired and why", state, lastError)
+	}
+}
+
+// An image is never both active and deleted: a rollback to one that is being deleted waits, and is
+// refused; one that won is left alone by the deletion.
+func TestARollbackAndAPruneDoNotMeet(t *testing.T) {
+	t.Parallel()
+	rig := newImageRig(t)
+	deleting, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	rig.s3.runsFirst(func(r *http.Request) error {
+		if r.Method == http.MethodDelete {
+			once.Do(func() { close(deleting); <-goOn })
+		}
+		return nil
+	})
+	letGo := sync.OnceFunc(func() { close(goOn) })
+	t.Cleanup(letGo)
+	pruned := make(chan error, 1)
+	go func() { _, err := rig.imgs.Prune(t.Context()); pruned <- err }()
+	select {
+	case <-deleting:
+	case <-time.After(20 * time.Second):
+		t.Fatal("nothing is being deleted")
+	}
+	rollback := make(chan error, 1)
+	go func() { _, err := rig.imgs.Activate(t.Context(), rig.old, "builder-host"); rollback <- err }()
+	select {
+	case err := <-rollback:
+		t.Errorf("rolled back to an image being deleted: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	letGo()
+	if err := <-pruned; err != nil {
+		t.Error(err)
+	}
+	if err := <-rollback; !errors.Is(err, devbox.ErrImagePruned) {
+		t.Errorf("the rollback = %v, want ErrImagePruned", err)
+	}
+	if state, _ := rig.row(t, rig.old); state != "pruned" {
+		t.Errorf("the deleted image is %s", state)
 	}
 }

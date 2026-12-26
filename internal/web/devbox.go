@@ -83,7 +83,7 @@ func (a *app) devboxImageRegister(_ accounts.Account, host string) http.HandlerF
 }
 
 // devboxImageActivate checks an uploaded build and makes it the image new boxes install (or rolls
-// back to a retired one), then prunes old images.
+// back to a retired one). Old images are pruned once it has answered.
 func (a *app) devboxImageActivate(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		imgs := a.devboxImagePublisher(w, r, host)
@@ -95,8 +95,8 @@ func (a *app) devboxImageActivate(_ accounts.Account, host string) http.HandlerF
 			devboxImageHTTPError(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(res)
+		writeJSON(w, res)
+		a.background(imgs.PruneInBackground)
 	}
 }
 

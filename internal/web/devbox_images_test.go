@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
@@ -126,4 +128,63 @@ func TestDevboxImageRoutes(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/devbox-images/no-such/activate", `{}`, bearer(builderKey)); rec.Code != http.StatusNotFound {
 		t.Fatalf("activate unknown: %d", rec.Code)
 	}
+}
+
+// Activation answers before the old images' files are deleted, and names them; the deletion goes on
+// after the answer, whatever becomes of the request.
+func TestDevboxImageActivationAnswersBeforeDeleting(t *testing.T) {
+	t.Parallel()
+	f := newDevboxMonitorFixture(t)
+	deleting := make(chan string, 10)
+	let := make(chan struct{})
+	release := sync.OnceFunc(func() { close(let) })
+	const active, old = "ubuntu-26.04-20240105-dddddddddddd", "ubuntu-26.04-20240102-aaaaaaaaaaaa"
+	sha := strings.Repeat("ab", 32)
+	s3 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", "5")
+		case http.MethodGet:
+			fmt.Fprintf(w, "%s  devbox-%s.tar.zst\n", sha, active)
+		case http.MethodDelete:
+			deleting <- r.URL.Path
+			<-let
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(s3.Close)
+	t.Cleanup(release) // before it closes, which waits for its requests
+	f.rec.Images = &devbox.Images{DB: f.d.Owner, Keep: 1, Publishers: []string{"builder-host"},
+		Store: devbox.ObjectStore{Endpoint: s3.URL, Region: "fsn1", Bucket: "devboxes", AccessKeyID: "id", SecretAccessKey: "secret", HTTP: s3.Client()}}
+	for i, v := range []string{old, "ubuntu-26.04-20240103-bbbbbbbbbbbb", active} {
+		f.exec(t, `INSERT INTO devbox_images (version, object_key, sha256, compressed_bytes, manifest, state, created_at, retired_at)
+			VALUES ($1, 'devbox/devbox-' || $1 || '.tar.zst', $2, 5, '{}', CASE WHEN $1 = $4 THEN 'uploading' ELSE 'retired' END, now(), now() - interval '10 days' + $3 * interval '1 day')`, v, sha, i, active)
+	}
+	ctx, gone := context.WithCancel(t.Context())
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/devbox-images/"+active+"/activate", strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+keyOf(t, f.h, "builder-host"))
+	rec := httptest.NewRecorder()
+	answered := make(chan struct{})
+	go func() { defer close(answered); anon(f.h).ServeHTTP(rec, req) }()
+	select {
+	case <-answered: // with every deletion still held
+	case <-time.After(20 * time.Second):
+		t.Fatal("the activation waits for the deletion")
+	}
+	gone()
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pruning":["`+old+`"]`) {
+		t.Fatalf("activate = %d %s, want the image being deleted named", rec.Code, rec.Body)
+	}
+	if path := <-deleting; !strings.HasSuffix(path, old+".tar.zst.sha256") {
+		t.Errorf("first deleted %s, want the old image's .sha256", path)
+	}
+	release()
+	eventually(t, "the old image to be pruned", func() bool {
+		var state string
+		if err := f.d.Owner.QueryRow(t.Context(), `SELECT state FROM devbox_images WHERE version = $1`, old).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		return state == "pruned"
+	})
 }

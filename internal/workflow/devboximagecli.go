@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // DevboxImageCLIUsage is `intelligence devbox-image`'s help.
@@ -25,6 +26,7 @@ publish checks a build from deploy/devbox/image/build (the tarball beside the ma
 its sha256 and size, and so must the .sha256 file), registers it with the server, uploads the
 tarball, the manifest and then the .sha256 to the presigned URLs the server answers, and activates
 it: new burst devboxes install it, the image active before is retired, and old ones are pruned.
+The server prunes after it has answered; this waits up to 15 seconds to say what became of each.
 --no-activate stops after the upload.
 
 activate makes a registered or retired build the active image again (a rollback).
@@ -44,11 +46,10 @@ type devboxImageUpload struct {
 }
 
 type devboxImageActivation struct {
-	Version    string   `json:"version"`
-	SHA256     string   `json:"sha256"`
-	Retired    string   `json:"retired"`
-	Pruned     []string `json:"pruned"`
-	PruneError string   `json:"pruneError"`
+	Version string   `json:"version"`
+	SHA256  string   `json:"sha256"`
+	Retired string   `json:"retired"`
+	Pruning []string `json:"pruning"` // deleted after the answer: devbox_images says how it went
 }
 
 // DevboxImageCLI is `intelligence devbox-image`.
@@ -65,7 +66,8 @@ func DevboxImageCLI(ctx context.Context, args []string, getenv func(string) stri
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	api := imageAPI{server: strings.TrimRight(server, "/"), key: key, client: client}
+	api := imageAPI{server: strings.TrimRight(server, "/"), key: key, client: client,
+		pruneWait: 15 * time.Second, pruneEvery: 500 * time.Millisecond}
 	switch args[0] {
 	case "publish":
 		activate, rest := true, args[1:]
@@ -84,12 +86,10 @@ func DevboxImageCLI(ctx context.Context, args []string, getenv func(string) stri
 		if len(args) != 2 {
 			return usage(errors.New("activate needs <version>"))
 		}
-		res, err := api.activate(ctx, args[1])
-		if err != nil {
+		if err := api.activateAndReport(ctx, args[1], stdout); err != nil {
 			fmt.Fprintln(stderr, "devbox-image activate:", err)
 			return 1
 		}
-		reportActivation(stdout, res)
 		return 0
 	}
 	return usage(fmt.Errorf("unknown command %q", args[0]))
@@ -167,24 +167,85 @@ func publishImage(ctx context.Context, api imageAPI, manifestPath string, activa
 	if !activate {
 		return nil
 	}
-	res, err := api.activate(ctx, man.Version)
+	return api.activateAndReport(ctx, man.Version, stdout)
+}
+
+// activateAndReport activates version and prints what that did, the deletions of old images included.
+func (a imageAPI) activateAndReport(ctx context.Context, version string, w io.Writer) error {
+	res, err := a.activate(ctx, version)
 	if err != nil {
 		return err
 	}
-	reportActivation(stdout, res)
-	return nil
-}
-
-func reportActivation(w io.Writer, res devboxImageActivation) {
 	fmt.Fprintf(w, "%s is the active devbox image (sha256 %s)\n", res.Version, res.SHA256)
 	if res.Retired != "" {
 		fmt.Fprintf(w, "retired %s (kept for rollback: intelligence devbox-image activate %s)\n", res.Retired, res.Retired)
 	}
-	if len(res.Pruned) > 0 {
-		fmt.Fprintf(w, "pruned %s\n", strings.Join(res.Pruned, ", "))
+	if len(res.Pruning) == 0 {
+		return nil
 	}
-	if res.PruneError != "" {
-		fmt.Fprintf(w, "prune failed (the next activation retries): %s\n", res.PruneError)
+	images := a.awaitPruned(ctx, res.Pruning)
+	var pruned []string
+	for _, v := range res.Pruning {
+		if images[v].state == "pruned" {
+			pruned = append(pruned, v)
+		}
+	}
+	if len(pruned) > 0 {
+		fmt.Fprintf(w, "pruned %s\n", strings.Join(pruned, ", "))
+	}
+	if len(pruned) == len(res.Pruning) {
+		return nil
+	}
+	for _, v := range res.Pruning {
+		switch image := images[v]; {
+		case image.state == "pruned":
+		case image.lastError != "":
+			fmt.Fprintf(w, "%s is not deleted yet (the server tries again): %s\n", v, image.lastError)
+		default:
+			fmt.Fprintf(w, "%s is still being deleted\n", v)
+		}
+	}
+	fmt.Fprintln(w, `see how it went: intelligence sql "SELECT version, state, last_error FROM devbox_images"`)
+	return nil
+}
+
+type prunedImage struct{ state, lastError string }
+
+// awaitPruned reads what became of images the server is deleting, until all are pruned or pruneWait
+// has passed. What cannot be read is left out: the activation itself is done.
+func (a imageAPI) awaitPruned(ctx context.Context, versions []string) map[string]prunedImage {
+	ctx, cancel := context.WithTimeout(ctx, a.pruneWait)
+	defer cancel()
+	quoted := make([]string, len(versions))
+	for i, v := range versions {
+		quoted[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+	}
+	query, _ := json.Marshal(map[string]string{"query": "SELECT version, state, last_error FROM devbox_images WHERE version IN (" + strings.Join(quoted, ",") + ")"})
+	images := map[string]prunedImage{}
+	for {
+		var res struct {
+			Rows [][]string `json:"rows"`
+		}
+		if err := a.post(ctx, "/api/sql", query, http.StatusOK, &res); err == nil {
+			pruned := 0
+			for _, row := range res.Rows {
+				if len(row) != 3 {
+					continue
+				}
+				images[row[0]] = prunedImage{row[1], row[2]}
+				if row[1] == "pruned" {
+					pruned++
+				}
+			}
+			if pruned == len(versions) {
+				return images
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return images
+		case <-time.After(a.pruneEvery):
+		}
 	}
 }
 
@@ -224,6 +285,8 @@ func putFile(ctx context.Context, client *http.Client, signed, path string) erro
 type imageAPI struct {
 	server, key string
 	client      *http.Client
+	// how long to wait for the server to prune old images, and how often to look
+	pruneWait, pruneEvery time.Duration
 }
 
 func (a imageAPI) activate(ctx context.Context, version string) (devboxImageActivation, error) {
