@@ -317,6 +317,32 @@ func (s *Store) WithdrawAdvice(ctx context.Context, account int64, host, turnID,
 	return err
 }
 
+// WakeProposalDecisionTx always uses a fresh thread. A decision cannot
+// steer a prior turn or inherit another request's advice instructions.
+func (s *Store) WakeProposalDecisionTx(ctx context.Context, tx pgx.Tx, account int64, botID, text string) (int64, error) {
+	b, err := loadBot(ctx, tx, account, botID, true)
+	if errors.Is(err, ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if b.Status != StatusActive || len(text) > maxMessageBytes {
+		return 0, nil
+	}
+	now := s.now()
+	var thread string
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_threads (account_id,bot_id,title,created_by,created_at)
+ VALUES ($1,$2,'Run decision',$3,$4) RETURNING id::text`, account, b.ID, decisionAuthor, now).Scan(&thread); err != nil {
+		return 0, err
+	}
+	m, err := postUserMessage(ctx, tx, account, b, Message{ThreadID: thread, Origin: OriginSystem, Author: decisionAuthor, Body: text}, "", true, nil, now)
+	if err != nil {
+		return 0, err
+	}
+	return m.ID, publish(ctx, tx, account, b.ID)
+}
+
 // WakeAdviceTx queues (or steers) one system wake in the primary bot's dedicated "Request advice"
 // thread. Because origin is system (not owner) and kind is message (not routine), it runs day or
 // night regardless of quiet hours, sends no owner notification, and does not increment unread_count.

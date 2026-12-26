@@ -63,6 +63,11 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		return nil, err
 	}
 	why = clipText(couldNotStart+why, maxSummaryBytes/4)
+	if decision, err := decisionWakeTx(ctx, tx, t); err != nil {
+		return nil, err
+	} else if decision {
+		return failTurnTx(ctx, tx, account, id, why, now)
+	}
 	var until, deadline *time.Time
 	var oneTime bool
 	if err := tx.QueryRow(ctx, `SELECT t.start_retry_until, coalesce(t.created_by = 'scheduler' AND r.run_at IS NOT NULL, false),
@@ -618,6 +623,11 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 		}
 		if t.Kind == KindReflect {
 			return conflict("turn %s is a reflection, which is not retried: have the bot reflect now instead", t.ID)
+		}
+		if decision, err := decisionWakeTx(ctx, tx, t); err != nil {
+			return err
+		} else if decision {
+			return conflict("a proposal decision is requested only once")
 		}
 		if t.Status == TurnFailed && !t.StartFailed {
 			var err error

@@ -192,6 +192,13 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		return false, nil, err
 	}
 	t.Replied = t.Replied || t.Held // posted as its status changed
+	decision, err := decisionWakeTx(ctx, tx, t)
+	if err != nil {
+		return false, nil, err
+	}
+	if decision {
+		return false, nil, publish(ctx, tx, account, t.BotID)
+	}
 	if t.RetryOfTurnID == nil && t.Kind != KindReflect {
 		b, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil && !errors.Is(err, ErrNotFound) {

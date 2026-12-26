@@ -31,7 +31,7 @@ type pendingAdviceItem struct {
 	bots     []string // of a group of bot changes, those that the advice goes for: it is asked of once
 }
 
-// WakePrimaryBotForAdvice finds, for each account's active primary bot, open proposals and
+// WakePrimaryBotForAdvice first handles assigned run decisions. It then finds, for each account's active primary bot, open proposals and
 // permission requests (not filed by the primary bot itself) that have neither current advice nor
 // a deliberate withdrawal for their current revision, and either have not been woken yet for this
 // revision or whose previous wake ended without advising after adviceWakeRetryBackoff (up to
@@ -42,6 +42,7 @@ func (e *Engine) WakePrimaryBotForAdvice(ctx context.Context) error {
 	if e.BotProposals == nil {
 		return nil
 	}
+	decisionErr := e.sweepProposalDecisions(ctx)
 	rows, err := e.p.Query(ctx, `SELECT account_id, id::text FROM bots WHERE is_primary AND deleted_at IS NULL AND status = 'active'`)
 	if err != nil {
 		return err
@@ -54,7 +55,7 @@ func (e *Engine) WakePrimaryBotForAdvice(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var failures []error
+	failures := []error{decisionErr}
 	for _, tgt := range targets {
 		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			return e.wakePrimaryBotForAdviceTx(ctx, tx, tgt.Account, tgt.BotID)
@@ -105,7 +106,7 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 		  AND p.status = 'pending'
 		  AND e.effective_status = 'pending'
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d
-		                  WHERE d.proposal_id=p.id AND d.revision=p.revision AND d.bot_id IS NOT NULL)
+		                  WHERE d.proposal_id=p.id AND d.revision=p.revision AND (d.bot_id IS NOT NULL OR d.woken_at IS NOT NULL OR d.session_id IS NOT NULL))
 		  AND (p.advisor_woken_revision < p.revision
 		       OR (NOT $6 AND p.advisor_wake_attempts < $4 AND (p.advisor_woken_at IS NULL OR p.advisor_woken_at <= $5)))
 		  AND k.bot_id IS DISTINCT FROM $2::uuid

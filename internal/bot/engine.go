@@ -739,6 +739,22 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			return nil, publish(ctx, tx, account, b.ID)
 		}
 		var before *time.Time // when it is too late to start it
+		decision, err := decisionWakeTx(ctx, tx, t)
+		if err != nil {
+			return nil, err
+		}
+		if decision {
+			before, err = decisionDeadlineTx(ctx, tx, t, now)
+			if err != nil {
+				return nil, err
+			}
+			if before == nil {
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status='canceled',outcome='canceled',finished_at=$2,canceled_by='system' WHERE id=$1`, id, now); err != nil {
+					return nil, err
+				}
+				return nil, publish(ctx, tx, account, b.ID)
+			}
+		}
 		if scheduled && t.RoutineID != nil {
 			// Read with no lock: what fires a routine locks it before its bot, which is locked here. Only one that
 			// is to expire is locked, and read again: it may have changed since.
@@ -1004,7 +1020,11 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 				return nil, err
 			}
 		}
-		system, turn := BuildPrompt(in)
+		prompt := BuildPrompt
+		if decision {
+			prompt = decisionPrompt
+		}
+		system, turn := prompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
 		if ownFolder {
 			args.LaneID = lane
@@ -1049,7 +1069,7 @@ func (e *Engine) startTurnWith(ctx context.Context, account int64, id string, fa
 			if warmIn.Other, err = loadOtherSide(ctx, tx, b, t, lane, true, prevSeen, prevBeganAt, prevLastAt, now); err != nil {
 				return nil, err
 			}
-			_, args.TurnPrompt = BuildPrompt(warmIn)
+			_, args.TurnPrompt = prompt(warmIn)
 		}
 		// Only the files written into the directory are the agent's to load: the whole prompt
 		// carries one that was left out.

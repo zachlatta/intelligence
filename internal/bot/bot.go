@@ -998,6 +998,7 @@ type Message struct {
 func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, reports, aside bool, now time.Time) (string, error) {
 	var turn string
 	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' AND NOT reports AND NOT $2
+		AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=bot_turns.trigger_message_id)
 		ORDER BY created_at LIMIT 1`, thread, reports).Scan(&turn)
 	if err == nil {
 		// Its files go to the host with the queued turn's: past the limits, it gets a turn of its own.
@@ -1044,6 +1045,7 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id, t.main_seen_id, t.note_command_id IS NOT NULL FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
 		  AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
+		  AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=t.trigger_message_id)
 		  AND ($2 OR NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued'))
 		ORDER BY t.created_at DESC LIMIT 1`+lock, thread, ahead).Scan(&turn, &host, &agent, &seen, &noting)
 	if errors.Is(err, pgx.ErrNoRows) {

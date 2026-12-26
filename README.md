@@ -3531,7 +3531,12 @@ asker via `TellAskers` without resuming any waiting goal. `WakePrimaryBotForAdvi
 coalesces newly opened unadvised requests into one quiet wake for the primary bot (a group of equal bot
 changes is one of them: Needs you, below), retrying up to 3 times
 with a 5-minute backoff if a wake ends without advising (and never re-waking after a deliberate withdrawal).
-A run revision assigned for a bot decision is excluded from those advice wakes.
+For a run assigned to a reviewer, that same sweep sends one quiet decision message to the
+assigned bot, even when it is not the primary. It includes the request, session limits, deadline and
+revision-specific commands. A request that cannot be shown in full goes directly to the owner.
+The assignment and its message ID are recorded together in `workflow_proposal_routes`.
+A failed decision turn gets no retry. After a pass, session loss or two hours from filing,
+the owner sees the request. A released revision never enters the advice queue.
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
 MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL timeout (5 seconds

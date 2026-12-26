@@ -139,9 +139,18 @@ func (e *Engine) routeProposalTx(ctx context.Context, tx pgx.Tx, account int64, 
 			return err
 		}
 	}
+	if chosen.BotID != "" {
+		text, err := decisionTextTx(ctx, tx, chosen, id, revision, first.Add(2*time.Hour))
+		if err != nil {
+			return err
+		}
+		if text == "" {
+			chosen = AgentToken{}
+		}
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_routes
  (account_id,proposal_id,revision,first_filed_at,owner_need,bot_id,session_id,released_at,pass_reason)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, account, id, revision, first, need, nullableUUID(chosen.BotID), nullableUUID(chosen.ID), released, pass)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (proposal_id,revision) DO NOTHING`, account, id, revision, first, need, nullableUUID(chosen.BotID), nullableUUID(chosen.ID), released, pass)
 	return err
 }
 

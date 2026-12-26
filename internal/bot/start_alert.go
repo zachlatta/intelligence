@@ -29,6 +29,12 @@ const (
 
 // noHostTx notes that turn t waits because no host can take it: since when, and why.
 func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) error {
+	if decision, err := decisionWakeTx(ctx, tx, t); err != nil {
+		return err
+	} else if decision {
+		_, err = failTurnTx(ctx, tx, account, t.ID, couldNotStart+ErrNoHost.Msg, now)
+		return err
+	}
 	if t.Kind == KindReflect { // nobody waits for it
 		return nil
 	}
@@ -129,6 +135,7 @@ var delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.ms
 			CASE WHEN t.kind='message' AND EXISTS(SELECT 1 FROM bot_messages u WHERE u.turn_id=t.id AND u.role='user' AND u.origin_class='owner') THEN t.id END AS failed,
 			t.status='failed' AS finished FROM bot_turns t
 		 WHERE ` + delayedTurn + `
+		   AND NOT EXISTS (SELECT 1 FROM workflow_proposal_routes d WHERE d.wake_message_id=t.trigger_message_id)
 		   AND NOT ` + awayTurn("t") + ` AND t.kind <> 'reflect' AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
 		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false, NULL::uuid, false FROM bot_routines r

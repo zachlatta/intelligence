@@ -33,6 +33,8 @@ type BotProposalHandler interface {
 	TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error
 	// WakeAdviceTx wakes the primary bot in its advice thread with a batched list of open requests to advise on.
 	WakeAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, text string) error
+	// WakeProposalDecisionTx queues an isolated review and returns its message ID, or zero if unavailable.
+	WakeProposalDecisionTx(ctx context.Context, tx pgx.Tx, account int64, botID, text string) (int64, error)
 }
 
 type ProposalRequest struct {
