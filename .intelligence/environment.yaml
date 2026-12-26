@@ -1,0 +1,14 @@
+version: 1
+
+env:
+  TMPDIR: /work/tmp
+
+setup:
+  - mkdir -p /work/tmp
+  - go mod download
+  - make node_modules/.installed
+
+check:
+  # The check lacks the runner variables that normally put test locks in TMPDIR.
+  run: go build -o /dev/null ./cmd/intelligence && INTELLIGENCE_TEST_CAPACITY_DIR="$TMPDIR" scripts/with-test-postgres --package go test -count=1 -run '^TestContractHoldsOnAFreshDatabase$' ./internal/db
+  timeout: 10m

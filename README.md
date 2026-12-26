@@ -2354,6 +2354,8 @@ its setup done and its check passed. `internal/runner/environment.go` parses the
 `environment_host.go` and `services.go` are the host's part, `environment_inside.go` the runner's.
 A repository without the file starts as it always has; V1 runs and bots never read it.
 
+This repository's [environment file](.intelligence/environment.yaml) builds Intelligence and checks the read-only SQL contract on a fresh local Postgres database.
+
 **The file.** This is its whole format; only `version` is required.
 
 ```yaml
