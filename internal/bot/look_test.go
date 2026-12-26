@@ -12,6 +12,7 @@ import (
 // TestDefaultLook pins what a bot that chose no character looks like. ts/bots_next_mascot.test.tsx and the
 // Android app's MascotTest pin the same: a bot is the same character everywhere.
 func TestDefaultLook(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		shape, color, slug string
 		primary            bool
@@ -55,6 +56,7 @@ func TestDefaultLook(t *testing.T) {
 // TestAvatarIsKeptAndChecked: a bot's shape and colour are stored as given, read back through bot_status,
 // cleared by an empty one, and refused when there is no such one; the database refuses it too.
 func TestAvatarIsKeptAndChecked(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	sp := spec("helper")
 	sp.AvatarShape, sp.AvatarColor, sp.Emoji = " cloud ", "coral", "🛠️"
@@ -105,6 +107,7 @@ func TestAvatarIsKeptAndChecked(t *testing.T) {
 // TestAvatarProposals: a proposal creates a bot with its look, changes it and undoes that; one filed
 // before bots had a look, whose snapshots say nothing of it, leaves the look the bot has.
 func TestAvatarProposals(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	tx, err := f.d.Owner.Begin(f.ctx)
 	if err != nil {
