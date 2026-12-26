@@ -11,6 +11,8 @@
 #                             which take the line for a comment)
 #
 # A path ending in / is a folder and all in it; * matches within one name (also in a table's).
+# A comment goes on a line of its own: after a path on a rule line it is refused, and a list that
+# does not parse stops every land.
 
 uncounted README.md
 uncounted internal/whatsnew/

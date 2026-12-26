@@ -42,10 +42,13 @@ The agents of a workflow run move it with these, on the run's host:
                                        the verdict of the review that land asked to run again
   land      --run <id> [--test '<command>']
                                        at the land step, before any push. In a V1 run's worktree, with everything
-                                       committed: fetches, rebases, runs the repository's checks, compares the result with
+                                       committed: fetches, rebases, makes sure the repository's checks passed, compares the result with
                                        the commit the sign-off approved, and says to push, to have the review run again
                                        with the sign-off kept, or that the run went back to its sign-off step. It pushes
-                                       nothing. A repository that declares no checks (.intelligence/gates.yaml, or make test in
+                                       nothing. The checks: it takes a recorded pass of that commit on that base. After a
+                                       rebase it runs them itself, on this machine. For the approved commit on an unmoved
+                                       base with no recorded pass it refuses and starts none: record one with checks first.
+                                       A repository that declares no checks (.intelligence/gates.yaml, or make test in
                                        its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
                                        commit and decides nothing until it has. A V2 run (no --test): the land service lands the run's commit (one run of a repository
                                        at a time: rebase, recheck, compare, public checks, push); it says where it stands
@@ -53,7 +56,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        repository's checks and records a pass there, for this commit on its base with these
                                        commands. land takes that pass and does not run them again; it takes no approval, and
                                        no suite run by hand, for one. Use it in place of that suite. A failed or stopped run
-                                       records nothing. A pass already recorded is not run again. --test as for land
+                                       records nothing, nor one past a check's time limit, which includes its wait for the
+                                       host's test slot. A pass already recorded is not run again. --test as for land
   back      --run <id> <step id> --why <text>|@<file>|-
   skip      --run <id> --why <text>|@<file>|-
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...

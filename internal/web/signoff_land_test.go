@@ -651,8 +651,13 @@ func TestTheServerRefusesALandWithNoTestsRun(t *testing.T) {
 	for _, always := range []bool{false, true} {
 		body := mustJSON(t, map[string]any{"move": "land", "check": runner.LandCheck{Approved: head, Head: head, Base: base, From: base, Moved: true, Always: always}})
 		rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+r.id+"/moves", body, map[string]string{"Authorization": "Bearer " + keyOf(t, g.h, "host-1")})
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "tests") {
+		if rec.Code != http.StatusBadRequest {
 			t.Errorf("always %t: %d %s", always, rec.Code, rec.Body)
+		}
+		for _, say := range []string{"No pass", "approval does not count", "intelligence workflow checks", "--test", "after a rebase", "Do not push"} {
+			if !strings.Contains(rec.Body.String(), say) {
+				t.Errorf("always %t: the refusal does not say %q: %s", always, say, rec.Body)
+			}
 		}
 	}
 	if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1`, r.id); n != 0 {

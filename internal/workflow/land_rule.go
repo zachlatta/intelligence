@@ -25,9 +25,11 @@ import (
 
 // LandApprovalRule is appended to a V1 land step at runtime, so saved workflows get it too.
 const LandApprovalRule = "Main moved since the sign-off? The sign-off approves the change, not the commit of main it sat on, so this rule replaces what this step says about going back when main moved. " +
-	"Before any push, the worker runs intelligence workflow land --run {{run}} in the run's worktree, with everything committed. It fetches and rebases, runs the repository's checks on the result (when the repository declares none, add --test '<command>', its normal test command as its AGENTS.md or README names it), " +
+	"Before any push, the worker runs intelligence workflow land --run {{run}} in the run's worktree, with everything committed. It fetches and rebases, makes sure the repository's checks passed on the result (when the repository declares none, add --test '<command>', its normal test command as its AGENTS.md or README names it), " +
 	"compares it with the approved commit, and says which of three things to do: push now; have a fresh checker run the review gate again, with the sign-off kept; or, when the rebase conflicts, the change is not the approved one or the checks fail, " +
 	"nothing more, because Intelligence has sent the run back to its sign-off step with the reason. Do not send the run back only to rebase, and do not rebase or edit by hand before running it. " +
+	"The checks: a recorded pass of that commit on that base stands, and after a rebase it runs them itself, where a check's time limit includes its wait for the host's test slot. " +
+	"For the approved commit on a main that has not moved, with no recorded pass, it refuses, starts no checks and decides nothing: record a pass with intelligence workflow checks in this worktree, then run it again. " +
 	"If the push is rejected because main moved again, run it again; never force. Pass this rule to the worker that pushes."
 
 // LandChecksRule is appended at runtime to each step of a V1 workflow up to and including its land
@@ -36,7 +38,9 @@ const LandApprovalRule = "Main moved since the sign-off? The sign-off approves t
 const LandChecksRule = "Tests and the land: when this step has the repository's full test suite or declared checks run, run them with intelligence workflow checks, in the run's worktree, after any rebase and with everything committed, in place of running the suite by hand. " +
 	"It records a pass for that commit on that base, and neither a later step that runs it nor the land runs them again while both stay. " +
 	"A sign-off is no test run: for the approved commit on a main that has not moved, land needs that recorded pass and does not start the checks itself. " +
-	"If land says no pass is recorded, it decided nothing: run that command there, then land again. Where a machine must not run the repository's suite, do not run it: say so, and do not push. " +
+	"If land says no pass is recorded, it decided nothing: run that command there, then land again. " +
+	"After a rebase, land runs the checks itself, on the machine it runs on. So where a machine must not run the repository's suite, run neither checks nor land there: say so, and do not push. " +
+	"A check's time limit (its timeout in .intelligence/gates.yaml; 45 minutes for a make test that AGENTS.md asks for, or for --test) includes its wait for the host's test slot: one that runs out in the line records no pass, and in a land sends the run back to its sign-off. " +
 	"Pass this rule to the worker or checker that runs the tests."
 
 // landChecksStep says step i of d is told LandChecksRule. A saved workflow names its steps as it likes,
@@ -129,7 +133,9 @@ func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	}
 	outcome, why := c.Verdict()
 	if outcome != runner.LandRuleSignoff && !c.Tested {
-		return "", bad("The repository's tests have not run on %s: run intelligence workflow land --run %s --test '<its normal test command>' in the run's worktree. Do not push before.", shortSha(c.Head), r.ID)
+		return "", bad("No pass of the repository's tests is recorded for %s, and the approval does not count as one. In the run's worktree, run intelligence workflow checks "+
+			"(with --test '<its normal test command>' where the repository declares none), then intelligence workflow land --run %s again; after a rebase, land runs them itself. "+
+			"Where this machine must not run them, run neither. Do not push before.", shortSha(c.Head), r.ID)
 	}
 	if err := e.recordLandCheck(ctx, tx, r, *a, *c, outcome, why); err != nil {
 		return "", err

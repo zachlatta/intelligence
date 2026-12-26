@@ -6059,7 +6059,14 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 - **When `land` starts the checks.** On a commit it rebased (or any that is not the approved one as it
   was) with no recorded pass, it runs them. On the approved commit with the base branch unmoved it
   never starts them: with no recorded pass it stops, says so and names `intelligence workflow checks`.
-  It decides nothing then: no push, no repeated review, no `land_checks` row.
+  It decides nothing then: no push, no repeated review, no `land_checks` row. So on a machine that must
+  not run the suite, run neither `checks` nor `land`: a base branch that moved makes `land` start it.
+- **A check's time limit includes its wait for a test slot.** The limit is its `timeout` in
+  `gates.yaml` (45 minutes for this repository's `make test`), or 45 minutes for a `make test` that
+  `AGENTS.md` asks for and for `--test`. It starts with the command (`runCheck` in
+  `internal/runner/gates.go`), and `make test` waits for the host's full-suite lock inside that
+  command (Test capacity). A check that runs out of time in the line has failed: `checks` records no
+  pass, and `land` sends the run back to its sign-off. `make test-line` shows the line first.
 - **A pass made elsewhere does not count.** The record is one checkout's: another machine, or another
   worktree on the same one, has its own. A worker whose machine may run the suite runs `checks` there
   and lands. Where the suite must not run, it does not run it and does not push, and tells the run's
