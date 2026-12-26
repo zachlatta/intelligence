@@ -61,7 +61,7 @@ func proposeRun(t *testing.T, h http.Handler, key, wfID, summary string, depends
 func TestWorkflowGraphViews(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.HostAlerts = &noticeRecorder{} })
+	h := newServer(t, d, d.Owner, "v", patientReads(t, d), func(c *Config) { c.HostAlerts = &noticeRecorder{} })
 	_ = sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
 
