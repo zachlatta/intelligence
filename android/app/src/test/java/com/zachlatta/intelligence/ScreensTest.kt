@@ -3,16 +3,22 @@ package com.zachlatta.intelligence
 import android.Manifest
 import android.app.Application
 import android.app.Dialog
+import android.content.Context
+import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.format.DateFormat
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.appcompat.app.AppCompatActivity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -25,6 +31,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowToast
+import java.time.Duration
+import java.time.Instant
+import java.util.Date
 
 /**
  * The app's own screens, laid out on a small phone at normal and at 200% text: what can be tapped is at
@@ -60,29 +69,141 @@ class ScreensTest {
             val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
             checked("settings", settings.findViewById(android.R.id.content))
 
-            val main = mainWithBar()
-            checked("bar", main.findViewById(R.id.main_root))
-            main.findViewById<View>(R.id.quiet_text).performClick()
+            val main = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+            checked("main", main.findViewById(R.id.main_web_host))
+            if (!BuildConfig.BOTS_ONLY) continue
+            settings.findViewById<View>(R.id.quiet_text).performClick()
             checked("choices", shownDialog())
             choice(shownDialog(), 0).performClick()
             idle()
-            checked("bar while quiet", main.findViewById(R.id.main_root))
+            checked("settings while quiet", settings.findViewById(android.R.id.content))
             urgentNotice(1)
-            main.findViewById<View>(R.id.quiet_end).performClick()
+            settings.findViewById<View>(R.id.quiet_end).performClick()
             idle()
             checked("ended", shownDialog())
             ShadowDialog.reset()
         }
     }
 
-    private fun mainWithBar(): AppCompatActivity {
+    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    @Test
+    fun mainHasNoQuietControl() {
         val main = Robolectric.buildActivity(MainActivity::class.java).setup().get()
-        if (!BuildConfig.BOTS_ONLY) QuietForBar(main).onResume() // only the Bots app shows it by itself
-        idle()
-        return main
+        assertNull(main.findViewById<View>(R.id.quiet_text))
+        assertNull(main.findViewById<View>(R.id.quiet_end))
     }
 
-    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+    @Test
+    fun webViewFillsTheSafeAreaAcrossKeyboardAndRotationChanges() {
+        val main = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val root = main.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+        val web = main.findViewById<WebView>(R.id.main_webview)
+        // Robolectric has no browser engine to measure a WebView. Lay out a normal view
+        // in its exact slot, with the WebView's own margins and size from the XML.
+        val host = web.parent as ViewGroup
+        val page = View(main)
+        val index = host.indexOfChild(web)
+        host.removeView(web)
+        host.addView(page, index, web.layoutParams)
+        fun check(width: Int, height: Int, bars: Insets, cutout: Insets, keyboard: Int, expected: Rect) {
+            val insets = WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.systemBars(), bars)
+                .setInsets(WindowInsets.Type.displayCutout(), cutout)
+                .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, keyboard))
+                .build()
+            assertTrue(root.dispatchApplyWindowInsets(insets).isConsumed)
+            fun exact(px: Int) = View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY)
+            root.measure(exact(width), exact(height))
+            root.layout(0, 0, width, height)
+            val bounds = Rect(0, 0, page.width, page.height)
+            root.offsetDescendantRectToMyCoords(page, bounds)
+            assertEquals(expected, bounds)
+        }
+        val portrait = Insets.of(0, 48, 0, 32)
+        val notch = Insets.of(0, 72, 0, 0)
+        check(720, 1280, portrait, Insets.NONE, 0, Rect(0, 48, 720, 1248))
+        check(720, 1280, portrait, notch, 500, Rect(0, 72, 720, 780))
+        check(720, 1280, portrait, notch, 0, Rect(0, 72, 720, 1248))
+        check(1280, 720, Insets.of(0, 36, 48, 0), Insets.of(72, 0, 0, 0), 300, Rect(72, 36, 1232, 420))
+        check(1280, 720, Insets.of(48, 36, 0, 0), Insets.of(0, 0, 72, 0), 0, Rect(48, 36, 1208, 720))
+        check(720, 1280, portrait, Insets.NONE, 0, Rect(0, 48, 720, 1248))
+    }
+
+    @Test
+    fun onlyBotsSettingsOffersQuietTimeJustBelowQuietHours() {
+        val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
+        val text = settings.findViewById<TextView>(R.id.quiet_text)
+        val end = settings.findViewById<View>(R.id.quiet_end)
+        if (!BuildConfig.BOTS_ONLY) {
+            assertNull(text)
+            assertNull(end)
+            return
+        }
+        assertTrue("Quiet for is visible in Bots Settings", text?.isShown == true)
+        val times = settings.findViewById<View>(R.id.input_quiet_end).parent as View
+        val form = times.parent as ViewGroup
+        assertEquals(form.getChildAt(form.indexOfChild(times) + 1), text.parent)
+        val coordinator = AlertRuntime.coordinator(app)
+        for ((index, hours) in listOf(1, 2, 4).withIndex()) {
+            assertEquals(settings.getString(R.string.quiet_for), text.text.toString())
+            assertEquals(View.GONE, end.visibility)
+            text.performClick()
+            val button = choice(shownDialog(), index)
+            assertTrue(button.text.startsWith("$hours hour"))
+            val before = System.currentTimeMillis()
+            button.performClick()
+            val until = requireNotNull(coordinator.quietUntil())
+            val start = until.minus(Duration.ofHours(hours.toLong())).toEpochMilli()
+            assertTrue(start in before..System.currentTimeMillis())
+            val clock = DateFormat.getTimeFormat(settings).format(Date.from(until))
+            assertEquals(settings.getString(R.string.quiet_for_on, clock), text.text.toString())
+            assertTrue(end.isShown)
+            end.performClick()
+            assertNull(coordinator.quietUntil())
+            assertEquals(View.GONE, end.visibility)
+        }
+    }
+
+    @Test
+    fun versionEightQuietTimeExpiresWhileSettingsIsOpenOrPaused() {
+        // Seed the exact file, key and three numbers written by version 8 before the update.
+        val prefs = app.getSharedPreferences("intelligence_alerts_store", Context.MODE_PRIVATE)
+        val deadline = System.currentTimeMillis() + 60_000
+        val uptime = SystemClock.elapsedRealtime() + 60_000
+        val boot = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, 0)
+        prefs.edit().putString("quiet_for_v1", "$deadline $uptime $boot").apply()
+        val coordinator = AlertRuntime.coordinator(app)
+        urgentNotice(1)
+        coordinator.onBootOrAppUpdate()
+        assertEquals(Instant.ofEpochMilli(deadline), coordinator.quietUntil())
+        val notice = ConversationNotifier.notificationIdFor("bot-example-1", AlertLevel.URGENT)
+        assertNull(AlarmRinger.soundingSince(notice))
+        val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup()
+        val end = settings.get().findViewById<View>(R.id.quiet_end)
+        if (BuildConfig.BOTS_ONLY) assertTrue(end?.isShown == true)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(61))
+        assertNull(coordinator.quietUntil())
+        // Deliver the scheduled wake as Android would. Only Robolectric's phone rings.
+        coordinator.onMorningAlarmFired()
+        try {
+            assertTrue(AlarmRinger.soundingSince(notice) != null)
+        } finally {
+            AlarmRinger.stop(notice)
+        }
+        if (BuildConfig.BOTS_ONLY) {
+            assertEquals(View.GONE, end.visibility)
+            coordinator.startQuietFor(1)
+            settings.pause().resume()
+            assertTrue(end.isShown)
+            settings.pause()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(61))
+            assertEquals("no UI refresh while paused", View.VISIBLE, end.visibility)
+            settings.resume()
+            assertEquals(View.GONE, end.visibility)
+        }
+        settings.pause().stop().destroy()
+    }
 
     private fun shownDialog(): View {
         idle()
@@ -91,7 +212,7 @@ class ScreensTest {
         return dialog.window!!.decorView
     }
 
-    private fun choice(dialog: View, index: Int): View =
+    private fun choice(dialog: View, index: Int): TextView =
         views(dialog).filterIsInstance<TextView>().filter { it.isClickable && it.text.contains("until") }[index]
 
     private fun urgentNotice(id: Long) = AlertRuntime.coordinator(app).onNotificationEvent(
@@ -179,7 +300,13 @@ class ScreensTest {
             ShadowToast.reset()
             AlertRuntime.coordinator(app).startQuietFor(2)
             for (id in 1L..came) urgentNotice(came * 10 + id)
-            mainWithBar().findViewById<View>(R.id.quiet_end).performClick()
+            val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
+            val end = settings.findViewById<View>(R.id.quiet_end)
+            if (!BuildConfig.BOTS_ONLY) {
+                assertNull(end)
+                return
+            }
+            end.performClick()
             idle()
             if (came == 0) {
                 assertEquals(words, ShadowToast.getTextOfLatestToast())
@@ -199,7 +326,13 @@ class ScreensTest {
         AlertRuntime.coordinator(app).startQuietFor(1)
         urgentNotice(1)
         val at = "%d:00 %s".format(((hour + 2) % 24).let { if (it % 12 == 0) 12 else it % 12 }, if ((hour + 2) % 24 < 12) "AM" else "PM")
-        mainWithBar().findViewById<View>(R.id.quiet_end).performClick()
+        val settings = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
+        val end = settings.findViewById<View>(R.id.quiet_end)
+        if (!BuildConfig.BOTS_ONLY) {
+            assertNull(end)
+            return
+        }
+        end.performClick()
         idle()
         assertEquals(
             "Quiet time ended, but it is night: 1 unread urgent notice sounds at $at.",

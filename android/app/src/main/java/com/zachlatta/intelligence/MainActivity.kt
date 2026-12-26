@@ -20,7 +20,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var configurator: WebViewConfigurator
     private val opening = ChatOpening(SystemClock::uptimeMillis)
-    private var quietForBar: QuietForBar? = null
 
     private var loadedServerUrl: String = ""
     private var currentConversationId: String? = null
@@ -53,7 +52,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         SystemInsets.edgeToEdge(this)
         setContentView(R.layout.activity_main)
-        SystemInsets.apply(findViewById(R.id.main_root))
+        SystemInsets.apply(findViewById(R.id.main_web_host))
 
         prefs = AppPrefs(this)
         if (savedInstanceState == null) {
@@ -73,7 +72,6 @@ class MainActivity : AppCompatActivity() {
         }
         // A window that Android builds anew has the intent it once started with: a notice tapped long ago.
         if (savedInstanceState == null) handleOpenedNotification(intent)
-        if (BuildConfig.BOTS_ONLY) quietForBar = QuietForBar(this)
 
         // Allow optional server_url intent extra ONLY during first-time setup (when blank)
         // so third-party intents cannot hijack an already-configured server URL.
@@ -156,7 +154,6 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         isWindowResumed = true
         opening.resumed()
-        quietForBar?.onResume()
         publishMainVisibility()
         val server = prefs.serverUrl
         if (server.isBlank()) {
@@ -176,7 +173,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        quietForBar?.onPause()
         isWindowResumed = false
         opening.paused()
         ActiveConversationTracker.clearVisible(ACTIVITY_KEY)

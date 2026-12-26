@@ -22,6 +22,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var suppressCheck: CheckBox
     private lateinit var quietStartInput: EditText
     private lateinit var quietEndInput: EditText
+    private var quietForRow: QuietForRow? = null
     private lateinit var statusText: TextView
     private lateinit var bubbleSettingsLine: TextView
     private lateinit var feedbackText: TextView
@@ -43,6 +44,8 @@ class SettingsActivity : AppCompatActivity() {
         suppressCheck.isChecked = prefs.suppressPhoneWebPush
         quietStartInput.setText(QuietWindow.formatHHMM(prefs.quietStartMinutes))
         quietEndInput.setText(QuietWindow.formatHHMM(prefs.quietEndMinutes))
+
+        if (BuildConfig.BOTS_ONLY) quietForRow = QuietForRow(this)
 
         bubbleSettingsLine.setOnClickListener {
             try {
@@ -103,7 +106,13 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        quietForRow?.onResume()
         refreshBubbleSettingsLine()
+    }
+
+    override fun onPause() {
+        quietForRow?.onPause()
+        super.onPause()
     }
 
     private fun refreshBubbleSettingsLine() {

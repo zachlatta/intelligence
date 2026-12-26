@@ -1,0 +1,8 @@
+{
+  "id": "android-quiet-settings",
+  "released": "2026-12-27",
+  "title": "Quiet for… moved to Bots Settings on Android",
+  "summary": "In Bots 1.8, your chats have more room because the quiet time bar is gone. Long-press the Bots icon and open Settings. Below quiet hours, tap Quiet for… to choose 1, 2 or 4 hours. Return there to see when quiet time ends or tap End now.",
+  "media": "android-quiet-settings.png",
+  "mediaAlt": "Bots Settings on Android shows Quiet for… directly below the quiet hours and above Save & Open."
+}

@@ -401,7 +401,7 @@ The hierarchy is hosts > workspaces > agents:
   push with (`VAPID_PUBLIC_KEY`, below).
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
-  Kotlin Android app in `android/` (v8 / 1.7), which shows bot notices as Android conversation
+  Kotlin Android app in `android/` (v9 / 1.8), which shows bot notices as Android conversation
   bubbles (one per bot, with the bot's name and character hydrated from `bots` as optional
   `avatarShape` and `avatarColor` JSON fields, always filled in, that older clients ignore: those draw
   `botEmoji` on `avatarTone`) and standard Android
@@ -7979,7 +7979,7 @@ turn settling asks for the next as soon as it is due:
   bot's `notify_policy` and `quiet_hours`. `urgent` skips the bot's quiet hours; on Android (v4 /
   1.3+) it sounds like an alarm (alarm audio stream, 25 s) by day and arrives silently during the
   phone's local quiet hours (default 11 PM–8 AM, configurable in app Settings), sounding once at
-  8 AM if still unread. **Quiet for…** at the top of the Bots app (v6 / 1.5) does the same for 1, 2 or
+  8 AM if still unread. **Quiet for…** in Bots Settings (v9 / 1.8) does the same for 1, 2 or
   4 hours, for ordinary notices too, while emergencies still ring (`android/README.md`). Do Not
   Disturb still silences both levels when it blocks alarms.
   `emergency` (`--urgency emergency`) is one level above urgent and sounds

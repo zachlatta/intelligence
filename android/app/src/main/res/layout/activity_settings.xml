@@ -98,6 +98,12 @@
                 android:singleLine="true" />
         </LinearLayout>
 
+        <ViewStub
+            android:id="@+id/quiet_for_stub"
+            android:layout="@layout/quiet_for_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
         <Button
             android:id="@+id/btn_save_open"
             android:layout_width="match_parent"

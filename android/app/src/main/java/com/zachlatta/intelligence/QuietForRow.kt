@@ -6,13 +6,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.text.format.DateFormat
 import android.view.View
+import android.view.ViewStub
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.time.Duration
 import java.time.Instant
@@ -20,13 +20,13 @@ import java.time.ZoneId
 import java.util.Date
 
 /**
- * The bar above the Bots page: "Quiet for…" opens the choice of 1, 2 or 4 hours; while quiet time
+ * In Bots Settings, "Quiet for…" opens the choice of 1, 2 or 4 hours; while quiet time
  * runs it shows until when, with one tap to end it. What quiet means is [AlertCoordinator]'s.
  */
-class QuietForBar(private val activity: AppCompatActivity) {
-    private val bar: View = activity.findViewById(R.id.quiet_bar)
-    private val text: TextView = activity.findViewById(R.id.quiet_text)
-    private val end: Button = activity.findViewById(R.id.quiet_end)
+class QuietForRow(private val activity: SettingsActivity) {
+    private val row = activity.findViewById<ViewStub>(R.id.quiet_for_stub).inflate()
+    private val text: TextView = row.findViewById(R.id.quiet_text)
+    private val end: Button = row.findViewById(R.id.quiet_end)
     private val coordinator = AlertRuntime.coordinator(activity)
     private val refresh = Runnable { show() }
 
@@ -35,7 +35,6 @@ class QuietForBar(private val activity: AppCompatActivity) {
     }
 
     init {
-        bar.visibility = View.VISIBLE
         text.setOnClickListener { choose() }
         end.setOnClickListener { endNow() }
     }
@@ -48,17 +47,17 @@ class QuietForBar(private val activity: AppCompatActivity) {
 
     fun onPause() {
         activity.unregisterReceiver(clockChanges)
-        bar.removeCallbacks(refresh)
+        row.removeCallbacks(refresh)
     }
 
     private fun show() {
-        bar.removeCallbacks(refresh)
+        row.removeCallbacks(refresh)
         val until = coordinator.quietUntil()
         end.visibility = if (until == null) View.GONE else View.VISIBLE
         text.text = if (until == null) {
             activity.getString(R.string.quiet_for)
         } else {
-            bar.postDelayed(refresh, Duration.between(Instant.now(), until).toMillis().coerceAtLeast(0) + 200)
+            row.postDelayed(refresh, Duration.between(Instant.now(), until).toMillis().coerceAtLeast(0) + 200)
             activity.getString(R.string.quiet_for_on, clock(until))
         }
     }

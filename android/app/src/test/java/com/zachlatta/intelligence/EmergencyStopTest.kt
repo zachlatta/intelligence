@@ -742,22 +742,23 @@ class EmergencyStopTest {
     }
 
     @Test
-    fun theQuietForBarIsNotTheChat() {
+    fun aTouchOutsideTheWebViewIsNotTheChat() {
         val main = mainOn("/bots/beta")
-        if (!BuildConfig.BOTS_ONLY) QuietForBar(main.get()).onResume()
+        // A native control over the page still must not count as a touch in it.
+        val control = View(main.get()).apply { isClickable = true }
+        main.get().addContentView(control, android.view.ViewGroup.LayoutParams(120, 120))
         passes(100)
-        val bar = main.get().findViewById<View>(R.id.quiet_text)
         emergencyFrom(alpha)
-        val onBar = main.get().touch(bar)
+        val tap = main.get().touch(control)
         passes(300)
-        main.get().pageTells("/bots/beta", "/bots/alpha", onBar)
+        main.get().pageTells("/bots/beta", "/bots/alpha", tap)
         main.get().pageGoesTo("/bots/alpha")
-        assertSoundsOn("the bar, then a redirect")
+        assertSoundsOn("a native control, then a redirect")
 
         main.toBack()
         main.toFront()
-        main.get().touch(bar)
-        assertSoundsOn("the bar after an unclear return")
+        main.get().touch(control)
+        assertSoundsOn("a native control after an unclear return")
         main.get().touch()
         assertStopped("the chat")
     }
