@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1142,6 +1143,20 @@ func TestAntigravityIdleAcrossRotationAnswersNextMessageAndErroredRecovers(t *te
 	c, dir, rotate := leasedAntigravityClient(t, d, "tok-1")
 	eventually(t, c.Watcher, "2 agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
 
+	// finishTurn ends agy-idle's turn once the watcher has seen it running. Its update comes after the
+	// message's answer, so until then the watcher still has the idle from before the turn.
+	finishTurn := func() {
+		t.Helper()
+		for _, status := range []string{"running", "idle"} {
+			if status == "idle" {
+				d.MoveAgent("agy-idle", "idle")
+			}
+			eventually(t, c.Watcher, "agy-idle "+status, func(s PaseoStatus) bool {
+				return slices.ContainsFunc(s.Agents, func(a Agent) bool { return a.ID == "agy-idle" && a.Status == status })
+			})
+		}
+	}
+
 	// Rotate to tok-2 while agy-idle is idle.
 	rotate("tok-2")
 	if got := d.Requests("refresh_agent_request"); len(got) != 0 {
@@ -1163,15 +1178,7 @@ func TestAntigravityIdleAcrossRotationAnswersNextMessageAndErroredRecovers(t *te
 	}
 
 	// Turn finishes; a second message with no new rotation must NOT reload again.
-	d.MoveAgent("agy-idle", "idle")
-	eventually(t, c.Watcher, "agy-idle idle", func(s PaseoStatus) bool {
-		for _, a := range s.Agents {
-			if a.ID == "agy-idle" {
-				return a.Status == "idle"
-			}
-		}
-		return false
-	})
+	finishTurn()
 	if _, err := execute(t, c.Watcher, SendMessageKind, `{"agentId":"agy-idle","text":"turn 2"}`); err != nil {
 		t.Fatalf("turn 2 failed: %v", err)
 	}
@@ -1180,15 +1187,7 @@ func TestAntigravityIdleAcrossRotationAnswersNextMessageAndErroredRecovers(t *te
 	}
 
 	// Another rotation while idle triggers 1 more lazy reload on the next message.
-	d.MoveAgent("agy-idle", "idle")
-	eventually(t, c.Watcher, "agy-idle idle again", func(s PaseoStatus) bool {
-		for _, a := range s.Agents {
-			if a.ID == "agy-idle" {
-				return a.Status == "idle"
-			}
-		}
-		return false
-	})
+	finishTurn()
 	rotate("tok-3")
 	if got := d.Requests("refresh_agent_request"); len(got) != 1 {
 		t.Fatalf("immediately after second rotation: refreshes = %d, want 1", len(got))
