@@ -16,14 +16,16 @@ var (
 )
 
 // botChatOpeningReport is how long one opening of a bot's chat took. It says nothing of which chat
-// it was, or of what is in it.
+// it was, or of what is in it. ReportID is random and the same each time a report is sent, so one
+// that comes twice is stored once; an older page sends none.
 type botChatOpeningReport struct {
-	Opened  string   `json:"opened"`
-	Source  string   `json:"source"`
-	Outcome string   `json:"outcome"`
-	ShownMS *float64 `json:"shownMs,omitempty"`
-	ReadyMS *float64 `json:"readyMs,omitempty"`
-	EndedMS *float64 `json:"endedMs,omitempty"`
+	ReportID string   `json:"reportId,omitempty"`
+	Opened   string   `json:"opened"`
+	Source   string   `json:"source"`
+	Outcome  string   `json:"outcome"`
+	ShownMS  *float64 `json:"shownMs,omitempty"`
+	ReadyMS  *float64 `json:"readyMs,omitempty"`
+	EndedMS  *float64 `json:"endedMs,omitempty"`
 }
 
 // recordBotChatOpening stores how long a chat took to open (POST /api/bot-chat-openings).
@@ -35,6 +37,10 @@ func (a *app) recordBotChatOpening(v viewer) http.HandlerFunc {
 		}
 		if !chatOpened[o.Opened] || !chatSources[o.Source] || !chatOutcomes[o.Outcome] {
 			http.Error(w, "opened must be load or switch, source memory, saved or stream, and outcome ready, left, hidden or failed", http.StatusBadRequest)
+			return
+		}
+		if o.ReportID != "" && !botIDRe.MatchString(o.ReportID) {
+			http.Error(w, "reportId must be a random UUID", http.StatusBadRequest)
 			return
 		}
 		ready := o.Outcome == "ready"
@@ -52,7 +58,7 @@ func (a *app) recordBotChatOpening(v viewer) http.HandlerFunc {
 			}
 			*m = min(*m, maxPageLoadMS)
 		}
-		if err := timing.RecordChatOpening(r.Context(), a.cfg.DB, timing.ChatOpening{At: a.cfg.Now(), AccountID: v.acct.ID, Client: timingClient(r),
+		if err := timing.RecordChatOpening(r.Context(), a.cfg.DB, timing.ChatOpening{At: a.cfg.Now(), AccountID: v.acct.ID, Client: timingClient(r), ReportID: o.ReportID,
 			Opened: o.Opened, Source: o.Source, Outcome: o.Outcome, ShownMS: o.ShownMS, ReadyMS: o.ReadyMS, EndedMS: o.EndedMS}); err != nil {
 			log.Print(err)
 			http.Error(w, "could not record the opening", http.StatusInternalServerError)

@@ -313,6 +313,30 @@ describe("a chat's opening", () => {
     expect(sent).toHaveLength(4);
   });
 
+  test("a report whose answer is lost is sent again as the same one, also by the next page; each opening has its own", async () => {
+    begin("/bots/chief");
+    answer = () => { throw new TypeError("Failed to fetch"); }; // the server has it all the same
+    come("chief", [1]);
+    await painted();
+    answer = () => new Response(null, { status: 204 });
+    go("scout");
+    come("scout", [2]);
+    await painted();
+    const ids = sent.map((s) => s.body.reportId);
+    expect(words()).toEqual(["load stream ready shown ready", "load stream ready shown ready", "switch stream ready shown ready"]);
+    expect(ids[0]).toMatch(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect([ids[1] === ids[0], ids[2] === ids[0]]).toEqual([true, false]);
+    // one that the next page sends keeps its id as well
+    go("helper");
+    window.dispatchEvent(new Event("pagehide"));
+    const kept = local.read<BotChatOpeningReport[]>("cache:openings:1")?.[0]?.reportId;
+    flushSync(() => root.unmount());
+    engine.stop();
+    begin("/bots");
+    await painted();
+    expect([typeof kept, sent.at(-1)?.body.reportId]).toEqual(["string", kept]);
+  });
+
   test("a report has the fixed words and times, and nothing of the chat", async () => {
     begin("/bots/chief?message=1");
     come("chief", [1, 2]);
@@ -324,7 +348,7 @@ describe("a chat's opening", () => {
     await painted();
     expect(raw).toHaveLength(3);
     for (const body of raw) {
-      expect(body).toMatch(/^\{"opened":"(load|switch)","source":"(memory|saved|stream)","outcome":"(ready|left|hidden|failed)"(,"(shown|ready|ended)Ms":\d+(\.\d{1,2})?)+\}$/);
+      expect(body).toMatch(/^\{"reportId":"[0-9a-f-]{36}","opened":"(load|switch)","source":"(memory|saved|stream)","outcome":"(ready|left|hidden|failed)"(,"(shown|ready|ended)Ms":\d+(\.\d{1,2})?)+\}$/);
     }
   });
 });

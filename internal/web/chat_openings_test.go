@@ -54,6 +54,43 @@ func TestBotChatOpeningIsStored(t *testing.T) {
 	}
 }
 
+// A report whose answer was lost is sent again, and is still one opening. Its id is random and of its account alone; a page
+// from before reports had one sends none.
+func TestBotChatOpeningSentAgainIsStoredOnce(t *testing.T) {
+	t.Parallel()
+	h, _ := timedServer(t)
+	report := func(id string) string {
+		return `{` + id + `"opened":"switch","source":"saved","outcome":"ready","shownMs":31.5,"readyMs":420}`
+	}
+	one, two := `"reportId":"11111111-1111-4111-8111-111111111111",`, `"reportId":"22222222-2222-4222-8222-222222222222",`
+	send := func(id string, cookie ...*http.Cookie) {
+		t.Helper()
+		if res := call(t, h, http.MethodPost, openingsPath, report(id), sameOriginFetch, cookie...); res.Code != http.StatusNoContent {
+			t.Fatalf("%s: %d %s", id, res.Code, res.Body)
+		}
+	}
+	stored := func(want int, what string) {
+		t.Helper()
+		var n int
+		if err := h.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM bot_chat_openings`).Scan(&n); err != nil || n != want {
+			t.Errorf("%s: %d openings stored, want %d (%v)", what, n, want, err)
+		}
+	}
+	send(one)
+	send(one)
+	stored(1, "the same report twice")
+	send(two)
+	stored(2, "another report with the same times")
+	send("")
+	send("")
+	stored(4, "two reports of a page from before")
+	send(one, sessionFor(t, h.store, extraAccountFor(t, h, "other")))
+	stored(5, "another account's")
+	if err := db.CheckContract(t.Context(), h.d.Owner, h.d.Readonly); err != nil {
+		t.Error(err)
+	}
+}
+
 // Only the known words and times are taken: nothing else has a field, and no word can be another.
 func TestBotChatOpeningRefuses(t *testing.T) {
 	t.Parallel()
@@ -72,6 +109,7 @@ func TestBotChatOpeningRefuses(t *testing.T) {
 		{"other source", h, strings.Replace(good, `"saved"`, `"Some words of a chat"`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"other outcome", h, strings.Replace(good, `"ready"`, `"/bots/example"`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"no outcome", h, strings.Replace(good, `"outcome":"ready",`, ``, 1), sameOriginFetch, http.StatusBadRequest},
+		{"words for an id", h, strings.Replace(good, `{`, `{"reportId":"example-bot",`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"a bot", h, strings.Replace(good, `{`, `{"bot":"example",`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"negative", h, strings.Replace(good, `31.5`, `-1`, 1), sameOriginFetch, http.StatusBadRequest},
 		{"words for a time", h, strings.Replace(good, `31.5`, `"words"`, 1), sameOriginFetch, http.StatusBadRequest},
@@ -91,7 +129,8 @@ func TestBotChatOpeningRefuses(t *testing.T) {
 	}
 }
 
-// The table has no column that could hold anything of a chat: its text columns take only the fixed words.
+// The table has no column that could hold anything of a chat: its text columns take only the fixed words,
+// and its uuid is the report's own random one.
 func TestBotChatOpeningsHoldOnlyWordsAndTimes(t *testing.T) {
 	t.Parallel()
 	h, _ := timedServer(t)
@@ -100,7 +139,7 @@ func TestBotChatOpeningsHoldOnlyWordsAndTimes(t *testing.T) {
 		FROM information_schema.columns WHERE table_name = 'bot_chat_openings'`).Scan(&columns); err != nil {
 		t.Fatal(err)
 	}
-	if want := "id bigint, at timestamp with time zone, account_id bigint, opened text, source text, outcome text, shown_ms double precision, ready_ms double precision, ended_ms double precision, client text"; columns != want {
+	if want := "id bigint, at timestamp with time zone, account_id bigint, opened text, source text, outcome text, shown_ms double precision, ready_ms double precision, ended_ms double precision, client text, report_id uuid"; columns != want {
 		t.Errorf("columns are %s, want %s", columns, want)
 	}
 	for _, column := range []string{"opened", "source", "outcome"} {

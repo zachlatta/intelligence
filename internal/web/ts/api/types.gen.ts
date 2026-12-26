@@ -34,6 +34,7 @@ export interface MarkWhatsNewSeenRequest {
 }
 
 export interface BotChatOpeningReport {
+  reportId?: string;
   opened: string;
   source: string;
   outcome: string;

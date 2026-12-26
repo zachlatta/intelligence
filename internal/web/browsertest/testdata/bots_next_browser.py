@@ -3522,8 +3522,22 @@ def openings(browser):
     visit(app, ROOT)
     tap(app, "chief")
     one(app, "a switch to a saved copy", ["switch", "saved", "ready"])
+    lost = []
+
+    def lose(route):  # the server has the report, and the page never hears so
+        if not lost:
+            lost.append(route.fetch().status)
+            route.abort()
+        else:
+            route.continue_()
+    app.page.route(f"**{TIMING}", lose)
     visit(app, f"{ROOT}/chief")
-    one(app, "a page loaded at a chat with a saved copy", ["load", "saved", "ready"])
+    one(app, "a page loaded at a chat with a saved copy, whose report's answer is lost", ["load", "saved", "ready"])
+    before = len(sent)
+    back(app)
+    tap(app, "chief")
+    one(app, "the next opening, with which that report is sent again", ["switch", "memory", "ready"])
+    check(lost == [204] and len(sent) == before + 2 and sent[before - 1] in sent[before:], f"it was not sent again: {lost}, {sent[before - 1:]}")
     app.done()
 
     # the stream is slow: a chat with a copy shows at once and is live late, one without shows late
@@ -3629,7 +3643,7 @@ def openings(browser):
 
     # fixed words and times, and nothing else
     for body in sent:
-        check(re.fullmatch(r'\{"opened":"(load|switch)","source":"(memory|saved|stream)","outcome":"(ready|left|hidden|failed)"(,"(shown|ready|ended)Ms":\d+(\.\d+)?)+\}', body), f"sent {body}")
+        check(re.fullmatch(r'\{"reportId":"[0-9a-f-]{36}","opened":"(load|switch)","source":"(memory|saved|stream)","outcome":"(ready|left|hidden|failed)"(,"(shown|ready|ended)Ms":\d+(\.\d+)?)+\}', body), f"sent {body}")
     stored = json.dumps(sql("SELECT row_to_json(o)::text FROM bot_chat_openings o"))
     told = sql("SELECT b.slug, b.name, b.id::text, th.id::text FROM bots b JOIN bot_threads th ON th.bot_id = b.id")
     for secret in {w for row in told for w in row} | {"Two things", "Answer 40", "/bots", "example token"}:

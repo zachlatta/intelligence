@@ -1,7 +1,8 @@
 // How long each opening of a chat takes: from the reader's tap (or, for a page loaded at the chat,
 // from the navigation's start) until its messages are painted, and until the live chat is. Each is
 // reported once, when it ends (POST /api/bot-chat-openings): in fixed words and milliseconds, and
-// nothing of which chat it was. The report never holds up a chat: it goes out once nothing is
+// nothing of which chat it was. It has a random id, the same when it is sent again since no answer
+// came, so that the server stores it once. The report never holds up a chat: it goes out once nothing is
 // waiting to be shown, and its failing is no one's concern.
 
 import { APIError, reportBotChatOpening } from "../api/client";
@@ -99,7 +100,7 @@ export class Openings {
     this.now = null;
     const ms = (v: number): number => Math.max(0, Math.round(v * 100) / 100);
     this.unsent.push({
-      opened: o.opened, source: o.source, outcome,
+      reportId: crypto.randomUUID(), opened: o.opened, source: o.source, outcome,
       ...(o.shown !== undefined && { shownMs: ms(o.shown) }),
       ...(outcome === "ready" ? { readyMs: ms(at - o.start) } : { endedMs: ms(at - o.start) }),
     });

@@ -394,7 +394,8 @@ The hierarchy is hosts > workspaces > agents:
   count, median and p95 of both by client, how the chat was opened and what it showed first.
   Both `bot_chat_openings` and `page_loads` record `client` as `app` for the Android app and
   `browser` otherwise. Older rows have NULL. Neither table stores the user agent. Rows are read,
-  and pruned after 30 days, as page loads are. What is timed, and what is left out: Bots, How long
+  and pruned after 30 days, as page loads are. `report_id` is a random id of the browser's report: one
+  sent again, since its answer was lost, is stored once. What is timed, and what is left out: Bots, How long
   chats take to open, below.
 - `push_subscriptions`: the account's devices that turned on Web Push notifications (`/account`),
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
@@ -8597,8 +8598,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     `hidden` with what was waited until then, one that begins on a hidden page is left out, and so is
     a page loaded in a background tab (where the browser tells: Chrome does). A page left before the
     app's script ran, or that the browser brings back whole from its history, makes no row.
-    A row has those words and times, its account and when it was reported, and nothing that says which
-    chat it was. A report goes out only once no messages are waited for, never while the device is
+    A row has those words and times, its account, when it was reported and a random id of the report,
+    and nothing that says which chat it was. A report goes out only once no messages are waited for, never while the device is
     offline, and its failing changes nothing; one that could not be sent (20 at most) goes with a later
     one, or when the connection is back. What a page has to report as it closes stays on the device
     until the next Bots page (`cache:openings:`, cleared by a sign-out), as a request made then can be
@@ -10194,7 +10195,8 @@ origin (another site's request is refused with 403), and those with a body must 
   `bot_chat_openings` (204). `opened` is `load` or `switch`, `source` is `memory`, `saved` or
   `stream`, and `outcome` is `ready`, `left`, `hidden` or `failed`; one that is not `ready` has
   `endedMs` in place of `readyMs`, and `shownMs` only if it showed messages. Timings as for page
-  loads; 400 for anything else, any other word or an unknown field.
+  loads; 400 for anything else, any other word or an unknown field. `reportId`, a random UUID, is
+  optional: a report with one that the account has sent before is not stored again (204).
 - `POST /api/page-errors` with `{"message", "component", "version"}`: writes a page that failed to
   draw to the server's log as one line, `page error: …` (204). The browser cuts the message at the
   first thing it quotes, so it holds no chat text. 400 without a message or for a field over 1,000 bytes.
