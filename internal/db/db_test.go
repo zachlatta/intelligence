@@ -2,9 +2,13 @@ package db_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -608,5 +612,131 @@ func TestDevboxReadinessReposSSHAndAvailability(t *testing.T) {
 	}
 	if count != 1 || originURL != wantOrigin {
 		t.Fatalf("host_repositories: count=%d origin_url=%q, want 1 and %q", count, originURL, wantOrigin)
+	}
+}
+
+// ownPools are d's account pools outside dbtest's cache, as the server's are.
+func ownPools(t *testing.T, d dbtest.DB) (*db.AccountRoles, string) {
+	t.Helper()
+	seed, _, _ := twoAccounts(t, d)
+	role, err := seed.RoleName(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := dbtest.Reconnect(t, d)
+	roles := db.NewAccountRoles(d2.Owner, d2.Readonly)
+	t.Cleanup(roles.Close)
+	return roles, role
+}
+
+func bothPools(t *testing.T, roles *db.AccountRoles, role string) (page, sql *pgxpool.Pool) {
+	t.Helper()
+	page, err := roles.Pool(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sql, err = roles.SQLPool(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	return page, sql
+}
+
+func TestAnAccountHasAPagePoolAndASQLPool(t *testing.T) {
+	t.Parallel()
+	roles, role := ownPools(t, dbtest.New(t))
+	page, sql := bothPools(t, roles, role)
+	if page == sql {
+		t.Fatal("pages and SQL share one pool")
+	}
+	if got := page.Config().MaxConns; got != 4 {
+		t.Errorf("page pool has %d connections, want 4", got)
+	}
+	if got := sql.Config().MaxConns; got != 3 {
+		t.Errorf("SQL pool has %d connections, want 3", got)
+	}
+	for name, p := range map[string]*pgxpool.Pool{"intelligence-page": page, "intelligence-sql": sql} {
+		var user, app, readonly, timeout string
+		if err := p.QueryRow(ctx, `SELECT session_user, current_setting('application_name'),
+			current_setting('default_transaction_read_only'), current_setting('statement_timeout')`).Scan(&user, &app, &readonly, &timeout); err != nil {
+			t.Fatal(err)
+		}
+		if user != role || app != name || readonly != "on" || timeout != "10s" {
+			t.Errorf("%s: user %q, application_name %q, read-only %q, statement_timeout %q", name, user, app, readonly, timeout)
+		}
+		if got := strings1(t, p, "SELECT username FROM accounts"); len(got) != 1 || got[0] != "ann" {
+			t.Errorf("%s reads accounts %v, want its own", name, got)
+		}
+	}
+	if again, err := roles.SQLPool(ctx, role); err != nil || again != sql {
+		t.Errorf("a second SQLPool = %p, %v, want the same pool", again, err)
+	}
+}
+
+func TestClosingAccountRolesClosesBothPools(t *testing.T) {
+	t.Parallel()
+	roles, role := ownPools(t, dbtest.New(t))
+	page, sql := bothPools(t, roles, role)
+	roles.Close()
+	for name, p := range map[string]*pgxpool.Pool{"page": page, "SQL": sql} {
+		if err := p.Ping(ctx); err == nil {
+			t.Errorf("the %s pool still answers after Close", name)
+		}
+	}
+}
+
+func TestALongWaitForAConnectionIsLoggedWithItsPool(t *testing.T) {
+	t.Parallel()
+	roles, role := ownPools(t, dbtest.New(t))
+	var mu sync.Mutex
+	var lines []string
+	roles.Logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	logged := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(lines, "\n")
+	}
+	page, sql := bothPools(t, roles, role)
+	for name, p := range map[string]*pgxpool.Pool{"page": page, "sql": sql} {
+		mu.Lock()
+		lines = nil
+		mu.Unlock()
+		var held []*pgxpool.Conn
+		for range p.Config().MaxConns {
+			c, err := p.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, c)
+		}
+		// a request that gives up waiting is logged as much as one that is served late
+		waiting, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		_, err := p.Acquire(waiting)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("acquire from a full %s pool: %v", name, err)
+		}
+		if got := logged(); !strings.Contains(got, name+" pool") || !strings.Contains(got, "waited") || !strings.Contains(got, "gave up") {
+			t.Errorf("a request that gave up on the %s pool logged %q", name, got)
+		}
+		mu.Lock()
+		lines = nil
+		mu.Unlock()
+		release := time.AfterFunc(time.Second, held[0].Release)
+		c, err := p.Acquire(ctx)
+		release.Stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := logged(); strings.Count(got, name+" pool") != 1 || strings.Contains(got, "gave up") {
+			t.Errorf("a request served late by the %s pool logged %q", name, got)
+		}
+		c.Release()
+		for _, c := range held[1:] {
+			c.Release()
+		}
 	}
 }

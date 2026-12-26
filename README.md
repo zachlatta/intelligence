@@ -156,6 +156,13 @@ the hosts it holds keys for (`host_keys`), and with them their workspaces, agent
 transcripts, commands, resources, and the plan logins its hosts read. The page routes read through
 the same role, so a page shows an account only what its SQL would.
 
+Each account reads through two connection pools, both as its one role, so slow SQL never keeps a page
+waiting for a connection. The page pool (4 connections, `application_name` `intelligence-page`) serves
+pages, the API routes and what a page itself asks `/api/sql` from a signed-in browser. The SQL pool
+(3 connections, `intelligence-sql`) serves the queries callers write: `/api/sql` with a host key or a
+read-only SQL token, the MCP read tools and a bot card's `query`. Heavy queries there still wait for
+each other. A request that waits over 250 ms for a connection is logged with the pool's name.
+
 Before each deploy the contract is checked (`db.CheckContract`): every relation is in `public` and
 readable by the read-only role, which cannot write or bypass row-level security; every table but
 `schema_migrations` has a row-level security policy; every view is `security_invoker`; and every

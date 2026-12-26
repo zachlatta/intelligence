@@ -75,9 +75,15 @@ func New(owner *pgxpool.Pool, roles *db.AccountRoles) *Store {
 	return &Store{p: owner, roles: roles, Now: time.Now}
 }
 
-// Reader is the pool a reads through: it sees only a's own rows.
+// Reader is the pool a's pages read through: it sees only a's own rows.
 func (s *Store) Reader(ctx context.Context, a Account) (*pgxpool.Pool, error) {
 	return s.roles.Pool(ctx, a.Role)
+}
+
+// SQLReader is the pool for queries a's callers write themselves. It sees what Reader does, but
+// has its own connections, so slow queries never keep a page waiting.
+func (s *Store) SQLReader(ctx context.Context, a Account) (*pgxpool.Pool, error) {
+	return s.roles.SQLPool(ctx, a.Role)
 }
 
 func normalize(username string) string { return strings.ToLower(strings.TrimSpace(username)) }

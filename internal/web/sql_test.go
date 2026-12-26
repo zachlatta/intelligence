@@ -2,11 +2,13 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,6 +218,82 @@ func TestSQLSessionReadsAreThisSitesOwnFetches(t *testing.T) {
 			if got := ran - before; got != map[bool]int{true: 1}[c.session == http.StatusOK] {
 				t.Errorf("%s, %s: a session's request ran %d queries", name, method, got)
 			}
+		}
+	}
+}
+
+const whichPool = "SELECT current_setting('application_name')"
+
+// Heavy SQL queues on a pool of its own: with every connection of it busy and more waiting, a page
+// still answers.
+func TestPagesAnswerWhileTheSQLPoolIsFull(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SQLTimeout = 2 * time.Minute })
+	key := keyOf(t, h, "host-1")
+
+	// The scans run for as long as the test holds this lock, so nothing here depends on speed.
+	lock, err := d.Owner.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if _, err := lock.Exec(t.Context(), "SELECT pg_advisory_lock(42)"); err != nil {
+		t.Fatal(err)
+	}
+	scans, stop := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer stop()
+	defer lock.Exec(context.Background(), "SELECT pg_advisory_unlock(42)") //nolint:errcheck
+	for range 8 {
+		wg.Go(func() {
+			req := httptest.NewRequestWithContext(scans, http.MethodPost, "/api/sql", strings.NewReader(q("SELECT pg_advisory_xact_lock_shared(42)")))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+key)
+			h.Handler.ServeHTTP(httptest.NewRecorder(), req)
+		})
+	}
+	eventually(t, "the scans to fill their pool", func() bool {
+		var busy int
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%advisory_xact_lock_shared%'`).Scan(&busy); err != nil {
+			t.Fatal(err)
+		}
+		return busy >= 3
+	})
+
+	page, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(page, http.MethodGet, "/workflows", nil)
+	signedIn(h, req)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || page.Err() != nil {
+		t.Fatalf("GET /workflows with the SQL pool full = %d (%v)", rec.Code, page.Err())
+	}
+}
+
+func TestSQLCallersUseTheSQLPoolAndPagesTheirOwn(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	_, mcp := mintMCP(t, h)
+	var token struct{ Token string }
+	if rec := call(t, h, http.MethodPost, "/api/sql-tokens", `{"name":"Example","ttl_days":1}`, sameOriginFetch); json.Unmarshal(rec.Body.Bytes(), &token) != nil || token.Token == "" {
+		t.Fatalf("make a SQL token: %d %s", rec.Code, rec.Body)
+	}
+	bearer := func(tok string) map[string]string { return map[string]string{"Authorization": "Bearer " + tok} }
+	for name, c := range map[string]struct{ got, want string }{
+		"a page's own query": {call(t, h, http.MethodPost, "/api/sql", q(whichPool), sameOriginFetch).Body.String(), "intelligence-page"},
+		"a host key":         {call(t, anon(h), http.MethodPost, "/api/sql", q(whichPool), bearer(keyOf(t, h, "host-1"))).Body.String(), "intelligence-sql"},
+		"a SQL token":        {call(t, anon(h), http.MethodPost, "/api/sql", q(whichPool), bearer(token.Token)).Body.String(), "intelligence-sql"},
+		"an MCP query": {rpc(t, h, mcp, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":`+q(whichPool)+`}}`),
+			"intelligence-sql"},
+		"a bot card's query": {call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"query","arguments":`+q(whichPool)+`}`, sameOriginFetch).Body.String(),
+			"intelligence-sql"},
+	} {
+		if !strings.Contains(c.got, c.want) {
+			t.Errorf("%s ran on another pool than %s: %s", name, c.want, c.got)
 		}
 	}
 }

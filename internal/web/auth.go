@@ -30,7 +30,7 @@ type viewer struct {
 	sessionID    string
 	device       string
 	clientAddr   string
-	pool         *pgxpool.Pool   // the account's read-only pool
+	pool         *pgxpool.Pool   // the account's read-only pool: its pages' or, for a key's or token's SQL, its SQL pool
 	reg          *fleet.Registry // reads through pool
 	legacyCookie *http.Cookie    // same token and expiry with the current cookie attributes
 }
@@ -167,6 +167,8 @@ func (a *app) read(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 // The token runs queries through the account's own read-only Postgres role (RLS enforced, writes
 // refused) and is never accepted by any other route. A session reads only for this site's own pages
 // (sameOrigin), and never as a navigation: an answer is data for a script, not a page to open.
+// A session's queries are a page's own, so they keep to the pages' pool; a key's or token's use the
+// SQL pool, where a heavy one keeps no page waiting.
 func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	session := a.read(h)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -200,7 +202,7 @@ func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		p, err := a.store.Reader(r.Context(), acct)
+		p, err := a.store.SQLReader(r.Context(), acct)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

@@ -9,12 +9,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/multitracer"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -23,8 +26,8 @@ import (
 // tests on the same database slot. In production this is unset and every AccountRoles owns
 // and closes its own pools.
 type AccountPoolCache interface {
-	Get(readonly *pgxpool.Pool, role string) (*pgxpool.Pool, bool)
-	Put(readonly *pgxpool.Pool, role string, pool *pgxpool.Pool) bool
+	Get(readonly *pgxpool.Pool, role string, kind PoolKind) (*pgxpool.Pool, bool)
+	Put(readonly *pgxpool.Pool, role string, kind PoolKind, pool *pgxpool.Pool) bool
 }
 
 var accountPoolCache atomic.Pointer[AccountPoolCache]
@@ -44,21 +47,46 @@ func SetAccountPoolCache(c AccountPoolCache) {
 // what that role can), and is read-only by default. Its password is derived from the read-only
 // role's, which only the server knows, so every server instance derives the same one, and Ensure
 // sets it again after the read-only password changes.
+//
+// An account reads through two pools as that one role, so that heavy SQL never holds the
+// connections a page waits for: one for pages, one for queries callers write themselves.
 type AccountRoles struct {
 	owner, readonly *pgxpool.Pool
 
+	// Logf gets a line for each request that waited long for a connection; default log.Printf.
+	// Set it before the first pool is made.
+	Logf func(format string, args ...any)
+
 	mu     sync.Mutex
-	pools  map[string]*pgxpool.Pool
-	cached map[string]bool
+	pools  map[poolKey]*pgxpool.Pool
+	cached map[poolKey]bool
 }
 
-// accountPoolConns bounds each account's read pool.
-const accountPoolConns = 4
+// PoolKind says what an account's read pool is for.
+type PoolKind string
+
+const (
+	PagePool PoolKind = "page" // what the app itself reads: pages and API routes
+	SQLPool  PoolKind = "sql"  // queries a caller writes: /api/sql, MCP and bot cards
+)
+
+// conns bounds the pool, per account.
+func (k PoolKind) conns() int32 {
+	if k == SQLPool {
+		return 3
+	}
+	return 4
+}
+
+type poolKey struct {
+	role string
+	kind PoolKind
+}
 
 // NewAccountRoles makes account roles with owner (a role that can create roles) and connects them
 // as readonly does, to the same database.
 func NewAccountRoles(owner, readonly *pgxpool.Pool) *AccountRoles {
-	return &AccountRoles{owner: owner, readonly: readonly, pools: map[string]*pgxpool.Pool{}}
+	return &AccountRoles{owner: owner, readonly: readonly, pools: map[poolKey]*pgxpool.Pool{}}
 }
 
 func (a *AccountRoles) RoleName(id int64) (string, error) {
@@ -188,52 +216,113 @@ func scramSecretMatches(secret, password string) bool {
 	return hmac.Equal(clientKey[:], stored) && hmac.Equal(mac(salted, "Server Key"), server)
 }
 
-// Pool is role's read pool, made (and the role brought up to date) the first time it is asked for.
+// Pool is role's read pool for pages, made (and the role brought up to date) the first time it is
+// asked for.
 func (a *AccountRoles) Pool(ctx context.Context, role string) (*pgxpool.Pool, error) {
+	return a.pool(ctx, poolKey{role, PagePool})
+}
+
+// SQLPool is role's read pool for queries callers write themselves, made as Pool is.
+func (a *AccountRoles) SQLPool(ctx context.Context, role string) (*pgxpool.Pool, error) {
+	return a.pool(ctx, poolKey{role, SQLPool})
+}
+
+func (a *AccountRoles) pool(ctx context.Context, key poolKey) (*pgxpool.Pool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if p := a.pools[role]; p != nil {
+	if p := a.pools[key]; p != nil {
 		return p, nil
 	}
 	if cp := accountPoolCache.Load(); cp != nil {
-		if p, ok := (*cp).Get(a.readonly, role); ok {
-			a.pools[role] = p
-			if a.cached == nil {
-				a.cached = map[string]bool{}
-			}
-			a.cached[role] = true
+		if p, ok := (*cp).Get(a.readonly, key.role, key.kind); ok {
+			a.pools[key] = p
+			a.markCached(key)
 			return p, nil
 		}
 	}
-	if err := a.Ensure(ctx, a.owner, role); err != nil {
+	if err := a.Ensure(ctx, a.owner, key.role); err != nil {
 		return nil, err
 	}
 	cfg := a.readonly.Config().Copy()
-	cfg.ConnConfig.User, cfg.ConnConfig.Password = role, a.password(role)
-	cfg.MaxConns = accountPoolConns
+	cfg.ConnConfig.User, cfg.ConnConfig.Password = key.role, a.password(key.role)
+	cfg.ConnConfig.RuntimeParams["application_name"] = "intelligence-" + string(key.kind)
+	cfg.MaxConns = key.kind.conns()
 	cfg.MinConns = 0
+	waits := &waitTracer{kind: key.kind, logf: a.Logf}
+	if t := cfg.ConnConfig.Tracer; t != nil {
+		cfg.ConnConfig.Tracer = multitracer.New(t, waits)
+	} else {
+		cfg.ConnConfig.Tracer = waits
+	}
 	p, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	a.pools[role] = p
-	if cp := accountPoolCache.Load(); cp != nil && (*cp).Put(a.readonly, role, p) {
-		if a.cached == nil {
-			a.cached = map[string]bool{}
-		}
-		a.cached[role] = true
+	a.pools[key] = p
+	if cp := accountPoolCache.Load(); cp != nil && (*cp).Put(a.readonly, key.role, key.kind, p) {
+		a.markCached(key)
 	}
 	return p, nil
 }
 
+func (a *AccountRoles) markCached(key poolKey) {
+	if a.cached == nil {
+		a.cached = map[poolKey]bool{}
+	}
+	a.cached[key] = true
+}
+
+// Close closes every account's pools, of both kinds.
 func (a *AccountRoles) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for role, p := range a.pools {
-		if !a.cached[role] {
+	for key, p := range a.pools {
+		if !a.cached[key] {
 			p.Close()
 		}
-		delete(a.pools, role)
-		delete(a.cached, role)
+		delete(a.pools, key)
+		delete(a.cached, key)
 	}
 }
+
+// longPoolWait is how long a request may wait for a connection before it is logged.
+const longPoolWait = 250 * time.Millisecond
+
+// waitTracer logs each request that waited longer than longPoolWait for one of a pool's connections.
+type waitTracer struct {
+	kind PoolKind
+	logf func(format string, args ...any)
+}
+
+type waitStartKey struct{}
+
+func (w *waitTracer) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	return context.WithValue(ctx, waitStartKey{}, time.Now())
+}
+
+func (w *waitTracer) TraceAcquireEnd(ctx context.Context, p *pgxpool.Pool, d pgxpool.TraceAcquireEndData) {
+	start, ok := ctx.Value(waitStartKey{}).(time.Time)
+	if !ok {
+		return
+	}
+	waited := time.Since(start)
+	if waited <= longPoolWait {
+		return
+	}
+	outcome := ""
+	if d.Err != nil {
+		outcome = " and gave up"
+	}
+	logf := w.logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("database: a request waited %d ms for a connection from the %s pool%s (%d of %d in use)",
+		waited.Milliseconds(), w.kind, outcome, p.Stat().AcquiredConns(), p.Config().MaxConns)
+}
+
+// Pools take an acquire tracer only from a query tracer; queries themselves are not traced.
+func (*waitTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+func (*waitTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

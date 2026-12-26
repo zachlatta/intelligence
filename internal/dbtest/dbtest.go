@@ -268,7 +268,13 @@ type slot struct {
 	resetConn *pgx.Conn
 
 	acctMu       sync.Mutex
-	accountPools map[string]*pgxpool.Pool
+	accountPools map[accountPoolKey]*pgxpool.Pool
+}
+
+// accountPoolKey tells an account's page pool from its SQL pool.
+type accountPoolKey struct {
+	role string
+	kind db.PoolKind
 }
 
 // resetApplicationName names a slot's reset connection in pg_stat_activity.
@@ -843,7 +849,7 @@ func (sp *slotPool) giveUp(id int32, name, role string) {
 }
 
 // Get implements db.AccountPoolCache, returning a warm per-slot account-role pool if cached.
-func (sp *slotPool) Get(readonly *pgxpool.Pool, role string) (*pgxpool.Pool, bool) {
+func (sp *slotPool) Get(readonly *pgxpool.Pool, role string, kind db.PoolKind) (*pgxpool.Pool, bool) {
 	sp.mu.Lock()
 	s := sp.byReadonly[readonly]
 	sp.mu.Unlock()
@@ -851,13 +857,13 @@ func (sp *slotPool) Get(readonly *pgxpool.Pool, role string) (*pgxpool.Pool, boo
 		return nil, false
 	}
 	s.acctMu.Lock()
-	p := s.accountPools[role]
+	p := s.accountPools[accountPoolKey{role, kind}]
 	s.acctMu.Unlock()
 	return p, p != nil
 }
 
 // Put implements db.AccountPoolCache, taking ownership of a newly opened account-role pool for the slot.
-func (sp *slotPool) Put(readonly *pgxpool.Pool, role string, pool *pgxpool.Pool) bool {
+func (sp *slotPool) Put(readonly *pgxpool.Pool, role string, kind db.PoolKind, pool *pgxpool.Pool) bool {
 	sp.mu.Lock()
 	s := sp.byReadonly[readonly]
 	sp.mu.Unlock()
@@ -870,12 +876,12 @@ func (sp *slotPool) Put(readonly *pgxpool.Pool, role string, pool *pgxpool.Pool)
 		return false
 	}
 	if s.accountPools == nil {
-		s.accountPools = make(map[string]*pgxpool.Pool)
+		s.accountPools = make(map[accountPoolKey]*pgxpool.Pool)
 	}
-	if _, exists := s.accountPools[role]; exists {
+	if _, exists := s.accountPools[accountPoolKey{role, kind}]; exists {
 		return false
 	}
-	s.accountPools[role] = pool
+	s.accountPools[accountPoolKey{role, kind}] = pool
 	return true
 }
 

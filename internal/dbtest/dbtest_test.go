@@ -455,3 +455,44 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 		t.Errorf("active (advisory-locked) stale hash was wrongly dropped by GC")
 	}
 }
+
+// The cache holds a page pool and a SQL pool per role: a test that asks for one never gets the other.
+func TestCachedAccountPoolsKeepTheirKind(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := t.Context()
+	d := New(t)
+	first := db.NewAccountRoles(d.Owner, d.Readonly)
+	defer first.Close()
+	role, err := first.RoleName(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', $1)`, role); err != nil {
+		t.Fatal(err)
+	}
+	page, err := first.Pool(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, err := first.SQLPool(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	second := db.NewAccountRoles(d.Owner, d.Readonly)
+	defer second.Close()
+	page2, err := second.Pool(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql2, err := second.SQLPool(ctx, role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page == sql || page2 != page || sql2 != sql {
+		t.Errorf("cached pools: page %p then %p, SQL %p then %p", page, page2, sql, sql2)
+	}
+}

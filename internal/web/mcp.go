@@ -58,7 +58,7 @@ func (a *app) revokeMCPToken(v viewer) http.HandlerFunc {
 }
 
 // mcp is stateless Streamable HTTP: each authenticated request is independent. Only
-// read tools use the account's pool; proposal tools can queue/withdraw changes only.
+// read tools use the account's SQL pool; proposal tools can queue/withdraw changes only.
 func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !mcpOrigin(a.cfg, r) {
@@ -184,7 +184,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 			mcpResult(w, id, map[string]any{"isError": false, "content": []any{map[string]string{"type": "text", "text": renderMCPReadme(requestOrigin(a.cfg, r))}}})
 			return
 		}
-		pool, err := a.store.Reader(r.Context(), acct)
+		pool, err := a.store.SQLReader(r.Context(), acct)
 		if err != nil {
 			mcpError(w, id, -32603, "reader unavailable")
 			return

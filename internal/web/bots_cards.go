@@ -310,7 +310,12 @@ func (a *app) botMCPToolsCall(v viewer) http.HandlerFunc {
 				limit = defaultSQLLimit
 			}
 			limit = min(limit, maxSQLLimit)
-			res, err := runReadonly(r.Context(), a.cfg, v.pool, sqlRequest{Query: q, Limit: limit})
+			pool, err := a.store.SQLReader(r.Context(), v.acct)
+			if err != nil {
+				http.Error(w, "reader unavailable", http.StatusInternalServerError)
+				return
+			}
+			res, err := runReadonly(r.Context(), a.cfg, pool, sqlRequest{Query: q, Limit: limit})
 			if err != nil {
 				writeJSON(w, map[string]any{
 					"isError": true,
