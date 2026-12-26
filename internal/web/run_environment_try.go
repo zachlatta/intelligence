@@ -367,6 +367,10 @@ func (a *app) startSetupBuild(acct accounts.Account, host string) http.HandlerFu
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
 			}
+			// Before the rows of the makings there, as a pass that places a run does (scheduler, claim).
+			if err := scheduler.LockRunPool(r.Context(), tx, runID); err != nil {
+				return err
+			}
 			now := a.now()
 			if _, err := tx.Exec(r.Context(), `UPDATE saved_setup_builds SET removed_at = $2, finished_at = coalesce(finished_at, $2),
 					result = CASE WHEN finished_at IS NULL THEN 'interrupted' ELSE result END,

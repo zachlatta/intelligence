@@ -37,8 +37,10 @@ const (
 )
 
 var (
-	errBadArchive  = errors.New("the saved setup's archive is not one the host makes")
-	errTokenInCopy = errors.New("the setup left the token it was given on disk")
+	errBadArchive = errors.New("the saved setup's archive is not one the host makes")
+	// It is a way to be too big: what comes of it is the same.
+	errTooManyEntries = fmt.Errorf("%w: too many files, directories and links", errSavedCopyTooBig)
+	errTokenInCopy    = errors.New("the setup left the token it was given on disk")
 )
 
 // setupRoots are the directories a link in an archive may name: the run's checkout name and home, in the work
@@ -61,7 +63,8 @@ func linkStays(at, name, to string, roots []string) bool {
 	return slices.ContainsFunc(roots, func(r string) bool { return to == r || strings.HasPrefix(to, r+"/") })
 }
 
-// packing is one tree to pack.
+// packing says what packTree reads, where that is in a container, and what may not get into the archive. The host
+// sets all of it: nothing here comes from the tree.
 type packing struct {
 	from  string   // the tree, on the host
 	to    string   // the archive to make
@@ -73,6 +76,25 @@ type packing struct {
 	known   func(name string) bool
 	secrets []string            // none of these may be in the archive
 	space   func(n int64) error // asked as the archive grows, n bytes so far
+	entries int                 // how many entries it may have; 0: maxArchiveEntries
+}
+
+// The host client holds an archive's directories and links in memory until all its files are written, and every
+// run on the host shares that client. So an archive has limits besides its size. A Go module and build cache of
+// 2 GB has about 100,000 entries.
+const (
+	maxArchiveEntries = 250_000
+	maxArchiveNames   = 64 << 20 // bytes of all names and links together
+)
+
+// tally counts an archive's entries, for the one who packs it and the one who unpacks it alike.
+type tally struct{ most, entries, names int }
+
+// add counts h, and reports whether the archive may have it.
+func (t *tally) add(h *tar.Header) bool {
+	t.entries++
+	t.names += len(h.Name) + len(h.Linkname)
+	return t.entries <= cmp.Or(t.most, maxArchiveEntries) && t.names <= maxArchiveNames
 }
 
 // packTree makes p's archive, and leaves none behind when it fails. It reads the tree through directories it
@@ -93,7 +115,7 @@ func packTree(ctx context.Context, p packing) (err error) {
 		}
 	}()
 	out := bufio.NewWriterSize(&scanned{w: f, secrets: p.secrets, space: p.space}, archiveBuffer)
-	k := &packer{packing: p, ctx: ctx, tar: tar.NewWriter(out), buf: make([]byte, archiveBuffer)}
+	k := &packer{packing: p, ctx: ctx, count: tally{most: p.entries}, tar: tar.NewWriter(out), buf: make([]byte, archiveBuffer)}
 	if err := k.dir(root, "", 0); err != nil {
 		return err
 	}
@@ -102,16 +124,25 @@ func packTree(ctx context.Context, p packing) (err error) {
 
 type packer struct {
 	packing
-	ctx context.Context
-	tar *tar.Writer
-	buf []byte
+	ctx   context.Context
+	count tally
+	tar   *tar.Writer
+	buf   []byte
+}
+
+// header begins the entry h.
+func (k *packer) header(h *tar.Header) error {
+	if !k.count.add(h) {
+		return errTooManyEntries
+	}
+	return k.tar.WriteHeader(h)
 }
 
 func (k *packer) dir(root *os.Root, rel string, depth int) error {
 	if depth > maxArchiveDepth {
 		return fmt.Errorf("%s is more than %d directories deep", rel, maxArchiveDepth)
 	}
-	names, err := rootNames(root)
+	names, err := rootNames(root, cmp.Or(k.count.most, maxArchiveEntries))
 	if err != nil {
 		return err
 	}
@@ -137,7 +168,7 @@ func (k *packer) dir(root *os.Root, rel string, depth int) error {
 			var to string
 			if to, err = root.Readlink(name); err == nil && linkStays(k.at, full, to, k.roots) {
 				h.Typeflag, h.Linkname = tar.TypeSymlink, to
-				err = k.tar.WriteHeader(h)
+				err = k.header(h)
 			}
 		} // and no socket, FIFO or device
 		if err != nil {
@@ -147,14 +178,21 @@ func (k *packer) dir(root *os.Root, rel string, depth int) error {
 	return nil
 }
 
-func rootNames(root *os.Root) ([]string, error) {
+// rootNames are the names in root: errTooManyEntries, without reading on, for more than most.
+func rootNames(root *os.Root, most int) ([]string, error) {
 	d, err := root.Open(".")
 	if err != nil {
 		return nil, err
 	}
-	names, err := d.Readdirnames(-1)
+	names, err := d.Readdirnames(most + 1)
+	if errors.Is(err, io.EOF) {
+		err = nil // an empty directory
+	}
 	if err = errors.Join(err, d.Close()); err != nil {
 		return nil, err
+	}
+	if len(names) > most {
+		return nil, errTooManyEntries
 	}
 	slices.Sort(names)
 	return names, nil
@@ -175,7 +213,7 @@ func (k *packer) subdir(root *os.Root, name string, h *tar.Header, was os.FileIn
 	full := h.Name
 	if k.known == nil || !k.known(full) {
 		h.Typeflag, h.Name = tar.TypeDir, full+"/"
-		if err := k.tar.WriteHeader(h); err != nil {
+		if err := k.header(h); err != nil {
 			return err
 		}
 	}
@@ -206,7 +244,7 @@ func (k *packer) file(root *os.Root, name string, h *tar.Header, was os.FileInfo
 		return fmt.Errorf("%s changed while it was read", h.Name)
 	}
 	h.Typeflag, h.Size = tar.TypeReg, is.Size()
-	if err := k.tar.WriteHeader(h); err != nil {
+	if err := k.header(h); err != nil {
 		return err
 	}
 	n, err := io.CopyBuffer(struct{ io.Writer }{k.tar}, struct{ io.Reader }{io.LimitReader(f, h.Size)}, k.buf)
@@ -262,8 +300,9 @@ func (s *scanned) Write(b []byte) (int, error) {
 // unpackTree unpacks the archive r into dir, a directory that is at in a container once its files are in
 // place. Each name must be a plain relative one, each entry a directory, a file or a link that stays
 // (linkStays), each mode without set-id or sticky bits: anything else is errBadArchive. What is there already stays
-// as it is, nothing is written through a link, and the archive's own links come last.
-func unpackTree(ctx context.Context, r io.Reader, dir, at string, roots []string) error {
+// as it is, nothing is written through a link, and the archive's own links come last. One with more than most
+// entries (0: maxArchiveEntries) is errBadArchive too.
+func unpackTree(ctx context.Context, r io.Reader, dir, at string, roots []string, most int) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -275,7 +314,7 @@ func unpackTree(ctx context.Context, r io.Reader, dir, at string, roots []string
 	for range unpackWorkers {
 		u.workers.Go(u.work)
 	}
-	links, err := u.read(ctx, tar.NewReader(r), at, roots)
+	links, err := u.read(ctx, tar.NewReader(r), at, roots, tally{most: most})
 	u.leave()
 	close(u.files)
 	u.workers.Wait()
@@ -304,7 +343,7 @@ func unpackTree(ctx context.Context, r io.Reader, dir, at string, roots []string
 }
 
 // read makes the archive's directories and has its files written, and returns its links.
-func (u *unpacker) read(ctx context.Context, r *tar.Reader, at string, roots []string) (links []*tar.Header, err error) {
+func (u *unpacker) read(ctx context.Context, r *tar.Reader, at string, roots []string, count tally) (links []*tar.Header, err error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -315,6 +354,9 @@ func (u *unpacker) read(ctx context.Context, r *tar.Reader, at string, roots []s
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errBadArchive, err)
+		}
+		if !count.add(h) {
+			return nil, fmt.Errorf("%w: it has too many entries", errBadArchive)
 		}
 		if h.Typeflag == tar.TypeDir {
 			h.Name = strings.TrimSuffix(h.Name, "/")

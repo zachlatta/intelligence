@@ -402,9 +402,11 @@ func copyNew(from, to string) error {
 	return errors.Join(err, f.Close())
 }
 
-// notSaved are what a home has at its top that no copy takes: Git's configuration and other logins, and
-// the agents' own instructions and settings, which are the run's to write.
+// notSaved are what a home has that no copy takes: Git's configuration and other logins, and the agents' own
+// instructions and settings, which are the run's to write. No login gets into the container that makes a copy, so
+// for logins this is a second fence.
 var notSaved = map[string]bool{".gitconfig": true, ".git-credentials": true, ".netrc": true, ".ssh": true, ".gnupg": true, ".docker": true, ".aws": true, ".kube": true,
+	".npmrc": true, ".pypirc": true, ".config/gcloud": true, ".cargo/credentials": true, ".cargo/credentials.toml": true,
 	".claude": true, ".claude.json": true, ".codex": true, ".gemini": true, ".paseo": true, ".config/git": true, ".config/gh": true}
 
 // pack makes the two archives of what the setup in tr's container left.
@@ -417,7 +419,7 @@ func (b *setupBuild) pack(ctx context.Context, tr *run, out string) error {
 		return err
 	}
 	var before int64
-	p := packing{roots: setupRoots(WorkDir, name), secrets: tokenForms(b.booked.Token), space: func(n int64) error { return b.m.saved.room(before + n) }}
+	p := packing{roots: setupRoots(WorkDir, name), secrets: tokenForms(b.booked.Token), entries: b.m.saved.entries, space: func(n int64) error { return b.m.saved.room(before + n) }}
 	p.from, p.to, p.at = filepath.Join(tr.dir, "work", name), filepath.Join(out, checkoutArchive), WorkDir+"/"+name
 	checkout := p
 	// What the commit has, the run's own checkout has, changed or not.
@@ -508,7 +510,7 @@ func (b setupBooking) token() GatewayToken {
 	return GatewayToken{Token: b.Token, ExpiresAt: b.ExpiresAt}
 }
 
-// setupOutcome is how it ended.
+// setupOutcome is what the host tells the server of a making that is over, for saved_setup_builds.
 type setupOutcome struct {
 	Result string     `json:"result"`
 	Error  string     `json:"error"`

@@ -116,6 +116,8 @@ type savedCopies struct {
 	now  func() time.Time
 	logf func(format string, args ...any)
 	disk func(path string) (total, free uint64)
+	// entries is how many a saved setup's archive may have; 0: maxArchiveEntries.
+	entries int
 }
 
 func newSavedCopies(stateDir string, now func() time.Time, logf func(string, ...any)) *savedCopies {

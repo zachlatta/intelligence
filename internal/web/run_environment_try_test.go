@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -620,7 +624,7 @@ func TestRunPageSaysWhereItsSetupStartedFrom(t *testing.T) {
 	}
 	for detail, want := range map[string]string{
 		"setup from nothing: no saved setup yet for this file, run image and inputs":         "Setup from nothing: no saved setup yet for this file, run image and inputs.",
-		"setup from the saved copy: 1830 MB, made at 2026-01-02 03:04 UTC from 0123456789ab": "Setup from the saved copy: 1830 MB, made at 2026-01-02 03:04 UTC from 0123456789ab.",
+		"setup from the saved copy: 1830 MB, made at 2026-01-02T03:04:05Z from 0123456789ab": "Setup from the saved copy: 1830 MB, made at 2026-01-02T03:04:05Z from 0123456789ab.",
 	} {
 		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE run_container_events SET detail = $2 WHERE run_id = $1 AND phase = 'setup'`, run, detail); err != nil {
 			t.Fatal(err)
@@ -628,5 +632,76 @@ func TestRunPageSaysWhereItsSetupStartedFrom(t *testing.T) {
 		if page := g.page(run); !strings.Contains(page, want) {
 			t.Errorf("the page lacks %q", want)
 		}
+	}
+}
+
+// A host starts another making while its last one was never said to be over, and a pass that places a run ends that
+// same one. Both take the pool's lock first and the making's row after it, so they come one after the other. The
+// other way round each would have what the other waits for, until Postgres ended one of them.
+func TestStartingASetupBuildDoesNotDeadlockWithPlacing(t *testing.T) {
+	t.Parallel()
+	g, _ := newEnvironmentRig(t, map[string]string{"x": "x\n"})
+	run := g.startFixed(t)
+	var st struct{ Root, Container string }
+	b, err := os.ReadFile(filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "run.json"))
+	if err != nil || json.Unmarshal(b, &st) != nil {
+		t.Fatal(err)
+	}
+	body := mustJSON(t, map[string]string{"container_id": st.Container, "commit": strings.Repeat("c", 40), "source": "version: 1\nsetup: [make]\n"})
+	begin := func() *httptest.ResponseRecorder {
+		return call(t, anon(g.h), http.MethodPost, "/api/v2/runs/"+run+"/environment/setup-builds", body,
+			map[string]string{"Authorization": "Bearer " + g.key, runTokenHeader: st.Root})
+	}
+	if rec := begin(); rec.Code != http.StatusOK {
+		t.Fatalf("the first: %d %s", rec.Code, rec.Body)
+	}
+	// It has all that the host can spare, so the next run ends it.
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE saved_setup_builds SET mem = 1::bigint << 40`); err != nil {
+		t.Fatal(err)
+	}
+	next := g.start(g.workflow("Ship more", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Add another feature")
+
+	waiting := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			var got int
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+				AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got == n {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d wait for the pool, want %d", got, n)
+			}
+		}
+	}
+	passed, begun := make(chan error, 1), make(chan *httptest.ResponseRecorder, 1)
+	if err := pgx.BeginFunc(t.Context(), g.d.Owner, func(tx pgx.Tx) error {
+		if err := scheduler.LockRunPool(t.Context(), tx, run); err != nil {
+			return err
+		}
+		go func() { passed <- g.sched.Pass(t.Context()) }()
+		waiting(1) // the pass is next to have the pool
+		go func() { begun <- begin() }()
+		waiting(2) // and then the host, whatever it has locked by now
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-passed; err != nil {
+		t.Errorf("the pass: %v", err)
+	}
+	if rec := <-begun; rec.Code != http.StatusOK {
+		t.Errorf("the second making: %d %s", rec.Code, rec.Body)
+	}
+	var placed, results string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT (SELECT coalesce(host, 'nowhere') FROM run_placements WHERE run_id = $1),
+			(SELECT string_agg(result || CASE WHEN removed_at IS NULL THEN '' ELSE ' removed' END, ',' ORDER BY started_at) FROM saved_setup_builds)`, next).Scan(&placed, &results); err != nil {
+		t.Fatal(err)
+	}
+	if placed != "host-a" || results != "yielded removed,running" {
+		t.Errorf("the run is placed on %s, the makings are %s", placed, results)
 	}
 }

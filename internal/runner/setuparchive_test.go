@@ -149,7 +149,7 @@ func unpackFrom(t *testing.T, file, dir, at string, roots []string) error {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	return unpackTree(t.Context(), f, dir, at, roots)
+	return unpackTree(t.Context(), f, dir, at, roots, 0)
 }
 
 func packed(t *testing.T, dir string, change func(*packing)) (string, error) {
@@ -341,5 +341,53 @@ func TestASavedSetupIsMovedIntoPlace(t *testing.T) {
 	}
 	if err := errors.Join(removeTree(to), removeTree(from), removeTree(filepath.Join(work, "none"))); err != nil || exists(to) {
 		t.Errorf("removing it: %v", err)
+	}
+}
+
+// An archive has no more entries than it may, whoever makes it: packing stops there, and one that has more is not
+// unpacked. A directory that the checkout has anyway is none.
+func TestAnArchiveHasSoManyEntries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a/1": "x", "a/2": "x", "b": "x"})
+	if err := os.Symlink("b", filepath.Join(dir, "l")); err != nil {
+		t.Fatal(err)
+	}
+	unpack := func(from string, most int) error {
+		t.Helper()
+		f, err := os.Open(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		return unpackTree(t.Context(), f, t.TempDir(), WorkDir+"/home", setupRoots(WorkDir, "app"), most)
+	}
+	all, err := packed(t, dir, func(p *packing) { p.entries = 5 }) // a, a/1, a/2, b, l
+	if err != nil {
+		t.Fatalf("as many as it may: %v", err)
+	}
+	if err := unpack(all, 5); err != nil {
+		t.Errorf("unpacking as many as it may: %v", err)
+	}
+	if err := unpack(all, 4); !errors.Is(err, errBadArchive) {
+		t.Errorf("unpacking one more: %v", err)
+	}
+	if to, err := packed(t, dir, func(p *packing) { p.entries = 4 }); !errors.Is(err, errSavedCopyTooBig) || exists(to) {
+		t.Errorf("packing one more: %v, there %v", err, exists(to))
+	}
+	if _, err := packed(t, dir, func(p *packing) { p.entries, p.known = 4, func(n string) bool { return n == "a" } }); err != nil {
+		t.Errorf("with a directory of the checkout's: %v", err)
+	}
+	if _, err := packed(t, filepath.Join(dir, "a"), func(p *packing) { p.entries = 1 }); !errors.Is(err, errSavedCopyTooBig) {
+		t.Errorf("a directory with more names than that: %v", err)
+	}
+	// Few entries with long names take memory too.
+	count := tally{}
+	long := &tar.Header{Name: strings.Repeat("d/", 2<<10), Linkname: strings.Repeat("x", maxArchiveLink)}
+	n := 0
+	for ; count.add(long); n++ {
+	}
+	if want := maxArchiveNames / (8 << 10); n != want {
+		t.Errorf("%d entries with 8 KiB of names, want %d", n, want)
 	}
 }

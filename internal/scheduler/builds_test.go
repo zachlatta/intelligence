@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"cmp"
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -283,6 +284,35 @@ func TestYieldingWaitsForNobody(t *testing.T) {
 		t.Fatalf("held by another it is %s", got)
 	}
 	if yield(); f.builds() != "yielded" {
+		t.Errorf("it is %s", f.builds())
+	}
+}
+
+// Nor does a pass wait for one, as it goes over those that are to end.
+func TestEndingMakingsWaitsForNobody(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.host("a", hostSpec{mem: 16 * gib})
+	run := f.enqueue("run", Request{Mem: 4 * gib}, 0)
+	f.pass()
+	if why := f.build(run, 0); why != "" {
+		t.Fatal(why)
+	}
+	f.exec(`UPDATE saved_setup_builds SET expires_at = $1`, f.now)
+	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT FROM saved_setup_builds FOR UPDATE`); err != nil {
+			return err
+		}
+		held, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return f.s.endBuilds(held)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.builds(); got != "running" {
+		t.Fatalf("held by another it is %s", got)
+	}
+	if f.pass(); f.builds() != "interrupted" {
 		t.Errorf("it is %s", f.builds())
 	}
 }

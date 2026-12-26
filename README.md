@@ -2732,10 +2732,12 @@ makes one beside it:
 
 **What is in it.** Two plain tar files in the store of the saved copies, under the same locks, checksums and
 limits: 72 hours, here from when it was made, so that it is made anew at least that often; 20 GiB for all, or a
-tenth of the disk; a quarter of that for one. They have directories, files and links, no more. Left out are
-the repository's own files, Git's directories and configuration, logins and the agents' settings
-(`notSaved` in `setupbuild.go`), service data, the io directory, special files, and links to anywhere but the
-run's checkout and home or the image's programs. If the token of the making is in any file, name or link, as it
+tenth of the disk; a quarter of that for one. Each has at most 250,000 entries, with 64 MiB of names: a setup
+that makes more is refused as one that is too big is, and an archive that has more is not unpacked. They have
+directories, files and links, no more. Left out are the repository's own files, Git's directories and
+configuration, login files and the agents' settings (`notSaved` in `setupbuild.go`: those of Git, SSH, GnuPG, Docker,
+npm, PyPI, Cargo and the cloud tools among them, though no login gets into that container), service data, the io
+directory, special files, and links to anywhere but the run's checkout and home or the image's programs. If the token of the making is in any file, name or link, as it
 is or as a proxy login has it, there is no saved setup.
 
 **A run cannot change one, and one cannot reach out of a run.** No container has the store mounted, and a run gets
@@ -2744,7 +2746,7 @@ without following a link: a name that is absolute or has `..`, a hard link, a li
 a set-id bit or a `.git` ends it, and the setup goes from nothing. No file is written through a link.
 
 **State.** The `setup` phase in `run_container_events` says where the setup started: `setup from the saved copy:
-1830 MB, made at 2026-01-02 03:04 UTC from 0123456789ab`, or `setup from nothing: no saved setup yet for this
+1830 MB, made at 2026-01-02T03:04:05Z from 0123456789ab`, or `setup from nothing: no saved setup yet for this
 file, run image and inputs` with the reason. The run's page says it under Environment. A start on a host with
 the setting off says nothing. `saved_setup_builds` has each making: host, repository, commit, `result`
 (`running`, `saved`, `failed`, `error`, `interrupted`, `yielded`), `error`, `bytes`, times and `phases`, and

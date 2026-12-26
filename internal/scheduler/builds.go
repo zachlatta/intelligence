@@ -13,6 +13,24 @@ import (
 // that it starts only on a host that has it to spare, but every admission of a run, its services or its
 // try sees the host as if it were not there (freeMem), and ends it when it takes that room (claim).
 
+// A making's row is locked after the pool's lock, never before: a pass has that when it claims, and one that had
+// the row and waited for the pool would hold up all placing until Postgres ends one of them. Who has no pool's
+// lock takes rows in one statement of its own, or skips those that are taken (YieldBuild, endBuilds).
+
+// LockRunPool takes the lock of the pool that run runID is placed in, for the rest of tx.
+func LockRunPool(ctx context.Context, tx pgx.Tx, runID string) error {
+	var account int64
+	var pool string
+	err := tx.QueryRow(ctx, `SELECT account_id, pool FROM run_placements WHERE run_id = $1`, runID).Scan(&account, &pool)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // nothing placed it, so nothing here is of a pool
+	}
+	if err != nil {
+		return err
+	}
+	return lockPool(ctx, tx, account, pool)
+}
+
 // SetupBuildRoom is TryRoom for the making of a saved setup that run runID's start asked for: noRoom also
 // while any run waits for the pool or the host.
 func SetupBuildRoom(ctx context.Context, tx pgx.Tx, runID string, services int64, at time.Time) (r BuildRoom, noRoom string, err error) {
@@ -114,7 +132,7 @@ func (s *Scheduler) endBuilds(ctx context.Context) error {
 	_, err := s.DB.Exec(ctx, `UPDATE saved_setup_builds b SET finished_at = $1,
 			result = CASE WHEN b.expires_at <= $1 THEN 'interrupted' ELSE 'yielded' END,
 			error = CASE WHEN b.expires_at <= $1 THEN 'its host did not say how it ended in time' ELSE 'a run needed the room' END
-		WHERE b.finished_at IS NULL AND (b.expires_at <= $1
-			OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.host = b.host AND r.status = 'queued'))`, s.now())
+		WHERE b.id IN (SELECT o.id FROM saved_setup_builds o WHERE o.finished_at IS NULL AND (o.expires_at <= $1
+			OR EXISTS (SELECT 1 FROM workflow_runs r WHERE r.host = o.host AND r.status = 'queued')) FOR NO KEY UPDATE SKIP LOCKED)`, s.now())
 	return err
 }

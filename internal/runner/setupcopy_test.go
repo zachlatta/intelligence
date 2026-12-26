@@ -1,11 +1,13 @@
 package runner
 
 import (
+	"archive/tar"
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -137,7 +139,7 @@ func TestASecondStartHasTheSavedSetup(t *testing.T) {
 	g.assertNoBuildLeft(t)
 
 	second := g.start(t)
-	if d := g.setupDetails(second.run); !fromSetup(d) || !strings.HasSuffix(d[0], " from "+short(g.gh.head(t))) {
+	if d := g.setupDetails(second.run); !fromSetup(d) || !strings.HasSuffix(d[0], "Z from "+short(g.gh.head(t))) {
 		t.Fatalf("the second start: %q", d)
 	}
 	for name, want := range map[string]string{"how": "warm", "deps/bin/dep": "dep", "checked": "checked", "made": "x"} {
@@ -570,6 +572,88 @@ func TestASetupTooBigToSave(t *testing.T) {
 	s := g.start(t)
 	if d := g.setupDetails(s.run); !slices.Equal(d, []string{"setup from nothing: " + errSavedCopyTooBig.Error()}) || len(g.srv.built()) != 1 {
 		t.Errorf("the next start: %q, %d made", d, len(g.srv.built()))
+	}
+}
+
+// So is one that makes more files than a copy may have.
+func TestASetupOfTooManyFilesToSave(t *testing.T) {
+	t.Parallel()
+	g := newSetupRig(t, map[string]string{"setup.sh": cacheSetup + "for i in $(seq 40); do echo x > deps/$i; done\n"})
+	g.m.saved.entries = 30
+	g.start(t)
+	if b := g.srv.built(); len(b) != 1 || b[0].Result != SetupFailed || !strings.Contains(b[0].Error, errTooManyEntries.Error()) {
+		t.Fatalf("the server was told %+v", b)
+	}
+	g.assertNoBuildLeft(t)
+	if c := g.setups(t); len(c) != 1 || !c[0].TooBig || len(c[0].Files) != 0 {
+		t.Fatalf("the store has %+v", c)
+	}
+	s := g.start(t)
+	if d := g.setupDetails(s.run); !slices.Equal(d, []string{"setup from nothing: " + errSavedCopyTooBig.Error()}) || len(g.srv.built()) != 1 {
+		t.Errorf("the next start: %q, %d made", d, len(g.srv.built()))
+	}
+}
+
+// A saved setup with more files than one may have is thrown away as a damaged one is, and the start goes from
+// nothing.
+func TestASavedSetupOfTooManyFilesIsNotGiven(t *testing.T) {
+	t.Parallel()
+	g := newSetupRig(t, nil)
+	g.start(t)
+	if len(g.setups(t)) != 1 {
+		t.Fatalf("no saved setup: %+v", g.srv.built())
+	}
+	g.m.saved.entries = 2
+	s := g.start(t)
+	if d := g.setupDetails(s.run); !slices.Equal(d, []string{"setup from nothing: " + errSavedCopyDamaged.Error()}) || g.read(s, "how") != "cold" {
+		t.Errorf("it said %q, and set up %s", d, g.read(s, "how"))
+	}
+	if exists(filepath.Join(s.work, SetupCopyDir)) {
+		t.Error("what was unpacked of it is left")
+	}
+}
+
+// No login file that a home may have gets into a copy, wherever it is; what is beside one does.
+func TestNoLoginFileIsSaved(t *testing.T) {
+	t.Parallel()
+	logins := []string{".gitconfig", ".git-credentials", ".netrc", ".ssh/id", ".gnupg/key", ".docker/config.json", ".aws/credentials", ".kube/config",
+		".npmrc", ".pypirc", ".config/gcloud/credentials.db", ".config/gh/hosts.yml", ".config/git/credentials", ".cargo/credentials", ".cargo/credentials.toml"}
+	kept := []string{".cargo/registry/kept", ".cargo/config.toml", ".config/kept", ".npm/kept"}
+	script := ""
+	for _, f := range append(slices.Clone(logins), kept...) {
+		script += "mkdir -p \"$HOME/$(dirname " + f + ")\"; echo LOGIN-OR-NOT > \"$HOME/" + f + "\"\n"
+	}
+	g := newSetupRig(t, map[string]string{"setup.sh": cacheSetup + script})
+	g.start(t)
+	c := g.setups(t)
+	if len(c) != 1 || c[0].empty() {
+		t.Fatalf("the store has %+v, made %+v", c, g.srv.built())
+	}
+	f, err := os.Open(filepath.Join(g.m.saved.path(c[0].copyID), savedCopyData, homeArchive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	var has []string
+	for r := tar.NewReader(f); ; {
+		h, err := r.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		has = append(has, h.Name)
+	}
+	for _, f := range logins {
+		if slices.Contains(has, f) {
+			t.Errorf("the copy has %s", f)
+		}
+	}
+	for _, f := range kept {
+		if !slices.Contains(has, f) {
+			t.Errorf("the copy lacks %s", f)
+		}
 	}
 }
 

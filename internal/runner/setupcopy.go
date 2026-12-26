@@ -194,7 +194,7 @@ func (m *Manager) giveSetup(ctx context.Context, r *run, found foundEnvironment)
 		var rec savedCopyRecord
 		if err == nil {
 			rec, err = m.saved.giveAs(ctx, s.id, dst, func(ctx context.Context, src, dst string, want File) error {
-				return unpackChecked(ctx, src, dst, name, want)
+				return unpackChecked(ctx, src, dst, name, want, m.saved.entries)
 			})
 		}
 		switch {
@@ -210,7 +210,7 @@ func (m *Manager) giveSetup(ctx context.Context, r *run, found foundEnvironment)
 
 // unpackChecked unpacks the store's archive src, which must be want, into the new directory dst, of a run whose
 // checkout is name. The start hears of it only when all of it was as it was saved.
-func unpackChecked(ctx context.Context, src, dst, name string, want File) error {
+func unpackChecked(ctx context.Context, src, dst, name string, want File, most int) error {
 	at := WorkDir + "/home"
 	if filepath.Base(src) == checkoutArchive {
 		at = WorkDir + "/" + name
@@ -225,7 +225,7 @@ func unpackChecked(ctx context.Context, src, dst, name string, want File) error 
 	}
 	sum := sha256.New()
 	all := io.TeeReader(in, sum)
-	err = unpackTree(ctx, bufio.NewReaderSize(all, archiveBuffer), dst, at, setupRoots(WorkDir, name))
+	err = unpackTree(ctx, bufio.NewReaderSize(all, archiveBuffer), dst, at, setupRoots(WorkDir, name), most)
 	if err == nil {
 		_, err = io.Copy(io.Discard, all) // the archive's padding
 	}
@@ -262,7 +262,7 @@ func (s *startSetup) detail() string {
 		return "setup from nothing: the saved setup did not serve: " + s.again
 	case s.given():
 		return fmt.Sprintf("setup from the saved copy: %d MB, made at %s from %s", s.copy.bytes()>>20,
-			s.copy.FilledAt.UTC().Format("2006-01-02 15:04 UTC"), short(s.copy.Commit))
+			s.copy.FilledAt.UTC().Format(time.RFC3339), short(s.copy.Commit))
 	}
 	return "setup from nothing: " + s.why
 }
