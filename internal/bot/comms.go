@@ -176,6 +176,7 @@ type CommsPosted struct {
 	Escalated bool         `json:"escalated"`
 	Notice    string       `json:"notice,omitempty"`
 	Unknown   []string     `json:"unknown,omitempty"` // @names that are no bot of the account
+	Warning   string       `json:"warning,omitempty"` // to the bot that posted: it woke one that its own words only tell something (comms_loud.go)
 }
 
 // Reader reads for a query of any connection: a pool (the read-only role's too) or a transaction.
@@ -587,6 +588,7 @@ func (s *Store) HostPostTopic(ctx context.Context, account int64, host, turnID s
 			return err
 		}
 		out, err = postTopicTx(ctx, tx, account, commsSender{actor: turnActor(*t), bot: b, turn: t}, p, now)
+		out.Warning = loudWarning(p.Text, out.Message.Mentions)
 		return err
 	})
 	return out, err
