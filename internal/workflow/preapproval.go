@@ -22,7 +22,7 @@ import (
 // an orchestrator not yet started), the events are already the record, and reading them at ask
 // time covers runs whose input came before this change with no migration or backfill. Only input
 // events count, not the run's first input: a task can quote such wording without granting it (as
-// the task that made this did).
+// the task that made this did). And of those only Zach's own, and standing inputs he approved.
 
 // BlockedByReasons are the reasons an ask may give, under a pre-approval, for still asking.
 var BlockedByReasons = []string{"destructive", "credential", "security", "money", "scope-change", "other"}
@@ -68,9 +68,15 @@ func PreApproves(text string) bool {
 	return false
 }
 
-// preApproved reports whether any of run's input events pre-approves it.
+// preApproved reports whether any of run's input events that are Zach's pre-approves it: what he sent
+// himself, or a standing input he approved (one is recorded only once approved). Input that someone else sent
+// says so in one of the sender columns. A bot's session acts with an agent approval token and its host's
+// key, so its input has agent_token_id, actor_agent_id "bot:<slug>" and a caller that is no browser; the last
+// two stay when a deleted token or API key leaves its own column empty.
 func preApproved(ctx context.Context, tx pgx.Tx, runID string) (bool, error) {
-	rows, err := tx.Query(ctx, `SELECT text FROM workflow_run_events WHERE run_id=$1 AND kind='input' ORDER BY id`, runID)
+	rows, err := tx.Query(ctx, `SELECT text FROM workflow_run_events WHERE run_id=$1 AND kind='input' AND (standing_input_id IS NOT NULL OR (
+		actor_host IS NULL AND mcp_token_id IS NULL AND api_key_id IS NULL AND agent_token_id IS NULL
+		AND coalesce(actor_agent_id, '') = '' AND coalesce(caller->>'kind', 'browser') = 'browser')) ORDER BY id`, runID)
 	if err != nil {
 		return false, err
 	}

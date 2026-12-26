@@ -1755,8 +1755,9 @@ with. A run:
      adds a password field on the ask; `--multiline-secret` a masked text area, for a PEM key
      (Temporary secrets, below).
 
-     **Pre-approved runs ask only when blocked.** When one of the run's `input` events (from the
-     run page, the API or MCP) carries Zach's pre-approval or a low-interruption instruction
+     **Pre-approved runs ask only when blocked.** When one of the run's `input` events that is Zach's
+     own (sent in the browser, or a standing input he approved) carries his pre-approval or a
+     low-interruption instruction
      (“Zach pre-approves landing and deploying this task as briefed”, “Ask Zach only if you're
      absolutely blocked”, “Don't stop to ask unless…”; `workflow.PreApproves`), an ask must say
      what blocks the run: `--blocked-by destructive|credential|security|money|scope-change|other`,
@@ -1769,7 +1770,10 @@ with. A run:
      The pre-approval is read from the input events at ask time rather than stored as a flag: inputs
      come by several paths, the events are already the record (readable with SQL), and runs whose
      input predates the rule are covered with no migration. Only `input` events count, not the
-     run's first input, which can quote such words without granting them. A step that requires a
+     run's first input, which can quote such words without granting them. Input from a host key, an MCP
+     token, an API key, an agent approval token or a bot's session does not count, whatever it says
+     (`actor_host`, `mcp_token_id`, `api_key_id`, `agent_token_id`, `actor_agent_id` and
+     `caller` name its sender). A step that requires a
      human sign-off (`requireHumanSignoff`) can always ask, since only his browser approval (or an
      agent approval token he granted approve) moves it on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
      what it already recommended, and about 8.5 of its 21 hours went to waiting for his yes.

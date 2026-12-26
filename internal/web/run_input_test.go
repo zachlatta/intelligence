@@ -372,3 +372,104 @@ func TestFindingProjectRunInputDeliveredWhenOrchestratorStarts(t *testing.T) {
 		t.Fatalf("expected queued input delivered to orch-fp, got %s %s", msgCmd.Kind, commandText(t, msgCmd))
 	}
 }
+
+// TestOnlyTheOwnersInputPreApproves: the same words pre-approve a run when the owner sent them, or approved
+// them as a standing input, and not when a host's key, an MCP token, an API key, an agent approval token
+// or a bot's session sent them.
+func TestOnlyTheOwnersInputPreApproves(t *testing.T) {
+	t.Parallel()
+	body := `{"text":"` + preApprovalInput + `"}`
+	type rig struct {
+		h             http.Handler
+		d             dbtest.DB
+		key, wf, turn string
+	}
+	for _, tc := range []struct {
+		sender string
+		counts bool
+		before func(t *testing.T, g rig)             // before the run starts
+		send   func(t *testing.T, g rig, run string) // to the running run
+	}{
+		{sender: "owner in the browser", counts: true, send: func(t *testing.T, g rig, run string) {
+			if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/input", body, sameOriginFetch); rec.Code != http.StatusNoContent {
+				t.Fatalf("input = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "standing input the owner approved", counts: true, before: func(t *testing.T, g rig) {
+			rec := callAPI(t, g.h, http.MethodPost, "/api/workflow-standing-inputs", g.key, `{"text":"`+preApprovalInput+`","expires":"24h"}`)
+			var made struct{ ID string }
+			decodeBotBody(t, rec.Body.Bytes(), &made)
+			if rec := call(t, g.h, http.MethodPost, "/api/workflow-standing-inputs/"+made.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+				t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "standing input nobody approved", before: func(t *testing.T, g rig) {
+			if rec := callAPI(t, g.h, http.MethodPost, "/api/workflow-standing-inputs", g.key, `{"text":"`+preApprovalInput+`","expires":"24h"}`); rec.Code != http.StatusCreated {
+				t.Fatalf("propose = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "host key", send: func(t *testing.T, g rig, run string) {
+			if rec := callAPI(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/input", g.key, body); rec.Code != http.StatusOK {
+				t.Fatalf("input = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "MCP token", send: func(t *testing.T, g rig, run string) {
+			ts := g.h.(*testServer)
+			tok, err := ts.store.CreateMCPToken(t.Context(), ts.acct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mcpOK(t, g.h, tok.Token, "workflow_input", map[string]string{"runId": run, "text": preApprovalInput})
+		}},
+		{sender: "API key", send: func(t *testing.T, g rig, run string) {
+			_, key := issueAPIKey(t, g.h, g.wf, "caller")
+			if rec := callAPI(t, g.h, http.MethodPost, "/api/workflow-api/runs/"+run+"/input", key, body); rec.Code != http.StatusOK {
+				t.Fatalf("input = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "agent approval token", send: func(t *testing.T, g rig, run string) {
+			_, tok := issueAgentToken(t, g.h, g.key, `{"scope":"all","actions":["input"],"ttl":"1h"}`)
+			if rec := call(t, anon(g.h), http.MethodPost, "/api/agent-token/runs/"+run+"/input", body, tokenJSON(tok)); rec.Code != http.StatusOK {
+				t.Fatalf("input = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "bot session", send: func(t *testing.T, g rig, run string) {
+			if rec := call(t, anon(g.h), http.MethodPost, "/api/bot-turns/"+g.turn+"/runs/"+run+"/input", body, hostJSON(g.key)); rec.Code != http.StatusOK {
+				t.Fatalf("input = %d %s", rec.Code, rec.Body)
+			}
+		}},
+		{sender: "bot session whose token is gone", send: func(t *testing.T, g rig, run string) {
+			if rec := call(t, anon(g.h), http.MethodPost, "/api/bot-turns/"+g.turn+"/runs/"+run+"/input", body, hostJSON(g.key)); rec.Code != http.StatusOK {
+				t.Fatalf("input = %d %s", rec.Code, rec.Body)
+			}
+			// What ON DELETE SET NULL leaves of the event.
+			needsExec(t, g.d, `UPDATE workflow_run_events SET agent_token_id = NULL WHERE run_id = $1 AND kind = 'input'`, run)
+		}},
+	} {
+		t.Run(tc.sender, func(t *testing.T) {
+			t.Parallel()
+			h, d := dbServer(t)
+			host := sendReport(t, h, wfReport())
+			def := workflow.Starting
+			def.APITrigger = true
+			def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+			g := rig{h: h, d: d, key: keyOf(t, h, "host-1"), wf: createWorkflow(t, h, def)}
+			_, g.turn, _ = setupBotWithSession(t, h, g.key, "input-bot", "Input Bot", g.wf, []string{"input"}, "7d")
+			if tc.before != nil {
+				tc.before(t, g)
+			}
+			run := startRun(t, h, g.wf, "Add a weekly restore drill")
+			succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+			if tc.send != nil {
+				tc.send(t, g, run)
+			}
+			code, msg := move(t, h, g.key, run, map[string]string{"move": "ask", "note": "Continue, or stop here?"})
+			if tc.counts && (code != http.StatusBadRequest || !strings.Contains(msg, "pre-approv")) {
+				t.Errorf("ask = %d %s, want it refused under the owner's pre-approval", code, msg)
+			}
+			if !tc.counts && code != http.StatusOK {
+				t.Errorf("ask = %d %s, want it to reach the owner", code, msg)
+			}
+		})
+	}
+}
