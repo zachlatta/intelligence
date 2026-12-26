@@ -21,7 +21,7 @@ func cpuRun(t *testing.T, d dbtest.DB, wf, status string, ago time.Duration, cor
 	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status,
 		created_at, updated_at, finished_at, repo, project_selected)
 		SELECT w.account_id, w.id, w.version, 'host-1', 'past', 'past', $2, $3::timestamptz - interval '10 minutes', $3, $3,
-			v.definition->'project'->>'directory', true
+			coalesce(v.definition->'project'->>'directory', '/w/app'), true
 		FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
 		WHERE w.id = $1 RETURNING id::text`, wf, status, end).Scan(&id); err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestWorkflowCPUEstimateMeasuresTheWorkflowsRecentRuns(t *testing.T) {
 	}
 }
 
-// A queue decision reads the estimate inside its host's queue lock, so a filter on workflows must
+// A cache miss reads the estimate inside its host's queue lock, so a filter on workflows must
 // reach the runs: it reads no other workflow's agent minutes.
 func TestWorkflowCPUEstimateReadsOnlyTheMatchingRuns(t *testing.T) {
 	t.Parallel()

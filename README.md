@@ -6408,7 +6408,8 @@ to come; the memory they do use is in the measured minute and still counts:
 What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
 readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over
 the minutes they were measured in, and the workflow's estimate is the p95 (`p95_cores`) across its
-runs that succeeded in the last fourteen days, on any host (`observed_runs`). With at least five
+runs that succeeded in the last fourteen days, on any host (`observed_runs`). A queue decision
+may use a CPU estimate up to five minutes old. With at least five
 such runs, a run is charged that many of the host's CPUs, at most 30% of them so that an idle host
 has room for any run; otherwise the default stands, deliberately generous: 10% CPU and 0.15 load
 per CPU.

@@ -39,6 +39,7 @@ type Engine struct {
 	Changes *fleet.Changes
 	// Limits are when a host is too busy to start another run: a new run queues (queue.go).
 	Limits Limits
+	cpu    workflowCPUCache
 	// Logf records admission decisions and background events; defaults to log.Printf when nil.
 	Logf func(format string, args ...any)
 	// Notify, when set, sends phone notifications through PDW for runs belonging to NotifyAccount:

@@ -1,12 +1,14 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +45,198 @@ func queuedOnBusyHost(t *testing.T, h http.Handler, d dbtest.DB) string {
 		t.Fatalf("the run is %v, want it queued", got)
 	}
 	return run
+}
+
+func TestQueueCPUReadsBeforeLocks(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	now := time.Now().UTC().Truncate(time.Minute)
+	hosts := []string{"host-1", "host-2", "host-3"}
+	for _, host := range hosts {
+		b := sendReport(t, h, hostReport(host, "/w/app"))
+		hostMinute(t, b, now, 97, 0.3)
+	}
+	wf := namedWorkflow(t, h, "short history", "/w/app")
+	cpuRuns(t, d, wf, 0.1, 0.1, 0.1, 0.1)
+	other := namedWorkflow(t, h, "large", "/w/app")
+	cpuRuns(t, d, other, 2, 2, 2, 2, 2)
+	for _, host := range hosts {
+		for _, id := range []string{wf, other} {
+			if code, run := startRunOn(t, h, id, "Build", host); code != http.StatusCreated || runField(t, h, run, "status") != workflow.Queued {
+				t.Fatalf("expected queued run on %s, got %d %s", host, code, run)
+			}
+		}
+	}
+
+	clock := &fakeClock{t: now}
+	trace := &sentQueries{}
+	e := workflow.NewEngine(tracedPool(t, d, trace), clock.Now)
+	pass := func(want int) {
+		t.Helper()
+		trace.sent = nil
+		if err := e.StartQueued(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		locks := map[string]bool{}
+		var reads, locked int
+		for _, q := range trace.sent {
+			if strings.Contains(q.SQL, "workflow-queue/") {
+				locks[q.Args[0].(string)] = true
+			}
+			if strings.Contains(q.SQL, "workflow_cpu_estimate") {
+				reads++
+				if len(locks) > 0 {
+					locked++
+				}
+			}
+		}
+		t.Logf("%d hosts locked, %d estimate queries (%d after first lock)", len(locks), reads, locked)
+		if len(locks) != len(hosts) || reads != want || locked != 0 {
+			t.Errorf("want three hosts, %d estimate queries before locking and none after", want)
+		}
+		var queued int
+		if err := d.Owner.QueryRow(t.Context(), "SELECT count(*) FROM workflow_run_queue").Scan(&queued); err != nil || queued != 6 {
+			t.Fatalf("want all six still queued (four samples are too few): %d, %v", queued, err)
+		}
+	}
+	pass(1)
+	clock.Add(29 * time.Second)
+	pass(0)
+	clock.Add(time.Second)
+	pass(1)
+}
+
+func TestQueueCPUFallback(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v")
+	sendReport(t, h, wfReport())
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	loadedMinute(t, d, clock.Now(), 97, 24, 0.3)
+	wf := namedWorkflow(t, h, "small", "/w/app")
+	cpuRuns(t, d, wf, 0.2, 0.2, 0.2, 0.2, 0.2)
+	trace := &sentQueries{}
+	e := workflow.NewEngine(tracedPool(t, d, trace), clock.Now)
+	start := func(name, id, status string, wantReads int) {
+		t.Helper()
+		trace.sent = nil
+		run, err := e.StartRun(t.Context(), h.acct.ID, id, name, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		for _, q := range trace.sent {
+			if strings.Contains(q.SQL, "workflow_cpu_estimate") {
+				reads++
+			}
+		}
+		got := runField(t, h, run, "status")
+		t.Logf("%s: status %s, direct reads %d", name, got, reads)
+		if got != status || reads != wantReads {
+			t.Errorf("%s: got %s and %d direct reads, want %s and %d", name, got, reads, status, wantReads)
+		}
+	}
+	start("empty", wf, "starting", 1)
+	if err := e.StartQueued(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	cpuRuns(t, d, wf, 4)
+	clock.Add(5 * time.Minute)
+	loadedMinute(t, d, clock.Now(), 97, 24, 0.3)
+	start("five minutes", wf, "starting", 0)
+	clock.Add(time.Second)
+	start("expired", wf, "queued", 1)
+	if err := e.StartQueued(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	other := namedWorkflow(t, h, "new", "/w/app")
+	cpuRuns(t, d, other, 0.2, 0.2, 0.2, 0.2, 0.2)
+	start("missing", other, "starting", 1)
+}
+
+// Pause the second estimate query on its own connection. A move and another pass
+// on the same engine must be able to use the previous sample while it waits.
+type pauseCPURefresh struct {
+	reads            atomic.Int32
+	blocked, release chan struct{}
+}
+
+func (p *pauseCPURefresh) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "workflow_cpu_estimate") && p.reads.Add(1) == 2 {
+		close(p.blocked)
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+		}
+	}
+	return ctx
+}
+
+func (*pauseCPURefresh) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestQueueCPURefreshAllowsProjectMove(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	b := sendReport(t, h, wfReport())
+	wf := createWorkflow(t, h, workflow.Starting)
+	run := startRun(t, h, wf, "Choose a project")
+	succeed(t, b, b.command(), `{"agentId":"finder"}`)
+	cpuRuns(t, d, wf, 0.2, 0.2, 0.2, 0.2, 0.2)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	loadedMinute(t, d, clock.Now(), 97, 24, 0.3)
+	trace := &pauseCPURefresh{blocked: make(chan struct{}), release: make(chan struct{})}
+	cfg := d.Owner.Config()
+	cfg.ConnConfig.Tracer = trace
+	cfg.MaxConns = 3
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	e := workflow.NewEngine(pool, clock.Now)
+	if err := e.StartQueued(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	cpuRuns(t, d, wf, 4) // a fresh reading would queue the run
+	clock.Add(30 * time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.StartQueued(ctx) }()
+	select {
+	case <-trace.blocked:
+	case err := <-done:
+		t.Fatalf("pass finished without refreshing: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	defer func() {
+		close(trace.release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	moved := make(chan error, 1)
+	go func() {
+		err := e.StartQueued(ctx)
+		if err == nil {
+			_, err = e.MoveRun(ctx, "host-1", run, workflow.Move{Move: "project", Directory: "/w/app"})
+		}
+		moved <- err
+	}()
+	select {
+	case err := <-moved:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("another pass or the move waited for the refresh")
+	}
+	got := runField(t, h, run, "status")
+	t.Logf("during blocked refresh: status %s, estimate queries %d", got, trace.reads.Load())
+	if got != "starting" || trace.reads.Load() != 2 {
+		t.Errorf("got %v and %d reads, want starting on the previous estimate and just two refreshes", got, trace.reads.Load())
+	}
 }
 
 // A queue pass holds its host's queue lock while it reads what the host holds, and every move and

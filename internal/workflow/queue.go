@@ -403,12 +403,10 @@ const (
 	maxRunShare = 0.3
 )
 
-// loadWorkflowCores reads the p95 cores (workflow_cpu_estimate) of each workflow with at least
-// minCPURuns measured runs, among workflowID ("" for none) and those with unfinished runs on host.
-func loadWorkflowCores(ctx context.Context, tx pgx.Tx, host, workflowID string) (map[string]float64, error) {
+// loadWorkflowCores reads the requested workflows' p95 cores directly on a cache miss.
+func loadWorkflowCores(ctx context.Context, tx pgx.Tx, ids []string) (map[string]float64, error) {
 	rows, err := tx.Query(ctx, `SELECT workflow_id::text, p95_cores FROM workflow_cpu_estimate
-		WHERE workflow_id = ANY(ARRAY(SELECT DISTINCT workflow_id FROM workflow_runs WHERE host = $1 AND finished_at IS NULL) || nullif($2, '')::uuid)
-		  AND observed_runs >= $3`, host, workflowID, minCPURuns)
+		WHERE workflow_id = ANY($1::uuid[]) AND observed_runs >= $2`, ids, minCPURuns)
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +501,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host, workflowID s
 		c.hold = fmt.Sprintf("%s takes no work: it keeps CPUs free for other work, and its newest measurement has no reading of its %s", host, c.m.unread())
 		return c.unmeasured(ctx, tx)
 	}
-	if c.cores, err = loadWorkflowCores(ctx, tx, host, workflowID); err != nil {
+	if c.cores, err = e.workflowCores(ctx, tx, host, workflowID); err != nil {
 		return nil, err
 	}
 	if c.short, err = memoryShort(ctx, tx, host, c.m.At, l); err != nil {
@@ -1268,6 +1266,7 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 // StartQueued starts, on each host with a queue, its queued runs in order while the host has room
 // (room). Runs started by hand go first, then immediate runs, which start whatever the load.
 func (e *Engine) StartQueued(ctx context.Context) error {
+	e.refreshWorkflowCPU(ctx)
 	var errs []error
 	if err := e.ReconcileDependencies(ctx); err != nil {
 		errs = append(errs, err)
@@ -1855,6 +1854,7 @@ const startedByHand = "started by hand, ahead of the queue"
 
 // RunQueue starts queued runs as their hosts have room, every interval until ctx ends.
 func (e *Engine) RunQueue(ctx context.Context, every time.Duration) {
+	e.refreshWorkflowCPU(ctx)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

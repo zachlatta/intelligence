@@ -43,6 +43,75 @@ func TestContractHoldsOnAFreshDatabase(t *testing.T) {
 	}
 }
 
+func TestUsageCurrentLatestByWindow(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := t.Context()
+	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {
+		t.Fatal(err)
+	}
+	a := dbtest.Reader(t, d, "host-a")
+	b := dbtest.Reader(t, d, "host-b")
+	// Each window has a long history, including identical percentages with different resets.
+	_, err := d.Owner.Exec(ctx, `
+		INSERT INTO usage_accounts (provider, account, label, plan, slot, first_seen, last_seen)
+			SELECT p, login, login, 'basic', slot, now(), now() FROM (VALUES
+				('alpha','one',1), ('alpha','two',2), ('beta','one',NULL), ('beta','empty',3)
+			) s(p, login, slot);
+		INSERT INTO usage_sources (host, provider, account, ok, received_at)
+			SELECT 'host-a', provider, account, true, now() FROM usage_accounts WHERE provider='alpha'
+			UNION ALL SELECT 'host-b', provider, account, true, now() FROM usage_accounts WHERE provider='beta';
+		INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed)
+			SELECT provider, account, win, seconds, (i / 2) % 100, reset - i * interval '1 minute',
+				now() - (i + age) * interval '1 minute', now() - (i + age) * interval '1 minute'
+			FROM usage_accounts CROSS JOIN (VALUES ('short',3600,now() + interval '1 hour',1),
+				('long',86400,now() - interval '1 hour',20), ('other',NULL,NULL,2)) w(win,seconds,reset,age)
+			CROSS JOIN generate_series(0,499) i WHERE account <> 'empty';
+		ANALYZE usage_accounts;
+		ANALYZE usage_readings`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Compare with the original definition in one statement so now() is identical on both sides.
+	for _, tc := range []struct {
+		name string
+		pool *pgxpool.Pool
+		want int
+	}{{"owner", d.Owner, 9}, {"a", a, 6}, {"b", b, 3}} {
+		var count, differences int
+		err := tc.pool.QueryRow(ctx, `
+			WITH old AS (
+				SELECT DISTINCT ON (r.provider, r.account, r.window_id)
+					r.provider, r.account, a.label, a.plan, a.slot, r.window_id, r.window_seconds, r.used_pct,
+					CASE WHEN r.resets_at IS NOT NULL AND r.resets_at <= now() THEN NULL ELSE 100 - r.used_pct END AS remaining_pct,
+					r.resets_at, r.resets_at IS NOT NULL AND r.resets_at <= now() AS elapsed, r.last_observed,
+					r.last_observed < now() - interval '15 minutes' AS stale
+				FROM usage_readings r JOIN usage_accounts a USING (provider, account)
+				ORDER BY r.provider, r.account, r.window_id, r.first_observed DESC
+			), actual AS (SELECT * FROM usage_current), diff AS (
+				(SELECT * FROM old EXCEPT ALL SELECT * FROM actual)
+				UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM old)
+			)
+			SELECT (SELECT count(*) FROM actual), (SELECT count(*) FROM diff)`).Scan(&count, &differences)
+		if err != nil || count != tc.want || differences != 0 {
+			t.Fatalf("%s: got %d windows, want %d, differences %d: %v", tc.name, count, tc.want, differences, err)
+		}
+	}
+	n, scans := rowsRead(t, d.Owner, "usage_readings", "SELECT * FROM usage_current")
+	t.Logf("usage_readings for nine windows:\n%s", scans)
+	if n == 0 || n > 100 {
+		t.Errorf("read %.0f rows for nine windows, want only a few per window:\n%s", n, scans)
+	}
+	// A candidate lookup for one login must not walk other logins' windows.
+	n, scans = rowsRead(t, a, "usage_readings", `SELECT * FROM usage_current
+		WHERE provider = 'alpha' AND account = 'one' AND window_id = 'long'`)
+	// EXPLAIN rounds the average per loop, so two rows in three loops can count as 2.01.
+	if n == 0 || n > 3.5 {
+		t.Errorf("read %.0f rows for one login with three windows:\n%s", n, scans)
+	}
+}
+
 func TestReadonlyRoleCannotWrite(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
