@@ -8013,6 +8013,10 @@ turn settling asks for the next as soon as it is due:
   - what needs the owner: each row of `needs_you`, then the waiting topics, the open decisions
     (`bot_owner_posts`, also those that wait behind another) and every open urgent post that it
     does not have, one line for each thing (urgent posts of the last 24 hours first; outcomes, `asked`, are not listed), with its full link (`PUBLIC_URL`; without it, a path);
+    A decision that links to a run's current question is on the run's line and counted with it, and the count says
+    how many posts are so linked: at a regular step a run takes no request from a post, and that both ask the same is not proved.
+    It must be about no request, and its only link to a run or request the full address of that run's page here; the run must
+    wait for the owner, and have asked last before the post was written. Only these lines are changed, no record and no rule;
   - the runs that wait for a step only the owner can do (`workflow_run_wait_status.needs_owner`), listed only
     when they are not among those;
   - each machine's running, queued and waiting runs, free run slots ("no limit" for a host with none, where
