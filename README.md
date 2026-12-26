@@ -10019,6 +10019,10 @@ and Postgres included, so nobody has to remember a `flock` and nobody should add
   -u GOMEMLIMIT'` takes them off the compiler, which would spend four times the CPU on `internal/web`.
   A suite that has the lock and lacks a slot gets the next one,
   ahead of the packages in line. Narrow tests with `-run` can run directly.
+- **One area's usual loop.** After a change in `internal/web` or `internal/bot`, most of the wait is
+  the compiler: with `-race` it has one thread for a package. The Makefile's flags leave it less to
+  do, so run one pattern through it, `GOFLAGS='-run=^TestSchedule' make test-pkg PKG=./internal/web`,
+  or give a direct `go test -race` the same `-gcflags` (`GO_TEST_FLAGS` in the Makefile).
 - **One package's budget.** `make test-pkg` sets `-p 2`. The package wrapper appends `-p=2`
   to `GOFLAGS` so each `go test` runs at most two test programs at once by default, even
   inside a script. Keep any explicit `-p` at two or less, since command-line flags override

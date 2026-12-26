@@ -26,6 +26,14 @@ GO_TEST_FLAGS = -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -paral
 # linker. Not -exec for the test binaries: with it go test never caches a result.
 GO_TEST_FLAGS += -toolexec='env -u GOGC -u GOMEMLIMIT'
 
+# With -race the compiler works on a package with one thread (cmd/compile, concurrentBackendAllowed),
+# so internal/web compiles for as long as it has work. -dwarf=false leaves out the debugger's tables,
+# which -ldflags='-s -w' drops from the binary anyway. -l turns inlining off, which costs the tests
+# nothing that shows; the race detector still sees every access. Both are in one -gcflags because Go
+# takes only the last one that matches a package. It names this module's packages, so the standard
+# library and the dependencies stay cached.
+GO_TEST_FLAGS += -gcflags='github.com/zachlatta/intelligence/...=-dwarf=false -l'
+
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
