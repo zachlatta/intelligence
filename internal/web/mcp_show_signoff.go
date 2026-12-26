@@ -103,7 +103,7 @@ func (a *app) mcpShowSignoff(r *http.Request, account int64, ref string) (map[st
 			"changedSetupScripts": scripts}
 	}
 	if s.Decidable() {
-		if embedURL := a.embedSignoffURL(account, s.RunID, s.AskEventID); embedURL != "" {
+		if embedURL := a.embedSignoffURL(r, account, s.RunID, s.AskEventID); embedURL != "" {
 			res["embedURL"] = embedURL
 		}
 	}

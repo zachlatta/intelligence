@@ -35,12 +35,12 @@ var embedAgentTokenHTML string
 
 var embedAgentTokenTmpl = template.Must(template.Must(embedProposalTmpl.Clone()).New("embed_agent_token.html").Parse(embedAgentTokenHTML))
 
-func (a *app) embedAgentTokenURL(accountID int64, tokenID string) string {
+func (a *app) embedAgentTokenURL(r *http.Request, accountID int64, tokenID string) string {
 	origin := embedOrigin(a.cfg)
 	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(tokenID) {
 		return ""
 	}
-	tok := a.signEmbedToken(embedScopeAgentToken, accountID, tokenID)
+	tok := a.panelToken(r, embedScopeAgentToken, accountID, tokenID)
 	return origin + "/embed/agent-tokens/" + tokenID + "?token=" + url.QueryEscape(tok)
 }
 
@@ -87,6 +87,7 @@ type embedAgentTokenGrant struct {
 type embedChoice struct{ Value, Label string }
 
 type embedAgentTokenPageData struct {
+	CanRevoke                       bool
 	Compact                         bool
 	State, Theme, Username, TokenID string
 	Token, Version, Decided, Error  string
@@ -274,7 +275,8 @@ func (a *app) fillEmbedAgentToken(r *http.Request, v viewer, t workflow.AgentTok
 	}
 	data.Unfamiliar = unfamiliar
 	data.Pending = data.Status == "pending"
-	if data.Pending {
+	data.CanRevoke = v.sessionID != "" && (data.Status == "approved" || data.Status == "active")
+	if data.Pending || data.CanRevoke {
 		data.Token = tok
 		a.embedAgentTokenChoices(r, v, t, data)
 	}
@@ -299,6 +301,8 @@ func (a *app) fillEmbedAgentToken(r *http.Request, v viewer, t workflow.AgentTok
 		data.RevokeReason = reason
 	}
 	switch d := r.URL.Query().Get("decided"); {
+	case d == "revoke" && t.RevokedAt != nil:
+		data.Decided = d
 	case d == "approve" && t.Status == "approved", d == "deny" && t.Status == "denied":
 		data.Decided = d
 	}
@@ -412,6 +416,18 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 				log.Printf("agent token %s: record inline %s attempt: %v", id, action, err)
 			}
 		}
+		if action == "revoke" {
+			if v.sessionID == "" {
+				http.Error(w, "revoke requires Bots", http.StatusForbidden)
+				return
+			}
+			if err := a.wf.RevokeLiveAgentToken(ctx, v.acct.ID, id, agentTokenBy(v.acct), r.PostForm.Get("version")); err != nil {
+				panelConflict(w)
+				return
+			}
+			back("decided", action)
+			return
+		}
 		decision := workflow.AgentTokenInlineDecision{
 			Version:       r.PostForm.Get("version"),
 			Scope:         r.PostForm.Get("scope"),
@@ -421,10 +437,13 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			TTL:           r.PostForm.Get("ttl"),
 			Note:          r.PostForm.Get("note"),
 		}
-		if r.PostForm.Get("workflowsShown") != "" {
+		if v.sessionID != "" {
+			decision.Via = workflow.AgentTokenDecidedInBrowser
+		}
+		if r.PostForm.Has("workflows") || r.PostForm.Get("workflowsShown") != "" {
 			decision.Workflows = append([]string{}, r.PostForm["workflows"]...)
 		}
-		if r.PostForm.Get("launchReposShown") != "" {
+		if r.PostForm.Has("launchRepos") || r.PostForm.Get("launchReposShown") != "" {
 			repos := []string{}
 			for _, raw := range r.PostForm["launchRepos"] {
 				repos = append(repos, strings.FieldsFunc(raw, func(c rune) bool { return c == ',' || unicode.IsSpace(c) })...)
@@ -439,7 +458,7 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			back("decided", action)
 		case errors.Is(err, workflow.ErrAgentTokenChanged):
 			record("refused", err.Error())
-			back("err", "changed")
+			panelConflict(w)
 		case errors.Is(err, workflow.ErrAgentTokenTooWide):
 			record("refused", err.Error())
 			back("err", "too_wide")

@@ -47,12 +47,12 @@ func signoffScope(askEventID int64) string {
 	return embedScopeSignoff + ":" + strconv.FormatInt(askEventID, 10)
 }
 
-func (a *app) embedSignoffURL(accountID int64, runID string, askEventID int64) string {
+func (a *app) embedSignoffURL(r *http.Request, accountID int64, runID string, askEventID int64) string {
 	origin := embedOrigin(a.cfg)
 	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(runID) || askEventID <= 0 {
 		return ""
 	}
-	tok := a.signEmbedToken(signoffScope(askEventID), accountID, runID)
+	tok := a.panelToken(r, signoffScope(askEventID), accountID, runID)
 	return origin + "/embed/signoffs/" + runID + "?ask=" + strconv.FormatInt(askEventID, 10) + "&token=" + url.QueryEscape(tok)
 }
 
@@ -260,7 +260,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		// The link is signed for one ask: the version posted must name it, or the token fails.
 		ask := askOfVersion(id, version)
 		if ask <= 0 {
-			writeEmbedTokenError(w, errEmbedTokenInvalid)
+			panelConflict(w)
 			return
 		}
 		v, err := a.embedViewerFor(r, signoffScope(ask), id, tok)
@@ -305,6 +305,11 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			return
 		}
 		d := workflow.SignoffDecision{Version: version, Action: action, Text: formLines(r.PostForm.Get("text")), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1"}
+		if strings.Contains(d.Text, password) {
+			record("refused", "the account password was given in text")
+			back("err", "password_as_secret")
+			return
+		}
 		for _, s := range embedFormSecrets(r) {
 			if strings.Contains(s.Value, password) {
 				record("refused", "the account password was given as a secret")
@@ -324,7 +329,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			back("err", "locked")
 		case errors.Is(err, workflow.ErrSignoffAskChanged):
 			record("refused", err.Error())
-			back("err", "changed")
+			panelConflict(w)
 		case errors.Is(err, workflow.ErrSignoffNeedsSecrets):
 			record("refused", err.Error())
 			back("err", "secrets")

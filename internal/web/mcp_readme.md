@@ -146,7 +146,7 @@ and `query` `_meta.ui.visibility: ["model", "app"]` with no card (the card reads
 `show_proposal` (`id` or unique prefix) shows an existing proposal again, writing nothing, with a
 fresh signed `embedURL` while it is pending; `show_schedule` (`id` or unique prefix) shows a
 workflow schedule, writing nothing, with a fresh signed `embedURL` while it waits for approval
-(the panel only approves, and only the version it shows); `show_agent_token` (`id` or unique
+(the panel acts only on the version it shows); `show_agent_token` (`id` or unique
 prefix) shows an agent's request for an approval token, writing nothing, with a signed `embedURL`
 while it waits on the human (its panel shows the request with everything asked checked, and the
 human approves, narrows or denies it there, as with a schedule); `show_signoff` (`id`, a run UUID or unique prefix) shows a
@@ -158,6 +158,14 @@ the exact ask shown); `resources/list` and
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
 returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's
 result. Clients without MCP Apps ignore `_meta` and see the same JSON results as before.
+
+The same app opens in Bots chat and Needs you. It shows the request, the bot's advice and
+the decision buttons together. Choose **Show the whole request** to read a long prompt.
+Every decision names the version shown. Each MCP tool puts the panel address in
+`structuredContent.embedURL`. Bots supplies its own address in
+`_meta["intelligence/review"].embedURL`, valid for 24 hours while the session is live and
+the password unchanged. In Bots you can tick a group of bot changes to decide together,
+undo an applied change or confirm revocation of a live agent token.
 
 The card shows a proposal (operation, workflow, host, repo, summary, run brief, a definition diff
 for updates, the newest active prefill) or a waiting ask (the question, step, drafted reply and
@@ -175,7 +183,7 @@ browser login. Because `embedURL` is returned in the tool result, whoever holds 
 technically has the capability to approve or reject that proposal via `embedURL`; agents should
 still leave approval and rejection to the human rather than calling `embedURL` themselves. The
 same holds for `show_schedule`'s `embedURL`: whoever holds the MCP token can approve that schedule
-through it, so leave approving to the human. The same holds for `show_agent_token`'s `embedURL`: like the
+through it, keep the current model for a model change or delete a never-approved schedule after confirmation. Leave these decisions to the human. The same holds for `show_agent_token`'s `embedURL`: like the
 other mutations' panels it decides inline without asking for the account password (a native form
 post naming the version shown, only keeping or narrowing what was asked), so whoever holds the MCP
 token can approve, narrow or deny that request through it. An agent must never approve a token

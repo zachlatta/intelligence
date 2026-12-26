@@ -762,7 +762,7 @@ def switching(browser):
     expect(app.row("One more thing")).to_be_visible()
     check(app.box.input_value() == "A draft for Scout", "Scout's draft is gone")
     check(app.marked(frame) and not loads, f"the MCP App was loaded again: {loads}")
-    check(frame.get_attribute("sandbox") == "allow-scripts allow-forms allow-same-origin", "the review app's sandbox changed")
+    check(frame.get_attribute("sandbox") == "allow-scripts allow-forms", "the review app's sandbox changed")
     app.page.go_forward()
     expect(app.row("Two things")).to_be_visible()
 
@@ -2888,6 +2888,7 @@ def contrast(browser):
 
 def settle_all():
     """Nothing the demo was seeded with waits on the reader any more."""
+    control("sql", q="DELETE FROM workflow_schedules WHERE status = 'pending_approval'")
     control("sql", q="UPDATE agent_approval_tokens SET request_expires_at = now() WHERE status = 'pending'")
     control("sql", q="UPDATE workflow_proposals SET expires_at = now() WHERE status = 'pending'")
     control("sql", q="UPDATE workflow_runs SET status = 'canceled'")
@@ -2966,10 +2967,11 @@ def addresses(browser):
         else:
             lost.append(route.request.url)
             route.abort("connectionreset")
-    counts = re.compile(r"/api/sql\?q=SELECT%20count")
+    counts = re.compile(r"/api/sql\?q=SELECT%20(?:count|(?:%28|\()SELECT%20count)")
     app.page.route(counts, lose)
     app.page.goto(base + "/workflows")
-    n = sql("SELECT count(*) FROM needs_you WHERE NOT older")[0][0]
+    n = int(sql("SELECT count(*) FROM needs_you WHERE NOT older")[0][0])
+    n += int(sql("SELECT count(*) FROM workflow_schedules WHERE status = 'pending_approval'")[0][0])
     expect(app.page.locator("#nav-sw-bots")).to_have_attribute("title", f"{n} things need you")
     check(len(lost) == 3, f"lost {lost}")
     app.page.unroute(counts)
@@ -2996,8 +2998,17 @@ def propose_run(summary, slots="", prompt=""):
     return sql(f"SELECT id::text FROM workflow_proposals WHERE summary = '{summary}'")[0][0]
 
 
+def review_app(row):
+    row.scroll_into_view_if_needed()
+    return row.frame_locator("iframe.mcp-app-frame")
+
+
+def decision_panel(row):
+    return review_app(row).frame_locator("iframe.embed-frame")
+
+
 def needs_fold(browser):
-    """With 7 rows waiting the first two bots are on a phone's first screen, and a row in use is never folded away."""
+    """With 7 rows waiting the first request fits on a phone's first screen, and a row in use is never folded away."""
     settle_all()
     control("sql", q="UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
     # the tallest there is: a primary bot that asks on 3 lines, and two lines and two buttons in each of the newest rows
@@ -3005,8 +3016,12 @@ def needs_fold(browser):
     for i in range(3):
         add_goal("scout", f"Sort the shelf {i}", "needs_input", f"Which shelf should I sort first, number {i}, or one of the others in the shed?")
     ids = [propose_run(f"Print the garden signs in size {i}") for i in range(3)]
-    app = App(browser, **TALL)
+    app = App(browser, "/account", wait=False, **TALL)
     page = app.page
+    held = []
+    page.route("**/api/bots/stream", lambda route: held.append(route), times=1)
+    page.goto(base + ROOT, wait_until="domcontentloaded")
+    page.evaluate("window.samePage = true")
     asks = page.locator("[data-needs] li[data-need]")
     need = lambda i: page.locator(f"li[data-need-id='{i}']")
     more = page.locator("[data-needs-more]")
@@ -3014,14 +3029,20 @@ def needs_fold(browser):
     expect(page.locator("[data-needs-count]")).to_have_text("7")
     expect(asks).to_have_count(3)
     expect(more).to_have_text("Show 4 more")
-    expect(need(ids[0]).locator("[data-approve]")).to_be_visible()
+    # The address arrives on the stream. Loading the app must leave the next row in place.
+    eventually(lambda: len(held) > 0, "the page asked for the roster", page=page)
+    before = asks.nth(1).bounding_box()["y"]
+    held[0].continue_()
+    # Check the first screen before scrolling to any later, lazy-loaded card.
+    expect(asks.first.frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame").locator("[data-action=approve]")).to_be_visible()
     measure = lambda: page.evaluate("""() => { const at = e => { const r = e.getBoundingClientRect(); return [Math.round(r.top), Math.round(r.bottom)]; };
         const bots = [document.querySelector('[data-hero]'), ...document.querySelectorAll('[data-roster] li[data-bot]')].filter(e => e && e.offsetParent && e.getBoundingClientRect().height);
         return {height: innerHeight, scrolled: document.querySelector('[data-roster] nav').scrollTop, rows: [...document.querySelectorAll('[data-needs] li[data-need]')].map(at), more: at(document.querySelector('[data-needs-more]')), bots: bots.slice(0, 2).map(at),
             targets: [...document.querySelectorAll('[data-needs] li button:not([data-expand]), [data-needs] li a[data-review], [data-needs] li a[data-answer-run], [data-needs-more]')].map(e => Math.round(e.getBoundingClientRect().height * 10) / 10)}; }""")
     seen = measure()
+    check(abs(seen["rows"][1][0] - before) <= 1, f"loading the first request moved the second from {before} to {seen['rows'][1][0]}")
     print("7 rows at 412x915:", json.dumps(seen))
-    check(seen["height"] == 915 and seen["scrolled"] == 0 and len(seen["bots"]) == 2 and seen["bots"][1][1] <= 915, f"the first two bots are not on the first screen: {seen}")
+    check(seen["height"] == 915 and seen["scrolled"] == 0 and seen["rows"][0][1] <= 915, f"first request is not on the first screen: {seen}")
     check(min(seen["targets"]) >= 44, f"touch targets: {seen['targets']}")
     check(page.evaluate(FITS), "the page is wider than the screen")
     if OUT:
@@ -3045,15 +3066,15 @@ def needs_fold(browser):
     # a row open for reading stays, and open, when newer ones arrive above it
     big = propose_run("Print the big garden signs", prompt="Paint every sign green. " * 40)
     expect(need(big)).to_be_visible(timeout=5000)
-    press(need(big).get_by_role("button", name="Read and decide"))
-    expect(need(big).locator("[data-whole-text]")).to_be_visible()
+    press(review_app(need(big)).locator("[data-action=whole]"))
+    expect(review_app(need(big)).locator("[data-whole].expanded")).to_be_visible()
     newer = [propose_run(f"Fold the garden signs {i}") for i in range(4)]
     expect(more).to_have_text("Show 9 more", timeout=5000)
     expect(asks).to_have_count(4)
-    expect(need(big).locator("[data-whole-text]")).to_be_visible()
+    expect(review_app(need(big)).locator("[data-whole].expanded")).to_be_visible()
     # closed, it is not taken away either, until the reader folds the list
-    press(need(big).locator("[data-expand]"))
-    expect(need(big).locator("[data-whole-text]")).to_have_count(0)
+    press(review_app(need(big)).locator("[data-action=whole]"))
+    expect(review_app(need(big)).locator("[data-whole].expanded")).to_have_count(0)
     expect(need(big)).to_be_visible()
     more.tap()
     more.tap()
@@ -3061,23 +3082,37 @@ def needs_fold(browser):
 
     # nor one whose button was just pressed, while the server has yet to answer, or when it refuses
     held = []
-    page.route("**/api/workflow-proposals/*/approve", lambda route: held.append(route))
-    press(need(newer[1]).get_by_role("button", name="Approve"))
+    page.route("**/embed/form/workflow-proposals/*/approve", lambda route: held.append(route))
+    press(decision_panel(need(newer[1])).get_by_role("button", name="Approve"))
     app.until(lambda: len(held) == 1, "the approval was sent")
     for i in range(4, 8):
         propose_run(f"Fold the garden signs {i}")
     expect(page.locator("[data-needs-count]")).to_have_text("17", timeout=5000)
     expect(need(newer[1])).to_be_visible()
     expect(asks).to_have_count(4)
-    held[0].fulfill(status=409, json={"error": "try again"})
-    expect(need(newer[1]).get_by_role("button", name="Approve")).to_be_enabled()
+    # Submit a stale version to exercise the server's real conflict document
+    # and the redraw in the nested frame.
+    req = held[0].request
+    check("revision=1" in req.post_data, "the panel did not name the revision")
+    with page.expect_response(lambda r: r.url == req.url and r.request.method == "POST") as reply:
+        held[0].continue_(post_data=req.post_data.replace("revision=1", "revision=2"))
+    check(reply.value.status == 409, "the stale version was not refused")
+    redrawn = decision_panel(need(newer[1]))
+    try:
+        expect(redrawn.get_by_role("button", name="Approve")).to_be_enabled()
+    except AssertionError:
+        print("After conflict:", review_app(need(newer[1])).locator(".embed-slot").evaluate(
+            "e => [e.className, e.textContent, e.querySelector('iframe')?.className]"))
+        print("Panel states:", [f.locator("#embed").get_attribute("data-state") for f in page.frames if f.locator("#embed").count()])
+        raise
+    expect(redrawn.locator("#approve-form input[name=revision]")).to_have_value("1")
     expect(need(newer[1])).to_be_visible()
-    page.unroute("**/api/workflow-proposals/*/approve")
+    page.unroute("**/embed/form/workflow-proposals/*/approve")
     app.done()
 
 
 def needs_cut(browser):
-    """Clipped Needs you rows stay on Read across load, list updates, and landscape/portrait rotation, with or without advice."""
+    """The same panel handles long and short requests across rotations, with and without advice."""
     settle_all()
     control("sql", q="UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
     long_plain = propose_run(
@@ -3105,46 +3140,18 @@ def needs_cut(browser):
     page.locator("[data-needs-more]").tap()
     expect(page.locator("[data-needs] li[data-need]")).to_have_count(4)
 
-    def assert_portrait(label):
-        app.still()
-        for pid in (long_plain, long_advised):
+    for width, height in [(412, 915), (915, 412), (412, 915)]:
+        page.set_viewport_size({"width": width, "height": height})
+        # These rows load as they come into view. Read from the top so each
+        # earlier frame has its measured height before locating the next.
+        for pid in (short_advised, long_advised, short_plain, long_plain):
             row = need(pid)
-            expect(row.locator("[data-look]")).to_be_visible()
-            expect(row.locator("[data-approve]")).to_have_count(0)
-            expect(row.locator("[data-not-now]")).to_have_count(0)
-            clipped = row.locator("[data-ask]").evaluate("el => el.scrollHeight > el.clientHeight + 1")
-            check(clipped, f"{label}: expected {pid} to be clipped at 412x915")
-        for pid in (short_plain, short_advised):
-            row = need(pid)
-            expect(row.locator("[data-approve]")).to_be_visible()
-            expect(row.locator("[data-not-now]")).to_be_visible()
-            expect(row.locator("[data-look]")).to_have_count(0)
-        expect(need(long_advised).locator("[data-advice]")).to_contain_text("Approve.")
-        expect(need(short_advised).locator("[data-advice]")).to_contain_text("Approve.")
-
-    # 1. Right after initial load at 412x915
-    assert_portrait("initial load")
-
-    # 2. After a live list update arrives over the stream
-    extra = propose_run("Check greenhouse temperature")
-    expect(need(extra)).to_be_visible(timeout=5000)
-    assert_portrait("after list update")
-
-    # 3a. Widen single-column viewport (700x412) -> long rows fit on 2 lines and flip to Approve/Not now
-    page.set_viewport_size({"width": 700, "height": 412})
-    for pid in (long_plain, long_advised):
-        expect(need(pid).locator("[data-approve]")).to_be_visible(timeout=3000)
-        expect(need(pid).locator("[data-look]")).to_have_count(0)
-
-    # 3b. Turn phone to landscape (915x412, two-column split where sidebar is narrow) -> clipped rows return to Read
-    page.set_viewport_size({"width": 915, "height": 412})
-    for pid in (long_plain, long_advised):
-        expect(need(pid).locator("[data-look]")).to_be_visible(timeout=3000)
-        expect(need(pid).locator("[data-approve]")).to_have_count(0)
-
-    # 4. Turn back to portrait (412x915) -> clipped rows stay on Read, fitting rows show Approve/Not now
-    page.set_viewport_size({"width": 412, "height": 915})
-    assert_portrait("after landscape -> portrait")
+            panel = decision_panel(row)
+            expect(panel.locator("[data-action=approve]")).to_be_visible()
+            expect(panel.locator("[data-action=reject]")).to_be_visible()
+            expect(row.locator("[data-approve], [data-look]")).to_have_count(0)
+        for pid in (long_advised, short_advised):
+            expect(review_app(need(pid)).locator("[data-advice]")).to_contain_text("Approve.")
     app.done()
 
 
@@ -3218,16 +3225,18 @@ def _needs(browser, screens):
         expect(need(run).locator("time")).to_have_text("3h")
         expect(need(goal).locator("[data-asker]")).to_have_text("Scout")
         tall = page.evaluate("""() => [...document.querySelectorAll('[data-needs] > ul [data-need]')].flatMap(row => {
+            if (row.querySelector("iframe")) return [];
             const lines = s => { const e = row.querySelector(s); return Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)); };
             const n = lines('[data-asker]') + lines('[data-ask]');
             return n > 3 ? [row.innerText + ' ' + n] : []; })""")
         check(not tall, f"rows over 3 lines: {tall}")
         check(page.evaluate(FITS), "the page is wider than the screen")
 
-        # what needs a closer look has no one-tap button: it opens its page
+        # Secrets and broad permissions are reviewed inside the app.
         for i, url in [(secret, f"/workflow-proposals/{secret}"), (wide, f"/agent-tokens#token-{wide}")]:
+            need(i).scroll_into_view_if_needed()
             expect(need(i).locator("[data-approve]")).to_have_count(0)
-            expect(need(i).locator("[data-review]")).to_have_attribute("href", url)
+            expect(review_app(need(i)).locator(".card-summary")).to_be_visible()
         # a plain question on a waiting run opens in place, Cancel and header collapse close it even with a draft,
         # and it keeps its typed draft across waiting -> running -> waiting (new ask) before answering in the row
         press(need(run).locator("[data-answer-run]"))
@@ -3257,29 +3266,24 @@ def _needs(browser, screens):
         expect(need(run)).to_have_count(0)
         check(sql(f"SELECT status FROM workflow_runs WHERE id = '{run}'") != [["waiting"]], "the run was not answered")
 
-        # what a row cannot show in full opens in place, and is decided from there: two taps
-        expect(need(big).locator("[data-asker]")).to_have_text("Scout (claimed)")
-        for i, yes, words, facts in [(narrow, "Approve", reason, {"Asks": f"May I answer asks for Paint the shed {n}, for 2 hours?"}),
-                                     (big, "Start this run", prompt, {"What": f"Print the big garden signs {n}", "Workflow": "Task from Intelligence", "Computer": "host-1"})]:
+        # A waiting request in the list uses the same panel as in chat.
+        for i, words in [(narrow, reason), (big, prompt)]:
             row = need(i)
+            row.scroll_into_view_if_needed()
             expect(row.locator("[data-approve], [data-not-now]")).to_have_count(0)
-            press(row.get_by_role("button", name="Read and decide"))
-            expect(row.get_by_role("button", name=yes)).to_be_visible()
-            for label, value in facts.items():
-                expect(row.locator(f"[data-fact='{label}']")).to_have_text(value)
-            check(row.locator("[data-whole-text]").evaluate("e => e.textContent") == words, "the row does not show all of the words")
+            expect(decision_panel(row).locator("[data-action=approve]")).to_be_visible()
+            app_card = review_app(row)
+            expect(app_card.locator("[data-whole]")).to_contain_text(words)
             check(page.evaluate(FITS), "an open row is wider than the screen")
-            small = row.locator("button, a").evaluate_all("list => list.map(e => e.getBoundingClientRect().height)")
-            check(not screen or min(small) >= 44, f"touch targets of an open row: {small}")
-        box = need(big).locator("[data-whole-text]")
-        check(box.evaluate("e => e.scrollHeight > e.clientHeight && e.clientHeight < innerHeight / 2"), "a long prompt does not scroll inside its row")
-        expect(need(big).locator("[data-fact=Repository]")).not_to_be_empty()
+        press(review_app(need(big)).locator("[data-action=whole]"))
+        box = review_app(need(big)).locator("[data-whole]")
+        check(box.evaluate("e => e.scrollHeight > e.clientHeight"), "a long prompt does not scroll inside its row")
         if OUT:
             need(big).screenshot(path=f"{OUT}/needs-open-{'phone' if screen else 'desktop'}.png")
         # news of others does not close it
         control("sql", q=f"UPDATE agent_approval_tokens SET status = 'denied', decided_at = now() WHERE id = '{narrow}'")
         expect(need(narrow)).to_have_count(0, timeout=5000)
-        press(need(big).get_by_role("button", name="Start this run"))
+        press(decision_panel(need(big)).locator("[data-action=approve]"))
         expect(need(big)).to_have_count(0)
         check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{big}'") == [["applied"]], "the run was not started")
         control("sql", q="UPDATE workflow_runs SET status = 'canceled' WHERE title <> 'x'")
@@ -3296,11 +3300,12 @@ def _needs(browser, screens):
         # one tap settles a plain ask, and the server has the decision
         if OUT:
             page.screenshot(path=f"{OUT}/needs-{'phone' if screen else 'desktop'}.png")
+        need(plain).scroll_into_view_if_needed()
         if n == 0:
-            press(need(plain).get_by_role("button", name="Not now"))
+            press(decision_panel(need(plain)).get_by_role("button", name="Not now"))
             want = "rejected"
         else:
-            press(need(plain).get_by_role("button", name="Approve"))
+            press(decision_panel(need(plain)).get_by_role("button", name="Approve"))
             want = "applied"
         expect(need(plain)).to_have_count(0)
         check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{plain}'") == [[want]], f"the proposal is not {want}")
@@ -3447,7 +3452,9 @@ def offline(browser):
     att_row = app.row("With attachment offline")
     expect(att_row.locator("[data-out=waiting]")).to_contain_text("Will send when you're back online")
     app.ctx.set_offline(False)
-    app.page.reload()
+    offline_page = app.page.reload()
+    assert offline_page.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in offline_page.headers.get("content-security-policy", "")
     app.page.evaluate("window.samePage = true")
     expect(app.row("With attachment offline")).to_have_attribute("data-kind", "message", timeout=10000)
     expect(app.row("With attachment offline").get_by_role("button", name="lift.txt")).to_be_visible()
@@ -3669,6 +3676,8 @@ def saved_cards(browser):
             live: { [turn]: { turnId: turn, text: '', html: '', doing: 'Running tests', steps: [] } }, bot: { ...t.bot, activeTurnId: turn, activeTurnStatus: 'running' } }));
     }""", [chief, turn])
     slow[0] = True
+    app.page.locator("[data-hero] a").scroll_into_view_if_needed()
+    app.still()
     app.page.locator("[data-hero] a").tap()
     expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
     expect(cards).to_have_count(2)
@@ -3678,7 +3687,8 @@ def saved_cards(browser):
         frame = cards.nth(n)
         frame.evaluate("f => f.scrollIntoView({ block: 'center' })")
         if n == here:
-            expect(approve(n)).to_be_visible()  # it is drawn, and does nothing
+            expect(inside(n).locator(".card-summary")).to_be_visible()
+            expect(inside(n).locator("iframe.embed-frame")).to_have_count(0)
         else:
             expect(inside(n).locator(".decided-line")).to_be_visible()
         app.still()
@@ -3997,7 +4007,7 @@ def typed_card(browser):
         app.chat.get_by_role("button", name="Send").tap()
 
     def from_card(app, words):
-        app.page.frames[1].evaluate("text => parent.postMessage({ jsonrpc: '2.0', id: 'typed-card', method: 'ui/message', params: { content: [{ type: 'text', text }] } }, '*')", words)
+        app.chat.frame_locator("iframe.mcp-app-frame").locator("#app").evaluate("(_, text) => parent.postMessage({ jsonrpc: '2.0', id: 'typed-card', method: 'ui/message', params: { content: [{ type: 'text', text }] } }, '*')", words)
 
     lost = []
     for copy in [True, False]:
@@ -4947,7 +4957,7 @@ def deployed(browser):
     first = kept()
     version = lambda: app.page.evaluate("""() => [document.documentElement.dataset.js ?? '1', getComputedStyle(document.documentElement).getPropertyValue('--css').trim() || '1']""")
     loads = []
-    app.page.on("framenavigated", lambda f: loads.append(f.url))
+    app.page.on("framenavigated", lambda f: loads.append(f.url) if f == app.page.main_frame else None)
     app.page.goto("about:blank")  # a page that is open has the browser fetch the new version when it is idle, so the next would open with that
     loads.clear()
     control("deploy", version=2)
@@ -5299,7 +5309,8 @@ def owner_main(browser):
         expect(need.locator("[data-ask]")).to_contain_text("Which place for the picnic? Maple Park is free")
         expect(need.locator("[data-more-waiting]")).to_have_text("1 more waits")
         expect(need.locator("[data-advice]")).to_have_count(0)
-        expect(app.page.locator("[data-need=permission] [data-advice]").first).to_have_text("Chief: Look first. It covers every run, not only this deploy.")
+        permission = app.page.locator(f'[data-need=permission][data-need-id="{request}"]')
+        expect(review_app(permission).locator("[data-advice]")).to_have_text("Chief: Look first. It covers every run, not only this deploy.")
         if name == "phone":
             expect(row.locator("[data-unread]")).to_have_text("4")  # its answer and three posts, none from the background
         if OUT:
@@ -5460,7 +5471,8 @@ def requests(browser):
                 "list => list.filter(e => e.offsetParent).map(e => [e.innerText, e.getBoundingClientRect().height])")
             check(not size or all(h >= 44 for _, h in small), f"{what}: touch targets {small}")
 
-        signs = propose_run(f"Print the garden signs ({screen})", prompt="Print twelve signs for the vegetable beds.\n\nUse the weatherproof card, and leave the back blank so that they can be turned next year.")
+        lines = [f"Print sign {i} for vegetable bed {i}." for i in range(1, 13)]
+        signs = propose_run(f"Print the garden signs ({screen})", prompt="\n".join(lines) + "\n\nUse the weatherproof card, and leave the back blank so that they can be turned next year.")
         labels = propose_run(f"Order plant labels ({screen})")
         # the first names no request, but links to it; the second names it
         ask("Print the new signs?", f"The old ones cannot be read any more. Twelve cost 30, and are ready by Friday. I would do it before the open day. [The proposal]({base}/workflow-proposals/{signs})")
@@ -5468,11 +5480,10 @@ def requests(browser):
         expect(asks).to_have_count(2, timeout=6000)
         row = page.locator(f"li[data-need-id='{signs}']")
         expect(row).to_have_attribute("data-need", "proposal")
-        expect(row.locator("[data-asker]")).to_have_text("Scout")
-        expect(row.locator("[data-ask]")).to_contain_text(f"Print the garden signs ({screen})")
+        expect(review_app(row).locator("[data-whole]")).to_contain_text(f"Print the garden signs ({screen})")
         expect(row.locator("[data-post-words]")).to_contain_text("Print the new signs? The old ones cannot be read any more.")
         expect(row.locator("[data-answer], [data-dismiss], [data-approve]")).to_have_count(0)
-        expect(row.locator("[data-look]")).to_have_text("Read")  # before Approve, as without the post
+        expect(decision_panel(row).locator("[data-action=approve]")).to_be_visible()
         fits("the list")
         shot("list-before")
 
@@ -5480,8 +5491,8 @@ def requests(browser):
         app.open("scout")
         post = app.chat.locator("[data-post=decision]").last
         card = post.locator("[data-post-request]")
-        expect(card.locator("[data-ask]")).to_contain_text(f"Print the garden signs ({screen})")
-        check(card.locator("button:not(.copy-message)").all_inner_texts() == ["Read", "Reply"], f"buttons: {card.locator('button').all_inner_texts()}")
+        expect(review_app(card).locator("[data-whole]")).to_contain_text(f"Print the garden signs ({screen})")
+        check(card.locator("button:not(.copy-message)").all_inner_texts() == ["Reply"], f"buttons: {card.locator('button').all_inner_texts()}")
         expect(post.get_by_role("button", name="Dismiss")).to_have_count(0)
         fits("the chat")
         shot("post-before")
@@ -5489,11 +5500,11 @@ def requests(browser):
         expect(app.chat.locator("[data-answering]")).to_contain_text("Print the new signs?")
         expect(app.box).to_be_focused()
         app.chat.get_by_role("button", name="Do not answer this post").click()
-        press(card.locator("[data-look]"))
-        expect(card.locator("[data-whole-text]")).to_contain_text("leave the back blank")
+        press(review_app(card).locator("[data-action=whole]"))
+        expect(review_app(card).locator("[data-whole-text]")).to_contain_text("leave the back blank")
         fits("read in the chat")
         shot("post-read")
-        press(card.get_by_role("button", name="Start this run"))
+        press(decision_panel(card).locator("[data-action=approve]"))
         expect(post.locator("[data-closed]")).to_have_text("Approved")
         expect(card).to_have_count(0)
         check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{signs}'") == [["applied"]], "the run was not started")
@@ -5503,7 +5514,7 @@ def requests(browser):
         control("pass")
         post = app.chat.locator("[data-post=decision]").last
         expect(post).to_contain_text("Order the labels too?")
-        check(post.locator("[data-post-request] button").all_inner_texts() == ["Approve", "Not now", "Reply"], "a request shown whole is settled in one tap")
+        check(post.locator("[data-post-request] button").all_inner_texts() == ["Reply"], "the host only offers Reply")
         api("POST", f"/api/workflow-proposals/{labels}/reject", {"reason": "Not now"})
         expect(post.locator("[data-closed]")).to_have_text("Not now")
         expect(post.locator("button:not(.copy-message)")).to_have_count(0)
@@ -5653,6 +5664,7 @@ def outliner(browser):
 
 
 def _outliner_password(browser, cases):
+    settle_all()
     chief = main_thread("chief")
     control("outliner")
     api("POST", "/api/bots/chief/messages", {"text": "Propose the example contract"})

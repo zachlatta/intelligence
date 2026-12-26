@@ -557,6 +557,33 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 		ReflectEnabled:        reflects, ReflectEveryHours: cmp.Or(s.ReflectEveryHours, every), TurnLimitMinutes: limit, MaxGoals: goals}, now)
 }
 
+// updateTx locks the bot that a bot_update proposal changes, and reads both sides of the change. stale: the bot is
+// not, or no longer, as the proposal was made from.
+func updateTx(ctx context.Context, tx pgx.Tx, account int64, botID string, beforeJSON, proposedJSON []byte) (b Bot, before, proposed BotSnapshot, stale bool, err error) {
+	if err = errors.Join(json.Unmarshal(beforeJSON, &before), json.Unmarshal(proposedJSON, &proposed)); err != nil {
+		return
+	}
+	b, err = loadBot(ctx, tx, account, botID, true)
+	if errors.Is(err, ErrNotFound) {
+		return b, before, proposed, true, nil
+	}
+	if err != nil {
+		return
+	}
+	if before.UpdatedAt == nil || !b.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(before.UpdatedAt.UTC().Truncate(time.Microsecond)) {
+		return b, before, proposed, true, nil
+	}
+	paths := touchedFilePaths(before.Files, proposed.Files)
+	files, err := loadBotFileContentsTx(ctx, tx, b.ID, paths)
+	return b, before, proposed, err == nil && !filesEqual(files, before.Files, paths), err
+}
+
+// StaleUpdateTx is whether a bot_update proposal can no longer be applied because the bot changed. It changes nothing.
+func (s *Store) StaleUpdateTx(ctx context.Context, tx pgx.Tx, account int64, botID string, beforeJSON, proposedJSON []byte) (bool, error) {
+	_, _, _, stale, err := updateTx(ctx, tx, account, botID, beforeJSON, proposedJSON)
+	return stale, err
+}
+
 // ApplyProposalTx applies an approved bot_create, bot_update, bot_delete or bot_unarchive proposal atomically.
 func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (string, []byte, bool, error) {
 	actor := Actor{Name: actorName, Origin: OriginOwner}
@@ -643,34 +670,14 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		return id, afterJSON, false, nil
 
 	case "bot_update":
-		var before, proposed BotSnapshot
-		if err := json.Unmarshal(beforeJSON, &before); err != nil {
-			return "", nil, false, err
-		}
-		if err := json.Unmarshal(proposedJSON, &proposed); err != nil {
-			return "", nil, false, err
-		}
-		b, err := loadBot(ctx, tx, account, botID, true)
-		if errors.Is(err, ErrNotFound) {
-			return "", nil, true, nil
-		}
-		if err != nil {
-			return "", nil, false, err
-		}
-		if before.UpdatedAt == nil || !b.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(before.UpdatedAt.UTC().Truncate(time.Microsecond)) {
-			return "", nil, true, nil
+		b, before, proposed, stale, err := updateTx(ctx, tx, account, botID, beforeJSON, proposedJSON)
+		if err != nil || stale {
+			return "", nil, stale, err
 		}
 		if proposed.oldPrompt() && !before.oldPrompt() {
 			return "", nil, false, toWorkflowErr(errOldPromptGone)
 		}
 		paths := touchedFilePaths(before.Files, proposed.Files)
-		curFiles, err := loadBotFileContentsTx(ctx, tx, b.ID, paths)
-		if err != nil {
-			return "", nil, false, err
-		}
-		if !filesEqual(curFiles, before.Files, paths) {
-			return "", nil, true, nil
-		}
 		var demotedPrimaryID string
 		if proposed.Primary {
 			if demotedPrimaryID, err = demoteOtherPrimary(ctx, tx, account, b.ID, now); err != nil {

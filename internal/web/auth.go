@@ -29,6 +29,7 @@ const pagesDroppedCookie = "intelligence_pages"
 // it reads goes through its own Postgres role, so it sees only its own rows.
 type viewer struct {
 	acct         accounts.Account
+	mcpTokenID   string
 	sessionID    string
 	device       string
 	clientAddr   string
@@ -479,5 +480,28 @@ func (a *app) changePassword(v viewer) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// Header.Get cannot distinguish an empty value from absence.
+func hasHeader(h http.Header, name string) bool {
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// panelStream sends signed addresses only to the browser session that opened it.
+func (a *app) panelStream(h func(viewer) http.HandlerFunc) http.HandlerFunc {
+	read := a.read(h)
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		if hasHeader(r.Header, "Authorization") {
+			http.Error(w, "browser session required", http.StatusUnauthorized)
+			return
+		}
+		read(w, r)
 	}
 }

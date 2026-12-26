@@ -7,9 +7,9 @@ import type { BotRosterRow, BotsNextBoot, BotsNextPreset, NeedsYou, NeedsYouRow 
 const BOOT: Required<Omit<BotsNextBoot, "outliner">> = {
   version: "", account: "", roster: { bots: [] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 30_000,
 };
-const NEEDS: Required<NeedsYou> = BOOT.needs;
-// A zero exposure revision is omitted, as on older pages.
-const NEED: Required<Omit<NeedsYouRow, "exposureRevision">> = {
+const NEEDS: Required<Omit<NeedsYou, "groupResults">> = BOOT.needs;
+// A zero exposure revision is omitted, as on older pages. The first page has no card.
+const NEED: Required<Omit<NeedsYouRow, "card" | "exposureRevision" | "passReason">> = {
   kind: "", id: "", botId: "", threadId: "", asker: "", askerKind: "", askerVerified: false, askerRunId: "", askerHost: "", askerClaimed: "",
   reason: "", operation: "", groupKey: "", groupCount: 0, botUpdate: null, text: "", action: "", revision: 0, askedAt: "", older: false,
   adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "",

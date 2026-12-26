@@ -34,6 +34,14 @@
 {{else if eq .State "not-found"}}
   <p class="muted">Agent token request not found in {{.Username}}’s account.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if .CanRevoke}}
+  <form method="post" data-native action="/embed/form/agent-tokens/{{.TokenID}}/revoke">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="version" value="{{.Version}}">
+    <input type="hidden" name="compact" value="1">
+    <button type="submit" data-action="revoke" data-confirm="Revoke access?">Revoke</button>
+  </form>
+  <p id="err" role="alert">{{.Error}}</p>
 {{else if and .Compact .Pending}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
   {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}). Open it in Intelligence to review it all.</p>{{end}}

@@ -153,11 +153,11 @@ func TestTheEmbeddedCardWarnsAboutABox(t *testing.T) {
 		}
 		return n
 	}
-	call(t, anon(h), http.MethodPost, path, "token="+tok, form)
+	call(t, anon(h), http.MethodPost, path, "revision=1&token="+tok, form)
 	if count() != 0 {
 		t.Fatal("approved without the acceptance")
 	}
-	rec = call(t, anon(h), http.MethodPost, path, "acceptNoLogins=true&token="+tok, form)
+	rec = call(t, anon(h), http.MethodPost, path, "revision=1&acceptNoLogins=true&token="+tok, form)
 	if count() != 1 {
 		t.Fatalf("accepted approve = %d %s %s", rec.Code, rec.Header().Get("Location"), rec.Body)
 	}

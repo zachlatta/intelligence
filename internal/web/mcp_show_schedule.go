@@ -16,7 +16,7 @@ import (
 
 func scheduleMCPTools() []mcpTool {
 	return []mcpTool{
-		{"show_schedule", "Show a workflow schedule in this account, by id or unique prefix, for the human to review: when they ask what needs their input, call this for each schedule waiting for approval (an agent's host key made or changed it: status pending_approval, or paused with approved_at NULL; or an approved one with pending_model set, which keeps firing with its current model while a new one waits). Returns id, name, status, needsApproval, scheduleURL and, while it needs approval and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that schedule, so the MCP App card frames an inline Approve button. It changes nothing; the embedURL only approves the version it shows (no pause, edit or delete).", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_schedules.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
+		{"show_schedule", "Show a workflow schedule in this account, by id or unique prefix, for the human to review: when they ask what needs their input, call this for each schedule waiting for approval (an agent's host key made or changed it: status pending_approval, or paused with approved_at NULL; or an approved one with pending_model set, which keeps firing with its current model while a new one waits). Returns id, name, status, needsApproval, scheduleURL and, while it needs approval and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that schedule, so the MCP App card frames an inline Approve button. It changes nothing; the human can approve the version shown, keep the current model for a model change, or delete a never-approved schedule after confirmation.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_schedules.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 	}
 }
 
@@ -80,7 +80,7 @@ func (a *app) mcpShowSchedule(r *http.Request, account int64, ref string) (map[s
 	res := map[string]any{"id": s.ID, "name": s.Name, "status": s.Status, "needsApproval": needs,
 		"scheduleURL": requestOrigin(a.cfg, r) + "/schedules/" + s.ID}
 	if needs {
-		if embedURL := a.embedScheduleURL(account, s.ID); embedURL != "" {
+		if embedURL := a.embedScheduleURL(r, account, s.ID); embedURL != "" {
 			res["embedURL"] = embedURL
 		}
 	}

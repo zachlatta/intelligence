@@ -10,7 +10,7 @@ import { copyButton, copyText, messageText, SAID_MS, tableText } from "./copy";
 import { hitInDetails, splitDetails } from "./details";
 import { colour, colourSoon } from "./highlight";
 import { patchHTML } from "./html";
-import { cardURL, holdsRequest, needKey, requestAlone } from "./needs";
+import { cardURL, holdsRequest, needKey, requestAlone, withGroupResults } from "./needs";
 import { PostRequest } from "./needsyou";
 import { isOutlinerCard, OutlinerCard } from "./outliner_card";
 import { sharedPictures } from "./pictures";
@@ -94,9 +94,11 @@ function dress(n: ChildNode): ChildNode {
  * knows nothing of the copy's. A live card that a saved copy shows again for a while (Engine.jumpToLatest)
  * is only held meanwhile: its frame, and what was typed in it, stay.
  */
-export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStreamCard; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
+export const McpApp = memo(function McpApp({ card, saved, send, onUse }: { card: BotStreamCard; onUse?: (active: boolean) => void; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
+  const useRefCallback = useRef(onUse);
+  useRefCallback.current = onUse;
   const sendRef = useRef(send);
   sendRef.current = send;
   const cardRef = useRef(card);
@@ -109,6 +111,8 @@ export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStr
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
       sendMessage: (text) => sendRef.current(text),
+      renew: () => engine.reconnect(),
+      onUse: (active) => useRefCallback.current?.(active),
       onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },
     });
     app.iframe.style.height = height.current;
@@ -222,6 +226,7 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
 /** BotReply is a bot's reply, live (turn), posted (message) or, with neither, cut short with its turn (did). One for another bot (to) shows only what is being done: it will be folded. */
 function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; earlier: boolean; did?: BotStreamTurn; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
   const { message, turn, steps, did, to, chat, post } = props;
+  const results = useApp((s) => message?.cards?.length ? s.needs.groupResults : undefined);
   const html = to ? "" : props.html;
   const arrives = useRef(turn !== null && !html); // its first words come while the reader looks on
   const ended = message?.createdAt ?? did?.finishedAt;
@@ -232,7 +237,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       {post && <PostReason post={post} chat={chat} />}
       {html && <ReplyText html={html} arrives={arrives.current} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
-      {message?.cards?.map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />))}
+      {withGroupResults(message?.cards ?? [], results).map((c) => c.appUrl && (isOutlinerCard(c) ? <OutlinerCard key={c.id} card={c} /> : <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />))}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
       )}

@@ -8,7 +8,7 @@
 // own. When PUBLIC_URL is configured and the tool result includes a presigned, proposal-scoped
 // embedURL, it frames Intelligence's /embed/workflow-proposals/{id} panel so the human can approve
 // or reject inline without cookies or browser login (for a show_schedule result, a schedule-scoped
-// embedURL frames /embed/workflow-schedules/{id}, which only approves); otherwise its main button asks the host to
+// embedURL frames /embed/workflow-schedules/{id}); otherwise its main button asks the host to
 // open the proposal's review page or the run page (ui/open-link), where the human acts in a
 // signed-in browser, and the card follows the outcome by polling.
 // For a show_agent_token result (an agent's request for an approval token) it shows who asked,
@@ -22,16 +22,14 @@
 // link signed for that one ask, where Approve sign-off and a separate Reply each take the account
 // password typed into that frame. Once the run no longer waits on that ask it says so and frames
 // nothing: a later ask needs show_signoff again.
-// Inside Intelligence's own bot chat (compactMode: the host names itself intelligence-bot-chat) it
-// draws compactly instead (renderCompact): a sentence, then the whole request (a long text scrolls in
-// its own box, which says so) with the panel's buttons under it, and one line once decided. The panel's
-// place is kept from the start and its frame is loaded when the card comes near the screen.
+// An inline host can request the compact layout (renderCompact) in its review context.
 // It reads through the host's tools/call bridge with the read-only query tool, named as the host
 // knows it: a proxy that lists tools as <prefix>query (PDW's intelligence__query, for one) shows the
 // card its own tool's prefixed name in hostContext.toolInfo, and the card calls <prefix>query.
 // All text it shows is set with textContent, never parsed as HTML.
 
 import { botSummaries, botWords, lineDiff, longChange, NO_REASON, TOO_LARGE_DIFF } from "./lib/botchange";
+import { PANEL_PX } from "./lib/review_size";
 
 const APP_PROTOCOL = "2026-01-26";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -69,17 +67,12 @@ interface State {
   readError: string;
   refreshFailures: number;
   refreshWarning: string;
-  actionError: string;
-  actionBusy: boolean;
   deferred: boolean;
   detailsOpen: boolean;
-  confirmRevoke: boolean;
   changedWhileOpen: boolean;
   checkedAt: Date | null;
   polling: boolean;
   unfamiliar: string[]; // what about an agent token request the card cannot show
-  groupExcluded: Record<string, true>;
-  groupOutcomes: Record<string, { status: string; message?: string }> | null;
 }
 
 const state: State = {
@@ -92,17 +85,12 @@ const state: State = {
   readError: "",
   refreshFailures: 0,
   refreshWarning: "",
-  actionError: "",
-  actionBusy: false,
   deferred: false,
   detailsOpen: false,
-  confirmRevoke: false,
   changedWhileOpen: false,
   checkedAt: null,
   polling: false,
   unfamiliar: [],
-  groupExcluded: {},
-  groupOutcomes: null,
 };
 
 const host: Window = window.parent;
@@ -267,16 +255,13 @@ function applyHostContext(ctx: Obj): void {
 // onToolResult finds what the result is about: a proposal propose_mutation queued, or the
 // proposal or waiting ask a workflow_prefill suggested something for.
 function onToolResult(result: Obj): void {
+  const previous = state.target;
   state.target = null;
   state.toolError = "";
-  state.actionError = "";
   state.deferred = false;
   state.detailsOpen = false;
-  state.confirmRevoke = false;
   state.changedWhileOpen = false;
   state.unfamiliar = [];
-  state.groupExcluded = {};
-  state.groupOutcomes = null;
   if (result.isError === true) {
     const content = Array.isArray(result.content) ? result.content : [];
     const text = content.map((c) => (isObj(c) && c.type === "text" ? str(c.text) : "")).join("\n").trim();
@@ -285,28 +270,34 @@ function onToolResult(result: Obj): void {
     return;
   }
   const sc = isObj(result.structuredContent) ? result.structuredContent : {};
+  const review = isObj(result._meta) ? result._meta["intelligence/review"] : undefined;
+  const address = (isObj(review) && str(review.embedURL)) || str(sc.embedURL);
   const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL) || str(sc.agentTokenURL) || str(sc.signoffURL));
   if (str(sc.signoffURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
     const ask = typeof sc.askEventId === "number" && Number.isSafeInteger(sc.askEventId) && sc.askEventId > 0 ? sc.askEventId : 0;
-    const embed = ask ? safeEmbedURL(str(sc.embedURL), id, "signoffs") : "";
+    const embed = ask ? safeEmbedURL(address, id, "signoffs") : "";
     state.target = { kind: "signoff", id, ask, prefillId: "", url, embedUrl: embed && new URL(embed).searchParams.get("ask") === String(ask) ? embed : "" };
   } else if (str(sc.agentTokenURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "agent_token", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "agent-tokens") };
+    state.target = { kind: "agent_token", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id, "agent-tokens") };
   } else if (str(sc.scheduleURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "schedule", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "workflow-schedules") };
+    state.target = { kind: "schedule", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id, "workflow-schedules") };
   } else if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "proposal", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
+    state.target = { kind: "proposal", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(address, id) || safeEmbedURL(address, id, "bot-groups") };
   } else if (sc.target === "proposal" && UUID_RE.test(str(sc.proposalId))) {
     const id = str(sc.proposalId);
-    state.target = { kind: "proposal", id, ask: 0, prefillId: uuidOr(sc.id), url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
+    state.target = { kind: "proposal", id, ask: 0, prefillId: uuidOr(sc.id), url, embedUrl: safeEmbedURL(address, id) || safeEmbedURL(address, id, "bot-groups") };
   } else if (sc.target === "ask" && UUID_RE.test(str(sc.runId))) {
     state.target = { kind: "ask", id: str(sc.runId), ask: 0, prefillId: uuidOr(sc.id), url, embedUrl: "" };
   } else {
     state.toolError = "This result has no proposal, run or schedule to show.";
+  }
+  if (previous && (previous.id !== state.target?.id || previous.kind !== state.target.kind || previous.ask !== state.target.ask || previous.embedUrl !== state.target.embedUrl)) {
+    state.details = state.status = state.prefill = null;
+    requestChanged();
   }
   render();
   if (state.target) {
@@ -329,7 +320,7 @@ function safeURL(raw: string): string {
   }
 }
 
-function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "workflow-schedules" | "agent-tokens" | "signoffs" = "workflow-proposals"): string {
+function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "workflow-schedules" | "agent-tokens" | "signoffs" | "bot-groups" = "workflow-proposals"): string {
   if (!raw || !EMBED_ORIGIN) return "";
   try {
     const u = new URL(raw);
@@ -395,7 +386,7 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
        CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(
          (SELECT jsonb_agg(jsonb_build_object(
             'proposalId', m.proposal_id::text, 'revision', m.revision,
-            'botId', coalesce(m.bot_id::text, ''), 'botSlug', m.bot_slug, 'botName', m.bot_name, 'botEmoji', m.bot_emoji,
+            'botId', coalesce(m.bot_id::text, ''), 'botSlug', m.bot_slug, 'botName', m.bot_name,
             'summary', m.summary, 'reason', m.reason,
             'adviceBotName', m.advice_bot_name, 'adviceVerdict', m.advice_verdict,
             'adviceReason', m.advice_reason, 'adviceAboutSelf', m.advice_about_self,
@@ -486,8 +477,8 @@ ORDER BY created_at DESC, id LIMIT 1`;
 const SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
        s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
        s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason, s.runs_may_end,
-       CASE WHEN s.pending_model IS NOT NULL THEN jsonb_build_object('modelGroup', s.orchestrator_model_group,
-         'provider', s.orchestrator_provider, 'model', s.orchestrator_model, 'thinking', s.orchestrator_thinking) END AS model_now,
+       s.queue_priority, s.catch_up_seconds, jsonb_build_object('modelGroup', s.orchestrator_model_group,
+         'provider', s.orchestrator_provider, 'model', s.orchestrator_model, 'thinking', s.orchestrator_thinking) AS model_now,
        s.pending_model, (SELECT jsonb_object_agg(t, g.name) FROM model_groups g, unnest(g.token || g.token_aliases) t WHERE g.deleted_at IS NULL) AS group_names,
        floor(extract(epoch from s.updated_at) * 1000000)::bigint::text AS version_us,
        coalesce(
@@ -563,17 +554,11 @@ const AGENT_TOKEN_ACTIONS: Record<string, string> = {
 const AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
 const AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
 
-function emptyValue(v: Json | undefined): boolean {
-  if (v === null || v === undefined || v === false || v === 0 || v === "") return true;
-  if (Array.isArray(v)) return v.length === 0;
-  return isObj(v) && Object.keys(v).length === 0;
-}
-
 function strings(v: Json | undefined): string[] {
   return Array.isArray(v) ? v.map((x) => str(x)) : [];
 }
 
-// agentTokenRow flattens the read: the request's own columns, plus the names its scopes point at.
+// agentTokenRow flattens the read: the request's own columns, scope names and advice.
 // It reports what in it the card does not know.
 function agentTokenRow(row: Row): [Row, string[]] {
   let req: Json | undefined = row.request;
@@ -586,18 +571,19 @@ function agentTokenRow(row: Row): [Row, string[]] {
   }
   if (!isObj(req)) return [{}, ["an unreadable request"]];
   const unknown: string[] = [];
-  for (const [k, v] of Object.entries(req)) {
-    if (!AGENT_TOKEN_FIELDS.has(k) && !emptyValue(v)) unknown.push(k);
+  for (const k of Object.keys(req)) {
+    if (!AGENT_TOKEN_FIELDS.has(k)) unknown.push(k);
   }
   for (const k of ["requested_scope", "scope"]) {
     const v = str(req[k]);
     if (v && !AGENT_TOKEN_SCOPES.has(v)) unknown.push("scope " + v);
   }
   for (const a of [...strings(req.requested_actions), ...strings(req.actions)]) {
-    if (!(a in AGENT_TOKEN_ACTIONS) && !unknown.includes("action " + a)) unknown.push("action " + a);
+    if (!Object.hasOwn(AGENT_TOKEN_ACTIONS, a) && !unknown.includes("action " + a)) unknown.push("action " + a);
   }
   const out: Row = { ...req };
-  for (const k of ["asker_name", "requested_workflow_name", "requested_run_title", "workflow_name", "run_title"]) out[k] = row[k] ?? null;
+  for (const k of ["asker_name", "requested_workflow_name", "requested_run_title", "workflow_name", "run_title",
+    "advice_bot_name", "advice_verdict", "advice_reason", "from_primary_bot"]) out[k] = row[k] ?? null;
   let wfs: Json | undefined = row.workflows;
   if (typeof wfs === "string") {
     try {
@@ -703,7 +689,7 @@ function agentTokenScopeText(scope: string, value: string, name: string): string
 }
 
 function agentTokenActionsText(actions: string[]): string {
-  return actions.map((a) => a + ": " + (AGENT_TOKEN_ACTIONS[a] ?? "a permission this card does not know")).join("\n");
+  return actions.map((a) => a + ": " + (Object.hasOwn(AGENT_TOKEN_ACTIONS, a) ? AGENT_TOKEN_ACTIONS[a] : "a permission this card does not know")).join("\n");
 }
 
 function when(v: Json | undefined): string {
@@ -840,6 +826,7 @@ async function loadDetails(): Promise<void> {
   if (!t) return;
   try {
     const rows = await query(targetSQL(t, true));
+    if (t !== state.target) return;
     state.details = readRow(t, rows[0]);
     state.status = state.details;
     if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
@@ -859,6 +846,7 @@ async function refreshStatus(): Promise<void> {
   if (!state.details) return loadDetails();
   try {
     const rows = await query(targetSQL(t, false));
+    if (t !== state.target) return;
     const row = readRow(t, rows[0]);
     if (row) {
       let changed = false;
@@ -979,6 +967,7 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "waiting" | "loadi
   clearTimeout(embedTimer);
   embedNear?.disconnect();
   embedNear = null;
+  if (embedFrame) notify("intelligence/panel-activity", { busy: false });
   embedFrame = null;
   embedState = nextState;
   if (slot) slot.replaceChildren();
@@ -1019,10 +1008,6 @@ function emptySlot(slot: HTMLElement): void {
   slotShows = "";
 }
 
-// PANEL_PX is how high each kind's panel is with nothing but its buttons (a sign-off's with the password),
-// so its place is kept before it loads. TestBotChatWaitingCardsBrowser holds these to the panels.
-const PANEL_PX: Record<Target["kind"], number> = { proposal: 60, agent_token: 60, schedule: 40, signoff: 97, ask: 0 };
-
 function notifyDecisionResult(outcome: "confirm" | "reject"): void {
   const t = state.target;
   if (!t) return;
@@ -1044,17 +1029,38 @@ function notifyDecisionResult(outcome: "confirm" | "reject"): void {
   });
 }
 
+// A group address signs membership too. After any change, including deciding
+// just a subset, only the stream can supply a panel for the remaining requests.
+function refreshGroup(t: Target): void {
+  requestChanged();
+  t.embedUrl = "";
+  notify("intelligence/panel-activity", { renew: true });
+  void loadDetails().then(() => schedulePoll());
+}
+
 function onEmbedMessage(raw: unknown): void {
   if (!isObj(raw)) return;
   const type = typeof raw.type === "string" ? raw.type : "";
   switch (type) {
+    case "intelligence:embed-open":
+      if (state.target?.url) openLink(state.target.url);
+      return;
+    case "intelligence:embed-activity":
+      notify("intelligence/panel-activity", { busy: raw.busy === true });
+      return;
     case "intelligence:embed-ready": {
       clearTimeout(embedTimer);
       // M1: never reveal Approve if the panel loaded a newer revision/version than what the card displays.
       const t = state.target;
       const d = state.details;
       const propMismatch = compactMode && t?.kind === "proposal" && d && typeof raw.revision === "number" && raw.revision > 0 && Number(d.revision) > 0 && raw.revision !== Number(d.revision);
-      const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version !== str(d.version_us);
+      const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version.split(".")[0] !== str(d.version_us);
+      if (t?.embedUrl.includes("/bot-groups/") && d) {
+        const shown = parseGroupMembers(d).map((m) => m.proposalId + ":" + m.revision);
+        if (!Array.isArray(raw.members) || shown.length < 2 || JSON.stringify(raw.members) !== JSON.stringify(shown)) {
+          return refreshGroup(t);
+        }
+      }
       if (propMismatch || schedMismatch) {
         if (++embedMismatches > 3) return embedFailed();
         requestChanged();
@@ -1087,6 +1093,14 @@ function onEmbedMessage(raw: unknown): void {
       return;
     case "intelligence:embed-decided":
       notifyDecisionResult("confirm");
+      if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
+      if (raw.decision === "delete") {
+        requestChanged();
+        state.status = { ...state.status, status: "deleted", pending_model: null };
+        state.details = state.status;
+        render();
+        return;
+      }
       state.deferred = false;
       pollStarted = Date.now();
       void refreshStatus().then(() => schedulePoll());
@@ -1100,6 +1114,8 @@ function onEmbedMessage(raw: unknown): void {
       return;
     case "intelligence:embed-changed":
       notifyDecisionResult("reject");
+      if (state.target?.embedUrl.includes("/bot-groups/")) return refreshGroup(state.target);
+      if (state.target?.kind === "signoff" && compactMode) notify("intelligence/panel-activity", { renew: true });
       requestChanged();
       pollStarted = Date.now();
       void loadDetails().then(() => schedulePoll());
@@ -1170,12 +1186,12 @@ function whenNear(slot: Element, load: () => void): void {
 }
 
 function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void {
-  // A schedule's panel only approves: once it no longer waits for approval there is nothing to frame.
+  // A schedule has no actions left once it no longer waits for approval.
   // An agent token request's panel is framed only once the card has read the request, found it
   // waiting on the owner, and knows everything in it.
   let framed = false;
   if (compactMode) {
-    framed = allowEmbed && !!t && !state.deferred && !!state.status && isPendingTarget() &&
+    framed = allowEmbed && !!t && !state.deferred && !!state.status && (isPendingTarget() || t.embedUrl.includes("token=b1.")) &&
       ((t.kind === "proposal") ||
         (t.kind === "schedule") ||
         (t.kind === "agent_token" && state.unfamiliar.length === 0) ||
@@ -1204,7 +1220,7 @@ function syncEmbed(slot: HTMLElement, t: Target | null, allowEmbed = true): void
   if (!compactMode || !t) return loadEmbed(slot, t, wantURL);
   slotShows = "";
   clearEmbed(slot, "waiting");
-  slot.style.minHeight = PANEL_PX[t.kind] + "px";
+  slot.style.minHeight = (t.embedUrl.includes("/bot-groups/") ? PANEL_PX.group : PANEL_PX[t.kind]) + "px";
   slot.append(el("p", "embed-wait", "Loading the buttons…"));
   whenNear(slot, () => loadEmbed(slot, t, wantURL));
 }
@@ -1213,6 +1229,7 @@ function loadEmbed(slot: HTMLElement, t: Target | null, wantURL: string): void {
   const wait = slot.querySelector(".embed-wait");
   clearEmbed(slot, "loading");
   const u = new URL(wantURL);
+  if (state.changedWhileOpen) u.searchParams.set("changed", "1");
   if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
@@ -1575,7 +1592,6 @@ interface BotGroupMemberItem {
   botId: string;
   botSlug: string;
   botName: string;
-  botEmoji: string;
   summary: string;
   reason: string;
   adviceBotName: string;
@@ -1615,7 +1631,6 @@ function parseGroupMembers(d: Row): BotGroupMemberItem[] {
       botId: str(item.botId),
       botSlug: str(item.botSlug),
       botName: str(item.botName) || str(item.botSlug),
-      botEmoji: str(item.botEmoji),
       summary: str(item.summary),
       reason: str(item.reason),
       adviceBotName: str(item.adviceBotName),
@@ -1678,61 +1693,10 @@ function perBot(entries: Array<[string, string]>): HTMLElement {
   return ul;
 }
 
-// reviewGroupAgain leaves the outcomes of a group decision for the request as it is now, when its
-// own proposal still waits: every bot of it that failed or was left out can be decided again.
-function reviewGroupAgain(): void {
-  state.groupOutcomes = null;
-  state.groupExcluded = {};
-  state.actionError = "";
-  pollStarted = Date.now();
-  void loadDetails().then(() => schedulePoll());
-}
-
-function runGroupDecision(action: "approve" | "reject", members: BotGroupMemberItem[]): void {
-  if (state.actionBusy) return;
-  const selected = members.filter((m) => !state.groupExcluded[m.proposalId]);
-  if (selected.length === 0) return;
-  state.actionBusy = true;
-  state.actionError = "";
-  render();
-  const ids = selected.map((m) => m.proposalId);
-  const revisions: Record<string, number> = {};
-  for (const m of selected) {
-    if (m.revision > 0) revisions[m.proposalId] = m.revision;
-  }
-  const selSet = new Set(ids);
-  request("intelligence/decide-proposal-group", { action, ids, revisions, reason: action === "reject" ? "Not now" : "" })
-    .then((res) => {
-      state.actionBusy = false;
-      const outcomes: Record<string, { status: string; message?: string }> = {};
-      const list = isObj(res) && Array.isArray(res.results) ? res.results : [];
-      const byId = new Map<string, { status: string; message?: string }>();
-      for (const r of list) {
-        if (isObj(r) && typeof r.id === "string") {
-          byId.set(r.id, { status: str(r.status), message: str(r.message) });
-        }
-      }
-      for (const m of members) {
-        const got = byId.get(m.proposalId);
-        if (got) outcomes[m.proposalId] = got;
-        else if (!selSet.has(m.proposalId)) outcomes[m.proposalId] = { status: "left_out" };
-        else outcomes[m.proposalId] = { status: "error", message: "no result" };
-      }
-      state.groupOutcomes = outcomes;
-      pollStarted = Date.now();
-      return refreshStatus().then(() => schedulePoll());
-    })
-    .catch((e: unknown) => {
-      state.actionBusy = false;
-      state.actionError = e instanceof Error ? e.message : String(e);
-      render();
-    });
-}
-
 function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   if (t.kind === "agent_token") {
     const who = str(d.asker_name) || "An agent";
-    const acts = strings(d.requested_actions).map((a) => SHORT_ACTION[a] ?? a);
+    const acts = strings(d.requested_actions).map((a) => Object.hasOwn(SHORT_ACTION, a) ? SHORT_ACTION[a]! : a);
     const what = acts.length ? joinList(acts) : "an approval token";
     const ttl = ttlText(Number(d.requested_ttl_seconds));
     const sentence = who + " wants to " + what + (ttl ? " for " + ttl : "") + ".";
@@ -1825,7 +1789,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     if (comp) facts.push(["Computer", compactComputer(comp)]);
     const exp = localShortTime(d.expires_at);
     if (exp) facts.push(["Expires", exp]);
-    return { sentence, facts, subject: summary || wf };
+    return { sentence, facts, subject: op === "bot_update" ? wf : summary || wf };
   }
   if (t.kind === "schedule") {
     const who = str(d.asker_name) || "An agent";
@@ -1834,14 +1798,18 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     const tz = !str(d.run_at) ? str(d.timezone) : "";
     const whenText = cad && tz && !cad.includes(tz) ? cad + " (" + tz + ")" : cad;
     const exp = localShortTime(d.expires_at);
+    const execution: Fact[] = [["Model", modelText(d.model_now, d.group_names)]];
+    if (str(d.queue_priority) && d.queue_priority !== "scheduled") execution.push(["Queue priority", str(d.queue_priority)]);
+    if (Number(d.catch_up_seconds ?? 3600) !== 3600) execution.push(["Catch-up", String(d.catch_up_seconds) + " seconds"]);
     const asked = modelAsked(d);
     if (asked) {
-      const facts: Array<[string, string]> = [["Now", modelText(d.model_now, d.group_names)], ["Asked for", asked], ["Runs", whenText + ", unchanged until you approve"]];
+      const facts: Array<[string, string]> = [["Now", modelText(d.model_now, d.group_names)], ["Asked for", asked], ["Runs", whenText + ", unchanged until you approve"], ...execution.slice(1)];
       const by = parseJsonVal(d.pending_model);
       return { sentence: ((isObj(by) && str(by.by)) || "An agent") + " wants another model for " + (str(d.name) || wf) + ".", facts, subject: str(d.name) || wf };
     }
     const sentence = who + " wants to schedule " + wf + (whenText ? " " + whenText : "") + ".";
     const facts: Array<[string, string]> = [];
+    facts.push(...execution);
     if (str(d.name) && str(d.name) !== wf) facts.push(["Schedule", str(d.name)]);
     facts.push(["Computer", compactComputer(str(d.host)) + (str(d.repo) ? " · " + str(d.repo) : "")]);
     const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", exp ? "until " + exp : ""].filter(Boolean).join(" · ");
@@ -1892,10 +1860,7 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
 
   if (t.kind === "proposal") {
     if (op === "run") {
-      const summary = str(d.summary) || str(state.args.summary);
-      const wf = str(d.workflow_name) || str(d.title);
-      if (summary) dlFacts.push(["What", summary]);
-      if (wf) dlFacts.push(["Workflow", wf]);
+      // The sentence above already names the workflow and the requested change.
       for (const [k, v] of facts) {
         if (k !== "Prompt") dlFacts.push([k, v]);
       }
@@ -1980,34 +1945,7 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
   return { box, tooLarge };
 }
 
-// cueOverflow makes it plain, under each text of the card that is longer than its box, that there is
-// more to read, and again when its end is reached. A redraw keeps where the reader was (places).
-const SCROLL_BOXES = ".whole-text, .fact-text";
 let boxObserver: ResizeObserver | null = null;
-const readPlaces = (card: Element): Map<string, number> =>
-  new Map([...card.querySelectorAll<HTMLElement>(SCROLL_BOXES)].map((box) => [box.textContent ?? "", box.scrollTop]));
-function cueOverflow(card: Element, places: Map<string, number>): void {
-  const syncs = new Map<Element, () => void>();
-  boxObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((sized) => sized.forEach((e) => syncs.get(e.target)?.()));
-  for (const box of card.querySelectorAll<HTMLElement>(SCROLL_BOXES)) {
-    const cue = el("p", "more-cue");
-    cue.setAttribute("aria-hidden", "true"); // the whole text is there for a screen reader
-    const sync = (): void => {
-      const over = box.scrollHeight > box.clientHeight + 1;
-      const more = over && box.scrollTop + box.clientHeight < box.scrollHeight - 2;
-      cue.hidden = !over;
-      cue.textContent = more ? "Scroll for the rest" : "End of the text";
-      box.classList.toggle("more", more);
-      if (over) box.tabIndex = 0;
-    };
-    box.after(cue);
-    box.scrollTop = places.get(box.textContent ?? "") ?? 0;
-    box.addEventListener("scroll", sync, { passive: true });
-    syncs.set(box, sync);
-    sync();
-    boxObserver?.observe(box);
-  }
-}
 
 function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: Tone; at: string; canUndo: boolean; canRevoke: boolean } {
   const [rawLabel, tone] = statusLabel();
@@ -2025,6 +1963,7 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post", canRevoke: false };
   }
   if (t.kind === "schedule") {
+    if (s.status === "deleted") return { label: "Deleted", tone: "muted", at: "", canUndo: false, canRevoke: false };
     const st = str(s.status);
     const label = s.approved_at ? (st === "paused" ? "Approved · paused" : "Approved") : st === "ended" ? "Ended" : rawLabel;
     const at = localShortTime(s.approved_at || d.approved_at);
@@ -2046,27 +1985,6 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     return { label: "Answered", tone: "info", at: localShortTime(finishedAt), canUndo: false, canRevoke: false };
   }
   return { label: rawLabel, tone, at: "", canUndo: false, canRevoke: false };
-}
-
-function runHostAction(method: "intelligence/undo-proposal" | "intelligence/revoke-agent-token", id: string): void {
-  if (state.actionBusy) return;
-  state.actionBusy = true;
-  state.actionError = "";
-  render();
-  request(method, { id })
-    .then(() => {
-      state.actionBusy = false;
-      state.confirmRevoke = false;
-      state.actionError = "";
-      pollStarted = Date.now();
-      return refreshStatus().then(() => schedulePoll());
-    })
-    .catch((e: unknown) => {
-      state.actionBusy = false;
-      const msg = e instanceof Error ? e.message : String(e);
-      state.actionError = msg ? (msg.endsWith(".") ? msg : msg + ".") : "Could not complete that action.";
-      render();
-    });
 }
 
 function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
@@ -2268,9 +2186,9 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
   const op = str(d.operation) || str(state.args.operation);
   const botEffects = t.kind === "proposal" && op === "bot_update" ? parseBotEffects(d) : [];
   const groupMembers = t.kind === "proposal" && op === "bot_update" ? parseGroupMembers(d) : [];
-  const isBotGroup = groupMembers.length > 1;
+  const isBotGroup = t.embedUrl.includes("/bot-groups/");
 
-  if (!pending && !state.groupOutcomes) {
+  if (!pending) {
     const info = compactDecidedInfo(t, d, s);
     const line = el("div", "decided-line");
     line.append(el("span", "decided-dot " + info.tone));
@@ -2279,45 +2197,6 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     line.append(el("span", "decided-text", whatText));
     if (info.at) line.append(el("span", "decided-at", info.at));
     const acts = el("div", "decided-actions");
-    if (info.canUndo) {
-      const btn = el("button", "secondary", "Undo");
-      btn.type = "button";
-      btn.dataset.action = "undo";
-      btn.disabled = state.actionBusy;
-      btn.addEventListener("click", () => runHostAction("intelligence/undo-proposal", t.id));
-      acts.append(btn);
-    }
-    if (info.canRevoke) {
-      if (state.confirmRevoke) {
-        const box = el("span", "confirm-revoke");
-        box.append(el("span", "", "Revoke?"));
-        const yes = el("button", "danger", "Yes");
-        yes.type = "button";
-        yes.dataset.action = "revoke-confirm";
-        yes.disabled = state.actionBusy;
-        yes.addEventListener("click", () => runHostAction("intelligence/revoke-agent-token", t.id));
-        const no = el("button", "secondary", "No");
-        no.type = "button";
-        no.dataset.action = "revoke-cancel";
-        no.disabled = state.actionBusy;
-        no.addEventListener("click", () => {
-          state.confirmRevoke = false;
-          render();
-        });
-        box.append(yes, no);
-        acts.append(box);
-      } else {
-        const btn = el("button", "secondary", "Revoke");
-        btn.type = "button";
-        btn.dataset.action = "revoke";
-        btn.disabled = state.actionBusy;
-        btn.addEventListener("click", () => {
-          state.confirmRevoke = true;
-          render();
-        });
-        acts.append(btn);
-      }
-    }
     const runID = str(s.started_run_id);
     if (t.kind === "proposal" && UUID_RE.test(runID) && t.url) {
       const runURL = safeURL(new URL(t.url).origin + "/workflow-runs/" + runID);
@@ -2337,11 +2216,15 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     acts.append(detBtn);
     line.append(acts);
     card.append(line);
-    if (state.actionError) card.append(el("p", "error", state.actionError));
     if (state.readError) card.append(el("p", "error", state.readError));
     else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
     body.replaceWith(card);
-    emptySlot(embedSlot);
+    if ((info.canUndo || info.canRevoke) && t.embedUrl.includes("token=b1.") && !t.embedUrl.includes("/bot-groups/")) {
+      // A decision elsewhere leaves the waiting form in place until the card sees the change.
+      if (body.querySelector(".review-column")) embedFor = "";
+      syncEmbed(embedSlot, t);
+    }
+    else emptySlot(embedSlot);
     if (state.detailsOpen) detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
     else detailsSlot.replaceChildren();
     chatSlot.replaceChildren();
@@ -2391,6 +2274,9 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     const adviceEl = buildAdviceEl(t, d, s);
     if (adviceEl) card.append(adviceEl);
   }
+  for (const r of compactRisks(t, d, s)) {
+    card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
+  }
   let tooLargeDiff = false;
   if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
     const box = el("div", "whole-box");
@@ -2418,55 +2304,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
       for (const m of groupMembers) {
         const li = el("li", "group-bot-row");
         const top = el("div", "group-bot-top");
-        const outcome = state.groupOutcomes?.[m.proposalId];
-        const ticked = !state.groupExcluded[m.proposalId];
-        const lbl = el("label", "group-bot-label");
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.checked = ticked;
-        cb.disabled = state.actionBusy || outcome !== undefined || tooLargeDiff;
-        cb.addEventListener("change", () => {
-          if (cb.checked) delete state.groupExcluded[m.proposalId];
-          else state.groupExcluded[m.proposalId] = true;
-          render();
-        });
-        const av = el("span", "group-bot-avatar", m.botEmoji || (m.botName[0] ?? "?").toUpperCase());
-        lbl.append(cb, av, document.createTextNode(m.botName));
-        top.append(lbl);
-        if (outcome) {
-          const st = el("span", "group-bot-status " + (outcome.status === "approved" ? "ok" : outcome.status === "rejected" || outcome.status === "left_out" || outcome.status === "undone" ? "muted" : "bad"));
-          st.textContent = outcome.status === "approved" ? "Applied"
-            : outcome.status === "rejected" ? "Not now"
-              : outcome.status === "left_out" ? "Left open"
-                : outcome.status === "undone" ? "Undone"
-                  : "Failed: " + (outcome.message || outcome.status);
-          top.append(st);
-          if (outcome.status === "approved") {
-            const undo = el("button", "secondary", "Undo");
-            undo.type = "button";
-            undo.style.padding = "2px 8px";
-            undo.style.fontSize = "11.5px";
-            undo.disabled = state.actionBusy;
-            undo.addEventListener("click", () => {
-              state.actionBusy = true;
-              render();
-              request("intelligence/undo-proposal", { id: m.proposalId })
-                .then(() => {
-                  state.actionBusy = false;
-                  if (state.groupOutcomes) state.groupOutcomes[m.proposalId] = { status: "undone" };
-                  render();
-                })
-                .catch((e: unknown) => {
-                  state.actionBusy = false;
-                  state.actionError = e instanceof Error ? e.message : String(e);
-                  render();
-                });
-            });
-            top.append(undo);
-          }
-        } else if (!ticked) {
-          top.append(el("span", "group-bot-status muted", "Stays open"));
-        }
+        top.append(el("strong", "", m.botName));
         li.append(top);
         if (m.adviceVerdict && m.adviceReason) {
           const ap = el("p", "card-advice v-" + m.adviceVerdict);
@@ -2486,17 +2324,49 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     tooLargeDiff = built.tooLarge;
     card.append(built.box);
   }
-  for (const r of compactRisks(t, d, s)) {
-    card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
-  }
-  if (state.actionError) card.append(el("p", "error", state.actionError));
   if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
 
-  const top = embedSlot.offsetTop;
-  const places = readPlaces(body);
+  // Keep a single scrolling surface above the panel. The footer and the panel stay
+  // in place even when a late read adds advice while a pointer is down.
+  const previous = body.querySelector<HTMLElement>(".review-column.expanded");
+  const column = el("div", "review-column");
+  column.tabIndex = 0;
+  column.setAttribute("aria-label", "Request");
+  column.append(...card.childNodes);
+  column.querySelector("[data-whole]")?.removeAttribute("data-whole");
+  column.dataset.whole = "";
+  const bar = el("div", "review-bar");
+  const notice = el("span", "note", "This is not all of it.");
+  notice.dataset.more = "";
+  const toggle = el("button", "link", "Show the whole request");
+  toggle.type = "button";
+  toggle.dataset.action = "whole";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.addEventListener("click", () => {
+    const expanded = column.classList.toggle("expanded");
+    notify("intelligence/panel-activity", { reading: expanded });
+    column.scrollTop = 0;
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.textContent = expanded ? "Show less" : "Show the whole request";
+    notice.textContent = expanded ? "Scroll to read it all." : "This is not all of it.";
+  });
+  bar.append(notice, toggle);
+  card.append(column, bar);
+  const keep = previous && previous.textContent === column.textContent;
+  const scroll = previous?.scrollTop ?? 0;
   body.replaceWith(card);
-  cueOverflow(card, places);
-  if (embedSlot.childElementCount && embedSlot.offsetTop !== top) settle(embedSlot);
+  if (keep) {
+    toggle.click();
+    column.scrollTop = scroll;
+  }
+  const overflow = (): void => {
+    bar.classList.toggle("fits", column.scrollHeight <= column.clientHeight + 1);
+  };
+  overflow();
+  if (typeof ResizeObserver !== "undefined") {
+    boxObserver = new ResizeObserver(overflow);
+    for (const child of column.children) boxObserver.observe(child);
+  }
 
   // Buttons of the card's own, where no panel is framed.
   const actions = (kind: string, cls: string, ...buttons: HTMLElement[]): void => {
@@ -2506,28 +2376,8 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     acts.append(...buttons);
     ownButtons(embedSlot, kind, ...(buttons.length ? [acts] : []));
   };
-  if (state.groupOutcomes) {
-    const again = el("button", "primary", "Review again");
-    again.type = "button";
-    again.dataset.action = "group-again";
-    again.addEventListener("click", reviewGroupAgain);
-    actions("again", "read-actions", ...(pending && !state.actionBusy ? [again] : []));
-  } else if (tooLargeDiff) {
-    // M9: what is too large to show here is not approved here, for one bot or a group.
+  if (tooLargeDiff) {
     actions("open", "read-actions", ...openButton(t.url));
-  } else if (isBotGroup) {
-    const selCount = groupMembers.filter((m) => !state.groupExcluded[m.proposalId]).length;
-    const noBtn = el("button", "secondary", "Not now");
-    noBtn.type = "button";
-    noBtn.dataset.action = "group-reject";
-    noBtn.disabled = state.actionBusy || selCount === 0;
-    noBtn.addEventListener("click", () => runGroupDecision("reject", groupMembers));
-    const yesBtn = el("button", "primary", selCount > 0 ? `Approve (${selCount})` : "Approve");
-    yesBtn.type = "button";
-    yesBtn.dataset.action = "group-approve";
-    yesBtn.disabled = state.actionBusy || selCount === 0;
-    yesBtn.addEventListener("click", () => runGroupDecision("approve", groupMembers));
-    actions("group", "group-actions", noBtn, yesBtn);
   } else {
     syncEmbed(embedSlot, t, true);
     if (!embedFor) {
@@ -2552,7 +2402,7 @@ function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
-  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable", state.groupExcluded, state.groupOutcomes]);
+  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.deferred, state.detailsOpen, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
   if (sig === lastRender) {
     if (footEl) footEl.textContent = footText();
     return;
@@ -2638,7 +2488,9 @@ function render(): void {
     field(meta, "When", when && str(d.timezone) ? when + " (" + str(d.timezone) + ")" : when);
     if (state.details) field(meta, "Runs on", schedulePlace(d));
     field(meta, "Repo", str(d.repo));
-    if (modelAsked(d)) field(meta, "Model", modelText(d.model_now, d.group_names) + " → " + modelAsked(d));
+    field(meta, "Model", modelText(d.model_now, d.group_names) + (modelAsked(d) ? " → " + modelAsked(d) : ""));
+    if (str(d.queue_priority) && d.queue_priority !== "scheduled") field(meta, "Queue priority", str(d.queue_priority));
+    if (Number(d.catch_up_seconds ?? 3600) !== 3600) field(meta, "Catch-up", String(d.catch_up_seconds) + " seconds");
     const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", str(d.expires_at) ? "until " + new Date(str(d.expires_at)).toLocaleString() : ""];
     field(meta, "Limit", limits.filter(Boolean).join(" · "));
     if (d.runs_may_end === true) field(meta, "Ending", "its V2 runs may end it");
@@ -2924,7 +2776,7 @@ request("ui/initialize", {
   .catch(() => null)
   .then((res) => {
     initialized = true;
-    compactMode = isObj(res) && isObj(res.hostInfo) && str(res.hostInfo.name) === "intelligence-bot-chat";
+    compactMode = isObj(res) && isObj(res.hostContext) && isObj(res.hostContext["intelligence/review"]) && res.hostContext["intelligence/review"].compact === true;
     notify("ui/notifications/initialized", {});
     if (isObj(res) && isObj(res.hostContext)) applyHostContext(res.hostContext);
     if (compactMode) render();

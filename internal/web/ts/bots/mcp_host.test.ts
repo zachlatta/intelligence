@@ -23,7 +23,7 @@ function makeFakeFrame(win: Window, iframe: HTMLIFrameElement): { posted: unknow
   Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeContentWindow });
   return {
     posted,
-    send(data: unknown, origin = win.location.origin) {
+    send(data: unknown, origin = "null") {
       win.dispatchEvent(new MessageEvent("message", { data, origin, source: fakeContentWindow }));
     },
   };
@@ -96,7 +96,7 @@ describe("mcp_host", () => {
         return { columns: [{ name: "status", type: "text" }], rows: [["pending"]], rowCount: 1, truncated: false };
       },
     });
-    expect(mounted.iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms allow-same-origin");
+    expect(mounted.iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
     expect(mounted.iframe.src).toContain("/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview");
 
     const frame = makeFakeFrame(win, mounted.iframe);
@@ -137,9 +137,9 @@ describe("mcp_host", () => {
     expect(mounted.iframe.style.height).toBe("1400px");
 
     // 6. ui/open-link opens safe URLs and rejects unsafe javascript: / cross-origin http:
-    frame.send({ jsonrpc: "2.0", id: 4, method: "ui/open-link", params: { url: "https://intelligence.example.com/workflow-proposals/1" } });
+    frame.send({ jsonrpc: "2.0", id: 4, method: "ui/open-link", params: { url: "https://intelligence.example.com/workflow-proposals/22222222-3333-4444-8555-666666666666" } });
     frame.send({ jsonrpc: "2.0", id: 5, method: "ui/open-link", params: { url: "javascript:alert(1)" } });
-    expect(opened).toEqual(["https://intelligence.example.com/workflow-proposals/1"]);
+    expect(opened).toEqual(["https://intelligence.example.com/workflow-proposals/22222222-3333-4444-8555-666666666666"]);
     const unsafeReply = frame.posted[5] as { id: number; error: { code: number } };
     expect(unsafeReply.id).toBe(5);
     expect(unsafeReply.error.code).toBe(-32602);
@@ -274,92 +274,44 @@ describe("mcp_host", () => {
     expect(failReply.error.message).toBe("bot paused");
   });
 
-  test("first-party undo/revoke actions call the existing API endpoints and size-changed allows 40px one-line cards", async () => {
-    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+  test("review frames cannot issue decisions or open external or signed addresses", () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/demo" });
     const win = env.window as unknown as Window;
-    const calls: Array<{ method: string; url: string }> = [];
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      calls.push({ method: init?.method ?? "GET", url: String(url) });
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
-    }) as typeof fetch;
-    try {
-      mounted = mountMCPAppCard(sampleCard, {
-        window: win,
-        document: env.window.document as unknown as Document,
-      });
-      const frame = makeFakeFrame(win, mounted.iframe);
-      frame.send({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 44 } });
-      expect(mounted.iframe.style.height).toBe("44px");
-
-      const propId = "11111111-2222-4333-8444-555555555555";
-      const tokId = "44444444-5555-4666-8777-888888888888";
-      frame.send({ jsonrpc: "2.0", id: 20, method: "intelligence/undo-proposal", params: { id: propId } });
-      frame.send({ jsonrpc: "2.0", id: 21, method: "intelligence/revoke-agent-token", params: { id: tokId } });
-      await new Promise((r) => setTimeout(r, 20));
-      expect(calls).toEqual([
-        { method: "POST", url: `/api/workflow-proposals/${propId}/undo` },
-        { method: "POST", url: `/api/agent-tokens/${tokId}/revoke` },
-      ]);
-      expect(frame.posted[0]).toEqual({ jsonrpc: "2.0", id: 20, result: {} });
-      expect(frame.posted[1]).toEqual({ jsonrpc: "2.0", id: 21, result: {} });
-    } finally {
-      globalThis.fetch = origFetch;
+    const opened: string[] = [];
+    mounted = mountMCPAppCard(sampleCard, { window: win, document: env.window.document as unknown as Document, openLink: (url) => opened.push(url) });
+    const frame = makeFakeFrame(win, mounted.iframe);
+    for (const method of ["undo-proposal", "revoke-agent-token", "decide-proposal-group"]) {
+      frame.send({ jsonrpc: "2.0", id: 1, method: "intelligence/" + method, params: { id: sampleCard.id } });
+      expect((frame.posted.at(-1) as { error: { code: number } }).error.code).toBe(-32601);
     }
+    for (const url of ["https://example.org/schedules", "/agent-tokens?token=secret", "/embed/agent-tokens/" + sampleCard.id, "/agent-tokens#token=secret"]) {
+      frame.send({ jsonrpc: "2.0", id: 2, method: "ui/open-link", params: { url } });
+    }
+    expect(opened).toEqual([]);
   });
 
-  test("decide-proposal-group posts exactly the ids and revisions it was given, for the first-party app only", async () => {
-    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+  test("focus renews expired Bots metadata only after the panel is idle", () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/demo" });
     const win = env.window as unknown as Window;
-    const doc = env.window.document as unknown as Document;
-    const [a, b] = ["11111111-2222-4333-8444-555555555551", "11111111-2222-4333-8444-555555555552"];
-    const posts: Array<{ url: string; body: unknown }> = [];
-    const heard: Array<[string, string]> = [];
-    let status = 200;
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      posts.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-      return status === 200
-        ? new Response(JSON.stringify({ results: [{ id: a, status: "approved" }] }), { status, headers: { "Content-Type": "application/json" } })
-        : new Response("ids: at most 100 proposals at once", { status });
-    }) as typeof fetch;
-    try {
-      mounted = mountMCPAppCard(sampleCard, { window: win, document: doc, onDecision: (outcome, key) => heard.push([outcome, key]) });
-      const frame = makeFakeFrame(win, mounted.iframe);
-      const ask = async (id: number, params: Record<string, unknown>): Promise<unknown> => {
-        frame.send({ jsonrpc: "2.0", id, method: "intelligence/decide-proposal-group", params });
-        await new Promise((r) => setTimeout(r, 10));
-        return frame.posted.at(-1);
-      };
-      expect(await ask(1, { action: "approve", ids: [a, b], revisions: { [a]: 2, [b]: 1 } })).toEqual({ jsonrpc: "2.0", id: 1, result: { results: [{ id: a, status: "approved" }] } });
-      await ask(2, { action: "reject", ids: [b], revisions: { [b]: 1 } });
-      expect(posts).toEqual([
-        { url: "/api/workflow-proposals/approve-batch", body: { ids: [a, b], revisions: { [a]: 2, [b]: 1 } } },
-        { url: "/api/workflow-proposals/reject-batch", body: { ids: [b], revisions: { [b]: 1 }, reason: "Not now" } },
-      ]);
-      expect(heard.map(([outcome]) => outcome)).toEqual(["confirm", "confirm"]);
-
-      // One bad id refuses them all: a smaller group than the one shown is never decided.
-      for (const params of [{ action: "approve", ids: [a, "../runs"] }, { action: "approve", ids: [] }, { action: "undo", ids: [a] }]) {
-        expect(((await ask(3, params)) as { error: { code: number } }).error.code).toBe(-32602);
-      }
-      expect(posts.length).toBe(2);
-
-      status = 400;
-      expect(((await ask(4, { action: "approve", ids: [a] })) as { error: { message: string } }).error.message).toContain("at most 100");
-      expect(heard.at(-1)?.[0]).toBe("reject");
-      mounted.destroy();
-
-      posts.length = 0;
-      mounted = mountMCPAppCard({ ...sampleCard, server: "pdw", resourceUri: "ui://pdw/mutation", appUrl: "/api/bots/mcp/resource?server=pdw&uri=ui%3A%2F%2Fpdw%2Fmutation" }, { window: win, document: doc });
-      const outside = makeFakeFrame(win, mounted.iframe);
-      outside.send({ jsonrpc: "2.0", id: 5, method: "intelligence/decide-proposal-group", params: { action: "approve", ids: [a] } }, "null");
-      await new Promise((r) => setTimeout(r, 10));
-      expect((outside.posted[0] as { error: { code: number } }).error.code).toBe(-32601);
-      expect(posts).toEqual([]);
-    } finally {
-      globalThis.fetch = origFetch;
-    }
+    const card = (exp: number): BotStreamCard => ({
+      ...sampleCard, structuredContent: { id: sampleCard.id },
+      _meta: { "intelligence/review": { embedURL: "/embed/example?token=b1.1.1000." + exp + "." + sampleCard.id + ".sig" } },
+    });
+    let calls = 0;
+    mounted = mountMCPAppCard(card(1), { window: win, document: env.window.document as unknown as Document, renew: () => calls++ });
+    const frame = makeFakeFrame(win, mounted.iframe);
+    frame.send({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+    win.dispatchEvent(new Event("focus"));
+    expect(calls).toBe(1);
+    frame.send({ jsonrpc: "2.0", method: "intelligence/panel-activity", params: { busy: true } });
+    mounted.update(card(Math.ceil(Date.now() / 1000) + 86400));
+    win.dispatchEvent(new Event("focus"));
+    expect(frame.posted).toHaveLength(1);
+    frame.send({ jsonrpc: "2.0", method: "intelligence/panel-activity", params: { busy: false } });
+    expect(frame.posted).toHaveLength(2);
+    const delivered = frame.posted[1] as { params: { content: unknown; _meta: unknown } };
+    expect(JSON.stringify(delivered.params.content)).not.toContain("token=");
+    expect(JSON.stringify(delivered.params._meta)).toContain("token=b1.");
   });
 
   test("gives apps the page's own colours, field borders and text colours included", () => {
@@ -400,4 +352,24 @@ describe("mcp_host", () => {
     mounted.update(card(2, at(7200), "asked")); // it asked again
     expect(links()).toEqual(["early", "renewed", "asked"]);
   });
+});
+
+test("requested group renewal delivers a new token even with identical membership", async () => {
+  env = installDom({ url: "https://intel.example.test/bots/team" });
+  const win = env.window as unknown as Window;
+  const group = (token: string): BotStreamCard => ({
+    ...sampleCard, structuredContent: { id: sampleCard.id },
+    _meta: { "intelligence/review": { embedURL: `https://intel.example.test/embed/bot-groups/${sampleCard.id}?token=${token}&version=same` } },
+  });
+  let renewals = 0;
+  mounted = mountMCPAppCard(group("start"), { window: win, document: win.document, renew: () => { renewals++; } });
+  const frame = makeFakeFrame(win, mounted.iframe);
+  frame.send({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+  mounted.update(group("background"));
+  expect(frame.posted).toHaveLength(1);
+  frame.send({ jsonrpc: "2.0", method: "intelligence/panel-activity", params: { renew: true } });
+  mounted.update(group("renewed"));
+  expect(renewals).toBe(1);
+  expect(frame.posted).toHaveLength(2);
+  expect(JSON.stringify(frame.posted[1])).toContain("token=renewed");
 });

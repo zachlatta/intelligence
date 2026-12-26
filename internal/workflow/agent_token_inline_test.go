@@ -167,8 +167,8 @@ func TestAgentTokenVersion(t *testing.T) {
 	}
 }
 
-// TestUnfamiliarAgentTokenColumns: any column the inline review does not know, holding anything
-// but its empty default, makes it refuse to decide (fail closed).
+// TestUnfamiliarAgentTokenColumns: any column the inline review does not know blocks approval,
+// even before the new field has a value.
 func TestUnfamiliarAgentTokenColumns(t *testing.T) {
 	t.Parallel()
 	row := map[string]any{}
@@ -185,9 +185,10 @@ func TestUnfamiliarAgentTokenColumns(t *testing.T) {
 	for k, v := range empties {
 		row[k] = v
 	}
-	if got := unfamiliarAgentTokenColumns(row); len(got) != 0 {
-		t.Errorf("empty unknown columns flagged: %v", got)
+	if got := unfamiliarAgentTokenColumns(row); len(got) != len(empties) {
+		t.Errorf("missing unknown columns: %v", got)
 	}
+	row = map[string]any{}
 	var set map[string]any
 	if err := json.Unmarshal([]byte(`{"budget_ids":["a"],"can_launch":true,"projects":{"a":1}}`), &set); err != nil {
 		t.Fatal(err)

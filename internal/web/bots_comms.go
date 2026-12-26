@@ -22,7 +22,7 @@ import (
 // bot from the turn. What either reads is the comms tables and views (internal/bot/comms.go).
 
 func (a *app) commsRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/comms/stream", a.read(a.commsStream))
+	mux.HandleFunc("GET /api/comms/stream", a.panelStream(a.commsStream))
 	mux.HandleFunc("PUT /api/comms/settings", a.write(a.botOwner(a.commsSettings)))
 	mux.HandleFunc("POST /api/comms/channels", a.write(a.botOwner(a.commsCreateChannel)))
 	mux.HandleFunc("POST /api/comms/topics", a.write(a.botOwner(a.commsOwnerPost)))
@@ -241,7 +241,7 @@ func (a *app) commsStream(v viewer) http.HandlerFunc {
 			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 		fail := func(err error) error {

@@ -74,6 +74,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/agent-token/workflows":               {Trail: "audit_events"},
 	"POST /api/agent-token/workflows/{id}/runs":     {Trail: "agent_approval_token_uses"},
 	"POST /embed/form/agent-tokens/{id}/approve":    {Trail: "audit_events"},
+	"POST /embed/form/agent-tokens/{id}/revoke":     {Trail: "audit_events"},
 	"POST /embed/form/agent-tokens/{id}/deny":       {Trail: "audit_events"},
 
 	// --- Workflows, model groups, and standing inputs ---
@@ -91,18 +92,18 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/model-suggestions":                      {ExemptReason: "read-like model-group suggestion lookup"},
 
 	// --- Workflow schedules ---
-	"POST /api/workflow-schedules":                     {Trail: "audit_events"},
-	"PUT /api/workflow-schedules/{id}":                 {Trail: "audit_events"},
-	"DELETE /api/workflow-schedules/{id}":              {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/pause":          {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/resume":         {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/approve":        {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/keep-model":     {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/approve-host":   {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/keep-host":      {Trail: "audit_events"},
-	"POST /api/workflow-schedules/{id}/run":            {Trail: "workflow_run_events"},
-	"POST /embed/api/workflow-schedules/{id}/approve":  {Trail: "audit_events"},
-	"POST /embed/form/workflow-schedules/{id}/approve": {Trail: "audit_events"},
+	"POST /api/workflow-schedules":                      {Trail: "audit_events"},
+	"PUT /api/workflow-schedules/{id}":                  {Trail: "audit_events"},
+	"DELETE /api/workflow-schedules/{id}":               {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/pause":           {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/resume":          {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/approve":         {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/keep-model":      {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/approve-host":    {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/keep-host":       {Trail: "audit_events"},
+	"POST /api/workflow-schedules/{id}/run":             {Trail: "workflow_run_events"},
+	"POST /embed/api/workflow-schedules/{id}/approve":   {Trail: "audit_events"},
+	"POST /embed/form/workflow-schedules/{id}/{action}": {Trail: "audit_events"},
 
 	// --- Workflow runs (already tracked in workflow_run_events) ---
 	"POST /api/workflow-runs":                              {Trail: "workflow_run_events"},
@@ -153,6 +154,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /embed/api/workflow-proposals/{id}/approve":              {Trail: "workflow_proposal_events"},
 	"POST /embed/api/workflow-proposals/{id}/reject":               {Trail: "workflow_proposal_events"},
 	"POST /embed/form/workflow-proposals/{id}/approve":             {Trail: "workflow_proposal_events"},
+	"POST /embed/form/workflow-proposals/{id}/undo":                {Trail: "workflow_proposal_events"},
+	"POST /embed/form/bot-groups/{id}/{action}":                    {Trail: "workflow_proposal_events"},
 	"POST /embed/form/workflow-proposals/{id}/reject":              {Trail: "workflow_proposal_events"},
 	"POST /api/workflow-prefills/{id}/dismiss":                     {ExemptReason: "ephemeral UI suggestion dismissal state"},
 

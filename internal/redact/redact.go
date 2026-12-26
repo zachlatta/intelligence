@@ -176,8 +176,8 @@ var Rules = []Rule{
 	},
 	{ // the link to a card's panel, and its token alone; after the URL rules, as its value may run into a next URL
 		Name: "embed_token", Precise: true,
-		Pattern: `(/embed\\*/[^\s"\x60<>]*?` + tokenParam + `)[A-Za-z0-9._%~+-]{8,}|(` + tokenParam + `)v1\.[0-9][A-Za-z0-9._%-]{6,}|v1\.[0-9]{1,19}\.[0-9]{13}\.[0-9]{10}\.[A-Za-z0-9_-]{43}`,
-		repl:    "${1}${2}" + Marker, any: []string{"/embed", "v1."},
+		Pattern: `(/embed\\*/[^\s"\x60<>]*?` + tokenParam + `)[A-Za-z0-9._%~+-]{8,}|(` + tokenParam + `)v1\.[0-9][A-Za-z0-9._%-]{6,}|[bm]1\.[0-9]{1,19}\.[0-9]{16}\.[0-9]{10}\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}|v1\.[0-9]{1,19}\.[0-9]{13}\.[0-9]{10}\.[A-Za-z0-9_-]{43}`,
+		repl:    "${1}${2}" + Marker, any: []string{"/embed", "v1.", "b1.", "m1."},
 	},
 	{
 		Name:    "url_credentials",

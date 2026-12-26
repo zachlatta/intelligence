@@ -298,7 +298,7 @@ func TestResourcesProposalInlineReview(t *testing.T) {
 	if review := get(t, h, "/workflow-proposals/"+id, nil).Body.String(); !strings.Contains(review, "Container resources") || !strings.Contains(review, "16384 MB memory") {
 		t.Errorf("the review page does not show the change")
 	}
-	rec := call(t, anon(h), http.MethodPost, "/embed/form/workflow-proposals/"+id+"/approve", "token="+url.QueryEscape(embedToken),
+	rec := call(t, anon(h), http.MethodPost, "/embed/form/workflow-proposals/"+id+"/approve", "revision=1&token="+url.QueryEscape(embedToken),
 		map[string]string{"Origin": "null", "Content-Type": "application/x-www-form-urlencoded", "Sec-Fetch-Site": "cross-site",
 			"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"})
 	if rec.Code != http.StatusSeeOther {

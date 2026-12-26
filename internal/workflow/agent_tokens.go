@@ -491,65 +491,7 @@ func (e *Engine) lockAgentToken(ctx context.Context, tx pgx.Tx, account int64, i
 // ApproveAgentToken approves a pending request, as asked or as grant changes it. The token's
 // lifetime starts now.
 func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by string, grant AgentTokenGrant) (AgentToken, error) {
-	now := e.Now().UTC()
-	note := strings.TrimSpace(grant.Note)
-	if len(note) > maxAgentTokenReasonLen {
-		return AgentToken{}, bad("note must be at most %d characters", maxAgentTokenReasonLen)
-	}
-	var out AgentToken
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		t, err := e.lockAgentToken(ctx, tx, account, id)
-		if err != nil {
-			return err
-		}
-		if err := pendingAgentToken(t, now); err != nil {
-			return err
-		}
-		scope, value, workflows := t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs
-		if grant.Scope != "" && !strings.EqualFold(grant.Scope, t.RequestedScope) {
-			scope, value, workflows = grant.Scope, "", nil
-		}
-		if grant.ScopeValue != nil {
-			value = *grant.ScopeValue
-		}
-		if grant.Workflows != nil {
-			workflows = grant.Workflows
-		}
-		// Approving as asked grants every action the agent asked for, launch and create included;
-		// naming actions narrows (or changes) them.
-		actions := slices.Clone(t.RequestedActions)
-		if len(grant.Actions) > 0 {
-			actions = grant.Actions
-		}
-		repos := t.RequestedLaunchRepos
-		if grant.LaunchRepos != nil {
-			repos = *grant.LaunchRepos
-		}
-		if !slices.Contains(actions, AgentTokenLaunch) && grant.LaunchRepos == nil {
-			repos = nil // launch taken away: its repositories go with it
-		}
-		shape, err := normalizeAgentTokenShape(ctx, tx, account, scope, value, workflows, actions, repos)
-		if err != nil {
-			return err
-		}
-		ttl := t.RequestedTTLSeconds
-		if strings.TrimSpace(grant.TTL) != "" {
-			if ttl, err = normalizeAgentTokenTTL(grant.TTL, now); err != nil {
-				return err
-			}
-		}
-		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInBrowser)
-		if err != nil {
-			return err
-		}
-		return auditAgentToken(ctx, tx, out, "agent_token.approve", now, map[string]any{
-			"scope": out.Scope, "actions": out.Actions, "ttl_seconds": out.TTLSeconds,
-		})
-	})
-	if err == nil {
-		e.afterCommit(ctx, e.TellAskersBestEffort)
-	}
-	return out, err
+	return e.decideAgentToken(ctx, account, id, by, "approve", grant, nil)
 }
 
 func pendingAgentToken(t AgentToken, now time.Time) error {
@@ -566,33 +508,24 @@ func pendingAgentToken(t AgentToken, now time.Time) error {
 
 // DenyAgentToken denies a pending request.
 func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note string) error {
-	now := e.Now().UTC()
-	note = strings.TrimSpace(note)
-	if len(note) > maxAgentTokenReasonLen {
-		return bad("note must be at most %d characters", maxAgentTokenReasonLen)
-	}
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		t, err := e.lockAgentToken(ctx, tx, account, id)
-		if err != nil {
-			return err
-		}
-		if err := pendingAgentToken(t, now); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4, decision_note = $5,
-			decided_via = $6 WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note, AgentTokenDecidedInBrowser); err != nil {
-			return err
-		}
-		return auditAgentToken(ctx, tx, t, "agent_token.deny", now, map[string]any{"scope": t.RequestedScope})
-	})
-	if err == nil {
-		e.afterCommit(ctx, e.TellAskersBestEffort)
-	}
+	_, err := e.decideAgentToken(ctx, account, id, by, "deny", AgentTokenGrant{Note: note}, nil)
 	return err
 }
 
 // RevokeAgentToken ends an approved token now (claimed or not). A pending request is denied instead.
 func (e *Engine) RevokeAgentToken(ctx context.Context, account int64, id, by, reason string) error {
+	return e.revokeAgentToken(ctx, account, id, by, reason, "")
+}
+
+// RevokeLiveAgentToken is RevokeAgentToken for a grant that can still be used: an expired one is refused.
+func (e *Engine) RevokeLiveAgentToken(ctx context.Context, account int64, id, by, version string) error {
+	if version == "" {
+		return ErrAgentTokenChanged
+	}
+	return e.revokeAgentToken(ctx, account, id, by, "", version)
+}
+
+func (e *Engine) revokeAgentToken(ctx context.Context, account int64, id, by, reason, version string) error {
 	now := e.Now().UTC()
 	reason = strings.TrimSpace(reason)
 	if len(reason) > maxAgentTokenReasonLen {
@@ -608,6 +541,15 @@ func (e *Engine) RevokeAgentToken(ctx context.Context, account int64, id, by, re
 		}
 		if t.RevokedAt != nil {
 			return conflict("this agent approval token is already revoked")
+		}
+		if version != "" {
+			if AgentTokenVersion(t) != version {
+				return ErrAgentTokenChanged
+			}
+			now = e.Now().UTC() // it may have expired while this waited for the row
+			if t.ExpiresAt != nil && !t.ExpiresAt.After(now) {
+				return conflict("this agent approval token has expired")
+			}
 		}
 		if _, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = $5
 			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, reason); err != nil {

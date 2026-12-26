@@ -204,9 +204,10 @@ type app struct {
 	sseKeepalive     time.Duration  // override for tests; default defaultSSEInterval
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
 	queueKicks       chan struct{}  // pending background queue pass (kickQueue); nil: passes run inline
-	embedSignKey     []byte         // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
-	bots             *bot.Store     // bots: their definitions, files, threads, turns and routines
-	botEngine        *bot.Engine    // runs bots' turns and routines (internal/bot/engine.go)
+	botsSignKey      []byte
+	embedSignKey     []byte      // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
+	bots             *bot.Store  // bots: their definitions, files, threads, turns and routines
+	botEngine        *bot.Engine // runs bots' turns and routines (internal/bot/engine.go)
 	refusals         *audit.RefusalLimiter
 	waits            *pageWaits // what browsers waiting for a page wait for (page_loads)
 
@@ -314,7 +315,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store := accounts.New(cfg.DB, roles)
 	store.Now = cfg.Now
 	store.SignInKey = deriveServerKey(cfg, "intelligence-sign-in-backoff:v1")
-	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
+	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg), botsSignKey: deriveServerKey(cfg, "intelligence-bots-panel:v1"), refusals: audit.DefaultRefusalLimiter(cfg.Now), waits: newPageWaits(time.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.RepositoryAccess = a.requireRepositoryAccess
 	a.wf.FixedActionsOff = cfg.FixedActionsOff
@@ -730,8 +731,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /bots-next/{rest...}", moved)
 	mux.HandleFunc("GET /bots_next.js", botsNextScript)
 	mux.HandleFunc("GET /bots_next.css", botsNextStyle)
-	mux.HandleFunc("GET /api/bots/stream", a.read(a.botRosterStream))
-	mux.HandleFunc("GET /api/bots/{id}/stream", a.read(a.botPageStream))
+	mux.HandleFunc("GET /api/bots/stream", a.panelStream(a.botRosterStream))
+	mux.HandleFunc("GET /api/bots/{id}/stream", a.panelStream(a.botPageStream))
 	mux.HandleFunc("GET /api/bots/mcp/resource", a.read(a.botMCPResource))
 	mux.HandleFunc("POST /api/bots/mcp/tools/call", a.write(a.botMCPToolsCall))
 	// email triggers: the account's Gmail mailbox, connected through Google's sign-in

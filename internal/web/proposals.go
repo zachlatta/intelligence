@@ -119,22 +119,15 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 				http.Error(w, "revision must be positive", http.StatusBadRequest)
 				return
 			}
-			ctx := r.Context()
-			if action == "approve" && body.Revision > 0 {
-				ctx = workflow.WithExpectedProposalRevision(ctx, body.Revision)
-			}
-			if action == "approve" && body.AcceptNoLogins {
-				ctx = workflow.WithDevboxAccepted(ctx)
-			}
 			var err error
 			if action == "reopen" {
 				if len(body.Secrets) > 0 {
 					http.Error(w, "secrets can only be attached when approving a run proposal", http.StatusBadRequest)
 					return
 				}
-				err = a.wf.Reopen(ctx, v.acct.ID, r.PathValue("id"))
+				err = a.wf.Reopen(r.Context(), v.acct.ID, r.PathValue("id"))
 			} else {
-				err = a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, r.PathValue("id"), action, body.Reason, body.Secrets)
+				err = a.decideShownProposal(r, v, r.PathValue("id"), action, body)
 			}
 			if err != nil {
 				workflowError(w, err)
@@ -305,4 +298,14 @@ func batchApproveResult(id string, err error) approveProposalsBatchResult {
 	default:
 		return approveProposalsBatchResult{ID: id, Status: "error", Message: err.Error()}
 	}
+}
+
+// decideShownProposal keeps the authenticated caller and the reviewed revision together
+// through the transaction, whether the decision came from the page, a form or JSON.
+func (a *app) decideShownProposal(r *http.Request, v viewer, id, action string, body decideProposalRequest) error {
+	ctx := workflow.WithExpectedProposalRevision(r.Context(), body.Revision)
+	if action == "approve" && body.AcceptNoLogins {
+		ctx = workflow.WithDevboxAccepted(ctx)
+	}
+	return a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, body.Reason, body.Secrets)
 }

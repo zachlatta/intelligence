@@ -1,3 +1,4 @@
+import cases from "../../bot/testdata/embed_fields.json";
 import { describe, expect, test } from "bun:test";
 import { APIError, fetchJSON, NetworkError } from "./api/client.ts";
 import type { BotRosterRow, BotStreamMessage } from "./api/types.gen.ts";
@@ -582,6 +583,23 @@ describe("OfflineCache", () => {
     }) as BotStreamMessage),
     turns: [{ id: "t1", status: "running", agentId: "a1", agentUrl: "", error: "" }] as ThreadState["turns"],
     live: { t1: { turnId: "t1", agentId: "a1", text: "streaming", html: "<p>streaming</p>", doing: "Thinking", steps: [] } },
+  });
+
+  test("removes panel addresses when saving and reading old messages", () => {
+    const kv = memory();
+    const cache = new OfflineCache(kv);
+    const thread = threadWith(1);
+    thread.messages[0]!.cards = cases.map((fields) => ({ id:"example", server:"intelligence", appUrl:"/app", resourceUri:"ui://intelligence/review", ...fields }));
+    cache.saveRoster("acct", [bot("helper")]);
+    cache.saveThread("acct","helper","th-1",thread);
+    const key="cache:thread:th-1";
+    expect(kv.data.get(key)).toContain("keep");
+    expect(kv.data.get(key)).not.toContain("private");
+    expect(JSON.stringify(thread)).toContain("private");
+    kv.write(key, thread);
+    const copy = JSON.stringify(cache.load());
+    expect(copy).toContain("public");
+    expect(copy).not.toContain("private");
   });
 
   test("sanitizes live indicators out of cached roster and threads", () => {

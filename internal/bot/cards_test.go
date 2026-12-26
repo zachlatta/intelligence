@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -547,5 +548,17 @@ func TestExtractShellOutputRejectsOtherTrailersAndFailedExitsWithCwdTrailer(t *t
 				t.Fatalf("ExtractMCPAppFromToolCall = %+v, want rejected", ext)
 			}
 		})
+	}
+}
+
+func TestStripPanelAddresses(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("testdata/embed_fields.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(StripEmbedURLs(raw))
+	if strings.Contains(got, "private") || !strings.Contains(got, "public") || !strings.Contains(got, "keep") {
+		t.Fatalf("clean result %s", got)
 	}
 }

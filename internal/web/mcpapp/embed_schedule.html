@@ -19,7 +19,7 @@
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if and .Compact .NeedsApproval}}
   <div class="compact-actions">
-    <button type="button" data-action="not-now">Not now</button>
+    {{template "turnDownSchedule" .}}
     <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/{{.ScheduleID}}/approve">
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
@@ -44,6 +44,7 @@
       <dt>When</dt><dd>{{.Cadence}}{{if .Timezone}} ({{.Timezone}}){{end}}</dd>
       {{if .Limits}}<dt>Limit</dt><dd>{{.Limits}}</dd>{{end}}
       <dt>Ending</dt><dd>{{if .RunsMayEnd}}a V2 run it started may end this schedule{{else}}its V2 runs may not end it{{end}}</dd>
+      {{if .Queue}}<dt>Queue</dt><dd>{{.Queue}}</dd>{{end}}
       <dt>Overlap</dt><dd>{{.Overlap}}</dd>
       {{if .Orchestrator}}<dt>Model</dt><dd>{{.Orchestrator}}{{if .ModelAsked}} → <strong>{{.ModelAsked}}</strong>{{end}}</dd>{{end}}
       <dt>From</dt><dd><span class="mono">{{.CreatedBy}}</span>{{if ne .UpdatedBy .CreatedBy}} · changed by <span class="mono">{{.UpdatedBy}}</span>{{end}}{{if .Source}} · <span class="mono">{{.Source}}</span>{{end}}</dd>
@@ -52,6 +53,7 @@
 … (cut here: Open in Intelligence to read all of it){{end}}</pre>
   </section>
   <div class="actions">
+    {{template "turnDownSchedule" .}}
     <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/{{.ScheduleID}}/approve">
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
@@ -70,3 +72,18 @@
 <script src="/embed/embed.js"></script>
 </body>
 </html>
+
+{{define "turnDownSchedule"}}
+{{if or .ModelAsked .CanDelete}}
+  <form data-native class="action-form" method="post" action="/embed/form/workflow-schedules/{{.ScheduleID}}/{{if .ModelAsked}}keep-model{{else}}delete{{end}}">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    <input type="hidden" name="version" value="{{.Version}}">
+    {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
+    {{if .ModelAsked}}<button type="submit" data-action="keep-model">Keep current</button>
+    {{else}}<button type="submit" data-action="delete" data-confirm="Delete schedule?">{{if .Compact}}Delete{{else}}Turn down{{end}}</button>{{end}}
+  </form>
+{{else}}
+  <button type="button" data-action="open">Open in Intelligence</button>
+{{end}}
+{{end}}

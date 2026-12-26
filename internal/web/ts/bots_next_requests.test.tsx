@@ -213,10 +213,10 @@ describe("a decision about a request", () => {
     expect(container.textContent).not.toContain("Service ended");
   });
 
-  test("the row has the request's buttons and the bot's words", () => {
+  test("the fallback row has the request's link and the bot's words", () => {
     show([need({ waiting: 1 })]);
     expect(container.querySelectorAll("[data-need]").length).toBe(1);
-    expect(texts("[data-need]")).toEqual(["Approve", "Not now"]);
+    expect(texts("[data-need]")).toEqual(["Open"]);
     expect(container.querySelector("[data-post-words]")?.textContent).toBe("May I print the signs? The old ones faded.");
     expect(container.querySelector("[data-more-waiting]")?.textContent).toBe("1 more waits");
     // another bot's words are said to be its own
@@ -226,28 +226,25 @@ describe("a decision about a request", () => {
 
   test("a row that must be read first still is, and a server from before this has no words", () => {
     show([need({ action: "preview" })]);
-    expect(texts("[data-need] > div:last-child")).toEqual(["Read"]);
+    expect(texts("[data-need] > div:last-child")).toEqual(["Open"]);
     const { postId: _, postBotName: __, postText: ___, ...old } = need();
     show([old as NeedsYouRow]);
     expect(container.querySelector("[data-post-words]")).toBeNull();
-    expect(texts("[data-need]")).toEqual(["Approve", "Not now"]);
+    expect(texts("[data-need]")).toEqual(["Open"]);
   });
 
-  test("the post has the request's buttons, what they settle, and a reply in words instead of Answer", async () => {
-    show([need()], post());
-    expect(texts("[data-post-request]")).toEqual(["Approve", "Not now", "Reply"]);
-    expect(container.querySelector("[data-post-request] [data-ask]")?.textContent).toContain("Print the garden signs");
+  test("a live post and its row both mount the app, and Reply stays on the post", () => {
+    show([need({ card: { id: ID, server: "intelligence", resourceUri: "ui://intelligence/review", toolName: "show_proposal",
+      appUrl: "/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview", structuredContent: { id: ID } } })], post());
+    expect(texts("[data-post-request]")).toEqual(["Reply"]);
+    expect(container.querySelectorAll("iframe.mcp-app-frame")).toHaveLength(2);
+    expect(asked.filter((a) => a.url.includes("workflow-proposals"))).toEqual([]);
     expect([...container.querySelectorAll("article button:not(.copy-message)")].map((b) => b.textContent)).not.toContain("Dismiss");
-    container.querySelector<HTMLButtonElement>("[data-post-request] [data-approve]")!.click();
-    await settle();
-    const { url, method, body } = asked.find((a) => a.url.includes("workflow-proposals"))!;
-    expect([method, url, JSON.parse(body)]).toEqual(["POST", `/api/workflow-proposals/${ID}/approve`, { revision: 2 }]);
-    expect(container.querySelector("[data-post-request]")).toBeNull();
   });
 
-  test("the post keeps Read before Approve, and opens what is settled on its own page", () => {
+  test("posts without live cards open the request page", () => {
     show([need({ action: "preview" })], post());
-    expect(texts("[data-post-request]")).toEqual(["Read", "Reply"]);
+    expect(texts("[data-post-request]")).toEqual(["Open", "Reply"]);
     show([need({ kind: "run", action: "review", text: "The new gate: shall it go live?" })], post({ request: { kind: "run", id: ID } }));
     expect(texts("[data-post-request]")).toEqual(["Open", "Reply"]);
     expect(container.querySelector("[data-post-request] [data-review]")?.getAttribute("href")).toBe(`/workflow-runs/${ID}`);
@@ -285,7 +282,7 @@ describe("a decision about a request", () => {
     expect(container.querySelector("[data-need] [data-advice-self]")).not.toBeNull();
   });
 
-  test("a closed post says what became of its request, and an answered one whose request waits keeps the buttons", () => {
+  test("a closed post says what became of its request, and an answered one whose request waits keeps the link", () => {
     for (const [outcome, label] of [["approved", "Approved"], ["not_now", "Not now"], ["answered", "Answered"], ["withdrawn", "Withdrawn"], ["expired", "Expired"], ["stale", "Out of date"], ["canceled", "Canceled"]]) {
       show([], post({ status: "withdrawn", request: { kind: "proposal", id: ID, outcome: outcome! } }));
       expect(container.querySelector("article [data-closed]")?.textContent).toBe(label!);
@@ -294,7 +291,7 @@ describe("a decision about a request", () => {
     show([], post({ status: "withdrawn", request: null }));
     expect(container.querySelector("article [data-closed]")?.textContent).toBe("No longer needed");
     show([need()], post({ status: "answered", answerId: 9 }));
-    expect(texts("[data-post-request]")).toEqual(["Approve", "Not now"]);
+    expect(texts("[data-post-request]")).toEqual(["Open"]);
     // a newer post about it has them then
     show([need({ postId: "p2" })], post({ status: "answered", answerId: 9 }));
     expect(container.querySelector("[data-post-request]")).toBeNull();

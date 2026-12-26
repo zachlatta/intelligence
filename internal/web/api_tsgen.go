@@ -124,6 +124,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "ShownCard", goType: reflect.TypeFor[needshistory.Card]()},
 	{tsName: "NeedsShownRequest", goType: reflect.TypeFor[needsShownRequest]()},
 	{tsName: "NeedsYouRow", goType: reflect.TypeFor[needsYouRow]()},
+	{tsName: "BotGroupResult", goType: reflect.TypeFor[botGroupResult]()},
 	{tsName: "NeedsYou", goType: reflect.TypeFor[needsYou]()},
 	{tsName: "BotsNextPreset", goType: reflect.TypeFor[botsNextPreset]()},
 	{tsName: "BotsNextBoot", goType: reflect.TypeFor[botsNextBoot]()},

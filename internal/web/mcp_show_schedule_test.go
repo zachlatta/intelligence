@@ -15,7 +15,7 @@ import (
 	"testing"
 )
 
-var embedVersionAttrRe = regexp.MustCompile(`data-version="([0-9]+)"`)
+var embedVersionAttrRe = regexp.MustCompile(`data-version="([0-9]+[.][0-9a-f]+)"`)
 
 // scheduleFingerprint is every schedule row of the database: what show_schedule must leave alone.
 func scheduleFingerprint(t *testing.T, h http.Handler) string {
@@ -107,7 +107,7 @@ func TestMCPShowScheduleApprovesAnAgentsScheduleInline(t *testing.T) {
 
 	body, version := schedulePanel(t, h, shown.EmbedURL+"&theme=dark")
 	for _, want := range []string{`data-state="ready"`, `data-theme="dark"`, "Price watch", "Task from Intelligence", "every 2h",
-		"Check the price of the &lt;b&gt;widget&lt;/b&gt;.", "host:host-1", "12 runs", "a V2 run it started may end this schedule", `id="approve-form"`, `data-action="approve"`,
+		"Check the price of the &lt;b&gt;widget&lt;/b&gt;.", "host:host-1", "12 runs", "a V2 run it started may end this schedule", `id="approve-form"`, `data-action="approve"`, `data-action="delete" data-confirm="Delete schedule?"`,
 		`action="/embed/form/workflow-schedules/` + id + `/approve"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("schedule panel missing %q", want)
@@ -116,7 +116,7 @@ func TestMCPShowScheduleApprovesAnAgentsScheduleInline(t *testing.T) {
 	if version == "" {
 		t.Fatalf("schedule panel has no data-version: %s", body)
 	}
-	for _, unwanted := range []string{"<b>widget</b>", `id="reject-form"`, "Delete", `id="signin-form"`} {
+	for _, unwanted := range []string{"<b>widget</b>", `id="reject-form"`, `id="signin-form"`} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("schedule panel has %q", unwanted)
 		}
@@ -137,8 +137,8 @@ func TestMCPShowScheduleApprovesAnAgentsScheduleInline(t *testing.T) {
 		"no token":       {anon(h), "/embed/api/workflow-schedules/" + id + "/approve", approve, map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusUnauthorized},
 		"main cookie":    {withMainCookie, "/embed/api/workflow-schedules/" + id + "/approve", approve, map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusUnauthorized},
 		"cross-site":     {anon(h), "/embed/api/workflow-schedules/" + id + "/approve", approve, map[string]string{"Origin": "null", "Sec-Fetch-Site": "cross-site", "X-Embed-Token": tok}, http.StatusForbidden},
-		"no version":     {anon(h), "/embed/api/workflow-schedules/" + id + "/approve", `{}`, embedJSON(tok), http.StatusBadRequest},
-		"stale version":  {anon(h), "/embed/api/workflow-schedules/" + id + "/approve", `{"version":"1"}`, embedJSON(tok), http.StatusPreconditionFailed},
+		"no version":     {anon(h), "/embed/api/workflow-schedules/" + id + "/approve", `{}`, embedJSON(tok), http.StatusConflict},
+		"stale version":  {anon(h), "/embed/api/workflow-schedules/" + id + "/approve", `{"version":"1"}`, embedJSON(tok), http.StatusConflict},
 		"main API":       {anon(h), "/api/workflow-schedules/" + id + "/approve", `{}`, embedJSON(tok), http.StatusUnauthorized},
 		"no delete here": {anon(h), "/embed/api/workflow-schedules/" + id + "/delete", `{}`, embedJSON(tok), http.StatusNotFound},
 	} {
@@ -216,8 +216,8 @@ func TestScheduleEmbedApprovesOnlyTheVersionShown(t *testing.T) {
 		t.Fatalf("host update = %d %s", rec.Code, rec.Body)
 	}
 	r := call(t, anon(h), "POST", "/embed/api/workflow-schedules/"+id+"/approve", `{"version":"`+oldVersion+`"}`, embedJSON(tok))
-	if r.Code != http.StatusPreconditionFailed || !strings.Contains(r.Body.String(), "changed") {
-		t.Errorf("approving a changed schedule = %d %s, want 412", r.Code, r.Body)
+	if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "changed") {
+		t.Errorf("approving a changed schedule = %d %s, want 409", r.Code, r.Body)
 	}
 	if s := scheduleStatus(t, h, id); s != "pending_approval" {
 		t.Fatalf("a stale approval changed the schedule: %s", s)
@@ -228,13 +228,10 @@ func TestScheduleEmbedApprovesOnlyTheVersionShown(t *testing.T) {
 	}
 
 	opaque := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
-	// A stale form post redirects back with an error and approves nothing.
+	// A stale form post calls for a fresh review and approves nothing.
 	r = call(t, anon(h), "POST", "/embed/form/workflow-schedules/"+id+"/approve", "token="+url.QueryEscape(tok)+"&version="+oldVersion, opaque)
-	if loc := r.Header().Get("Location"); r.Code != http.StatusSeeOther || !strings.Contains(loc, "err=") {
-		t.Errorf("stale form approve = %d %s", r.Code, loc)
-	}
-	if b := call(t, anon(h), "GET", r.Header().Get("Location"), "", nil).Body.String(); !strings.Contains(b, "changed since") {
-		t.Errorf("stale form approve shows no reason: %s", b)
+	if r.Code != 409 || !strings.Contains(r.Body.String(), `data-state="changed"`) {
+		t.Errorf("stale decision = %d", r.Code)
 	}
 	evil := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
 	if r := call(t, anon(h), "POST", "/embed/form/workflow-schedules/"+id+"/approve", "token="+url.QueryEscape(tok)+"&version="+newVersion, evil); r.Code != http.StatusForbidden {

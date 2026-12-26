@@ -22,6 +22,10 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
+sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+from browser_help import confirm_after_double_click  # noqa: E402
+
 base_url, username, password = sys.argv[1:4]
 plan = json.loads(Path(sys.argv[4]).read_text())
 VIEWS = {
@@ -32,9 +36,8 @@ failures = []
 
 # In each card's frame, from when it loads: how high its buttons' place and the whole card are while the
 # buttons load (kept), and at the moment they come (came), when no tap may reach them yet.
-WATCH = """document.addEventListener('load', (ev) => {
-    const w = ev.target instanceof HTMLIFrameElement && ev.target.matches('.mcp-app-frame') ? ev.target.contentWindow : null;
-    if (!w) return;
+WATCH = """if (location.pathname === '/api/bots/mcp/resource') {
+    const w = window;
     new w.MutationObserver(() => {
         const slot = w.document.querySelector('.embed-slot'), panel = slot?.querySelector('iframe.embed-frame');
         if (!slot) return;
@@ -43,7 +46,7 @@ WATCH = """document.addEventListener('load', (ev) => {
         if (slot.querySelector('.embed-wait')) w.kept = now();
         else if (panel && !panel.classList.contains('pending') && w.kept && !w.came) w.came = now();
     }).observe(w.document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
-}, true);"""
+}"""
 
 
 def check(cond, msg):
@@ -96,12 +99,12 @@ class Chat:
         self.page.goto(f"{base_url}/bots/{slug}", wait_until="domcontentloaded")
         # a chat opened before shows its saved copy first, whose frames the live chat's replace
         self.page.wait_for_function("""() => !document.querySelector("[data-saved-card]")
-            && document.querySelector("iframe.mcp-app-frame") !== null""", timeout=15000)
+            && document.querySelector("[data-chat] iframe.mcp-app-frame") !== null""", timeout=15000)
 
     def card(self, i):
-        frame = self.page.locator("iframe.mcp-app-frame").nth(i)
+        frame = self.page.locator("[data-chat] iframe.mcp-app-frame").nth(i)
         frame.wait_for(timeout=15000)
-        inside = self.page.frame_locator("iframe.mcp-app-frame").nth(i)
+        inside = self.page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(i)
         for _ in range(300):  # the chat may move while it settles: scroll to the card again, as a reader would
             frame.scroll_into_view_if_needed()
             if inside.locator(".card-summary, .decided-line").count():
@@ -109,7 +112,7 @@ class Chat:
             self.page.wait_for_timeout(50)
         else:
             print(f"card {i} was not drawn: {frame.bounding_box()} {frame.get_attribute('src')}", self.page.evaluate("""i => {
-                const d = document.querySelectorAll('iframe.mcp-app-frame')[i].contentDocument;
+                const d = document.querySelectorAll('[data-chat] iframe.mcp-app-frame')[i].contentDocument;
                 return [d?.URL, d?.readyState, d?.body?.innerText.slice(0, 300)];
             }""", i), "asked for:", self.asked[-12:])
             sys.exit(1)
@@ -133,7 +136,7 @@ def outside_details(inside):
 def shows_all(chat, i, card, where):
     """The card before any tap: what is asked, whole, and both buttons. False when it is not so."""
     frame, inside, panel = chat.card(i)
-    approve, not_now = panel.get_by_role("button", name="Approve"), panel.get_by_role("button", name="Not now")
+    approve, not_now = panel.get_by_role("button", name="Approve"), panel.locator("[data-action=delete], [data-action=deny], [data-action=reject], [data-action=not-now]")
     try:
         approve.wait_for(timeout=15000)
         not_now.wait_for(timeout=2000)
@@ -146,19 +149,20 @@ def shows_all(chat, i, card, where):
         ok &= check(words in said, f"{where}: does not say {words!r}: {said[:400]}")
     if card["risk"]:
         ok &= check(card["risk"] in inside.locator(".risk-box").first.inner_text(), f"{where}: warning not in view")
-    cues = inside.locator(".more-cue:visible")
+    cue = inside.locator("[data-more]")
     if card["size"] == "long":
-        ok &= check(cues.all_inner_texts() == ["Scroll for the rest"], f"{where}: nothing says there is more: {cues.all_inner_texts()}")
-        box = inside.locator(".more").first
-        ok &= check(box.evaluate("el => el.scrollHeight > el.clientHeight + 1 && getComputedStyle(el).maskImage.includes('gradient')"), f"{where}: its text does not fade at the edge")
-        box.evaluate("el => { el.scrollTop = el.scrollHeight; }")
-        inside.locator(".more-cue:visible", has_text="End of the text").wait_for(timeout=3000)
-    else:
-        ok &= check(cues.count() == 0, f"{where}: says there is more when there is not")
+        ok &= check(cue.is_visible(), f"{where}: nothing says there is more")
+        before = approve.bounding_box()
+        toggle = inside.locator("[data-action=whole]")
+        chat.tap(toggle)
+        box = inside.locator("[data-whole]")
+        ok &= check(box.evaluate("el => {el.scrollTop=el.scrollHeight;return el.scrollTop>0}"), f"{where}: request cannot scroll")
+        chat.tap(toggle)
+        ok &= check(before == approve.bounding_box(), f"{where}: opening the request moved Approve")
     wide = inside.locator("html").evaluate("el => el.scrollWidth - el.clientWidth")
     ok &= check(wide <= 0, f"{where}: scrolls sideways by {wide}px")
     # with the buttons on the screen, the sentence that says what is asked is on it too
-    approve.scroll_into_view_if_needed()
+    frame.evaluate("el => el.scrollIntoView({block:'center'})")
     top, end = inside.locator(".card-summary").bounding_box(), approve.bounding_box()
     seen = chat.page.viewport_size["height"]
     ok &= check(end["y"] + end["height"] - top["y"] < seen - 200, f"{where}: what is asked and Approve do not fit the screen together: {top} {end}")
@@ -181,12 +185,15 @@ def decide(chat, i, card, where):
         check(inside.locator(".decided-line").count() == 0, f"{where}: signed off with a wrong password")
         panel.locator("#approve-password").fill(password)
         print(f"{where}: asked for the password")
-    chat.tap(button)
+    if not approving and card["kind"] == "schedule":
+        confirm_after_double_click(chat.page, panel.locator("[data-action=delete]"), "Delete schedule?", chat.touch)
+    else:
+        chat.tap(button)
     line = inside.locator(".decided-line")
     line.wait_for(timeout=15000)
-    local = card["kind"] in ("schedule", "signoff")  # their Not now only puts the card off
+    local = card["kind"] == "signoff"
     want = {"approve": "Signed off" if card["kind"] == "signoff" else "Approved",
-            "reject": "Left for later" if local else "Denied" if card["kind"] == "token" else "Declined"}[card["decide"]]
+            "reject": "Deleted" if card["kind"] == "schedule" else "Left for later" if local else "Denied" if card["kind"] == "token" else "Declined"}[card["decide"]]
     check(want in line.inner_text(), f"{where}: the card says {line.inner_text()!r}, not {want!r}")
 
 
@@ -245,7 +252,7 @@ def too_large(browser, slug):
         _, inside, _ = chat.card(0)
         inside.locator('.embed-slot [data-action="open"]').wait_for(timeout=10000)
         chat.page.wait_for_timeout(500)
-        check(inside.get_by_role("button", name="Approve").count() == 0 and inside.locator("iframe.embed-frame").count() == 0 and not chat.panels, f"{view}: a request too large to show can be approved")
+        check(inside.get_by_role("button", name="Approve").count() == 0 and inside.locator("iframe.embed-frame").count() == 0 and not any(plan["largeID"] in u for u in chat.panels), f"{view}: a request too large to show can be approved")
         chat.close()
     print("too large to show: Open in Intelligence, no Approve")
 
@@ -254,7 +261,7 @@ def long_chat(browser, slug, count):
     chat = Chat(browser, slug, "phone")
     chat.card(0)[2].get_by_role("button", name="Approve").wait_for(timeout=15000)  # it opens at the first unread
     chat.page.wait_for_timeout(1500)
-    opened, frames = len(chat.panels), chat.page.locator("iframe.mcp-app-frame").count()
+    opened, frames = len(chat.panels), chat.page.locator("[data-chat] iframe.mcp-app-frame").count()
     check(frames == count, f"long chat: {frames} cards of {count}")
     check(1 <= opened <= count // 3, f"long chat: {opened} panels of {count} loaded at once")
     chat.card(count - 1)[2].get_by_role("button", name="Approve").wait_for(timeout=15000)

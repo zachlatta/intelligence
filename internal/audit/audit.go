@@ -37,15 +37,27 @@ const (
 	ResultRefused = "refused"
 )
 
+// BotGroup records the proposal IDs shown together and the revisions selected.
+type BotGroup struct {
+	Members  []string       `json:"members"`
+	Selected map[string]int `json:"selected"`
+}
+
 // Actor describes who performed an action and where they came from.
 type Actor struct {
+	BotGroup   *BotGroup
 	Kind       string
 	ID         string
 	AgentID    string // the name the agent using a token gave itself (internal/caller), kept in the summary
 	SessionID  string // non-secret sessions.id UUID for browser sessions
 	Device     string // plain-English browser/device description (e.g. "Chrome on Mac")
 	ClientAddr string // normalized client IP address
+	MCPTokenID string
+	Via        string // where in the app a decision was made (ViaBotsChat), when that is recorded
 }
+
+// ViaBotsChat is Actor.Via of a decision made with a card's own buttons in Bots chat.
+const ViaBotsChat = "bots_chat"
 
 type actorContextKey struct{}
 
@@ -74,12 +86,15 @@ func Caller(ctx context.Context) any {
 		return nil
 	}
 	b, err := json.Marshal(struct {
-		Kind       string `json:"kind"`
-		ID         string `json:"id,omitempty"`
-		SessionID  string `json:"session_id,omitempty"`
-		Device     string `json:"device,omitempty"`
-		ClientAddr string `json:"client_addr,omitempty"`
-	}{a.Kind, clean(a.ID), a.SessionID, clean(a.Device), a.ClientAddr})
+		BotGroup   *BotGroup `json:"bot_group,omitempty"`
+		Kind       string    `json:"kind"`
+		ID         string    `json:"id,omitempty"`
+		SessionID  string    `json:"session_id,omitempty"`
+		Device     string    `json:"device,omitempty"`
+		ClientAddr string    `json:"client_addr,omitempty"`
+		MCPTokenID string    `json:"mcp_token_id,omitempty"`
+		Via        string    `json:"via,omitempty"`
+	}{a.BotGroup, a.Kind, clean(a.ID), a.SessionID, clean(a.Device), a.ClientAddr, a.MCPTokenID, a.Via})
 	if err != nil {
 		return nil
 	}
@@ -148,6 +163,18 @@ func insert(ctx context.Context, q interface {
 		e.Summary["agent_id"] = actor.AgentID
 	}
 	summary := SanitizeSummary(e.Summary)
+	if actor.Via != "" {
+		if summary == nil {
+			summary = map[string]any{}
+		}
+		summary["via"] = actor.Via
+		if actor.MCPTokenID != "" {
+			summary["mcp_token_id"] = actor.MCPTokenID
+		}
+		if actor.SessionID != "" {
+			summary["session_id"] = actor.SessionID
+		}
+	}
 	summaryJSON, err := json.Marshal(summary)
 	if err != nil {
 		return fmt.Errorf("audit: marshal summary: %w", err)

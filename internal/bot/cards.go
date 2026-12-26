@@ -249,6 +249,9 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 	if len(server) > 100 {
 		server = server[:100]
 	}
+	if meta, ok := structured["_meta"].(map[string]any); ok {
+		delete(meta, "intelligence/review")
+	}
 	rawResult, err := json.Marshal(structured)
 	if err != nil {
 		return ExtractedMCPApp{}, false

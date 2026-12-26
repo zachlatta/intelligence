@@ -1,0 +1,8 @@
+{
+  "id": "bots-review-panel",
+  "released": "2026-12-25",
+  "title": "Review a request in chat or Needs you",
+  "summary": "Open Bots and decide a request right in the chat or in Needs you. Choose Show the whole request to read a long prompt while the buttons stay in place. You can select bots in a group, narrow an agent’s permissions or keep a schedule’s current model. Sign-offs still ask for your password.",
+  "media": "bots-review-panel.png",
+  "mediaAlt": "A long request in Needs you on a phone with Show the whole request, Not now and Approve in view."
+}

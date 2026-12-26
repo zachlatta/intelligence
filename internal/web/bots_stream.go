@@ -1014,7 +1014,7 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 			cw.stream = true
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
@@ -1127,7 +1127,7 @@ func (a *app) botTurnWork(w http.ResponseWriter, r *http.Request, flusher http.F
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	if writeSSE(w, flusher, "work", "", did) != nil {
@@ -1143,7 +1143,7 @@ func (a *app) writeBotMessagePage(w http.ResponseWriter, r *http.Request, flushe
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	if writeSSE(w, flusher, "history", "", hist) != nil {
@@ -1194,7 +1194,7 @@ type botPageStreamer struct {
 }
 
 func (s *botPageStreamer) send(event, id string, payload any) error {
-	var flusher http.Flusher = s.flusher
+	flusher := s.flusher
 	if s.burst {
 		flusher = noFlush{}
 	}

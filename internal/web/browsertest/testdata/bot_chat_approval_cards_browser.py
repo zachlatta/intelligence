@@ -9,7 +9,7 @@ Verifies:
 - Schedule Not now defers locally with Review to reopen; Approve folds to one line.
 - Proposal Approve folds to one line.
 - Long requests are whole at once, keep their place when read, and say when they were edited.
-- Agent token decided elsewhere folds within 5s and 1-tap Revoke works.
+- Agent token decided elsewhere folds within 5s and Revoke asks for confirmation.
 - /workflow-proposals page still loads cleanly.
 Exit 77 skips when Playwright/Chromium is unavailable.
 """
@@ -28,7 +28,8 @@ except Exception as exc:
     sys.exit(77)
 
 sys.dont_write_bytecode = True
-from browser_help import drawn, eventually, frame_fits, pictured, still  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
+from browser_help import confirm_after_double_click, drawn, eventually, frame_fits, pictured, still  # noqa: E402
 
 base_url, username, password, tok_id, prop_id, sched_id, run_id, long_prop_id, dep_prop_id = sys.argv[1:10]
 shot_dir = Path(sys.argv[10]) if len(sys.argv) > 10 and sys.argv[10] else None
@@ -83,14 +84,14 @@ def wait_live(page):
     opened before shows its saved copy first ([data-saved-card]), and the live chat's cards then replace
     the copy's, frames and all: a frame taken from the copy is gone a moment later."""
     page.wait_for_function("""() => !document.querySelector("[data-saved-card]")
-        && document.querySelector("iframe.mcp-app-frame") !== null""", timeout=15000)
+        && document.querySelector("[data-chat] iframe.mcp-app-frame") !== null""", timeout=15000)
 
 
 def check_pending_card(page, idx, label, viewport_name):
-    frame = page.locator("iframe.mcp-app-frame").nth(idx)
+    frame = page.locator("[data-chat] iframe.mcp-app-frame").nth(idx)
     frame.wait_for(timeout=15000)
     frame.scroll_into_view_if_needed()
-    card = page.frame_locator("iframe.mcp-app-frame").nth(idx)
+    card = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(idx)
     try:
         card.locator(".card-summary").first.wait_for(timeout=10000)
     except Exception:
@@ -98,7 +99,7 @@ def check_pending_card(page, idx, label, viewport_name):
         raise
     inner = card.frame_locator("iframe.embed-frame")
     approve_btn = inner.get_by_role("button", name="Approve")
-    not_now_btn = inner.get_by_role("button", name="Not now")
+    not_now_btn = inner.locator(".compact-actions button:not(.primary)")
     approve_btn.wait_for(timeout=15000)
     not_now_btn.wait_for(timeout=15000)
     frame_fits(frame, card)
@@ -154,30 +155,32 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
             check_pending_card(page, idx, label, "phone")
 
         if shot_dir:
-            page.locator("iframe.mcp-app-frame").nth(0).scroll_into_view_if_needed()
+            page.locator("[data-chat] iframe.mcp-app-frame").nth(0).scroll_into_view_if_needed()
             still(page)
             page.screenshot(path=str(shot_dir / "after-proposal-phone-pending.png"))
-            page.locator("iframe.mcp-app-frame").nth(1).scroll_into_view_if_needed()
+            page.locator("[data-chat] iframe.mcp-app-frame").nth(1).scroll_into_view_if_needed()
             still(page)
             page.screenshot(path=str(shot_dir / "after-schedule-phone-pending.png"))
-            page.locator("iframe.mcp-app-frame").nth(2).scroll_into_view_if_needed()
+            page.locator("[data-chat] iframe.mcp-app-frame").nth(2).scroll_into_view_if_needed()
             still(page)
             page.screenshot(path=str(shot_dir / "after-signoff-phone-pending.png"))
 
         # Details toggle on proposal
-        prop_card = page.frame_locator("iframe.mcp-app-frame").nth(0)
+        prop_card = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(0)
         prop_card.locator("details.card-details > summary").click()
         prop_card.get_by_text(prop_id).first.wait_for(timeout=5000)
         prop_card.locator("details.card-details > summary").click()
 
         # Sign-off: wrong password shows plain error and leaves buttons usable; right password approves & folds
-        signoff_frame = page.locator("iframe.mcp-app-frame").nth(2)
-        signoff_card = page.frame_locator("iframe.mcp-app-frame").nth(2)
+        signoff_frame = page.locator("[data-chat] iframe.mcp-app-frame").nth(2)
+        signoff_card = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(2)
         signoff_inner = signoff_card.frame_locator("iframe.embed-frame")
         signoff_inner.locator("#approve-password").fill("wrong-password")
         signoff_inner.get_by_role("button", name="Approve").click()
         signoff_inner.locator("#err").get_by_text("password").wait_for(timeout=10000)
-        check(not signoff_inner.get_by_role("button", name="Approve").is_disabled(), "signoff Approve disabled after error")
+        # The replacement form has its own tap guard and must not restore the password.
+        check(signoff_inner.locator("#approve-password").input_value() == "", "password retained after error")
+        eventually(lambda: signoff_inner.get_by_role("button", name="Approve").is_enabled(), "signoff Approve enabled after settling", page=page)
         signoff_inner.locator("#approve-password").fill(password)
         signoff_inner.get_by_role("button", name="Approve").click()
         signoff_card.locator(".decided-line").wait_for(timeout=10000)
@@ -185,12 +188,10 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         check("Signed off: Deploy release" in signoff_card.locator(".decided-line").inner_text(), f"M2/M10 signoff decided text: {signoff_card.locator('.decided-line').inner_text()}")
         check(signoff_frame.bounding_box()["height"] <= 64, f"signoff decided height too tall: {signoff_frame.bounding_box()}")
 
-        # Schedule: Not now defers locally, Review reopens, Approve folds to one line
-        sched_frame = page.locator("iframe.mcp-app-frame").nth(1)
-        sched_card = page.frame_locator("iframe.mcp-app-frame").nth(1)
-        sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Not now").click()
-        sched_card.locator(".decided-line").get_by_text("Left for later").wait_for(timeout=5000)
-        sched_card.get_by_role("button", name="Review").click()
+        # A schedule with no record of its creation offers its page alongside Approve.
+        sched_frame = page.locator("[data-chat] iframe.mcp-app-frame").nth(1)
+        sched_card = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(1)
+        sched_card.frame_locator("iframe.embed-frame").locator("[data-action=open]").wait_for()
         sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=10000)
         sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").click()
         sched_card.locator(".decided-line").get_by_text("Approved").wait_for(timeout=10000)
@@ -198,7 +199,7 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         check(sched_frame.bounding_box()["height"] <= 64, f"schedule decided height too tall: {sched_frame.bounding_box()}")
 
         # Proposal: Approve folds to one line
-        prop_frame = page.locator("iframe.mcp-app-frame").nth(0)
+        prop_frame = page.locator("[data-chat] iframe.mcp-app-frame").nth(0)
         prop_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").click()
         try:
             prop_card.locator(".decided-line").get_by_text("Approved: Ship docs update").wait_for(timeout=10000)
@@ -212,9 +213,9 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         frame_fits(prop_frame, prop_card)
         check(prop_frame.bounding_box()["height"] <= 64, f"proposal decided height too tall: {prop_frame.bounding_box()}")
 
-        # Agent token: decided elsewhere via API folds within 5s, and in-place Revoke? Yes/No works
-        tok_frame = page.locator("iframe.mcp-app-frame").nth(3)
-        tok_card = page.frame_locator("iframe.mcp-app-frame").nth(3)
+        # Agent token: decided elsewhere via API folds within 5s, and Revoke asks for confirmation
+        tok_frame = page.locator("[data-chat] iframe.mcp-app-frame").nth(3)
+        tok_card = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(3)
         t0 = time.monotonic()
         req = urllib.request.Request(
             f"{base_url}/api/agent-tokens/{tok_id}/approve",
@@ -229,13 +230,8 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         check(fold_sec <= 5.0, f"live fold took {fold_sec:.2f}s (> 5s)")
         print(f"live fold elsewhere: {fold_sec:.2f}s")
         frame_fits(tok_frame, tok_card)
-        check(tok_frame.bounding_box()["height"] <= 64, f"token decided height too tall: {tok_frame.bounding_box()}")
-        tok_card.get_by_role("button", name="Revoke").click()
-        tok_card.get_by_text("Revoke?").wait_for(timeout=5000)
-        tok_card.get_by_role("button", name="No").click()
-        tok_card.get_by_role("button", name="Revoke").wait_for(timeout=5000)
-        tok_card.get_by_role("button", name="Revoke").click()
-        tok_card.get_by_role("button", name="Yes").click()
+        revoke = tok_card.frame_locator("iframe.embed-frame").locator("[data-action=revoke]")
+        confirm_after_double_click(page, revoke, "Revoke access?")
         tok_card.locator(".decided-line").get_by_text("Revoked").wait_for(timeout=10000)
 
     if section in ("all", "whole"):
@@ -250,10 +246,10 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
             (4, "long_signoff", "FINAL_SIGNOFF_CLAUSE_88"),
         ]
         for idx, label, sentinel in whole_cases:
-            fr = page.locator("iframe.mcp-app-frame").nth(idx)
+            fr = page.locator("[data-chat] iframe.mcp-app-frame").nth(idx)
             fr.wait_for(timeout=15000)
             fr.scroll_into_view_if_needed()
-            cd = page.frame_locator("iframe.mcp-app-frame").nth(idx)
+            cd = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(idx)
             cd.locator("[data-whole]").wait_for(timeout=15000)
             whole_text = cd.locator("[data-whole]").inner_text()
             check(sentinel in whole_text, f"phone {label} missing full content {sentinel!r}: {whole_text}")
@@ -263,26 +259,25 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
             check(cd.get_by_role("button", name="Read", exact=True).count() == 0, f"phone {label} still has Read")
             frame_fits(fr, cd)
             if label == "long_prompt":
-                # M4: the text's box is a third of the 915px screen (~302px)
-                wt_box = cd.locator("[data-whole-text]").bounding_box()
-                check(wt_box is not None and 290 <= wt_box["height"] <= 315, f"M4: text box height = {wt_box} (want ~302px on 915px phone)")
+                check(cd.locator("[data-more]").is_visible(), "phone: missing overflow notice")
                 if shot_dir:
                     page.screenshot(path=str(shot_dir / "after-long-prompt-phone.png"))
+                cd.locator("[data-action=whole]").click()
                 # M3: each poll ends with the proposal's prefill query. Count it once, after the status query.
                 polls = []
                 page.on("requestfinished", lambda r: polls.append(r.url) if long_prop_id in (r.post_data or "") and "mcp-app:proposal-prefill" in r.post_data else None)
-                cd.locator("[data-whole-text]").evaluate("el => { el.scrollTop = 80; }")
+                cd.locator("[data-whole]").evaluate("el => { el.scrollTop = 80; }")
                 polls.clear()
                 eventually(lambda: len(polls) >= 2, "the card asked twice more how its request stands", page=page)
                 drawn(page)
-                st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
+                st = cd.locator("[data-whole]").evaluate("el => el.scrollTop")
                 check(st >= 70, f"M3: scrollTop jumped back during polling: got {st}")
                 # ... and a redraw of the card, which opening Details makes
                 cd.locator("details.card-details > summary").click()
                 polls.clear()
                 eventually(lambda: len(polls) >= 1, "the card checked its request again after opening Details", page=page)
                 frame_fits(fr, cd)
-                st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
+                st = cd.locator("[data-whole]").evaluate("el => el.scrollTop")
                 check(st >= 70, f"M3: scrollTop jumped back when the card was drawn again: got {st}")
                 cd.locator("details.card-details > summary").click()
                 # M1: edit the run prompt via /api/workflow-proposals/{id}/edit -> the card shows the new one, says Edited, and frames its panel again
@@ -307,10 +302,10 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         page_blocked.route("**/embed/**", lambda route: route.abort())
         page_blocked.goto(f"{base_url}/bots/whole-request-bot", wait_until="domcontentloaded")
         wait_live(page_blocked)
-        fr_b = page_blocked.locator("iframe.mcp-app-frame").nth(0)
+        fr_b = page_blocked.locator("[data-chat] iframe.mcp-app-frame").nth(0)
         fr_b.wait_for(timeout=15000)
         fr_b.scroll_into_view_if_needed()
-        cd_b = page_blocked.frame_locator("iframe.mcp-app-frame").nth(0)
+        cd_b = page_blocked.frame_locator("[data-chat] iframe.mcp-app-frame").nth(0)
         cd_b.locator(".embed-slot").get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
         cd_b.get_by_role("button", name="Try again").wait_for(timeout=1000)
         print("M6: blocked embed fell back to Try again and Open in Intelligence")
@@ -323,10 +318,10 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
         page_slow.route("**/embed/**", lambda route: held_routes.append(route))
         page_slow.goto(f"{base_url}/bots/whole-request-bot", wait_until="domcontentloaded")
         wait_live(page_slow)
-        fr_slow = page_slow.locator("iframe.mcp-app-frame").nth(1)
+        fr_slow = page_slow.locator("[data-chat] iframe.mcp-app-frame").nth(1)
         fr_slow.wait_for(timeout=15000)
         fr_slow.scroll_into_view_if_needed()
-        cd_slow = page_slow.frame_locator("iframe.mcp-app-frame").nth(1)
+        cd_slow = page_slow.frame_locator("[data-chat] iframe.mcp-app-frame").nth(1)
         cd_slow.locator(".embed-wait").wait_for(timeout=15000)
         # Reject dep_prop_id elsewhere while /embed/** is still hanging
         rej_req = urllib.request.Request(
@@ -359,10 +354,10 @@ with sync_playwright() as p, pictured("approval cards") as browsers:
             (4, "Canceled: Canceled without approving"),
         ]
         for idx, want_text in expected_signoffs:
-            fr_s = page.locator("iframe.mcp-app-frame").nth(idx)
+            fr_s = page.locator("[data-chat] iframe.mcp-app-frame").nth(idx)
             fr_s.wait_for(timeout=15000)
             fr_s.scroll_into_view_if_needed()
-            cd_s = page.frame_locator("iframe.mcp-app-frame").nth(idx)
+            cd_s = page.frame_locator("[data-chat] iframe.mcp-app-frame").nth(idx)
             cd_s.locator(".decided-line").wait_for(timeout=15000)
             line_text = cd_s.locator(".decided-line").inner_text()
             at_text = cd_s.locator(".decided-at").inner_text().strip()

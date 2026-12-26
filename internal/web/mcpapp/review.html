@@ -110,6 +110,14 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
 .chat-note:empty { display: none; }
 .card.compact { border: 0; border-radius: 0; padding: 10px 12px; gap: 6px; }
 .card.compact .card-body { gap: 6px; }
+.review-column { height: 193px; overflow: hidden; display: flex; flex-direction: column; gap: 6px; }
+.review-column > * { flex: none; }
+.review-column.expanded { overflow-y: auto; overscroll-behavior: contain; }
+.review-column .whole-text, .review-column .fact-text { max-height: none; overflow: visible; }
+.review-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; height: 42px; font-size: 12px; }
+.review-bar.fits { visibility: hidden; }
+.review-bar button.link { min-height: 40px; padding: 0; font-size: 12.5px; }
+.review-bar .note { margin: 0; }
 .card-summary { margin: 0; font-size: 13.5px; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
 .card-advice {
   margin: 0; padding: 4px 8px; border-left: 2px solid var(--c-border);
@@ -133,9 +141,6 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
 .decided-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .decided-actions button { padding: 3px 9px; font-size: 12px; }
 .decided-actions button.link { padding: 0; align-self: center; }
-.confirm-revoke { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--c-bad); font-weight: 600; }
-.confirm-revoke button { padding: 2px 8px; font-size: 12px; }
-.confirm-revoke button.danger { color: var(--c-bad); border-color: var(--c-bad); }
 .whole-box { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .whole-facts { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 10px; }
 .whole-facts dt, .whole-label { color: var(--c-muted); }
@@ -147,14 +152,9 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
   font-size: 12px; line-height: 1.45; max-height: var(--whole-max-h, 320px); overflow-y: auto; overscroll-behavior: contain;
 }
 .whole-text.prose { font-family: inherit; font-size: 13px; }
-/* A text longer than its box fades at the edge, and the line under it says there is more. */
+/* In the review column the column scrolls, not the text (.review-column above). */
 .fact-text { max-height: 12em; overflow-y: auto; overscroll-behavior: contain; }
-.whole-text.more, .fact-text.more { -webkit-mask-image: linear-gradient(180deg, #000 calc(100% - 34px), transparent); mask-image: linear-gradient(180deg, #000 calc(100% - 34px), transparent); }
-/* The fade would cut off a focus ring drawn outside the box, so it is drawn inside. */
 .whole-text:focus-visible, .fact-text:focus-visible { outline: 2px solid var(--ring, var(--c-info)); outline-offset: -2px; }
-.more-cue { margin: 0; font-size: 12px; font-weight: 600; line-height: 1.35; color: var(--c-info); }
-.whole-box > .more-cue { margin-top: -3px; }
-.more-cue[hidden] { display: none; }
 /* The panel's place has its height before the panel is there, and takes no tap while it settles. */
 .card.compact .embed-slot { position: relative; }
 .card.compact .embed-slot.settling > * { pointer-events: none; }
@@ -177,12 +177,6 @@ details.card-details > summary { cursor: pointer; font-size: 12px; color: var(--
 .group-bots { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
 .group-bot-row { display: flex; flex-direction: column; gap: 3px; padding: 5px 8px; border: 1px solid var(--c-border); border-radius: calc(var(--c-radius) - 2px); background: var(--c-muted-bg); }
 .group-bot-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.group-bot-label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px; cursor: pointer; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.group-bot-avatar { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--c-border); font-size: 11px; flex-shrink: 0; }
-.group-bot-status { margin-left: auto; font-size: 11.5px; font-weight: 600; }
-.group-bot-status.ok { color: var(--c-ok); } .group-bot-status.bad { color: var(--c-bad); } .group-bot-status.muted { color: var(--c-muted); }
-.group-actions { display: flex; gap: 8px; align-items: center; }
-.group-actions button { flex: 1 1 0; min-height: 36px; }
 .per-bot { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .filer-note .per-bot strong { display: inline; font-size: inherit; text-transform: none; letter-spacing: 0; }
 .bot-effect-item .whole-text { margin-top: 4px; }

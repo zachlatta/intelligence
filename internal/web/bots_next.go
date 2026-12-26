@@ -211,7 +211,7 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 		wake, stop := a.changes.Subscribe(fleet.BotsTopic(v.acct.ID))
 		defer stop()
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
@@ -233,6 +233,9 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 		var lastNeeds needsYou
 		refreshNeeds := func() error {
 			next, err := readNeedsYou(ctx, v.pool)
+			if err == nil {
+				next.GroupResults, err = a.groupResults(r, v)
+			}
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
 					log.Printf("bot roster stream: needs you: %v", err)
@@ -243,7 +246,7 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 				return nil
 			}
 			lastNeeds = next
-			return writeSSE(w, flusher, "needs", "", next)
+			return writeSSE(w, flusher, "needs", "", a.withReviewCards(r, v, next))
 		}
 		if refresh() != nil || refreshNeeds() != nil || writeSSE(w, flusher, "ready", "", botStreamBeat{At: a.cfg.Now().UnixMilli()}) != nil {
 			return

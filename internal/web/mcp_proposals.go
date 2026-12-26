@@ -84,7 +84,7 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		var res proposedAnswer
 		propCtx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
 		if res, err = a.propose(propCtx, r, acct.ID, proposer, req); err == nil {
-			res.EmbedURL = a.embedProposalURL(acct.ID, res.ID)
+			res.EmbedURL = a.embedProposalURL(r, acct.ID, res.ID)
 			result = res
 		}
 	case "show_proposal":

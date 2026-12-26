@@ -9,6 +9,16 @@ import (
 
 // What this package's tests share with internal/web/browsertest, by the names they use here.
 var (
+	createSchedule           = webtest.CreateSchedule
+	shownVersion             = webtest.ShownVersion
+	testSecretBox            = webtest.SecretBox
+	setupRunningWorkflowWith = webtest.SetupRunningWorkflowWith
+	moveAny                  = webtest.MoveAny
+	fetchSecretAs            = webtest.FetchSecretAs
+	secretIDs                = webtest.SecretIDs
+	assertNoLeak             = webtest.AssertNoLeak
+	signoffEvents            = webtest.SignoffEvents
+
 	anon             = webtest.Anon
 	call             = webtest.Call
 	captureServerLog = webtest.CaptureServerLog

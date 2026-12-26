@@ -1,0 +1,21 @@
+{{template "embedhead" .}}
+<body>
+<div id="embed" class="panel compact" data-kind="group" data-version="{{.Version}}" data-decided="{{.Decided}}">
+{{if .Decided}}<p>Decision saved.</p>{{else}}
+<form id="group-form" method="post" action="/embed/form/bot-groups/{{.ID}}/reject">
+  <input type="hidden" name="token" value="{{.Token}}">
+  <input type="hidden" name="version" value="{{.Version}}">
+  <input type="hidden" name="theme" value="{{.Theme}}">
+  <div class="compact-actions">
+    <button type="submit" data-action="reject">Not now</button>
+    <button type="submit" class="primary" data-action="approve" formaction="/embed/form/bot-groups/{{.ID}}/approve">Approve selected</button>
+  </div>
+  {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+  <div style="max-height:88px;overflow:auto" aria-label="Bots to change">
+    {{range .Members}}<label style="display:block"><input style="width:auto" type="checkbox" name="selected" {{if or (not $.Error) (index $.Selected .ID)}}checked{{end}} value="{{.ID}}" data-revision="{{.Revision}}"> {{.Name}}</label>{{end}}
+  </div>
+</form>
+{{end}}
+</div>
+<script src="/embed/embed.js"></script>
+</body></html>

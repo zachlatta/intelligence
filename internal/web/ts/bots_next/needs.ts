@@ -1,7 +1,7 @@
 // What the Needs you list shows: what the server says waits on the reader (its needs_you view), and
 // the messages of theirs that were not sent, which only this browser knows of. No DOM.
 
-import type { BotStreamPostRequest, NeedsYou, NeedsYouRow } from "../api/types.gen";
+import type { BotGroupResult, BotStreamCard, BotStreamPostRequest, NeedsYou, NeedsYouRow } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
 import type { OutMessage } from "./chatstate";
 
@@ -50,7 +50,7 @@ export function needLists(needs: NeedsYou, outbox: readonly OutMessage[], settle
   return { recent: all.filter((n) => !n.older), older, olderCount: older.length + Math.max(0, needs.total - needs.items.length) };
 }
 
-/** The newest rows that always show; the rest wait behind one line, so the bots stay on a phone's first screen. */
+/** The newest rows that always show; the rest wait behind Show more. */
 export const NEEDS_SHOWN = 3;
 
 export interface NeedFold {
@@ -222,15 +222,39 @@ export function requestAlone<N extends NeedsYouRow>(n: N, r: RequestRef): N {
   const member = n.botUpdate?.members.find((m) => m.proposalId === r.id);
   if (!n.botUpdate || !member) return n;
   const changes = n.botUpdate.changes.map((c) => c.effect || `${c.label}: ${c.old} → ${c.new}`).join(" ");
-  return { ...n, id: r.id, revision: member.revision, action: "review", text: `Change ${member.botName}: ${changes}`, groupKey: "", groupCount: 1, botUpdate: null };
+  return { ...n, card: undefined, id: r.id, revision: member.revision, action: "review", text: `Change ${member.botName}: ${changes}`, groupKey: "", groupCount: 1, botUpdate: null };
 }
 
 /** cardURL is the page that shows all of an ask, and settles it. "" for one that has only its chat. */
 export function cardURL(n: Pick<Need, "kind" | "id">): string {
   switch (n.kind) {
+    case "schedule": return `/schedules/${encodeURIComponent(n.id)}`;
     case "proposal": return `/workflow-proposals/${encodeURIComponent(n.id)}`;
     case "permission": return `/agent-tokens#token-${encodeURIComponent(n.id)}`;
     case "run": return `/workflow-runs/${encodeURIComponent(n.id)}`;
     default: return "";
   }
+}
+
+/** A message can name any member, including one left waiting. Add the
+ * decided siblings once, keeping the original cards in their own places. */
+export function withGroupResults(cards: BotStreamCard[], results?: BotGroupResult[]): BotStreamCard[] {
+  if (!results?.length || !cards.length) return cards;
+  const proposal = (c: BotStreamCard): string => {
+    if (c.server !== "intelligence" || c.resourceUri !== "ui://intelligence/review") return "";
+    const id = c.structuredContent?.proposalId ?? c.structuredContent?.id;
+    return typeof id === "string" ? id : "";
+  };
+  const ids = new Set(cards.map(proposal));
+  const decided = new Map<string, BotStreamCard>();
+  for (const group of results) {
+    if (!group.members.some((id) => ids.has(id))) continue;
+    for (const card of group.cards) decided.set(card.id, card);
+  }
+  if (!decided.size) return cards;
+  const shown = cards.map((card) => {
+    const result = decided.get(proposal(card));
+    return result ? { ...result, id: card.id } : card;
+  });
+  return [...shown, ...[...decided.values()].filter((card) => !ids.has(card.id))];
 }

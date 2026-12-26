@@ -1,0 +1,530 @@
+package web
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/web/webtest"
+)
+
+func TestPanelAuthHeader(t *testing.T) {
+	t.Parallel()
+	for _, header := range []http.Header{{"Authorization": {""}}, {"authorization": {"Bearer sample"}}, {"AUTHORIZATION": {"", "Bearer sample"}}} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header = header
+		w := httptest.NewRecorder()
+		if refuseEmbedAuthHeader(w, r) || w.Code != 401 {
+			t.Errorf("approval panel accepted %v", header)
+		}
+	}
+}
+
+func TestBotsPanelStreamAuthentication(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServerWithPublicURL(t, "https://example.test")
+	ts := h.(*testServer)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	_, agent := issueAgentToken(t, h, key, `{"scope":"all","actions":["approve"],"ttl":"1h","reason":"Check garden requests"}`)
+	_, turn := startedBotTurn(t, h, "garden-helper")
+	botSession := grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-reject"],"ttl":"1d","reason":"Review proposals"}`)
+	_, mcp := mintMCP(t, h)
+	ended := sessionFor(t, ts.store, ts.acct)
+	if err := ts.store.EndSession(t.Context(), ended.Value); err != nil {
+		t.Fatal(err)
+	}
+	srv := serve(t, h)
+	for _, path := range []string{"/api/bots/garden-helper/stream", "/api/comms/stream", "/api/bots/stream"} {
+		resp, _ := openBotStream(t, srv, ts.cookie, path, "")
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Header.Get("Cache-Control") != "private, no-store" {
+			t.Errorf("%s: status %d cache %q", path, resp.StatusCode, resp.Header.Get("Cache-Control"))
+		}
+		for _, cookie := range []*http.Cookie{nil, ended, ts.cookie} {
+			for _, values := range [][]string{nil, {""}, {"  "}, {"Bearer " + key}, {"Bearer " + mcp}, {"Bearer " + agent}, {"Bearer " + botSession}, {"", "Bearer sample"}} {
+				if cookie == ts.cookie && values == nil {
+					continue
+				}
+				r := httptest.NewRequest("GET", path, nil)
+				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				r = r.WithContext(ctx)
+				if cookie != nil {
+					r.AddCookie(cookie)
+				}
+				if values != nil {
+					r.Header["aUthORiZation"] = values
+				}
+				w := httptest.NewRecorder()
+				anon(h).ServeHTTP(w, r)
+				cancel()
+				if w.Code != 401 || w.Header().Get("Cache-Control") != "private, no-store" || strings.Contains(w.Body.String(), "embedURL") || strings.Contains(w.Body.String(), "/embed/") {
+					t.Errorf("%s status %d, want refusal", path, w.Code)
+				}
+			}
+		}
+	}
+}
+
+type waitingCardSeeder struct{ *webtest.WaitingCards }
+
+func waitingCardServer(t *testing.T) *waitingCardSeeder {
+	t.Helper()
+	return &waitingCardSeeder{webtest.NewWaitingCards(t, func(url string) http.Handler {
+		h, _ := dbServerWithPublicURL(t, url, func(c *Config) { c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!") })
+		return h
+	})}
+}
+
+func (s *waitingCardSeeder) ask(t *testing.T, run string) string {
+	t.Helper()
+	return s.SQL(t, `SELECT max(id)::text FROM workflow_run_events WHERE run_id = $1::uuid AND kind = 'ask'`, run)
+}
+
+func documentedCardCountSQL(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../docs/workflows.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, ok := strings.Cut(string(raw), "-- decisions made in Bots chat")
+	query, _, ended := strings.Cut(after, "```")
+	if !ok || !ended {
+		t.Fatal("docs/workflows.md has no query that counts decisions made in Bots chat")
+	}
+	return query
+}
+
+// cardCounts runs the documented query as the owner reads: read-only, own rows.
+func (s *waitingCardSeeder) cardCounts(t *testing.T) map[string]float64 {
+	t.Helper()
+	code, res := sqlPost(t, s.Handler, q(documentedCardCountSQL(t)))
+	if code != http.StatusOK {
+		t.Fatalf("the documented query = %d %+v", code, res)
+	}
+	out := map[string]float64{}
+	for _, row := range res.Rows {
+		n, _ := row[2].(float64)
+		out[fmt.Sprint(row[0], " ", row[1])] = n
+	}
+	return out
+}
+
+// reviewPanel opens the same address a signed-in browser receives and reads the version in the form.
+func (s *waitingCardSeeder) reviewPanel(t *testing.T, path, id string) (string, url.Values) {
+	t.Helper()
+	ts := s.Handler.(*testServer)
+	a := ts.srv
+	r := httptest.NewRequest("GET", "/api/bots/stream", nil)
+	r.AddCookie(ts.cookie)
+	if _, ok := a.signedIn(httptest.NewRecorder(), r); !ok {
+		t.Fatal("no session")
+	}
+	var address string
+	switch path {
+	case "workflow-proposals":
+		address = a.embedProposalURL(r, s.AccountID, id)
+	case "agent-tokens":
+		address = a.embedAgentTokenURL(r, s.AccountID, id)
+	case "workflow-schedules":
+		address = a.embedScheduleURL(r, s.AccountID, id)
+	case "signoffs":
+		address = a.embedSignoffURL(r, s.AccountID, id, parseAsk(s.ask(t, id)))
+	case "bot-groups":
+		members, err := a.wf.BotChangeGroup(t.Context(), s.AccountID, id)
+		if err != nil || len(members) < 2 {
+			t.Fatalf("group = %d: %v", len(members), err)
+		}
+		address = a.groupURL(r, s.AccountID, id, members)
+	}
+	u, err := url.Parse(address)
+	if err != nil {
+		t.Fatal("bad address")
+	}
+	page := call(t, anon(s.Handler), "GET", u.RequestURI()+"&compact=1", "", nil)
+	field := "version"
+	if path == "workflow-proposals" {
+		field = "revision"
+	}
+	version := regexp.MustCompile(`name="` + field + `" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
+	if len(version) != 2 || page.Code != 200 {
+		t.Fatalf("%s: no %s on panel (%d)", path, field, page.Code)
+	}
+	return u.RequestURI(), url.Values{"token": {u.Query().Get("token")}, field: {version[1]}}
+}
+
+func (s *waitingCardSeeder) submitPanel(t *testing.T, path, id, action string, form url.Values, want int) string {
+	t.Helper()
+	headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
+	rec := call(t, anon(s.Handler), "POST", "/embed/form/"+path+"/"+id+"/"+action, form.Encode(), headers)
+	if rec.Code != want || want == 303 && !strings.Contains(rec.Header().Get("Location"), "decided="+action) {
+		t.Errorf("%s/%s: status %d, want %d and the expected outcome", path, action, rec.Code, want)
+	}
+	return rec.Body.String()
+}
+
+func TestBotCardDecisionsAreCounted(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	ts := s.Handler.(*testServer)
+	var applied, granted string
+	decide := func(path, id, action string, extra url.Values) {
+		_, form := s.reviewPanel(t, path, id)
+		for k, v := range extra {
+			form[k] = v
+		}
+		field := "version"
+		if path == "workflow-proposals" {
+			field = "revision"
+		}
+		shown := form.Get(field)
+		form.Del(field)
+		s.submitPanel(t, path, id, action, form, 409)
+		form.Set(field, shown)
+		form.Set("unexpected", "yes")
+		s.submitPanel(t, path, id, action, form, 400)
+		form.Del("unexpected")
+		s.submitPanel(t, path, id, action, form, 303)
+	}
+	applied = s.Card(t, "workflow_change", "short", "").ID
+	decide("workflow-proposals", applied, "approve", nil)
+	decide("workflow-proposals", applied, "undo", nil)
+	decide("workflow-proposals", s.Card(t, "run", "short", "").ID, "reject", nil)
+	ids := s.BotGroup(t)
+	decide("bot-groups", ids[0], "approve", url.Values{"selected": ids[:]})
+	granted = s.Card(t, "token", "short", "").ID
+	decide("agent-tokens", granted, "approve", nil)
+	decide("agent-tokens", granted, "revoke", nil)
+	decide("agent-tokens", s.Card(t, "token", "short", "").ID, "deny", nil)
+	decide("workflow-schedules", s.ScheduleOf(t), "approve", nil)
+	decide("workflow-schedules", s.ModelScheduleOf(t), "keep-model", nil)
+	decide("workflow-schedules", s.ScheduleOf(t), "delete", nil)
+	for _, action := range []string{"approve", "reply"} {
+		decide("signoffs", s.Card(t, "signoff", "short", "").ID, action, url.Values{"password": {testPassword}, "text": {"Check the dates."}})
+	}
+	got := s.cardCounts(t)
+	for what, want := range map[string]float64{"proposal approved": 3, "proposal rejected": 1, "proposal undone": 1, "agent token approve": 1, "agent token deny": 1, "agent token revoke": 1, "schedule approve": 1, "schedule keep_model": 1, "schedule delete": 1, "sign-off approve": 1, "sign-off reply": 1} {
+		if got[what] != want {
+			t.Errorf("%s = %v, want %v", what, got[what], want)
+		}
+		delete(got, what)
+	}
+	if len(got) > 0 {
+		t.Errorf("extra counts: %v", got)
+	}
+	session, err := ts.store.Session(t.Context(), ts.cookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"workflow_run_events", "workflow_proposal_events", "audit_events"} {
+		field := "caller"
+		if table == "audit_events" {
+			field = "summary"
+		}
+		if s.SQL(t, "SELECT bool_and(coalesce("+field+"->>'session_id','')=$1)::text FROM "+table+" WHERE "+field+"->>'via'='bots_chat'", session.SessionID) != "true" {
+			t.Errorf("%s: session not recorded", table)
+		}
+	}
+}
+
+func TestBotsPanelSessionAndAuthority(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	ts := s.Handler.(*testServer)
+	session, err := ts.store.Session(t.Context(), ts.cookie.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := s.Card(t, "run", "short", "").ID
+	page, form := s.reviewPanel(t, "workflow-proposals", id)
+	parts := strings.Split(form.Get("token"), ".")
+	if len(parts) != 6 || parts[0] != "b1" || parts[4] != session.SessionID || strings.Contains(page, ts.cookie.Value) {
+		t.Fatal("expected Bots address with session id")
+	}
+	issued, _ := strconv.ParseInt(parts[2], 10, 64)
+	expires, _ := strconv.ParseInt(parts[3], 10, 64)
+	if expires-issued/1e6 != 86400 {
+		t.Fatal("expected 24h address")
+	}
+	other := s.Card(t, "token", "short", "").ID
+	_, grant := s.reviewPanel(t, "agent-tokens", other)
+	r := httptest.NewRequest("GET", "/mcp", nil)
+	actAs(r, s.AccountID, audit.Actor{Kind: audit.ActorMCP, ID: "11111111-1111-4111-8111-111111111111"})
+	mcp := ts.srv.panelToken(r, embedScopeProposal, s.AccountID, id)
+	s.submitPanel(t, "workflow-proposals", id, "undo", url.Values{"token": {mcp}, "revision": {"1"}}, 403)
+	grant.Set("token", ts.srv.panelToken(r, embedScopeAgentToken, s.AccountID, other))
+	s.submitPanel(t, "agent-tokens", other, "revoke", grant, 403)
+	for _, path := range []string{"workflow-proposals", "workflow-schedules"} {
+		target := id
+		if path == "workflow-schedules" {
+			target = s.ScheduleOf(t)
+		}
+		_, fields := s.reviewPanel(t, path, target)
+		rec := call(t, anon(s.Handler), "POST", "/embed/api/"+path+"/"+target+"/approve", `{}`, embedJSON(fields.Get("token")))
+		if rec.Code != 401 {
+			t.Errorf("JSON %s accepted Bots address: %d", path, rec.Code)
+		}
+	}
+	ts.srv.embedSignKey = []byte("new MCP key")
+	if _, err := ts.srv.verifyEmbedToken(t.Context(), embedScopeProposal, id, form.Get("token")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.EndSession(t.Context(), ts.cookie.Value); err != nil {
+		t.Fatal(err)
+	}
+	rec := call(t, anon(s.Handler), "GET", page, "", nil)
+	if !strings.Contains(rec.Body.String(), `data-state="expired"`) {
+		t.Fatal("ended session still usable")
+	}
+	s.submitPanel(t, "workflow-proposals", id, "approve", form, 401)
+}
+
+func TestBotCardGroupAndDoubleSubmission(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	ids := s.BotGroup(t)
+	_, form := s.reviewPanel(t, "bot-groups", ids[0])
+	form["selected"] = []string{ids[0], "11111111-2222-4333-8444-555555555555"}
+	s.submitPanel(t, "bot-groups", ids[0], "approve", form, 400)
+	form["selected"] = ids[:]
+	if _, err := s.DB.Owner.Exec(t.Context(), "UPDATE workflow_proposals SET revision=revision+1 WHERE id=$1", ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	s.submitPanel(t, "bot-groups", ids[0], "approve", form, 409)
+	if s.SQL(t, "SELECT status FROM workflow_proposals WHERE id=$1", ids[0]) != "pending" {
+		t.Fatal("partial group approval")
+	}
+	_, form = s.reviewPanel(t, "bot-groups", ids[0])
+	form["selected"] = []string{ids[0]}
+	s.submitPanel(t, "bot-groups", ids[0], "reject", form, 303)
+	if s.SQL(t, "SELECT status FROM workflow_proposals WHERE id=$1", ids[1]) != "pending" {
+		t.Fatal("unchecked request decided")
+	}
+	run := s.Card(t, "run", "short", "")
+	_, form = s.reviewPanel(t, "workflow-proposals", run.ID)
+	form.Set("revision", "2")
+	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 409)
+	form.Set("revision", "1")
+	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 303)
+	s.submitPanel(t, "workflow-proposals", run.ID, "approve", form, 409)
+	if s.SQL(t, "SELECT count(*)::text FROM workflow_proposal_events WHERE proposal_id=$1 AND kind='approved'", run.ID) != "1" {
+		t.Fatal("expected one approval")
+	}
+}
+
+func TestBotCardGrantExpiry(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	id := s.Card(t, "token", "short", "").ID
+	_, form := s.reviewPanel(t, "agent-tokens", id)
+	s.submitPanel(t, "agent-tokens", id, "approve", form, 303)
+	_, form = s.reviewPanel(t, "agent-tokens", id)
+	if _, err := s.DB.Owner.Exec(t.Context(), "UPDATE agent_approval_tokens SET expires_at=now()-interval '1 second', decided_at=now()-interval '2 hours' WHERE id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	s.submitPanel(t, "agent-tokens", id, "revoke", form, 409)
+	if s.SQL(t, "SELECT revoked_at::text FROM agent_approval_tokens WHERE id=$1", id) != "" {
+		t.Fatal("expired grant revoked")
+	}
+}
+
+func TestBotsPanelCredentials(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{
+		"UPDATE accounts SET password_changed_at=clock_timestamp()+interval '1 second' WHERE id=$1",
+		"UPDATE sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE account_id=$1",
+	} {
+		s := waitingCardServer(t)
+		id := s.Card(t, "run", "short", "").ID
+		page, form := s.reviewPanel(t, "workflow-proposals", id)
+		if _, err := s.DB.Owner.Exec(t.Context(), change, s.AccountID); err != nil {
+			t.Fatal(err)
+		}
+		rec := call(t, anon(s.Handler), "GET", page, "", nil)
+		if !strings.Contains(rec.Body.String(), `data-state="expired"`) {
+			t.Fatal("expired address still available")
+		}
+		s.submitPanel(t, "workflow-proposals", id, "approve", form, 401)
+	}
+}
+
+func TestBotCardScheduleState(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	const path = "workflow-schedules"
+	id := s.ModelScheduleOf(t)
+	_, form := s.reviewPanel(t, path, id)
+	if _, err := s.DB.Owner.Exec(t.Context(), `UPDATE workflow_schedules SET updated_at=updated_at+interval '1 minute' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	s.submitPanel(t, path, id, "keep-model", form, 303)
+	id = s.ModelScheduleOf(t)
+	_, form = s.reviewPanel(t, path, id)
+	if _, err := s.DB.Owner.Exec(t.Context(), `UPDATE workflow_schedules SET input=input || ' Revised.' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	s.submitPanel(t, path, id, "keep-model", form, 409)
+	_, form = s.reviewPanel(t, path, id)
+	if _, err := s.DB.Owner.Exec(t.Context(), `UPDATE workflow_schedules SET pending_model=jsonb_set(pending_model,'{model}','"another"') WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	s.submitPanel(t, path, id, "keep-model", form, 409)
+	id = s.ScheduleOf(t)
+	_, form = s.reviewPanel(t, path, id)
+	s.submitPanel(t, path, id, "approve", form, 303)
+	if rec := call(t, anon(s.Handler), "PUT", "/api/workflow-schedules/"+id, `{"input":"Water at noon."}`, hostJSON(s.HostKey)); rec.Code != 204 {
+		t.Fatalf("edit schedule: %d %s", rec.Code, rec.Body)
+	}
+	page, form := s.reviewPanel(t, path, id)
+	rec := call(t, anon(s.Handler), "GET", page+"&compact=1", "", nil)
+	if strings.Contains(rec.Body.String(), `data-action="delete"`) || !strings.Contains(rec.Body.String(), `data-action="open"`) {
+		t.Fatal("an edited schedule should open in Intelligence")
+	}
+	s.submitPanel(t, path, id, "delete", form, 409)
+}
+
+func TestBotCardMCPIdentity(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	id := s.Card(t, "token", "short", "").ID
+	tokenID, token := mintMCP(t, s.Handler)
+	result := showAgentToken(t, s.Handler, token, id)
+	u, err := url.Parse(result.EmbedURL)
+	if err != nil {
+		t.Fatal("invalid panel address")
+	}
+	signed := u.Query().Get("token")
+	if !strings.HasPrefix(signed, "m1.") || !strings.Contains(signed, "."+tokenID+".") {
+		t.Fatal("missing MCP token id")
+	}
+	_, form := s.reviewPanel(t, "agent-tokens", id)
+	form.Set("token", signed)
+	s.submitPanel(t, "agent-tokens", id, "deny", form, 303)
+	if s.SQL(t, `SELECT count(*)::text FROM audit_events WHERE object_id=$1 AND summary->>'via'='mcp_card' AND summary->>'mcp_token_id'=$2 AND NOT summary?'session_id'`, id, tokenID) != "1" {
+		t.Fatal("missing MCP actor")
+	}
+}
+
+func TestBotCardGroupRefusal(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	s.Bot(t, "gardener", "Waters the beds.")
+	first, second := s.ChangeRole(t, "gardener"), s.ChangeRole(t, "gardener")
+	_, form := s.reviewPanel(t, "bot-groups", first)
+	empty := s.submitPanel(t, "bot-groups", first, "approve", form, http.StatusBadRequest)
+	if !strings.Contains(empty, "Select at least one bot") || strings.Count(empty, `name="selected"`) != 2 || strings.Contains(empty, " checked") {
+		t.Error("expected an explanation and both unchecked choices")
+	}
+	form["selected"] = []string{first, second}
+	rec := s.submitPanel(t, "bot-groups", first, "approve", form, 409)
+	if !strings.Contains(rec, "another request here changes the same bot") || !strings.Contains(rec, "Approve selected") || strings.Count(rec, `name="selected"`) != 2 {
+		t.Error("expected the refusal and both choices")
+	}
+	form["selected"] = []string{second}
+	s.submitPanel(t, "bot-groups", first, "approve", form, 303)
+	if s.SQL(t, "SELECT decided_at::text FROM workflow_proposals WHERE id=$1", first) != "" || s.Decided(t, webtest.WaitingCard{ID: second}) != "applied" {
+		t.Fatal("expected only the second change")
+	}
+}
+
+func TestBotCardGroupAtomicity(t *testing.T) {
+	t.Parallel()
+	for reason, edit := range map[string]string{
+		"expired": `UPDATE workflow_proposals SET created_at=now()-interval '8 days', expires_at=now()-interval '1 day' WHERE id=$1`,
+		"file changed": `INSERT INTO bot_files (account_id,bot_id,path,content,sha256,origin_class)
+            SELECT account_id,bot_id,'NOTES.md','New notes',encode(sha256('New notes'::bytea),'hex'),'owner' FROM workflow_proposals WHERE id=$1`,
+		"bot changed": `UPDATE bots SET role='Tends the orchard.', updated_at=updated_at+interval '1 second' WHERE id=(SELECT bot_id FROM workflow_proposals WHERE id=$1)`,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			s := waitingCardServer(t)
+			var ids [2]string
+			if reason == "file changed" {
+				// The group remains pending in SQL. Only StaleUpdateTx compares the files.
+				for i, slug := range []string{"oak", "elm"} {
+					s.Bot(t, slug, "Checks the trees.")
+					ids[i] = s.Propose(t, map[string]any{"operation": "bot_update", "botSlug": slug, "summary": "Record tree height", "reason": "Asked for it", "bot": map[string]any{"files": map[string]string{"NOTES.md": "Measure in May."}}})
+				}
+			} else {
+				ids = s.BotGroup(t)
+			}
+			_, form := s.reviewPanel(t, "bot-groups", ids[0])
+			form["selected"] = ids[:]
+			if _, err := s.DB.Owner.Exec(t.Context(), edit, ids[1]); err != nil {
+				t.Fatal(err)
+			}
+			wf := s.Handler.(*testServer).srv.wf
+			notices, push := &noticeRecorder{}, &depPushRecorder{}
+			wf.Notify, wf.NotifyAccount, wf.Push = notices, "someone", push
+			snapshot := func() string {
+				return s.SQL(t, `SELECT jsonb_build_array(
+  (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM workflow_proposals p),
+  (SELECT jsonb_agg(b.role ORDER BY b.id) FROM bots b),
+  (SELECT count(*) FROM workflow_proposal_events),
+  (SELECT count(*) FROM notification_events),
+  (SELECT count(*) FROM bot_files),
+  (SELECT count(*) FROM bot_messages))::text`)
+			}
+			before := snapshot()
+			body := s.submitPanel(t, "bot-groups", ids[0], "approve", form, 409)
+			if reason == "file changed" && !strings.Contains(body, "bot changed") {
+				t.Error("expected stale bot refusal")
+			}
+			if snapshot() != before || len(notices.snapshot()) != 0 {
+				t.Error("refused group left changes, events or notices")
+			}
+			push.mu.Lock()
+			defer push.mu.Unlock()
+			if len(push.msgs) != 0 {
+				t.Error("refused group sent pushes")
+			}
+		})
+	}
+}
+
+func TestBotCardGroupUndo(t *testing.T) {
+	t.Parallel()
+	s := waitingCardServer(t)
+	ids := s.BotGroup(t)
+	_, form := s.reviewPanel(t, "bot-groups", ids[0])
+	form["selected"] = ids[:]
+	s.submitPanel(t, "bot-groups", ids[0], "approve", form, 303)
+	ts := s.Handler.(*testServer)
+	r := httptest.NewRequest("GET", "/api/bots/stream", nil)
+	r.AddCookie(ts.cookie)
+	v, ok := ts.srv.signedIn(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	if s.SQL(t, `SELECT count(*)::text FROM workflow_proposal_events WHERE caller->'bot_group'->'members' ?& $1 AND caller->>'session_id'=$2`, ids[:], v.sessionID) != "1" {
+		t.Error("expected one record of this group")
+	}
+	results, err := ts.srv.groupResults(r, v)
+	if err != nil || len(results) != 1 || len(results[0].Cards) != 2 {
+		t.Fatalf("expected both group results: %v", err)
+	}
+	live := ts.srv.withReviewCards(r, v, needsYou{GroupResults: results})
+	for i, c := range live.GroupResults[0].Cards {
+		if results[0].Cards[i].Meta != nil || !strings.Contains(c.Meta["intelligence/review"]["embedURL"], "/workflow-proposals/"+c.ID+"?token=b1.") {
+			t.Error("expected individual Undo addresses only on the stream copy")
+		}
+	}
+	v.sessionID = "11111111-1111-4111-8111-111111111111"
+	if other, err := ts.srv.groupResults(r, v); err != nil || len(other) != 0 {
+		t.Fatalf("results in another session: %v", err)
+	}
+	_, undo := s.reviewPanel(t, "workflow-proposals", ids[1])
+	mcp := httptest.NewRequest("GET", "/mcp", nil)
+	actAs(mcp, s.AccountID, audit.Actor{Kind: audit.ActorMCP, ID: "11111111-1111-4111-8111-111111111111"})
+	s.submitPanel(t, "workflow-proposals", ids[1], "undo", url.Values{"token": {ts.srv.panelToken(mcp, embedScopeProposal, s.AccountID, ids[1])}, "revision": {undo.Get("revision")}}, 403)
+	s.submitPanel(t, "workflow-proposals", ids[1], "undo", undo, 303)
+	s.CheckGroupUndo(t, ids)
+}

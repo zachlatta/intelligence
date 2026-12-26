@@ -465,7 +465,7 @@ describe("in a page", () => {
     expect([now === old, usable(now)]).toEqual([false, true]);
     const w = { postMessage: (m: unknown) => void sent.push(m) }; // what is in the frame
     Object.defineProperty(now, "contentWindow", { value: w });
-    window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: location.origin, data: { jsonrpc: "2.0", method: "ui/notifications/initialized" } }));
+    window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: "null", data: { jsonrpc: "2.0", method: "ui/notifications/initialized" } }));
     expect(sent.map((m) => (m as { params: { structuredContent: unknown } }).params.structuredContent)).toEqual([{ id: "c", status: "denied" }]);
   });
 
@@ -481,7 +481,7 @@ describe("in a page", () => {
     const sent: unknown[] = [];
     const w = { postMessage: (m: unknown) => void sent.push(m) };
     Object.defineProperty(live, "contentWindow", { value: w });
-    window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: location.origin, data: { jsonrpc: "2.0", method: "ui/notifications/initialized" } }));
+    window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: "null", data: { jsonrpc: "2.0", method: "ui/notifications/initialized" } }));
     engine.reconnect();
     flushSync(() => last().emit("cards", { messageId: 3, cards: cards("asks") }));
     expect([frame(el, "c") === live, sent.length]).toEqual([true, 1]); // nothing new: it is left alone
@@ -748,7 +748,7 @@ describe("in a page", () => {
         const told: { method?: string }[] = [];
         const w = { postMessage: (m: { method?: string }) => void told.push(m) };
         Object.defineProperty(live, "contentWindow", { value: w });
-        const say = (data: unknown): void => void window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: location.origin, data }));
+        const say = (data: unknown): void => void window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: "null", data }));
         say({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
         const results = (): number => told.filter((m) => m.method === "ui/notifications/tool-result").length;
 
@@ -798,7 +798,7 @@ describe("in a page", () => {
     engine.store.set({ needs: { items: [row(1, "decide"), row(2, "preview")], total: 2, recent: 2 } });
     const el = draw();
     const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")].map((b) => [b.textContent ?? "", b.disabled]);
-    const shownButtons = (disabled: boolean): [string, boolean][] => ["Approve", "Not now", "Reply", "Read", "Reply", "Reply"].map((label) => [label, disabled]);
+    const shownButtons = (disabled: boolean): [string, boolean][] => ["Reply", "Reply", "Reply"].map((label) => [label, disabled]);
     expect(buttons()).toEqual(shownButtons(true));
     for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button:not(.copy-message)")) flushSync(() => b.click());
     await settle();

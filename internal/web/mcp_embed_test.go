@@ -258,7 +258,7 @@ func TestMCPEmbedPresignedApprovalFlowAndSecurityBoundary(t *testing.T) {
 	}
 
 	// 5. Valid presigned GET renders proposal substance and single-click approve/reject with NO login and NO cookies.
-	page1 := call(t, anon(h), "GET", "/embed/workflow-proposals/"+propApprove+"?token="+url.QueryEscape(tokApprove)+"&theme=dark", "", nil)
+	page1 := call(t, anon(h), "GET", "/embed/workflow-proposals/"+propApprove+"?token="+url.QueryEscape(tokApprove)+"&revision=1&theme=dark", "", nil)
 	body1 := page1.Body.String()
 	if page1.Code != http.StatusOK || !strings.Contains(body1, `data-state="ready"`) || !strings.Contains(body1, `data-theme="dark"`) {
 		t.Fatalf("presigned embed page = %d %s", page1.Code, body1)
@@ -342,7 +342,7 @@ func TestMCPEmbedPresignedApprovalFlowAndSecurityBoundary(t *testing.T) {
 	}
 
 	// 7. Valid same-origin approve with matching presigned token succeeds without cookies and starts the run.
-	appRes := call(t, anon(h), "POST", "/embed/api/workflow-proposals/"+propApprove+"/approve", `{}`, map[string]string{
+	appRes := call(t, anon(h), "POST", "/embed/api/workflow-proposals/"+propApprove+"/approve", `{"revision":1}`, map[string]string{
 		"Sec-Fetch-Site": "same-origin",
 		"X-Embed-Token":  tokApprove,
 	})
@@ -360,7 +360,7 @@ func TestMCPEmbedPresignedApprovalFlowAndSecurityBoundary(t *testing.T) {
 	}
 
 	// 8. Valid same-origin reject with reason succeeds without cookies.
-	rejRes := call(t, anon(h), "POST", "/embed/api/workflow-proposals/"+propReject+"/reject", `{"reason":"not now"}`, map[string]string{
+	rejRes := call(t, anon(h), "POST", "/embed/api/workflow-proposals/"+propReject+"/reject", `{"revision":1,"reason":"not now"}`, map[string]string{
 		"Sec-Fetch-Site": "same-origin",
 		"X-Embed-Token":  tokReject,
 	})
@@ -511,7 +511,7 @@ func TestMCPEmbedPresignedFormFlowAndSecurityBoundary(t *testing.T) {
 	}
 
 	// 5. Valid opaque-origin form approve with matching presigned token succeeds without cookies and redirects with decided=approve.
-	appRes := call(t, anon(h), "POST", "/embed/form/workflow-proposals/"+propApprove+"/approve", "token="+url.QueryEscape(tokApprove)+"&theme=dark", opaqueFormHeaders)
+	appRes := call(t, anon(h), "POST", "/embed/form/workflow-proposals/"+propApprove+"/approve", "token="+url.QueryEscape(tokApprove)+"&revision=1&theme=dark", opaqueFormHeaders)
 	if appRes.Code != http.StatusSeeOther {
 		t.Fatalf("opaque form approve = %d %s, want 303", appRes.Code, appRes.Body)
 	}
@@ -540,7 +540,7 @@ func TestMCPEmbedPresignedFormFlowAndSecurityBoundary(t *testing.T) {
 	}
 
 	// 6. Valid opaque-origin form reject with reason succeeds without cookies and redirects with decided=reject.
-	rejRes := call(t, anon(h), "POST", "/embed/form/workflow-proposals/"+propReject+"/reject", "token="+url.QueryEscape(tokReject)+"&reason=not+ready", opaqueFormHeaders)
+	rejRes := call(t, anon(h), "POST", "/embed/form/workflow-proposals/"+propReject+"/reject", "token="+url.QueryEscape(tokReject)+"&revision=1&reason=not+ready", opaqueFormHeaders)
 	if rejRes.Code != http.StatusSeeOther {
 		t.Fatalf("opaque form reject = %d %s, want 303", rejRes.Code, rejRes.Body)
 	}

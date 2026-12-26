@@ -291,10 +291,10 @@ func TestMCPShowAgentTokenDecidesInlineWithoutThePassword(t *testing.T) {
 	}
 
 	// A repeat is refused; the token comes only from the one-time claim, as before.
-	if code, q := decideInline(t, h, req.ID, "approve", form(nil), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideInline(t, h, req.ID, "approve", form(nil), opaqueForm); code != http.StatusConflict || q.Get("decided") != "" {
 		t.Errorf("repeated approve = %d %v, want err=changed", code, q)
 	}
-	if code, q := decideInline(t, h, req.ID, "deny", form(nil), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideInline(t, h, req.ID, "deny", form(nil), opaqueForm); code != http.StatusConflict || q.Get("decided") != "" {
 		t.Errorf("deny after approve = %d %v, want err=changed", code, q)
 	}
 	code, agentToken := claimAgentToken(t, h, key, req.ID, req.ClaimSecret)
@@ -375,7 +375,7 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 		t.Fatalf("browser approve = %d %s", r.Code, r.Body)
 	}
 	code, q = decideInline(t, h, elsewhere.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}}, opaqueForm)
-	if code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code != http.StatusConflict || q.Get("decided") != "" {
 		t.Fatalf("inline approve after a browser decision = %d %v", code, q)
 	}
 	if _, _, _, actions, _, via, _ := agentTokenState(t, h, elsewhere.ID); actions != "deny" || via != "browser" {
@@ -407,7 +407,7 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, q = decideInline(t, h, late.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}}, opaqueForm)
-	if code != http.StatusSeeOther || q.Get("decided") != "" {
+	if code != http.StatusConflict || q.Get("decided") != "" {
 		t.Errorf("approve of an expired request = %d %v", code, q)
 	}
 	if body, _ := agentTokenPanel(t, h, s.EmbedURL); !strings.Contains(body, "ended before it was decided") || strings.Contains(body, `name="password"`) {
@@ -495,11 +495,11 @@ func TestAgentTokenInlineFailsClosedOnUnknownPermissions(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `ALTER TABLE agent_approval_tokens ADD COLUMN requested_launch_workflow_ids uuid[] NOT NULL DEFAULT '{}'`); err != nil {
 		t.Fatal(err)
 	}
-	// Empty, the new column changes nothing that is shown.
+	// Even the empty default of a new column must block approval.
 	s := showAgentToken(t, h, token, req.ID)
 	body, _ := agentTokenPanel(t, h, s.EmbedURL)
-	if strings.Contains(body, "cannot show") || !strings.Contains(body, `/approve"`) {
-		t.Fatalf("an empty unknown column blocked the panel: %s", body)
+	if !strings.Contains(body, "cannot show") || strings.Contains(body, `/approve"`) {
+		t.Fatal("an empty unknown column allowed approval")
 	}
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE agent_approval_tokens SET requested_launch_workflow_ids = ARRAY['99999999-8888-7777-6666-555555555555']::uuid[] WHERE id = $1`, req.ID); err != nil {
 		t.Fatal(err)

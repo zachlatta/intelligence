@@ -165,29 +165,11 @@ describe("settling", () => {
   };
   const first = (): Need => shown()[0] as Need;
 
-  test("approving names the revision that was shown, and the row goes at once", async () => {
-    expect(await engine.decide(first(), true)).toBe(true);
-    expect(calls).toEqual([{ url: "/api/workflow-proposals/a/approve", body: { revision: 1 } }]);
-    expect(shown()).toEqual([]);
-    // what the server read before the decision does not bring it back
-    FakeEventSource.sources[0]?.emit("needs", { items: [need("a")], total: 1 });
-    expect(shown()).toEqual([]);
-  });
-
-  test("a refused decision keeps the row and says why", async () => {
-    status = 409;
-    expect(await engine.decide(first(), true)).toBe(false);
-    expect(shown()).toHaveLength(1);
-    expect(engine.store.get().toast?.warn).toBe(true);
-  });
-
-  test("Not now rejects a proposal, and denies a permission", async () => {
-    await engine.decide(first(), false);
-    await engine.decide({ ...need("t", { kind: "permission", revision: 0 }), key: "permission:t:0", lostFiles: false }, false);
-    expect(calls).toEqual([
-      { url: "/api/workflow-proposals/a/reject", body: { reason: "Not now" } },
-      { url: "/api/agent-tokens/t/deny", body: { note: "Not now" } },
-    ]);
+  test("the roster never decides requests through the page API", () => {
+    expect("decide" in engine).toBe(false);
+    expect("decideBotUpdateGroup" in engine).toBe(false);
+    expect("undoProposal" in engine).toBe(false);
+    expect(calls).toEqual([]);
   });
 
   test("Retry has the bot try the message again, and the stream brings new rows", async () => {

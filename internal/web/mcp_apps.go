@@ -137,7 +137,7 @@ func (a *app) withReviewURL(r *http.Request, accountID int64, res workflow.Prefi
 	switch {
 	case res.Target == "proposal" && res.ProposalID != "":
 		out.ReviewURL = a.proposalURL(r, res.ProposalID)
-		out.EmbedURL = a.embedProposalURL(accountID, res.ProposalID)
+		out.EmbedURL = a.embedProposalURL(r, accountID, res.ProposalID)
 	case res.RunID != "":
 		out.ReviewURL = requestOrigin(a.cfg, r) + "/workflow-runs/" + res.RunID
 	}

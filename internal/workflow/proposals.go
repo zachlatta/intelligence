@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +27,8 @@ func IsBotOperation(op string) bool {
 // (bot_create, bot_update, bot_delete, bot_unarchive) inside workflow_proposals transactions.
 type BotProposalHandler interface {
 	PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64, op, botRef, baseUpdatedAt string, rawBot json.RawMessage) (botID string, beforeJSON, proposedJSON []byte, err error)
+	// StaleUpdateTx is whether a bot_update proposal can no longer be applied because the bot changed. It changes nothing.
+	StaleUpdateTx(ctx context.Context, tx pgx.Tx, account int64, botID string, beforeJSON, proposedJSON []byte) (bool, error)
 	ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (appliedBotID string, afterJSON []byte, stale bool, err error)
 	UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, afterJSON []byte) (undoJSON []byte, err error)
 	CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int64, op, botID string, beforeJSON []byte) (bool, error)
@@ -606,30 +610,60 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 // DecideWithSecrets is DecideWithReason with optional encrypted secrets attached at approval of a
 // run proposal. Secrets are only allowed when action == "approve" on an operation == "run" proposal.
 func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUsername, id, action, reason string, secrets []LaunchSecretSubmission) error {
+	// An agent or bot must pass ApproveProposalWithAgentToken's scope, ownership
+	// and recorded-filer checks. A verified panel acts as the human reader.
+	switch audit.ActorFrom(ctx).Kind {
+	case audit.ActorBrowser, audit.ActorServer:
+	default:
+		return forbidden("only the owner can decide a proposal here")
+	}
+	after, refusal, err := e.decideOn(ctx, e.p, account, actorUsername, id, action, reason, secrets)
+	if err != nil {
+		return err
+	}
+	together, _ := ctx.Value(decidedTogetherKey{}).(bool)
+	// the decision has committed; the owner's answer need not wait for what follows it
+	e.afterCommit(ctx, func(ctx context.Context) {
+		after(ctx)
+		if !together {
+			e.TellAskersBestEffort(ctx)
+		}
+	})
+	return refusal
+}
+
+// decisionDB is where a decision begins its transaction: the pool, or one it is a part of.
+type decisionDB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// decideOn decides one proposal in a transaction begun on db. after is for once that has committed.
+// refusal is why it was not decided when saying so (it expired, or is stale) is itself to be kept.
+func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, actorUsername, id, action, reason string, secrets []LaunchSecretSubmission) (after func(context.Context), refusal, err error) {
 	if !uuidRe.MatchString(id) {
-		return ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	reason = strings.TrimSpace(reason)
 	if action == "reject" {
 		if strings.ContainsRune(reason, 0) {
-			return bad("reject reason cannot contain a NUL character")
+			return nil, nil, bad("reject reason cannot contain a NUL character")
 		}
 		if len(reason) > 2000 {
-			return bad("reject reason is longer than 2000 bytes")
+			return nil, nil, bad("reject reason is longer than 2000 bytes")
 		}
 	} else if reason != "" {
-		return bad("reason is only valid when rejecting a proposal")
+		return nil, nil, bad("reason is only valid when rejecting a proposal")
 	}
 	if len(secrets) > 0 && action != "approve" {
-		return bad("secrets can only be attached when approving a run proposal")
+		return nil, nil, bad("secrets can only be attached when approving a run proposal")
 	}
-	var err error
 	secrets, err = validateLaunchSecrets(secrets)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if len(secrets) > 0 && e.SecretBox == nil {
-		return ErrSecretsNotConfigured
+		return nil, nil, ErrSecretsNotConfigured
 	}
 	// Approving a run proposal starts the run exactly as a direct start does, so a workflow whose
 	// project map uses treeSource needs its outline verified against Git first. That waits on the
@@ -639,14 +673,14 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	if action == "approve" {
 		var operation, input, host, repo string
 		var wid *string
-		err := e.p.QueryRow(ctx, "SELECT operation,workflow_id::text,input,host,repo FROM workflow_proposals WHERE id=$1 AND account_id=$2 AND status='pending'",
+		err := db.QueryRow(ctx, "SELECT operation,workflow_id::text,input,host,repo FROM workflow_proposals WHERE id=$1 AND account_id=$2 AND status='pending'",
 			id, account).Scan(&operation, &wid, &input, &host, &repo)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
+			return nil, nil, err
 		}
 		if err == nil && operation == "run" && wid != nil {
 			var hasDeps bool
-			_ = e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM workflow_proposal_dependencies WHERE proposal_id=$1)", id).Scan(&hasDeps)
+			_ = db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM workflow_proposal_dependencies WHERE proposal_id=$1)", id).Scan(&hasDeps)
 			if !hasDeps {
 				var vt *verifiedTreeData
 				vt, verifyErr = e.verifiedTree(ctx, account, *wid, input, host)
@@ -656,9 +690,8 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
-	var refusal error
 	posted := false
-	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		// Account lock serializes proposal creates/restores and default restoration.
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
@@ -692,6 +725,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			}
 			if status != "applied" {
 				return conflict("only an applied proposal can be undone")
+			}
+			if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
+				return conflict("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", rev, wantRev)
 			}
 		} else {
 			if status != "pending" {
@@ -890,23 +926,203 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	// Only bot_update can run inside a group, so a post has committed here.
 	if posted && e.Posted != nil {
 		e.Posted() // the bots it wakes start now, not at the next tick
 	}
-	together, _ := ctx.Value(decidedTogetherKey{}).(bool)
-	// the decision has committed; Zach's answer need not wait for what follows it
-	e.afterCommit(ctx, func(ctx context.Context) {
+	return func(ctx context.Context) {
 		e.sendFailureAlertsBestEffort(ctx)
 		e.sendDependencyAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
-		if !together {
-			e.TellAskersBestEffort(ctx)
+	}, refusal, nil
+}
+
+// BotChange names one member of a group as it appears in the review panel.
+type BotChange struct {
+	ID, Name string
+	Revision int
+}
+
+// BotChangeGroup returns the pending requests that make the same change as id.
+func (e *Engine) BotChangeGroup(ctx context.Context, account int64, id string) ([]BotChange, error) {
+	return botChangeGroup(ctx, e.p, account, id)
+}
+
+func botChangeGroup(ctx context.Context, db interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, account int64, id string) ([]BotChange, error) {
+	rows, err := db.Query(ctx, `SELECT m.proposal_id::text,m.bot_name,m.revision FROM bot_update_proposal_groups g
+ JOIN bot_update_proposal_groups m ON m.account_id=g.account_id AND m.group_key=g.group_key
+ WHERE g.account_id=$1 AND g.proposal_id=$2 ORDER BY lower(m.bot_name),m.created_at DESC,m.proposal_id`, account, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[BotChange])
+}
+
+// SeenProposal is a proposal and the revision of it that was read.
+type SeenProposal struct {
+	ID       string `json:"id"`
+	Revision int    `json:"revision"`
+}
+
+// DecideBotChanges approves or rejects (action) all of the account's changes to bots that seen names, in one
+// transaction, each only at the revision read. All of them are checked before the first is decided, and when
+// one of them cannot be, for any reason, none is.
+func (e *Engine) DecideBotChanges(ctx context.Context, account int64, actorUsername, action, reason string, group []BotChange, seen []SeenProposal) error {
+	if audit.ActorFrom(ctx).Kind != audit.ActorBrowser {
+		return forbidden("only the owner can decide a group of bot changes")
+	}
+	if action != "approve" && action != "reject" {
+		return bad("unknown decision %q: want approve or reject", action)
+	}
+	if len(seen) == 0 || len(seen) > MaxBotsAtOnce {
+		return bad("items: name 1 to %d requests", MaxBotsAtOnce)
+	}
+	ids := make([]string, 0, len(seen))
+	for i, p := range seen {
+		if !uuidRe.MatchString(p.ID) {
+			return bad("items[%d]: %q is not a proposal id", i, p.ID)
 		}
+		if p.Revision <= 0 {
+			return bad("items[%d]: say which revision was read", i)
+		}
+		if slices.Contains(ids, p.ID) {
+			return bad("items[%d]: %s is listed twice", i, p.ID)
+		}
+		ids = append(ids, p.ID)
+	}
+	var done []func(context.Context)
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
+			return err
+		}
+		// Re-read the entire signed set, including unchecked members, after taking
+		// the same account lock that serializes filings and revisions.
+		current, err := botChangeGroup(ctx, tx, account, ids[0])
+		if err != nil {
+			return err
+		}
+		if len(current) < 2 || !slices.Equal(current, group) {
+			return conflict("these requests changed; review them again")
+		}
+		for _, item := range seen {
+			if !slices.ContainsFunc(group, func(member BotChange) bool { return member.ID == item.ID && member.Revision == item.Revision }) {
+				return conflict("choose only requests in this group")
+			}
+		}
+		names, err := e.checkBotChangesTx(ctx, tx, account, action, ids, seen)
+		if err != nil {
+			return err
+		}
+		// Record the set once, on the first decision in this transaction.
+		// It stays identifiable after applied requests leave the pending view.
+		first := ctx
+		if actor := audit.ActorFrom(ctx); actor.Via == audit.ViaBotsChat {
+			receipt := &audit.BotGroup{Selected: make(map[string]int, len(seen))}
+			for _, m := range group {
+				receipt.Members = append(receipt.Members, m.ID)
+			}
+			for _, p := range seen {
+				receipt.Selected[p.ID] = p.Revision
+			}
+			actor.BotGroup = receipt
+			first = audit.WithActor(ctx, actor)
+		}
+		for i, p := range seen {
+			decisionCtx := ctx
+			if i == 0 {
+				decisionCtx = first
+			}
+			after, refusal, err := e.decideOn(WithExpectedProposalRevision(decisionCtx, p.Revision), tx, account, actorUsername, p.ID, action, reason, nil)
+			if err == nil {
+				err = refusal
+			}
+			var ref *Refusal
+			if errors.As(err, &ref) && ref.Conflict {
+				return conflict("%s: %s. Nothing was decided.", names[p.ID], ref.Msg)
+			}
+			if err != nil {
+				return err
+			}
+			done = append(done, after)
+		}
+		return nil
 	})
-	return refusal
+	if err != nil {
+		return err
+	}
+	e.afterCommit(ctx, func(ctx context.Context) {
+		for _, after := range done {
+			after(ctx)
+		}
+		e.TellAskersBestEffort(ctx)
+	})
+	return nil
+}
+
+// checkBotChangesTx locks the proposals ids names and checks that action can decide every one of them as seen
+// has it. It returns the names of their bots, by proposal, and changes nothing.
+func (e *Engine) checkBotChangesTx(ctx context.Context, tx pgx.Tx, account int64, action string, ids []string, seen []SeenProposal) (map[string]string, error) {
+	type change struct {
+		ID, Name, Operation, Status, BotID string
+		Revision                           int
+		Expired                            bool
+		Before, Proposed                   []byte
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text, coalesce(before_state->>'name', proposed_state->>'name', 'a bot'), operation, status,
+			coalesce(bot_id::text, ''), revision, expires_at <= $3, before_state, proposed_state FROM workflow_proposals
+		WHERE account_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`, account, ids, e.Now())
+	if err != nil {
+		return nil, err
+	}
+	changes, err := pgx.CollectRows(rows, pgx.RowToStructByPos[change])
+	if err != nil {
+		return nil, err
+	}
+	if len(changes) != len(ids) {
+		return nil, ErrNotFound
+	}
+	names, bots := map[string]string{}, map[string]bool{}
+	for _, c := range changes {
+		names[c.ID] = c.Name
+		if c.Operation != "bot_update" {
+			return nil, bad("only changes to bots are decided together")
+		}
+	}
+	if action == "approve" && e.BotProposals == nil {
+		return nil, bad("bot proposals are not enabled on this server")
+	}
+	for _, c := range changes {
+		no := ""
+		want := seen[slices.IndexFunc(seen, func(p SeenProposal) bool { return p.ID == c.ID })].Revision
+		switch {
+		case c.Status != "pending":
+			no = "proposal is " + c.Status
+		case c.Expired:
+			no = "proposal expired; propose again"
+		case c.Revision != want:
+			no = fmt.Sprintf("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", c.Revision, want)
+		case action == "approve" && bots[c.BotID]:
+			no = "another request here changes the same bot"
+		case action == "approve":
+			stale, err := e.BotProposals.StaleUpdateTx(ctx, tx, account, c.BotID, c.Before, c.Proposed)
+			if err != nil {
+				return nil, err
+			}
+			if stale {
+				no = "proposal is stale; bot changed"
+			}
+		}
+		if no != "" {
+			return nil, conflict("%s: %s. Nothing was decided.", c.Name, no)
+		}
+		bots[c.BotID] = true
+	}
+	return names, nil
 }
 
 // checkV2RunProposal checks a run proposal of V2 workflow d as its run will start

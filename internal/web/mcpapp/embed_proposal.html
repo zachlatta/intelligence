@@ -83,6 +83,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 .panel.compact { border: 0; padding: 0; gap: 6px; }
+.compact .slots { max-height: 140px; overflow-y: auto; }
+.compact .slots .field { flex: none; }
 .compact-actions { display: flex; gap: 8px; align-items: center; }
 .compact-actions > form { flex: 1 1 0; display: flex; margin: 0; }
 .compact-actions button { flex: 1 1 0; min-height: 36px; }
@@ -110,6 +112,14 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
 {{else if eq .State "not-found"}}
   <p class="muted">Proposal not found in {{.Username}}’s account.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if .CanUndo}}
+  <form method="post" data-native action="/embed/form/workflow-proposals/{{.ProposalID}}/undo">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="revision" value="{{.Revision}}">
+    <input type="hidden" name="compact" value="1">
+    <button type="submit" data-action="undo">Undo</button>
+  </form>
+  <p id="err" role="alert">{{.Error}}</p>
 {{else if and .Compact .Pending}}
   {{if .SecretSlots}}
   <div class="slots">
@@ -121,7 +131,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       <label for="secret-{{.Name}}">Secret: {{.Name}} (optional)</label>
       {{if .Purpose}}<p class="slot-purpose">{{.Purpose}}</p>{{end}}
       {{if .Multiline}}
-      <textarea id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
+      <textarea style="-webkit-text-security:disc" id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
       {{else}}
       <input id="secret-{{.Name}}" type="password" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off">
       {{end}}
@@ -136,6 +146,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="compact" value="1">
+      <input type="hidden" name="revision" value="{{.Revision}}">
       <button type="submit" data-action="reject">Not now</button>
     </form>
     <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
@@ -199,7 +210,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
       <label for="secret-{{.Name}}">Secret: {{.Name}} (optional)</label>
       {{if .Purpose}}<p class="slot-purpose">{{.Purpose}}</p>{{end}}
       {{if .Multiline}}
-      <textarea id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
+      <textarea style="-webkit-text-security:disc" id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
       {{else}}
       <input id="secret-{{.Name}}" type="password" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off">
       {{end}}
@@ -220,6 +231,7 @@ details.compact-more[open] > summary { margin-bottom: 6px; }
     <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="revision" value="{{.Revision}}">
       <button type="submit" class="danger" data-action="reject">Reject</button>
     </form>
     <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Rejection reason (optional)" aria-label="Rejection reason (optional)">

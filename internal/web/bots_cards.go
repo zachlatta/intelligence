@@ -14,20 +14,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/bot"
 )
 
 // botStreamCard is one standard MCP App (io.modelcontextprotocol/ui) invocation attached to a bot
 // chat message, hydrated on read for the signed-in owner. Presigned embedURLs live only in
-// StructuredContent on the wire and are never persisted in Postgres.
+// server-issued result metadata on the wire and are never persisted in Postgres.
 type botStreamCard struct {
-	ID                string          `json:"id"`
-	Server            string          `json:"server"`
-	ResourceURI       string          `json:"resourceUri"`
-	ToolName          string          `json:"toolName,omitempty"`
-	AppURL            string          `json:"appUrl"`
-	StructuredContent json.RawMessage `json:"structuredContent,omitempty" tstype:"Record<string, unknown> | undefined"`
+	ID                string                       `json:"id"`
+	Server            string                       `json:"server"`
+	ResourceURI       string                       `json:"resourceUri"`
+	ToolName          string                       `json:"toolName,omitempty"`
+	AppURL            string                       `json:"appUrl"`
+	Meta              map[string]map[string]string `json:"_meta,omitempty" tstype:"Record<string, Record<string, string>> | undefined"`
+	StructuredContent json.RawMessage              `json:"structuredContent,omitempty" tstype:"Record<string, unknown> | undefined"`
 }
 
 // botStreamMessageCards is "cards": updated MCP App invocations for an already-streamed message
@@ -56,7 +59,7 @@ func (a *app) pdwConfiguredFor(acct accounts.Account) bool {
 // First-party ui://intelligence/review frames only Intelligence's own embedOrigin (PUBLIC_URL).
 // External / PDW MCP Apps always run in an opaque-origin sandbox (no allow-same-origin), with
 // frame-src restricted to validated origins declared in the resource's _meta.ui.csp.frameDomains.
-func (a *app) botMCPResourceCSP(firstParty bool, frameDomains []string) string {
+func botMCPResourceCSP(frameDomains []string) string {
 	var validFrames []string
 	for _, raw := range frameDomains {
 		if o := validFrameOrigin(raw); o != "" && !slices.Contains(validFrames, o) {
@@ -67,10 +70,7 @@ func (a *app) botMCPResourceCSP(firstParty bool, frameDomains []string) string {
 	if len(validFrames) > 0 {
 		frameSrc = strings.Join(validFrames, " ")
 	}
-	sandbox := ""
-	if !firstParty {
-		sandbox = "sandbox allow-scripts allow-forms; "
-	}
+	sandbox := "sandbox allow-scripts allow-forms; "
 	return sandbox + "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
 		"img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; " +
 		"frame-src " + frameSrc + "; frame-ancestors 'self'"
@@ -117,7 +117,7 @@ func (a *app) botMCPResource(v viewer) http.HandlerFunc {
 			if origin := embedOrigin(a.cfg); origin != "" {
 				frames = []string{origin}
 			}
-			w.Header().Set("Content-Security-Policy", a.botMCPResourceCSP(true, frames))
+			w.Header().Set("Content-Security-Policy", botMCPResourceCSP(frames))
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(mcpReviewAppDoc(a.cfg)))
 			return
@@ -136,7 +136,7 @@ func (a *app) botMCPResource(v viewer) http.HandlerFunc {
 				http.Error(w, "could not read MCP app resource", http.StatusBadGateway)
 				return
 			}
-			w.Header().Set("Content-Security-Policy", a.botMCPResourceCSP(false, frameDomains))
+			w.Header().Set("Content-Security-Policy", botMCPResourceCSP(frameDomains))
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(htmlDoc))
 			return
@@ -443,14 +443,18 @@ func (a *app) hydrateBotMessageCards(ctx context.Context, r *http.Request, v vie
 	return out, nil
 }
 
-func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, server, uri, tool string, toolResult []byte) (botStreamCard, bool) {
-	c := botStreamCard{
+func appCard(id, server, uri, tool string) botStreamCard {
+	return botStreamCard{
 		ID:          id,
 		Server:      server,
 		ResourceURI: uri,
 		ToolName:    tool,
 		AppURL:      "/api/bots/mcp/resource?server=" + url.QueryEscape(server) + "&uri=" + url.QueryEscape(uri),
 	}
+}
+
+func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, server, uri, tool string, toolResult []byte) (botStreamCard, bool) {
+	c := appCard(id, server, uri, tool)
 	switch server {
 	case bot.MCPServerIntelligence:
 		if uri != mcpReviewAppURI {
@@ -460,19 +464,18 @@ func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, serve
 		if kind == "" || targetID == "" {
 			return botStreamCard{}, false
 		}
-		sc, ok := a.hydrateReviewTarget(r, acct.ID, kind, targetID, toolResult)
+		sc, ok := a.hydrateReviewTarget(r, acct.ID, kind, targetID, bot.StripEmbedURLs(toolResult))
 		if !ok {
 			return botStreamCard{}, false
 		}
-		c.StructuredContent = sc
-		return c, true
+		return a.reviewResult(r, acct.ID, c, kind, targetID, sc)
 
 	case bot.MCPServerPDW:
 		if !a.pdwConfiguredFor(acct) {
 			return botStreamCard{}, false
 		}
 		if len(toolResult) > 0 && json.Valid(toolResult) {
-			c.StructuredContent = json.RawMessage(toolResult)
+			c.StructuredContent = bot.StripEmbedURLs(toolResult)
 		} else {
 			c.StructuredContent = json.RawMessage(`{}`)
 		}
@@ -562,4 +565,130 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 		return b, true
 	}
 	return nil, false
+}
+
+// reviewResult constructs the entire metadata entry from the account's current request.
+// A stored result can identify a request but cannot supply an address or review options.
+func (a *app) reviewResult(r *http.Request, account int64, c botStreamCard, kind, id string, raw json.RawMessage) (botStreamCard, bool) {
+	var result map[string]any
+	if json.Unmarshal(raw, &result) != nil || result == nil {
+		return botStreamCard{}, false
+	}
+	address, _ := result["embedURL"].(string)
+	delete(result, "_meta")
+	delete(result, "embedURL")
+	if embedOrigin(a.cfg) != "" {
+		switch kind {
+		case "proposal":
+			if result["status"] == "pending" {
+				group, err := a.wf.BotChangeGroup(r.Context(), account, id)
+				if err != nil {
+					return botStreamCard{}, false
+				}
+				if len(group) > 1 {
+					address = a.groupURL(r, account, id, group)
+				}
+			} else if result["status"] == "applied" {
+				var undo bool
+				if err := a.cfg.DB.QueryRow(r.Context(), "SELECT operation <> 'run' FROM workflow_proposals WHERE account_id=$1 AND id=$2", account, id).Scan(&undo); err == nil && undo {
+					address = a.embedProposalURL(r, account, id)
+				}
+			}
+		case "agent_token":
+			if result["status"] == "approved" || result["status"] == "active" {
+				address = a.embedAgentTokenURL(r, account, id)
+			}
+		}
+	}
+	c.setReviewAddress(address)
+	clean, _ := json.Marshal(result)
+	c.StructuredContent = bot.StripEmbedURLs(clean)
+	return c, true
+}
+
+func (c *botStreamCard) setReviewAddress(address string) {
+	if address != "" {
+		c.Meta = map[string]map[string]string{"intelligence/review": {"embedURL": address}}
+	}
+}
+
+// groupResults reads decisions made in this browser session during the last
+// day. Join on the selected revision so a reopened request cannot inherit
+// an earlier decision. Include current status so Undo updates both views.
+func (a *app) groupResults(r *http.Request, v viewer) ([]botGroupResult, error) {
+	rows, err := v.pool.Query(r.Context(), `SELECT e.id,e.caller->'bot_group'->'members',p.id::text,p.status
+ FROM workflow_proposal_events e
+ CROSS JOIN LATERAL jsonb_each_text(e.caller->'bot_group'->'selected') item
+ JOIN workflow_proposals p ON p.id=item.key::uuid AND p.revision=item.value::int
+ WHERE e.account_id=$1 AND p.account_id=e.account_id AND e.at>now()-interval '1 day'
+ AND e.caller->>'session_id'=$2 AND e.caller->>'via'='bots_chat'
+ AND p.operation='bot_update' AND p.status IN ('applied','undone','rejected')
+ ORDER BY e.id DESC,lower(p.before_state->>'name'),p.id`, v.acct.ID, v.sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var results []botGroupResult
+	var current, event int64
+	var members []string
+	var id, status string
+	_, err = pgx.ForEachRow(rows, []any{&event, &members, &id, &status}, func() error {
+		if current != event {
+			current = event
+			results = append(results, botGroupResult{Members: slices.Clone(members)})
+		}
+		group := &results[len(results)-1]
+		c := appCard(id, bot.MCPServerIntelligence, mcpReviewAppURI, "show_proposal")
+		c.StructuredContent, _ = json.Marshal(map[string]string{"id": id, "status": status, "approvalURL": a.proposalURL(r, id)})
+		group.Cards = append(group.Cards, c)
+		return nil
+	})
+	return results, err
+}
+
+// withReviewCards adds addresses only to the stream copy. The previous value used to
+// detect a change, and the initial page, contain no addresses.
+func (a *app) withReviewCards(r *http.Request, v viewer, next needsYou) needsYou {
+	next.GroupResults = slices.Clone(next.GroupResults)
+	for i, group := range next.GroupResults {
+		cards := slices.Clone(group.Cards)
+		for j, c := range cards {
+			// groupResults selects only this account's bot updates.
+			var result struct{ Status string }
+			if json.Unmarshal(c.StructuredContent, &result) == nil && result.Status == "applied" {
+				cards[j].setReviewAddress(a.embedProposalURL(r, v.acct.ID, c.ID))
+			}
+		}
+		next.GroupResults[i].Cards = cards
+	}
+	next.Items = slices.Clone(next.Items)
+	for i := range next.Items {
+		n := &next.Items[i]
+		var kind string
+		var raw map[string]any
+		switch n.Kind {
+		case "proposal":
+			kind = "proposal"
+			raw = map[string]any{"id": n.ID, "approvalURL": a.proposalURL(r, n.ID)}
+		case "permission":
+			kind = "agent_token"
+			raw = map[string]any{"id": n.ID, "agentTokenURL": requestOrigin(a.cfg, r) + "/agent-tokens#token-" + n.ID}
+		case "run":
+			if n.Action != "review" {
+				continue
+			}
+			kind = "signoff"
+			raw = map[string]any{"id": n.ID, "signoffURL": requestOrigin(a.cfg, r) + "/workflow-runs/" + n.ID}
+		case "schedule":
+			kind = "schedule"
+			raw = map[string]any{"id": n.ID, "scheduleURL": requestOrigin(a.cfg, r) + "/schedules/" + n.ID}
+		default:
+			continue
+		}
+		data, _ := json.Marshal(raw)
+		card, ok := a.hydrateOneMCPApp(r, v.acct, n.ID, bot.MCPServerIntelligence, mcpReviewAppURI, "show_"+kind, data)
+		if ok && (kind != "signoff" || card.Meta != nil) {
+			n.Card = &card
+		}
+	}
+	return next
 }

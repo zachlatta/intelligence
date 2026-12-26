@@ -315,7 +315,7 @@ or a run's sign-off inline in the chat:
   (`EMBED_SIGNING_KEY`, or by default one derived from the database read-only role password), scoped strictly to one account and one proposal UUID,
   expires after 24 hours, and is invalidated automatically if the account's password changes.
   Approve and reject (`POST /embed/api/workflow-proposals/{id}/approve|reject`) require that
-  presigned token in `X-Embed-Token`, `sameOrigin` and `application/json`, and read or set no
+  presigned token in `X-Embed-Token`, the shown `revision`, `sameOrigin` and `application/json`, and read or set no
   cookies. `Authorization` headers and main `SameSite=Lax` browser cookies are refused on
   `/embed/*`, and presigned embed tokens are refused on main Intelligence routes. Hosts whose
   sandbox omits `allow-same-origin` (T3 Code uses `allow-scripts allow-forms`) give the frame an
@@ -369,16 +369,16 @@ or a run's sign-off inline in the chat:
   needs approval and `PUBLIC_URL` is configured, a presigned `embedURL`
   (`<PUBLIC_URL>/embed/workflow-schedules/{id}?token=...`). The card then shows the schedule (its
   workflow, cadence in words, placement, limits, who made or changed it and the input each run
-  gets) and frames the panel, which shows the same and an **Approve** button. The panel only
-  approves: pausing, editing and deleting stay in Intelligence, and no route under `/embed/` does
-  them. Its token is signed with the scope `schedule` (so a proposal's token opens no schedule and
+  gets). Its panel can approve it, keep the current model when another model is proposed,
+  or delete a never-approved schedule after confirmation. Its token is signed with the scope `schedule` (so a proposal's token opens no schedule and
   a schedule's opens no proposal), for one account and one schedule, for 24 hours, and dies with a
   password change. An approval names the version the panel showed (`version`, the schedule's
-  `updated_at` in microseconds): `POST /embed/api/workflow-schedules/{id}/approve` with
+  `updated_at` in microseconds and a fingerprint of the revision, state and requested model)
+  through `POST /embed/api/workflow-schedules/{id}/approve` with
   `{"version"}` and `X-Embed-Token`, or the native form post
   `POST /embed/form/workflow-schedules/{id}/approve` (fields `token`, `version`, `theme`) under an
   opaque-origin sandbox, with the same origin, content-type and `Authorization` rules as a
-  proposal's. A schedule changed since (an agent edited it again) is refused with `412` and the
+  proposal's. A schedule changed since (an agent edited it again) is refused with `409` and the
   panel redraws the new version saying why, so a click never approves what was not shown. The
   approval is recorded as the account's browser approval (`approved_by` is its username), and a
   staged schedule stays paused for its host to resume, as on the schedules page. `show_schedule`
@@ -429,32 +429,24 @@ or a run's sign-off inline in the chat:
 - **Colours.** The card and panels follow the host's `theme` and CSS variables. Where the host names
   none, they use the Bots page's own high-contrast light and dark palettes (`TestMCPAppColorsMatchBots`
   keeps them equal), set before the first paint, so a dark chat never flashes a light or gray panel.
-- **The compact card in a bot's chat.** When the host names itself `intelligence-bot-chat` (the
-  Bots page's own MCP Apps host), the same card draws compactly (`renderCompact` in `mcp_app.ts`)
-  and frames the same panel with `compact=1`, which leaves out what the card already says and is
-  carried through the panel's form redirects; every other host gets the full card. The routes,
-  tokens, version checks and password step-ups are the same. It shows one sentence, the whole
-  request (every fact, and the full text or, for a change, its diff) and any warnings that come from
-  the data, then **Not now** and **Approve**, all without a tap. A text longer than its box, a third of
-  the screen, scrolls in it: it fades at the edge, and a line under it says "Scroll for the rest" until
-  its end is reached. A change too large to show has **Open in Intelligence** and no Approve. The
-  panel's place has its height before the panel loads (`PANEL_PX`; a panel that asks for secrets is
-  higher, and grows once), and takes no tap for 0.4 seconds after its buttons come or move, so a tap
-  meant for another button decides nothing. The panel loads when its card is within 600 px of the
-  screen, so a long chat does not load them all. One that has not loaded in 5 seconds says so, with
-  **Try again** and **Open in Intelligence**, and its buttons still take that place if they come
-  later; one whose link has ended says to reload the chat. The phone's keyboard does not change the
-  card's height. A request edited while it is open (its `revision`, content or `updated_at`) is shown
-  as it is now, says it was edited, and the panel's place takes no tap for 1.5 seconds from when the
-  card sees the edit. It reads every 3 seconds while the ask waits and the page is visible (a read
-  that fails leaves the card as it is, and only the third in a row says so), and folds to one line
-  once it is decided anywhere, with **Undo** or **Revoke** (asked once more in place) where those
-  exist: the host makes them for first-party apps alone, as `intelligence/undo-proposal` and
-  `intelligence/revoke-agent-token` `{"id"}`, through the signed-in `/api/` routes. When the server
-  accepts or refuses a decision made in the panel, the card tells its host with the notification
-  `intelligence/decision-result` `{"outcome": "confirm"|"reject", "targetKind", "targetId",
-  "targetVersion"}`, which the Bots page plays as a haptic in the Android app, once per decision,
-  and takes from first-party apps alone.
+- **In Bots chat and Needs you**, the same review app shows what will change, the bot's advice,
+  and the decision panel. Choose **Show the whole request** to scroll through a long prompt or
+  change above the buttons. A group lets you tick bots separately. The server checks every selected
+  request before applying the group in one transaction. The panel waits 0.4 seconds before accepting
+  a tap and 1.5 seconds after the request changes. An edit asks you to review the new version.
+  Delete and Revoke ask for confirmation and wait another 0.4 seconds for your answer.
+  You can undo an applied change other than a run. For a group, each applied bot has its own
+  Undo. Chat and Needs you show the group’s results for 24 hours in the session that decided it.
+- **Panel addresses in Bots** arrive only in the stream result's
+  `_meta["intelligence/review"].embedURL`. Only a signed-in browser session without an Authorization
+  header can read these streams. The address lasts 24 hours and names the session by its UUID.
+  Each load and submission checks the session and password change time. The page and saved copies
+  omit addresses. A tab checks expiry on focus and refreshes an idle panel. The app runs in an
+  opaque frame with scripts and forms allowed. Only the panel submits a decision. Every form and
+  JSON decision names the version shown. JSON decision routes take MCP addresses only.
+- **Schedules** show the execution model, queue priority and catch-up settings. Choose **Keep current**
+  for a model change. For a schedule that has never been approved, choose **Delete** and confirm.
+  To turn down an edit to an approved schedule, open it in Intelligence.
 - **Tool prefixes.** The card reads through the `query` tool as its host knows it: when the host's
   `hostContext.toolInfo.tool.name` is one of the card's tools behind a prefix (PDW lists them as
   `intelligence__<tool>`), it calls `<prefix>query`; otherwise `query`.
@@ -466,7 +458,7 @@ without cookies or a browser session. That means whoever holds the MCP token rec
 and therefore technically has the capability to approve or reject that proposal via `embedURL`
 without a browser login (agents are instructed to leave approval and rejection to the human rather
 than calling `embedURL` themselves); a schedule's `embedURL` likewise lets its holder approve that
-schedule, and nothing else. `show_agent_token`'s `embedURL` likewise lets its holder approve,
+schedule, keep the current model or decline a first approval by deleting the schedule. `show_agent_token`'s `embedURL` likewise lets its holder approve,
 narrow or deny that one agent token request, with no account password: only keeping or narrowing
 what was asked, only the version the panel showed, and never a request holding a permission the
 panel does not know (agents are instructed to leave the decision to the human and never to approve
@@ -491,6 +483,31 @@ no network access of its own. Tests:
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
 `TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`), `TestBotChatWaitingCardsBrowser` (every kind of compact card, short and long, approved and rejected with one tap on a phone and a desktop, and read back from the database), `TestBotChatSecretSignoffBrowser` (all four cards in light and dark at 390 px and desktop, and a sign-off's secrets given in the chat) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
+
+Decisions record `via` and the browser session ID (`bots_chat`, `session_id`) or the MCP
+token ID (`mcp_card`, `mcp_token_id`) in the event caller or audit summary. To count decisions
+in Bots, including Undo and Revoke, run this read-only query.
+
+```sql
+-- decisions made in Bots chat
+SELECT 'proposal' AS request, kind AS decision, count(*) AS decisions
+FROM workflow_proposal_events
+WHERE caller->>'via' = 'bots_chat'
+GROUP BY kind
+UNION ALL
+SELECT CASE object_type WHEN 'workflow_schedule' THEN 'schedule' ELSE 'agent token' END,
+       CASE split_part(action, '.', 2) WHEN 'approve_model' THEN 'approve' ELSE split_part(action, '.', 2) END, count(*)
+FROM audit_events
+WHERE summary->>'via' = 'bots_chat' AND result = 'done' AND object_type IN ('agent_token', 'workflow_schedule')
+GROUP BY 1, 2
+UNION ALL
+SELECT 'sign-off', CASE kind WHEN 'signoff_approved' THEN 'approve' ELSE 'reply' END, count(*)
+FROM workflow_run_events e
+WHERE caller->>'via' = 'bots_chat' AND (kind = 'signoff_approved' OR kind = 'reply' AND -- an approval is a reply too
+  (SELECT n.kind FROM workflow_run_events n WHERE n.run_id = e.run_id AND n.id > e.id ORDER BY n.id LIMIT 1) IS DISTINCT FROM 'signoff_approved')
+GROUP BY 1, 2
+ORDER BY 1, 2
+```
 
 #### The Outliner's proposal card
 

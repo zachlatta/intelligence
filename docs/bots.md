@@ -1527,10 +1527,11 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `Mascot.lookOf` in the Android app say the same (`TestCharactersAreTheSameEverywhere`). `bots.emoji` (at most 16
   characters) stays for what draws no character, as an older Android app.
 - **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or
-  the line "Nothing needs you". The `needs_you` view is the one definition of what does, for the
-  list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page. Postgres
-  plans it again on each new connection, and the time that takes grows with its plan, so
-  `TestNeedsYouIsQuickToPlan` (`internal/db`) limits the size: read what several kinds of row need once.
+  the line "Nothing needs you". The list and menu count read `needs_you` and the schedules
+  waiting for approval in `workflow_schedules`.
+  The view shares run waits with the alerts and the Workflows page through `workflow_run_waits`.
+  Postgres plans it again on each new connection, and the time that takes grows with its plan.
+  `TestNeedsYouIsQuickToPlan` (`internal/db`) limits its size by checking that related rows share reads.
 
   A run proposal goes first to one active bot whose live session can approve it, preferring
   the primary bot. The owner can still decide on `/workflow-proposals`. Anything with secret slots,
@@ -1559,25 +1560,17 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | --- | --- | --- |
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
   | `decision` | the decision open in a bot's main chat (`owner_main`), a goal's too, which then has no row of its own; "2 more wait" counts those behind it (`more_waiting`) | **Answer**: the main chat, the box answering that post; or **Dismiss** |
-  | `proposal` | a pending proposal outside its bot review period that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it, and for a change to bots, always after **Read**; else **Open** |
-  | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
-  | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
+  | `proposal` | a pending run or change outside its bot review period | **Approve** or **Not now** in the panel |
+  | `permission` | a request for an agent approval token | Narrow the request, approve it or turn it down |
+  | `schedule` | a new schedule, an edit or a proposed model | **Approve**, **Keep current** for a model change or **Delete** for a first approval |
+  | `run` | a run waiting for an answer or sign-off | **Answer** for a question. Sign off or reply with the account password in the panel. Open the run for other secret requests. |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too, a later message withdrawn with **Never mind** does not) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
   | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` there, or its bots used up their turns and no primary bot can be told. The row has the question itself, whole, with the name of the bot that asked, whatever was said since; two questions are both in it | **Open**: the topic, where the owner's message or **Resolve** settles it. The bot that asked can withdraw it, and a bot can settle it with the owner's own later message |
 
-  A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
-  one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
-  which get none). Where a bot's decision is about the request, the row has the bot's words too, as the reason
-  (`post_id`, `post_bot_name`, `post_title`, `post_body`), and no `decision` row stands beside it. Neither changes a button. `needs_you.action` is
-  `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
-  that changes a workflow or makes or archives a bot, and a wider or longer permission. Their row has no Approve, only
-  the way to their page. Nothing else is approved unseen either. `decide` (one tap) is only for an ask
-  that the row shows whole: a run's workflow, summary and prompt, or all that a permission would allow
-  and why. When its prompt or reason is longer, has formatting or a link that one line would hide, or
-  is cut on this screen, or the run names its own repository or computer or waits for another, it is
-  `preview`: the first tap opens the row in place, with the whole prompt (it scrolls inside the row),
-  the workflow, the repository and the computer, read through `/api/sql`, and the second is **Start
-  this run** (or **Approve**) or **Not now**. The asker goes by its name: a bot also when only its
+  A request has the same review card here as in chat. The panel shows the actions for the
+  live request, including when the view says `preview` or `review`. The primary bot's advice
+  comes from `needs_you.advice_*`. A bot's post about the request appears with it. A long
+  request opens in place with **Show the whole request**. The asker goes by its name: a bot also when only its
   words name it (`asking_bot`: `bot/<slug> turn <id>`, `bot:<slug>`), an agent by its title, and one with
   neither is "An agent" (on a change to bots, "Unknown asker"). `needs_you.asker_kind` says how the
   server knows it: `bot`, `run` or `agent` (`asker_verified`), `claimed` (`asker_claimed`: the run or
@@ -1600,12 +1593,13 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   nothing for it. The card says who asks, why, and what each setting does in the server's own words
   (`bot_setting_effects`), with the old and new value; the filer's summary is marked as the filer's
   words. Reasons and summaries that are not the same for all are said bot by bot (`needs_you.reason`
-  is then empty). A file or long text is shown as the lines that change, once the card is opened with
-  **Read**; one too large to show there has no Approve, only its page. Each bot has a tick: **Approve**
+  is then empty). A file or long text is shown as the lines that change, under
+  **Show the whole request**. One too large to show there has no Approve, only its page. Each bot has a tick: **Approve**
   and **Not now** decide exactly the ticked bots at the revisions shown, a bot left out stays open as
   its own request, one that came in or changed after the card was opened is not decided with it, and
-  each bot succeeds, fails and is undone alone. A change that allows emergency
-  notices (`allowEmergencyNotices`) is **Owner only** (`bot_setting_effect.owner_only`), and so is a
+  the checked changes succeed or fail together. Each applied change has its own Undo.
+  A change that allows emergency notices (`allowEmergencyNotices`) is **Owner only**
+  (`bot_setting_effect.owner_only`), and so is a
   group with one; taking emergency notices away is not. Where a bot's decision is about one request of a
   group, the group's row has its words and says which bot they are about (`needs_you.post_request_id`);
   the post in the chat opens that one request on its page. In another app's chat the card's Approve is

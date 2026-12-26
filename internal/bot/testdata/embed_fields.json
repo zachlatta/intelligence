@@ -1,0 +1,26 @@
+[
+  {
+    "_meta": {
+      "intelligence/review": {
+        "embedURL": "private"
+      }
+    }
+  },
+  {
+    "structuredContent": {
+      "embed_url": "private",
+      "id": "public"
+    }
+  },
+  {
+    "nested": [
+      [
+        {
+          "EMBEDURL": "private",
+          "embed_Url": "private",
+          "similarEmbedURL": "keep"
+        }
+      ]
+    ]
+  }
+]

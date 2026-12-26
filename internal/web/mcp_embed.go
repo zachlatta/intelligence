@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -119,12 +120,28 @@ func (a *app) signEmbedToken(scope string, accountID int64, id string) string {
 	return fmt.Sprintf("v1.%d.%d.%d.%s", accountID, iatMs, expSec, base64.RawURLEncoding.EncodeToString(sig))
 }
 
-func (a *app) embedProposalURL(accountID int64, proposalID string) string {
+// panelToken binds the caller identifier and kind into the signature. No cookie or MCP credential
+// goes in the address. The MCP and Bots keys can be rotated independently.
+func (a *app) panelToken(r *http.Request, scope string, account int64, id string) string {
+	actor := audit.ActorFrom(r.Context())
+	kind, caller, key, ttl := "m1", actor.ID, a.embedSignKey, a.embedTokenTTL()
+	if actor.Kind == audit.ActorBrowser && actor.SessionID != "" {
+		kind, caller, key, ttl = "b1", actor.SessionID, a.botsSignKey, 24*time.Hour
+	} else if actor.Kind != audit.ActorMCP {
+		return a.signEmbedToken(scope, account, id)
+	}
+	now := a.cfg.Now()
+	issued, expires := now.UnixMicro(), now.Add(ttl).Unix()
+	sig := embedTokenMAC(key, kind+":"+caller+":"+scope, account, id, issued, expires)
+	return fmt.Sprintf("%s.%d.%d.%d.%s.%s", kind, account, issued, expires, caller, base64.RawURLEncoding.EncodeToString(sig))
+}
+
+func (a *app) embedProposalURL(r *http.Request, accountID int64, proposalID string) string {
 	origin := embedOrigin(a.cfg)
 	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(proposalID) {
 		return ""
 	}
-	tok := a.signEmbedToken(embedScopeProposal, accountID, proposalID)
+	tok := a.panelToken(r, embedScopeProposal, accountID, proposalID)
 	return origin + "/embed/workflow-proposals/" + proposalID + "?token=" + url.QueryEscape(tok)
 }
 
@@ -133,7 +150,18 @@ func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (vi
 		return viewer{}, errEmbedTokenInvalid
 	}
 	parts := strings.Split(token, ".")
-	if len(parts) != 5 || parts[0] != "v1" {
+	key := a.embedSignKey
+	var session, mcp string
+	switch {
+	case len(parts) == 6 && (parts[0] == "b1" || parts[0] == "m1") && proposalIDRe.MatchString(parts[4]):
+		scope = parts[0] + ":" + parts[4] + ":" + scope
+		if parts[0] == "b1" {
+			session, key = parts[4], a.botsSignKey
+		} else {
+			mcp = parts[4]
+		}
+	case len(parts) == 5 && parts[0] == "v1": // existing MCP addresses
+	default:
 		return viewer{}, errEmbedTokenInvalid
 	}
 	accountID, err := strconv.ParseInt(parts[1], 10, 64)
@@ -148,15 +176,15 @@ func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (vi
 	if err != nil || expSec <= 0 {
 		return viewer{}, errEmbedTokenInvalid
 	}
-	gotSig, err := base64.RawURLEncoding.Strict().DecodeString(parts[4])
+	gotSig, err := base64.RawURLEncoding.Strict().DecodeString(parts[len(parts)-1])
 	if err != nil || len(gotSig) != sha256.Size {
 		return viewer{}, errEmbedTokenInvalid
 	}
-	wantSig := embedTokenMAC(a.embedSignKey, scope, accountID, id, iatMs, expSec)
+	wantSig := embedTokenMAC(key, scope, accountID, id, iatMs, expSec)
 	if !hmac.Equal(gotSig, wantSig) {
 		return viewer{}, errEmbedTokenInvalid
 	}
-	if a.cfg.Now().Unix() > expSec {
+	if a.cfg.Now().Unix() >= expSec {
 		return viewer{}, errEmbedTokenExpired
 	}
 	acct, pwChanged, err := a.store.AccountByID(ctx, accountID)
@@ -166,14 +194,27 @@ func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (vi
 	if err != nil {
 		return viewer{}, err
 	}
-	if pwChanged.UnixMilli() > iatMs {
+	issued := time.UnixMicro(iatMs)
+	if parts[0] == "v1" {
+		issued = time.UnixMilli(iatMs).Add(time.Millisecond - time.Nanosecond)
+	}
+	if session != "" {
+		var live bool
+		if err := a.cfg.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sessions WHERE account_id=$1 AND id=$2 AND expires_at>$3 AND kind='browser')`, accountID, session, a.cfg.Now()).Scan(&live); err != nil {
+			return viewer{}, err
+		}
+		if !live {
+			return viewer{}, errEmbedTokenExpired
+		}
+	}
+	if pwChanged.After(issued) {
 		return viewer{}, errEmbedTokenExpired
 	}
 	p, err := a.store.Reader(ctx, acct)
 	if err != nil {
 		return viewer{}, err
 	}
-	return viewer{acct: acct, pool: p, reg: fleet.New(p)}, nil
+	return viewer{acct: acct, sessionID: session, mcpTokenID: mcp, pool: p, reg: fleet.New(p)}, nil
 }
 
 func (a *app) embedViewerFor(r *http.Request, scope, id, token string) (viewer, error) {
@@ -185,9 +226,15 @@ func (a *app) embedViewerFor(r *http.Request, scope, id, token string) (viewer, 
 		return viewer{}, err
 	}
 	signedInAs(r, v.acct.ID)
-	// The link is the account's, but no session: whoever holds it acts with it.
+	if v.sessionID != "" && strings.HasPrefix(r.URL.Path, "/embed/api/") {
+		return viewer{}, errEmbedTokenInvalid
+	}
 	actor := anonymousCaller(r)
 	actor.Kind, actor.ID, actor.Device = audit.ActorBrowser, v.acct.Username, strings.TrimSpace(actor.Device+" (approval link)")
+	actor.Via, actor.SessionID, actor.MCPTokenID = "mcp_card", v.sessionID, v.mcpTokenID
+	if v.sessionID != "" {
+		actor.Via = audit.ViaBotsChat
+	}
 	actAs(r, v.acct.ID, actor)
 	return v, nil
 }
@@ -211,7 +258,7 @@ func embedOrigin(cfg Config) string {
 }
 
 func refuseEmbedAuthHeader(w http.ResponseWriter, r *http.Request) bool {
-	if r.Header.Get("Authorization") != "" {
+	if hasHeader(r.Header, "Authorization") {
 		http.Error(w, "bearer tokens are not accepted for embedded approval", http.StatusUnauthorized)
 		return false
 	}
@@ -225,13 +272,15 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("POST /embed/api/workflow-proposals/{id}/"+action, a.embedDecideProposal(action))
 		mux.HandleFunc("POST /embed/form/workflow-proposals/{id}/"+action, a.embedFormDecideProposal(action))
 	}
-	// A schedule's panel only approves: nothing else (pause, edit, delete) is signed for.
+	mux.HandleFunc("POST /embed/form/workflow-proposals/{id}/undo", a.embedFormDecideProposal("undo"))
+	mux.HandleFunc("GET /embed/bot-groups/{id}", a.embedGroup)
+	mux.HandleFunc("POST /embed/form/bot-groups/{id}/{action}", a.embedGroup)
 	mux.HandleFunc("GET /embed/workflow-schedules/{id}", a.embedSchedulePage)
 	mux.HandleFunc("POST /embed/api/workflow-schedules/{id}/approve", a.embedApproveSchedule)
-	mux.HandleFunc("POST /embed/form/workflow-schedules/{id}/approve", a.embedFormApproveSchedule)
+	mux.HandleFunc("POST /embed/form/workflow-schedules/{id}/{action}", a.embedFormApproveSchedule)
 	// An agent token request's panel decides only by native form post, like the other panels.
 	mux.HandleFunc("GET /embed/agent-tokens/{id}", a.embedAgentTokenPage)
-	for _, action := range []string{"approve", "deny"} {
+	for _, action := range []string{"approve", "deny", "revoke"} {
 		mux.HandleFunc("POST /embed/form/agent-tokens/{id}/"+action, a.embedFormDecideAgentToken(action))
 	}
 	// A run's sign-off panel decides only by native form, with the owner's password: Approve
@@ -370,6 +419,7 @@ type embedProposalPageData struct {
 	Post              *bot.PostSnapshot // of a channel_post proposal
 	Status            string
 	StartedRunID      string
+	CanUndo           bool
 	Pending           bool
 	HostWarning       string
 	SecretsConfigured bool
@@ -527,10 +577,15 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			data.State = "ready"
 			data.OperationLabel = embedOperationLabel(data.Operation)
 			data.Pending = data.Status == "pending"
-			if data.Pending {
+			data.CanUndo = v.sessionID != "" && data.Status == "applied" && data.Operation != "run"
+			if data.Pending || data.CanUndo {
 				data.Token = tok
 			}
 			switch r.URL.Query().Get("decided") {
+			case "undo":
+				if data.Status == "undone" {
+					data.Decided = "undo"
+				}
 			case "approve":
 				if data.Status == "applied" {
 					data.Decided = "approve"
@@ -698,21 +753,14 @@ func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 			return
 		}
 		var body decideProposalRequest
-		if !decodeJSON(w, r, &body) {
+		if !decodePanelJSON(w, r, &body) {
 			return
 		}
-		if body.Revision < 0 {
-			http.Error(w, "revision must be positive", http.StatusBadRequest)
+		if body.Revision <= 0 {
+			http.Error(w, "revision required", http.StatusConflict)
 			return
 		}
-		ctx := r.Context()
-		if action == "approve" && body.Revision > 0 {
-			ctx = workflow.WithExpectedProposalRevision(ctx, body.Revision)
-		}
-		if action == "approve" && body.AcceptNoLogins {
-			ctx = workflow.WithDevboxAccepted(ctx)
-		}
-		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, body.Reason, body.Secrets); err != nil {
+		if err := a.decideShownProposal(r, v, id, action, body); err != nil {
 			workflowError(w, err)
 			return
 		}
@@ -724,6 +772,20 @@ func parseEmbedForm(w http.ResponseWriter, r *http.Request) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form body", http.StatusBadRequest)
+		return false
+	}
+	if !panelFields(r) {
+		http.Error(w, "This panel does not recognize a field. Review the request again.", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func decodePanelJSON(w http.ResponseWriter, r *http.Request, body any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxWorkflow))
+	dec.DisallowUnknownFields()
+	if dec.Decode(body) != nil || dec.Decode(new(any)) != io.EOF {
+		http.Error(w, "expected one decision with known fields", http.StatusBadRequest)
 		return false
 	}
 	return true
@@ -769,33 +831,23 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 			return
 		}
 		theme := r.PostForm.Get("theme")
-		var reason string
-		var secrets []workflow.LaunchSecretSubmission
-		if action == "reject" {
-			reason = strings.TrimSpace(r.PostForm.Get("reason"))
-		} else {
-			secrets = embedFormSecrets(r)
+		if action == "undo" && v.sessionID == "" {
+			http.Error(w, "undo requires Bots", http.StatusForbidden)
+			return
 		}
-		ctx := r.Context()
-		if action == "approve" {
-			if rawRev := strings.TrimSpace(r.PostForm.Get("revision")); rawRev != "" {
-				rev, convErr := strconv.Atoi(rawRev)
-				if convErr != nil || rev <= 0 {
-					http.Error(w, "invalid revision", http.StatusBadRequest)
-					return
-				}
-				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
-			}
-			if r.PostForm.Get("acceptNoLogins") == "true" {
-				ctx = workflow.WithDevboxAccepted(ctx)
-			}
+		rev, err := strconv.Atoi(r.PostForm.Get("revision"))
+		if err != nil || rev <= 0 {
+			panelConflict(w)
+			return
 		}
-		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
-			errCode := "decide_failed"
+		body := decideProposalRequest{Revision: rev, Reason: strings.TrimSpace(r.PostForm.Get("reason")), Secrets: embedFormSecrets(r), AcceptNoLogins: r.PostForm.Get("acceptNoLogins") == "true"}
+		if err := a.decideShownProposal(r, v, id, action, body); err != nil {
 			var ref *workflow.Refusal
-			if errors.As(err, &ref) && ref.Conflict && strings.Contains(ref.Msg, "revision") {
-				errCode = "proposal_changed"
+			if errors.As(err, &ref) && ref.Conflict {
+				panelConflict(w)
+				return
 			}
+			errCode := "decide_failed"
 			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, keepCompact(r, url.Values{"err": {errCode}})), http.StatusSeeOther)
 			return
 		}

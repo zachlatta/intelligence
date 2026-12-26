@@ -41,8 +41,8 @@ var ErrAgentTokenTooWide = errors.New("inline review can only keep or narrow wha
 var ErrAgentTokenUnfamiliar = errors.New("this request has permissions the inline review cannot show")
 
 // agentTokenKnownColumns is every column of agent_approval_tokens the inline review knows how to
-// show. A column that is not here (a permission added later) makes it refuse to decide unless the
-// column holds only its empty default; TestAgentTokenKnownColumnsMatchTheSchema keeps this list
+// show. A column that is not here (a permission added later) blocks approval.
+// TestAgentTokenKnownColumnsMatchTheSchema keeps this list
 // equal to the table's, so whoever adds a column decides how the review shows it.
 var agentTokenKnownColumns = map[string]bool{
 	"id": true, "account_id": true, "status": true, "requested_host": true, "requested_agent_id": true,
@@ -68,32 +68,11 @@ func AgentTokenKnownColumns() []string {
 	return out
 }
 
-// emptyJSONValue reports whether v, decoded from JSON, is an empty default: null, false, 0, "",
-// [] or {}.
-func emptyJSONValue(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return true
-	case bool:
-		return !x
-	case float64:
-		return x == 0
-	case string:
-		return x == ""
-	case []any:
-		return len(x) == 0
-	case map[string]any:
-		return len(x) == 0
-	}
-	return false
-}
-
-// unfamiliarAgentTokenColumns is the sorted names of row's columns the review does not know that
-// hold anything but an empty default.
+// unfamiliarAgentTokenColumns returns the sorted names of all unknown columns.
 func unfamiliarAgentTokenColumns(row map[string]any) []string {
 	var out []string
-	for k, v := range row {
-		if !agentTokenKnownColumns[k] && !emptyJSONValue(v) {
+	for k := range row {
+		if !agentTokenKnownColumns[k] {
 			out = append(out, k)
 		}
 	}
@@ -123,7 +102,7 @@ func unfamiliarAgentTokenValues(t AgentToken) []string {
 }
 
 // AgentTokenUnfamiliar is what about request id (account's) the inline review cannot show
-// faithfully: unknown columns that are set, or an unknown scope or action. Empty when it can.
+// faithfully: unknown columns, or an unknown scope or action. Empty when it can.
 func (e *Engine) AgentTokenUnfamiliar(ctx context.Context, account int64, id string) ([]string, error) {
 	var out []string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
@@ -171,8 +150,8 @@ func (e *Engine) AgentTokenByID(ctx context.Context, account int64, id string) (
 func AgentTokenVersion(t AgentToken) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%q|%q|%q|%q|%q|%q|%q|%q|%d|%d|%q|%q", t.ID, t.Status, t.RequestedHost, t.RequestedAgentID, t.Reason,
-		t.RequestedScope, t.RequestedScopeValue, strings.Join(t.RequestedActions, ","), t.RequestedTTLSeconds,
-		t.RequestExpiresAt.UnixMicro(), strings.Join(t.RequestedWorkflowIDs, ","), strings.Join(t.RequestedLaunchRepos, ","))
+		t.RequestedScope, t.RequestedScopeValue, t.RequestedActions, t.RequestedTTLSeconds,
+		t.RequestExpiresAt.UnixMicro(), t.RequestedWorkflowIDs, t.RequestedLaunchRepos)
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
@@ -262,6 +241,7 @@ type AgentTokenInlineDecision struct {
 	LaunchRepos   *[]string
 	TTL           string
 	Note          string
+	Via           string // AgentTokenDecidedInMCPCard when empty
 }
 
 // agentTokenLaunchReposWithin reports whether granting launch repositories grant keeps or narrows
@@ -287,11 +267,25 @@ func agentTokenLaunchReposWithin(asked, grant []string) bool {
 // not the version shown (ErrAgentTokenChanged), not pending, holding a permission this code does
 // not know, or a grant wider than what was asked.
 func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, by, action string, d AgentTokenInlineDecision) (AgentToken, error) {
+	grant := AgentTokenGrant{Scope: strings.ToLower(strings.TrimSpace(d.Scope)), Workflows: d.Workflows, Actions: d.Actions, LaunchRepos: d.LaunchRepos, TTL: d.TTL, Note: d.Note}
+	if d.ScopeValue != "" {
+		grant.ScopeValue = &d.ScopeValue
+	}
+	return e.decideAgentToken(ctx, account, id, by, action, grant, &d)
+}
+
+// decideAgentToken holds one lock for the page and both kinds of panel. The authenticated
+// session or MCP caller travels in ctx into the same audit write as the grant. Only the
+// signed-in management page can replace the requested scope with a different grant.
+func (e *Engine) decideAgentToken(ctx context.Context, account int64, id, by, action string, grant AgentTokenGrant, panel *AgentTokenInlineDecision) (AgentToken, error) {
 	if action != "approve" && action != "deny" {
 		return AgentToken{}, bad("unknown decision %q: want approve or deny", action)
 	}
-	now := e.Now().UTC()
-	note := strings.TrimSpace(d.Note)
+	via := AgentTokenDecidedInBrowser
+	if panel != nil && panel.Via == "" {
+		via = AgentTokenDecidedInMCPCard
+	}
+	note := strings.TrimSpace(grant.Note)
 	if len(note) > maxAgentTokenReasonLen {
 		return AgentToken{}, bad("note must be at most %d characters", maxAgentTokenReasonLen)
 	}
@@ -301,9 +295,10 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(d.Version) == "" || d.Version != AgentTokenVersion(t) {
+		if panel != nil && (panel.Version == "" || panel.Version != AgentTokenVersion(t)) {
 			return ErrAgentTokenChanged
 		}
+		now := e.Now().UTC()
 		if err := pendingAgentToken(t, now); err != nil {
 			return err
 		}
@@ -311,11 +306,15 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 			out, err = scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3,
 				decided_by = $4, decision_note = $5, decided_via = $6
 				WHERE id = $1 AND account_id = $2 RETURNING `+agentTokenColumns,
-				t.ID, account, now, by, note, AgentTokenDecidedInMCPCard))
+				t.ID, account, now, by, note, via))
 			if err != nil {
 				return err
 			}
-			return auditAgentToken(ctx, tx, out, "agent_token.deny", now, map[string]any{"via": AgentTokenDecidedInMCPCard})
+			summary := map[string]any{"scope": t.RequestedScope}
+			if panel != nil {
+				summary["via"] = via
+			}
+			return auditAgentToken(ctx, tx, out, "agent_token.deny", now, summary)
 		}
 		unknown, err := agentTokenUnfamiliarTx(ctx, tx, t)
 		if err != nil {
@@ -325,71 +324,75 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 			return fmt.Errorf("%w (%s): decide it in Intelligence", ErrAgentTokenUnfamiliar, strings.Join(unknown, ", "))
 		}
 		scope, value, workflows := t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs
-		if s := strings.ToLower(strings.TrimSpace(d.Scope)); s != "" && s != t.RequestedScope {
-			scope, value, workflows = s, d.ScopeValue, nil
-		} else if s != "" && d.ScopeValue != "" {
-			value = d.ScopeValue
+		if grant.Scope != "" && !strings.EqualFold(grant.Scope, scope) {
+			scope, value, workflows = grant.Scope, "", nil
 		}
-		if d.Workflows != nil && scope == AgentTokenScopeWorkflows {
-			workflows = d.Workflows
+		if grant.ScopeValue != nil {
+			value = *grant.ScopeValue
 		}
-		// Approving as asked grants every action asked for, launch and create included.
+		if grant.Workflows != nil && (panel == nil || scope == AgentTokenScopeWorkflows) {
+			workflows = grant.Workflows
+		}
 		actions := slices.Clone(t.RequestedActions)
-		if len(d.Actions) > 0 {
-			actions = d.Actions
-		} else if d.ActionsChosen {
+		if len(grant.Actions) > 0 {
+			actions = grant.Actions
+		} else if panel != nil && panel.ActionsChosen {
 			return bad("check at least one action to approve, or deny the request")
 		}
 		repos := t.RequestedLaunchRepos
-		if d.LaunchRepos != nil {
-			repos = *d.LaunchRepos
+		if grant.LaunchRepos != nil {
+			repos = *grant.LaunchRepos
 		}
-		if !slices.Contains(actions, AgentTokenLaunch) {
+		if !slices.Contains(actions, AgentTokenLaunch) && (panel != nil || grant.LaunchRepos == nil) {
 			repos = nil
 		}
 		shape, err := normalizeAgentTokenShape(ctx, tx, account, scope, value, workflows, actions, repos)
 		if err != nil {
 			return err
 		}
-		scope, value, workflows, actions = shape.scope, shape.value, shape.workflows, shape.actions
-		var runWorkflow, runRepo string
-		if scope == AgentTokenScopeRun {
-			var repo, repoURL string
-			if err := tx.QueryRow(ctx, `SELECT workflow_id::text, coalesce(repo, ''), coalesce(repo_url, '') FROM workflow_runs
+		if panel != nil {
+			scope, value, workflows, actions = shape.scope, shape.value, shape.workflows, shape.actions
+			var runWorkflow, runRepo string
+			if scope == AgentTokenScopeRun {
+				var repo, repoURL string
+				if err := tx.QueryRow(ctx, `SELECT workflow_id::text, coalesce(repo, ''), coalesce(repo_url, '') FROM workflow_runs
 				WHERE id = $1 AND account_id = $2`, value, account).Scan(&runWorkflow, &repo, &repoURL); err != nil {
-				return err
+					return err
+				}
+				runRepo = runAgentTokenRepo(repo, repoURL)
 			}
-			runRepo = runAgentTokenRepo(repo, repoURL)
-		}
-		if !agentTokenScopeWithin(t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs, scope, value, workflows, runWorkflow, runRepo) {
-			return fmt.Errorf("%w: the scope asked for is %s, not %s", ErrAgentTokenTooWide,
-				AgentTokenScopeLabel(t.RequestedScope, t.RequestedScopeValue), AgentTokenScopeLabel(scope, value))
-		}
-		if slices.Contains(actions, AgentTokenLaunch) && !agentTokenLaunchReposWithin(t.RequestedLaunchRepos, shape.launchRepos) {
-			return fmt.Errorf("%w: the launch repositories asked for are %s, not %s", ErrAgentTokenTooWide,
-				orNone(strings.Join(t.RequestedLaunchRepos, ", ")), orNone(strings.Join(shape.launchRepos, ", ")))
-		}
-		if !agentTokenActionsWithin(t.RequestedActions, actions) {
-			return fmt.Errorf("%w: the actions asked for are %s, not %s", ErrAgentTokenTooWide,
-				strings.Join(t.RequestedActions, ", "), strings.Join(actions, ", "))
+			if !agentTokenScopeWithin(t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs, scope, value, workflows, runWorkflow, runRepo) {
+				return fmt.Errorf("%w: the scope asked for is %s, not %s", ErrAgentTokenTooWide,
+					AgentTokenScopeLabel(t.RequestedScope, t.RequestedScopeValue), AgentTokenScopeLabel(scope, value))
+			}
+			if slices.Contains(actions, AgentTokenLaunch) && !agentTokenLaunchReposWithin(t.RequestedLaunchRepos, shape.launchRepos) {
+				return fmt.Errorf("%w: the launch repositories asked for are %s, not %s", ErrAgentTokenTooWide,
+					orNone(strings.Join(t.RequestedLaunchRepos, ", ")), orNone(strings.Join(shape.launchRepos, ", ")))
+			}
+			if !agentTokenActionsWithin(t.RequestedActions, actions) {
+				return fmt.Errorf("%w: the actions asked for are %s, not %s", ErrAgentTokenTooWide,
+					strings.Join(t.RequestedActions, ", "), strings.Join(actions, ", "))
+			}
 		}
 		ttl := t.RequestedTTLSeconds
-		if strings.TrimSpace(d.TTL) != "" {
-			if ttl, err = normalizeAgentTokenTTL(d.TTL, now); err != nil {
+		if strings.TrimSpace(grant.TTL) != "" {
+			if ttl, err = normalizeAgentTokenTTL(grant.TTL, now); err != nil {
 				return err
 			}
 		}
-		if ttl > t.RequestedTTLSeconds {
+		if panel != nil && ttl > t.RequestedTTLSeconds {
 			return fmt.Errorf("%w: the lifetime asked for is %s, not %s", ErrAgentTokenTooWide,
 				time.Duration(t.RequestedTTLSeconds)*time.Second, time.Duration(ttl)*time.Second)
 		}
-		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInMCPCard)
+		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, via)
 		if err != nil {
 			return err
 		}
-		return auditAgentToken(ctx, tx, out, "agent_token.approve", now, map[string]any{
-			"scope": out.Scope, "actions": out.Actions, "ttl_seconds": out.TTLSeconds, "via": AgentTokenDecidedInMCPCard,
-		})
+		summary := map[string]any{"scope": out.Scope, "actions": out.Actions, "ttl_seconds": out.TTLSeconds}
+		if panel != nil {
+			summary["via"] = via
+		}
+		return auditAgentToken(ctx, tx, out, "agent_token.approve", now, summary)
 	})
 	if err == nil {
 		e.afterCommit(ctx, e.TellAskersBestEffort)

@@ -196,10 +196,13 @@ func TestBotStreamTurnWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = res.Body.Close()
+		if cc := res.Header.Get("Cache-Control"); cc != "private, no-store" {
+			t.Errorf("%s: status %d, Cache-Control = %q, want private, no-store", path, res.StatusCode, cc)
+		}
 		return res.StatusCode
 	}
-	got := []int{status("/api/bots/chief/stream?work=nonsense"), status("/api/bots/chief/stream?work=" + botID)}
-	if !reflect.DeepEqual(got, []int{http.StatusBadRequest, http.StatusNotFound}) {
-		t.Fatalf("a turn that is none = %v", got)
+	got := []int{status("/api/bots/chief/stream?work=" + turn), status("/api/bots/chief/stream?work=nonsense"), status("/api/bots/chief/stream?work=" + botID)}
+	if !reflect.DeepEqual(got, []int{http.StatusOK, http.StatusBadRequest, http.StatusNotFound}) {
+		t.Fatalf("a turn, then two that are none = %v", got)
 	}
 }

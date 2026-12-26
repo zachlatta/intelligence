@@ -15,7 +15,7 @@ export function useShownCards(section: RefObject<HTMLElement | null>, enabled: b
       const cards: ShownCard[] = [];
       for (const el of visible) {
         const { need: kind, needId: id, revision } = el.dataset;
-        if (!kind || !id || !revision || kind === "topic" || kind === "unsent" ||
+        if (!kind || !id || !revision || kind === "topic" || kind === "unsent" || kind === "schedule" ||
             el.closest("details:not([open]), [hidden]") || window.getComputedStyle(el).visibility === "hidden") continue;
         const key = [kind, id, revision].join(":");
         if (sent.current.has(key)) continue;

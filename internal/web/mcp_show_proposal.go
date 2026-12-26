@@ -50,7 +50,7 @@ func (a *app) mcpShowProposal(r *http.Request, account int64, ref string) (map[s
 	p := found[0]
 	res := map[string]string{"id": p.id, "status": p.status, "approvalURL": a.proposalURL(r, p.id)}
 	if p.status == "pending" {
-		if embedURL := a.embedProposalURL(account, p.id); embedURL != "" {
+		if embedURL := a.embedProposalURL(r, account, p.id); embedURL != "" {
 			res["embedURL"] = embedURL
 		}
 	}

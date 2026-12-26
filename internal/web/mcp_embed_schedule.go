@@ -1,6 +1,8 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,19 +18,18 @@ import (
 // so the owner approves a schedule an agent made or changed (status pending_approval, or a staged
 // one paused and never approved) inside the chat. Its token is signed for one account and one
 // schedule (scope "schedule", so no proposal's token opens it), lasts 24 hours and dies with a
-// password change, as a proposal panel's does. It only approves: pausing, editing and deleting stay
-// in Intelligence. An approval names the version it showed (the schedule's updated_at, in
+// password change, as a proposal panel's does. It also offers the applicable turn-down action. An approval names the version it showed (the schedule's updated_at, in
 // microseconds) and is refused if the schedule changed since, so it approves only what was read.
 
 // embedScheduleInputRunes bounds the input the panel quotes; longer input says where to read it all.
 const embedScheduleInputRunes = 20000
 
-func (a *app) embedScheduleURL(accountID int64, scheduleID string) string {
+func (a *app) embedScheduleURL(r *http.Request, accountID int64, scheduleID string) string {
 	origin := embedOrigin(a.cfg)
 	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(scheduleID) {
 		return ""
 	}
-	tok := a.signEmbedToken(embedScopeSchedule, accountID, scheduleID)
+	tok := a.panelToken(r, embedScopeSchedule, accountID, scheduleID)
 	return origin + "/embed/workflow-schedules/" + scheduleID + "?token=" + url.QueryEscape(tok)
 }
 
@@ -65,6 +66,8 @@ type embedSchedulePageData struct {
 	Status         string
 	StatusText     string
 	Approved       bool
+	CanDelete      bool
+	Queue          string
 	NeedsApproval  bool
 	Staged         bool
 	RunsMayEnd     bool
@@ -148,6 +151,9 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, schedule.ErrNotFound):
 			data.State = "not-found"
+			if r.URL.Query().Get("decided") == "delete" {
+				data.Decided = "delete"
+			}
 		case err != nil:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -171,7 +177,19 @@ func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
 			data.NeedsApproval = s.NeedsApproval()
 			data.RunsMayEnd = s.RunsMayEnd
 			data.Staged = s.Status == schedule.StatusPaused && s.PendingModel == nil
-			data.Version = s.Version()
+			data.Version = panelScheduleVersion(s)
+			if s.QueuePriority != "" && s.QueuePriority != "scheduled" {
+				data.Queue = "Priority " + s.QueuePriority
+			}
+			if s.CatchUpSeconds != 3600 {
+				data.Queue += fmt.Sprintf(" Catch up for %d seconds", s.CatchUpSeconds)
+			}
+			if data.NeedsApproval && s.PendingModel == nil {
+				data.CanDelete, _ = a.schedules.NeverApproved(r.Context(), v.acct.ID, id)
+			}
+			if r.URL.Query().Get("decided") == "keep-model" && !data.NeedsApproval {
+				data.Decided = "keep-model"
+			}
 			if data.NeedsApproval {
 				data.Token = tok
 			}
@@ -211,16 +229,10 @@ func (a *app) embedApproveSchedule(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Version string `json:"version"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodePanelJSON(w, r, &body) {
 		return
 	}
-	seen, ok := parseScheduleVersion(body.Version)
-	if !ok {
-		http.Error(w, "version is required: the schedule version the panel showed", http.StatusBadRequest)
-		return
-	}
-	if err := a.schedules.ApproveSeen(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, id, seen); err != nil {
-		scheduleError(w, err)
+	if !a.decidePanelSchedule(w, r, v, id, "approve", body.Version) {
 		return
 	}
 	writeJSON(w, decideProposalResponse{Decision: "approve"})
@@ -254,19 +266,53 @@ func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
 	back := func(extra url.Values) {
 		http.Redirect(w, r, embedRedirectURL("/embed/workflow-schedules/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, extra)), http.StatusSeeOther)
 	}
-	seen, ok := parseScheduleVersion(r.PostForm.Get("version"))
-	if !ok {
-		back(url.Values{"err": {"approve_failed"}})
-		return
+	action := r.PathValue("action")
+	if a.decidePanelSchedule(w, r, v, id, action, r.PostForm.Get("version")) {
+		back(url.Values{"decided": {action}})
 	}
-	err = a.schedules.ApproveSeen(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, id, seen)
-	var se *schedule.Error
-	switch {
-	case errors.As(err, &se) && se.Stale:
-		back(url.Values{"err": {"schedule_changed"}})
-	case err != nil:
-		back(url.Values{"err": {"approve_failed"}})
+}
+
+// The timestamp identifies a single read. The rest binds the configuration and model
+// independently of the firing clock.
+func scheduleReview(s schedule.Schedule) string {
+	b, _ := json.Marshal(schedule.Shown{Revision: s.Revision, Status: s.Status, Pending: s.PendingModel})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+func panelScheduleVersion(s schedule.Schedule) string { return s.Version() + "." + scheduleReview(s) }
+
+func (a *app) decidePanelSchedule(w http.ResponseWriter, r *http.Request, v viewer, id, action, version string) bool {
+	decide := a.schedules.ApproveShown
+	switch action {
+	case "keep-model":
+		decide = a.schedules.KeepModelShown
+	case "delete":
+		decide = a.schedules.DeleteNeverApproved
+	case "approve":
 	default:
-		back(url.Values{"decided": {"approve"}})
+		http.NotFound(w, r)
+		return false
 	}
+	stamp, review, _ := strings.Cut(version, ".")
+	seen, ok := parseScheduleVersion(stamp)
+	sc, err := a.schedules.Get(r.Context(), v.acct.ID, id)
+	if err != nil && !errors.Is(err, schedule.ErrNotFound) {
+		scheduleError(w, err)
+		return false
+	}
+	if !ok || err != nil || review != scheduleReview(sc) {
+		panelConflict(w)
+		return false
+	}
+	shown := schedule.Shown{UpdatedAt: seen, Revision: sc.Revision, Status: sc.Status, Pending: sc.PendingModel}
+	err = decide(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, id, shown)
+	var se *schedule.Error
+	if errors.Is(err, schedule.ErrNotFound) || errors.As(err, &se) && (se.Stale || se.Status == 409) {
+		panelConflict(w)
+		return false
+	}
+	if err != nil {
+		scheduleError(w, err)
+		return false
+	}
+	return true
 }

@@ -70,7 +70,7 @@ function start(
           protocolVersion: "2026-01-26",
           hostInfo,
           hostCapabilities: { openLinks: {}, serverTools: {} },
-          hostContext: { theme: "dark", styles: { variables: { "--background": "#101010", "--primary": "#5b8def", "bad name": "x" } }, ...hostContext },
+          hostContext: { "intelligence/review": { compact: hostInfo.name === "inline-demo" }, theme: "dark", styles: { variables: { "--background": "#101010", "--primary": "#5b8def", "bad name": "x" } }, ...hostContext },
         };
       } else if (msg.method === "tools/call") {
         const sql = String((msg.params?.arguments as Record<string, unknown>)?.query ?? "");
@@ -631,9 +631,11 @@ describe("mcp review app", () => {
 
   test("an agent token request with anything the card does not know frames no decision (fail closed)", async () => {
     for (const over of [
+      { requested_budget_ids: [], requested_can_launch: false },
       { requested_budget_ids: [WORKFLOW, PROPOSAL] },
       { requested_can_launch: true },
       { requested_actions: ["approve", "merge"] },
+      { requested_actions: ["constructor", "__proto__"] },
       { requested_scope: "projects" },
     ]) {
       const h = start(() => sqlResult({ request: JSON.stringify(agentTokenRequest(over)), requested_workflow_name: "Docs task" }), ORIGIN);
@@ -649,12 +651,6 @@ describe("mcp review app", () => {
       env = undefined;
       host = undefined;
     }
-    // An unknown column left empty shows nothing more and blocks nothing.
-    const h = start(() => sqlResult({ request: agentTokenRequest({ requested_budget_ids: [], requested_can_launch: false }) }), ORIGIN);
-    await settle();
-    h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
-    await settle();
-    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
   });
 
   test("a request over a selection of workflows shows each one's name, id and project reach, launch and create off by default, and the effective grant", async () => {
@@ -823,7 +819,7 @@ describe("mcp review app", () => {
   });
 
   describe("bot chat compact mode", () => {
-    const chatHost = { name: "intelligence-bot-chat", version: "1" };
+    const chatHost = { name: "inline-demo", version: "1" };
 
     function visibleTextOutsideDetails(): string {
       const clone = document.getElementById("app")!.cloneNode(true) as HTMLElement;
@@ -841,7 +837,7 @@ describe("mcp review app", () => {
           requested_ttl_seconds: 3600, request_expires_at: "2026-12-22T18:24:16Z",
           bot_id: "", bot_name: "", bot_slug: "",
         },
-        workflows: [],
+        workflows: [], advice_bot_name: "Fern", advice_verdict: "look_first", advice_reason: "It covers all runs.",
       };
       const h = start(() => sqlResult(row), ORIGIN, {}, chatHost);
       await settle();
@@ -852,6 +848,7 @@ describe("mcp review app", () => {
       expect(vis).toContain("1 hour");
       expect(vis).toContain("Approve routine deploys");
       expect(vis).toContain("Wide scope");
+      expect(document.querySelector("[data-advice]")?.textContent).toBe("Fern: Look first. It covers all runs.");
       expect(vis).not.toContain(AGENT_TOKEN);
       expect(vis).not.toContain("2026-12-22T18:24:16Z");
       expect([...document.querySelectorAll(".whole-facts dt")].map((x) => x.textContent)).toEqual(["Scope", "Request ends"]);
@@ -874,16 +871,7 @@ describe("mcp review app", () => {
         },
         workflows: [],
       });
-      const revoked: string[] = [];
-      const h = start(() => sqlResult(row()), ORIGIN, {}, chatHost, (method, params) => {
-        if (method === "intelligence/revoke-agent-token") {
-          revoked.push(String(params.id));
-          status = "revoked";
-          revokedAt = "2026-12-22T18:30:00Z";
-          return { result: {} };
-        }
-        return undefined;
-      });
+      const h = start(() => sqlResult(row()), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: AGENT_TOKEN, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}`, embedURL: `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig` } } });
       await settle();
@@ -894,20 +882,7 @@ describe("mcp review app", () => {
       expect(vis).toContain("Approved");
       expect(vis).not.toContain("2026-12-22T18:24:16Z");
       expect(vis).not.toContain(AGENT_TOKEN);
-      // Clicking Revoke asks "Revoke? Yes / No" instead of revoking immediately.
-      click("revoke");
-      await settle();
-      expect(revoked).toEqual([]);
-      expect(visibleTextOutsideDetails()).toContain("Revoke?");
-      click("revoke-cancel");
-      await settle();
-      expect(revoked).toEqual([]);
-      click("revoke");
-      await settle();
-      click("revoke-confirm");
-      await settle();
-      expect(revoked).toEqual([AGENT_TOKEN]);
-      expect(visibleTextOutsideDetails()).toContain("Revoked");
+      expect(document.querySelector("[data-action=revoke]")).toBeNull();
     });
 
     test("plain run proposal with dependency shows its prompt and Approve at once, uses needs.ts words/order, and filters raw asker ids", async () => {
@@ -944,24 +919,19 @@ describe("mcp review app", () => {
         id: PROPOSAL, operation: "update", summary: "Tighten deploy step", workflow_name: "Deploy",
         effective_status: eff, decided_at: "2026-12-22T18:24:16Z", revision: 1,
       });
-      const undone: string[] = [];
-      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost, (method, params) => {
-        if (method === "intelligence/undo-proposal") {
-          undone.push(String(params.id));
-          eff = "undone";
-          return { result: {} };
-        }
-        return undefined;
-      });
+      const h = start((sql) => sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row()), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
       await settle();
 
       expect(document.querySelector(".decided-line")).not.toBeNull();
-      click("undo");
+      expect(document.querySelector("[data-action=undo]")).toBeNull();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: {
+        _meta: { "intelligence/review": { embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=b1.demo` } },
+        structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=ignored` },
+      } });
       await settle();
-      expect(undone).toEqual([PROPOSAL]);
-      expect(visibleTextOutsideDetails()).toContain("Undone");
+      expect(document.querySelector("iframe.embed-frame")?.getAttribute("src")).toContain("token=b1.demo");
     });
 
     test("M1/M3/M4: embed-ready revision mismatch reloads the request and its panel; unchanged poll preserves DOM; viewportHeight sets --whole-max-h", async () => {
@@ -1267,20 +1237,16 @@ describe("mcp review app", () => {
         expect(high()).toBe("231px");
       });
 
-      test("a text longer than its box says there is more, until its end", async () => {
+      test("the whole request expands above the same panel", async () => {
         await show();
-        const box = document.querySelector("[data-whole-text]") as HTMLElement;
-        const cue = box.nextElementSibling as HTMLElement;
-        expect(cue.hidden).toBe(true);
-        Object.defineProperties(box, { scrollHeight: { configurable: true, value: 900 }, clientHeight: { configurable: true, value: 300 } });
-        box.dispatchEvent(new Event("scroll"));
-        expect([cue.hidden, cue.textContent, box.classList.contains("more")]).toEqual([false, "Scroll for the rest", true]);
-        box.scrollTop = 600;
-        box.dispatchEvent(new Event("scroll"));
-        expect([cue.hidden, cue.textContent, box.classList.contains("more")]).toEqual([false, "End of the text", false]);
-        // the fade cuts off what is drawn outside the box, a focus ring too
-        const css = readFileSync(new URL("../mcpapp/review.html", import.meta.url), "utf8");
-        expect(css).toMatch(/\.whole-text:focus-visible, \.fact-text:focus-visible \{[^}]*outline-offset: -2px;/);
+        const frame = panel();
+        const toggle = document.querySelector<HTMLButtonElement>("[data-action=whole]")!;
+        expect(toggle.textContent).toBe("Show the whole request");
+        toggle.click();
+        expect(document.querySelector("[data-whole]")?.classList.contains("expanded")).toBe(true);
+        expect(panel()).toBe(frame);
+        toggle.click();
+        expect(panel()).toBe(frame);
       });
     });
 
@@ -1518,7 +1484,7 @@ describe("mcp review app", () => {
   });
 
   describe("a change to several bots", () => {
-    const chatHost = { name: "intelligence-bot-chat", version: "1" };
+    const chatHost = { name: "inline-demo", version: "1" };
     const MAPLE = "11111111-2222-4333-8444-555555555556";
     const CLOVER = "11111111-2222-4333-8444-555555555557";
     const member = (proposalId: string, botName: string, over: Record<string, unknown> = {}) => ({
@@ -1536,7 +1502,7 @@ describe("mcp review app", () => {
     async function show(row: () => Record<string, unknown>, hostInfo = chatHost, onMethod?: Decide): Promise<void> {
       const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, hostInfo, onMethod);
       await settle();
-      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig` } } });
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { _meta: hostInfo === chatHost ? { "intelligence/review": { embedURL: `${ORIGIN}/embed/bot-groups/${PROPOSAL}?token=b1.demo` } } : {}, structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL: `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig` } } });
       await settle();
     }
     const card = (): string => {
@@ -1545,68 +1511,18 @@ describe("mcp review app", () => {
       return clone.textContent ?? "";
     };
     const button = (name: string): HTMLButtonElement | undefined => [...document.querySelectorAll("button")].find((b) => b.textContent === name);
-    const statuses = (): string[] => [...document.querySelectorAll(".group-bot-row")].map((r) => `${r.querySelector("label")?.textContent?.slice(1)}: ${r.querySelector(".group-bot-status")?.textContent}`);
-
-    test("decides exactly the ticked bots at the revisions shown, says how each went, and undoes one", async () => {
-      const sent: Array<[string, Record<string, unknown>]> = [];
-      let status = "pending";
-      await show(() => request({ effective_status: status }), chatHost, (method, params) => {
-        if (!method.startsWith("intelligence/")) return undefined;
-        sent.push([method, params]);
-        if (method !== "intelligence/decide-proposal-group") return { result: {} };
-        status = "applied";
-        return { result: { results: [{ id: PROPOSAL, status: "approved" }, { id: MAPLE, status: "conflict", message: "proposal is stale; bot changed" }] } };
-      });
-      expect(card()).toContain("Bot prompt rollout wants to change 3 bots.");
-      expect(document.querySelector("iframe.embed-frame")).toBeNull();
-      document.querySelectorAll<HTMLInputElement>(".group-bot-row input")[2]!.click();
-      await settle();
-      expect(card()).toContain("Stays open");
-      expect(document.querySelector('[data-action="group-approve"]')?.textContent).toBe("Approve (2)");
-      click("group-approve");
-      await settle();
-      expect(sent).toEqual([["intelligence/decide-proposal-group", { action: "approve", ids: [PROPOSAL, MAPLE], revisions: { [PROPOSAL]: 1, [MAPLE]: 1 }, reason: "" }]]);
-      expect(statuses()).toEqual(["Fern: Applied", "Maple: Failed: proposal is stale; bot changed", "Clover: Left open"]);
-      expect(document.querySelector('[data-action="group-again"]')).toBeNull(); // this card's own request is settled
-      button("Undo")!.click();
-      await settle();
-      expect(sent[1]).toEqual(["intelligence/undo-proposal", { id: PROPOSAL }]);
-      expect(statuses()[0]).toBe("Fern: Undone");
+    test("a group has one signed panel and the card has no decision buttons", async () => {
+      await show(() => request());
+      expect(document.querySelector("iframe.embed-frame")?.getAttribute("src")).toContain("/embed/bot-groups/");
+      expect(document.querySelector("[data-action=group-approve]")).toBeNull();
+      expect(document.querySelectorAll(".group-bot-row")).toHaveLength(3);
     });
 
     test("every setting's old and new value is on the card at once", async () => {
       const turns = { key: "maxTurns", label: "Turns at once", effect: "", old: "1 (default)", new: "3", ownerOnly: false };
       await show(() => request({ bot_effects: [legacy, turns] }));
       expect([...document.querySelectorAll(".bot-effect-item")].map((x) => x.textContent)).toEqual(["Uses the new instructions.Legacy prompt: true → false", "Turns at once: 1 (default) → 3"]);
-      expect(document.querySelector('[data-action="group-approve"]')?.textContent).toBe("Approve (3)");
-    });
-
-    test("when every bot fails, the card can be read and decided again as it is now", async () => {
-      let revision = 1;
-      const revisions: unknown[] = [];
-      const row = () => request({ group_members: [member(PROPOSAL, "Fern"), member(MAPLE, "Maple", { revision })] });
-      await show(row, chatHost, (method, params) => {
-        if (method !== "intelligence/decide-proposal-group") return undefined;
-        revisions.push(params.revisions);
-        return { result: { results: [PROPOSAL, MAPLE].map((id) => ({ id, status: "error", message: "database unavailable" })) } };
-      });
-      click("group-approve");
-      await settle();
-      expect(statuses()).toEqual(["Fern: Failed: database unavailable", "Maple: Failed: database unavailable"]);
-      revision = 2;
-      click("group-again");
-      await settle();
-      click("group-approve");
-      await settle();
-      expect(revisions).toEqual([{ [PROPOSAL]: 1, [MAPLE]: 1 }, { [PROPOSAL]: 1, [MAPLE]: 2 }]);
-    });
-
-    test("a decision that never arrived leaves the buttons and says why", async () => {
-      await show(() => request(), chatHost, (method) => (method === "intelligence/decide-proposal-group" ? { error: { code: -32000, message: "network down" } } : undefined));
-      click("group-reject");
-      await settle();
-      expect(card()).toContain("network down");
-      expect((document.querySelector('[data-action="group-approve"]') as HTMLButtonElement).disabled).toBe(false);
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
     });
 
     test("reasons and filer's words that differ are said for each bot; shared ones once", async () => {
@@ -1636,7 +1552,7 @@ describe("mcp review app", () => {
       await show(() => request({ bot_effects: [small] }));
       expect(card()).toContain("1 line added, 1 line removed");
       expect(document.querySelector("[data-effect-diff]")?.textContent).toBe("  …\n  Line 39: morning\n  Line 40: morning\n- Line 41: morning\n+ Line 41: night\n  Line 42: morning\n  Line 43: morning\n  …");
-      expect(document.querySelector('[data-action="group-approve"]')).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
 
       for (const group_members of [request().group_members, []]) { // a group, and one bot
         host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });

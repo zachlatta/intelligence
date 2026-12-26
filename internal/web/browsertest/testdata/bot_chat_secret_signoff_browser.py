@@ -18,12 +18,14 @@ import urllib.request
 from pathlib import Path
 
 try:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
 except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
 sys.dont_write_bytecode = True
+sys.path.append(str(Path(__file__).resolve().parents[2] / "testdata"))
 from browser_help import frame_fits, pictured  # noqa: E402
 
 base, username, password, secret_token, secret_pem, shots = sys.argv[1:7]
@@ -78,11 +80,11 @@ def wait_live(page):
     opened before shows its saved copy first ([data-saved-card]), and the live chat's cards then replace
     the copy's, frames and all: a frame taken from the copy is gone a moment later."""
     page.wait_for_function("""() => !document.querySelector("[data-saved-card]")
-        && document.querySelector("iframe.mcp-app-frame") !== null""", timeout=15000)
+        && document.querySelector("[data-chat] iframe.mcp-app-frame") !== null""", timeout=15000)
 
 
 def panel_of(page, tool):
-    selector = f'iframe.mcp-app-frame[title="{tool}"]'
+    selector = f'[data-chat] iframe.mcp-app-frame[title="{tool}"]'
     frame = page.locator(selector)
     card = page.frame_locator(selector)
     inner = card.frame_locator("iframe.embed-frame")
@@ -94,16 +96,17 @@ def panel_of(page, tool):
         return left * 1000
 
     frame.wait_for(timeout=remaining_ms())
-    # Other cards can still grow and move this one away. The panel only loads near the screen.
-    page.wait_for_function("""selector => {
-        const frame = document.querySelector(selector);
-        if (!frame) return false;
-        const slot = frame.contentDocument?.querySelector('.embed-slot');
-        (slot || frame).scrollIntoView({block: 'center'});
-        return !!slot?.querySelector('iframe.embed-frame');
-    }""", arg=selector, timeout=remaining_ms())
-    inner.get_by_role("button", name="Approve").wait_for(timeout=remaining_ms())
-    return frame, card, inner
+    # Other cards can still grow and move this one away, and the panel only loads near the screen: scroll to it
+    # again until it is there. Not with scroll_into_view_if_needed in the card: that waits for the frame to draw,
+    # and Chromium draws no frame of another origin that is off the screen.
+    while True:
+        for at in (frame, card.locator(".embed-slot")):
+            at.evaluate("el => el.scrollIntoView({block: 'center'})", timeout=remaining_ms())
+        try:
+            inner.get_by_role("button", name="Approve").wait_for(timeout=min(500, remaining_ms()))
+            return frame, card, inner
+        except PlaywrightTimeout:
+            pass
 
 
 def looks(page, scheme, width):
@@ -124,7 +127,7 @@ def looks(page, scheme, width):
         check(inner.locator("body").evaluate("el => getComputedStyle(el).backgroundColor") == "rgba(0, 0, 0, 0)", f"{where}: the panel paints its own background")
         approve = inner.get_by_role("button", name="Approve")
         check(style(approve, "backgroundColor") == colour["accent"] and style(approve, "color") == colour["panel"], f"{where}: Approve")
-        edge = style(inner.get_by_role("button", name="Not now"), "borderTopColor")
+        edge = style(inner.locator(".compact-actions button:not(.primary)"), "borderTopColor")
         check(edge == colour["line-strong"] and contrast(edge, colour["panel"]) >= 3, f"{where}: button border {edge}")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"bots-{tool}-{scheme}-{width}.png"))
@@ -174,15 +177,8 @@ with sync_playwright() as p, pictured("secret signoff") as browsers:
     wait_live(page)
     panel_of(page, "show_signoff")
     page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') && localStorage[k].includes('show_signoff'))", timeout=10000)
-    ended = page.evaluate("""() => {
-        let n = 0;
-        for (const k of Object.keys(localStorage)) {
-            if (!k.startsWith('bots-next:cache:thread:')) continue;
-            localStorage[k] = localStorage[k].replace(/(token=v1\\.\\d+\\.\\d+\\.)\\d+/g, (_, a) => { n++; return a + '1000'; });
-        }
-        return n;
-    }""")
-    check(ended >= len(CARDS), f"cached links ended: {ended}")
+    check(not page.evaluate("""() => Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') &&
+        /embed_?url|token=b1[.]/i.test(localStorage[k]))"""), "saved chat contains a panel address")
     page.reload(wait_until="domcontentloaded")
     wait_live(page)
     frame, card, inner = panel_of(page, "show_signoff")

@@ -233,18 +233,9 @@ describe("bots_next haptics", () => {
       session,
     });
 
-    // Server answer gates confirm: nothing fires before the fetch resolves.
-    let resolveFetch!: (r: Response) => void;
-    globalThis.fetch = (() => new Promise<Response>((r) => { resolveFetch = r; })) as unknown as typeof fetch;
     const p1 = proposalNeed("00000000-0000-0000-0000-000000000001");
-    const pending = engine.decide(p1, true);
-    expect(played).toEqual([]); // never on press!
+    expect(played).toEqual([]);
 
-    resolveFetch(new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
-    expect(await pending).toBe(true);
-    expect(played).toEqual(["confirm"]);
-
-    // Second view of the same proposal revision (inline MCP App card) does NOT play confirm again!
     const card: BotStreamCard = {
       id: "card-1", server: "intelligence", resourceUri: "ui://intelligence/review",
       toolName: "show_proposal", appUrl: "/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview",
@@ -258,10 +249,11 @@ describe("bots_next haptics", () => {
     const sendCardDecision = (params: Record<string, unknown>) => {
       window.dispatchEvent(new MessageEvent("message", {
         source: fakeFrame,
-        origin: window.location.origin,
+        origin: "null",
         data: { jsonrpc: "2.0", method: "intelligence/decision-result", params },
       }));
     };
+    sendCardDecision({ outcome: "confirm", targetKind: "proposal", targetId: p1.id, targetVersion: "1" });
     sendCardDecision({ outcome: "confirm", targetKind: "proposal", targetId: p1.id, targetVersion: "1" });
     expect(played).toEqual(["confirm"]); // same revision: still only once!
 
@@ -292,12 +284,7 @@ describe("bots_next haptics", () => {
     // M2: Permission requests share one canonical key across NeedsYou and the chat's MCP App card.
     played.length = 0;
     const permId = "00000000-0000-0000-0000-000000000066";
-    const permNeed: Need = {
-      key: `permission:${permId}:0`, kind: "permission", id: permId, asker: "Scout", text: "Grant temporary access",
-      askedAt: "2026-12-23T10:00:00Z", action: "decide", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, waiting: 0, lostFiles: false, ...noAdvice,
-    };
-    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "Expired" }), { status: 409, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
-    expect(await engine.decide(permNeed, true)).toBe(false);
+    sendCardDecision({ outcome: "reject", targetKind: "agent_token", targetId: permId });
     expect(played).toEqual(["reject"]);
     // Same permission failing in the chat card must NOT play reject a second time.
     sendCardDecision({ outcome: "reject", targetKind: "agent_token", targetId: permId });
@@ -305,7 +292,7 @@ describe("bots_next haptics", () => {
     // And approving in the chat card then seeing NeedsYou must play confirm at most once (and survive reload).
     sendCardDecision({ outcome: "confirm", targetKind: "agent_token", targetId: permId });
     globalThis.fetch = (async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
-    expect(await engine.decide(permNeed, true)).toBe(true);
+    sendCardDecision({ outcome: "confirm", targetKind: "agent_token", targetId: permId });
     expect(played).toEqual(["reject", "confirm"]);
 
     // Reload after a decision: a new Engine sharing session storage must NOT play confirm again.
@@ -319,16 +306,18 @@ describe("bots_next haptics", () => {
     reloaded.stop();
     expect(played).toEqual(["reject", "confirm"]);
 
-    // First-party undo action plays confirm on server 200.
+    // A request from a frame is never proof of a decision.
     const p2Id = "00000000-0000-0000-0000-000000000002";
     played.length = 0;
     globalThis.fetch = (async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
     window.dispatchEvent(new MessageEvent("message", {
       source: fakeFrame,
-      origin: window.location.origin,
+      origin: "null",
       data: { jsonrpc: "2.0", id: 9, method: "intelligence/undo-proposal", params: { id: p2Id } },
     }));
     await settle();
+    expect(played).toEqual([]);
+    sendCardDecision({ outcome: "confirm", targetKind: "proposal", targetId: p2Id });
     expect(played).toEqual(["confirm"]);
 
     // External (non-first-party) MCP App iframe cannot trigger haptics.
@@ -353,9 +342,9 @@ describe("bots_next haptics", () => {
     played.length = 0;
     globalThis.fetch = (async () => new Response(JSON.stringify({ error: "Conflict" }), { status: 409, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
     const p3 = proposalNeed("00000000-0000-0000-0000-000000000003");
-    expect(await engine.decide(p3, true)).toBe(false);
+    sendCardDecision({ outcome: "reject", targetKind: "proposal", targetId: p3.id });
     expect(played).toEqual(["reject"]);
-    expect(await engine.decide(p3, true)).toBe(false);
+    sendCardDecision({ outcome: "reject", targetKind: "proposal", targetId: p3.id });
     expect(played).toEqual(["reject"]);
 
     // replyRun and dismiss follow server outcome too.

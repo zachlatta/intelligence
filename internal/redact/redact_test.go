@@ -26,6 +26,7 @@ const caseID = "00000000-0000-4000-8000-000000000001"
 
 // embedToken has the shape of an embed link's token, and a signature no key made.
 var embedToken = "v1.7.1700000000000.1700086400." + strings.Repeat("Zz9_", 10) + "Zz9"
+var panelToken = ".7.1700000000000000.1700086400." + caseID + "." + strings.Repeat("Zz9_", 10) + "Zz9"
 
 func key(prefix, chars string, n int) string { return prefix + strings.Repeat(chars, n) }
 
@@ -95,6 +96,8 @@ var ruleCases = []struct{ name, in, hide, rule string }{
 	{"embed link, URL-encoded", `https://app.example.com/embed/signoffs/` + caseID + `%3Fask%3D7%26token%3D` + embedToken, "Zz9_Zz9_", "embed_token"},
 	{"embed link cut off", `curl 'https://app.example.com/embed/schedules/` + caseID + `?token=v1.7.17000000`, "v1.7.17", "embed_token"},
 	{"embed token alone", "T=" + embedToken + "; echo", "Zz9_Zz9_", "embed_token"},
+	{"Bots panel token alone", "T=b1" + panelToken + "; echo", "Zz9_Zz9_", "embed_token"},
+	{"MCP panel token alone", "T=m1" + panelToken + "; echo", "Zz9_Zz9_", "embed_token"},
 
 	{"signed token", key("ey"+"J", "Ab1", 5) + "." + key("ey"+"J", "Ab1", 5) + "." + strings.Repeat("Ab1", 5), "Ab1Ab1", "jwt"},
 

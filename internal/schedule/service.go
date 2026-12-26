@@ -945,7 +945,15 @@ func (s *Service) auditModel(ctx context.Context, tx pgx.Tx, sc Schedule, action
 
 // KeepModel drops the change of model waiting for approval: the schedule stays as approved. Anyone may.
 func (s *Service) KeepModel(ctx context.Context, account int64, actor Actor, id string) error {
+	return s.keepModel(ctx, account, actor, id, func(Schedule) error { return nil })
+}
+
+// keepModel is KeepModel where check allows it of the schedule as it is, locked.
+func (s *Service) keepModel(ctx context.Context, account int64, actor Actor, id string, check func(Schedule) error) error {
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
+		if err := check(*sc); err != nil {
+			return err
+		}
 		if sc.PendingModel == nil {
 			return nil
 		}
@@ -1132,15 +1140,118 @@ func (s *Service) ApproveSeen(ctx context.Context, account int64, actor Actor, i
 	return s.approve(ctx, account, actor, id, &seen)
 }
 
+// Shown is a schedule as its reader saw it, for a decision on exactly that.
+type Shown struct {
+	UpdatedAt time.Time
+	Revision  int
+	Status    string
+	Pending   *ModelChange // the change of model that waited, if one did
+}
+
+// is says whether s is still what was shown: the same revision, status and waiting model, last written then.
+// Only a schedule whose new model waits may have been written since, by a firing, which changes none of these.
+func (s Schedule) is(shown Shown) bool {
+	if s.Revision != shown.Revision || s.Status != shown.Status || (s.PendingModel == nil) != (shown.Pending == nil) {
+		return false
+	}
+	if s.PendingModel == nil {
+		return s.UpdatedAt.Equal(shown.UpdatedAt)
+	}
+	now, then := *s.PendingModel, *shown.Pending
+	return now.Model == then.Model && now.By == then.By && now.At.Equal(then.At) &&
+		!shown.UpdatedAt.Before(then.At) && !shown.UpdatedAt.After(s.UpdatedAt)
+}
+
+// ApproveShown approves the schedule, or its waiting change of model, exactly as it was shown: refused (412,
+// Stale) when it changed since, (409) when it does not wait.
+func (s *Service) ApproveShown(ctx context.Context, account int64, actor Actor, id string, shown Shown) error {
+	return s.approveChecked(ctx, account, actor, id, func(sc Schedule) error {
+		if !sc.NeedsApproval() {
+			return conflict("schedule %s does not wait for approval any more", sc.Name)
+		}
+		if !sc.is(shown) {
+			return changedSince(sc)
+		}
+		return nil
+	})
+}
+
+// KeepModelShown is KeepModel for exactly the waiting change of model that was shown: refused (409) when none
+// waits any more, (412, Stale) when it or the schedule changed since.
+func (s *Service) KeepModelShown(ctx context.Context, account int64, actor Actor, id string, shown Shown) error {
+	return s.keepModel(ctx, account, actor, id, func(sc Schedule) error {
+		if sc.PendingModel == nil {
+			return conflict("schedule %s has no new model waiting any more", sc.Name)
+		}
+		if !sc.is(shown) {
+			return changedSince(sc)
+		}
+		return nil
+	})
+}
+
+// neverApproved is true of a schedule (s) whose whole history is on record, with no approval in it: a host's
+// change sends an approved one back for approval as if it were new. SCHEDULE_SQL
+// (internal/web/ts/mcp_app.ts) reads the same.
+const neverApproved = `s.status IN ('pending_approval','paused') AND s.approved_at IS NULL AND s.pending_model IS NULL AND s.fired_count = 0
+	AND NOT EXISTS (SELECT 1 FROM workflow_schedule_firings f WHERE f.schedule_id = s.id)
+	AND EXISTS (SELECT 1 FROM audit_events e WHERE e.account_id = s.account_id AND e.object_type = 'workflow_schedule' AND e.object_id = s.id::text
+		AND e.action = 'workflow_schedule.create' AND e.actor_kind <> 'browser')
+	AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.account_id = s.account_id AND e.object_type = 'workflow_schedule' AND e.object_id = s.id::text
+		AND e.result = 'done' AND e.action IN ('workflow_schedule.approve', 'workflow_schedule.approve_model', 'workflow_schedule.resume'))`
+
+// DeleteNeverApproved deletes the schedule exactly as it was shown, only while it waits for its first
+// approval: one that changed since (412, Stale), or that was ever approved (409), stays.
+func (s *Service) DeleteNeverApproved(ctx context.Context, account int64, actor Actor, id string, shown Shown) error {
+	if !actor.Browser {
+		return forbidden("only a signed-in browser turns down a schedule")
+	}
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		sc, err := locked(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if !sc.UpdatedAt.Equal(shown.UpdatedAt) || !sc.is(shown) {
+			return changedSince(sc)
+		}
+		var never bool
+		if err := tx.QueryRow(ctx, `SELECT `+neverApproved+` FROM workflow_schedules s WHERE s.id = $1`, sc.ID).Scan(&never); err != nil {
+			return err
+		}
+		if !never {
+			return conflict("schedule %s is not one that waits for its first approval; open it in Intelligence", sc.Name)
+		}
+		return s.deleteTx(ctx, tx, account, id)
+	})
+}
+
+// NeverApproved reports whether the first approval can still be declined.
+func (s *Service) NeverApproved(ctx context.Context, account int64, id string) (bool, error) {
+	var ok bool
+	err := s.DB.QueryRow(ctx, "SELECT "+neverApproved+" FROM workflow_schedules s WHERE s.account_id=$1 AND s.id=$2", account, id).Scan(&ok)
+	return ok, err
+}
+
+func changedSince(sc Schedule) error {
+	return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
+}
+
 func (s *Service) approve(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) error {
+	return s.approveChecked(ctx, account, actor, id, func(sc Schedule) error {
+		if seen == nil {
+			return nil
+		}
+		return sc.asSeen(actor, seen)
+	})
+}
+
+func (s *Service) approveChecked(ctx context.Context, account int64, actor Actor, id string, check func(Schedule) error) error {
 	if !actor.Browser {
 		return forbidden("only a signed-in browser approves a schedule")
 	}
 	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
-		if seen != nil {
-			if err := sc.asSeen(actor, seen); err != nil {
-				return err
-			}
+		if err := check(*sc); err != nil {
+			return err
 		}
 		beforeStatus := sc.Status
 		if sc.PendingModel != nil {
@@ -1192,28 +1303,30 @@ func (s *Service) Delete(ctx context.Context, account int64, _ Actor, id string)
 	if !validID(id) {
 		return ErrNotFound
 	}
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error { return s.deleteTx(ctx, tx, account, id) })
+}
+
+func (s *Service) deleteTx(ctx context.Context, tx pgx.Tx, account int64, id string) error {
 	now := s.now()
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		var name, workflowID string
-		var firings int64 // they go with it
-		err := tx.QueryRow(ctx, `DELETE FROM workflow_schedules s WHERE id = $1 AND account_id = $2
+	var name, workflowID string
+	var firings int64 // they go with it
+	err := tx.QueryRow(ctx, `DELETE FROM workflow_schedules s WHERE id = $1 AND account_id = $2
 			RETURNING name, workflow_id::text, (SELECT count(*) FROM workflow_schedule_firings f WHERE f.schedule_id = s.id)`, id, account).
-			Scan(&name, &workflowID, &firings)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:     now,
-			AccountID:     audit.AccountID(account),
-			Action:        "workflow_schedule.delete",
-			ObjectType:    "workflow_schedule",
-			ObjectID:      id,
-			Summary:       map[string]any{"name": name, "workflow_id": workflowID},
-			DeletedCounts: map[string]int64{"workflow_schedules": 1, "workflow_schedule_firings": firings},
-		})
+		Scan(&name, &workflowID, &firings)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt:     now,
+		AccountID:     audit.AccountID(account),
+		Action:        "workflow_schedule.delete",
+		ObjectType:    "workflow_schedule",
+		ObjectID:      id,
+		Summary:       map[string]any{"name": name, "workflow_id": workflowID},
+		DeletedCounts: map[string]int64{"workflow_schedules": 1, "workflow_schedule_firings": firings},
 	})
 }
 

@@ -83,7 +83,7 @@ func (a *app) mcpShowAgentToken(r *http.Request, account int64, ref string) (map
 	res := map[string]any{"id": m.id, "status": m.status, "needsDecision": needs,
 		"agentTokenURL": requestOrigin(a.cfg, r) + "/agent-tokens#token-" + m.id}
 	if needs {
-		if embedURL := a.embedAgentTokenURL(account, m.id); embedURL != "" {
+		if embedURL := a.embedAgentTokenURL(r, account, m.id); embedURL != "" {
 			res["embedURL"] = embedURL
 		}
 	}

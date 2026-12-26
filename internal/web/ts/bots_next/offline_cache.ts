@@ -104,7 +104,10 @@ function withoutBackground({ background: _, ...bot }: BotStreamState): BotStream
 
 /** sanitizeThread keeps recent messages, and what their turns did, and drops all live turns/streaming state. */
 export function sanitizeThread(t: ThreadState): ThreadState {
-  const messages = t.messages.slice(-MAX_CACHED_MESSAGES);
+  // completeThread also passes old copies through here. Never mutate the live messages.
+  const messages = t.messages.slice(-MAX_CACHED_MESSAGES).map((message) => message.cards?.length
+    ? { ...message, cards: JSON.parse(JSON.stringify(message.cards, (key, value: unknown) => /^embed_?url$/i.test(key) ? undefined : value)) as BotStreamCard[] }
+    : message);
   const theirs = new Set(messages.map((m) => m.turnId));
   const since = messages[0]?.createdAt ?? "";
   return {

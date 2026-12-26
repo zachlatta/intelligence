@@ -3,7 +3,6 @@ package web
 import (
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -18,20 +17,6 @@ func scheduleWorkflow(t *testing.T, h http.Handler) string {
 	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 	d.Steps = []workflow.Step{{ID: "do", Kind: workflow.KindStep, Title: "Do the task", Instructions: "Do it."}}
 	return createWorkflow(t, h, d)
-}
-
-func createSchedule(t *testing.T, h http.Handler, header map[string]string, body string) (int, string, string) {
-	t.Helper()
-	rec := call(t, h, http.MethodPost, "/api/workflow-schedules", body, header)
-	var out struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	if rec.Code != http.StatusCreated {
-		return rec.Code, rec.Body.String(), ""
-	}
-	return rec.Code, out.Status, out.ID
 }
 
 func scheduleStatus(t *testing.T, h http.Handler, id string) string {
@@ -228,20 +213,6 @@ func TestAStagedScheduleIsApprovedPausedAndResumedByItsHost(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/resume", `{}`, asHost); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
 		t.Fatalf("host resume after approval = %d, status %s", rec.Code, scheduleStatus(t, h, id))
 	}
-}
-
-// shownVersion is the version the page of schedule id gives its action button, or "" with none.
-func shownVersion(t *testing.T, h http.Handler, id, action string) string {
-	t.Helper()
-	page := get(t, h, "/schedules/"+id, nil).Body.String()
-	button := regexp.MustCompile(`<button[^>]* data-ws-action="` + action + `" data-schedule="` + id + `"[^>]*>`).FindString(page)
-	if button == "" {
-		t.Fatalf("the page of schedule %s has no %s button", id, action)
-	}
-	if m := regexp.MustCompile(` data-version="([0-9]+)"`).FindStringSubmatch(button); m != nil {
-		return m[1]
-	}
-	return ""
 }
 
 func versionBody(version string) string { return `{"version":"` + version + `"}` }

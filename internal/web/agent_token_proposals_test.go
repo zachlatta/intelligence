@@ -603,15 +603,15 @@ func TestProposalApproveRefusesStaleRevisionAfterEdit(t *testing.T) {
 		t.Fatalf("embed API approve stale revision = %d %s, want 409", rec.Code, rec.Body)
 	}
 
-	// 4. Embed form approve with revision 1 -> 303 redirect with err=proposal_changed (not approved).
+	// 4. A stale form returns a conflict and requests a fresh review.
 	formHeaders := map[string]string{
 		"Content-Type":   "application/x-www-form-urlencoded",
 		"Origin":         "http://example.com",
 		"Sec-Fetch-Mode": "navigate",
 	}
 	rec = call(t, anon(h), http.MethodPost, "/embed/form/workflow-proposals/"+p1+"/approve", "token="+embedTok+"&revision=1", formHeaders)
-	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=proposal_changed") {
-		t.Fatalf("embed form approve stale revision = %d loc=%q, want 303 with err=proposal_changed", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `data-state="changed"`) {
+		t.Fatalf("embed form approve stale revision = %d, want 409 and redraw", rec.Code)
 	}
 
 	// Approving with current revision 2 succeeds.

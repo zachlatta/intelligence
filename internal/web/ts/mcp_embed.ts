@@ -1,5 +1,5 @@
 // mcp_embed.ts: runs inside Intelligence's own origin (/embed/workflow-proposals/{id}, or
-// /embed/workflow-schedules/{id}, which only approves) framed by the ui://intelligence/review MCP
+// /embed/workflow-schedules/{id}, which also handles model changes and first approvals) framed by the ui://intelligence/review MCP
 // App card.
 //
 // An agent token request's panel (/embed/agent-tokens/{id}, data-kind="agent_token") decides only by
@@ -37,7 +37,7 @@ function reportHeight(): void {
 }
 
 function setButtonsDisabled(disabled: boolean): void {
-  document.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+  document.querySelectorAll<HTMLButtonElement>("button:not([hidden])").forEach((b) => {
     b.disabled = disabled;
   });
 }
@@ -96,18 +96,67 @@ function init(): void {
   // An expired or invalid presigned link cannot approve anything: hand back to the card, which
   // drops the frame and offers Open in Intelligence instead.
   const pageState = rootEl.dataset.state ?? "";
+  if (pageState === "changed") {
+    postToParent({ type: "intelligence:embed-changed" });
+    return;
+  }
   if (pageState === "expired" || pageState === "invalid") {
     postToParent({ type: "intelligence:embed-unavailable", reason: "link-" + pageState });
     return;
   }
 
+  // A press begun before this layout settled must not decide a request.
+  const changed = new URLSearchParams(window.location.search).has("changed");
+  let settling = true;
+  setButtonsDisabled(true);
+  window.setTimeout(() => {
+    settling = false;
+    if (!submitting) setButtonsDisabled(false);
+  }, changed ? 1500 : 400);
+  let pressing = false;
+  const activity = (): void => postToParent({
+    type: "intelligence:embed-activity",
+    busy: pressing || submitting || !!document.activeElement?.matches("input,textarea,select"),
+  });
+  window.addEventListener("pointerdown", () => { pressing = true; activity(); }, true);
+  for (const name of ["pointerup", "pointercancel", "blur"]) {
+    window.addEventListener(name, () => { pressing = false; setTimeout(activity, 0); });
+  }
+  window.addEventListener("focusin", activity);
+  window.addEventListener("focusout", () => setTimeout(activity, 0));
+  activity();
+  function clearSecrets(): void {
+    document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-secret-name], [name^="secret:"], [name=password]').forEach((input) => {
+      input.value = "";
+    });
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-confirm]").forEach((button) => {
+    button.addEventListener("click", (e) => {
+      if (button.dataset.confirmed === "yes") return;
+      e.preventDefault();
+      button.textContent = button.dataset.confirm ?? "Confirm";
+      button.dataset.confirmed = "settling";
+      button.disabled = true;
+      window.setTimeout(() => {
+        button.dataset.confirmed = "yes";
+        if (!submitting) button.disabled = false;
+      }, 400);
+      reportHeight();
+    });
+  });
+  document.querySelector('[data-action="open"]')?.addEventListener("click", () => postToParent({ type: "intelligence:embed-open" }));
+  document.querySelectorAll<HTMLFormElement>("form[data-native], #group-form").forEach((form) => {
+    form.addEventListener("submit", guardNativeSubmit);
+  });
   function guardNativeSubmit(ev: SubmitEvent): boolean {
-    if (submitting) {
+    const confirm = (ev.currentTarget as HTMLFormElement).querySelector<HTMLButtonElement>("[data-confirm]");
+    if (submitting || settling || (confirm && (ev.submitter !== confirm || confirm.dataset.confirmed !== "yes"))) {
       ev.preventDefault();
       return false;
     }
     submitting = true;
-    setTimeout(() => setButtonsDisabled(true), 0);
+    activity();
+    setTimeout(() => { clearSecrets(); setButtonsDisabled(true); }, 0);
     return true;
   }
 
@@ -131,9 +180,19 @@ function init(): void {
 
   function postReady(): void {
     const msg: Record<string, unknown> = { type: "intelligence:embed-ready" };
+    if (rootEl?.dataset.kind === "group") {
+      msg.members = Array.from(document.querySelectorAll<HTMLInputElement>("input[name=selected]"), (input) => input.value + ":" + input.dataset.revision);
+    }
     if (rootEl?.dataset.version) msg.version = rootEl.dataset.version;
     if (rootEl?.dataset.revision) msg.revision = Number(rootEl.dataset.revision);
     postToParent(msg);
+  }
+
+  if (rootEl.dataset.kind === "group") {
+    if (decided) postToParent({ type: "intelligence:embed-decided", decision: decided });
+    else postReady();
+    reportHeight();
+    return;
   }
 
   if (rootEl.dataset.kind === "agent_token") {
@@ -142,7 +201,7 @@ function init(): void {
       guardNativeSubmit(ev);
     });
     const decidedToken = rootEl.dataset.decided ?? "";
-    if (decidedToken === "approve" || decidedToken === "deny") {
+    if (decidedToken === "approve" || decidedToken === "deny" || decidedToken === "revoke") {
       postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
     } else if (errEl?.textContent?.trim()) {
       postToParent({ type: "intelligence:embed-failed", agentTokenId: rootEl.dataset.agentTokenId ?? "" });
@@ -196,9 +255,11 @@ function init(): void {
     const payload: Record<string, unknown> = {};
     if (scheduleID) {
       payload.version = rootEl?.dataset.version ?? "";
-    } else if (action === "approve") {
+    } else {
       const rev = Number(rootEl?.dataset.revision ?? "0");
       if (Number.isInteger(rev) && rev > 0) payload.revision = rev;
+    }
+    if (!scheduleID && action === "approve") {
       const secrets: Array<{ name: string; value: string }> = [];
       document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-secret-name]").forEach((input) => {
         const name = input.dataset.secretName ?? "";
@@ -206,6 +267,7 @@ function init(): void {
           secrets.push({ name, value: input.value });
         }
       });
+      clearSecrets();
       if (secrets.length > 0) payload.secrets = secrets;
       // The card warns, above this button, that the run's host has none of the account's logins.
       if (approveForm?.querySelector("[name=acceptNoLogins]")) payload.acceptNoLogins = true;
@@ -224,7 +286,7 @@ function init(): void {
         },
         body: JSON.stringify(payload),
       });
-      if (scheduleID && resp.status === 412) {
+      if (scheduleID && (resp.status === 412 || resp.status === 409)) {
         // The schedule changed since this panel drew it: draw the new version, saying why.
         postToParent({ type: "intelligence:embed-changed" });
         const u = new URL(window.location.href);
@@ -234,7 +296,7 @@ function init(): void {
       }
       if (!resp.ok) {
         const msg = await readErrorText(resp);
-        if (!scheduleID && action === "approve" && resp.status === 409 && msg.includes("revision")) {
+        if (!scheduleID && resp.status === 409) {
           postToParent({ type: "intelligence:embed-changed" });
           const u = new URL(window.location.href);
           u.searchParams.set("err", "proposal_changed");
@@ -257,7 +319,11 @@ function init(): void {
 
   if (approveForm) {
     approveForm.addEventListener("submit", (ev) => {
-      if (opaqueOrigin) {
+      if (settling || submitting) {
+        ev.preventDefault();
+        return;
+      }
+      if (opaqueOrigin || token.startsWith("b1.")) {
         guardNativeSubmit(ev);
         return;
       }
@@ -268,7 +334,11 @@ function init(): void {
 
   if (rejectForm) {
     rejectForm.addEventListener("submit", (ev) => {
-      if (opaqueOrigin) {
+      if (settling || submitting) {
+        ev.preventDefault();
+        return;
+      }
+      if (opaqueOrigin || token.startsWith("b1.")) {
         guardNativeSubmit(ev);
         return;
       }
@@ -277,7 +347,7 @@ function init(): void {
     });
   }
 
-  if (decided === "approve" || decided === "reject") {
+  if (["approve", "reject", "undo", "keep-model", "delete"].includes(decided)) {
     postToParent(decidedMessage(decided));
   } else if (errEl?.textContent?.trim()) {
     postToParent(failedMessage());

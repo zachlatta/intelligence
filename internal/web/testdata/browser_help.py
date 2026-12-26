@@ -256,3 +256,27 @@ def pictured(name):
     except Exception:
         pictures(name, [ctx for b in browsers for ctx in b.contexts])
         raise
+
+
+def confirm_after_double_click(page, button, label, touch=False):
+    """Only the separate press after the confirmation settles can submit."""
+    posts = []
+    action = button.evaluate("b => b.form.action")
+
+    def record(request):
+        if request.method == "POST" and request.url == action:
+            posts.append(request)
+
+    page.on("request", record)
+    try:
+        button.dblclick()
+        assert button.inner_text() == label
+        assert not posts, "two quick clicks must not submit"
+        page.wait_for_timeout(410)
+        assert not posts, "the second click must not queue a submission"
+        with page.expect_response(lambda r: r.url == action and r.request.method == "POST") as answer:
+            button.tap() if touch else button.click()
+        assert answer.value.status == 303 and len(posts) == 1
+        print(label, "two quick clicks, then one confirmed POST")
+    finally:
+        page.remove_listener("request", record)

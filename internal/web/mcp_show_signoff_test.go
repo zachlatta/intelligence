@@ -83,16 +83,6 @@ func decideSignoff(t *testing.T, h http.Handler, run, action string, form url.Va
 	return rec.Code, loc.Query()
 }
 
-func signoffEvents(t *testing.T, h http.Handler, run string) string {
-	t.Helper()
-	var out string
-	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT coalesce(string_agg(kind, ',' ORDER BY id), '') FROM workflow_run_events
-		WHERE run_id = $1 AND kind IN ('ask', 'reply', 'signoff_approved')`, run).Scan(&out); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
-
 func signoffAttempts(t *testing.T, h http.Handler, run string) map[string]int {
 	t.Helper()
 	rows, err := h.(*testServer).d.Owner.Query(t.Context(), `SELECT action || ':' || outcome FROM signoff_inline_attempts WHERE run_id = $1 ORDER BY id`, run)
@@ -279,7 +269,7 @@ func TestMCPShowSignoffOrdinaryV1(t *testing.T) {
 		t.Errorf("panel after the reply still decides: %s", body)
 	}
 	// The same form again: the ask it showed was answered.
-	if code, q := decideSignoff(t, h, run, "approve", form(url.Values{"password": {testPassword}}), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideSignoff(t, h, run, "approve", form(url.Values{"password": {testPassword}}), opaqueForm); code != http.StatusConflict || q.Get("decided") != "" {
 		t.Errorf("approve after the reply = %d %v, want err=changed", code, q)
 	}
 
@@ -288,7 +278,7 @@ func TestMCPShowSignoffOrdinaryV1(t *testing.T) {
 		t.Fatalf("re-ask = %d %s", code, msg)
 	}
 	succeed(t, host, host.command(), `{}`)
-	if code, q := decideSignoff(t, h, run, "approve", form(url.Values{"password": {testPassword}}), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideSignoff(t, h, run, "approve", form(url.Values{"password": {testPassword}}), opaqueForm); code != http.StatusConflict || q.Get("decided") != "" {
 		t.Errorf("approve of the earlier identical ask = %d %v, want err=changed", code, q)
 	}
 	again := showSignoff(t, h, token, run)
@@ -569,7 +559,7 @@ func TestMCPSignoffLinkIsBoundToItsAsk(t *testing.T) {
 	if code, _ := decideSignoff(t, h, run, "reply", url.Values{"token": {oldTok}, "version": {newVersion}, "password": {testPassword}, "text": {"x"}}, opaqueForm); code != http.StatusUnauthorized {
 		t.Errorf("old token naming the new ask = %d, want 401", code)
 	}
-	if code, q := decideSignoff(t, h, run, "reply", url.Values{"token": {oldTok}, "version": {oldVersion}, "password": {testPassword}, "text": {"x"}}, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideSignoff(t, h, run, "reply", url.Values{"token": {oldTok}, "version": {oldVersion}, "password": {testPassword}, "text": {"x"}}, opaqueForm); code != http.StatusConflict || q.Get("decided") != "" {
 		t.Errorf("old token on its own ask = %d %v, want err=changed", code, q)
 	}
 	u, _ := url.Parse(old.EmbedURL)

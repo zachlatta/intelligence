@@ -174,6 +174,12 @@ func TestProposalDecisionRelease(t *testing.T) {
 			if mode != "loss before wake" {
 				r.decisionBody(id, 1, r.bot.ID)
 			}
+			if mode == "pass" {
+				rows := needsRows(t, r.h)
+				if len(rows) != 1 || rows[0].ID != id || rows[0].PassReason != "Unclear scope" || !strings.Contains(rows[0].Text, "Passed to you: Unclear scope") {
+					t.Fatalf("the owner is not told why the bot passed it on: %+v", rows)
+				}
+			}
 		})
 	}
 }

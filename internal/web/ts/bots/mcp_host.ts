@@ -5,7 +5,7 @@
 // - Every MCP App runs inside a sandboxed iframe loaded from same-origin
 //   /api/bots/mcp/resource?server=...&uri=... (backed by standard MCP resources/read).
 // - First-party Intelligence MCP App (ui://intelligence/review) runs with
-//   sandbox="allow-scripts allow-forms allow-same-origin" and proxies read-only `query` tools/call
+//   sandbox="allow-scripts allow-forms" and proxies read-only `query` tools/call
 //   via the owner's read-only /api/sql endpoint.
 // - External / PDW MCP Apps run in an opaque-origin sandbox (sandbox="allow-scripts allow-forms",
 //   no allow-same-origin) and proxy tools/call through POST /api/bots/mcp/tools/call, which
@@ -117,6 +117,8 @@ export interface MCPAppHostOptions {
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
   sendMessage?: (text: string) => Promise<void>;
+  renew?: () => void;
+  onUse?: (active: boolean) => void;
   onDecision?: (outcome: "confirm" | "reject", key: string) => void;
   window?: Window;
   document?: Document;
@@ -154,14 +156,25 @@ function extractUIMessageText(params: Obj): string {
  */
 function shownState(card: BotStreamCard): string {
   const sc = isObj(card.structuredContent) ? card.structuredContent : {};
-  return JSON.stringify(sc, (key, v: unknown) => (key === "embedURL" && typeof v === "string" ? v.replace(/([?&]token=)[^&]*/, "$1") : v));
+  return JSON.stringify([sc, card._meta], (key, v: unknown) => (key === "embedURL" && typeof v === "string" ? v.replace(/([?&]token=)[^&]*/, "$1") : v));
 }
 
-/** embedExpired says whether the card's presigned link (token v1.<account>.<iat ms>.<exp s>.<sig>) has ended. */
+function expires(card: BotStreamCard): number {
+  const raw = card._meta?.["intelligence/review"]?.embedURL ?? (isObj(card.structuredContent) ? card.structuredContent.embedURL : "");
+  const exp = typeof raw === "string" ? /[?&]token=(?:v1|m1|b1)\.\d+\.\d+\.(\d+)\./.exec(raw)?.[1] : undefined;
+  return exp ? Number(exp) * 1000 : Infinity;
+}
+
 function embedExpired(card: BotStreamCard, now: number): boolean {
-  const raw = isObj(card.structuredContent) ? card.structuredContent.embedURL : "";
-  const exp = typeof raw === "string" ? /[?&]token=v1\.\d+\.\d+\.(\d+)\./.exec(raw)?.[1] : undefined;
-  return exp !== undefined && Number(exp) * 1000 <= now;
+  return expires(card) <= now;
+}
+
+// Review links name an ordinary page. Never open a panel, credentials or query parameters.
+function reviewLink(raw: string, origin: string): boolean {
+  if (!origin) return false;
+  const u = new URL(raw, origin);
+  return u.origin === origin && !u.username && !u.password && !u.search && (!u.hash || (u.pathname === "/agent-tokens" && UUID_RE.test(u.hash.slice(7)) && u.hash.startsWith("#token-"))) &&
+    /^\/(?:workflow-proposals|schedules|workflow-runs|agent-tokens|agent-approval-tokens)(?:\/[\da-f-]{36})?$/.test(u.pathname);
 }
 
 export interface MountedMCPApp {
@@ -210,10 +223,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   const firstParty = isFirstPartyReviewApp(card);
   const iframe = doc.createElement("iframe");
   iframe.className = "mcp-app-frame";
-  // Only Intelligence's built-in ui://intelligence/review app gets allow-same-origin;
-  // external / PDW MCP Apps run in an opaque origin (no allow-same-origin) so their script can
-  // never reach window.parent.document or parent.fetch under the owner's session.
-  iframe.setAttribute("sandbox", firstParty ? "allow-scripts allow-forms allow-same-origin" : "allow-scripts allow-forms");
+  iframe.setAttribute("sandbox", "allow-scripts allow-forms");
   iframe.setAttribute("loading", "lazy");
   iframe.title = card.toolName || card.resourceUri || "MCP App";
   if (card.appUrl && isSafeAppFrameURL(card.appUrl)) {
@@ -222,6 +232,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   wrap.append(iframe);
 
   let destroyed = false;
+  let renewalRequested = false;
   let current = card; // what the app was last given, or will be once it is ready
   let ready = false;
 
@@ -229,10 +240,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     if (destroyed) return;
     const target = iframe.contentWindow;
     if (!target) return;
-    // Opaque-origin iframes have origin "null" and require targetOrigin "*";
-    // first-party review apps pin to the host's own origin.
-    const targetOrigin = firstParty && win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
-    target.postMessage(msg, targetOrigin);
+    target.postMessage(msg, "*"); // Opaque frame, pinned by contentWindow.
   };
 
   const replyResult = (id: unknown, result: Obj): void => {
@@ -251,6 +259,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       params: {
         isError: false,
         structuredContent: sc,
+        _meta: current._meta,
         content: [{ type: "text", text: JSON.stringify(sc) }],
       },
     });
@@ -260,12 +269,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     if (destroyed) return;
     if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
     const hostOrigin = win.location?.origin ?? "";
-    if (!firstParty) {
-      // External / PDW apps run in an opaque origin ("null").
-      if (ev.origin && ev.origin !== "null") return;
-    } else if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin) {
-      return;
-    }
+    if (ev.origin && ev.origin !== "null") return;
 
     const msg: unknown = ev.data;
     if (!isObj(msg) || msg.jsonrpc !== "2.0") return;
@@ -284,6 +288,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           hostContext: {
             theme,
             styles: { variables },
+            ...(firstParty ? { "intelligence/review": { compact: true } } : {}),
             displayMode: "inline",
             viewportHeight: win.innerHeight || 0,
             toolInfo: { tool: { name: card.toolName || "show_proposal" } },
@@ -306,7 +311,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       }
       case "ui/open-link": {
         const safe = isSafeOpenLinkURL(typeof params.url === "string" ? params.url : "", hostOrigin);
-        if (!safe) {
+        if (!safe || (firstParty && !reviewLink(safe, hostOrigin))) {
           if (id !== undefined) replyError(id, -32602, "unsafe url");
           return;
         }
@@ -352,68 +357,20 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           });
         return;
       }
-      case "intelligence/undo-proposal":
-      case "intelligence/revoke-agent-token": {
-        if (!firstParty) {
-          if (id !== undefined) replyError(id, -32601, "action is only available to first-party apps");
-          return;
-        }
-        const targetId = typeof params.id === "string" ? params.id : "";
-        if (!UUID_RE.test(targetId)) {
-          if (id !== undefined) replyError(id, -32602, "valid id is required");
-          return;
-        }
-        const url = method === "intelligence/undo-proposal"
-          ? `/api/workflow-proposals/${encodeURIComponent(targetId)}/undo`
-          : `/api/agent-tokens/${encodeURIComponent(targetId)}/revoke`;
-        const key = `${method === "intelligence/undo-proposal" ? "undo" : "revoke"}:${targetId}`;
-        void fetchJSON<Obj, Obj>("POST", url, {}, { redirectOnUnauthorized: true })
-          .then(() => {
-            opts.onDecision?.("confirm", key);
-            if (id !== undefined) replyResult(id, {});
-          })
-          .catch((err: unknown) => {
-            opts.onDecision?.("reject", key);
-            const message = err instanceof Error ? err.message : String(err);
-            if (id !== undefined) replyError(id, -32000, message || "request failed");
-          });
-        return;
-      }
-      case "intelligence/decide-proposal-group": {
-        if (!firstParty) {
-          if (id !== undefined) replyError(id, -32601, "action is only available to first-party apps");
-          return;
-        }
-        const action = params.action === "approve" || params.action === "reject" ? params.action : "";
-        const rawIds = Array.isArray(params.ids) ? params.ids : [];
-        const ids = rawIds.filter((v): v is string => typeof v === "string" && UUID_RE.test(v));
-        if (!action || ids.length === 0 || ids.length !== rawIds.length) {
-          if (id !== undefined) replyError(id, -32602, "valid action and proposal ids are required");
-          return;
-        }
-        const revisions: Record<string, number> = {};
-        if (isObj(params.revisions)) {
-          for (const [k, v] of Object.entries(params.revisions)) {
-            if (UUID_RE.test(k) && typeof v === "number" && Number.isInteger(v) && v > 0) {
-              revisions[k] = v;
-            }
+      case "intelligence/panel-activity":
+        if (firstParty) {
+          if (params.renew === true) {
+            renewalRequested = true;
+            opts.renew?.();
+            return;
           }
+          const active = busy || reading;
+          if (typeof params.busy === "boolean") busy = params.busy;
+          if (typeof params.reading === "boolean") reading = params.reading;
+          if (active !== (busy || reading)) opts.onUse?.(busy || reading);
+          if (!busy) checkExpiry();
         }
-        const url = action === "approve" ? "/api/workflow-proposals/approve-batch" : "/api/workflow-proposals/reject-batch";
-        const body: Obj = action === "approve" ? { ids, revisions } : { ids, revisions, reason: typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : "Not now" };
-        const key = `decision:proposal-group:${action}:${ids.join(",")}`;
-        void fetchJSON<Obj, Obj>("POST", url, body, { redirectOnUnauthorized: true })
-          .then((res) => {
-            opts.onDecision?.("confirm", key);
-            if (id !== undefined) replyResult(id, res);
-          })
-          .catch((err: unknown) => {
-            opts.onDecision?.("reject", key);
-            const message = err instanceof Error ? err.message : String(err);
-            if (id !== undefined) replyError(id, -32000, message || "request failed");
-          });
         return;
-      }
       case "intelligence/decision-result": {
         // Only first-party ui://intelligence/review cards may report server-confirmed decision results.
         if (!firstParty) return;
@@ -488,6 +445,27 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     }
   };
 
+  let latest = current;
+  let busy = false;
+  let reading = false;
+  let timer: number | undefined;
+  const watchExpiry = (): void => {
+    if (timer !== undefined) win.clearTimeout(timer);
+    const left = expires(current) - Date.now();
+    if (firstParty && Number.isFinite(left) && opts.renew) timer = win.setTimeout(checkExpiry, Math.max(1, left));
+  };
+  const checkExpiry = (): void => {
+    if (destroyed || !firstParty || busy || !embedExpired(current, Date.now())) return;
+    if (embedExpired(latest, Date.now())) {
+      opts.renew?.();
+      return;
+    }
+    current = latest;
+    watchExpiry();
+    if (ready) deliverToolResult();
+  };
+  watchExpiry();
+  win.addEventListener("focus", checkExpiry);
   win.addEventListener("message", onMessage);
 
   const mq = typeof win.matchMedia === "function" ? win.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -515,9 +493,13 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     iframe,
     update(next: BotStreamCard): void {
       if (destroyed || next === current) return;
-      const tell = shownState(next) !== shownState(current) || embedExpired(current, Date.now());
-      if (ready && !tell) return; // keep the link the app is using, so its expiry is known
+      latest = next;
+      // An explicit renewal replaces a panel the app has already discarded.
+      // An unsolicited token rotation must preserve the panel and its inputs.
+      if (ready && !renewalRequested && shownState(next) === shownState(current)) return checkExpiry();
+      renewalRequested = false;
       current = next;
+      watchExpiry();
       if (ready) deliverToolResult();
     },
     destroy(): void {
@@ -525,6 +507,8 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       postToApp({ jsonrpc: "2.0", method: "ui/resource-teardown", params: {} });
       destroyed = true;
       win.removeEventListener("message", onMessage);
+      win.removeEventListener("focus", checkExpiry);
+      if (timer !== undefined) win.clearTimeout(timer);
       win.removeEventListener("resize", onResize);
       mq?.removeEventListener?.("change", onThemeChange);
     },

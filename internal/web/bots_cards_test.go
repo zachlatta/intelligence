@@ -5,44 +5,19 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/bot"
-	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/web/webtest"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
-
-func insertTestToolCall(t *testing.T, ts *testServer, host, agentID string, seq int, item any) {
-	t.Helper()
-	b, err := json.Marshal(item)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen) VALUES ($1, now()) ON CONFLICT DO NOTHING`, host); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ($1, $2, 'e1', now()) ON CONFLICT DO NOTHING`, host, agentID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ($1, $2, $3, $3, $4::jsonb)`,
-		host, agentID, seq, string(b)); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T) {
 	t.Parallel()
@@ -87,30 +62,31 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 	}
 
 	// Record standard MCP tool calls in real Paseo transcript shape (including cross-account proposal from bob).
-	insertTestToolCall(t, ts, "host-1", "ag-1", 1, map[string]any{
+	webtest.InsertToolCall(t, ts.d, "host-1", "ag-1", 1, map[string]any{
 		"type": "tool_call", "name": "mcp__intelligence__show_proposal",
 		"mcp":    map[string]any{"server": "intelligence", "tool": "show_proposal"},
 		"status": "completed",
 		"detail": map[string]any{"type": "unknown", "output": map[string]any{
 			"output": map[string]any{
-				"id": annProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + annProp,
+				"_meta": map[string]any{"intelligence/review": map[string]any{"spoof": "agent", "embedURL": "never-store"}},
+				"id":    annProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + annProp,
 				"embedURL": "https://intelligence.example.com/embed/workflow-proposals/" + annProp + "?token=never-store",
 			},
 		}},
 	})
-	insertTestToolCall(t, ts, "host-1", "ag-1", 2, map[string]any{
+	webtest.InsertToolCall(t, ts.d, "host-1", "ag-1", 2, map[string]any{
 		"type": "tool_call", "name": "show_signoff", "status": "completed",
 		"detail": map[string]any{"type": "mcp", "output": map[string]any{
 			"id": annRun, "signoffURL": "https://intelligence.example.com/workflow-runs/" + annRun,
 		}},
 	})
-	insertTestToolCall(t, ts, "host-1", "ag-1", 3, map[string]any{
+	webtest.InsertToolCall(t, ts.d, "host-1", "ag-1", 3, map[string]any{
 		"type": "tool_call", "name": "show_schedule", "status": "completed",
 		"detail": map[string]any{"type": "mcp", "output": map[string]any{
 			"id": annSched, "scheduleURL": "https://intelligence.example.com/schedules/" + annSched,
 		}},
 	})
-	insertTestToolCall(t, ts, "host-1", "ag-1", 4, map[string]any{
+	webtest.InsertToolCall(t, ts.d, "host-1", "ag-1", 4, map[string]any{
 		"type": "tool_call", "name": "Bash", "status": "completed",
 		"detail": map[string]any{
 			"type":    "shell",
@@ -118,7 +94,7 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 			"output":  `{"id":"` + annTok + `","agentTokenURL":"https://intelligence.example.com/agent-tokens#token-` + annTok + `"}`,
 		},
 	})
-	insertTestToolCall(t, ts, "host-1", "ag-1", 5, map[string]any{
+	webtest.InsertToolCall(t, ts.d, "host-1", "ag-1", 5, map[string]any{
 		"type": "tool_call", "name": "intelligence__show_proposal", "status": "completed",
 		"detail": map[string]any{"type": "unknown", "output": map[string]any{
 			"id": bobProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + bobProp,
@@ -153,7 +129,7 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 		if err := rows.Scan(&p); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(strings.ToLower(p), "embedurl") || strings.Contains(p, "never-store") || strings.Contains(p, "token=") {
+		if strings.Contains(strings.ToLower(p), "embedurl") || strings.Contains(p, "spoof") || strings.Contains(p, "never-store") || strings.Contains(p, "token=") {
 			t.Fatalf("stored tool_result leaked embedURL/token: %s", p)
 		}
 		stored = append(stored, p)
@@ -162,6 +138,9 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 		t.Fatalf("stored invocations = %d, want 4 (no page card, no cross-account proposal): %v", len(stored), stored)
 	}
 
+	if _, err := ts.d.Owner.Exec(t.Context(), `UPDATE bot_mcp_app_invocations SET tool_result=tool_result || '{"_meta":{"intelligence/review":{"spoof":"stored","embedURL":"never-store"}}}'::jsonb WHERE message_id=$1 AND tool_name LIKE '%signoff'`, botMsg.ID); err != nil {
+		t.Fatal(err)
+	}
 	// Insert an unsupported server row directly in DB: hydration MUST skip it so no dead 404 iframe renders.
 	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
 		VALUES ($1, $2::uuid, $3::uuid, $4, 'figma', 'ui://figma/canvas', 'show_design', '{"id":"frame-1"}'::jsonb)`,
@@ -221,6 +200,9 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 		t.Fatal(err)
 	}
 	cards := string(sent)
+	if strings.Count(cards, "token=b1.") != 4 || strings.Contains(cards, "spoof") || strings.Contains(cards, "never-store") || strings.Count(cards, `"_meta":{"intelligence/review":{"embedURL":`) != 4 || strings.Count(cards, `"embedURL"`) != 4 {
+		t.Error("expected one server-issued review address per card in metadata only")
+	}
 	if strings.Contains(cards, bobProp) {
 		t.Fatalf("the stream minted a cross-account embedURL for proposal %s", bobProp)
 	}
@@ -353,7 +335,7 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 		t.Fatalf("GET intelligence resource = %d %s", rec.Code, rec.Body)
 	}
 	csp := rec.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'none'", "connect-src 'none'", "frame-src https://intelligence.example.com", "frame-ancestors 'self'"} {
+	for _, want := range []string{"sandbox allow-scripts allow-forms;", "form-action 'none'", "default-src 'none'", "connect-src 'none'", "frame-src https://intelligence.example.com", "frame-ancestors 'self'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("intelligence CSP %q missing %q", csp, want)
 		}
@@ -404,616 +386,6 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 	}
 }
 
-// TestBotChatMCPAppApprovalBrowser runs testdata/bot_chat_mcp_app_browser.py in headless Chromium
-// against a local test server to verify same-origin and cross-origin inline MCP App approval in
-// Bot Chat. It always runs uv offline so clean or disconnected environments skip without
-// downloading dependencies. Set BOT_CHAT_MCP_APP_BROWSER=1 to require it to run and fail if uv,
-// cached Playwright, or Chromium is missing (provision once with
-// "uv run --with playwright playwright install chromium").
-func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
-	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	if skipped, reason, err := runner.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	} else if skipped {
-		t.Skip(reason)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	baseIP := "http://" + addr
-	_, port, _ := net.SplitHostPort(addr)
-	baseHost := "http://localhost:" + port
-
-	h, d := dbServerWithPublicURL(t, baseIP, func(c *Config) {
-		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
-	})
-	ts := h.(*testServer)
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-
-	hostKey := keyOf(t, h, "host-1")
-	botsStore := &bot.Store{DB: d.Owner}
-
-	seedBotWithAgentToken := func(slug string) string {
-		_, _, _, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
-		rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"`+slug+`","name":"`+slug+`","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("create bot %s = %d %s", slug, rec.Code, rec.Body)
-		}
-		rec = call(t, h, http.MethodPost, "/api/bots/"+slug+"/messages", `{"text":"Show token request"}`, sameOriginFetch)
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("post msg %s = %d %s", slug, rec.Code, rec.Body)
-		}
-		var userMsg bot.Message
-		decodeBotBody(t, rec.Body.Bytes(), &userMsg)
-		agentID := "ag-" + slug
-		if _, err := botsStore.StartTurn(t.Context(), ts.acct.ID, userMsg.TurnID, "host-1", agentID); err != nil {
-			t.Fatal(err)
-		}
-		insertTestToolCall(t, ts, "host-1", agentID, 1, map[string]any{
-			"type": "tool_call", "name": "mcp__intelligence__show_agent_token",
-			"mcp":    map[string]any{"server": "intelligence", "tool": "show_agent_token"},
-			"status": "completed",
-			"detail": map[string]any{
-				"type": "unknown",
-				"output": map[string]any{
-					"output": map[string]any{
-						"id":            tokID,
-						"agentTokenURL": baseIP + "/agent-tokens#token-" + tokID,
-					},
-				},
-			},
-		})
-		rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+userMsg.TurnID+"/reply", `{"text":"Please review this agent token request."}`, hostJSON(hostKey))
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("reply %s = %d %s", slug, rec.Code, rec.Body)
-		}
-		return tokID
-	}
-
-	tokSame := seedBotWithAgentToken("chief-same")
-	tokCross := seedBotWithAgentToken("chief-cross")
-
-	skipped, out, err := runner.RunDriver(t.Context(),
-		filepath.Join("testdata", "bot_chat_mcp_app_browser.py"), baseIP, baseHost, "someone", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if skipped {
-		t.Skip(out)
-	}
-	t.Logf("bot chat MCP app browser approval passed (same-origin and cross-origin): %s", strings.TrimSpace(out))
-	for name, tokID := range map[string]string{"same-origin": tokSame, "cross-origin": tokCross} {
-		var status string
-		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
-			t.Errorf("%s token %s status = %q %v, want approved", name, tokID, status, err)
-		}
-	}
-}
-
-func seedApprovalCardsServer(t *testing.T) (baseURL string, watched *webtest.WatchedServer, args []string) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseURL = "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
-		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
-	})
-	ts := h.(*testServer)
-	watched = webtest.WatchServer(t, anon(h))
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-
-	hostKey := keyOf(t, h, "host-1")
-	report := wfReport()
-	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
-		t.Fatal(ack.Error)
-	}
-	_, runID, schedID, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET orchestrator_id = 'ag-signoff' WHERE id = $1`, runID); err != nil {
-		t.Fatal(err)
-	}
-	// Create a valid workflow and run proposal via the real APIs so Approve starts a run cleanly.
-	wfRec := call(t, h, http.MethodPost, "/api/workflows",
-		`{"name":"Docs Sync","description":"Sync docs","definition":{"trigger":"task","host":"host-1","project":{"mode":"fixed","directory":"/w/docs"},"orchestrator":{"provider":"claude","model":"claude-opus-5-5","instructions":"Run the docs sync."},"steps":[{"id":"signoff","title":"Human sign-off","kind":"signoff","instructions":"Review and sign off."}]}}`, sameOriginFetch)
-	if wfRec.Code != http.StatusCreated {
-		t.Fatalf("create workflow = %d %s", wfRec.Code, wfRec.Body)
-	}
-	var wfResp struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(wfRec.Body.Bytes(), &wfResp); err != nil || wfResp.ID == "" {
-		t.Fatalf("decode workflow id: %v %s", err, wfRec.Body)
-	}
-	propRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
-		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Ship docs update","input":"Update README","host":"host-1"}`, hostJSON(hostKey))
-	if propRec.Code != http.StatusCreated {
-		t.Fatalf("create run proposal = %d %s", propRec.Code, propRec.Body)
-	}
-	var propResp struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(propRec.Body.Bytes(), &propResp); err != nil || propResp.ID == "" {
-		t.Fatalf("decode proposal id: %v %s", err, propRec.Body)
-	}
-	propID := propResp.ID
-	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"cards-bot","name":"Cards Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
-	}
-	var b bot.Bot
-	decodeBotBody(t, rec.Body.Bytes(), &b)
-
-	type cardSeed struct {
-		body, tool, result string
-	}
-	seeds := []cardSeed{
-		{"Proposal card", "show_proposal", `{"id":"` + propID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + propID + `"}`},
-		{"Schedule card", "show_schedule", `{"id":"` + schedID + `","scheduleURL":"` + baseURL + `/schedules/` + schedID + `"}`},
-		{"Signoff card", "show_signoff", `{"id":"` + runID + `","signoffURL":"` + baseURL + `/workflow-runs/` + runID + `"}`},
-		{"Token card", "show_agent_token", `{"id":"` + tokID + `","agentTokenURL":"` + baseURL + `/agent-tokens#token-` + tokID + `"}`},
-	}
-	for i, s := range seeds {
-		if _, err := d.Owner.Exec(t.Context(), `WITH m AS (
-				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
-			)
-			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
-			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', $6, $7::jsonb FROM m`,
-			ts.acct.ID, b.ID, b.DefaultThreadID, s.body, len(seeds)-i, s.tool, s.result); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Give the plain schedule the same name as its workflow so the card has only its few facts (Computer, Limit, Input).
-	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_schedules SET name = 'Factory Task' WHERE id = $1`, schedID); err != nil {
-		t.Fatal(err)
-	}
-	// Seed whole-request-bot with the 5 requests with more than a few facts, shown whole at 412x915:
-	// 1) long prompt, 2) prompt with dependency, 3) bot change whose summary omits a change,
-	// 4) permission with many workflows, 5) long sign-off question.
-	rgRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"whole-request-bot","name":"Whole Request Bot","role":"Initial bot role.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
-	if rgRec.Code != http.StatusCreated {
-		t.Fatalf("create whole-request-bot = %d %s", rgRec.Code, rgRec.Body)
-	}
-	var rgBot bot.Bot
-	decodeBotBody(t, rgRec.Body.Bytes(), &rgBot)
-
-	longPrompt := strings.Repeat("Check every billing edge case and verify the report before sending. ", 30) + "FINAL_PROMPT_LINE_99"
-	longPropRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
-		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Long prompt run","input":"`+longPrompt+`","host":"host-1"}`, hostJSON(hostKey))
-	if longPropRec.Code != http.StatusCreated {
-		t.Fatalf("create long prompt proposal = %d %s", longPropRec.Code, longPropRec.Body)
-	}
-	var longPropResp struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(longPropRec.Body.Bytes(), &longPropResp)
-
-	depPropRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
-		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Dependent run","input":"DEP_PROMPT_BODY","host":"host-1","dependsOn":["`+propID+`"]}`, hostJSON(hostKey))
-	if depPropRec.Code != http.StatusCreated {
-		t.Fatalf("create dep proposal = %d %s", depPropRec.Code, depPropRec.Body)
-	}
-	var depPropResp struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(depPropRec.Body.Bytes(), &depPropResp)
-
-	botUpdRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
-		`{"operation":"bot_update","botSlug":"whole-request-bot","summary":"Update bot description","bot":{"name":"Whole Request Bot","role":"UNMENTIONED_ROLE_CHANGE","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}}`, hostJSON(hostKey))
-	if botUpdRec.Code != http.StatusCreated {
-		t.Fatalf("create bot_update proposal = %d %s", botUpdRec.Code, botUpdRec.Body)
-	}
-	var botUpdResp struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(botUpdRec.Body.Bytes(), &botUpdResp)
-
-	var wfIDs []string
-	for _, name := range []string{"Workflow One Alpha", "Workflow Two Beta", "Workflow Three Gamma", "Workflow Four Delta"} {
-		var id string
-		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, description, version, created_at, updated_at)
-			VALUES ($1, $2, '', 1, now(), now()) RETURNING id::text`, ts.acct.ID, name).Scan(&id); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at)
-			VALUES ($1, $2::uuid, 1, '{"project":{"mode":"fixed","directory":"/w/docs"},"steps":[{"title":"Step"}]}'::jsonb, now())`, ts.acct.ID, id); err != nil {
-			t.Fatal(err)
-		}
-		wfIDs = append(wfIDs, id)
-	}
-	var manyWfTokID string
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO agent_approval_tokens
-		(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_workflow_ids, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
-		VALUES ($1, 'host-1', 'ag-2', 'Run scheduled checks across four workflows', 'workflows', '', $2, ARRAY['approve','launch'], 3600, 'claim-many-wf', now() + interval '1 hour', now())
-		RETURNING id::text`, ts.acct.ID, wfIDs).Scan(&manyWfTokID); err != nil {
-		t.Fatal(err)
-	}
-
-	var longSignoffRunID string
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at)
-		VALUES ($1, $2::uuid, 1, 'host-1', 'ag-signoff-2', 'Release verification', 'Verify release', 0, 'waiting', now(), now()) RETURNING id::text`, ts.acct.ID, wfResp.ID).Scan(&longSignoffRunID); err != nil {
-		t.Fatal(err)
-	}
-	longAsk := strings.Repeat("Please review all migration steps, rollback checks, and release notes carefully before approving. ", 8) + "FINAL_SIGNOFF_CLAUSE_88"
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at)
-		VALUES ($1, $2::uuid, 'ask', 0, $3, now())`, ts.acct.ID, longSignoffRunID, longAsk); err != nil {
-		t.Fatal(err)
-	}
-
-	rgSeeds := []cardSeed{
-		{"Long prompt card", "show_proposal", `{"id":"` + longPropResp.ID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + longPropResp.ID + `"}`},
-		{"Dep prompt card", "show_proposal", `{"id":"` + depPropResp.ID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + depPropResp.ID + `"}`},
-		{"Bot update card", "show_proposal", `{"id":"` + botUpdResp.ID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + botUpdResp.ID + `"}`},
-		{"Many workflows token card", "show_agent_token", `{"id":"` + manyWfTokID + `","agentTokenURL":"` + baseURL + `/agent-tokens#token-` + manyWfTokID + `"}`},
-		{"Long signoff card", "show_signoff", `{"id":"` + longSignoffRunID + `","signoffURL":"` + baseURL + `/workflow-runs/` + longSignoffRunID + `"}`},
-	}
-	for i, s := range rgSeeds {
-		if _, err := d.Owner.Exec(t.Context(), `WITH m AS (
-				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
-			)
-			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
-			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', $6, $7::jsonb FROM m`,
-			ts.acct.ID, rgBot.ID, rgBot.DefaultThreadID, s.body, len(rgSeeds)-i, s.tool, s.result); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Seed signoff-states-bot for M2 browser tests (approved+advanced/succeeded, approved+failed,
-	// approved+canceled, replied-only, canceled-only).
-	soRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"signoff-states-bot","name":"Signoff States Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
-	if soRec.Code != http.StatusCreated {
-		t.Fatalf("create signoff-states-bot = %d %s", soRec.Code, soRec.Body)
-	}
-	var soBot bot.Bot
-	decodeBotBody(t, soRec.Body.Bytes(), &soBot)
-	seedSignoffCase := func(title, status string, step int, events []string, idx int) {
-		var rID string
-		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at, finished_at)
-			VALUES ($1, $2::uuid, 1, 'host-1', 'ag-so', $3, 'Run input', $4, $5, now() - interval '2 hours', now() - interval '10 minutes', CASE WHEN $5 IN ('succeeded','failed','canceled') THEN now() - interval '10 minutes' END)
-			RETURNING id::text`, ts.acct.ID, wfResp.ID, title, step, status).Scan(&rID); err != nil {
-			t.Fatal(err)
-		}
-		var askEvID int64
-		for j, kind := range events {
-			var evID int64
-			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at)
-				VALUES ($1, $2::uuid, $3, 0, $4, now() - ($5 * interval '15 minutes')) RETURNING id`,
-				ts.acct.ID, rID, kind, "event "+kind, len(events)-j+1).Scan(&evID); err != nil {
-				t.Fatal(err)
-			}
-			if kind == "ask" {
-				askEvID = evID
-			}
-		}
-		resJSON := fmt.Sprintf(`{"id":%q,"askEventId":%d,"signoffURL":%q}`, rID, askEvID, baseURL+"/workflow-runs/"+rID)
-		if _, err := d.Owner.Exec(t.Context(), `WITH m AS (
-				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
-			)
-			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
-			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', 'show_signoff', $6::jsonb FROM m`,
-			ts.acct.ID, soBot.ID, soBot.DefaultThreadID, title, 10-idx, resJSON); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seedSignoffCase("Approved then succeeded", "succeeded", 1, []string{"ask", "reply", "signoff_approved"}, 0)
-	seedSignoffCase("Approved then failed", "failed", 1, []string{"ask", "reply", "signoff_approved"}, 1)
-	seedSignoffCase("Approved then canceled", "canceled", 0, []string{"ask", "reply", "signoff_approved", "cancel"}, 2)
-	seedSignoffCase("Replied without approving", "running", 0, []string{"ask", "reply"}, 3)
-	seedSignoffCase("Canceled without approving", "canceled", 0, []string{"ask", "cancel"}, 4)
-
-	args = []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID, depPropResp.ID, os.Getenv("APPROVAL_CARDS_SHOT_OUT")}
-	return baseURL, watched, args
-}
-
-// TestBotChatApprovalCardsBrowser verifies all 4 approval card types (proposal, schedule, sign-off,
-// agent token) in Bot Chat at 412x915 and desktop: <=400px height before decision, side-by-side
-// Not now / Approve with Approve the only filled button, no full IDs / Z times / raw JSON outside
-// Details, live folding within 5s when decided elsewhere, 1-tap Revoke, password step-up error
-// recovery, and /workflow-proposals unaffected.
-func TestBotChatApprovalCardsBrowser(t *testing.T) {
-	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	if skipped, reason, err := runner.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	} else if skipped {
-		t.Skip(reason)
-	}
-	for _, section := range []string{"cards", "whole"} {
-		t.Run(section, func(t *testing.T) {
-			t.Parallel()
-			_, watched, args := seedApprovalCardsServer(t)
-			skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), append(args, section)...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if skipped {
-				t.Skip(out)
-			}
-			t.Log(strings.TrimSpace(out))
-		})
-	}
-}
-
-func seedSecretSignoffServer(t *testing.T) (baseURL string, h http.Handler, d dbtest.DB, watched *webtest.WatchedServer, hostKey, runID string) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseURL = "http://" + ln.Addr().String()
-	h, d = dbServerWithPublicURL(t, baseURL, func(c *Config) {
-		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
-		c.SecretBox = testSecretBox(t)
-	})
-	ts := h.(*testServer)
-	watched = webtest.WatchServer(t, anon(h))
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: watched}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-
-	hostKey, runID = setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."})
-	if code, msg := moveAny(t, h, hostKey, runID, map[string]any{"move": "ask", "note": "Release the docs site?", "secrets": []map[string]any{
-		{"name": "Deploy token", "purpose": "Publishes the docs site"}, {"name": "Signing key", "multiline": true},
-	}}); code != http.StatusOK {
-		t.Fatalf("ask = %d %s", code, msg)
-	}
-	propID, _, schedID, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
-	for _, slug := range []string{"release-bot", "other-bot"} {
-		if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"`+slug+`","name":"`+slug+`","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
-			t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
-		}
-	}
-	rec := call(t, h, http.MethodPost, "/api/bots/release-bot/messages", `{"text":"What waits on me?"}`, sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("post message = %d %s", rec.Code, rec.Body)
-	}
-	var asked bot.Message
-	decodeBotBody(t, rec.Body.Bytes(), &asked)
-	if _, err := (&bot.Store{DB: d.Owner}).StartTurn(t.Context(), ts.acct.ID, asked.TurnID, "host-1", "ag-release"); err != nil {
-		t.Fatal(err)
-	}
-	for i, c := range []struct{ tool, id, urlField, path string }{
-		{"propose_mutation", propID, "approvalURL", "/workflow-proposals/" + propID},
-		{"show_schedule", schedID, "scheduleURL", "/schedules/" + schedID},
-		{"show_agent_token", tokID, "agentTokenURL", "/agent-tokens#token-" + tokID},
-		{"show_signoff", runID, "signoffURL", "/workflow-runs/" + runID},
-	} {
-		insertTestToolCall(t, ts, "host-1", "ag-release", i+1, map[string]any{
-			"type": "tool_call", "name": "mcp__intelligence__" + c.tool, "status": "completed",
-			"mcp":    map[string]any{"server": "intelligence", "tool": c.tool},
-			"detail": map[string]any{"type": "unknown", "output": map[string]any{"output": map[string]any{"id": c.id, c.urlField: baseURL + c.path}}},
-		})
-	}
-	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+asked.TurnID+"/reply", `{"text":"These four wait on you."}`, hostJSON(hostKey)); rec.Code != http.StatusCreated {
-		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
-	}
-	return baseURL, h, d, watched, hostKey, runID
-}
-
-// TestBotChatSecretSignoffBrowser runs testdata/bot_chat_secret_signoff_browser.py: the cards of one
-// bot turn, captured from its transcript as in real use (a sign-off asking for secrets among them),
-// in light and dark at 390 px and on a desktop. Every card and panel has the Bots page's own colours,
-// nothing scrolls sideways, and the sign-off's secrets are given in the chat.
-func TestBotChatSecretSignoffBrowser(t *testing.T) {
-	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	if skipped, reason, err := runner.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	} else if skipped {
-		t.Skip(reason)
-	}
-	for _, section := range []string{"look", "interactive"} {
-		t.Run(section, func(t *testing.T) {
-			t.Parallel()
-			baseURL, h, d, watched, hostKey, runID := seedSecretSignoffServer(t)
-			skipped, out, err := runner.RunWatched(t.Context(), watched, filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
-				baseURL, "someone", testPassword, slotToken, slotPEM, os.Getenv("APPROVAL_CARDS_SHOT_OUT"), section)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if skipped {
-				t.Skip(out)
-			}
-			t.Log(strings.TrimSpace(out))
-			if section != "interactive" {
-				return
-			}
-			if ev := signoffEvents(t, h, runID); ev != "ask,reply,signoff_approved" {
-				t.Errorf("events = %s", ev)
-			}
-			for i, want := range []string{slotToken, slotPEM} {
-				if _, got, msg := fetchSecretAs(t, h, hostKey, runID, secretIDs(t, d, runID)[i]); got != want {
-					t.Errorf("secret %d stored as %q (%s), want %q", i, got, msg, want)
-				}
-			}
-			var said string
-			if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT string_agg(m::text, ' ') FROM bot_messages m) || (SELECT string_agg(i::text, ' ') FROM bot_mcp_app_invocations i) ||
-				(SELECT string_agg(e::text, ' ') FROM transcript_entries e) || (SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a)`).Scan(&said); err != nil {
-				t.Fatal(err)
-			}
-			assertNoLeak(t, d, runID, map[string]string{"the chat, its cards, transcript and attempts": said}, slotToken, "NEVER_LEAK_PEM", testPassword)
-		})
-	}
-}
-
-func TestBotChatMCPAppBrowserRunner(t *testing.T) {
-	t.Parallel()
-
-	t.Run("env_flag_parsing", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			in   string
-			want bool
-		}{
-			{"", false},
-			{"  ", false},
-			{"0", false},
-			{"false", false},
-			{"FALSE", false},
-			{"no", false},
-			{"off", false},
-			{"1", true},
-			{"true", true},
-			{"yes", true},
-		} {
-			if got := webtest.BrowserRequired(tc.in); got != tc.want {
-				t.Errorf("webtest.BrowserRequired(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		}
-	})
-
-	t.Run("clean_home_uv_missing_playwright", func(t *testing.T) {
-		t.Parallel()
-		if _, err := exec.LookPath("uv"); err != nil {
-			t.Skip("uv not available")
-		}
-		tmp := t.TempDir()
-		env := []string{
-			"PATH=" + os.Getenv("PATH"),
-			"HOME=" + filepath.Join(tmp, "home"),
-			"XDG_CACHE_HOME=" + filepath.Join(tmp, "xdg-cache"),
-			"UV_CACHE_DIR=" + filepath.Join(tmp, "uv-cache"),
-			"PLAYWRIGHT_BROWSERS_PATH=" + filepath.Join(tmp, "ms-playwright"),
-		}
-
-		// Ordinary run: skips cleanly without downloading when Playwright is not cached offline.
-		skipped, out, err := (webtest.PlaywrightRunner{Env: env}).Run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
-		if err != nil {
-			t.Fatalf("optional clean-home run returned error: %v (out=%q)", err, out)
-		}
-		if !skipped {
-			t.Fatalf("optional clean-home run skipped = false, want true (out=%q)", out)
-		}
-
-		// Explicitly requested run: fails meaningfully instead of skipping silently.
-		skipped, out, err = (webtest.PlaywrightRunner{Env: env, Require: true}).Run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
-		if skipped {
-			t.Fatalf("required clean-home run skipped = true, want false (out=%q)", out)
-		}
-		if err == nil {
-			t.Fatalf("required clean-home run err = nil, want non-nil")
-		}
-	})
-
-	t.Run("missing_uv", func(t *testing.T) {
-		t.Parallel()
-		missing := filepath.Join(t.TempDir(), "no-such-uv")
-		skipped, _, err := (webtest.PlaywrightRunner{UVBin: missing}).Run(t.Context(), "driver.py")
-		if err != nil || !skipped {
-			t.Fatalf("optional missing uv: skipped=%v err=%v, want skipped=true err=nil", skipped, err)
-		}
-		skipped, _, err = (webtest.PlaywrightRunner{UVBin: missing, Require: true}).Run(t.Context(), "driver.py")
-		if skipped || err == nil {
-			t.Fatalf("required missing uv: skipped=%v err=%v, want skipped=false err!=nil", skipped, err)
-		}
-	})
-
-	writeStubUV := func(t *testing.T, driverExit int) (string, string) {
-		t.Helper()
-		dir := t.TempDir()
-		logFile := filepath.Join(dir, "uv.log")
-		uvBin := filepath.Join(dir, "uv")
-		script := fmt.Sprintf(`#!/bin/sh
-set -eu
-printf '%%s\n' "$*" >> %q
-has_offline=0
-has_no_py=0
-is_probe=0
-for arg in "$@"; do
-  case "$arg" in
-    --offline) has_offline=1 ;;
-    --no-python-downloads) has_no_py=1 ;;
-    "import playwright") is_probe=1 ;;
-  esac
-done
-if [ "$has_offline" -ne 1 ] || [ "$has_no_py" -ne 1 ]; then
-  echo "missing offline flags: $*" >&2
-  exit 99
-fi
-if [ "$is_probe" -eq 1 ]; then
-  exit 0
-fi
-if [ %d -eq 0 ]; then
-  echo "ok"
-  exit 0
-fi
-echo "driver exit %d" >&2
-exit %d
-`, logFile, driverExit, driverExit, driverExit)
-		// Hold ForkLock while the stub is open for writing so a process another parallel test
-		// forks meanwhile cannot inherit the descriptor and make running it fail with
-		// "text file busy" (as in deploy/devbox/unlock_test.go's copyExe).
-		syscall.ForkLock.RLock()
-		err := os.WriteFile(uvBin, []byte(script), 0o755)
-		syscall.ForkLock.RUnlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return uvBin, logFile
-	}
-
-	t.Run("working_browser_path", func(t *testing.T) {
-		t.Parallel()
-		uvBin, logFile := writeStubUV(t, 0)
-		skipped, out, err := (webtest.PlaywrightRunner{UVBin: uvBin, Require: true}).Run(
-			t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"),
-			"http://127.0.0.1:12345", "http://localhost:12345", "someone", "test-pass",
-		)
-		if err != nil || skipped {
-			t.Fatalf("working browser path: skipped=%v err=%v out=%q", skipped, err, out)
-		}
-		if strings.TrimSpace(out) != "ok" {
-			t.Fatalf("working browser path output = %q, want ok", out)
-		}
-		logged, err := os.ReadFile(logFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("expected probe + driver invocations (2 lines), got %d:\n%s", len(lines), logged)
-		}
-		if !strings.Contains(lines[1], "bot_chat_mcp_app_browser.py") || !strings.Contains(lines[1], "http://localhost:12345") {
-			t.Fatalf("driver invocation missing expected args: %q", lines[1])
-		}
-	})
-
-	t.Run("chromium_unavailable_exit_77", func(t *testing.T) {
-		t.Parallel()
-		uvBin, _ := writeStubUV(t, 77)
-		skipped, _, err := (webtest.PlaywrightRunner{UVBin: uvBin}).Run(t.Context(), "driver.py")
-		if err != nil || !skipped {
-			t.Fatalf("optional exit 77: skipped=%v err=%v, want skipped=true err=nil", skipped, err)
-		}
-		skipped, _, err = (webtest.PlaywrightRunner{UVBin: uvBin, Require: true}).Run(t.Context(), "driver.py")
-		if skipped || err == nil {
-			t.Fatalf("required exit 77: skipped=%v err=%v, want skipped=false err!=nil", skipped, err)
-		}
-	})
-
-	t.Run("broken_driver_or_approval_fails_even_when_optional", func(t *testing.T) {
-		t.Parallel()
-		uvBin, _ := writeStubUV(t, 1)
-		for _, require := range []bool{false, true} {
-			skipped, _, err := (webtest.PlaywrightRunner{UVBin: uvBin, Require: require}).Run(t.Context(), "driver.py")
-			if skipped || err == nil {
-				t.Fatalf("require=%v exit 1: skipped=%v err=%v, want skipped=false err!=nil", require, skipped, err)
-			}
-		}
-	})
-}
-
 // With PDW_URL and PDW_KEY set but no PDW_ACCOUNT, no account may reach the operator's PDW MCP
 // server through Bot Chat (voice memos refuse the same way), so the proxy fails closed.
 func TestBotMCPPDWProxyRequiresNamedPDWAccount(t *testing.T) {
@@ -1039,328 +411,6 @@ func TestBotMCPPDWProxyRequiresNamedPDWAccount(t *testing.T) {
 	}
 }
 
-// waitingCard is one request seeded in a bot's chat for TestBotChatWaitingCardsBrowser: which kind,
-// with little to read or more than fits its box, and what the browser is to do with it.
-type waitingCard struct {
-	Kind   string   `json:"kind"` // run, dependent_run, workflow_change, bot_change, token, schedule or signoff
-	Size   string   `json:"size"` // short or long
-	ID     string   `json:"id"`
-	Decide string   `json:"decide"` // approve or reject
-	Says   []string `json:"says"`   // words the card shows before any tap
-	Risk   string   `json:"risk"`   // a warning it shows, "" for none
-}
-
-// waitingCardSeeder files requests as agents do and shows them in bots' chats. Every name in it is invented.
-type waitingCardSeeder struct {
-	h                http.Handler
-	d                dbtest.DB
-	accountID        int64
-	baseURL, hostKey string
-	n                int
-}
-
-func (s *waitingCardSeeder) post(t *testing.T, h http.Handler, path string, body any, headers map[string]string) string {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec := call(t, h, http.MethodPost, path, string(raw), headers)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST %s = %d %s", path, rec.Code, rec.Body)
-	}
-	var out struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.ID == "" {
-		t.Fatalf("POST %s: no id: %v %s", path, err, rec.Body)
-	}
-	return out.ID
-}
-
-func (s *waitingCardSeeder) propose(t *testing.T, body map[string]any) string {
-	t.Helper()
-	return s.post(t, anon(s.h), "/api/workflow-proposals", body, hostJSON(s.hostKey))
-}
-
-func (s *waitingCardSeeder) bot(t *testing.T, slug, role string) bot.Bot {
-	t.Helper()
-	raw, _ := json.Marshal(map[string]any{"slug": slug, "name": slug, "role": role, "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"})
-	rec := call(t, s.h, http.MethodPost, "/api/bots", string(raw), sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("create bot %s = %d %s", slug, rec.Code, rec.Body)
-	}
-	var b bot.Bot
-	decodeBotBody(t, rec.Body.Bytes(), &b)
-	return b
-}
-
-func (s *waitingCardSeeder) state(name, instructions string) map[string]any {
-	return map[string]any{"name": name, "description": "Waters the example garden", "definition": map[string]any{
-		"trigger": "task", "host": "host-1", "project": map[string]any{"mode": "fixed", "directory": "/w/garden"},
-		"orchestrator": map[string]any{"provider": "claude", "model": "claude-opus-5-5", "instructions": instructions},
-		"steps":        []any{map[string]any{"id": "signoff", "title": "Human sign-off", "kind": "signoff", "instructions": "Review and sign off."}},
-	}}
-}
-
-func (s *waitingCardSeeder) workflow(t *testing.T, name string) string {
-	t.Helper()
-	return s.post(t, s.h, "/api/workflows", s.state(name, "Water the beds."), sameOriginFetch)
-}
-
-func (s *waitingCardSeeder) scanID(t *testing.T, sql string, args ...any) string {
-	t.Helper()
-	var id string
-	if err := s.d.Owner.QueryRow(t.Context(), sql, args...).Scan(&id); err != nil {
-		t.Fatal(err)
-	}
-	return id
-}
-
-// longText is more than any card's box holds, with last at its end.
-func longText(last string) string {
-	var b strings.Builder
-	for i := range 30 {
-		fmt.Fprintf(&b, "Bed %d: check the soil, then water it if the top is dry.\n", i+1)
-	}
-	return b.String() + last
-}
-
-// card files one request of kind and returns it, not yet in any chat.
-func (s *waitingCardSeeder) card(t *testing.T, kind, size, decide string) waitingCard {
-	t.Helper()
-	s.n++
-	tag := fmt.Sprintf("%s %s %d", strings.ReplaceAll(kind, "_", " "), size, s.n)
-	c := waitingCard{Kind: kind, Size: size, Decide: decide}
-	last := fmt.Sprintf("LAST-LINE-%d", s.n)
-	text := "Water bed " + last
-	if size == "long" {
-		text = longText(last)
-	}
-	c.Says = []string{last}
-	switch kind {
-	case "run", "dependent_run":
-		wf := s.workflow(t, "Garden "+tag)
-		body := map[string]any{"operation": "run", "workflowId": wf, "summary": "Water " + tag, "input": text, "host": "host-1"}
-		c.Says = append(c.Says, "Water "+tag, "/w/garden", "host-1")
-		if kind == "dependent_run" {
-			body["dependsOn"] = []string{s.propose(t, map[string]any{"operation": "run", "workflowId": wf, "summary": "First " + tag, "input": "Dig", "host": "host-1"})}
-			c.Says = append(c.Says, "after another run or request")
-		}
-		c.ID = s.propose(t, body)
-	case "workflow_change":
-		wf := s.workflow(t, "Garden "+tag)
-		c.ID = s.propose(t, map[string]any{"operation": "update", "workflowId": wf, "baseVersion": 1, "summary": "Change " + tag, "reason": "Asked for " + tag, "workflow": s.state("Garden "+tag, text)})
-		c.Says = append(c.Says, "Change "+tag, "Asked for "+tag)
-	case "bot_change":
-		slug := fmt.Sprintf("gardener-%d", s.n)
-		s.bot(t, slug, "Waters the beds.")
-		c.ID = s.propose(t, map[string]any{"operation": "bot_update", "botSlug": slug, "summary": "Change " + tag, "reason": "Asked for " + tag,
-			"bot": map[string]any{"name": slug, "role": "Waters the beds.\n" + text, "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})
-		c.Says = append(c.Says, "Change "+tag, "Asked for "+tag)
-	case "token":
-		scope, scopeValue, actions := "all", "", []string{"approve"}
-		var ids []string
-		c.Says = []string{"Approve " + tag, "Every run in your account"}
-		c.Risk = "Wide scope"
-		if size == "long" {
-			names := []string{"Seeds " + tag, "Hedges " + tag, "Pond " + tag, "Compost " + tag, "Paths " + tag, "Greenhouse " + tag, "Tools " + tag, "Orchard " + last}
-			scope, actions, c.Risk = "workflows", []string{"approve", "deny", "input", "launch"}, ""
-			for _, n := range names {
-				ids = append(ids, s.workflow(t, n))
-			}
-			c.Says = append([]string{"Approve " + tag}, names...)
-		}
-		c.ID = s.scanID(t, `INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
-				requested_workflow_ids, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
-			VALUES ($1, 'host-1', 'ag-1', $2, $3, $4, coalesce($5::text[]::uuid[], '{}'), $6, 3600, $7, now() + interval '1 hour', now()) RETURNING id::text`,
-			s.accountID, "Approve "+tag, scope, scopeValue, ids, actions, "claim-"+tag)
-	case "schedule":
-		wf := s.workflow(t, "Garden "+tag)
-		c.ID = s.scanID(t, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, cron, timezone, status, created_by, updated_by, source, created_at, updated_at)
-			VALUES ($1, $2::uuid, $3, $4, '0 8 * * *', 'UTC', 'pending_approval', 'host:host-1', 'host:host-1', 'host', now(), now()) RETURNING id::text`, s.accountID, wf, "Garden "+tag, text)
-		c.Says = append(c.Says, "daily at 08:00 (UTC)", "No end date")
-	case "signoff":
-		wf := s.workflow(t, "Garden "+tag)
-		c.ID = s.scanID(t, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at)
-			VALUES ($1, $2::uuid, 1, 'host-1', $3, $4, 'Water', 0, 'waiting', now(), now()) RETURNING id::text`, s.accountID, wf, fmt.Sprintf("ag-garden-%d", s.n), "Release "+tag)
-		if _, err := s.d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at) VALUES ($1, $2::uuid, 'ask', 0, $3, now())`, s.accountID, c.ID, text); err != nil {
-			t.Fatal(err)
-		}
-		c.Says = append(c.Says, "Release "+tag, "Human sign-off")
-	default:
-		t.Fatalf("no such kind %q", kind)
-	}
-	return c
-}
-
-// show puts cards in b's chat, one message each, the last the newest.
-func (s *waitingCardSeeder) show(t *testing.T, b bot.Bot, cards []waitingCard) {
-	t.Helper()
-	for i, c := range cards {
-		tool, field, path := "show_proposal", "approvalURL", "/workflow-proposals/"
-		switch c.Kind {
-		case "token":
-			tool, field, path = "show_agent_token", "agentTokenURL", "/agent-tokens#token-"
-		case "schedule":
-			tool, field, path = "show_schedule", "scheduleURL", "/schedules/"
-		case "signoff":
-			tool, field, path = "show_signoff", "signoffURL", "/workflow-runs/"
-		}
-		result, _ := json.Marshal(map[string]string{"id": c.ID, field: s.baseURL + path + c.ID})
-		if _, err := s.d.Owner.Exec(t.Context(), `WITH m AS (
-				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
-			)
-			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
-			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', $6, $7::jsonb FROM m`,
-			s.accountID, b.ID, b.DefaultThreadID, "This waits on you: "+strings.ReplaceAll(c.Kind, "_", " ")+".", len(cards)-i, tool, string(result)); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-// decided is what the database says became of a card's request.
-func (s *waitingCardSeeder) decided(t *testing.T, c waitingCard) string {
-	t.Helper()
-	switch c.Kind {
-	case "token":
-		return s.scanID(t, `SELECT status FROM agent_approval_tokens WHERE id = $1`, c.ID)
-	case "schedule":
-		return s.scanID(t, `SELECT status FROM workflow_schedules WHERE id = $1`, c.ID)
-	case "signoff":
-		return s.scanID(t, `SELECT string_agg(kind, ',' ORDER BY id) FROM workflow_run_events WHERE run_id = $1::uuid`, c.ID)
-	}
-	return s.scanID(t, `SELECT effective_status FROM workflow_proposal_status WHERE id = $1`, c.ID)
-}
-
-var waitingCardKinds = []string{"run", "dependent_run", "workflow_change", "bot_change", "token", "schedule", "signoff"}
-
-// waitingCardServer is a server a browser can open, with host-1 enrolled and reporting.
-func waitingCardServer(t *testing.T) *waitingCardSeeder {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseURL := "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
-		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
-	})
-	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
-	srv.Start()
-	t.Cleanup(srv.Close)
-	hostKey := keyOf(t, h, "host-1")
-	report := wfReport()
-	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
-		t.Fatal(ack.Error)
-	}
-	return &waitingCardSeeder{h: h, d: d, accountID: h.(*testServer).acct.ID, baseURL: baseURL, hostKey: hostKey}
-}
-
-// TestBotChatWaitingCardsBrowser approves and rejects every kind of approval card in a bot's chat,
-// short and long, on a phone and on a desktop, with one tap and none before it, and reads each
-// decision from the database (testdata/bot_chat_waiting_cards_browser.py says what else it checks).
-// Each view/decision matrix slice and the edge-case bundle runs in parallel on its own isolated server
-// and database so the browser run finishes in ~30-40s instead of ~140s serially.
-func TestBotChatWaitingCardsBrowser(t *testing.T) {
-	t.Parallel()
-	runner := webtest.PlaywrightRunner{Require: webtest.BrowserRequired(os.Getenv(webtest.BrowserEnv))}
-	if skipped, reason, err := runner.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	} else if skipped {
-		t.Skip(reason)
-	}
-	type chat struct {
-		Slug  string        `json:"slug"`
-		View  string        `json:"view,omitempty"`
-		Cards []waitingCard `json:"cards"`
-	}
-	// Not now on a schedule or a sign-off only puts the card off: the request still waits.
-	want := map[string]map[string]string{
-		"approve": {"token": "approved", "schedule": "active", "signoff": "ask,reply,signoff_approved", "": "applied"},
-		"reject":  {"token": "denied", "schedule": "pending_approval", "signoff": "ask", "": "rejected"},
-	}
-	runPlan := func(t *testing.T, s *waitingCardSeeder, payload map[string]any) {
-		t.Helper()
-		plan, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		planFile := filepath.Join(t.TempDir(), "plan.json")
-		if err := os.WriteFile(planFile, plan, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		skipped, out, err := runner.RunDriver(t.Context(), filepath.Join("testdata", "bot_chat_waiting_cards_browser.py"), s.baseURL, "someone", testPassword, planFile)
-		if skipped {
-			t.Skip(out)
-		}
-		if err != nil {
-			t.Error(err) // with what the driver printed; what the database says still helps
-		} else {
-			t.Log(strings.TrimSpace(out))
-		}
-	}
-	checkDecided := func(t *testing.T, s *waitingCardSeeder, c chat) {
-		t.Helper()
-		for _, card := range c.Cards {
-			w, ok := want[card.Decide][card.Kind]
-			if !ok {
-				w = want[card.Decide][""]
-			}
-			if got := s.decided(t, card); got != w {
-				t.Errorf("%s: %s %s: the database says %q, want %q", c.Slug, card.Kind, card.Size, got, w)
-			}
-		}
-	}
-
-	for _, view := range []string{"phone", "desktop"} {
-		for _, decide := range []string{"approve", "reject"} {
-			name := view + "-" + decide
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				s := waitingCardServer(t)
-				c := chat{Slug: name, View: view}
-				for _, kind := range waitingCardKinds {
-					for _, size := range []string{"short", "long"} {
-						c.Cards = append(c.Cards, s.card(t, kind, size, decide))
-					}
-				}
-				s.show(t, s.bot(t, c.Slug, "Shows cards."), c.Cards)
-				runPlan(t, s, map[string]any{"chats": []chat{c}})
-				checkDecided(t, s, c)
-			})
-		}
-	}
-
-	t.Run("edge-cases", func(t *testing.T) {
-		t.Parallel()
-		s := waitingCardServer(t)
-		broken := chat{Slug: "broken-panel", Cards: []waitingCard{s.card(t, "run", "short", "approve")}}
-		s.show(t, s.bot(t, broken.Slug, "Shows a card."), broken.Cards)
-
-		// Too many lines change for the card to show them.
-		s.bot(t, "large-garden", strings.Repeat("a\n", 900)+"end")
-		tooLarge := waitingCard{Kind: "bot_change", ID: s.propose(t, map[string]any{"operation": "bot_update", "botSlug": "large-garden", "summary": "Change everything",
-			"bot": map[string]any{"name": "large-garden", "role": strings.Repeat("b\n", 900) + "end", "provider": "claude", "model": "claude-opus-5-5", "bgProvider": "claude", "bgModel": "claude-haiku-5-5"}})}
-		s.show(t, s.bot(t, "large-request", "Shows a card."), []waitingCard{tooLarge})
-
-		var many []waitingCard
-		for len(many) < 24 {
-			many = append(many, s.card(t, []string{"run", "workflow_change", "schedule"}[len(many)%3], "short", ""))
-		}
-		s.show(t, s.bot(t, "long-chat", "Shows many cards."), many)
-
-		runPlan(t, s, map[string]any{"broken": broken, "large": "large-request", "long": "long-chat", "longCount": len(many)})
-		checkDecided(t, s, broken)
-		for _, card := range append(many, tooLarge) {
-			if got := s.decided(t, card); got != "pending" && got != "pending_approval" {
-				t.Errorf("a card nobody decided: %s is %q", card.Kind, got)
-			}
-		}
-	})
-}
-
 // TestBotChatCardPanelsRefuse: the panel a waiting card frames at once still decides nothing for
 // another site, without its signed link, with a link of another request or one that has ended, or on
 // the signed-in routes without a session. Each request then waits as before.
@@ -1370,8 +420,8 @@ func TestBotChatCardPanelsRefuse(t *testing.T) {
 	key := deriveEmbedSignKey(Config{EmbedSigningKey: []byte("test-embed-signing-key-32-bytes!!")})
 	now := time.Now()
 	link := func(scope, id string, expires time.Time) string {
-		sig := embedTokenMAC(key, scope, s.accountID, id, now.UnixMilli(), expires.Unix())
-		return fmt.Sprintf("v1.%d.%d.%d.%s", s.accountID, now.UnixMilli(), expires.Unix(), base64.RawURLEncoding.EncodeToString(sig))
+		sig := embedTokenMAC(key, scope, s.AccountID, id, now.UnixMilli(), expires.Unix())
+		return fmt.Sprintf("v1.%d.%d.%d.%s", s.AccountID, now.UnixMilli(), expires.Unix(), base64.RawURLEncoding.EncodeToString(sig))
 	}
 	for kind, p := range map[string]struct{ page, form, api string }{
 		"run":      {"/embed/workflow-proposals/", "/embed/form/workflow-proposals/", "/api/workflow-proposals/"},
@@ -1379,20 +429,20 @@ func TestBotChatCardPanelsRefuse(t *testing.T) {
 		"token":    {"/embed/agent-tokens/", "/embed/form/agent-tokens/", "/api/agent-tokens/"},
 		"signoff":  {"/embed/signoffs/", "/embed/form/signoffs/", ""},
 	} {
-		c := s.card(t, kind, "short", "")
-		before, scope, query := s.decided(t, c), embedScopeProposal, ""
+		c := s.Card(t, kind, "short", "")
+		before, scope, query := s.Decided(t, c), embedScopeProposal, ""
 		switch kind {
 		case "schedule":
 			scope = embedScopeSchedule
 		case "token":
 			scope = embedScopeAgentToken
 		case "signoff":
-			ask := s.scanID(t, `SELECT id::text FROM workflow_run_events WHERE run_id = $1::uuid AND kind = 'ask'`, c.ID)
+			ask := s.ScanID(t, `SELECT id::text FROM workflow_run_events WHERE run_id = $1::uuid AND kind = 'ask'`, c.ID)
 			scope, query = signoffScope(parseAsk(ask)), "&ask="+ask
 		}
 		good := link(scope, c.ID, now.Add(time.Hour))
 		page := func(tok string) string {
-			rec := call(t, anon(s.h), http.MethodGet, p.page+c.ID+"?compact=1"+query+"&token="+url.QueryEscape(tok), "", nil)
+			rec := call(t, anon(s.Handler), http.MethodGet, p.page+c.ID+"?compact=1"+query+"&token="+url.QueryEscape(tok), "", nil)
 			return rec.Body.String()
 		}
 		shown := page(good)
@@ -1402,9 +452,18 @@ func TestBotChatCardPanelsRefuse(t *testing.T) {
 		_, version, _ := strings.Cut(shown, `name="version" value="`)
 		version, _, _ = strings.Cut(version, `"`)
 		form := func(tok string) string {
-			return url.Values{"token": {tok}, "version": {version}, "password": {testPassword}, "compact": {"1"}}.Encode()
+			fields := url.Values{"token": {tok}, "compact": {"1"}}
+			if kind == "run" {
+				fields.Set("revision", "1")
+			} else {
+				fields.Set("version", version)
+			}
+			if kind == "signoff" {
+				fields.Set("password", testPassword)
+			}
+			return fields.Encode()
 		}
-		here := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": s.baseURL, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
+		here := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": s.BaseURL, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
 		elsewhere := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}
 		ended := link(scope, c.ID, now.Add(-time.Minute))
 		for name, try := range map[string]struct {
@@ -1417,7 +476,7 @@ func TestBotChatCardPanelsRefuse(t *testing.T) {
 			"another request's":    {link(scope, "11111111-2222-4333-8444-555555555555", now.Add(time.Hour)), here, http.StatusUnauthorized},
 			"a link that is ended": {ended, here, http.StatusUnauthorized},
 		} {
-			if rec := call(t, anon(s.h), http.MethodPost, p.form+c.ID+"/approve", form(try.tok), try.headers); rec.Code != try.want {
+			if rec := call(t, anon(s.Handler), http.MethodPost, p.form+c.ID+"/approve", form(try.tok), try.headers); rec.Code != try.want {
 				t.Errorf("%s, %s: approve = %d %s, want %d", kind, name, rec.Code, rec.Body, try.want)
 			}
 		}
@@ -1425,11 +484,11 @@ func TestBotChatCardPanelsRefuse(t *testing.T) {
 			t.Errorf("%s: an ended link's panel: %s", kind, body)
 		}
 		if p.api != "" {
-			if rec := call(t, anon(s.h), http.MethodPost, p.api+c.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusUnauthorized {
+			if rec := call(t, anon(s.Handler), http.MethodPost, p.api+c.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusUnauthorized {
 				t.Errorf("%s: approve without a session = %d, want 401", kind, rec.Code)
 			}
 		}
-		if after := s.decided(t, c); after != before {
+		if after := s.Decided(t, c); after != before {
 			t.Errorf("%s went from %q to %q", kind, before, after)
 		}
 	}

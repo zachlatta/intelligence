@@ -744,6 +744,8 @@ export interface NeedsShownRequest {
 
 export interface NeedsYouRow {
   exposureRevision?: number;
+  passReason?: string;
+  card?: BotStreamCard | undefined;
   kind: string;
   id: string;
   botId: string;
@@ -777,7 +779,13 @@ export interface NeedsYouRow {
   postRequestId: string;
 }
 
+export interface BotGroupResult {
+  members: string[];
+  cards: BotStreamCard[];
+}
+
 export interface NeedsYou {
+  groupResults?: BotGroupResult[];
   items: NeedsYouRow[];
   total: number;
   recent: number;
@@ -908,6 +916,7 @@ export interface BotStreamCard {
   resourceUri: string;
   toolName?: string;
   appUrl: string;
+  _meta?: Record<string, Record<string, string>> | undefined;
   structuredContent?: Record<string, unknown> | undefined;
 }
 

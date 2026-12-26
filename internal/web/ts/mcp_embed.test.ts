@@ -20,7 +20,7 @@ function pendingEmbedHTML(withSecret = false): string {
       data-proposal-id="${PROPOSAL_ID}"
       data-token="${EMBED_TOKEN}"
       data-status="pending"
-      data-operation="run"
+      data-operation="run" data-revision="1"
       data-decided="">
       ${withSecret ? `<input id="secret-API_KEY" type="password" name="secret:API_KEY" form="approve-form" data-secret-name="API_KEY">` : ""}
       <div class="actions">
@@ -61,6 +61,7 @@ describe("mcp_embed.ts", () => {
     }) as typeof fetch;
 
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
 
     (document.getElementById("secret-API_KEY") as unknown as HTMLInputElement).value = "shh-value";
     const approveForm = document.getElementById("approve-form") as unknown as HTMLFormElement;
@@ -73,7 +74,7 @@ describe("mcp_embed.ts", () => {
     expect(calls[0]!.init?.credentials).toBe("omit");
     expect((calls[0]!.init?.headers as Record<string, string>)["X-Embed-Token"]).toBe(EMBED_TOKEN);
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({
-      secrets: [{ name: "API_KEY", value: "shh-value" }],
+      revision: 1, secrets: [{ name: "API_KEY", value: "shh-value" }],
     });
     expect(posted).toContainEqual({
       type: "intelligence:embed-decided",
@@ -93,9 +94,10 @@ describe("mcp_embed.ts", () => {
       return new Response("Try again", { status: 500 });
     }) as typeof fetch;
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     document.getElementById("approve-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await tick();
-    expect(JSON.parse(body)).toEqual({ acceptNoLogins: true });
+    expect(JSON.parse(body)).toEqual({ revision: 1, acceptNoLogins: true });
   });
 
   test("single-click Reject submits immediately with optional reason and presigned token", async () => {
@@ -117,6 +119,7 @@ describe("mcp_embed.ts", () => {
     }) as typeof fetch;
 
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
 
     (document.getElementById("reject-reason") as unknown as HTMLInputElement).value = "Not needed";
     const rejectForm = document.getElementById("reject-form") as unknown as HTMLFormElement;
@@ -128,7 +131,7 @@ describe("mcp_embed.ts", () => {
     expect(calls[0]!.init?.method).toBe("POST");
     expect(calls[0]!.init?.credentials).toBe("omit");
     expect((calls[0]!.init?.headers as Record<string, string>)["X-Embed-Token"]).toBe(EMBED_TOKEN);
-    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ reason: "Not needed" });
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ revision: 1, reason: "Not needed" });
     expect(posted).toContainEqual({
       type: "intelligence:embed-decided",
       proposalId: PROPOSAL_ID,
@@ -150,6 +153,7 @@ describe("mcp_embed.ts", () => {
     }) as typeof fetch;
 
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
 
     const approveForm = document.getElementById("approve-form") as unknown as HTMLFormElement;
     const first = new Event("submit", { bubbles: true, cancelable: true });
@@ -175,6 +179,7 @@ describe("mcp_embed.ts", () => {
       });
 
       loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
       await tick();
 
       expect(posted).toContainEqual({ type: "intelligence:embed-unavailable", reason: `link-${state}` });
@@ -204,6 +209,7 @@ describe("mcp_embed.ts", () => {
     }) as typeof fetch;
 
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     (document.getElementById("approve-form") as unknown as HTMLFormElement).dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await tick();
 
@@ -235,6 +241,7 @@ describe("mcp_embed.ts", () => {
       return new Response("{}", { status: 200 });
     }) as unknown as typeof fetch;
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     await tick();
     expect(posted).toContainEqual({ type: "intelligence:embed-ready", version: "abc" });
     const form = document.getElementById("decide-form") as unknown as HTMLFormElement;
@@ -256,6 +263,7 @@ describe("mcp_embed.ts", () => {
     const after: unknown[] = [];
     Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => after.push(msg) } });
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     await tick();
     expect(after).toContainEqual({ type: "intelligence:embed-decided", agentTokenId: id, decision: "deny" });
   });
@@ -274,6 +282,7 @@ describe("mcp_embed.ts", () => {
     const posted: unknown[] = [];
     Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     await tick();
     const timeEl = document.querySelector("time");
     expect(timeEl?.textContent).not.toContain("2026-12-22T18:24:16Z");
@@ -294,6 +303,7 @@ describe("mcp_embed.ts", () => {
     Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
     globalThis.fetch = (async () => new Response("Not allowed", { status: 403 })) as unknown as typeof fetch;
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     await tick();
     (document.getElementById("approve-form") as unknown as HTMLFormElement).dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await tick();
@@ -311,6 +321,7 @@ describe("mcp_embed.ts", () => {
     const tokenPosted: unknown[] = [];
     Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => tokenPosted.push(msg) } });
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     await tick();
     expect(tokenPosted).toContainEqual({ type: "intelligence:embed-failed", agentTokenId: tokenID });
     await dom.cleanup();
@@ -326,6 +337,7 @@ describe("mcp_embed.ts", () => {
     const signoffPosted: unknown[] = [];
     Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => signoffPosted.push(msg) } });
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     await tick();
     expect(signoffPosted).toContainEqual({ type: "intelligence:embed-failed", runId: runID });
   });
@@ -345,9 +357,10 @@ describe("mcp_embed.ts", () => {
     Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
     const field = (id: string): HTMLInputElement => document.getElementById(id) as unknown as HTMLInputElement;
     for (const id of ["secret-a", "secret-b", "approve-password"]) {
-      Object.defineProperty(field(id), "value", { get: () => { throw new Error("the script read " + id); } });
+      Object.defineProperty(field(id), "value", { set: (value: string) => expect(value).toBe(""), get: () => { throw new Error("the script read " + id); } });
     }
     loadTSModule("mcp_embed.ts");
+    await new Promise((resolve) => setTimeout(resolve, 410));
     const [a, b] = [...document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]")];
     a!.click();
     b!.click();
@@ -368,6 +381,31 @@ describe("mcp_embed.ts", () => {
     expect(submit()).toBe(true);
     expect(submit()).toBe(false);
     await tick();
-    expect(posted.every((m) => /^intelligence:embed-(ready|height)$/.test((m as { type: string }).type))).toBe(true);
+    expect(posted.every((m) => /^intelligence:embed-(ready|height|activity)$/.test((m as { type: string }).type))).toBe(true);
   });
 });
+
+for (const [kind, action] of [["schedule", "delete"], ["agent_token", "revoke"]]) {
+  test(action + " requires a settled confirmation before one submission", async () => {
+    dom = installDom({ url: "https://intel.example.test/embed/", html: `<body><div id="embed" data-kind="${kind}" data-state="ready">
+      <form data-native method="post"><button type="submit" data-action="${action}" data-confirm="Confirm?">Continue</button></form></div></body>` });
+    loadTSModule("mcp_embed.ts");
+    let sent = 0;
+    document.querySelector("form")!.addEventListener("submit", (e) => {
+      if (!e.defaultPrevented) sent++;
+      e.preventDefault();
+    });
+    const button = document.querySelector("button")!;
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    button.click();
+    button.click();
+    expect(button.textContent).toBe("Confirm?");
+    expect(sent).toBe(0);
+    expect(button.disabled).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    button.click();
+    button.click();
+    expect(sent).toBe(1);
+    await tick();
+  });
+}
