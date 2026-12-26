@@ -80,7 +80,7 @@ const idleSnapshot = `WITH RECURSIVE tree AS (
  EXISTS(SELECT 1 FROM hosts h WHERE h.name=$1 AND h.connected AND h.status_error=''
    AND h.stream_id IS NOT NULL AND h.last_seen > $3::timestamptz-interval '1 minute'
    AND h.report_received_at > $3::timestamptz-interval '1 minute'),
- EXISTS(SELECT 1 FROM tree WHERE id=$2 AND status='idle'),
+ coalesce((SELECT status FROM tree WHERE id=$2),''),
  EXISTS(SELECT 1 FROM tree WHERE (id<>$2 AND status IN ('running','initializing')) OR attention_reason='permission')
  OR EXISTS(SELECT 1 FROM permission_resolutions p JOIN tree t ON p.host=t.host AND p.agent_id=t.id
    WHERE p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL),
@@ -136,6 +136,34 @@ func parkedWake(ctx context.Context, tx pgx.Tx, r run, now time.Time) (*failedWa
 		return nil, err
 	}
 	return &w, nil
+}
+
+type paseoRecovery struct {
+	wake    *failedWake
+	stopped string
+}
+
+// A closed agent can still be parked. Check for a lost wake first so its retry
+// keeps the original sub-agents and grace period. Only that case permits a missing agent.
+func recoveryFor(ctx context.Context, tx pgx.Tx, r run, now time.Time, status string) (*paseoRecovery, error) {
+	if status == "closed" || status == "" {
+		wake, err := parkedWake(ctx, tx, r, now)
+		if err != nil {
+			return nil, err
+		}
+		if wake != nil {
+			return &paseoRecovery{wake: wake}, nil
+		}
+	}
+	switch status {
+	case "idle":
+		return &paseoRecovery{}, nil
+	case "closed":
+		return &paseoRecovery{stopped: "the orchestrator was closed"}, nil
+	case "error":
+		return &paseoRecovery{stopped: "the orchestrator stopped with an error"}, nil
+	}
+	return nil, nil
 }
 
 // dropStrandedSends fails the messages to r's orchestrator that wait for one that failed: the host
@@ -198,9 +226,9 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	if err := dropStrandedSends(ctx, tx, r, now); err != nil {
 		return err
 	}
-	var fresh, idle, blocked, pending bool
-	var observation string
-	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID).Scan(&fresh, &idle, &blocked, &pending, &observation); err != nil {
+	var fresh, blocked, pending bool
+	var status, observation string
+	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 		return err
 	}
 	var previous string
@@ -221,19 +249,18 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	if modelWait {
 		return nil
 	}
-	var wake *failedWake
-	if fresh && !idle && !blocked && !starting {
-		if wake, err = parkedWake(ctx, tx, r, now); err != nil {
+	var recovery *paseoRecovery
+	if fresh && !blocked && !starting {
+		if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
 			return err
 		}
 	}
-	eligible := fresh && (idle || wake != nil) && !blocked && !starting
-	if event == nil || !eligible {
+	if event == nil || recovery == nil {
 		_, err := tx.Exec(ctx, "UPDATE workflow_runs SET idle_since=NULL,idle_observation='' WHERE id=$1", r.ID)
 		return err
 	}
 	observation += ":" + strconv.FormatInt(*event, 10)
-	if wake != nil {
+	if wake := recovery.wake; wake != nil {
 		observation += ":" + wake.Command // each failure gets its own grace: a late result may still come
 	}
 	if since == nil || observation != previous {
@@ -246,9 +273,11 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	reason := "Stalled: orchestrator remained idle without progress after two continuation attempts. Inspect worker outcomes before continuing."
 	action, attempt := decideStallAction(true, true, count, now.Sub(*since))
-	if wake != nil {
+	if wake := recovery.wake; wake != nil {
 		reason = "Stalled: the message to wake the parked orchestrator failed, and so did the one sent again. Check the host's Paseo daemon, then Resume wakes it again."
 		action, attempt = decideParkedAction(wake.Retried, count, now.Sub(*since))
+	} else if recovery.stopped != "" {
+		reason = "Stalled: " + recovery.stopped + ". Two continuation attempts made no progress. Inspect worker outcomes before continuing."
 	}
 	switch action {
 	case stallWait, stallClearIdle:
@@ -260,14 +289,14 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='stalled',error=$2,updated_at=$3 WHERE id=$1`, r.ID, reason, now)
 		return err
 	case stallContinue:
-		return e.continueRun(ctx, tx, r, *event, attempt, wake)
+		return e.continueRun(ctx, tx, r, *event, attempt, recovery)
 	}
 	return nil
 }
 
-// continueRun asks r's orchestrator to continue the current step: an idle one, or with wake a parked
-// one whose wake-up failed.
-func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64, attempt int, wake *failedWake) error {
+// continueRun asks the existing orchestrator to continue the current step.
+// Container runs use the default prompt and pass nil for recovery.
+func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64, attempt int, recovery *paseoRecovery) error {
 	d, err := e.fillModels(ctx, tx, r, r.Step)
 	if err != nil {
 		return err
@@ -286,13 +315,17 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	if err != nil {
 		return err
 	}
-	text := withRedelivery(lost, "Continue this workflow in the same turn. Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"+step+sameTurnReminder)
+	prompt := "Continue this workflow in the same turn. "
 	note := fmt.Sprintf("Continuation %d of 2: asked the existing orchestrator to continue the current step.", attempt)
-	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: "queue"}
-	if wake != nil {
+	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Behavior: "queue"}
+	if recovery != nil && recovery.wake != nil {
 		note = "Woke the parked orchestrator again: the message meant to wake it had failed."
-		msg.UnparkAgents = wake.Unpark
+		msg.UnparkAgents = recovery.wake.Unpark
+	} else if recovery != nil && recovery.stopped != "" {
+		prompt = "Paseo reported that " + recovery.stopped + ". Continue this workflow at the current step. "
+		note = fmt.Sprintf("Continuation %d of 2: %s. Inspect worker outcomes before continuing.", attempt, recovery.stopped)
 	}
+	msg.Text = withRedelivery(lost, prompt+"Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"+step+sameTurnReminder)
 	args, _ := json.Marshal(msg)
 	if err := goesOn(ctx, tx, r.ID); err != nil {
 		return err
@@ -336,19 +369,20 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if r.Runtime != RuntimePaseo {
 			return conflict("this run is on the %s runtime, which Resume cannot continue", r.Runtime)
 		}
-		var fresh, idle, blocked, pending bool
-		var observation string
-		if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, e.Now(), r.WorkspaceID).Scan(&fresh, &idle, &blocked, &pending, &observation); err != nil {
+		var fresh, blocked, pending bool
+		var status, observation string
+		now := e.Now()
+		if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 			return err
 		}
-		var wake *failedWake
-		if fresh && !idle && !blocked && !pending {
-			if wake, err = parkedWake(ctx, tx, r, e.Now()); err != nil {
+		var recovery *paseoRecovery
+		if fresh && !blocked && !pending {
+			if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
 				return err
 			}
 		}
-		if !fresh || (!idle && wake == nil) || blocked || pending {
-			return conflict("Resume needs a fresh online host, an idle orchestrator (or a parked one whose wake-up failed), no active or permission-blocked worker, no pending command and no agent waiting for a working login. Inspect the existing agents first.")
+		if recovery == nil {
+			return conflict("Resume needs a fresh online host and an orchestrator reported as idle, closed or in error, or a parked one whose wake-up failed. Check for active workers, permission blocks, pending commands or agents waiting for a working login.")
 		}
 		resumeText := "Resumed the existing orchestrator."
 		if actor := apiActorFrom(ctx); actor.KeyID != "" {
@@ -361,7 +395,7 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if err := tx.QueryRow(ctx, "SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1", r.ID).Scan(&event); err != nil {
 			return err
 		}
-		if err := e.continueRun(ctx, tx, r, event, 1, wake); err != nil {
+		if err := e.continueRun(ctx, tx, r, event, 1, recovery); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status='running',error='',updated_at=$2,idle_since=NULL,idle_observation='' WHERE id=$1`, r.ID, e.Now())

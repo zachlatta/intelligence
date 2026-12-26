@@ -386,7 +386,19 @@ func TestAnExpiredWakeUpOfAParkedOrchestratorIsRetried(t *testing.T) {
 func TestAParkedOrchestratorWhoseRetryFailsStallsAndResumes(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
-	p := newParkedWake(t, f, false)
+	for _, status := range []string{"missing", "closed"} {
+		t.Run(status, func(t *testing.T) {
+			p := newParkedWake(t, f, false)
+			if status == "closed" {
+				p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "closed"}}
+			}
+			checkFailedWake(t, p)
+		})
+	}
+}
+
+func checkFailedWake(t *testing.T, p *parkedWake) {
+	f := p.f
 	resume := func(want int) {
 		t.Helper()
 		if r := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+p.run+"/resume", `{}`, sameOriginFetch); r.Code != want {
@@ -396,7 +408,11 @@ func TestAParkedOrchestratorWhoseRetryFailsStallsAndResumes(t *testing.T) {
 	stalls := func() {
 		t.Helper()
 		p.tick(t, 0)
-		p.tick(t, 2*time.Minute)
+		p.tick(t, time.Minute)
+		if got := runField(t, f.h, p.run, "status"); got != workflow.Running {
+			t.Fatalf("stalled before the grace period ended: %v", got)
+		}
+		p.tick(t, time.Minute)
 		if r := readRun(t, f.h, p.run); r["status"] != workflow.Stalled || !strings.Contains(r["error"].(string), "parked") {
 			t.Fatalf("run = %v %v, want stalled for its parked orchestrator", r["status"], r["error"])
 		}
@@ -404,6 +420,10 @@ func TestAParkedOrchestratorWhoseRetryFailsStallsAndResumes(t *testing.T) {
 	failCommand(t, p.b, p.wake, "not connected to the Paseo daemon")
 	p.tick(t, 0)
 	p.tick(t, 2*time.Minute)
+	var note string
+	if err := f.d.Owner.QueryRow(t.Context(), "SELECT text FROM workflow_run_events WHERE run_id=$1 AND kind='continuation'", p.run).Scan(&note); err != nil || !strings.Contains(note, "Woke the parked orchestrator again") {
+		t.Fatalf("parked continuation: %q (%v)", note, err)
+	}
 	failCommand(t, p.b, p.wantRetry(t, parkedReply), "not connected to the Paseo daemon")
 	stalls()
 	p.tick(t, time.Hour)
@@ -454,6 +474,21 @@ func TestTheWatchdogWakesNobodyOnABoxBeingTornDown(t *testing.T) {
 	}
 }
 
+// A message after the failed wake rules out a parked retry. If the orchestrator then
+// stays closed, the ordinary watchdog can still ask it to continue.
+func TestClosedAfterWakeArrivedUsesOrdinaryContinuation(t *testing.T) {
+	t.Parallel()
+	p := newParkedWake(t, newStallFixture(t), false)
+	failCommand(t, p.b, p.wake, "the daemon stopped answering")
+	p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "closed", LastUserMessageAt: p.f.clock.Now().Add(time.Second)}}
+	p.tick(t, time.Second)
+	p.tick(t, 2*time.Minute)
+	var a hostclient.AgentArgs
+	if err := json.Unmarshal(p.b.command().Args, &a); err != nil || len(a.UnparkAgents) != 0 || !strings.Contains(a.Text, "closed") {
+		t.Fatalf("expected ordinary continuation, got %+v (%v)", a, err)
+	}
+}
+
 // Only a failed wake-up with nothing since is retried: a parked orchestrator that is parked for a
 // reason, or that the message did reach, gets no message and its run is not marked stalled.
 func TestAParkedOrchestratorIsLeftAloneUnlessItsWakeUpFailed(t *testing.T) {
@@ -478,9 +513,6 @@ func TestAParkedOrchestratorIsLeftAloneUnlessItsWakeUpFailed(t *testing.T) {
 			p.exec(t, `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, at, item)
 				VALUES ('host-1', 'orch-1', 1, 1, $1, '{"type":"user_message","text":"woken"}')`, f.clock.Now().Add(time.Second))
 		}},
-		"closed after it arrived": {set: func(_ *testing.T, p *parkedWake) {
-			p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "closed", LastUserMessageAt: f.clock.Now().Add(time.Second)}}
-		}},
 		"pending command": {set: func(t *testing.T, p *parkedWake) {
 			p.exec(t, `INSERT INTO commands (host, kind, args, status, created_at, expires_at)
 				VALUES ('host-1', 'send_message', '{"agentId":"orch-1","text":"go on"}', 'queued', $1, $2)`, f.clock.Now(), f.clock.Now().Add(24*time.Hour))
@@ -490,6 +522,7 @@ func TestAParkedOrchestratorIsLeftAloneUnlessItsWakeUpFailed(t *testing.T) {
 			p.exec(t, `UPDATE workflow_runs SET activity_waiting_on=$2 WHERE id=$1`, p.run, other)
 		}},
 		"model wait": {set: func(t *testing.T, p *parkedWake) {
+			p.rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "closed"}}
 			p.exec(t, `WITH g AS (INSERT INTO model_groups (account_id, name, token) SELECT account_id, 'Everyday', 'everyday_model' FROM workflow_runs WHERE id=$1 RETURNING id)
 				INSERT INTO workflow_model_waits (account_id, run_id, host, step, group_id, token, since, last_checked_at)
 				SELECT r.account_id, r.id, r.host, r.step, g.id, 'everyday_model', $2, $2 FROM workflow_runs r, g WHERE r.id=$1`, p.run, f.clock.Now())

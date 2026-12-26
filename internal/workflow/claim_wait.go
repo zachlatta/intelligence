@@ -287,12 +287,12 @@ func (e *Engine) idleWaiter(ctx context.Context, tx pgx.Tx, r run) (bool, error)
 	if r.Status != Running || r.Runtime == RuntimeContainer || r.Orchestrator == "" || r.skipsQueue() {
 		return false, nil
 	}
-	var fresh, idle, blocked, pending bool
-	var observation string
-	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, e.Now(), r.WorkspaceID).Scan(&fresh, &idle, &blocked, &pending, &observation); err != nil {
+	var fresh, blocked, pending bool
+	var status, observation string
+	if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, e.Now(), r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 		return false, err
 	}
-	if !fresh || !idle || blocked || pending {
+	if !fresh || status != "idle" || blocked || pending {
 		return false, nil
 	}
 	var inTestLine bool

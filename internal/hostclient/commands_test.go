@@ -581,16 +581,24 @@ func TestAQueuedMessageWaitsForTheTurnToEndAndQueuedOnesGoInOrder(t *testing.T) 
 	}
 }
 
-func TestAQueuedMessageToAnIdleAgentGoesAtOnce(t *testing.T) {
+func TestAQueuedMessageToAnInactiveAgentGoesAtOnce(t *testing.T) {
 	t.Parallel()
-	d := daemon(t) // a2 is idle
-	w := watcher(t, d)
-	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
-	if _, err := execute(t, w, SendMessageKind, `{"agentId":"a2","text":"now","behavior":"queue"}`); err != nil {
-		t.Fatal(err)
-	}
-	if r := d.Requests("send_agent_message_request"); len(r) != 1 || r[0]["activeTurnBehavior"] != "steer" {
-		t.Errorf("requests = %v", r)
+	for _, status := range []string{"idle", "closed", "error"} {
+		t.Run(status, func(t *testing.T) {
+			d := daemon(t)
+			d.SetAgents(paseotest.Agent("a2", "w1", status))
+			w := watcher(t, d)
+			eventually(t, w, status, func(s PaseoStatus) bool {
+				return s.Connected && len(s.Agents) == 1 && s.Agents[0].Status == status
+			})
+			// No further agent update arrives to release a waiting message.
+			if _, err := execute(t, w, SendMessageKind, `{"agentId":"a2","text":"now","behavior":"queue"}`); err != nil {
+				t.Fatal(err)
+			}
+			if r := d.Requests("send_agent_message_request"); len(r) != 1 || r[0]["activeTurnBehavior"] != "steer" || r[0]["agentId"] != "a2" || r[0]["text"] != "now" {
+				t.Errorf("requests = %v", r)
+			}
+		})
 	}
 }
 

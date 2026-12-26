@@ -2782,9 +2782,9 @@ agent snapshot changes and stale/offline hosts reset the idle window; pending co
 reconciliation until they clear. No gate is skipped and no replacement agent starts. Hosts send
 a full snapshot every 30 seconds; the watchdog requires a heartbeat and a report received within
 the last minute. Older host clients must update before their idle runs can be recovered.
-Provider-error, closed or missing orchestrators require inspection of the agent/provider;
-automatic recovery handles idle orchestrators, and parked ones whose wake-up failed (next), and
-does not restart or replace them.
+The same schedule applies when Paseo reports the orchestrator as `closed` or `error`. A failed
+wake-up of a parked orchestrator takes precedence (next). A missing orchestrator needs that
+failed wake-up for recovery. An agent waiting for a working login leaves recovery to the login worker.
 
 An ask parks the orchestrator: its host archives it, so it is missing from the host's reports. If
 the message that wakes it (a reply, leaving the queue, more input, a model available again) fails or
@@ -2838,11 +2838,11 @@ can carry on and clear the run's marker with their next valid move; they do not 
 unlock. A running run's label edits and messages still do not reset its recovery budget.
 
 **Resume** on the runs list or run page calls `POST /api/workflow-runs/{id}/resume` with `{}`.
-It starts a new recovery generation on the same idle orchestrator (or the parked one whose wake-up
-failed, which it wakes again) at the same step, only on a
-fresh online host without active or permission-blocked workers or pending commands. It returns
-204 on success, 409 when unsafe or not stalled, and 404 outside the account. Other missing, closed or
-permission-blocked agents need inspection; Resume never replaces them or approves tools.
+It starts a new recovery generation at the same step on the same orchestrator, reported as
+`idle`, `closed` or `error`, or wakes a parked one whose wake-up failed. It requires a fresh online
+host without active workers, permission blocks, pending commands or agents waiting for a working
+login. It returns 204 on success, 409 when unsafe or not stalled, and 404 outside the account.
+Resume never replaces agents or approves tools.
 
 **Retry** on a failed run's page calls `POST /api/workflow-runs/{id}/retry` with `{}` (or
 `{"withoutEnvironment": true}` for a V2 run: Repository environments (V2), A bad file on the base branch). It starts a
@@ -2916,7 +2916,7 @@ change (`wf:<id>`), a workflow run event or newly recorded agent (`wfrun:<id>`),
 workflow map's runs, proposals or dependencies (`wfmap`, from database triggers), a revoked workflow
 API key (`wfkey:<id>`) and a transcript update (`transcript:<host>:<agent>`).
 Workflow start retries additionally reconcile finished startup commands every five seconds.
-The stall watchdog checks idle orchestrators each minute through the same command queue.
+The stall watchdog checks inactive orchestrators each minute through the same command queue.
 
 ### Proposed workflow mutations
 

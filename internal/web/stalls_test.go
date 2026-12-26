@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -122,10 +123,94 @@ func TestStallRecoveryIsBoundedAndResumable(t *testing.T) {
 	}
 }
 
+func TestStoppedOrchestratorStallsAndResumes(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	for _, tc := range []struct{ status, attention string }{{"closed", ""}, {"closed", "finished"}, {"error", ""}} {
+		t.Run(tc.status+tc.attention, func(t *testing.T) {
+			b := f.reset(t)
+			run := startRun(t, f.h, fixedWorkflow(t, f.h), "finish the current step")
+			succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+			rep := wfReport()
+			rep.Paseo.Agents = []hostclient.Agent{
+				{ID: "orch-1", WorkspaceID: "w-run", Status: tc.status, RequiresAttention: tc.attention != "", AttentionReason: tc.attention},
+				{ID: "child", WorkspaceID: "w-run", ParentID: "orch-1", Status: "closed"},
+			}
+			start := f.clock.Now()
+			check := func(minute, want int, status string) {
+				t.Helper()
+				f.clock.Add(start.Add(time.Duration(minute) * time.Minute).Sub(f.clock.Now()))
+				if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+					t.Fatal(ack.Error)
+				}
+				if err := workflow.NewEngine(f.d.Owner, f.clock.Now).ReconcileStalls(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				var n int
+				if err := f.d.Owner.QueryRow(t.Context(), "SELECT count(*) FROM workflow_run_continuations WHERE run_id=$1", run).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if got := runField(t, f.h, run, "status"); n != want || got != status {
+					t.Fatalf("minute %d: %d continuations, %v; want %d, %s", minute, n, got, want, status)
+				}
+			}
+			checkText := func(text string) {
+				t.Helper()
+				if !strings.Contains(text, tc.status) || !strings.Contains(text, "Inspect worker outcomes") || strings.Contains(text, "remained idle") {
+					t.Errorf("wrong recovery text for %s: %s", tc.status, text)
+				}
+			}
+			deliver := func(attempt int) {
+				t.Helper()
+				c := b.command()
+				var a hostclient.AgentArgs
+				if err := json.Unmarshal(c.Args, &a); err != nil {
+					t.Fatal(err)
+				}
+				if c.Kind != hostclient.SendMessageKind || a.AgentID != "orch-1" || a.Behavior != hostclient.Queue || len(a.UnparkAgents) != 0 {
+					t.Fatalf("unexpected continuation: %+v", c)
+				}
+				checkText(a.Text)
+				var note string
+				if err := f.d.Owner.QueryRow(t.Context(), "SELECT text FROM workflow_run_events WHERE run_id=$1 AND kind='continuation' ORDER BY id DESC LIMIT 1", run).Scan(&note); err != nil {
+					t.Fatal(err)
+				}
+				checkText(note)
+				if !strings.Contains(note, fmt.Sprintf("Continuation %d of 2", attempt)) {
+					t.Errorf("wrong attempt: %s", note)
+				}
+				succeed(t, b, c, `{}`)
+			}
+			check(0, 0, workflow.Running)
+			check(1, 0, workflow.Running)
+			check(2, 1, workflow.Running)
+			deliver(1)
+			check(9, 1, workflow.Running)
+			check(10, 2, workflow.Running)
+			deliver(2)
+			check(11, 2, workflow.Running)
+			check(12, 2, workflow.Stalled)
+			checkText(readRun(t, f.h, run)["error"].(string))
+			if rec := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+run+"/resume", `{}`, sameOriginFetch); rec.Code != 204 {
+				t.Fatalf("resume: %d %s", rec.Code, rec.Body)
+			}
+			deliver(1)
+			if r := readRun(t, f.h, run); r["status"] != workflow.Running || r["error"] != "" || r["step"] != float64(0) {
+				t.Fatalf("resume: %v", r)
+			}
+		})
+	}
+}
+
 func TestWatchdogExcludesUnsafeContinuations(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
-	for _, why := range []string{"worker", "permission", "pending", "waiting", "offline", "stale", "canceled", "missing", "busy"} {
+	checkUnsafeContinuations(t, f, "idle")
+	t.Run("closed", func(t *testing.T) { checkUnsafeContinuations(t, f, "closed") })
+}
+
+func checkUnsafeContinuations(t *testing.T, f *stallFixture, status string) {
+	for _, why := range []string{"worker", "initializing", "permission", "pending", "waiting", "parked_signoff", "queued", "offline", "stale", "canceled", "missing", "busy", "draining", "live run"} {
 		t.Run(why, func(t *testing.T) {
 			b := f.reset(t)
 			d, clock, h := f.d, f.clock, f.h
@@ -135,7 +220,7 @@ func TestWatchdogExcludesUnsafeContinuations(t *testing.T) {
 			succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
 			engine := workflow.NewEngine(d.Owner, clock.Now)
 			rep := wfReport()
-			rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: "idle"}}
+			rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Status: status}}
 			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 				t.Fatal(ack.Error)
 			}
@@ -144,8 +229,12 @@ func TestWatchdogExcludesUnsafeContinuations(t *testing.T) {
 			}
 			clock.Add(3 * time.Minute)
 			switch why {
-			case "worker":
-				rep.Paseo.Agents = append(rep.Paseo.Agents, hostclient.Agent{ID: "child", ParentID: "orch-1", WorkspaceID: "other-workspace", Status: "running"})
+			case "worker", "initializing":
+				child := "running"
+				if why == "initializing" {
+					child = why
+				}
+				rep.Paseo.Agents = append(rep.Paseo.Agents, hostclient.Agent{ID: "child", ParentID: "orch-1", WorkspaceID: "other-workspace", Status: child})
 			case "permission":
 				rep.Paseo.Agents = append(rep.Paseo.Agents, hostclient.Agent{ID: "child", ParentID: "orch-1", WorkspaceID: "w-run", Status: "idle", RequiresAttention: true, AttentionReason: "permission"})
 			case "missing":
@@ -158,10 +247,21 @@ func TestWatchdogExcludesUnsafeContinuations(t *testing.T) {
 					t.Fatal(ack.Error)
 				}
 			}
+			var other string
 			switch why {
 			case "pending":
 				call(t, h, http.MethodPost, "/api/hosts/host-1/commands", `{"kind":"send_message","args":{"agentId":"orch-1","text":"reply"}}`, sameOriginFetch)
-			case "waiting", "canceled":
+			case "live run":
+				other = startRun(t, h, fixedWorkflow(t, h), "hold a claim")
+				succeed(t, b, b.command(), `{"workspaceId":"other","agentId":"holder"}`)
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET activity_waiting_on=$2,paused_at=$3 WHERE id=$1", run, other, clock.Now()); err != nil {
+					t.Fatal(err)
+				}
+			case "draining":
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE hosts SET ephemeral=true,draining=true WHERE name='host-1'"); err != nil {
+					t.Fatal(err)
+				}
+			case "waiting", "parked_signoff", "queued", "canceled":
 				if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET status=$2 WHERE id=$1", run, why); err != nil {
 					t.Fatal(err)
 				}
@@ -177,8 +277,34 @@ func TestWatchdogExcludesUnsafeContinuations(t *testing.T) {
 			if code != 200 || r.Rows[0][0] != float64(0) {
 				t.Fatalf("unsafe continuation: %+v", r)
 			}
+			switch why {
+			case "live run":
+				// Simulate the holder finishing without a wake-up.
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET status='succeeded',finished_at=$2 WHERE id=$1", other, clock.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if err := engine.ReconcileStalls(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := b.command(); got.Kind != hostclient.SendMessageKind || !strings.Contains(string(got.Args), "orch-1") {
+					t.Fatalf("missed wake: %+v", got)
+				}
+			case "worker", "initializing", "permission", "missing", "busy", "offline", "stale", "pending":
+				if why != "pending" && runField(t, h, run, "idle_since") != nil {
+					t.Fatal("unsafe snapshot started or retained a recovery window")
+				}
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET status='stalled' WHERE id=$1", run); err != nil {
+					t.Fatal(err)
+				}
+				if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/resume", `{}`, sameOriginFetch); rec.Code != 409 {
+					t.Fatalf("unsafe Resume: %d %s", rec.Code, rec.Body)
+				}
+			}
 			// A finished child gets the full grace period, then the existing parent resumes.
 			if why == "worker" {
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET status='running' WHERE id=$1", run); err != nil {
+					t.Fatal(err)
+				}
 				rep.Paseo.Agents[1].Status = "idle"
 				if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 					t.Fatal(ack.Error)
@@ -199,6 +325,33 @@ func TestWatchdogExcludesUnsafeContinuations(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestErrorOrchestratorDefersToLoginRecovery(t *testing.T) {
+	t.Parallel()
+	g := newLoginRig(t)
+	g.rep.Paseo.Agents[0].Status = "error"
+	g.report(t)
+	g.fail(t, "orch-1", 2)
+	for range 2 {
+		g.clock.Add(3 * time.Minute)
+		g.report(t)
+		if err := g.engine.ReconcileStalls(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := g.status(t, "orch-1"); s != "waiting" {
+		t.Fatalf("login interruption = %q", s)
+	}
+	if n := g.sql(t, "SELECT count(*) FROM workflow_run_continuations")[0][0]; n != float64(0) {
+		t.Fatalf("continuations: %v", n)
+	}
+	if _, err := g.d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET status='stalled' WHERE id=$1", g.run); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+g.run+"/resume", `{}`, sameOriginFetch); rec.Code != 409 {
+		t.Fatalf("Resume during login recovery: %d %s", rec.Code, rec.Body)
 	}
 }
 
