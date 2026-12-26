@@ -30,7 +30,7 @@ func TestIdleQueueStaleWake(t *testing.T) {
 			// Keep the stream live but the agent report stale. Only the cap should block the wake.
 			f.report(64*gib, 4*gib, nil)
 			if how == "input" {
-				if err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(t.Context(), f.h.acct.ID, run, "note"); err != nil {
+				if _, err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(t.Context(), f.h.acct.ID, run, "note"); err != nil {
 					t.Fatal(err)
 				}
 			} else if code, _, msg := enqueue(t, f.h, "host-1", "op", `{"kind":"send_message","args":{"agentId":"idle","text":"note"}}`); code != http.StatusAccepted {
@@ -63,7 +63,7 @@ func TestIdleQueueDeliveredAfterReport(t *testing.T) {
 				}
 			} else {
 				setRun(t, f.d, run, "activity_waiting_on=$2", other)
-				if err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(t.Context(), f.h.acct.ID, run, "note"); err != nil {
+				if _, err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(t.Context(), f.h.acct.ID, run, "note"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -138,7 +138,7 @@ func TestIdleQueueStoppedOrchestrator(t *testing.T) {
 			}
 			e := workflow.NewEngine(f.d.Owner, f.clock.Now)
 			if how == "live wait" {
-				if err := e.AddInput(t.Context(), f.h.acct.ID, run, "resume"); err != nil {
+				if _, err := e.AddInput(t.Context(), f.h.acct.ID, run, "resume"); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := e.Resume(t.Context(), f.h.acct.ID, run); err != nil {
@@ -254,7 +254,8 @@ func TestIdleQueueInterruptedReport(t *testing.T) {
 			for _, id := range ids {
 				go func() {
 					<-start
-					results <- workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(ctx, f.h.acct.ID, id, "note-"+id)
+					_, err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(ctx, f.h.acct.ID, id, "note-"+id)
+					results <- err
 				}()
 			}
 			close(start)

@@ -219,7 +219,7 @@ func (c *continuation) message(text string) {
 func (c *continuation) input(text string) {
 	c.t.Helper()
 	c.clock.Add(time.Second)
-	if err := c.e.AddInput(c.t.Context(), c.h.acct.ID, c.run, text); err != nil {
+	if _, err := c.e.AddInput(c.t.Context(), c.h.acct.ID, c.run, text); err != nil {
 		c.t.Fatal(err)
 	}
 }

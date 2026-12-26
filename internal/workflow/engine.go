@@ -3552,100 +3552,107 @@ func (e *Engine) messageLater(ctx context.Context, tx pgx.Tx, r run, what, text 
 	return e.event(ctx, tx, r, "message", nil, nil, what)
 }
 
-// AddInput sends a note from the run page to an existing orchestrator.
-func (e *Engine) AddInput(ctx context.Context, account int64, runID, text string) error {
+// AddInput sends a note from the run page to an existing orchestrator. storedAsSecret says the text looked
+// like a secret and was stored as one, not sent as text (sealInput).
+func (e *Engine) AddInput(ctx context.Context, account int64, runID, text string) (storedAsSecret bool, _ error) {
 	if err := agenttext.Validate(text); err != nil {
-		return bad("%s", err)
+		return false, bad("%s", err)
 	}
 	if strings.TrimSpace(text) == "" {
-		return bad("additional input needs text")
+		return false, bad("additional input needs text")
 	}
 	if strings.ContainsRune(text, 0) {
-		return bad("additional input cannot contain a NUL character")
+		return false, bad("additional input cannot contain a NUL character")
 	}
-	return e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
-		return e.addInputLocked(ctx, tx, account, r, text)
+	err := e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) (err error) {
+		storedAsSecret, err = e.addInputLocked(ctx, tx, account, r, text)
+		return err
 	})
+	return storedAsSecret && err == nil, err
 }
 
-func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r run, text string) error {
+func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r run, text string) (storedAsSecret bool, _ error) {
 	if err := agenttext.Validate(text); err != nil {
-		return bad("%s", err)
+		return false, bad("%s", err)
 	}
 	if err := r.notFixed(); err != nil {
-		return err
+		return false, err
 	}
 	if r.Status == Waiting || r.Status == ParkedSignoff {
-		return conflict("the orchestrator is asking you a question; use the reply box")
+		return false, conflict("the orchestrator is asking you a question; use the reply box")
 	}
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
-		return conflict("additional input cannot be sent to a finished run (%s)", r.Status)
+		return false, conflict("additional input cannot be sent to a finished run (%s)", r.Status)
 	case WaitingDependency, DependencyBlocked, Queued, FindingProject, StartingOrchestrator, Running, Stalled:
 	default:
-		return conflict("additional input cannot be sent in status %s", r.Status)
+		return false, conflict("additional input cannot be sent in status %s", r.Status)
 	}
 	// Enrolled host names can be reused. Hold ownership until the message commits.
 	var host string
 	if err := tx.QueryRow(ctx, "SELECT host FROM host_keys WHERE host=$1 AND account_id=$2 FOR KEY SHARE", r.Host, account).Scan(&host); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return conflict("this run's host is no longer enrolled in this account")
+			return false, conflict("this run's host is no longer enrolled in this account")
 		}
-		return err
+		return false, err
 	}
 	actor := apiActorFrom(ctx)
 	if actor.KeyID != "" && stepRequiresHumanSignoff(r) {
-		return forbidden("API-key steering input is refused during human sign-off; reply in Intelligence")
+		return false, forbidden("API-key steering input is refused during human sign-off; reply in Intelligence")
 	}
 	mcpActor := mcpActorFrom(ctx)
 	if mcpActor.TokenID != "" {
 		if stepRequiresHumanSignoff(r) {
-			return forbidden("MCP steering input is refused during human sign-off; the human must respond in Intelligence")
+			return false, forbidden("MCP steering input is refused during human sign-off; the human must respond in Intelligence")
 		}
 		// The run row is locked, so concurrent MCP inputs count each other.
 		var sent int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events
 			WHERE run_id = $1 AND kind = 'input' AND mcp_token_id IS NOT NULL AND at > $2`,
 			r.ID, e.Now().Add(-MCPInputWindow)).Scan(&sent); err != nil {
-			return err
+			return false, err
 		}
 		if sent >= MaxMCPInputsPerRun {
-			return conflict("rate limit reached: MCP clients already sent %d inputs to this run in the last %s; wait for the run to progress or ask the human", sent, MCPInputWindow)
+			return false, conflict("rate limit reached: MCP clients already sent %d inputs to this run in the last %s; wait for the run to progress or ask the human", sent, MCPInputWindow)
 		}
 	}
 	if hostActor := hostActorFrom(ctx); hostActor.Host != "" {
 		if hostActor.Host == r.Host {
 			if err := r.checkAgentInput(strings.TrimSpace(hostActor.AgentID)); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if stepRequiresHumanSignoff(r) {
-			return forbidden("an agent's input is refused during human sign-off; the human must respond in Intelligence")
+			return false, forbidden("an agent's input is refused during human sign-off; the human must respond in Intelligence")
 		}
 		// The run row is locked, so concurrent host inputs count each other.
 		var sent int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events
 			WHERE run_id = $1 AND kind = 'input' AND actor_host IS NOT NULL AND at > $2`,
 			r.ID, e.Now().Add(-HostInputWindow)).Scan(&sent); err != nil {
-			return err
+			return false, err
 		}
 		if sent >= MaxHostInputsPerRun {
-			return conflict("rate limit reached: agents already sent %d inputs to this run with host keys in the last %s; wait for the run to progress or ask the human", sent, HostInputWindow)
+			return false, conflict("rate limit reached: agents already sent %d inputs to this run with host keys in the last %s; wait for the run to progress or ask the human", sent, HostInputWindow)
 		}
+	}
+	text, storedAsSecret, err := e.sealInput(ctx, tx, r, text)
+	if err != nil {
+		return false, err
 	}
 	leaving, err := goingHome(ctx, tx, r)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if leaving || (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
-		return e.recordQueuedInput(ctx, tx, r, text)
+		return storedAsSecret, e.recordQueuedInput(ctx, tx, r, text)
 	}
 	prompt := formatInputPrompt(inputSourceFrom(ctx), text)
 	continuation, err := pendingContinuation(ctx, tx, r.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return e.sendInput(ctx, tx, r, "input", text, prompt, continuation)
+	return storedAsSecret, e.sendInput(ctx, tx, r, "input", text, prompt, continuation)
 }
 
 // sendInput records the new input and any redeliveries with their shared command.

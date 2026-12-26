@@ -74,7 +74,7 @@ func TestAMovedRunLosesNoMessage(t *testing.T) {
 		}
 	}
 	for _, text := range []string{"Read long ago.", "Use the blue button.", "And a larger font."} {
-		if err := r.eng.AddInput(ctx, r.accountID, r.run, text); err != nil {
+		if _, err := r.eng.AddInput(ctx, r.accountID, r.run, text); err != nil {
 			t.Fatal(err)
 		}
 		switch text {

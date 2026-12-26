@@ -280,7 +280,7 @@ func TestAnApprovalAtHomeOutlivesALostAgent(t *testing.T) {
 	g.exec(`UPDATE signoff_changes SET sha = repeat('2', 40) WHERE run_id = $1`, r.id) // approved again there, at a later commit
 	g.exec(`UPDATE workflow_runs SET continued_run_id = $2 WHERE id = $1`, r.id, other.id)
 
-	if err := g.engine().AddInput(t.Context(), g.h.(*testServer).acct.ID, r.id, "Use the blue button."); err != nil {
+	if _, err := g.engine().AddInput(t.Context(), g.h.(*testServer).acct.ID, r.id, "Use the blue button."); err != nil {
 		t.Fatal(err)
 	}
 	for sent := g.b.command(); ; sent = g.b.command() {

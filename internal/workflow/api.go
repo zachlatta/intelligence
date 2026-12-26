@@ -524,24 +524,27 @@ func (e *Engine) ReplyWithAttachments(ctx context.Context, account int64, runID,
 
 // AddInputWithAttachments stores optional inline attachments and sends follow-up input in one
 // transaction, so a refused request (e.g. 409) leaves no orphaned attachments.
-func (e *Engine) AddInputWithAttachments(ctx context.Context, account int64, runID, text string, atts []APIAttachment) error {
+// storedAsSecret is AddInput's.
+func (e *Engine) AddInputWithAttachments(ctx context.Context, account int64, runID, text string, atts []APIAttachment) (storedAsSecret bool, _ error) {
 	if !uuidRe.MatchString(runID) {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	if len(text) > MaxAPITextBytes {
-		return bad("text exceeds 1 MiB limit")
+		return false, bad("text exceeds 1 MiB limit")
 	}
 	if strings.ContainsRune(text, 0) {
-		return bad("additional input cannot contain a NUL character")
+		return false, bad("additional input cannot contain a NUL character")
 	}
 	if strings.TrimSpace(text) == "" {
-		return bad("additional input needs text")
+		return false, bad("additional input needs text")
 	}
-	return e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
+	err := e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
 		fullText, err := AppendAttachments(ctx, tx, account, text, atts)
 		if err != nil {
 			return err
 		}
-		return e.addInputLocked(ctx, tx, account, r, fullText)
+		storedAsSecret, err = e.addInputLocked(ctx, tx, account, r, fullText)
+		return err
 	})
+	return storedAsSecret && err == nil, err
 }

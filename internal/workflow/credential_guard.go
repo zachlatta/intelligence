@@ -7,10 +7,13 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/attachment"
 )
 
 const (
@@ -20,6 +23,13 @@ const (
 
 	// DefaultCredentialSecretPurpose explains the automatic Credential password field.
 	DefaultCredentialSecretPurpose = "Paste any password, code or secret link here, not in the reply"
+
+	// InputCredentialSecretName names the secret made of more input that looks like one; a run's next
+	// ones are "Input credential 2" and so on.
+	InputCredentialSecretName = "Input credential"
+
+	// InputCredentialSecretPurpose tells such a secret from the ones attached at launch.
+	InputCredentialSecretPurpose = "Sent to the run as more input"
 
 	// RedactedSecretReplyText is stored in workflow_run_events when a plain reply looks like a secret.
 	RedactedSecretReplyText = "secret stored as Credential"
@@ -81,6 +91,25 @@ var (
 	urlInTextRe = regexp.MustCompile(`https?://[^\s<>()"'\x60]+`)
 
 	hexWordRe = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+
+	// namedValueRe is a value written with its name: id='...', --base=main.
+	namedValueRe = regexp.MustCompile(`^-{0,2}([A-Za-z][A-Za-z0-9_.-]{0,39})=(.+)$`)
+
+	// plainNameRe is the names whose plain values are guidance: an id, a git ref, a path. Any other name
+	// may be a secret's (DB_PW, PIN), and secretIDRe is the ids that may be.
+	plainNameRe = regexp.MustCompile(`(?i)^(?:(?:[a-z0-9_]+[._])?id|(?:base|head|target|source)?[-_]?(?:branch|ref|commit|sha)|base|head|branch-prefix|log-opts|` +
+		`host|lane|slug|path|dir|file|cgroup-parent)$`)
+	secretIDRe = regexp.MustCompile(`(?i)pass|pw|secret|token|key|cred|auth|cookie|sess|login|client|jwt|otp|pin|sig|nonce|csrf`)
+
+	// settingRe is a value too small to be a secret under any name: a switch, a count of one or two digits.
+	settingRe = regexp.MustCompile(`^(?i:true|false|yes|no|on|off|none|[0-9]{1,2})$`)
+
+	// plainValueRe is words, numbers, dates and hex between dots, dashes and at most slashes: a path,
+	// a branch, a version, a range of commits.
+	plainValueRe = regexp.MustCompile(`^` + filePathName + `(?:/` + filePathName + `)*$`)
+
+	// migrationNameRe is a UTC time stamp and a name of plain words after it.
+	migrationNameRe = regexp.MustCompile(`^[0-9]{8}T[0-9]{4,6}Z?(?:_[a-z]{1,30}[0-9]{0,4})+(?:\.[a-z]{2,4})?$`)
 
 	kebabSlugRe = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+){2,}$`)
 
@@ -238,6 +267,9 @@ func isHighEntropySecretWord(raw string) bool {
 	if kebabSlugRe.MatchString(w) {
 		return false
 	}
+	if migrationNameRe.MatchString(w) || isPlainNamedValue(w) {
+		return false
+	}
 	// Skip JSON/code fragments with internal structural punctuation.
 	if strings.ContainsAny(w, `",[]{};()`) {
 		return false
@@ -304,6 +336,23 @@ func isHighEntropySecretWord(raw string) bool {
 	return shannonEntropy(w) >= 3.8
 }
 
+// isPlainNamedValue reports whether w is a named value with nothing random in it (id='<a UUID>',
+// --base=origin/main), under one of the names that are no secret's, or a mere setting.
+func isPlainNamedValue(w string) bool {
+	m := namedValueRe.FindStringSubmatch(w)
+	if m == nil {
+		return false
+	}
+	v := strings.Trim(m[2], "\"'`<>")
+	if plainValueRe.MatchString(m[1]) && settingRe.MatchString(v) {
+		return true
+	}
+	if !plainNameRe.MatchString(m[1]) || secretIDRe.MatchString(m[1]) {
+		return false
+	}
+	return uuidRe.MatchString(v) || plainValueRe.MatchString(v)
+}
+
 func shannonEntropy(s string) float64 {
 	if len(s) == 0 {
 		return 0
@@ -333,7 +382,7 @@ func (e *Engine) storePlainReplyAsSecret(ctx context.Context, tx pgx.Tx, r run, 
 	}
 	storedBy := actor.KeyName
 	if storedBy == "" {
-		_ = tx.QueryRow(ctx, `SELECT username FROM accounts WHERE id = $1`, r.Account).Scan(&storedBy)
+		storedBy = secretSender(ctx, tx, r)
 	}
 	now := e.Now()
 	expires := now.Add(SecretTTL)
@@ -364,41 +413,106 @@ func (e *Engine) storePlainReplyAsSecret(ctx context.Context, tx pgx.Tx, r run, 
 		}
 		row = *target
 	} else {
-		var secID string
-		if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&secID); err != nil {
-			return "", err
-		}
-		sealed, err := e.SecretBox.Seal([]byte(val), secretAAD(secID, r.ID, r.Account))
-		if err != nil {
-			return "", errors.New("could not seal the secret")
-		}
 		var askEventID int64
 		if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, r.ID).Scan(&askEventID); err != nil {
 			return "", err
 		}
-		var askIDArg any
-		source := "launch"
-		if askEventID > 0 {
-			askIDArg = askEventID
-			source = "ask"
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
-			(id, run_id, account_id, ask_event_id, source, position, name, purpose, status, ciphertext, stored_by, stored_at, expires_at, created_at)
-			VALUES ($1, $2, $3, $4, $5, 0, $6, $7, 'stored', $8, $9, $10, $11, $10)`,
-			secID, r.ID, r.Account, askIDArg, source, DefaultCredentialSecretName, DefaultCredentialSecretPurpose, sealed, storedBy, now, expires); err != nil {
+		row, err = e.insertStoredSecret(ctx, tx, r, askEventID, DefaultCredentialSecretName, DefaultCredentialSecretPurpose, val, storedBy, now, expires)
+		if err != nil {
 			return "", err
 		}
-		row = pendingSecretRow{ID: secID, Name: DefaultCredentialSecretName}
 	}
 
+	return e.sealedMessage(ctx, tx, r, row, expires, "replied with a value")
+}
+
+// insertStoredSecret seals val as a new stored secret of r called name, of the ask askEventID (0 for none).
+func (e *Engine) insertStoredSecret(ctx context.Context, tx pgx.Tx, r run, askEventID int64, name, purpose, val, storedBy string, now, expires time.Time) (pendingSecretRow, error) {
+	row := pendingSecretRow{Name: name}
+	if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&row.ID); err != nil {
+		return row, err
+	}
+	sealed, err := e.SecretBox.Seal([]byte(val), secretAAD(row.ID, r.ID, r.Account))
+	if err != nil {
+		return row, errors.New("could not seal the secret")
+	}
+	var ask any
+	source := "launch"
+	if askEventID > 0 {
+		ask, source = askEventID, "ask"
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO workflow_run_secrets
+		(id, run_id, account_id, ask_event_id, source, position, name, purpose, status, ciphertext, stored_by, stored_at, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, 0, $6, $7, 'stored', $8, $9, $10, $11, $10)`,
+		row.ID, r.ID, r.Account, ask, source, name, purpose, sealed, storedBy, now, expires)
+	return row, err
+}
+
+// secretSender names who gave a secret in words of theirs: the sender ctx carries, or Zach's username.
+func secretSender(ctx context.Context, tx pgx.Tx, r run) string {
+	name := inputSender(inputSourceFrom(ctx))
+	if name == "" {
+		_ = tx.QueryRow(ctx, `SELECT username FROM accounts WHERE id = $1`, r.Account).Scan(&name)
+	}
+	return name
+}
+
+// sealedMessage records that row holds what the sender sent, and returns what the orchestrator gets in its
+// place: who sent it (did is what they did) and how to fetch it.
+func (e *Engine) sealedMessage(ctx context.Context, tx pgx.Tx, r run, row pendingSecretRow, expires time.Time, did string) (string, error) {
 	if err := e.event(ctx, tx, r, "secret_stored", ptr(r.Step), nil,
 		fmt.Sprintf("Stored secret %q (encrypted; expires %s or when the run ends)", row.Name, expires.UTC().Format(time.RFC3339))); err != nil {
 		return "", err
 	}
-
-	fetchLine := secretFetchLine(r.ID, r.Runtime == RuntimeContainer, row)
-	msg := fmt.Sprintf("Zach replied with a value that looked like a secret, so Intelligence stored it encrypted as %q instead of recording it in plain text. "+
+	sender := inputSender(inputSourceFrom(ctx))
+	if sender == "" {
+		sender = "Zach"
+	}
+	container := r.Runtime == RuntimeContainer
+	return fmt.Sprintf("%s %s that looked like a secret, so Intelligence stored it encrypted as %q instead of recording it in plain text. "+
 		"It is fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
-		row.Name, r.Host, expires.UTC().Format(time.RFC3339), fetchLine, secretFetchRules(r.Runtime == RuntimeContainer))
-	return msg, nil
+		sender, did, row.Name, r.Host, expires.UTC().Format(time.RFC3339), secretFetchLine(r.ID, container, row), secretFetchRules(container)), nil
+}
+
+// sealInput is what goes to r for more input text: text itself or, when it looks like a secret, a message
+// that says who sent it and how to fetch it, with all of text sealed under a name of its own (never in a
+// secret an ask waits for: input answers no question). The files attached to it stay named. Input that
+// cannot be sealed is refused. The caller holds r's row.
+func (e *Engine) sealInput(ctx context.Context, tx pgx.Tx, r run, text string) (_ string, sealed bool, _ error) {
+	if !LooksLikeSecretReply(text) {
+		return text, false, nil
+	}
+	const hint = "this input looks like a secret, and %s: give a secret in a secret field instead (one on the run's launch form, or one the run asks for with `intelligence workflow ask --secret`)"
+	if e.SecretBox == nil {
+		return "", false, bad(hint, "secret storage is not configured on this server")
+	}
+	if len(text) > maxSecretValue {
+		return "", false, bad(hint, fmt.Sprintf("a secret can be at most %d KiB", maxSecretValue>>10))
+	}
+	names, err := tx.Query(ctx, `SELECT lower(name) FROM workflow_run_secrets WHERE run_id = $1`, r.ID)
+	if err != nil {
+		return "", false, err
+	}
+	taken, err := pgx.CollectRows(names, pgx.RowTo[string])
+	if err != nil {
+		return "", false, err
+	}
+	name := InputCredentialSecretName
+	for n := 2; slices.Contains(taken, strings.ToLower(name)); n++ {
+		name = fmt.Sprintf("%s %d", InputCredentialSecretName, n)
+	}
+	now := e.Now()
+	expires := now.Add(SecretTTL)
+	row, err := e.insertStoredSecret(ctx, tx, r, 0, name, InputCredentialSecretPurpose, text, secretSender(ctx, tx, r), now, expires)
+	if err != nil {
+		return "", false, err
+	}
+	msg, err := e.sealedMessage(ctx, tx, r, row, expires, "sent more input")
+	if err != nil {
+		return "", false, err
+	}
+	if files := attachment.Reference.FindAllString(text, -1); len(files) > 0 {
+		msg += "\n\nAttached to it:\n" + strings.Join(files, "\n")
+	}
+	return msg, true, nil
 }

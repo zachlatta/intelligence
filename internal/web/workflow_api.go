@@ -1372,13 +1372,14 @@ func (a *app) apiAddRunInput(c apiCaller) http.HandlerFunc {
 			apiError(w, http.StatusNotFound, "no such run in this workflow")
 			return
 		}
-		if err := a.wf.AddInputWithAttachments(c.actorCtx(r.Context()), c.auth.Account.ID, id, req.Text, req.Attachments); err != nil {
+		storedAsSecret, err := a.wf.AddInputWithAttachments(c.actorCtx(r.Context()), c.auth.Account.ID, id, req.Text, req.Attachments)
+		if err != nil {
 			apiWorkflowError(w, err)
 			return
 		}
 		status := workflow.Running
 		_ = c.pool.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1", id).Scan(&status)
-		writeJSON(w, map[string]string{"id": id, "status": status})
+		writeJSON(w, sentInput(storedAsSecret, map[string]any{"id": id, "status": status}))
 	}
 }
 

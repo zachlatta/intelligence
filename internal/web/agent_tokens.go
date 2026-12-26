@@ -524,11 +524,23 @@ func (a *app) agentTokenRevokeSelf(t workflow.AgentToken) http.HandlerFunc {
 	}
 }
 
-// storedAsSecretNotice follows the answer to an agent whose words were stored as a secret. The CLI
+// storedAsSecretNotice follows the answer to an agent whose words were stored as the secret name. The CLI
 // prints the message as it is, so older ones say it too.
-const storedAsSecretNotice = "\nWARNING: your text looked like it holds a secret, so all of it was stored encrypted as a secret (\"" + workflow.DefaultCredentialSecretName +
-	"\") and not sent as text: the run was not told your words, only how to fetch that secret. " +
-	"If it held no secret, tell the run again with the input action, without the word that looks random."
+func storedAsSecretNotice(name string) string {
+	return "\nWARNING: your text looked like it holds a secret, so all of it was stored encrypted as a secret (\"" + name +
+		"\") and not sent as text: the run was not told your words, only how to fetch that secret. " +
+		"If it held no secret, tell the run again with the input action, without the word that looks random."
+}
+
+// sentInput is answer, which says that more input was sent, with whether it was stored as a secret instead.
+func sentInput(storedAsSecret bool, answer map[string]any) map[string]any {
+	if storedAsSecret {
+		answer["storedAsSecret"] = true
+		msg, _ := answer["message"].(string)
+		answer["message"] = strings.TrimSpace(msg + storedAsSecretNotice(workflow.InputCredentialSecretName))
+	}
+	return answer
+}
 
 // agentTokenRunAction: POST /api/agent-token/runs/{id}/{action} {"text", "hold"?} with the token: approve
 // (a sign-off, with a hold on another run if it should land after that one), deny (what a waiting run asked), reply (to an ask), input (more input), escalate
@@ -604,7 +616,11 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled"}[action]
 		msg := done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf."
 		if storedAsSecret {
-			msg += storedAsSecretNotice
+			name := workflow.DefaultCredentialSecretName
+			if action == workflow.AgentTokenInput {
+				name = workflow.InputCredentialSecretName
+			}
+			msg += storedAsSecretNotice(name)
 		}
 		writeJSON(w, map[string]any{"message": msg, "runId": id, "status": status, "storedAsSecret": storedAsSecret})
 	}

@@ -482,7 +482,7 @@ func TestNothingWakesTheAgentOfARunLeavingItsBox(t *testing.T) {
 	if s := r.str(`SELECT status FROM agent_interruptions`); s != "superseded" {
 		t.Errorf("login recovery left the interruption %q, want superseded", s)
 	}
-	if err := r.eng.AddInput(t.Context(), r.accountID, r.run, "Use the blue button."); err != nil {
+	if _, err := r.eng.AddInput(t.Context(), r.accountID, r.run, "Use the blue button."); err != nil {
 		t.Fatal(err)
 	}
 	if err := pgx.BeginFunc(t.Context(), r.d.Owner, func(tx pgx.Tx) error {

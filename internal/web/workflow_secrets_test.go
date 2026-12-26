@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -500,5 +501,275 @@ func TestWorkflowPlainReplyTellsOrchestratorSecretsWereDismissed(t *testing.T) {
 	}
 	if strings.Contains(cmdText, "without providing") {
 		t.Errorf("second orchestrator message mentions dismissed secrets: %q", cmdText)
+	}
+}
+
+const inputSecret = "aB3$kL9!mN2@pQ7#rS5%tV8^"
+
+// inputRig is a run, and everyone who can send it more input.
+type inputRig struct {
+	t                  *testing.T
+	h                  http.Handler
+	d                  dbtest.DB
+	host               *rawHost
+	key, wf, turn, run string
+	mcp, api, token    string
+}
+
+func newInputRig(t *testing.T, box *secretbox.Box) *inputRig {
+	t.Helper()
+	h, d := dbServerWithSecrets(t, box)
+	g := &inputRig{t: t, h: h, d: d, host: sendReport(t, h, wfReport()), key: keyOf(t, h, "host-1")}
+	def := workflow.Starting
+	def.APITrigger = true
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	g.wf = createWorkflow(t, h, def)
+	_, g.turn, _ = setupBotWithSession(t, h, g.key, "input-bot", "Input Bot", g.wf, []string{"input"}, "7d")
+	_, g.token = issueAgentToken(t, h, g.key, `{"scope":"all","actions":["input"],"ttl":"1h"}`)
+	_, g.api = issueAPIKey(t, h, g.wf, "caller")
+	ts := h.(*testServer)
+	mcp, err := ts.store.CreateMCPToken(t.Context(), ts.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.mcp = mcp.Token
+	g.run = startRun(t, h, g.wf, "Add a weekly restore drill")
+	return g
+}
+
+func (g *inputRig) start() {
+	g.t.Helper()
+	succeed(g.t, g.host, g.host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+}
+
+// inputSenders is who can send a run more input, and how the orchestrator is told of each.
+var inputSenders = map[string]string{
+	"browser":     "Zach sent",
+	"host key":    `agent agent-helper on host "host-1"`,
+	"MCP token":   "MCP token ",
+	"API key":     `API key "caller"`,
+	"agent token": "agent agent-helper with Zach's agent approval token",
+	"bot session": "agent bot:input-bot with Zach's agent approval token",
+}
+
+// send has sender send text to the run: the answer's status and body.
+func (g *inputRig) send(sender, text string) (int, string) {
+	g.t.Helper()
+	body, path := mustJSON(g.t, map[string]string{"text": text}), "/api/workflow-runs/"+g.run+"/input"
+	var rec *httptest.ResponseRecorder
+	switch sender {
+	case "browser":
+		rec = call(g.t, g.h, http.MethodPost, path, body, sameOriginFetch)
+	case "host key":
+		rec = call(g.t, anon(g.h), http.MethodPost, path, body, hostJSON(g.key))
+	case "API key":
+		rec = callAPI(g.t, g.h, http.MethodPost, "/api/workflow-api/runs/"+g.run+"/input", g.api, body)
+	case "agent token":
+		rec = call(g.t, anon(g.h), http.MethodPost, "/api/agent-token/runs/"+g.run+"/input", body, tokenJSON(g.token))
+	case "bot session":
+		rec = call(g.t, anon(g.h), http.MethodPost, "/api/bot-turns/"+g.turn+"/runs/"+g.run+"/input", body, hostJSON(g.key))
+	case "MCP token":
+		failed, text := mcpCall(g.t, g.h, g.mcp, "workflow_input", map[string]string{"runId": g.run, "text": text})
+		if failed {
+			return http.StatusBadRequest, text
+		}
+		return http.StatusOK, text
+	}
+	return rec.Code, rec.Body.String()
+}
+
+// wantSealed checks that text, what the orchestrator gets, names the sender and how to fetch the secret
+// called name, that the host can fetch it, and that nothing else holds it.
+func (g *inputRig) wantSealed(sender, text, name, value string) {
+	g.t.Helper()
+	for _, want := range []string{inputSenders[sender], "looked like a secret", `"` + name + `"`, "intelligence secret env --run " + g.run, "Never print"} {
+		if !strings.Contains(text, want) {
+			g.t.Errorf("%s: the orchestrator's message lacks %q: %s", sender, want, text)
+		}
+	}
+	if sender != "browser" && strings.Contains(text, "Zach sent") {
+		g.t.Errorf("%s: the message says it is Zach's: %s", sender, text)
+	}
+	if code, got, msg := fetchSecretAs(g.t, g.h, g.key, g.run, name); code != http.StatusOK || got != value {
+		g.t.Errorf("%s: fetching %s = %d %s", sender, name, code, msg)
+	}
+	assertNoLeak(g.t, g.d, g.run, map[string]string{"the orchestrator's message": text}, inputSecret)
+}
+
+// TestInputThatLooksLikeASecretIsSealed: whoever sends a working run more input that looks like a secret, it is
+// stored as one: no event and no command to the host holds it, the orchestrator is told who sent it and how
+// to fetch it, and the sender that the words did not go as text. Other input goes as it is.
+func TestInputThatLooksLikeASecretIsSealed(t *testing.T) {
+	t.Parallel()
+	for sender := range inputSenders {
+		t.Run(sender, func(t *testing.T) {
+			t.Parallel()
+			logs := captureServerLog(t)
+			g := newInputRig(t, testSecretBox(t))
+			g.start()
+			value := "The staging login is " + inputSecret
+			code, answer := g.send(sender, value)
+			if code/100 != 2 {
+				t.Fatalf("input = %d %s", code, answer)
+			}
+			if sender != "browser" && !strings.Contains(strings.ReplaceAll(answer, `\"`, `"`), `"storedAsSecret":true`) {
+				t.Errorf("the answer does not say it was stored as a secret: %s", answer)
+			}
+			cmd := g.host.command()
+			g.wantSealed(sender, commandText(t, cmd), "Input credential", value)
+			assertNoLeak(t, g.d, g.run, map[string]string{"the answer": answer, "the log": logs(),
+				"the run page": get(t, g.h, "/workflow-runs/"+g.run, nil).Body.String()}, inputSecret)
+			succeed(t, g.host, cmd, `{}`)
+
+			const plain = "Please keep docs/plan-2026.md as it is."
+			if code, answer := g.send(sender, plain); code/100 != 2 || strings.Contains(strings.ReplaceAll(answer, `\"`, `"`), `"storedAsSecret":true`) {
+				t.Fatalf("plain input = %d %s", code, answer)
+			}
+			if text := commandText(t, g.host.command()); !strings.Contains(text, plain) {
+				t.Errorf("plain input arrived as %s", text)
+			}
+		})
+	}
+}
+
+// TestSealedInputToAQueuedRun: input sent before the orchestrator starts reaches it the same way, each secret
+// under a name of its own.
+func TestSealedInputToAQueuedRun(t *testing.T) {
+	t.Parallel()
+	g := newInputRig(t, testSecretBox(t))
+	first, second := "First "+inputSecret, "Second "+inputSecret
+	for sender, text := range map[string]string{"host key": first, "browser": "Mind the tests."} {
+		if code, answer := g.send(sender, text); code/100 != 2 {
+			t.Fatalf("input = %d %s", code, answer)
+		}
+	}
+	if code, answer := g.send("agent token", second); code != http.StatusOK {
+		t.Fatalf("input = %d %s", code, answer)
+	}
+	start := g.host.command()
+	if s := string(start.Args); strings.Contains(s, "Zach attached") || strings.Contains(s, "Input credential") {
+		t.Errorf("the orchestrator's start speaks of the secrets: %s", s)
+	}
+	succeed(t, g.host, start, `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	text := commandText(t, nextMessage(t, g.host))
+	g.wantSealed("host key", text, "Input credential", first)
+	g.wantSealed("agent token", text, "Input credential 2", second)
+	if !strings.Contains(text, "Mind the tests.") {
+		t.Errorf("the plain input is missing: %s", text)
+	}
+}
+
+// TestSealedInputLeavesTheOpenAsk: input answers no question, so the secret asked for ahead stays asked for.
+func TestSealedInputLeavesTheOpenAsk(t *testing.T) {
+	t.Parallel()
+	g := newInputRig(t, testSecretBox(t))
+	g.start()
+	if code, msg := moveAny(t, g.h, g.key, g.run, workflow.Move{Move: "ask", ForStep: workflow.Starting.Steps[1].ID, Note: "I need the login.", BlockedBy: "credential"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	if code, answer := g.send("host key", inputSecret); code != http.StatusOK {
+		t.Fatalf("input = %d %s", code, answer)
+	}
+	g.wantSealed("host key", commandText(t, nextMessage(t, g.host)), "Input credential", inputSecret)
+	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND name = 'Credential' AND status = 'pending'`, g.run); n != 1 {
+		t.Errorf("%d secrets asked for, want the one", n)
+	}
+}
+
+// TestSealedInputGoesAgainWithItsSender: a message that did not arrive goes again with the next one, and still
+// says who sent it and how to fetch it.
+func TestSealedInputGoesAgainWithItsSender(t *testing.T) {
+	t.Parallel()
+	g := newInputRig(t, testSecretBox(t))
+	g.start()
+	if code, answer := g.send("bot session", inputSecret); code != http.StatusOK {
+		t.Fatalf("input = %d %s", code, answer)
+	}
+	failCommand(t, g.host, g.host.command(), "not connected to the Paseo daemon")
+	if code, answer := g.send("browser", "Carry on."); code != http.StatusNoContent {
+		t.Fatalf("input = %d %s", code, answer)
+	}
+	g.wantSealed("bot session", commandText(t, nextMessage(t, g.host)), "Input credential", inputSecret)
+}
+
+// TestSealedInputNamesItsFiles: the files sent with input that is stored as a secret still reach the orchestrator.
+func TestSealedInputNamesItsFiles(t *testing.T) {
+	t.Parallel()
+	g := newInputRig(t, testSecretBox(t))
+	g.start()
+	body := mustJSON(t, map[string]any{"text": inputSecret, "attachments": []workflow.APIAttachment{{Name: "note.txt", Data: []byte("Mind the tests.")}}})
+	if rec := callAPI(t, g.h, http.MethodPost, "/api/workflow-api/runs/"+g.run+"/input", g.api, body); rec.Code != http.StatusOK {
+		t.Fatalf("input = %d %s", rec.Code, rec.Body)
+	}
+	var id string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT id::text FROM attachments WHERE name = 'note.txt'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	text := commandText(t, nextMessage(t, g.host))
+	if !strings.Contains(text, "Attached to it:\nFile (note.txt;") || !strings.Contains(text, id) {
+		t.Errorf("the orchestrator's message does not name the file %s: %s", id, text)
+	}
+	g.wantSealed("API key", text, "Input credential", inputSecret+"\n\n[attachment:"+id+"]")
+}
+
+// TestSecretInputIsRefusedWhenItCannotBeSealed: with no secret storage, or past a secret's size, the input is
+// refused with where a secret goes, and nothing keeps it.
+func TestSecretInputIsRefusedWhenItCannotBeSealed(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		box  *secretbox.Box
+		text string
+	}{
+		"no storage": {nil, inputSecret},
+		"too long":   {testSecretBox(t), inputSecret + strings.Repeat(" word", 14<<10)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newInputRig(t, tc.box)
+			g.start()
+			for sender := range inputSenders {
+				code, answer := g.send(sender, tc.text)
+				if code != http.StatusBadRequest || !strings.Contains(answer, "looks like a secret") || !strings.Contains(answer, "secret field") {
+					t.Errorf("%s: input = %d %s, want 400 with where a secret goes", sender, code, answer)
+				}
+				assertNoLeak(t, g.d, g.run, map[string]string{"the answer": answer}, inputSecret)
+			}
+			if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'input'`, g.run); n != 0 {
+				t.Errorf("%d inputs recorded, want none", n)
+			}
+			if code, answer := g.send("browser", "Mind the tests."); code != http.StatusNoContent {
+				t.Errorf("plain input = %d %s", code, answer)
+			}
+		})
+	}
+}
+
+// TestSecretReplyNamesWhoSentIt: the message about a sealed reply says who replied.
+func TestSecretReplyNamesWhoSentIt(t *testing.T) {
+	t.Parallel()
+	for _, sender := range []string{"browser", "API key"} {
+		t.Run(sender, func(t *testing.T) {
+			t.Parallel()
+			g := newInputRig(t, testSecretBox(t))
+			g.start()
+			if code, msg := moveAny(t, g.h, g.key, g.run, workflow.Move{Move: "ask", Note: "Which one?"}); code != http.StatusOK {
+				t.Fatalf("ask = %d %s", code, msg)
+			}
+			body, _ := json.Marshal(map[string]string{"text": inputSecret})
+			who := "Zach replied with a value"
+			if sender == "browser" {
+				if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+g.run+"/reply", string(body), sameOriginFetch); rec.Code != http.StatusNoContent {
+					t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+				}
+			} else {
+				who = `API key "caller" (not Zach directly) replied with a value`
+				if rec := callAPI(t, g.h, http.MethodPost, "/api/workflow-api/runs/"+g.run+"/reply", g.api, string(body)); rec.Code != http.StatusOK {
+					t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+				}
+			}
+			if text := commandText(t, nextMessage(t, g.host)); !strings.Contains(text, who) {
+				t.Errorf("message = %s, want %q", text, who)
+			}
+		})
 	}
 }

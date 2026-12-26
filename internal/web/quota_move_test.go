@@ -54,7 +54,7 @@ func TestARunInQuotaRecoveryTakesItsMessagesHome(t *testing.T) {
 				if err := f.e.Reply(t.Context(), f.h.acct.ID, f.id, "Check the stored receipt"); err != nil {
 					t.Fatal(err)
 				}
-				if err := f.e.AddInput(t.Context(), f.h.acct.ID, f.id, "Inspect receipt B"); err != nil {
+				if _, err := f.e.AddInput(t.Context(), f.h.acct.ID, f.id, "Inspect receipt B"); err != nil {
 					t.Fatal(err)
 				}
 				return []string{"Check the stored receipt", "Inspect receipt B"}

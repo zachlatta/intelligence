@@ -70,9 +70,7 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 			mcpError(w, id, -32602, err.Error())
 			return
 		}
-		var runID string
-		runID, err = a.mcpWorkflowInput(r.Context(), acct, tokenID, req.RunID, req.Text)
-		result = map[string]string{"runId": runID, "status": "sent"}
+		result, err = a.mcpWorkflowInput(r.Context(), acct, tokenID, req.RunID, req.Text)
 	case "suggest_model":
 		var req workflow.ModelRequest
 		if err := decodeMCP(dec, &req); err != nil {
@@ -110,30 +108,30 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 // mcpWorkflowInput sends text to the account's run ref (an id or unique prefix) as the MCP
 // token. The engine applies every rule the browser's input does, and MCP's own: no input during
 // a human sign-off, and a per-run rate limit.
-func (a *app) mcpWorkflowInput(ctx context.Context, acct accounts.Account, tokenID, ref, text string) (string, error) {
+func (a *app) mcpWorkflowInput(ctx context.Context, acct accounts.Account, tokenID, ref, text string) (map[string]any, error) {
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	text = strings.TrimSpace(text)
 	switch {
 	case ref == "":
-		return "", errors.New("runId is required")
+		return nil, errors.New("runId is required")
 	case !runPrefixRe.MatchString(ref):
-		return "", errors.New("runId must be a workflow run id or a prefix of one")
+		return nil, errors.New("runId must be a workflow run id or a prefix of one")
 	case text == "":
-		return "", errors.New("text is required")
+		return nil, errors.New("text is required")
 	case len(text) > workflow.MaxAPITextBytes:
-		return "", errors.New("text is longer than 1 MiB")
+		return nil, errors.New("text is longer than 1 MiB")
 	case strings.ContainsRune(text, 0):
-		return "", errors.New("text cannot contain NUL characters")
+		return nil, errors.New("text cannot contain NUL characters")
 	}
 	id, err := a.resolveRunRef(ctx, acct.ID, ref)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	err = a.wf.AddInput(workflow.WithMCPActor(ctx, workflow.MCPActor{TokenID: tokenID}), acct.ID, id, text)
+	storedAsSecret, err := a.wf.AddInput(workflow.WithMCPActor(ctx, workflow.MCPActor{TokenID: tokenID}), acct.ID, id, text)
 	if errors.Is(err, workflow.ErrNotFound) {
-		return "", fmt.Errorf("no workflow run matching %q in this account", ref)
+		return nil, fmt.Errorf("no workflow run matching %q in this account", ref)
 	}
-	return id, err
+	return sentInput(storedAsSecret, map[string]any{"runId": id, "status": "sent"}), err
 }
 
 // resolveRunRef's errors: a reference that names no run of the account, or a prefix of several.

@@ -280,8 +280,8 @@ type launchSecretRow struct {
 func (e *Engine) loadLaunchSecretsSection(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	rows, err := tx.Query(ctx, `SELECT id::text, name, username, status, expires_at, purge_reason
 		FROM workflow_run_secrets
-		WHERE run_id = $1 AND source = 'launch'
-		ORDER BY position, id`, r.ID)
+		WHERE run_id = $1 AND source = 'launch' AND purpose <> $2
+		ORDER BY position, id`, r.ID, InputCredentialSecretPurpose)
 	if err != nil {
 		return "", err
 	}

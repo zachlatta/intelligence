@@ -885,7 +885,7 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 			if sent >= MaxAgentTokenInputsPerRun {
 				return conflict("rate limit reached: agent tokens already sent %d inputs to this run in the last %s", sent, HostInputWindow)
 			}
-			if err := e.addInputLocked(actx, tx, cur.Account, r, text); err != nil {
+			if storedAsSecret, err = e.addInputLocked(actx, tx, cur.Account, r, text); err != nil {
 				return err
 			}
 		}

@@ -400,7 +400,7 @@ func TestOrchestratorQuotaLateContinuation(t *testing.T) {
 	f.exec("UPDATE workflow_runs SET status='succeeded',finished_at=$2 WHERE id=$1", prior, f.clock.Now())
 	f.exec("UPDATE workflow_runs SET continued_run_id=$2 WHERE id=$1", f.id, prior)
 	f.pass()
-	if err := f.e.AddInput(t.Context(), f.h.acct.ID, f.id, "Verify the receipt"); err != nil {
+	if _, err := f.e.AddInput(t.Context(), f.h.acct.ID, f.id, "Verify the receipt"); err != nil {
 		t.Fatal(err)
 	}
 	// The run moved on before the original follow-up command reported its result.

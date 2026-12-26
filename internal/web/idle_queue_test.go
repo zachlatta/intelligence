@@ -93,7 +93,7 @@ func TestIdleQueueDeployHolder(t *testing.T) {
 			if !tc.keeps {
 				return
 			}
-			if err := e.AddInput(t.Context(), f.h.acct.ID, holder, "stop the push"); err != nil {
+			if _, err := e.AddInput(t.Context(), f.h.acct.ID, holder, "stop the push"); err != nil {
 				t.Fatal(err)
 			}
 			if f.status(holder) != workflow.Running || !strings.Contains(f.message("holder"), "stop the push") {
@@ -206,7 +206,8 @@ func TestIdleQueueConcurrentInputs(t *testing.T) {
 	for _, id := range ids {
 		go func() {
 			<-start
-			results <- workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(ctx, f.h.acct.ID, id, "first-"+id)
+			_, err := workflow.NewEngine(f.d.Owner, f.clock.Now).AddInput(ctx, f.h.acct.ID, id, "first-"+id)
+			results <- err
 		}()
 	}
 	close(start)
@@ -245,7 +246,7 @@ func TestIdleQueueConcurrentInputs(t *testing.T) {
 		t.Fatalf("queue %v, %v", order, err)
 	}
 	restarted := workflow.NewEngine(f.d.Owner, f.clock.Now)
-	if err := restarted.AddInput(ctx, f.h.acct.ID, order[0], "second-note"); err != nil {
+	if _, err := restarted.AddInput(ctx, f.h.acct.ID, order[0], "second-note"); err != nil {
 		t.Fatal(err)
 	}
 	for _, next := range order {
@@ -283,7 +284,7 @@ func TestIdleQueueSelfStart(t *testing.T) {
 	f.showAgents(map[string]string{"orch": "idle"})
 	f.report(32*gib, 31*gib, nil)
 	e := workflow.NewEngine(f.d.Owner, f.clock.Now)
-	if err := e.AddInput(t.Context(), f.h.acct.ID, id, "new request"); err != nil {
+	if _, err := e.AddInput(t.Context(), f.h.acct.ID, id, "new request"); err != nil {
 		t.Fatal(err)
 	}
 	if f.status(id) != workflow.Queued {
@@ -433,7 +434,7 @@ func TestIdleQueueWake(t *testing.T) {
 				setRun(t, f.d, run, "status='stalled',error='idle'")
 				switch path {
 				case "stalled input":
-					err = e.AddInput(ctx, acct, run, want)
+					_, err = e.AddInput(ctx, acct, run, want)
 				case "reply":
 					err = e.Reply(ctx, acct, run, want)
 				case "Resume":
@@ -457,7 +458,7 @@ func TestIdleQueueWake(t *testing.T) {
 				ownerExec(t, f.d, "UPDATE host_minutes SET cpu_avg_pct=99")
 				expected = "CPU"
 				setRun(t, f.d, run, "activity_waiting_on=$2", other)
-				if err = e.AddInput(ctx, acct, run, "early-note"); err != nil {
+				if _, err = e.AddInput(ctx, acct, run, "early-note"); err != nil {
 					t.Fatal(err)
 				}
 				f.done(other)
@@ -484,14 +485,14 @@ func TestIdleQueueWake(t *testing.T) {
 				}
 			case "redelivery":
 				setRun(t, f.d, run, "paused_at=NULL")
-				if err = e.AddInput(ctx, acct, run, "old-note"); err != nil {
+				if _, err = e.AddInput(ctx, acct, run, "old-note"); err != nil {
 					t.Fatal(err)
 				}
 				ownerExec(t, f.d, "UPDATE commands SET status='failed',finished_at=now() WHERE kind='send_message'")
 				f.pauseRun(run)
-				err = e.AddInput(ctx, acct, run, want)
+				_, err = e.AddInput(ctx, acct, run, want)
 			default:
-				err = e.AddInput(ctx, acct, run, want)
+				_, err = e.AddInput(ctx, acct, run, want)
 			}
 			if err != nil {
 				t.Fatal(err)

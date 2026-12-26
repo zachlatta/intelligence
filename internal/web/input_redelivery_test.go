@@ -148,7 +148,7 @@ func TestInputsLostTogetherAreRedeliveredOnce(t *testing.T) {
 	inputs := []string{"First: use the blue cover", "Second: add an index", "Third: keep the footer"}
 	for i, text := range inputs {
 		f.clock.Add(time.Second)
-		if err := f.h.local.wf.AddInput(t.Context(), f.h.acct.ID, run, text); err != nil {
+		if _, err := f.h.local.wf.AddInput(t.Context(), f.h.acct.ID, run, text); err != nil {
 			t.Fatal(err)
 		}
 		if i < len(inputs)-1 {
@@ -174,7 +174,7 @@ func TestRedeliveryKeepsTheWholeMessageItsSenderWrote(t *testing.T) {
 	}
 	failCommand(t, b, b.command(), "not connected to the Paseo daemon")
 	f.clock.Add(time.Second)
-	if err := f.h.local.wf.AddInput(t.Context(), f.h.acct.ID, run, "Carry on"); err != nil {
+	if _, err := f.h.local.wf.AddInput(t.Context(), f.h.acct.ID, run, "Carry on"); err != nil {
 		t.Fatal(err)
 	}
 	onceInOrder(t, commandText(t, b.command()), "An email from user@example.com, not from the owner", "Publish it", "Carry on")

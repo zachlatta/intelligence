@@ -178,3 +178,39 @@ func TestRandomTokensAreNoRelativePath(t *testing.T) {
 		}
 	}
 }
+
+// TestPlainNamedValuesAreNoSecret: an id, a branch or a migration's name written as people and agents write
+// them in guidance goes as text; the same forms with a random value, or under a secret's name, do not.
+func TestPlainNamedValuesAreNoSecret(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		"Read it with SELECT text FROM events WHERE id='4f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f' first",
+		"run --branch-prefix=feature/order-queue again",
+		"Set GARDEN_ORDER_QUEUE_RETRIES=4 and --order-queue-dry-run=true",
+		"SELECT status FROM runs WHERE run_id='4f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f'",
+		"diff with --log-opts=a1b2c3d4e5f6..0f9e8d7c6b5a",
+		"The migration is 20300102T0304_order_queue_index, keep it.",
+		"Rename `20300102T0304_order_queue_index2.sql` to match",
+	} {
+		if LooksLikeSecretReply(text) {
+			t.Errorf("LooksLikeSecretReply(%q) = true, want false", text)
+		}
+	}
+	const plain, id, hex = "Summer-Garden-2024", "4f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+	for _, text := range []string{
+		"id='aB3$kL9!mN2@pQ7#rS5%'",
+		"--base=" + "xK9mP2vL8qR4wT6yB3nZ",
+		"DB_PASSWORD=" + "Summer-Garden-2024",
+		"api_key" + "='4f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0D1e2f'",
+		"20300102T0304_xK9mP2vL8qR4wT6yB3nZ",
+		"xK9mP2vL8qR4wT6yB3nZ" + "=docs/plan-2026.md",
+		"DB_PW=" + plain, "SMTP_PW=" + plain, "WIFI_PSK=" + plain, "BEARER=" + plain,
+		"PIN=" + plain + "-Hill", "OTP=" + plain + "-Hill",
+		"JWT=" + id, "bearer=" + id, "session_id=" + id, "access_key_id=" + id, "Fernet=" + id,
+		"BEARER=" + hex, "Webhook_Signature=" + hex, "SMTP_DSN=" + plain, "salt_value=" + hex, "GARDEN_ACCOUNT_LOGIN_PIN=" + "4821", "wallet_seed=" + plain,
+	} {
+		if !LooksLikeSecretReply(text) {
+			t.Errorf("LooksLikeSecretReply(%q) = false, want true", text)
+		}
+	}
+}

@@ -54,7 +54,7 @@ func TestAFollowUpLeavingItsBoxGetsItsInputsAtHome(t *testing.T) {
 			f.landAfter("land")
 			run := f.running("/w/app")
 			prompt := f.followsUp(run, f.now)
-			if err := f.eng.AddInput(t.Context(), f.accountID, run, "Use the blue button."); err != nil {
+			if _, err := f.eng.AddInput(t.Context(), f.accountID, run, "Use the blue button."); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, m); err != nil {
@@ -84,7 +84,7 @@ func TestARunWithoutItsAgentTakesItsWorkHome(t *testing.T) {
 	r := newCapRig(t)
 	r.followsUp(r.run, r.now)
 	r.exec(`INSERT INTO workspaces (host, id, branch) VALUES ($1, 'ws-1', 'wf-work')`, r.inst.HostName)
-	if err := r.eng.AddInput(t.Context(), r.accountID, r.run, "Use the blue button."); err != nil {
+	if _, err := r.eng.AddInput(t.Context(), r.accountID, r.run, "Use the blue button."); err != nil {
 		t.Fatal(err)
 	}
 	r.exec(`UPDATE workflow_runs SET pending_command = NULL WHERE id = $1`, r.run)
@@ -116,7 +116,7 @@ func TestARunThatCameHomeReplacesALostAgent(t *testing.T) {
 	r.answer("succeeded", "", hostclient.CommandResult{WorkspaceID: "ws-2", AgentID: "orch-2", HandoverHead: savedHead})
 	r.want("running on seed-host", "deleted")
 
-	if err := r.eng.AddInput(t.Context(), r.accountID, r.run, "Use the blue button."); err != nil {
+	if _, err := r.eng.AddInput(t.Context(), r.accountID, r.run, "Use the blue button."); err != nil {
 		t.Fatal(err)
 	}
 	r.agentGone(r.eng, "orch-2", r.now)

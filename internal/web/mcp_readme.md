@@ -124,7 +124,9 @@ guidance to a queued, starting, running or stalled run, as this MCP token: the r
 refused while the run waits on the human (an ask or a sign-off: never an answer), on a step that
 needs a human sign-off, and on a finished or canceled run. MCP clients may send at most 5 inputs
 to one run per hour, all tokens together; past that the tool returns a rate-limit error. Text is
-1 byte to 1 MiB, without NUL characters.
+1 byte to 1 MiB, without NUL characters. Text that looks like a secret is stored encrypted as one of
+the run's secrets instead of sent as text: the result then has `storedAsSecret` true and a `message`
+saying so.
 
 `workflow_prefill` with `{"target":"<proposal or run id or prefix>", ...}` leaves a suggestion for
 the human, shown with a Dismiss button on the proposal's review page or on the run page under its

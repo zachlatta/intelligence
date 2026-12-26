@@ -414,7 +414,8 @@ func (a *app) hostRunInput(acct accounts.Account, host string) http.HandlerFunc 
 			return
 		}
 		ctx := workflow.WithHostActor(r.Context(), workflow.HostActor{Host: host, AgentID: r.Header.Get(workflow.AgentHeader)})
-		if err := a.wf.AddInput(ctx, acct.ID, id, req.Text); err != nil {
+		storedAsSecret, err := a.wf.AddInput(ctx, acct.ID, id, req.Text)
+		if err != nil {
 			workflowResult(w, "", err)
 			return
 		}
@@ -424,7 +425,7 @@ func (a *app) hostRunInput(acct accounts.Account, host string) http.HandlerFunc 
 		if status != workflow.Running && status != workflow.Stalled {
 			msg = "Queued for run " + id + " (" + status + "): its orchestrator gets it when it starts or resumes, as an agent's input on host " + host + ", not the human's."
 		}
-		writeJSON(w, map[string]string{"message": msg, "runId": id, "status": status})
+		writeJSON(w, sentInput(storedAsSecret, map[string]any{"message": msg, "runId": id, "status": status}))
 	}
 }
 
@@ -436,7 +437,7 @@ func (a *app) addRunInput(v viewer) http.HandlerFunc {
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		if err := a.wf.AddInput(r.Context(), v.acct.ID, r.PathValue("id"), req.Text); err != nil {
+		if _, err := a.wf.AddInput(r.Context(), v.acct.ID, r.PathValue("id"), req.Text); err != nil {
 			workflowError(w, err)
 			return
 		}
@@ -2004,6 +2005,9 @@ func readRunSecrets(ctx context.Context, p *pgxpool.Pool, runID string) ([]runSe
 		var s runSecretView
 		err := row.Scan(&s.ID, &s.Name, &s.Purpose, &s.Username, &s.Status, &s.Source, &s.StoredBy, &s.PurgeReason, &s.Multiline,
 			&s.Pending, &s.StoredAt, &s.ExpiresAt, &s.PurgedAt, &s.LastFetched, &s.Fetches)
+		if s.Purpose == workflow.InputCredentialSecretPurpose {
+			s.Source = "input" // not one attached at launch
+		}
 		return s, err
 	})
 }

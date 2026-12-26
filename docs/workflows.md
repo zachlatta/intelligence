@@ -2074,6 +2074,14 @@ human sign-off step (403), while the run waits on Zach's reply, for a finished r
 input is never counted. Inside a V2 run's container the command refuses: to tell its own
 orchestrator something, a run's agent uses `status` or `ask`.
 
+More input that looks like a secret (`LooksLikeSecretReply`), whoever sends it and however (the run page,
+a host key, MCP, a workflow API key, an approval token or a bot's session), is stored like a reply that
+does: all of it, encrypted, as the run's `Input credential` (then `Input credential 2` and so on), never
+in a secret an ask waits for. The `input` event and the command to the host hold only the message the
+orchestrator gets: who sent it, how to fetch it, and the files attached to it. An answer that has a body
+then has `storedAsSecret` true and a `message` saying so. Without `INTELLIGENCE_SECRETS_KEY`, or past
+64 KiB, such input is refused (400) and nothing is kept: give the secret in a secret field instead.
+
 #### Agent approval tokens
 
 An agent can ask Zach for a temporary token that lets it approve, deny or give input to workflow
@@ -2298,11 +2306,14 @@ selected its repository yet is covered by no repo scope.
    the ask before Zach saw it. A bot's session is a token too. `input` stays allowed while such an ask
    made ahead is open: it answers nothing, and the ask stays open.
    Text that looks like a secret (`LooksLikeSecretReply`) is stored encrypted as the run's `Credential`
-   and the run gets only how to fetch it. The answer (`{"message", "runId", "status",
+   (input as its `Input credential`: Input from agents, above) and the run gets only how to fetch it.
+   The answer (`{"message", "runId", "status",
    "storedAsSecret"}`) then has `storedAsSecret` true and a warning in `message`, which the CLIs print,
    so the sender knows the words did not arrive as text; neither repeats them. A path is no secret: one
    with two or more slashes, or one folder and a file with a common extension whose names are plain
-   words, numbers, dates or hex (`docs/plan-2026.md`).
+   words, numbers, dates or hex (`docs/plan-2026.md`). Nor is a migration's name, or an id, a git ref
+   or a path given under such a name (`id='<uuid>'`, `--base=origin/main`); under any other name
+   only a switch or a count of one or two digits is none.
    `cancel` (needs launch and one of the options in [Dropped runs](hosts-and-scheduling.md#dropped-runs)) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
    `canceled`, its `cancel` event says who and why, no notice is sent at once (the morning list of ended
