@@ -9,7 +9,7 @@
 # By default, reuses a warm tmpfs-backed container (intelligence-test-pg-warm on 127.0.0.1:15432)
 # so repeated runs skip Postgres startup and share pre-migrated dbtest slots.
 # Its 4 GB hold a full suite's slots (one database per test running at once, about 28 MB each: 72,
-# about 2.1 GB) and those of one or two other runs beside them. Nothing else stays: before making a
+# about 2.1 GB), the room they grow into and a few of other runs. Nothing else stays: before making a
 # database, dbtest drops what other migration versions left, but for the slots still in use. When
 # those in use alone would fill the disk, dbtest keeps a reserve free and lets tests wait for a slot
 # (internal/dbtest/space.go). So the health check below looks only at whether Postgres answers, not

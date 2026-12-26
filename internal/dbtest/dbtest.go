@@ -199,9 +199,11 @@ func newSlotPool(base, hash string) *slotPool {
 		slotClass:   slotClassFor(hash),
 		byName:      make(map[string]*slot),
 		byReadonly:  make(map[*pgxpool.Pool]*slot),
+		made:        make(map[string]bool),
 		disk:        diskOf,
 		patience:    spacePatience,
 		freed:       make(chan struct{}, 1),
+		dropped:     make(chan struct{}, 1),
 	}
 }
 
@@ -331,10 +333,14 @@ type slotPool struct {
 	disk     func(context.Context, *pgx.Conn) (diskSpace, bool)
 	patience time.Duration // how long acquire waits for room on the disk
 	freed    chan struct{} // a database given back while a test waits for room
+	dropped  chan struct{} // a database dropped, so there is room, for the test that looks for it
+	waiting  atomic.Int32  // the tests that found no room and wait for it
+	looking  sync.Mutex    // held by the one of them that looks for room
 
 	adminMu  sync.Mutex
 	admin    *pgx.Conn
 	nextHint int32
+	made     map[string]bool // this process's databases that exist, those still being opened too
 
 	resetSQLMu sync.Mutex
 	fpSQL      string // cached fast fingerprint SQL (includes migration-seeded tables)
@@ -539,14 +545,36 @@ func dropStaleVersions(ctx context.Context, admin *pgx.Conn, keepHash string) {
 		return
 	}
 	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", gcLockKey) //nolint:errcheck
+	// Asked once, not slot by slot: with hundreds in use that is hundreds of queries, while every
+	// process that needs a database waits for this lock.
+	held := heldSlots(ctx, admin)
 	for hash, names := range stale() {
 		for _, name := range names {
-			if id, err := strconv.ParseInt(strings.TrimPrefix(name, "s_"+hash+"_"), 10, 32); err == nil {
+			if id, err := strconv.ParseInt(strings.TrimPrefix(name, "s_"+hash+"_"), 10, 32); err == nil && !held[slotLock{slotClassFor(hash), int32(id)}] {
 				dropIdleSlot(ctx, admin, hash, int32(id))
 			}
 		}
 		dropIdleTemplate(ctx, admin, hash)
 	}
+}
+
+// slotLock is the advisory lock of a slot: its version's class and its number.
+type slotLock struct{ class, id int32 }
+
+// heldSlots are the slots in use. Without an answer it is empty, and dropIdleSlot asks for each.
+func heldSlots(ctx context.Context, admin *pgx.Conn) map[slotLock]bool {
+	held := map[slotLock]bool{}
+	rows, err := admin.Query(ctx, `SELECT classid::bigint, objid::bigint FROM pg_locks
+		WHERE locktype = 'advisory' AND objsubid = 2 AND granted`)
+	if err != nil {
+		return held
+	}
+	var class, id int64
+	_, _ = pgx.ForEachRow(rows, []any{&class, &id}, func() error {
+		held[slotLock{int32(class), int32(id)}] = true
+		return nil
+	})
+	return held
 }
 
 // dropIdleSlot drops slot id of version hash unless a process holds it, this one included: a session
@@ -768,6 +796,9 @@ func (sp *slotPool) open(ctx context.Context, urgent bool) (_ *slot, err error) 
 			EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2),
 			coalesce((SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1), '')`,
 		name, role).Scan(&dbExists, &roleExists, &savedFP)
+	if dbExists {
+		sp.made[name] = true
+	}
 	sp.adminMu.Unlock()
 	defer func() {
 		if err != nil {
@@ -777,10 +808,6 @@ func (sp *slotPool) open(ctx context.Context, urgent bool) (_ *slot, err error) 
 	if err != nil {
 		return nil, err
 	}
-	sp.mu.Lock()
-	urgent = urgent || len(sp.byName) == 0
-	sp.mu.Unlock()
-
 	s, err := sp.initSlot(ctx, id, name, role, pass, dbExists, roleExists, savedFP, urgent)
 	if err != nil {
 		return nil, err
@@ -804,7 +831,7 @@ func (sp *slotPool) giveUp(id int32, name, role string) {
 	if err != nil {
 		return
 	}
-	dropSlotDB(ctx, admin, name, role)
+	sp.dropOwnLocked(ctx, admin, name, role)
 	_, _ = admin.Exec(ctx, "SELECT pg_advisory_unlock($1::int, $2::int)", sp.slotClass, id)
 	sp.nextHint = 0
 }
@@ -888,13 +915,13 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 		// Existing slot was dirty or unreadable; drop and recreate cleanly.
 		sp.adminMu.Lock()
 		if admin, err := sp.adminConnLocked(ctx); err == nil {
-			dropSlotDB(ctx, admin, name, role)
+			sp.dropOwnLocked(ctx, admin, name, role)
 		}
 		sp.adminMu.Unlock()
 	} else if dbExists {
 		sp.adminMu.Lock()
 		if admin, err := sp.adminConnLocked(ctx); err == nil {
-			dropSlotDB(ctx, admin, name, role)
+			sp.dropOwnLocked(ctx, admin, name, role)
 		}
 		sp.adminMu.Unlock()
 	}
@@ -904,12 +931,15 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 	if err == nil {
 		dropStaleVersions(ctx, admin, sp.hash)
 		err = sp.withTemplateLocked(ctx, admin, func() error {
-			err := sp.withRoom(ctx, admin, urgent, func() error {
+			err := sp.withRoom(ctx, admin, urgent || len(sp.made) == 0, func() error {
 				_, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
 					" TEMPLATE "+pgx.Identifier{sp.tmplName}.Sanitize()+" STRATEGY FILE_COPY")
+				if err == nil {
+					sp.made[name] = true
+				}
 				return err
 			})
-			if outOfSpace(err) {
+			if outOfSpace(err) && !errors.As(err, new(noRoom)) { // makeRoom has tidied already
 				dropUnheld(ctx, admin) // for the next try
 			}
 			return err
@@ -939,12 +969,9 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 		ro.Close()
 		return nil, fmt.Errorf("fingerprint slot %s: %w", name, err)
 	}
-	// Persist fingerprint on the database so future test processes can verify & reuse it.
-	sp.adminMu.Lock()
-	if admin, err := sp.adminConnLocked(ctx); err == nil {
-		_, _ = admin.Exec(ctx, "COMMENT ON DATABASE "+pgx.Identifier{name}.Sanitize()+" IS "+quoteLiteral(fp))
-	}
-	sp.adminMu.Unlock()
+	// Persist fingerprint on the database so future test processes can verify & reuse it. Not on the
+	// admin connection: tests that look for room keep that busy, and this one has its database.
+	_, _ = owner.Exec(ctx, "COMMENT ON DATABASE "+pgx.Identifier{name}.Sanitize()+" IS "+quoteLiteral(fp))
 
 	return &slot{
 		id:          id,
@@ -1215,7 +1242,7 @@ func (sp *slotPool) release(s *slot) {
 		sp.mu.Lock()
 		sp.free = append(sp.free, s)
 		sp.mu.Unlock()
-		sp.gaveBack()
+		signal(sp.freed)
 		return
 	}
 
@@ -1232,11 +1259,17 @@ func (sp *slotPool) release(s *slot) {
 
 	sp.adminMu.Lock()
 	if admin, err := sp.adminConnLocked(ctx); err == nil {
-		dropSlotDB(ctx, admin, s.name, s.role)
+		sp.dropOwnLocked(ctx, admin, s.name, s.role)
 		_, _ = admin.Exec(ctx, "SELECT pg_advisory_unlock($1::int, $2::int)", sp.slotClass, s.id)
 	}
 	sp.adminMu.Unlock()
-	sp.gaveBack()
+	signal(sp.dropped)
+}
+
+// dropOwnLocked drops a database this process holds. The caller has adminMu.
+func (sp *slotPool) dropOwnLocked(ctx context.Context, admin *pgx.Conn, name, role string) {
+	dropSlotDB(ctx, admin, name, role)
+	delete(sp.made, name)
 }
 
 func dropSlotDB(ctx context.Context, admin *pgx.Conn, name, role string) {
@@ -1262,6 +1295,7 @@ func (sp *slotPool) closeAll() {
 	}
 
 	sp.adminMu.Lock()
+	sp.made = make(map[string]bool)
 	if sp.admin != nil {
 		_ = sp.admin.Close(context.Background())
 		sp.admin = nil

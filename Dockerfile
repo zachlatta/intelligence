@@ -31,7 +31,9 @@ RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test i
 # It allocates with jemalloc: under musl's malloc it spent about a third more CPU on the suite.
 # Its dynamic shared memory is in the data directory, as there: a build's /dev/shm is 64 MiB, which
 # two parallel queries at once fill ("could not resize shared memory segment").
-# The suite's databases peak at about 4.7 GiB there (measured 2026-12-06), hence the 8 GiB cap.
+# The suite wants a database for every test running at once: 6.4 GiB at the peak on 16 processors,
+# more than the 8 GiB cap on 48 (measured 2026-12-26). So internal/dbtest/space.go keeps a reserve
+# free, which grows with the databases, and tests wait for one. The size left at the end is no peak.
 # -count=1 runs every test on every build; only compiling reuses the Go build cache, which outlives
 # the build (a BuildKit cache mount), so a deploy compiles only what its commit changed.
 # go test starts a package's tests only once every package before it on its command line is

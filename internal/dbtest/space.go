@@ -19,10 +19,13 @@ import (
 )
 
 const (
-	// databaseBytes is more than a test database takes: 26 MB when made, 34 at most after a suite.
-	databaseBytes = 40 << 20
-	// maxReserve is what stays free on a disk of 4 GB or more, and an eighth on a smaller one: for
-	// what the tests going write and the write-ahead log.
+	// databaseBytes is more than a test database takes: 28 MB when made, 49 at most after a suite.
+	databaseBytes = 50 << 20
+	// growthBytes is what stays free for each database there is, since they grow while tests use
+	// them: by up to 6 MB each on average, measured over whole suites.
+	growthBytes = 10 << 20
+	// maxReserve is what stays free beside that on a disk of 4 GB or more, and an eighth on a
+	// smaller one: for the write-ahead log (max_wal_size is 256 MB) and Postgres's temporary files.
 	maxReserve = 512 << 20
 
 	minPause = 50 * time.Millisecond
@@ -106,19 +109,21 @@ func (sp *slotPool) promise(ctx context.Context, admin *pgx.Conn, urgent bool) e
 
 // makeRoom checks that the disk has room for another database, those promised and the reserve, and
 // otherwise drops every database nobody holds, of any version. If all are held it returns noRoom.
-// With urgent half the reserve is enough: a process with no database yet must get one, or it never
-// ends.
+// The reserve counts the databases nobody holds too: a test may take one, and fill it, without
+// looking here. With urgent half the reserve is enough: a process with no database yet must get one,
+// or it never ends.
 func (sp *slotPool) makeRoom(ctx context.Context, admin *pgx.Conn, urgent bool) error {
 	for tidied := false; ; tidied = true {
 		// Before the disk: a promise that ends in between is then counted twice, not missed.
-		var promised int64
-		if err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_locks
-			WHERE locktype = 'advisory' AND objsubid = 2 AND classid = $1::int::oid`, promiseClass).Scan(&promised); err != nil {
+		var promised, databases int64
+		if err := admin.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2 AND classid = $1::int::oid),
+			(SELECT count(*) FROM pg_database WHERE datname LIKE 's\_%')`, promiseClass).Scan(&promised, &databases); err != nil {
 			return err
 		}
 		d, ok := sp.disk(ctx, admin)
 		d.free -= promised * databaseBytes
-		reserve := min(d.total/8, maxReserve)
+		reserve := min(d.total/8, maxReserve) + databases*growthBytes
 		if urgent {
 			reserve /= 2
 		}
@@ -144,24 +149,50 @@ func dropUnheld(ctx context.Context, admin *pgx.Conn) {
 
 // acquire returns a clean database for one test: one the process has free, or else one it opens.
 // While the server's disk has no room for another it waits, for a test of this process to give one
-// back or for another process to end.
+// back or for another process to end. Of a process's waiting tests one looks for room, until it has
+// a database and the next takes over: a look holds up every process on the server.
 func (sp *slotPool) acquire(ctx context.Context) (*slot, error) {
 	began, pause := time.Now(), minPause
+	waits, looks := false, false
+	defer func() {
+		if waits {
+			sp.waiting.Add(-1)
+		}
+		if looks {
+			sp.looking.Unlock()
+			signal(sp.freed) // the next one looks
+		}
+	}()
 	for {
 		if s := sp.takeFree(); s != nil {
 			return s, nil
 		}
 		waited := time.Since(began)
-		s, err := sp.open(ctx, waited > sp.patience/5)
-		if err == nil || !outOfSpace(err) {
-			return s, err
+		last := waited >= sp.patience
+		if !looks && (waits || sp.waiting.Load() > 0) {
+			looks = sp.looking.TryLock()
 		}
-		if waited >= sp.patience {
-			return nil, fmt.Errorf("waited %s for room: %w", waited.Round(time.Second), err)
+		if looks || last || !waits && sp.waiting.Load() == 0 {
+			s, err := sp.open(ctx, waited > sp.patience/5)
+			if err == nil || !outOfSpace(err) {
+				return s, err
+			}
+			if last {
+				return nil, fmt.Errorf("waited %s for room: %w", waited.Round(time.Second), err)
+			}
+		}
+		if !waits {
+			waits = true
+			sp.waiting.Add(1)
+		}
+		var room chan struct{} // nil, which never receives, for a test that does not look
+		if looks {
+			room = sp.dropped
 		}
 		timer := time.NewTimer(pause)
 		select {
 		case <-sp.freed:
+		case <-room:
 		case <-timer.C:
 			pause = min(2*pause, maxPause)
 		case <-ctx.Done():
@@ -182,15 +213,15 @@ func (sp *slotPool) takeFree() *slot {
 	s := sp.free[n-1]
 	sp.free = sp.free[:n-1]
 	if n > 1 {
-		sp.gaveBack() // one more test can go on
+		signal(sp.freed) // one more test can go on
 	}
 	return s
 }
 
-// gaveBack wakes a test that waits for room.
-func (sp *slotPool) gaveBack() {
+// signal wakes a test that waits on c, or the next one to.
+func signal(c chan struct{}) {
 	select {
-	case sp.freed <- struct{}{}:
+	case c <- struct{}{}:
 	default:
 	}
 }

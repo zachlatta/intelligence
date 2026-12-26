@@ -148,7 +148,7 @@ func TestProcessesThatLookAtOnceDoNotTakeTheSameRoom(t *testing.T) {
 					n, err := count(ctx, c)
 					time.Sleep(200 * time.Millisecond) // so the others look before this one takes it
 					const total = 320 << 20
-					return diskSpace{(fits-n)*databaseBytes + total/16, total}, err == nil
+					return diskSpace{(fits-n)*databaseBytes + (total/8+n*growthBytes)/2, total}, err == nil
 				}
 			}
 			if versions == 1 {
