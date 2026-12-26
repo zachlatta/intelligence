@@ -395,7 +395,7 @@ The hierarchy is hosts > workspaces > agents:
   push with (`VAPID_PUBLIC_KEY`, below).
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
-  Kotlin Android app in `android/` (v6 / 1.5), which shows bot notices as Android conversation
+  Kotlin Android app in `android/` (v8 / 1.7), which shows bot notices as Android conversation
   bubbles (one per bot, with the bot's name and character hydrated from `bots` as optional
   `avatarShape` and `avatarColor` JSON fields, always filled in, that older clients ignore: those draw
   `botEmoji` on `avatarTone`) and standard Android
