@@ -17,12 +17,23 @@ var (
 	statusFile  = regexp.MustCompile(`\.[A-Za-z][A-Za-z0-9]{0,9}$`)
 	// statusRange is two commits with ".." or "..." between them, not a file ("../notes.md" is one).
 	statusRange = regexp.MustCompile(`[^.]\.{2,3}[^./]`)
+	// statusRunDigits is a run's first eight digits, alone or with more of its id, after the word run.
+	// Longer and shorter numbers are other things, such as the id of a build on another service.
+	statusRunDigits = regexp.MustCompile("(?i)\\bruns?(?:[\\s_-]+ids?)?[\\s:=#\"'`(]+([0-9]{8})(?:-[0-9a-f]{1,12}){0,4}(?:[^\\w.-]|[.-](?:\\W|$)|$)")
 )
+
+// plainStatusRule is how to write a status line: in every run's instructions, and in the refusal of one.
+const plainStatusRule = `Write for someone who has not read the plan: what the work changes for people, not the test command, tool, role or plan label. "Builder running db tests for M1 fix" becomes "Testing the fix for lost bot messages".`
 
 // codeInStatus reports whether line holds a commit's code or a run's id, which are told apart from
 // words, dates, issue numbers and file names: a code has digits and letters, unless the word before it
-// says it is a commit.
+// says it is a commit or a run.
 func codeInStatus(line string) bool {
+	for _, m := range statusRunDigits.FindAllStringSubmatch(line, -1) {
+		if !statusDay.MatchString(m[1]) {
+			return true
+		}
+	}
 	before := ""
 	for word := range strings.FieldsSeq(line) {
 		word = strings.Trim(word, ".,;:!?()[]{}<>\"'`*")
@@ -52,5 +63,5 @@ func plainStatus(line string) error {
 	if !codeInStatus(line) {
 		return nil
 	}
-	return bad("The status line holds a commit code or a run id, which people cannot read. Say in plain words what you do or wait for, such as 'Testing the login fix' or 'Waiting for the login fix to land'. The id of a run you wait for goes in --waiting-on. Nothing changed: send the line again.")
+	return bad("The status line holds a commit code or a run id, which people cannot read. %s The id of a run you wait for goes in --waiting-on. Nothing changed: send the line again.", plainStatusRule)
 }

@@ -5198,9 +5198,12 @@ The **Now** column and the top of each run page show the orchestrator's latest a
 when it was reported and its estimated completion time (or “ETA unknown”). Report it with
 `intelligence workflow status --run <id> --now 'Running the checks.' --eta <RFC3339>` (or `@<file>` / `-`).
 Omit `--eta` to replace a previous ETA with a history estimate when available. Activity must be one visible line of 1–280 characters.
+The line is for someone who has not read the plan: it says what the work changes for people, not the
+test command, tool, role or plan label. "Builder running db tests for M1 fix" becomes "Testing the fix
+for lost bot messages". Every run's instructions and the refusal below say so (`plainStatusRule`).
 A line that holds a commit code or a run id is refused with what to write instead (`plainStatus`):
-people read it, and a run's id goes in `--waiting-on`. Words, dates, issue numbers and file names
-pass. A refusal changes nothing of the run.
+people read it, and a run's id goes in `--waiting-on`. After the word "run", its first eight digits
+are a run id too. Words, dates, issue numbers and file names pass. A refusal changes nothing of the run.
 The host-authenticated moves route accepts `{"move":"status","now":"...","eta":"..."}`;
 it saves `workflow_runs.current_activity`, `activity_updated_at` and `activity_eta`, plus a
 `status` event, in one transaction without advancing the run. Normal account SQL isolation applies.
@@ -5250,7 +5253,7 @@ on `workflow_run_wait_status`, `workflow_run_queue_priority`, `workflow_run_depe
 error or command.
 The generated contract tells every orchestrator, including saved workflows, to report at
 step changes and during outside-party or long-job waits exceeding 10 minutes, saying what
-it is doing or waiting on, with no typed clock times or “since” annotations. New runs receive this contract; existing agents keep their prompts.
+it is doing or waiting on in words for someone who has not read the plan, with no typed clock times or “since” annotations. New runs receive this contract; existing agents keep their prompts.
 
 Summary generation uses the workflow's existing orchestrator model and requires no extra API key.
 It happens asynchronously after the orchestrator starts; until then, or if the agent cannot save

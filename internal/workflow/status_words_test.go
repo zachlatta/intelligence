@@ -27,6 +27,14 @@ func TestAStatusLineWithACodeIsRefused(t *testing.T) {
 		"Waiting for run 0a1b2c3d to land",
 		"Waiting for 00000000-0000-4000-8000-000000000001 to end",
 		"Waiting for 0000000A-0000-4000-8000-00000000000B to end",
+		// a run's first digits, when they are all digits
+		"Waiting for the fix in run 12345678",
+		"Waiting for run 12345678 to land.",
+		"Waiting for run #12345678, then landing",
+		"Waiting for run id 12345678",
+		"Waiting for (Run: 12345678)",
+		"Waiting for runs 12345678 and 23456789",
+		"Waiting for run 12345678-1234",
 	} {
 		_, _, err := activityValues(Move{Now: line})
 		if err == nil {
@@ -34,7 +42,7 @@ func TestAStatusLineWithACodeIsRefused(t *testing.T) {
 			continue
 		}
 		// one answer for both: which of the two a short code is, the line does not always say
-		for _, want := range []string{"commit code", "run id", "plain words", "--waiting-on"} {
+		for _, want := range []string{"commit code", "run id", "has not read the plan", "changes for people", "--waiting-on"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%q: %v lacks %q", line, err, want)
 			}
@@ -50,6 +58,9 @@ func TestAnOrdinaryStatusLineIsNotRefused(t *testing.T) {
 		"Fixing issue #1234567 and 7654321", "Watching test run 12345678901", "Reading a1b2c3d4.json and notes/report-0a1b2c3d.md",
 		"Step 2 of 7, pass 3: 1080p on amd64 and arm64", "Testing version 1.2.3", "Checking changes since v1.2.3",
 		"Rotating the ed25519 host key", "Reading ../a1b2c3d4.json", "Diff origin/main..HEAD", "Diff v1.2.3...v1.2.4",
+		// numbers beside the word run that are no run's first digits
+		"In run 3 of 12", "Test run 1234567 passed", "Backfill run 20261225", "The run read 12345678 rows", "The run moved 12,345,678 rows",
+		"Paid the run 12345678.50 in all", "Reading run 12345678.json", "Run 12345678-1234567890123 is no id", "Pruned 12345678 rows",
 	} {
 		if _, _, err := activityValues(Move{Now: line}); err != nil {
 			t.Errorf("%q refused: %v", line, err)
@@ -102,9 +113,19 @@ func TestEveryStatusLineWeSuggestIsTaken(t *testing.T) {
 	if refusal == nil {
 		t.Fatal("a code is taken")
 	}
-	for _, m := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(refusal.Error(), -1) {
-		seen[m[1]] = "the refusal"
+	// The refusal and the instructions of every run say the same rule, with a line not to write and the
+	// one to write instead.
+	prompt := mustOrchestratorPrompt(t, "Saved workflow", Starting, Vars{Run: "run-1"})
+	for where, text := range map[string]string{"the refusal": refusal.Error(), "the instructions": prompt} {
+		if !strings.Contains(text, plainStatusRule) {
+			t.Errorf("%s lacks the rule for a status line", where)
+		}
 	}
+	examples := regexp.MustCompile(`"([^"]+)" becomes "([^"]+)"`).FindStringSubmatch(plainStatusRule)
+	if examples == nil {
+		t.Fatal("the rule has no example")
+	}
+	seen[examples[2]] = "the rule"
 	for line, where := range seen {
 		if _, _, err := activityValues(Move{Now: line}); err != nil {
 			t.Errorf("%s suggests %q, which is refused: %v", where, line, err)
