@@ -12,6 +12,7 @@ CREATE TABLE bot_unsaved_files (
     more         integer NOT NULL DEFAULT 0 CHECK (more >= 0),
     host         text NOT NULL DEFAULT '',
     kept_path    text NOT NULL DEFAULT '' CHECK (octet_length(kept_path) <= 1024),
+    in_place     boolean NOT NULL DEFAULT false,
     created_at   timestamptz NOT NULL DEFAULT now(),
     told_turn_id uuid REFERENCES bot_turns(id) ON DELETE SET NULL,
     resolved_at  timestamptz
@@ -29,12 +30,13 @@ COMMENT ON COLUMN bot_unsaved_files.turn_id IS 'The turn that left it (near_limi
 COMMENT ON COLUMN bot_unsaved_files.path IS 'The file''s path among the bot''s files (too_many: the first of them)';
 COMMENT ON COLUMN bot_unsaved_files.reason IS 'too_large (over 256 KiB), binary (a NUL byte), not_utf8, collect_full (past the 8 MiB a turn''s end saves), symlink (one that leads out of the bot''s folder), not_regular, unreadable, too_many (past the files beside its SKILL.md files that a folder syncs) or near_limit (saved, but from 200 KiB)';
 COMMENT ON COLUMN bot_unsaved_files.size_bytes IS 'The file''s size in bytes';
-COMMENT ON COLUMN bot_unsaved_files.sha256 IS 'SHA-256 (hex) of the content that was not saved, where it was kept as a copy; else empty';
+COMMENT ON COLUMN bot_unsaved_files.sha256 IS 'SHA-256 (hex) of the content that was not saved (symlink: of where it leads); empty when it could not be read';
 COMMENT ON COLUMN bot_unsaved_files.more IS 'too_many: how many more files than the one at path';
 COMMENT ON COLUMN bot_unsaved_files.host IS 'The host the content is on';
-COMMENT ON COLUMN bot_unsaved_files.kept_path IS 'Where the whole content is on that host (in a container turn''s: in the bot''s next container there); empty when it is only at path, and for near_limit';
+COMMENT ON COLUMN bot_unsaved_files.kept_path IS 'Where the whole content is on that host (in a container turn''s: in the bot''s next container there); empty when there is none, and for near_limit';
+COMMENT ON COLUMN bot_unsaved_files.in_place IS 'kept_path is the file itself, in the folder of turn_id''s turn, not a copy';
 COMMENT ON COLUMN bot_unsaved_files.told_turn_id IS 'The turn that was told; NULL until one is. One that failed or was canceled does not count: the next is told again';
-COMMENT ON COLUMN bot_unsaved_files.resolved_at IS 'When the file was saved after the bot was told, or deleted (near_limit: when it was under 200 KiB again); NULL while open';
+COMMENT ON COLUMN bot_unsaved_files.resolved_at IS 'When the file was saved after the bot was told, or deleted; for one in place also when it changed (a newer row has it) or was gone from its folder; near_limit: when it was under 200 KiB again. NULL while open';
 
 ALTER TABLE bot_unsaved_files ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON bot_unsaved_files FOR SELECT

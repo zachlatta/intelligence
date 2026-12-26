@@ -49,7 +49,7 @@ type UnsavedFile struct {
 	Path, Reason, Host, KeptAt string
 	Size                       int64
 	More                       int
-	copied                     bool // KeptAt is a copy, not the file's own place
+	InPlace                    bool // KeptAt is the file's own place, not a copy
 }
 
 // kib is n bytes in KiB, rounded up to a tenth, so a file over the limit never reads as at it.
@@ -59,8 +59,11 @@ func kib(n int64) string {
 }
 
 // recordUnsaved records what turn t's collect could not take, as its host reports it. The same file left
-// for the same reason and kept in the same place (a copy's name is its content's) is the record there is.
+// for the same reason and kept in the same place is the record there is, told or not, until its content, size
+// or number changes: then that one is settled, and a new one is to be told. So is the record of a file left in
+// its place in t's folder that this collect of the folder no longer has.
 func recordUnsaved(ctx context.Context, tx pgx.Tx, t Turn, files []hostclient.BotUnsavedFile, now time.Time) error {
+	var paths, reasons, places []string
 	for _, f := range files {
 		p, err := CleanPath(f.Path)
 		if _, ok := unsavedReasons[f.Reason]; !ok || err != nil || f.Size < 0 || f.More < 0 {
@@ -73,14 +76,27 @@ func recordUnsaved(ctx context.Context, tx pgx.Tx, t Turn, files []hostclient.Bo
 		if !sha256Re.MatchString(sum) {
 			sum = ""
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO bot_unsaved_files (account_id, bot_id, turn_id, path, reason, size_bytes, sha256, more, host, kept_path, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-			ON CONFLICT (bot_id, path, reason, kept_path) WHERE resolved_at IS NULL DO UPDATE SET size_bytes = excluded.size_bytes, more = excluded.more`,
-			t.Account, t.BotID, t.ID, p, f.Reason, f.Size, sum, min(f.More, 1<<30), t.Host, kept, now); err != nil {
+		paths, reasons, places = append(paths, p), append(reasons, f.Reason), append(places, kept)
+		more := min(f.More, 1<<30)
+		if _, err := tx.Exec(ctx, `UPDATE bot_unsaved_files SET resolved_at = $5 WHERE bot_id = $1 AND path = $2 AND reason = $3 AND kept_path = $4 AND resolved_at IS NULL
+			AND (size_bytes, sha256, more) IS DISTINCT FROM ($6::bigint, $7::text, $8::int)`, t.BotID, p, f.Reason, kept, now, f.Size, sum, more); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO bot_unsaved_files (account_id, bot_id, turn_id, path, reason, size_bytes, sha256, more, host, kept_path, in_place, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			ON CONFLICT (bot_id, path, reason, kept_path) WHERE resolved_at IS NULL DO NOTHING`,
+			t.Account, t.BotID, t.ID, p, f.Reason, f.Size, sum, more, t.Host, kept, f.InPlace && kept != "", now); err != nil {
 			return err
 		}
 	}
-	return nil
+	// A turn's folder is its lane's, or with no own_folder the bot's main one, on its host; a container's is no
+	// one else's, and has nothing in place.
+	_, err := tx.Exec(ctx, `UPDATE bot_unsaved_files u SET resolved_at = $3 FROM bot_turns o, bot_turns me
+		WHERE u.bot_id = $1 AND u.in_place AND u.resolved_at IS NULL AND o.id = u.turn_id AND me.id = $2
+			AND me.runtime = o.runtime AND me.host = o.host AND me.own_folder = o.own_folder AND (NOT me.own_folder OR me.lane_id = o.lane_id)
+			AND NOT EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[], $6::text[]) r (path, reason, place)
+				WHERE r.path = u.path AND r.reason = u.reason AND r.place = u.kept_path)`, t.BotID, t.ID, now, paths, reasons, places)
+	return err
 }
 
 // noteSaved follows a save of the file at p (size bytes, with SHA-256 sum), or its deletion (0 and ""): what
@@ -123,13 +139,13 @@ func tellUnsaved(ctx context.Context, tx pgx.Tx, botID, turn string) ([]UnsavedF
 			SELECT u.id FROM bot_unsaved_files u WHERE u.bot_id = $1 AND u.resolved_at IS NULL
 				AND NOT EXISTS (SELECT 1 FROM bot_turns told WHERE told.id = u.told_turn_id AND `+toldHad+`)
 			ORDER BY u.reason = '`+unsavedNearLimit+`', u.id LIMIT $3)
-		RETURNING id, path, reason, host, kept_path, size_bytes, more, sha256 <> ''`, botID, turn, maxUnsavedTold)
+		RETURNING id, path, reason, host, kept_path, size_bytes, more, in_place`, botID, turn, maxUnsavedTold)
 	if err != nil {
 		return nil, err
 	}
 	files, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (UnsavedFile, error) {
 		var f UnsavedFile
-		return f, r.Scan(&f.id, &f.Path, &f.Reason, &f.Host, &f.KeptAt, &f.Size, &f.More, &f.copied)
+		return f, r.Scan(&f.id, &f.Path, &f.Reason, &f.Host, &f.KeptAt, &f.Size, &f.More, &f.InPlace)
 	})
 	slices.SortFunc(files, func(a, b UnsavedFile) int { return cmp.Compare(a.id, b.id) })
 	return files, err
@@ -154,12 +170,12 @@ func writeUnsaved(b *strings.Builder, files []UnsavedFile) {
 		}
 		lost += "- " + name(f.Path) + " " + why
 		switch {
-		case f.KeptAt == "":
+		case f.KeptAt == "", f.Reason == hostclient.BotUnsavedSymlink, f.Reason == hostclient.BotUnsavedNotRegular:
 			lost += ". It was left where it is, on " + name(f.Host) + "\n"
-		case f.copied:
-			lost += ". All of it is kept on " + name(f.Host) + " at " + name(f.KeptAt) + "\n"
+		case f.InPlace:
+			lost += ". It is only on " + name(f.Host) + ", at " + name(f.KeptAt) + " (in your main directory's `unsaved` once another version is saved there)\n"
 		default:
-			lost += ". It is only on " + name(f.Host) + ", at " + name(f.KeptAt) + "\n"
+			lost += ". All of it is kept on " + name(f.Host) + " at " + name(f.KeptAt) + "\n"
 		}
 	}
 	if lost != "" {

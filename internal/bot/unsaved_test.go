@@ -19,6 +19,11 @@ func left(path, reason, kept string, size int) map[string]any {
 	return map[string]any{"path": path, "reason": reason, "kept": kept, "size": size, "sha256": SHA256(kept)}
 }
 
+// stays is a file beside a SKILL.md that its host left in its place in folder, with content.
+func stays(path, reason, folder, content string, more int) map[string]any {
+	return map[string]any{"path": path, "reason": reason, "kept": folder + "/" + path, "size": len(content), "sha256": SHA256(content), "more": more, "inPlace": true}
+}
+
 // endLeaving ends the running turn id, whose collect reports changed as saved and unsaved as not.
 func (f *engineFixture) endLeaving(id string, changed map[string]string, unsaved ...map[string]any) {
 	f.t.Helper()
@@ -227,9 +232,9 @@ func TestWhatABotReadsOfUnsavedFiles(t *testing.T) {
 		t.Errorf("with nothing to say: %q", b.String())
 	}
 	writeUnsaved(&b, []UnsavedFile{
-		{Path: dayNote, Reason: hostclient.BotUnsavedTooLarge, Size: 300 << 10, Host: "host-1", KeptAt: keptNote, copied: true},
-		{Path: many, Reason: hostclient.BotUnsavedTooMany, Size: 10, Host: "host-1", KeptAt: "/srv/bots/b1/" + many, More: 4},
-		{Path: "pages/link.md", Reason: hostclient.BotUnsavedSymlink, Host: "host-1"},
+		{Path: dayNote, Reason: hostclient.BotUnsavedTooLarge, Size: 300 << 10, Host: "host-1", KeptAt: keptNote},
+		{Path: many, Reason: hostclient.BotUnsavedTooMany, Size: 10, Host: "host-1", KeptAt: "/srv/bots/b1/" + many, More: 4, InPlace: true},
+		{Path: "pages/link.md", Reason: hostclient.BotUnsavedSymlink, Host: "host-1", KeptAt: "/srv/bots/b1/pages/link.md", InPlace: true},
 		{Path: "MEMORY.md", Reason: unsavedNearLimit, Size: 206336},
 	})
 	const want = `
@@ -237,7 +242,7 @@ func TestWhatABotReadsOfUnsavedFiles(t *testing.T) {
 
 An earlier turn of yours left these, and they could not be saved: your directory has the version saved before, if there was one. Put what is missing back in files that can be saved (split a long one), then delete the kept copy. You are told this once.
 - ` + "`memory/2026-12-20.md` is 300.0 KiB, over the limit of 256 KiB. All of it is kept on `host-1` at `" + keptNote + "`" + `
-- ` + "`" + many + "` (0.1 KiB) is past the number of files beside your SKILL.md files that are saved, and so are 4 more. It is only on `host-1`, at `/srv/bots/b1/" + many + "`" + `
+- ` + "`" + many + "` (0.1 KiB) is past the number of files beside your SKILL.md files that are saved, and so are 4 more. It is only on `host-1`, at `/srv/bots/b1/" + many + "` (in your main directory's `unsaved` once another version is saved there)" + `
 - ` + "`pages/link.md` is a symlink that leads out of your directory, and only regular files are saved. It was left where it is, on `host-1`" + `
 
 ## Files near the size limit
@@ -247,5 +252,71 @@ A file may be at most 256 KiB: past that it is not saved. Shorten these, or spli
 `
 	if b.String() != want {
 		t.Errorf("a bot reads:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// A file left in its place is told of again when it changes, and only then; once it is gone from the folder it
+// was in its record is settled, so another there later is news. Other folders' collects say nothing of it.
+func TestAFileLeftInPlaceIsToldAgainWhenItChanges(t *testing.T) {
+	t.Parallel()
+	const csv, first, one, two = hostclient.BotSkillsDir + "/triage/data.csv", hostclient.BotSkillsDir + "/triage/data/1000.txt", "/srv/bots/b1", "/srv/bots/b1/threads/t2"
+	big := func(kb int) string { return strings.Repeat("x", kb<<10) }
+	f := newEngineFixture(t)
+	f.laneHosts()
+	b := f.busyBot(f.ann, "helper")
+	other := f.thread("helper", "Another matter")
+	open := func() int {
+		t.Helper()
+		return f.count(`SELECT count(*) FROM bot_unsaved_files WHERE bot_id = $1 AND resolved_at IS NULL`, b.ID)
+	}
+	id, _ := f.next("helper", "")
+	for _, step := range []struct {
+		when string
+		left []map[string]any
+		told []string // what the next prompt has
+		open int
+	}{
+		{"it is new", []map[string]any{stays(csv, "too_large", one, big(300), 0)}, []string{"300.0 KiB", csv}, 1},
+		{"it is the same", []map[string]any{stays(csv, "too_large", one, big(300), 0)}, nil, 1},
+		{"it grew", []map[string]any{stays(csv, "too_large", one, big(900), 0)}, []string{"900.0 KiB", csv}, 1},
+		{"it changed at one size", []map[string]any{stays(csv, "too_large", one, "y"+big(900)[1:], 0)}, []string{"900.0 KiB", csv}, 1},
+		{"it is the same again", []map[string]any{stays(csv, "too_large", one, "y"+big(900)[1:], 0)}, nil, 1},
+		{"too many", []map[string]any{stays(csv, "too_large", one, "y"+big(900)[1:], 0), stays(first, "too_many", one, "x", 4)}, []string{first, "4 more"}, 2},
+		{"as many", []map[string]any{stays(csv, "too_large", one, "y"+big(900)[1:], 0), stays(first, "too_many", one, "x", 4)}, nil, 2},
+		{"more of them", []map[string]any{stays(csv, "too_large", one, "y"+big(900)[1:], 0), stays(first, "too_many", one, "x", 9)}, []string{first, "9 more"}, 2},
+		{"both are gone", nil, nil, 0},
+		{"the first is back", []map[string]any{stays(csv, "too_large", one, big(300), 0)}, []string{"300.0 KiB", csv}, 1},
+	} {
+		f.endLeaving(id, nil, step.left...)
+		if n := open(); n != step.open {
+			t.Errorf("when %s: %d open, want %d", step.when, n, step.open)
+		}
+		var prompt string
+		id, prompt = f.next("helper", "")
+		says(t, "when "+step.when, prompt, len(step.told) > 0, "not saved")
+		says(t, "when "+step.when, prompt, true, step.told...)
+	}
+	f.endLeaving(id, nil, stays(csv, "too_large", one, big(300), 0))
+
+	// Another thread's folder has a file there of its own, then none: the main folder's stays open.
+	id, _ = f.next("helper", other)
+	f.endLeaving(id, nil, stays(csv, "too_large", two, big(400), 0))
+	if n := open(); n != 2 {
+		t.Errorf("%d open in two folders, want 2", n)
+	}
+	id, prompt := f.next("helper", other)
+	says(t, "in another folder", prompt, true, two+"/"+csv)
+	f.endLeaving(id, nil)
+	if n := f.count(`SELECT count(*) FROM bot_unsaved_files WHERE resolved_at IS NULL AND kept_path = $1`, one+"/"+csv); n != 1 || open() != 1 {
+		t.Errorf("%d open, %d of them the main folder's, want that one", open(), n)
+	}
+
+	// A copy is not in the folder, so a collect without it settles nothing.
+	id, _ = f.next("helper", "")
+	f.endLeaving(id, nil, stays(csv, "too_large", one, big(300), 0), left(dayNote, "too_large", keptNote, 300<<10))
+	id, _ = f.next("helper", "")
+	f.endLeaving(id, nil)
+	if n := f.count(`SELECT count(*) FROM bot_unsaved_files WHERE resolved_at IS NULL AND kept_path = $1`, keptNote); n != 1 || open() != 1 {
+		t.Errorf("%d open, %d of them the copy, want the copy alone", open(), n)
 	}
 }

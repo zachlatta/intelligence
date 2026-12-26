@@ -17,6 +17,7 @@ type unsavedFile struct {
 	Path, Reason, Kept, SHA256 string
 	Size                       int64
 	More                       int
+	InPlace                    bool
 }
 
 // collectUnsaved runs lane's bot_workspace_collect as the server queues it, and returns what it could
@@ -178,7 +179,7 @@ func TestLinksToSharedFilesAreNotReported(t *testing.T) {
 		}
 	}
 	got := collectUnsaved(t, w, testLane, nil)
-	if len(got) != 1 || got["pages/out.md"].Reason != "symlink" || got["pages/out.md"].Kept != "" {
+	if len(got) != 1 || got["pages/out.md"].Reason != "symlink" || !got["pages/out.md"].InPlace || got["pages/out.md"].Kept != filepath.Join(lane, "pages/out.md") {
 		t.Errorf("reported %+v, want only the link that leads out", got)
 	}
 	if _, err := os.Lstat(filepath.Join(main, "unsaved")); !os.IsNotExist(err) {
@@ -197,7 +198,7 @@ func TestAnUnsavedSkillFileStaysWhereItIs(t *testing.T) {
 	logo := BotSkillsDir + "/triage/logo.png"
 	writeBot(t, "\x89PNG\x00", dir, logo)
 	for range 2 {
-		if u := collectUnsaved(t, w, "", nil)[logo]; u.Reason != "binary" || u.Kept != filepath.Join(dir, logo) {
+		if u := collectUnsaved(t, w, "", nil)[logo]; u.Reason != "binary" || u.Kept != filepath.Join(dir, logo) || !u.InPlace || u.SHA256 != sha256Hex("\x89PNG\x00") {
 			t.Errorf("logo = %+v, want it named in place", u)
 		}
 		if _, err := w.prepareBotDir(botLane{testBotID, ""}, BotTurnStartArgs{TurnID: testTurnID}); err != nil {
@@ -326,6 +327,68 @@ func TestAContainerTurnsUnsavedFilesReachItsNextContainer(t *testing.T) {
 		rel, ok := strings.CutPrefix(got[p].Kept, "/work/bot/")
 		if !ok || readBot(t, f.dir, rel) != want {
 			t.Errorf("%s = %+v, want it at that path in the next container", p, got[p])
+		}
+	}
+}
+
+// A new file beside a SKILL.md that was left in place, though nothing is wrong with it, is kept when a later
+// turn or gate brings another version of it, and not when it brings the same.
+func TestANewSkillFileLeftInPlaceOutlivesAnotherVersion(t *testing.T) {
+	t.Parallel()
+	for reason, fill := range map[string]struct {
+		files, size int
+	}{"collect_full": {33, BotFileMaxBytes}, "too_many": {botMaxSkillFiles + 1, 10}} {
+		for _, gate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, gate %v", reason, gate), func(t *testing.T) {
+				t.Parallel()
+				w := &Watcher{BotsDir: t.TempDir()}
+				start := func(files ...BotFile) string {
+					t.Helper()
+					dir, err := w.prepareBotDir(botLane{testBotID, testLane}, BotTurnStartArgs{TurnID: testTurnID, Files: files})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return dir
+				}
+				dir := start()
+				var last, content string
+				for i := range fill.files {
+					last = fmt.Sprintf("%s/triage/data/%04d.txt", BotSkillsDir, i)
+					content = fmt.Sprintf("%04d", i) + strings.Repeat("x", fill.size-4)
+					writeBot(t, content, dir, last)
+				}
+				u := collectUnsaved(t, w, testLane, nil)[last]
+				if u.Reason != reason || !u.InPlace || u.SHA256 != sha256Hex(content) || readBot(t, u.Kept) != content {
+					t.Fatalf("collect says %+v, want it left in place as %s", u, reason)
+				}
+				lay := func(content string) {
+					t.Helper()
+					f := BotFile{Path: last, Content: content}
+					if !gate {
+						start(f)
+					} else if err := w.refreshBotDir(dir, BotGateRunArgs{Files: []BotFile{f}, AfterTurn: testTurnID}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				lay(content)
+				if n := copiesOf(t, w.BotsDir, content); n != 1 {
+					t.Errorf("%d copies after the same content was sent, want the file alone", n)
+				}
+				if err := os.Remove(filepath.Join(dir, botSkillNote)); err != nil { // as before it was ever sent
+					t.Fatal(err)
+				}
+				lay("short\n")
+				lay("shorter\n")
+				if got := readBot(t, dir, last); got != "shorter\n" {
+					t.Errorf("the folder has %q, want what was sent", got)
+				}
+				if n := copiesOf(t, w.BotsDir, content); n != 1 {
+					t.Errorf("%d copies of what was left, want it kept", n)
+				}
+				if n := copiesOf(t, w.BotsDir, "short\n"); n != 0 {
+					t.Errorf("%d copies of a version that was sent, want none", n)
+				}
+			})
 		}
 	}
 }

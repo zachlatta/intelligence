@@ -38,17 +38,18 @@ const (
 	BotUnsavedTooMany     = "too_many"
 )
 
-// BotUnsavedFile is a workspace file a collect could not take. Kept is where its whole content is: a copy
-// (SHA256 is its) in the bot's unsaved folder or, for a file beside a SKILL.md that was never saved, its
-// own place, which no turn writes over. Empty: it is only at Path, as a link is. More (BotUnsavedTooMany):
-// how many files there are beside Path.
+// BotUnsavedFile is a workspace file a collect could not take. Kept is where its whole content is: a copy in
+// the bot's unsaved folder or, InPlace, the file itself, which a layout keeps before it writes another version
+// there (keepNeverSent). SHA256 is its content's (a link's: of where it leads), so that a change shows; empty
+// when it could not be read. More (BotUnsavedTooMany): how many files there are beside Path.
 type BotUnsavedFile struct {
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256,omitempty"`
-	Kept   string `json:"kept,omitempty"`
-	More   int    `json:"more,omitempty"`
+	Path    string `json:"path"`
+	Reason  string `json:"reason"`
+	Size    int64  `json:"size"`
+	SHA256  string `json:"sha256,omitempty"`
+	Kept    string `json:"kept,omitempty"`
+	InPlace bool   `json:"inPlace,omitempty"`
+	More    int    `json:"more,omitempty"`
 }
 
 // readSavable is the content of the workspace file at full, or why it cannot be saved.
@@ -214,6 +215,22 @@ func keepIfUnsavable(dir, rel string) error {
 	return err
 }
 
+// keepNeverSent keeps the file at rel in dir, about to be written over with content, when it is one beside a
+// SKILL.md that dir was never sent (synced: notedSkillFiles) and differs: a collect may have left it in place
+// (past the 8 MiB, or the number of files) though nothing is wrong with it.
+func keepNeverSent(dir, rel, content string, synced map[string]string) error {
+	if _, had := synced[rel]; had || !BotSkillCompanion(rel) {
+		return nil
+	}
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	st, err := os.Lstat(full)
+	if err != nil || !st.Mode().IsRegular() || st.Size() == int64(len(content)) && fileSum(full) == sha256Hex(content) {
+		return nil //nolint:nilerr // nothing there to lose
+	}
+	_, _, err = keepUnsaved(botMainDir(dir), dir, rel)
+	return err
+}
+
 // unsavedFiles gathers what a collect of dir cannot take. In a container's folder, which goes with its
 // turn, every one is copied; else a file beside a SKILL.md that the server never had stays in its place.
 type unsavedFiles struct {
@@ -239,9 +256,12 @@ func (u *unsavedFiles) add(rel string, size int64, reason string, had bool) {
 			f.Kept = path.Join(runner.BotWorkDir, botUnsavedDir, filepath.Base(kept))
 		}
 	} else {
-		f.Kept = filepath.Join(u.dir, filepath.FromSlash(rel))
+		f.Kept, f.InPlace = filepath.Join(u.dir, filepath.FromSlash(rel)), true
 		if u.plain++; u.plain > botMaxUnsavedPlain {
 			reason = BotUnsavedTooMany
+		}
+		if reason != BotUnsavedTooMany || u.many == nil {
+			f.SHA256 = fileSum(f.Kept)
 		}
 	}
 	if reason != BotUnsavedTooMany {
@@ -265,7 +285,15 @@ func (u *unsavedFiles) keep(rel string) (kept, sum string, err error) {
 
 // note notes what is no regular file, and stays where it is.
 func (u *unsavedFiles) note(rel, reason string) {
-	u.list = append(u.list, BotUnsavedFile{Path: rel, Reason: reason})
+	f := BotUnsavedFile{Path: rel, Reason: reason}
+	full := filepath.Join(u.dir, filepath.FromSlash(rel))
+	if to, err := os.Readlink(full); err == nil {
+		f.SHA256 = sha256Hex(to)
+	}
+	if u.container == nil {
+		f.Kept, f.InPlace = full, true
+	}
+	u.list = append(u.list, f)
 }
 
 func (u *unsavedFiles) all() []BotUnsavedFile {

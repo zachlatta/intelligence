@@ -819,6 +819,9 @@ func materializeBotFiles(dir string, files []BotFile, keep []string) error {
 		if err := BotFilePath(f.Path); err != nil {
 			return err
 		}
+		if err := keepNeverSent(dir, f.Path, f.Content, synced); err != nil {
+			return err
+		}
 		if err := writeBotFile(dir, f.Path, f.Content); err != nil {
 			return err
 		}

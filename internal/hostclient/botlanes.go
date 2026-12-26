@@ -164,8 +164,12 @@ func (w *Watcher) refreshBotDir(dir string, a BotGateRunArgs) error {
 	if b, err := os.ReadFile(filepath.Join(dir, botFilesNote)); err == nil {
 		_ = json.Unmarshal(b, &had) // unreadable: everything is written again
 	}
+	synced := notedSkillFiles(dir)
 	for _, f := range a.Files {
 		if had[f.Path] != sha256Hex(f.Content) {
+			if err := keepNeverSent(dir, f.Path, f.Content, synced); err != nil {
+				return err
+			}
 			if err := writeBotFile(dir, f.Path, f.Content); err != nil {
 				return err
 			}

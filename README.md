@@ -7063,12 +7063,14 @@ the 8 MiB it returns, a symlink that leads out of the bot's folder, or a file pa
   whole to `unsaved/<checksum>-<name>` in the bot's main folder (moved there when it cannot be copied); the same
   content is there once, and nothing there is written over or removed but by the bot. A layout, or a
   gate's refresh, does the same with such a file that no collect saw (a canceled turn's), which is not reported. A file beside a
-  `SKILL.md` that the server never had stays in its place, as no layout touches it. A container's are copied to
+  `SKILL.md` that the server never had stays in its place (`in_place`); when a later turn or gate brings another version of
+  it, that one is copied to `unsaved/` first. A container's are copied to
   the bot's folder on its host, and into `/work/bot/unsaved` of its next container there.
 - **The bot is told.** A collect runs once its turn is over, so the bot's next turn, in any thread, starts with
   each file, its size, why, and the host and path it is kept at. `bot_unsaved_files` has a row for each. A row is told once (again when the
   turn that was told failed or was canceled), and the same content left again is the same row. It is resolved when the file is
-  saved, or deleted, after that. Links to the bot's own shared files are no loss, and nothing is said of them.
+  saved, or deleted, after that. A file in its place that changed (its content, its size, or how many there are) gets a new row, which is told; one that the next
+  collect of the same folder no longer finds is resolved. Links to the bot's own shared files are no loss, and nothing is said of them.
 - **Near the limit.** A saved file of 200 KiB or more is a row too (`near_limit`), told once until it is smaller:
   at once in the answer of an `intelligence bot file write` (`warning`), else at the start of the next turn.
 
