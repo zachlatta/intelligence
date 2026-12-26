@@ -538,7 +538,7 @@ func gitInput(ctx context.Context, env []string, dir, stdin string, args ...stri
 // non-regular or oversized files.
 func ReadVerifyResult(dir string) (VerifyResult, error) {
 	var r VerifyResult
-	b, err := readResultFileSafe(dir, VerifyResultName)
+	b, err := readGuestResult(dir, VerifyResultName, maxAttemptResultBytes)
 	if err != nil {
 		return r, err
 	}

@@ -1698,7 +1698,7 @@ func (m *Manager) Paseo(ctx context.Context, runID string) (*paseo.Client, error
 		}
 	}
 	ioDir := filepath.Join(r.dir, "io")
-	cred, err := readGuest(ioDir, PaseoCredName)
+	cred, err := readGuest(ioDir, PaseoCredName, maxGuestFile)
 	if err != nil {
 		return nil, err
 	}

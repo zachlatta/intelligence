@@ -781,8 +781,23 @@ func TestTheHostReadsOnlyFilesOfAGuests(t *testing.T) {
 	if _, err := ReadMeta(filepath.Join(io, "linked")); err == nil {
 		t.Error("read through a linked directory")
 	}
-	if _, err := ReadStatus(io); err == nil || !strings.Contains(err.Error(), "over 32 MiB") {
+	if _, err := ReadStatus(io); err == nil || !strings.Contains(err.Error(), "over 33554432 bytes") {
 		t.Errorf("a file with no end: %v", err)
+	}
+	// Each reader gives its own limit: a result over 4 MiB is refused where another file would not be.
+	writeFiles(t, io, map[string]string{"large/" + GateResultName: strings.Repeat(" ", maxAttemptResultBytes+1)})
+	if _, err := ReadGateResult(filepath.Join(io, "large")); err == nil || !strings.Contains(err.Error(), "over 4194304 bytes") {
+		t.Errorf("a result over its limit: %v", err)
+	}
+	if b, err := readGuestResult(filepath.Join(io, "large")+"/", GateResultName, maxGuestFile); err != nil || len(b) != maxAttemptResultBytes+1 {
+		t.Errorf("%d bytes within the limit given (%v)", len(b), err)
+	}
+	// A FIFO in the directory's place is not waited for.
+	if err := syscall.Mkfifo(filepath.Join(io, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadMeta(filepath.Join(io, "fifo")); err == nil {
+		t.Error("read from a FIFO in a directory's place")
 	}
 	for _, name := range []string{GateResultName, LandResultName, VerifyResultName, MetaName, BundleName} {
 		if err := syscall.Mkfifo(filepath.Join(io, "gate", name), 0o600); err != nil {
@@ -875,7 +890,7 @@ func TestTheHostFollowsNoLinkOfAGuests(t *testing.T) {
 	read := map[string]func(string) error{
 		StatusName: func(string) error { _, err := ReadStatus(io); return err },
 		PaseoCredName: func(string) error {
-			b, err := readGuest(io, PaseoCredName)
+			b, err := readGuest(io, PaseoCredName, maxGuestFile)
 			if strings.Contains(string(b), secret) {
 				t.Errorf("read %s", b)
 			}

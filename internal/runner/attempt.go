@@ -322,6 +322,14 @@ func openAttemptSubRootFrom(ioRoot *os.Root, dirName string) (*os.Root, os.FileI
 	if !validDirEntryName(dirName) {
 		return nil, nil, errors.New("invalid attempt directory name")
 	}
+	// os.Root follows a link that stays in the root whatever flags it is given, so look first.
+	was, err := ioRoot.Lstat(dirName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !was.IsDir() {
+		return nil, nil, errors.New("not a directory")
+	}
 	dirFD, err := ioRoot.OpenFile(dirName, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, nil, err
@@ -330,6 +338,9 @@ func openAttemptSubRootFrom(ioRoot *os.Root, dirName string) (*os.Root, os.FileI
 	_ = dirFD.Close()
 	if err != nil {
 		return nil, nil, err
+	}
+	if !os.SameFile(was, fi1) {
+		return nil, nil, errors.New("attempt directory was swapped")
 	}
 	// Append "/." so Go resolves dirName with O_DIRECTORY, preventing a concurrent RENAME_EXCHANGE
 	// swap with a FIFO from blocking in openat.
@@ -432,22 +443,12 @@ func openRootRegularFile(root *os.Root, name string) (*os.File, os.FileInfo, err
 }
 
 func readRootFileBounded(root *os.Root, name string, limit int64) ([]byte, error) {
-	f, fi, err := openRootRegularFile(root, name)
+	f, _, err := openRootRegularFile(root, name)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	if fi.Size() > limit {
-		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
-	}
-	return b, nil
+	return readBounded(f, name, limit)
 }
 
 func readRootTailFile(root *os.Root, name string, maxBytes int64) string {
@@ -495,19 +496,6 @@ func writeRootFileAtomic(root *os.Root, name string, b []byte, perm os.FileMode)
 		return err
 	}
 	return nil
-}
-
-// readResultFileSafe reads a runner result JSON file (result.json / land.json / verify.json)
-// without following symlinks on either the attempt directory or the file itself, refusing
-// non-regular files (FIFOs, directories, devices) and bounding the read to maxAttemptResultBytes.
-func readResultFileSafe(dir, fileName string) ([]byte, error) {
-	clean := filepath.Clean(dir)
-	subRoot, closeRoot, err := openAttemptSubRoot(filepath.Dir(clean), filepath.Base(clean))
-	if err != nil {
-		return nil, err
-	}
-	defer closeRoot()
-	return readRootFileBounded(subRoot, fileName, maxAttemptResultBytes)
 }
 
 func readAttemptIntIn(ioDir, dirName, fileName string) (int, error) {

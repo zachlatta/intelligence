@@ -645,7 +645,7 @@ func landDeadline(v string) (time.Time, bool) {
 // non-regular or oversized files.
 func ReadLandResult(dir string) (LandResult, error) {
 	var r LandResult
-	b, err := readResultFileSafe(dir, LandResultName)
+	b, err := readGuestResult(dir, LandResultName, maxAttemptResultBytes)
 	if err != nil {
 		return r, err
 	}

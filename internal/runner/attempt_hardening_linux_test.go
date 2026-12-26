@@ -62,6 +62,7 @@ func TestOpenAttemptSubRootNeverHangsOnFIFODirSwap(t *testing.T) {
 				_ = sub
 			}
 			_, _ = readAttemptIntIn(ioDir, dirName, attemptPIDFile)
+			_, _ = readGuestResult(filepath.Join(ioDir, dirName), attemptPIDFile, maxGuestFile)
 		}
 	}()
 	select {

@@ -586,7 +586,7 @@ const GateResultName = "result.json"
 // non-regular or oversized files.
 func ReadGateResult(dir string) (GateResult, error) {
 	var r GateResult
-	b, err := readResultFileSafe(dir, GateResultName)
+	b, err := readGuestResult(dir, GateResultName, maxAttemptResultBytes)
 	if err != nil {
 		return r, err
 	}
