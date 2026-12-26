@@ -2025,6 +2025,14 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
 
 let boxObserver: ResizeObserver | null = null;
 
+// A token's change to a bot's routine is on record as a bot_update, and has no Undo (bot.ChangesRoutine).
+function changesRoutine(d: Row): boolean {
+  return [d.before_doc, d.proposed_doc].some((doc) => {
+    const v = parseJsonVal(doc);
+    return typeof v === "object" && v !== null && "routine" in v;
+  });
+}
+
 function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: Tone; at: string; canUndo: boolean; canRevoke: boolean } {
   const [rawLabel, tone] = statusLabel();
   if (state.gone && stillWaits()) return { label: rawLabel, tone, at: "", canUndo: false, canRevoke: false };
@@ -2039,7 +2047,7 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
     const op = str(s.operation) || str(d.operation);
     const label = eff === "applied" ? "Approved" : eff === "rejected" ? "Declined" : eff === "undone" ? "Undone" : eff === "withdrawn" ? "Withdrawn" : eff === "expired" ? "Expired" : eff === "stale" ? "Stale" : rawLabel;
     const at = localShortTime(s.decided_at || d.decided_at);
-    return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post", canRevoke: false };
+    return { label, tone, at, canUndo: eff === "applied" && op !== "run" && op !== "channel_post" && !changesRoutine(d), canRevoke: false };
   }
   if (t.kind === "schedule") {
     if (s.status === "deleted") return { label: "Deleted", tone: "muted", at: "", canUndo: false, canRevoke: false };

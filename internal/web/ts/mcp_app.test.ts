@@ -1761,6 +1761,14 @@ describe("mcp review app", () => {
       expect(frame.isConnected).toBe(false);
     });
 
+    test("an applied change offers Undo, but not one to a routine, which has none", async () => {
+      const applied = { effective_status: "applied", group_members: [], bot_effects: [], before_doc: { name: "Fern" } };
+      await show(() => request({ ...applied, proposed_doc: { name: "Fern", status: "paused" } }));
+      expect(document.querySelector('[data-action="undo"]')).not.toBeNull();
+      await show(() => request({ ...applied, proposed_doc: { name: "Fern", routine: { name: "Water" } } }));
+      expect(document.querySelector('[data-action="undo"]')).toBeNull();
+    });
+
     test("every setting's old and new value is on the card at once", async () => {
       const turns = { key: "maxTurns", label: "Turns at once", effect: "", old: "1 (default)", new: "3", ownerOnly: false };
       await show(() => request({ bot_effects: [legacy, turns] }));

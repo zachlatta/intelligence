@@ -148,6 +148,14 @@ func (e *Engine) BotAgentSession(ctx context.Context, account int64, botID strin
 	return t, err
 }
 
+// EndedBotAgentSession is bot botID's last approved agent session that expired or was revoked, for the log of
+// what was tried under it; ErrNotFound when none did.
+func (e *Engine) EndedBotAgentSession(ctx context.Context, account int64, botID string) (AgentToken, error) {
+	return scanAgentToken(e.p.QueryRow(ctx, `SELECT `+agentTokenColumns+` FROM agent_approval_tokens
+		WHERE bot_id = $1 AND account_id = $2 AND status = 'approved' AND (revoked_at IS NOT NULL OR expires_at <= $3)
+		ORDER BY decided_at DESC, id DESC LIMIT 1`, botID, account, e.Now()))
+}
+
 // LatestBotAgentSession is bot botID's newest agent session or request, whatever its state, with
 // its effective status (as agent_approval_token_status says it); ErrNotFound when it never asked.
 func (e *Engine) LatestBotAgentSession(ctx context.Context, account int64, botID string) (AgentToken, string, error) {

@@ -155,7 +155,7 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 	if err != nil {
 		return Filing{}, err
 	}
-	if with.Token.BotID != "" {
+	if with.Token.BotID != "" && with.Err == nil {
 		ctx = withOwnerBot(ctx, with.Token.BotID, "")
 	}
 

@@ -163,7 +163,7 @@ func (a *app) hostPreapproval(r *http.Request, account int64, host string, req *
 	return a.turnPreapproval(r, account, turn, b, req)
 }
 
-// turnPreapproval is the live session of b, whose turn files req.
+// turnPreapproval is the live session of b, whose turn files req, or the last one that ended with Err set.
 func (a *app) turnPreapproval(r *http.Request, account int64, turn bot.Turn, b bot.Bot, req *workflow.ProposalRequest) (context.Context, workflow.Preapproval, error) {
 	ctx := workflow.WithTurnCallerAgent(workflow.WithBotTurn(r.Context(), turn.ID), r.Header.Get(workflow.AgentHeader))
 	as := workflow.BotSessionAgentID(b.Slug)
@@ -173,6 +173,13 @@ func (a *app) turnPreapproval(r *http.Request, account int64, turn bot.Turn, b b
 	t, err := a.wf.BotAgentSession(ctx, account, b.ID)
 	if err != nil && !errors.Is(err, workflow.ErrNoBotAgentSession) {
 		return ctx, workflow.Preapproval{}, err
+	}
+	if err != nil { // what is refused for want of a session is in the log of the last one
+		ended, eerr := a.wf.EndedBotAgentSession(ctx, account, b.ID)
+		if eerr != nil && !errors.Is(eerr, workflow.ErrNotFound) {
+			return ctx, workflow.Preapproval{}, eerr
+		}
+		t = ended
 	}
 	return ctx, workflow.Preapproval{Token: t, AgentID: as, Err: err}, nil
 }

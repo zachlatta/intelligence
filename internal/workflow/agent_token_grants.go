@@ -429,8 +429,9 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 
 // CreateWithAgentToken is an agent (agentID) using token t to make a new workflow from req, once
 // per idempotency key idem when one is given. It goes through the normal workflow validation and
-// host checks and does nothing more: no run starts, an automatic trigger (email, voice memo or
-// API) is refused, the workflow is never the default and joins no launch grant.
+// host checks and does nothing more: no run starts, what no grant pre-approves (beyondPreapproval: an
+// automatic trigger, secrets, writing to PDW) is refused as it is in a proposal, the workflow is never the
+// default and joins no launch grant.
 func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req AgentTokenCreateRequest, idem, agentID string) (AgentTokenResult, error) {
 	idem, ierr := CleanIdempotencyKey(idem)
 	refuse := func(err error) (AgentTokenResult, error) {
@@ -452,6 +453,9 @@ func (e *Engine) CreateWithAgentToken(ctx context.Context, t AgentToken, req Age
 		return refuse(forbidden("a workflow an agent creates cannot have an automatic trigger (%s): use task or manual, and propose the trigger for Zach to approve", d.Trigger))
 	case d.APITrigger:
 		return refuse(forbidden("a workflow an agent creates cannot allow triggering via API: propose that for Zach to approve"))
+	}
+	if why := beyondPreapproval(nil, &WorkflowState{Definition: d}); why != "" {
+		return refuse(forbidden("a token does not make this workflow: %s, which only the owner approves: propose it (intelligence workflow propose)", why))
 	}
 	canon, _ := json.Marshal(req)
 	hash := agentTokenRequestHash(string(canon))

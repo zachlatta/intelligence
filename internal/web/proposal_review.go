@@ -146,6 +146,15 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	if b == nil {
 		b = &bot.BotSnapshot{}
 	}
+	if bot.ChangesRoutine(a, b) {
+		text := func(r *bot.Routine) string {
+			if r == nil {
+				return ""
+			}
+			return prettyProposal(r)
+		}
+		add("Routine", text(a.Routine), text(b.Routine))
+	}
 	add("Bot slug", a.Slug, b.Slug)
 	add("Bot name", a.Name, b.Name)
 	add("Emoji", a.Emoji, b.Emoji)
@@ -682,6 +691,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 				p.Target = p.BotSlug
 			}
 			p.Changes = botProposalChanges(p.BeforeBot, p.AfterBot)
+			p.Applied = p.Applied && !bot.ChangesRoutine(p.BeforeBot, p.AfterBot)
 			return p, nil
 		}
 		if p.IsSeveral() {

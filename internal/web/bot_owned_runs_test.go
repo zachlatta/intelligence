@@ -1083,6 +1083,20 @@ func TestRetryTurnWithResumePermission(t *testing.T) {
 	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM bot_turns WHERE bot_id = $1`, created.ID).Scan(&turns); err != nil || turns != 2 {
 		t.Fatalf("turns after allowed resume = %d (%v), want 2", turns, err)
 	}
+
+	// The resume, but not the retry, is a change on the proposal record, and can be undone.
+	var prop, was, is string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT p.id::text, p.before_state->>'status', p.after_state->>'status' FROM workflow_proposals p
+		JOIN agent_approval_token_uses u ON u.proposal_id = p.id AND u.action = 'bot_update'
+		WHERE p.bot_id = $1 AND p.operation = 'bot_update' AND p.auto_approved_action = 'bot_edit'`, created.ID).Scan(&prop, &was, &is); err != nil || was != "paused" || is != "active" {
+		t.Fatalf("record of the resume = %q to %q (%v), want paused to active", was, is, err)
+	}
+	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+prop+"/undo", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("undo = %d %s", r.Code, r.Body.String())
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM bots WHERE id = $1`, created.ID).Scan(&st); err != nil || st != "paused" {
+		t.Fatalf("bot status after undo = %q (%v), want paused", st, err)
+	}
 }
 
 // TestReplyToRunRejectsStaleAskEventID verifies that POST /api/workflow-runs/{id}/reply with

@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -524,5 +525,149 @@ func TestPreapprovalStaysInItsAccount(t *testing.T) {
 	// The same request in the token's own account is applied.
 	if out, raw := proposeWith(t, h, body("host-1"), withPreapproval(key, token, ""), http.StatusCreated); out.Status != "applied" || out.Grant != "create" {
 		t.Errorf("in its own account: %s", raw)
+	}
+}
+
+// The direct route that makes a workflow refuses what no grant pre-approves, as a proposal is, and logs it: else its
+// holder could make a workflow that reaches secrets and then start it with its own pre-approved run.
+func TestDirectCreateStaysInsidePreapproval(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	id, token := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/w/app","actions":["create","proposal-auto-approve"],"ttl":"1h"}`)
+	base := workflow.Starting
+	base.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	v2 := func(n *workflow.Definition) {
+		n.Runtime, n.Project.Directory = "v2", "https://github.com/example/app"
+	}
+	create := func(change func(*workflow.Definition)) *httptest.ResponseRecorder {
+		def := base
+		change(&def)
+		return call(t, anon(h), http.MethodPost, "/api/agent-token/workflows", wfBody(t, "New", def), tokenJSON(token))
+	}
+	for i, c := range []struct {
+		why    string
+		change func(*workflow.Definition)
+	}{
+		{"secrets", func(n *workflow.Definition) { v2(n); n.Secrets = []string{"example/key"} }},
+		{"PDW", func(n *workflow.Definition) { v2(n); n.PDW = workflow.PDWWrite }},
+		{"automatic trigger", func(n *workflow.Definition) { n.Trigger = workflow.TriggerEmail }},
+		{"API", func(n *workflow.Definition) { n.APITrigger = true }},
+	} {
+		if rec := create(c.change); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), c.why) {
+			t.Errorf("%s = %d %s, want 403", c.why, rec.Code, rec.Body)
+		}
+		if n := refusedUses(t, d, id, c.why); n != 1 {
+			t.Errorf("%s: %d refusals logged, want 1", c.why, n)
+		}
+		if n := scalar[int](t, d, `SELECT (SELECT count(*) FROM workflows WHERE created_by_agent_token_id = $1)::int + (SELECT count(*) FROM workflow_proposals)::int`, id); n != 0 {
+			t.Fatalf("%s: %d workflows and proposals after refusal %d, want none", c.why, n, i+1)
+		}
+	}
+	// A plain one is made, and its run starts under the same token: the chain reaches no secret.
+	rec := create(func(*workflow.Definition) {})
+	var made struct{ WorkflowID string }
+	decodeBotBody(t, rec.Body.Bytes(), &made)
+	if rec.Code/100 != 2 || made.WorkflowID == "" {
+		t.Fatalf("a plain workflow = %d %s", rec.Code, rec.Body)
+	}
+	run := proposalJSON(t, map[string]any{"operation": "run", "workflowId": made.WorkflowID, "summary": "Check", "input": "Check", "autoApprove": true})
+	if out, raw := proposeWith(t, h, run, withPreapproval(key, token, ""), http.StatusCreated); out.Status != "applied" {
+		t.Errorf("its run = %s", raw)
+	}
+}
+
+// A token's change to a bot's routine is on the proposal record with the routine before and after. It is not undone
+// from there, which the page does not offer and the route says.
+func TestTokenRoutineChangesAreOnTheProposalRecord(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	acct := h.(*testServer).acct.ID
+	hdr := tokenJSON(botToken(t, h, acct, "create", "bot_edit"))
+	send := func(method, path, body string, as map[string]string) string {
+		t.Helper()
+		rec := call(t, anon(h), method, path, body, as)
+		if rec.Code/100 != 2 {
+			t.Fatalf("%s %s = %d %s", method, path, rec.Code, rec.Body)
+		}
+		var out struct{ ID string }
+		if rec.Body.Len() > 0 {
+			decodeBotBody(t, rec.Body.Bytes(), &out)
+		}
+		return out.ID
+	}
+	send(http.MethodPost, "/api/bots", `{"slug":"pond-bot","name":"Pond Bot","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, hdr)
+	id := send(http.MethodPost, "/api/bots/pond-bot/routines", `{"name":"Check the reeds","instructions":"Look","every":"2h"}`, hdr)
+	send(http.MethodPut, "/api/bots/pond-bot/routines/"+id, `{"instructions":"Look twice","status":"paused"}`, hdr)
+	send(http.MethodDelete, "/api/bots/pond-bot/routines/"+id, ``, hdr)
+	code, res := sqlPost(t, h, q(`SELECT p.before_state->'routine'->>'instructions', p.after_state->'routine'->>'instructions', p.after_state->'routine'->>'status', p.status,
+			p.auto_approved_action, e.on_behalf_of AND e.agent_token_id = p.decided_agent_token_id, u.action
+		FROM workflow_proposals p JOIN workflow_proposal_events e ON e.proposal_id = p.id JOIN agent_approval_token_uses u ON u.proposal_id = p.id
+		WHERE p.operation = 'bot_update' ORDER BY u.id`))
+	got, _ := json.Marshal(res.Rows)
+	want := `[[null,"Look","active","applied","bot_edit",true,"bot_routine_create"],["Look","Look twice","paused","applied","bot_edit",true,"bot_routine_update"],["Look twice",null,null,"applied","bot_edit",true,"bot_routine_delete"]]`
+	if code != http.StatusOK || string(got) != want {
+		t.Fatalf("records = %d %s\nwant %s", code, got, want)
+	}
+	last := scalar[string](t, d, `SELECT id::text FROM workflow_proposals WHERE operation = 'bot_update' ORDER BY created_at DESC, id LIMIT 1`)
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+last+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "routine") {
+		t.Errorf("undo = %d %s, want 409 that says why", rec.Code, rec.Body)
+	}
+	page := get(t, h, "/workflow-proposals/"+last, nil)
+	if !strings.Contains(page.Body.String(), "Look twice") || strings.Contains(page.Body.String(), `data-action="undo"`) {
+		t.Errorf("the page does not show the routine, or offers Undo")
+	}
+	// The owner's own change, and one that is refused, leave no record.
+	n := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals`)
+	if rec := call(t, h, http.MethodPost, "/api/bots/pond-bot/routines", `{"name":"Mine","instructions":"Look","every":"2h"}`, sameOriginFetch); rec.Code/100 != 2 {
+		t.Fatalf("owner = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bots/pond-bot/routines", `{"name":"No","instructions":"Look","every":"2h"}`, tokenJSON(botToken(t, h, acct, "input"))); rec.Code != http.StatusForbidden {
+		t.Errorf("without the grant = %d %s", rec.Code, rec.Body)
+	}
+	if now := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals`); now != n {
+		t.Errorf("%d records, want %d", now, n)
+	}
+}
+
+// A claim made under a bot's session that has ended is refused, and in that session's log.
+func TestEndedBotSessionLogsARefusedClaim(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]string{
+		"expired": `UPDATE agent_approval_tokens SET expires_at = now() - interval '1 minute' WHERE id = $1`,
+		"revoked": `UPDATE agent_approval_tokens SET revoked_at = now(), revoked_by = 'account:1' WHERE id = $1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, d := dbServer(t)
+			sendReport(t, h, wfReport())
+			key := keyOf(t, h, "host-1")
+			wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+			_, turn := startedBotTurn(t, h, "docs-bot")
+			path := "/api/bot-turns/" + turn + "/proposals"
+			body := map[string]any{"operation": "run", "workflowId": wf, "summary": "Check", "input": "Check", "autoApprove": true}
+			proposeAt(t, h, path, proposalJSON(t, body), hostJSON(key), http.StatusUnauthorized) // it never had one: nowhere to log it
+			sess := grantBotSession(t, h, key, turn, `{"op":"request","scope":"repo","scopeValue":"/w/app","actions":["proposal-auto-approve"],"ttl":"1d"}`)
+			if _, err := d.Owner.Exec(t.Context(), end, sess); err != nil {
+				t.Fatal(err)
+			}
+			proposeAt(t, h, path, proposalJSON(t, body), hostJSON(key), http.StatusUnauthorized)
+			if ok := scalar[bool](t, d, `SELECT count(*) = 1 AND bool_and(NOT allowed AND refusal <> '' AND agent_id = 'bot:docs-bot' AND bot_turn_id = $2 AND workflow_id = $3)
+				FROM agent_approval_token_uses WHERE token_id = $1`, sess, turn, wf); !ok {
+				t.Error("the refusal is not in the ended session's log")
+			}
+			if n := scalar[int](t, d, `SELECT (SELECT count(*) FROM workflow_proposals)::int + (SELECT count(*) FROM workflow_runs)::int`); n != 0 {
+				t.Errorf("%d proposals and runs, want none", n)
+			}
+			delete(body, "autoApprove") // with no claim it waits, and that is no refusal
+			if out, raw := proposeAt(t, h, path, proposalJSON(t, body), hostJSON(key), http.StatusCreated); out.Status != "pending" || out.AutoApprovalNote == "" {
+				t.Errorf("without a claim = %s", raw)
+			}
+			if n := refusedUses(t, d, sess, ""); n != 1 {
+				t.Errorf("%d refusals logged, want 1", n)
+			}
+		})
 	}
 }

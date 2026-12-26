@@ -636,7 +636,8 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 			return conflict("this turn was dismissed")
 		}
 		if resume {
-			if err := s.useToken(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
+			actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotUpdate, b.ID)
+			if err != nil {
 				return err
 			}
 			if b.Status == StatusPaused {
@@ -651,7 +652,14 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 					if err := saveSettings(ctx, tx, b, now); err != nil {
 						return err
 					}
+					if b, err = loadBot(ctx, tx, account, b.ID, false); err != nil {
+						return err
+					}
 					if err := auditBot(ctx, tx, "bot.update", &was, b, now); err != nil {
+						return err
+					}
+					before := snapshotFromBot(was, false, nil)
+					if err := s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, ActionBotUpdate, "Resume the bot "+b.Name, &before, snapshotFromBot(b, false, nil)); err != nil {
 						return err
 					}
 				}

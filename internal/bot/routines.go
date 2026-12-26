@@ -441,6 +441,9 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		}); err != nil {
 			return err
 		}
+		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineCreate, "Add the routine "+out.Name, b, nil, &out); err != nil {
+			return err
+		}
 		return publish(ctx, tx, account, b.ID)
 	})
 	return out, err
@@ -681,7 +684,8 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 		if err := saveRoutine(ctx, tx, r, now); err != nil {
 			return err
 		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineUpdate, b.ID); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineUpdate, b.ID)
+		if err != nil {
 			return err
 		}
 		if err := publish(ctx, tx, account, b.ID); err != nil {
@@ -689,6 +693,9 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 		}
 		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
 		if err != nil {
+			return err
+		}
+		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineUpdate, "Change the routine "+out.Name, b, &was, &out); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -724,7 +731,11 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID)
+		if err != nil {
+			return err
+		}
+		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineDelete, "Delete the routine "+r.Name, b, &r, nil); err != nil {
 			return err
 		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{

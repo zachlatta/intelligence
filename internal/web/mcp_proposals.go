@@ -388,6 +388,8 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`proposal-auto-approve-privileged: changes to workflows there), ` +
 	`the answer has status applied, autoApproved true, agentTokenId, grant and startedRunId, workflowId or botId; ` +
 	`the proposal, its snapshots and Undo are kept as for any other. ` +
+	`No operation changes a bot's routine: a token with bot_edit does that on the bot's own routes, ` +
+	`and the change is then on record here as a bot_update with routine in its snapshots, without Undo. ` +
 	`Without a token, or outside what it covers, the proposal waits (status pending, autoApprovalNote says why). ` +
 	`autoApprove true claims the approval: the request is refused and nothing is filed when no grant covers it. ` +
 	`autoApprove false has the owner review it all the same. ` +

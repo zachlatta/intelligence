@@ -2203,9 +2203,11 @@ UTC (`caller.OldCLIsUntil`) their uses with no name still go through, recorded w
 away can update first (Self-update). Any other caller with no name is refused already.
 
 <a id="pre-approved-proposals"></a>
-**Pre-approved proposals** (`internal/workflow/proposal_preapproval.go`). Every change an agent makes is on one
-record, `workflow_proposals`. One that a grant of Zach's covers is approved and applied in the transaction that files
-it, on his behalf, so no other bot and no person is asked again; any other waits for him.
+**Pre-approved proposals** (`internal/workflow/proposal_preapproval.go`). Every change an agent
+approval token or a bot's session makes to a workflow or a bot (its settings, files, routines and archive), and every run it
+starts from a workflow, is on one record, `workflow_proposals`. One that a grant of Zach's covers is approved and applied in
+the transaction that files it, on his behalf, so no other bot and no person is asked again; any other waits for him. What
+an agent does in work under way is no such change: *Not proposals*, below.
 
 - *Showing the grant.* An agent sends its token as `X-Intelligence-Agent-Token` beside its own credential, on
   `POST /api/workflow-proposals` (host key) or on the MCP request that calls `propose_mutation`; it is never an
@@ -2225,17 +2227,25 @@ it, on his behalf, so no other bot and no person is asked again; any other waits
   makes, changes or approves a token, so no grant can widen itself or make another.
 - *`autoApprove`.* Left out, the proposal is applied when covered and waits otherwise, with why in
   `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
-  filed (401 for an expired or revoked token or no session, 403 out of scope), and the refusal is in
-  `agent_approval_token_uses` when the token is known. `false` has Zach review it all the same.
+  filed (401 for an expired or revoked token or no live session, 403 out of scope), and the refusal is in
+  `agent_approval_token_uses` when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
 - *Retries.* `idempotencyKey`, or an `Idempotency-Key` header, makes the same request from the same agent answer with
   the proposal it filed first (200, `replayed`); for another request it is refused (409).
 - *The answer.* `status` (`applied` or `pending`), `autoApproved`, `onBehalfOf`, `agentTokenId`, `grant`, and
   `startedRunId`, `workflowId` or `botId`.
 - *On record.* `workflow_proposals.auto_approved_action` is the grant, with `decided_agent_token_id`, `decided_agent_id`,
   `filed_by_agent_id`, `before_state` and `after_state`; its `approved` event has `on_behalf_of`, the token, and the bot and turn; the
-  token's use names the proposal. Undo works as for any other. A bot's files written so are kept as an agent's words, not the owner's.
-- *Direct routes.* A launch, a workflow made with `create`, and a token's change to a bot's settings, files or archive leave the
-  same record (`proposer` `agent-token:<id>`). Routines are not proposals yet: `agent_approval_token_uses` has them.
+  token's use names the proposal. Undo works as for any other, but for a routine's change. A bot's files written so are kept as an agent's words, not the owner's.
+- *Direct routes.* A launch, a workflow made with `create`, and a token's change to a bot's settings (also one that a retry
+  with `resume` makes), files, routines or archive leave the same record (`proposer` `agent-token:<id>`). A workflow made
+  so is held to the same limits: one with a trigger, secrets or PDW write is refused (403) and logged. A routine's change is a
+  `bot_update` with the `routine` as it was and as it is in `before_state` and `after_state` (absent: there was none). It has no
+  Undo (409): change it on the bot's page.
+- *Not proposals.* What a token does in work under way changes no workflow, bot or routine, and is in
+  `agent_approval_token_uses` only: replies and more input to a run, sign-off decisions, cancels, decisions on others'
+  proposals (also in `workflow_proposal_events`), messages, threads and goals of a bot, canceling or retrying its turn, running a
+  routine or testing its gate now, and having it reflect. What a bot changes of its own in its turn uses no
+  token either: its files are in `bot_file_revisions`, its routines in `audit_log`.
 
 What agents approved of their own, and the grant for each:
 `SELECT id, operation, filed_by_agent_id, auto_approved_action, decided_agent_token_id FROM workflow_proposal_status

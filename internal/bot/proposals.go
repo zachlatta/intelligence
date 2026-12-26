@@ -71,6 +71,10 @@ type BotSnapshot struct {
 	ReflectEveryHours int   `json:"reflectEveryHours,omitempty"`
 	TurnLimitMinutes  *int  `json:"turnLimitMinutes,omitempty"` // 0: the default
 	MaxGoals          *int  `json:"maxGoals,omitempty"`         // 0 for the default
+
+	// Routine is the routine that a token's direct change was to, as it was then (recordRoutine); nil where there was
+	// none, and in every proposal that waits: none proposes a routine.
+	Routine *Routine `json:"routine,omitempty"`
 }
 
 // ProposalPatch is the payload of a bot_update proposal: any Patch fields plus optional file
@@ -767,6 +771,13 @@ func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, ac
 	if err := json.Unmarshal(afterJSON, &after); err != nil {
 		return nil, err
 	}
+	var was BotSnapshot
+	if err := json.Unmarshal(beforeJSON, &was); err != nil {
+		return nil, err
+	}
+	if ChangesRoutine(&was, &after) { // it may have run since, and its turns are not taken back
+		return nil, toWorkflowErr(conflict("a change to a routine is not undone from here: change it on the bot's page (the record has it as it was)"))
+	}
 	cur, deleted, err := loadBotAnyTx(ctx, tx, account, botID)
 	if err != nil {
 		return nil, toWorkflowErr(err)
@@ -944,4 +955,17 @@ func (s *Store) recordDirect(ctx context.Context, tx pgx.Tx, account int64, acto
 	proposed.UpdatedAt = nil
 	w.Proposed, _ = json.Marshal(proposed)
 	return workflow.RecordDirectWriteTx(ctx, tx, s.now(), w)
+}
+
+// recordRoutine is recordDirect for a change to a routine of b, which was and is it before and after (nil: none).
+func (s *Store) recordRoutine(ctx context.Context, tx pgx.Tx, account int64, actor Actor, actions []string, what, summary string, b Bot, was, is *Routine) error {
+	before, after := snapshotFromBot(b, false, nil), snapshotFromBot(b, false, nil)
+	before.Routine, after.Routine = was, is
+	return s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, what, summary+" of the bot "+b.Name, &before, after)
+}
+
+// ChangesRoutine reports whether the proposal with these snapshots (nil: none) records a change to a routine, which
+// has no Undo.
+func ChangesRoutine(before, after *BotSnapshot) bool {
+	return before != nil && before.Routine != nil || after != nil && after.Routine != nil
 }
