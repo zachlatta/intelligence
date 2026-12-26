@@ -146,7 +146,7 @@ func TestEmailFollowUpContinuity(t *testing.T) {
 							t.Fatal(ack.Error)
 						}
 						if mode == "transport failure" {
-							eventually(t, "delivery error recorded", func() bool { return readContinuityRun(t, h, next)["status"] == "failed" })
+							eventually(t, "a visible wait", func() bool { return readContinuityRun(t, h, next)["status"] == workflow.Stalled })
 							return
 						}
 						cmd = b.command()
@@ -232,7 +232,7 @@ func TestEmailFollowUpContinuity(t *testing.T) {
 func TestEmailContinuityEventsReadNaturally(t *testing.T) {
 	t.Parallel()
 	const earlier = "11111111-2222-3333-4444-555555555555"
-	for _, kind := range []string{"email_continuation_requested", "email_continued", "email_cold_start"} {
+	for _, kind := range []string{"email_continuation_requested", "email_continued", "email_cold_start", "orchestrator_lost"} {
 		got := (runEvent{Kind: kind, Text: "Follow-up to run " + earlier}).Line()
 		if strings.Contains(got, kind) || !strings.Contains(got, "(/workflow-runs/"+earlier+")") {
 			t.Errorf("%s reads %q", kind, got)

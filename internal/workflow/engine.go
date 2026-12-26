@@ -1509,6 +1509,16 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		}
 		v.ResumeContext = resumeCtx
 	}
+	if lost, err := replacesLost(ctx, tx, r); err != nil {
+		return nil, err
+	} else if lost {
+		if r.Step >= 0 && r.Step < len(d.Steps) {
+			v.StartStep = r.Step
+		}
+		if v.ResumeContext, err = e.lostContext(ctx, tx, r, d); err != nil {
+			return nil, err
+		}
+	}
 	prompt, err := OrchestratorPrompt(r.Name, d, v)
 	if err != nil {
 		return nil, credentialRefusal(err)
@@ -1560,6 +1570,9 @@ func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo s
 	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.CreateWorkspaceKind, args, commandTTL)
 	if err != nil {
 		return credentialRefusal(err)
+	}
+	if err := e.carriedByStart(ctx, tx, r, c.ID); err != nil {
+		return err
 	}
 	if err := e.recordProject(ctx, tx, r, repo); err != nil {
 		return err
@@ -1655,6 +1668,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.pending_command = $1 FOR UPDATE OF r", commandID))
 		if errors.Is(err, ErrNotFound) {
+			if c.Kind == hostclient.ContinueEmailKind || c.Kind == hostclient.SendMessageKind {
+				return e.lateAgentResult(ctx, tx, c, res) // continuation_results.go
+			}
 			return e.stopLateStart(ctx, tx, c, res) // stop_agents.go
 		}
 		if err != nil {
@@ -1738,11 +1754,15 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
 			return err
 		}
+		lost, err := replacesLost(ctx, tx, r)
+		if err != nil {
+			return err
+		}
 		if err := e.event(ctx, tx, r, "workspace", nil, nil, res.AgentID); err != nil {
 			return err
 		}
 		nextStep := 0
-		if rescheduled && r.Step >= 0 && r.Step < len(r.Def.Steps) {
+		if (rescheduled || lost) && r.Step >= 0 && r.Step < len(r.Def.Steps) {
 			nextStep = r.Step
 		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, step = $3, workspace_id = $4, orchestrator_id = $5,
@@ -1874,6 +1894,18 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if r.Host != host {
 			return ErrNotFound
 		}
+		// An orchestrator that moves the run has its first prompt, whatever the host has said so far.
+		held, err := e.settleContinuation(ctx, tx, r, true)
+		if err != nil {
+			return err
+		}
+		if r.ContinuedRun != "" { // stalled, or resumed since by a chat with the agent itself
+			first, err := e.followUpReceived(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
+			held = held || first || r.Status == Stalled
+		}
 		if r.Status == Stalled {
 			// Move validation below shares this transaction: an invalid move rolls
 			// back both the recovery event and the state change.
@@ -1881,6 +1913,11 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 				return err
 			}
 			r.Status = Running
+		}
+		if r.ContinuedRun != "" && (r.Status == Running || r.Status == Waiting) && finishes(r, m) {
+			if msg, err = e.notFinished(ctx, tx, r, m.Move); err != nil || msg != "" {
+				return err
+			}
 		}
 		if m.Paused && m.Move != "status" {
 			return bad("paused goes with status: intelligence workflow status --run %s --now '<why>' --paused --waiting-on '<who or what>'", r.ID)
@@ -1896,6 +1933,11 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		}
 		if err := e.checkpointContainer(ctx, tx, r, m.Move); err != nil {
 			return err
+		}
+		if held {
+			if err := e.sendHeld(ctx, tx, r.ID); err != nil {
+				return err
+			}
 		}
 		if err := agenttext.Validate(msg); err != nil {
 			return bad("%s", err)
@@ -2834,6 +2876,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if err != nil {
 		return err
 	}
+	if _, err := e.settleContinuation(ctx, tx, r, false); err != nil {
+		return err
+	}
 	ahead := aheadAsk{}
 	if AheadAnswerable(r.Status) && !approve {
 		// A run that is not waiting on an ask takes a reply to its open ask ahead, whatever else it
@@ -2998,12 +3043,8 @@ func (e *Engine) sendAnswer(ctx context.Context, tx pgx.Tx, r run, prompt, kind,
 	if err != nil {
 		return err
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: withRedelivery(lost, prompt)})
-	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, nil, nil, prompt)
 	if err != nil {
-		return err
-	}
-	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
 		return err
 	}
 	if err := e.recordInput(ctx, tx, r, kind, ptr(r.Step), recorded, c.ID); err != nil {
@@ -3133,12 +3174,8 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	if err != nil {
 		return err
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, prompt)})
-	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, afterCmd, unparkSubs, prompt)
 	if err != nil {
-		return err
-	}
-	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
 		return err
 	}
 	if err := e.recordInput(ctx, tx, r, kind, ptr(r.Step), recorded, c.ID); err != nil {
@@ -3230,12 +3267,8 @@ func (e *Engine) sendResumePrompt(ctx context.Context, tx pgx.Tx, r run) error {
 	if err != nil {
 		return err
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, r.ResumePrompt)})
-	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, afterCmd, unparkSubs, r.ResumePrompt)
 	if err != nil {
-		return err
-	}
-	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
 		return err
 	}
 	if r.ResumeEventID != nil {
@@ -3295,8 +3328,8 @@ func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text
 		}
 		return e.event(ctx, tx, r, "message", nil, nil, what)
 	}
-	var continuation *string
-	if err := tx.QueryRow(ctx, `SELECT c.id::text FROM workflow_runs r LEFT JOIN commands c ON c.id=r.pending_command AND c.kind='continue_email' WHERE r.id=$1`, r.ID).Scan(&continuation); err != nil {
+	continuation, err := pendingContinuation(ctx, tx, r.ID)
+	if err != nil {
 		return err
 	}
 	if continuation != nil {
@@ -3304,8 +3337,10 @@ func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET input=input || $2 WHERE id=$1", r.ID, addition); err != nil {
 			return err
 		}
-		// A not-yet-delivered continuation can take the email in its first prompt.
-		tag, err := tx.Exec(ctx, `UPDATE commands SET args=jsonb_set(args,'{text}',to_jsonb((args->>'text') || $2::text)) WHERE id=$1 AND status='queued'`, *continuation, addition)
+		// A not-yet-delivered continuation can take the email in its first prompt. One that carries
+		// inputs again (sendToOrchestrator) does not: the email needs a delivery record of its own.
+		tag, err := tx.Exec(ctx, `UPDATE commands SET args=jsonb_set(args,'{text}',to_jsonb((args->>'text') || $2::text)) WHERE id=$1 AND status='queued'
+			AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.command_id=commands.id)`, *continuation, addition)
 		if err != nil {
 			return err
 		}
@@ -3317,8 +3352,17 @@ func (e *Engine) messageLocked(ctx context.Context, tx pgx.Tx, r run, what, text
 	if r.Status == Waiting || r.Status == ParkedSignoff {
 		waiting = "\n\nYou are still waiting on Zach's reply to your note: this is not it."
 	}
-	prompt := fmt.Sprintf("%s:\n\n%s%s\n\nDecide what it means for the run, and carry on.", what, text, waiting)
+	prompt := fmt.Sprintf("%s:\n\n%s%s", what, text, waiting) + carryOn
 	return e.sendInput(ctx, tx, r, "message", what, prompt, continuation)
+}
+
+const carryOn = "\n\nDecide what it means for the run, and carry on."
+
+// pendingContinuation is the continue_email command the run waits on, if any: what is sent to its
+// orchestrator meanwhile goes after it.
+func pendingContinuation(ctx context.Context, tx pgx.Tx, runID string) (id *string, err error) {
+	err = tx.QueryRow(ctx, `SELECT c.id::text FROM workflow_runs r LEFT JOIN commands c ON c.id=r.pending_command AND c.kind='continue_email' WHERE r.id=$1`, runID).Scan(&id)
+	return id, err
 }
 
 // AddInput sends a note from the run page to an existing orchestrator.
@@ -3398,11 +3442,27 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 		return e.recordQueuedInput(ctx, tx, r, text)
 	}
 	prompt := formatInputPrompt(inputSourceFrom(ctx), text)
-	return e.sendInput(ctx, tx, r, "input", text, prompt, nil)
+	continuation, err := pendingContinuation(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	return e.sendInput(ctx, tx, r, "input", text, prompt, continuation)
 }
 
 // sendInput records the new input and any redeliveries with their shared command.
 func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventText, prompt string, continuation *string) error {
+	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+	if err != nil {
+		return err
+	}
+	if landNoticeFrom(ctx) {
+		// Every run on the repository gets one: it is nobody's word to send an uncertain prompt again.
+		if restore, err := needsRestore(ctx, tx, r, lost); err != nil {
+			return err
+		} else if restore {
+			return e.holdNotice(ctx, tx, r, kind, eventText, prompt)
+		}
+	}
 	actor := apiActorFrom(ctx)
 	why := "Resumed: new input arrived for the existing orchestrator."
 	if mcp := mcpActorFrom(ctx); mcp.TokenID != "" {
@@ -3423,16 +3483,8 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 			return err
 		}
 	}
-	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+	c, err := e.sendToOrchestrator(ctx, tx, r, lost, continuation, nil, prompt)
 	if err != nil {
-		return err
-	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: continuation, Text: withRedelivery(lost, prompt)})
-	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
-	if err != nil {
-		return err
-	}
-	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
 		return err
 	}
 	return e.recordInput(ctx, tx, r, kind, ptr(r.Step), eventText, c.ID)

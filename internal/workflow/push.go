@@ -159,6 +159,15 @@ func failPush(accountID int64, runID, label, errMsg string) pendingPush {
 	}
 }
 
+// stallPush is failPush for a run that is still open but waits for someone to resume it.
+func stallPush(accountID int64, runID, label, reason string) pendingPush {
+	p := failPush(accountID, runID, label, reason)
+	p.msg.Title = clipRunes(strings.Replace(p.msg.Title, "Workflow run failed", "Workflow run stalled", 1), 60)
+	p.msg.Body = clipRunes(webpush.PlainTitle(upperFirst(strings.TrimPrefix(reason, stalledPrefix))), 200)
+	p.msg.Tag = "run-stalled-" + runID
+	return p
+}
+
 // nothingRanPush is failPush for a run that failed before any agent started: it says in plain
 // words that nothing ran, gives the cause without the host's CPU or memory figures, and offers a
 // Retry button that starts the run again (POST /api/workflow-runs/{id}/retry) in one tap.

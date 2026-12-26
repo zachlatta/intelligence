@@ -25,30 +25,34 @@ import (
 type input struct {
 	Event int64
 	At    time.Time
-	Kind  string // reply, message or input
+	Kind  string // reply, message or input; started: a follow-up's first prompt (stallUncertain)
 	Text  string // the message first sent for it, verbatim
 	// From is who sent it when not Zach himself (inputSender): an agent with his agent approval
 	// token, an MCP client, an agent with a host's key or an API key. Redelivery keeps saying so.
 	From string
+	// New: no message was made for it yet, so the first that carries it is its original.
+	New bool
 }
 
 // undeliveredInputs are run's inputs, oldest first, that no message carried: each carrier failed or
 // expired, and none may still arrive. A carrier whose command row is gone counts as delivered.
+// A run that continues an earlier orchestrator can also have inputs recorded with no message made
+// for them (a standing input, while its first prompt was on its way): those from before the reply
+// it is queued to resume with (resume_event_id); later ones follow it (deliverQueuedInputs).
 func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Time) ([]input, error) {
 	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind,
-  CASE WHEN o.command_id IS NOT NULL AND (
-    SELECT count(*) FROM workflow_run_input_deliveries d0
-    WHERE d0.command_id=o.command_id AND d0.via='original'
-  ) = 1 THEN coalesce(c0.args->>'text', e.text)
-  ELSE '' END,
-  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''), coalesce(e.agent_token_id::text, '')
- FROM workflow_run_input_deliveries o
- JOIN workflow_run_events e ON e.id=o.event_id
+  coalesce(c0.args->>'text', ''),
+  (SELECT count(*) FROM workflow_run_input_deliveries d0 WHERE d0.command_id=o.command_id) = 1,
+  o.event_id IS NULL, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''), coalesce(e.agent_token_id::text, '')
+ FROM workflow_run_events e
+ LEFT JOIN workflow_run_input_deliveries o ON o.event_id=e.id AND o.via='original'
  LEFT JOIN commands c0 ON c0.id=o.command_id
  LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
- WHERE o.run_id=$1 AND o.via='original' AND NOT EXISTS (
+ WHERE e.run_id=$1 AND (o.event_id IS NOT NULL OR (e.kind='input' AND EXISTS (SELECT 1 FROM workflow_runs r
+   WHERE r.id=e.run_id AND r.continued_run_id IS NOT NULL AND (r.resume_event_id IS NULL OR e.id<r.resume_event_id))))
+ AND NOT EXISTS (
   SELECT 1 FROM workflow_run_input_deliveries d LEFT JOIN commands c ON c.id=d.command_id
-  WHERE d.event_id=o.event_id AND (d.command_id IS NULL OR c.status='succeeded'
+  WHERE d.event_id=e.id AND (d.command_id IS NULL OR c.status='succeeded'
    OR (c.status IN ('queued','sent','running') AND c.expires_at>$2)))
  ORDER BY e.id`, runID, now)
 	if err != nil {
@@ -57,17 +61,21 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (input, error) {
 		var in input
 		var cmdText, rawText string
+		var alone bool
 		var src inputSource
-		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID, &src.agentTokenID); err != nil {
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &alone, &in.New, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID, &src.agentTokenID); err != nil {
 			return in, err
 		}
 		in.From = inputSender(src)
-		if cmdText != "" {
-			in.Text = cmdText
-		} else if in.Kind == "input" {
+		switch {
+		case in.Kind == "input" && (cmdText == "" || !alone): // its message had other inputs too
 			in.Text = formatInputHeading(src) + "\n\n" + rawText
-		} else {
+		case cmdText == "":
 			in.Text = rawText
+		case alone: // whole, whatever its sender wrote in it
+			in.Text = cmdText
+		default:
+			in.Text = ownText(cmdText)
 		}
 		return in, nil
 	})
@@ -157,14 +165,19 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	if r.Orchestrator == "" {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
+	// A continued run's inputs may also have had a message that failed: the one queued behind a
+	// first prompt its earlier orchestrator never got.
+	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id),
+		coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
 		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''),
 		coalesce(e.agent_token_id::text, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND e.kind='input'
-		  AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id)
-		ORDER BY e.id`, r.ID)
+		  AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d LEFT JOIN commands c ON c.id=d.command_id
+		    WHERE d.event_id=e.id AND ($2 OR d.command_id IS NULL OR c.status='succeeded'
+		      OR (c.status IN ('queued','sent','running') AND c.expires_at>$3)))
+		ORDER BY e.id`, r.ID, r.ContinuedRun == "", e.Now())
 	if err != nil {
 		return err
 	}
@@ -174,7 +187,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
-		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID, &q.src.agentTokenID)
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.in.New, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID, &q.src.agentTokenID)
 		return q, err
 	})
 	if err != nil || len(items) == 0 {
@@ -205,7 +218,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	for i, q := range items {
 		ins[i] = q.in
 	}
-	return e.carried(ctx, tx, r, ins, "original", &c.ID)
+	return e.carried(ctx, tx, r, ins, "redelivery", &c.ID)
 }
 
 // bufferedMessage is the newest message buffered in r's resume prompt (MessageTx), nil without one.
@@ -235,9 +248,14 @@ func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string,
 	return e.carried(ctx, tx, r, []input{{Event: event}}, "original", &commandID)
 }
 
-// carried records that ins went to the orchestrator via command (nil: an ask's answer).
+// carried records that ins went to the orchestrator via command (nil: it has them already, as in an
+// ask's answer). An input's first carrier is its original, whatever carried it.
 func (e *Engine) carried(ctx context.Context, tx pgx.Tx, r run, ins []input, via string, command *string) error {
 	for _, in := range ins {
+		via := via
+		if in.New {
+			via = "original"
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_input_deliveries (run_id, account_id, event_id, via, command_id, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6)`, r.ID, r.Account, in.Event, via, command, e.Now()); err != nil {
 			return err
@@ -253,12 +271,18 @@ func redelivery(ins []input) string {
 	}
 	var b strings.Builder
 	whose := "Zach's input below"
+	unsent := true
 	for _, in := range ins {
 		if in.From != "" {
 			whose = "The input below (each part says who sent it)"
 		}
+		unsent = unsent && in.New
 	}
-	b.WriteString(whose + " may not have reached you: it was recorded while your host could not deliver it, and its message failed or timed out. Here it is verbatim, oldest first. Act on it before anything else, but check first: if you already did what it asks (a timed-out message may still have arrived), do not do it again.\n\n")
+	if unsent {
+		b.WriteString(whose + " was recorded for this run and not sent to you until now. Here it is verbatim, oldest first. Act on it before anything else.\n\n")
+	} else {
+		b.WriteString(whose + " may not have reached you: it was recorded while your host could not deliver it, and its message failed or timed out. Here it is verbatim, oldest first. Act on it before anything else, but check first: if you already did what it asks (a timed-out message may still have arrived), do not do it again.\n\n")
+	}
 	for _, in := range ins {
 		at := in.At.UTC().Format(time.RFC3339)
 		switch {
@@ -266,6 +290,8 @@ func redelivery(ins []input) string {
 			fmt.Fprintf(&b, "--- Zach's reply to your note (your open ask), recorded %s. It answers that question. Do not ask it again. ---\n", at)
 		case in.Kind == "reply":
 			fmt.Fprintf(&b, "--- Reply to your note (your open ask) from %s, recorded %s. It answers that question. Do not ask it again. ---\n", in.From, at)
+		case in.Kind == "started":
+			fmt.Fprintf(&b, "--- The follow-up this run is for, recorded %s ---\n", at)
 		case in.From != "":
 			fmt.Fprintf(&b, "--- More input for this run from %s, recorded %s ---\n", in.From, at)
 		default:
@@ -277,11 +303,22 @@ func redelivery(ins []input) string {
 	return b.String()
 }
 
+// redelivered ends the inputs that withRedelivery puts before a message.
+const redelivered = "--- end ---\n\nNow the message for you:\n\n"
+
+// ownText is a message's text without the inputs it carried again, which are redelivered as theirs.
+func ownText(text string) string {
+	if _, own, ok := strings.Cut(text, redelivered); ok {
+		return own
+	}
+	return text
+}
+
 func withRedelivery(ins []input, text string) string {
 	if len(ins) == 0 {
 		return text
 	}
-	return redelivery(ins) + "Now the message for you:\n\n" + text
+	return strings.TrimSuffix(redelivery(ins), "--- end ---\n\n") + redelivered + text
 }
 
 func answeredAsk(ins []input) bool {

@@ -431,6 +431,9 @@ func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, 
 			return false, err
 		}
 	}
+	if err := e.carriedByStart(ctx, tx, r, next.ID); err != nil {
+		return false, err
+	}
 	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason, priorityReason); err != nil {
 		return false, err
 	}

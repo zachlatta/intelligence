@@ -73,6 +73,7 @@ func (e *Engine) ReconcileStalls(ctx context.Context) error {
 // (rather than UNION ALL) makes malformed parent cycles finite. An agent of the tree waiting for a
 // working login (agent_interruptions) counts as pending: a nudge would fail on the same dead login
 // and spend the run's continuations, and login recovery resumes it once a login works.
+// A continuation no run waits on any more (settleContinuation) is not pending: its run has moved on.
 // The children of an orchestrator the host does not report (archived: parkedWake) count too.
 const idleSnapshot = `WITH RECURSIVE tree AS (
  SELECT a.* FROM agents a WHERE a.host=$1 AND (a.id=$2 OR (a.parent_id=$2 AND $2<>''))
@@ -87,7 +88,8 @@ const idleSnapshot = `WITH RECURSIVE tree AS (
  OR EXISTS(SELECT 1 FROM permission_resolutions p JOIN tree t ON p.host=t.host AND p.agent_id=t.id
    WHERE p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL),
  EXISTS(SELECT 1 FROM commands c WHERE c.host=$1 AND c.status IN ('queued','sent','running')
-  AND c.expires_at>$3 AND (c.args->>'agentId' IN (SELECT id FROM tree) OR c.args->>'agentId'=$2
+  AND c.expires_at>$3 AND (c.kind<>'continue_email' OR EXISTS(SELECT 1 FROM workflow_runs w WHERE w.pending_command=c.id))
+  AND (c.args->>'agentId' IN (SELECT id FROM tree) OR c.args->>'agentId'=$2
     OR c.args->>'workspaceId'=$4))
  OR EXISTS(SELECT 1 FROM agent_interruptions i JOIN tree t ON i.host=t.host AND i.agent_id=t.id WHERE i.status='waiting'),
  coalesce((SELECT jsonb_agg(jsonb_build_array(id,status,attention_reason='permission',updated_at,last_user_message_at) ORDER BY id)::text FROM tree),'')`
@@ -306,6 +308,12 @@ func (e *Engine) reconcileStall(ctx context.Context, tx pgx.Tx, r run) error {
 	return nil
 }
 
+const (
+	continueSameTurn    = "Continue this workflow in the same turn. "
+	inspectBeforeMoving = "Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"
+	continueWorkflow    = continueSameTurn + inspectBeforeMoving
+)
+
 // continueRun asks the existing orchestrator to continue the current step.
 // Container runs use the default prompt and pass nil for recovery.
 func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64, attempt int, recovery *paseoRecovery) error {
@@ -327,7 +335,7 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	if err != nil {
 		return err
 	}
-	prompt := "Continue this workflow in the same turn. "
+	prompt := continueSameTurn
 	note := fmt.Sprintf("Continuation %d of 2: asked the existing orchestrator to continue the current step.", attempt)
 	msg := hostclient.AgentArgs{AgentID: r.Orchestrator, Behavior: "queue"}
 	if recovery != nil && recovery.wake != nil {
@@ -337,7 +345,7 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 		prompt = "Paseo reported that " + recovery.stopped + ". Continue this workflow at the current step. "
 		note = fmt.Sprintf("Continuation %d of 2: %s. Inspect worker outcomes before continuing.", attempt, recovery.stopped)
 	}
-	prompt += "Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n" + step + sameTurnReminder
+	prompt += inspectBeforeMoving + step + sameTurnReminder
 	if queued, err := e.wakeRun(ctx, tx, r, "", "", prompt); err != nil || queued {
 		return err
 	}
@@ -391,9 +399,20 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if err := tx.QueryRow(ctx, idleSnapshot, r.Host, r.Orchestrator, now, r.WorkspaceID).Scan(&fresh, &status, &blocked, &pending, &observation); err != nil {
 			return err
 		}
+		lost, err := undeliveredInputs(ctx, tx, r.ID, now)
+		if err != nil {
+			return err
+		}
+		restore, err := needsRestore(ctx, tx, r, lost)
+		if err != nil {
+			return err
+		}
 		var recovery *paseoRecovery
 		if fresh && !blocked && !pending {
-			if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
+			if restore && status == "" {
+				// An archived orchestrator is not reported, and is restored as it is sent this.
+				recovery = &paseoRecovery{}
+			} else if recovery, err = recoveryFor(ctx, tx, r, now, status); err != nil {
 				return err
 			}
 		}
@@ -406,6 +425,9 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		}
 		if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, resumeText); err != nil {
 			return err
+		}
+		if restore {
+			return e.resumeRestored(ctx, tx, r, lost)
 		}
 		var event int64
 		if err := tx.QueryRow(ctx, "SELECT event_id FROM workflow_run_latest_transition WHERE run_id=$1", r.ID).Scan(&event); err != nil {

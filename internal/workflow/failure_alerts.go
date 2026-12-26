@@ -21,7 +21,8 @@ const failureAlertLockKey = 0x77666661696c616c // "wffailal"
 // maxFailureAlertAttempts bounds retries when PDW refuses a notification.
 const maxFailureAlertAttempts = 10
 
-// recordFailureAlert records one pending phone alert for a failed answer-expected run
+// recordFailureAlert records one pending phone alert for a failed answer-expected run, or one that
+// stalled still open (stallContinued), whose alert a later stall or failure replaces,
 // and queues a Web Push notification for the owning account when Web Push is enabled.
 // Bot-owned runs that were not escalated to the owner do not notify the owner.
 func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMsg string) error {
@@ -34,7 +35,9 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 	}
 	label := runPushLabel(summary, r.Title)
 	p := failPush(r.Account, r.ID, label, errMsg)
-	if r.nothingRan() {
+	if strings.HasPrefix(errMsg, stalledPrefix) {
+		p = stallPush(r.Account, r.ID, label, errMsg)
+	} else if r.nothingRan() {
 		p = nothingRanPush(r.Account, r.ID, label, errMsg)
 	}
 	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, label, &p.msg, webpush.NotificationEvent{Kind: "workflow_failed"})
@@ -50,7 +53,10 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 		       EXISTS (SELECT 1 FROM accounts a WHERE a.id = r.account_id AND a.username = $4::text AND $4::text <> '')
 		FROM workflow_runs r
 		WHERE r.id = $1 AND r.answer_expected
-		ON CONFLICT (run_id) DO NOTHING`, r.ID, strings.TrimSpace(errMsg), e.Now(), e.NotifyAccount)
+		ON CONFLICT (run_id) DO UPDATE SET title = excluded.title, error = excluded.error, opened_at = excluded.opened_at,
+			notify = excluded.notify, alert_text = '', alert_sent_at = NULL, alert_attempts = 0, alert_error = ''
+			WHERE starts_with(workflow_run_failure_alerts.error, $5) -- a stall's: the run went on since`,
+		r.ID, strings.TrimSpace(errMsg), e.Now(), e.NotifyAccount, stalledPrefix)
 	return err
 }
 
@@ -96,7 +102,8 @@ func (e *Engine) SendFailureAlerts(ctx context.Context) error {
 			JOIN workflows w ON w.id = a.workflow_id
 			JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
 			WHERE a.notify AND a.alert_sent_at IS NULL AND a.alert_attempts < $1
-			ORDER BY a.opened_at, a.run_id`, maxFailureAlertAttempts)
+			AND (r.status = $3 OR NOT starts_with(a.error, $2)) -- no alert for a stall that is over
+			ORDER BY a.opened_at, a.run_id`, maxFailureAlertAttempts, stalledPrefix, Stalled)
 		if err != nil {
 			return err
 		}
@@ -169,7 +176,11 @@ func failureNotice(a pendingFailureAlert) hostwatch.Notice {
 	case TriggerEmail:
 		noun = "Email"
 	}
+	stall, stalled := strings.CutPrefix(a.errMsg, stalledPrefix)
 	title := noun + " failed"
+	if stalled {
+		title = noun + " stalled"
+	}
 	if a.nothingRan {
 		title = "Nothing ran"
 		if noun != "Workflow run" {
@@ -181,7 +192,10 @@ func failureNotice(a pendingFailureAlert) hostwatch.Notice {
 	}
 	body := fmt.Sprintf("%s: %s Fix the workflow to re-run it automatically, or open the run to retry.",
 		a.workflow, plainFailureError(a.errMsg))
-	if a.nothingRan {
+	switch {
+	case stalled:
+		body = fmt.Sprintf("%s: %s Open the run to resume it, send it a message or cancel it.", a.workflow, upperFirst(clipRunes(stall, 260)))
+	case a.nothingRan:
 		body = fmt.Sprintf("%s: %s Open the run and tap Retry to start it again.", a.workflow, nothingRanText(a.errMsg))
 	}
 	return hostwatch.Notice{

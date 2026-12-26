@@ -190,25 +190,69 @@ func (e *Engine) startEmailContinuation(ctx context.Context, tx pgx.Tx, r run) e
 }
 
 func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.Command, res hostclient.CommandResult) error {
+	over := r.Status == Succeeded || r.Status == Failed || r.Status == Canceled
+	if !over {
+		if moved, err := movedByOrchestrator(ctx, tx, r.ID); err != nil {
+			return err
+		} else if moved { // it has the prompt, whatever the host says of the send
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET pending_command=NULL WHERE id=$1", r.ID); err != nil {
+				return err
+			}
+			if err := e.holdBehind(ctx, tx, c.ID); err != nil {
+				return err
+			}
+			if err := e.recordContinued(ctx, tx, r); err != nil {
+				return err
+			}
+			if err := e.lateAgentResult(ctx, tx, c, res); err != nil {
+				return err
+			}
+			return e.sendHeld(ctx, tx, r.ID)
+		}
+	}
 	if c.Status == hostclient.CommandSucceeded {
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET pending_command=NULL WHERE id=$1", r.ID); err != nil {
 			return err
 		}
-		if err := e.continuityEvent(ctx, tx, r.Account, r.ID, "email_continued", fmt.Sprintf("Resumed orchestrator %s of run %s", r.Orchestrator, r.ContinuedRun), r.ContinuedRun); err != nil {
+		if err := e.recordContinued(ctx, tx, r); err != nil {
 			return err
 		}
 		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	}
 	// A late delivery result cannot undo a lifecycle decision already made by the agent.
-	if r.Status == Succeeded || r.Status == Failed || r.Status == Canceled {
+	if over {
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET pending_command=NULL WHERE id=$1", r.ID); err != nil {
 			return err
 		}
 		return e.event(ctx, tx, r, "error", nil, nil, "Late email continuation delivery result: "+c.Error)
 	}
-	if c.Status == hostclient.CommandFailed && (res.AgentGone || res.NotDelivered) {
-		// Additional emails are in r.Input and reach the replacement's first prompt.
-		if _, err := tx.Exec(ctx, `UPDATE commands SET status='failed',error='Included in cold-start input',finished_at=$2 WHERE args->>'afterCommand'=$1 AND status='queued'`, c.ID, e.Now()); err != nil {
+	if err := e.holdBehind(ctx, tx, c.ID); err != nil {
+		return err
+	}
+	resent, err := promptResent(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	if resent {
+		if replace, err := replaceable(ctx, tx, r, c, res); err != nil {
+			return err
+		} else if replace {
+			// The first may have been acted on: the replacement is told so (lostContext).
+			return e.loseOrchestrator(ctx, tx, r, c.Error)
+		}
+	}
+	if c.Status == hostclient.CommandExpired && c.SentAt.IsZero() {
+		res.NotDelivered, res.FailureStage = true, "never sent" // no host ever took it
+	}
+	// A second delivery that failed before sending says nothing about the first.
+	if !resent && (res.AgentGone || res.NotDelivered && c.Attempts <= 1) {
+		// Additional emails are in r.Input and reach the replacement's first prompt; the other
+		// inputs follow once it has started (deliverQueuedInputs).
+		lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+		if err != nil {
+			return err
+		}
+		if err := e.carried(ctx, tx, r, ofKind(lost, "message"), "redelivery", nil); err != nil {
 			return err
 		}
 		if err := e.continuityEvent(ctx, tx, r.Account, r.ID, "email_cold_start", fmt.Sprintf("New orchestrator: the one of run %s could not be resumed before sending (%s): %s. Earlier sent answers and run notes are in the input.", r.ContinuedRun, res.FailureStage, c.Error), r.ContinuedRun); err != nil {
@@ -246,18 +290,7 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		return e.launch(ctx, tx, r)
 	}
 	// An uncertain send must never launch a competing answering agent.
-	if err := e.event(ctx, tx, r, "error", nil, nil, "Email continuation delivery uncertain: "+c.Error); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='failed',error=$2,pending_command=NULL,finished_at=$3,updated_at=$3 WHERE id=$1`, r.ID, c.Error, e.Now()); err != nil {
-		return err
-	}
-	if err := e.recordFailureAlert(ctx, tx, r, c.Error); err != nil {
-		return err
-	}
-	noteEndedRun(ctx, r, Failed)
-	r.Status = Failed
-	return e.refreshActivity(ctx, tx, r)
+	return e.stallUncertain(ctx, tx, r, c, resent)
 }
 
 // EmailColdStartTx records that follow-up run started a new orchestrator although it replies

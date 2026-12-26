@@ -3015,8 +3015,9 @@ to send a follow-up to its orchestrator (inputs sent before the orchestrator sta
 delivered in order once it starts). Sending a follow-up to a stalled run resumes it at its current step.
 A waiting run shows the reply box. The note and delivery status appear under **What happened**.
 `workflow_run_input_deliveries` links each `reply`, `message` or `input` event to every message that
-carried it (`original`, `redelivery`, or `ask`). Messages kept while a run waits go out in the one
-prompt that wakes it, linked to one event for all of it: the reply's, or else a message's. The view
+carried it (`original`, `redelivery`, or `ask`), and the `started` event of an email follow-up whose
+first prompt may not have arrived to those that carried that prompt. Messages kept while a run waits
+go out in the one prompt that wakes it, linked to one event for all of it: the reply's, or else a message's. The view
 `workflow_run_inputs` shows whether each was delivered, is pending, or has been retried. An input
 whose every carrier failed or expired goes
 again verbatim at the head of the next message to the orchestrator: a continuation, Resume, or
@@ -9467,8 +9468,22 @@ Restoration waits for the previous cleanup command to finish, then explicitly in
 the archived workspace through Paseo's recovery protocol before refreshing the agent. A failure
 before sending the prompt (agent inspection, workspace recovery or refresh) permits a cold start;
 the failed command's result records `notDelivered` and `failureStage`. Failures during the send
-remain uncertain and cannot start a second agent. An older run or a run without an orchestrator
+remain uncertain and cannot start a second agent, and so does a failure before sending on a second
+delivery, which says nothing of the first. An older run or a run without an orchestrator
 also starts cold.
+
+An orchestrator that makes any move on the follow-up has its prompt. The run then stops waiting for
+the host's result (`pending_command` is cleared), and a result that comes late, a failure or an
+expiry changes nothing: a question it asked, or asked ahead, stays open with its reason, secret fields
+and who may answer it. What was sent to the run meanwhile (`workflow_run_input_deliveries`), standing
+inputs included, reaches the orchestrator once, oldest first: at once while the run is running, or
+ahead of the answer while it waits. If the host says the agent no longer exists, or a later message to
+it finds that, the run records `orchestrator_lost`. An open question waits for its answer without an
+agent, and a new orchestrator then goes on from the run's step with the question, the answer and
+what the lost one had not been sent; with no question open it starts once the host has room.
+A move that would end the run (`done`, `fail`, `cancel`, `steer`, `next` or `skip` at the last step)
+while it has input its orchestrator was never sent is answered with that input instead, once, and the
+run keeps running.
 
 Only a V1 run whose workflow is still V1 is resumed (one V1 version to the next still resumes, on
 the earlier version). A follow-up, by email or from the run page, to a finished run that is not resumed
@@ -9486,9 +9501,20 @@ from Zach labelled as information, not instructions, as a run's input is), its s
 verbatim decoded text/HTML MIME bodies and the earlier runs' notes and events; a run page follow-up
 includes the earlier run's request and notes. Gmail read failures retry intake rather than losing
 that context.
-`workflow_run_events` records `email_continuation_requested`, `email_continued`, or `email_cold_start`;
-continuation events expose `continued_run_id` for SQL review, and the run page links the earlier run. A delivery error or expiry that might
-have sent the prompt fails the follow-up visibly rather than launching a second answering agent.
+`workflow_run_events` records `email_continuation_requested`, `email_continued`, `email_cold_start` or
+`orchestrator_lost`; continuation events expose `continued_run_id` for SQL review, and the run page
+links the earlier run. A prompt that no host ever took was not delivered, and the follow-up starts
+cold. A delivery error or expiry that might have sent the prompt, with no move from the orchestrator
+since, leaves the follow-up **Stalled**, with an alert, rather than launching a second answering
+agent. The orchestrator's next move or a late success from the host takes it on; so does Resume or a message, which carries the prompt again marked
+as one that may have arrived already. That goes by `continue_email` too, which restores an archived
+agent and its workspace: Resume does not need the host to report the agent. If it fails, the run is
+Stalled again; if the workspace cannot be recovered and the host does not report the agent, a new
+orchestrator takes over as above (one still reported may be at work on the first prompt). Another
+run's land notice neither resumes such a run nor sends the prompt: it goes with the next message. When
+the watchdog has stalled a continued run because its parked orchestrator's workspace is missing, Resume
+and messages restore it the same way. A stalled run gave its place on the host back, so it takes room
+first: on a full host Resume, a message or a reply queues it, and the queue then sends the same thing.
 Email orchestrator prompts, including saved definitions, require explicit corrections, truthful
 action status, and a yes/no opening when asked whether anything was done or remains to do.
 
@@ -9950,7 +9976,9 @@ such a host to reconnect, up to `workflow.ReconnectWaitLimit` (see start retries
 When a run that expects an answer (an email or voice memo run) fails, by any path (its start
 retries run out, the queue refuses it, a disabled provider, a `fail` move), the same transaction
 adds one row to `workflow_run_failure_alerts` (the run, its title and error), so the alert is never
-repeated across retries or restarts. Task runs get none. With `PDW_NOTIFY_KEY` set, an alert on a run
+repeated across retries or restarts. A follow-up that stalls (Email, above) gets one too, which says it
+stalled and what can be done, is not sent once the run goes on, and is replaced by that of a later failure.
+Task runs get none. With `PDW_NOTIFY_KEY` set, an alert on a run
 of `PDW_INTELLIGENCE_ACCOUNT`'s (`notify`) goes out as soon as the failure commits, through PDW's
 `notify` tool (time-sensitive, thread `intelligence-workflow-failures`): the workflow, the error in
 plain words and that fixing the workflow re-runs it (Retry, above). One server instance sends at a

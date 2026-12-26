@@ -2112,7 +2112,7 @@ func (e runEvent) Line() string {
 		return "Claimed " + e.Text
 	case "model_override":
 		return "Model override: " + linkRuns(e.Text)
-	case "steer", "steer_unanswered", "email_continuation_requested", "email_continued", "email_cold_start", "retried", "retry_of":
+	case "steer", "steer_unanswered", "email_continuation_requested", "email_continued", "email_cold_start", "orchestrator_lost", "retried", "retry_of":
 		return linkRuns(e.Text)
 	case "answer_dismissed":
 		return "Dismissed from Needs you. " + e.Text
