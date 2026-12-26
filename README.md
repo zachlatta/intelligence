@@ -1729,10 +1729,10 @@ each CLI behaves behind it.
   written to a file in the spool directory, which the next flush of a gateway sharing it adds back.
 - **Prompt cache lifetimes (`internal/promptcache`).** Claude Code keeps its prompt cache for an hour
   on a subscription and for 5 minutes with an API key, and the bearer (`ANTHROPIC_AUTH_TOKEN`) that
-  routes it here counts as a key. An hour's cache write costs 1.6 times a 5-minute one, so it pays only for a
-  session that goes quiet for longer than 5 minutes and then goes on. Each launch says which it is
-  with `CLAUDE_CODE_PROMPT_CACHE_TTL` (the main conversation); `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`
-  (its own subagents) is always `5m`:
+  routes it here counts as a key. An hour's cache write costs 1.6 times a 5-minute one, so it pays
+  only for a session that goes quiet for longer than 5 minutes and then goes on. Each launch says
+  which it is with `CLAUDE_CODE_PROMPT_CACHE_TTL` (the main conversation);
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` (its own subagents) is always `5m`:
 
   | Claude session | Lifetime | Set by |
   | --- | --- | --- |
@@ -1770,9 +1770,10 @@ each CLI behaves behind it.
 
   A warm session (`isolated_session` false) writes for an hour, with some 5-minute writes from its
   subagents; an isolated one writes only for 5 minutes, as does every container turn
-  (`t.runtime = 'container'`), whatever its `isolated_session`. **Rollout:** the server's migration adds the
-  columns and the hosts update themselves, but the gateway fills the columns only once it is released
-  itself (a new `gateway-v<N>` tag, `deploy/gateway/README.md`). Until then new rows read 0 in both.
+  (`t.runtime = 'container'`), whatever its `isolated_session`. **Rollout:** the server's migration
+  adds the columns and the hosts update themselves, but the gateway fills the columns only once it is
+  released itself (a new `gateway-v<N>` tag, `deploy/gateway/README.md`). Until then new rows read 0
+  in both.
 - **Which agent made a call.** The gateway verifies a request's token, so each `gateway_requests`
   row's run, token and host are trusted. It cannot tell a V2 run's agents apart: they share the
   container, its relay and its token, and anything a request carries that names an agent (a header,

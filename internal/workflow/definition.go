@@ -582,8 +582,8 @@ func subAgentPromptCache() string {
 }
 
 // OrchestratorPrompt is the orchestrator's first message: its standing instructions, the mode and
-// prompt cache its sub-agents start with, the run, the steps, the commands that move it, the workflow contract, and
-// the first step.
+// prompt cache its sub-agents start with, the run, the steps, the commands that move it, the
+// workflow contract, and the first step.
 func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	var b strings.Builder
 	if d.Trigger == TriggerEmail {

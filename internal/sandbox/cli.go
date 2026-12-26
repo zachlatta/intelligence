@@ -98,9 +98,9 @@ func cliExec(args []string, stderr io.Writer, client ClientRoute, leased LeasedR
 // provider the host's gateway token allows is pointed at the gateway relay when the host client's
 // note says so (RouteRunAgent). Every other agent (Zach's own, a schedule's, a run's agy, or a
 // run's agent whose relay is gone) goes through the host's client gateway when it is set up
-// (client); one it declines keeps what the relay gave it, or the host's own login. notes are what
-// the wrapper reports on stderr without failing: a note it could not read, or why an agent starts
-// on the host's own login.
+// (client), Claude with the short prompt cache when it works in one burst (burstAgent); one it
+// declines keeps what the relay gave it, or the host's own login. notes are what the wrapper reports
+// on stderr without failing: a note it could not read, or why an agent starts on the host's own login.
 func execPlan(env, args []string, now time.Time, dial func(string) error, leaseWait time.Duration, client ClientRoute) (outEnv, outArgs, notes []string, err error) {
 	env, err = PrepareCredentials(env, leaseWait)
 	if err != nil {

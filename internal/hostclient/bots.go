@@ -503,8 +503,8 @@ func (w *Watcher) botTurnEnv(a BotTurnStartArgs, lane botLane, dir string) map[s
 }
 
 // botAgentEnv is what the agent of a's turn is told of its bot, in a container too, and for Claude
-// how long to keep its prompt cache: a warm session goes on after the turn, while an isolated one, and
-// any in a container (each turn has its own), ends with it.
+// how long to keep its prompt cache: a warm session goes on after the turn, while an isolated one,
+// and any in a container (each turn has its own), ends with it.
 func botAgentEnv(a BotTurnStartArgs, dir string) map[string]string {
 	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
 	if a.Provider == "claude" {

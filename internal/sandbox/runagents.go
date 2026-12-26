@@ -118,9 +118,10 @@ func DialRelay(addr string) error {
 // in gateway mode: ra's env over env, with no other credential (OverrideEnv) left to override it,
 // and for Codex, when the host token allows codex, the gateway's /openai route as its model
 // provider. Claude gets the short prompt cache unless its launch named one, as an orchestrator's and
-// a builder's do (promptcache). Anything else, an agent bound to a leased broker login (INTELLIGENCE_CREDENTIALS_DIR)
-// included, is returned unchanged. When the agent would be routed but the note is stale or the relay
-// does not answer, it is also unchanged, so it runs on the host's own login, and note says why.
+// a builder's do (promptcache). Anything else, an agent bound to a leased broker login
+// (INTELLIGENCE_CREDENTIALS_DIR) included, is returned unchanged. When the agent would be routed but
+// the note is stale or the relay does not answer, it is also unchanged, so it runs on the host's own
+// login, and note says why.
 func RouteRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string) {
 	outEnv, outArgs, note, _ = routeRunAgent(env, args, ra, now, dial)
 	return outEnv, outArgs, note
