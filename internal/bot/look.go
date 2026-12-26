@@ -17,9 +17,8 @@ var AvatarShapes = []string{"orb", "cloud", "squircle", "spark", "clover", "hear
 var AvatarColors = []string{"white", "earth", "coral", "orange", "amber", "emerald", "teal", "blue", "violet", "pink", "slate"}
 
 // Look is the character of a bot: the shape and colour chosen for it, and for what was not (or is not known
-// here) the primary bot's white orb, or one picked from its slug, the same every time and never white
-// or slate, the first and the last colour. The
-// pages and the Android app pick alike.
+// here) the primary bot's white orb, or one picked from its slug, the same every time and never white or
+// slate, the first and the last colour. The pages and the Android app pick alike.
 func Look(shape, color, slug string, primary bool) (string, string) {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(slug))

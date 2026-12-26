@@ -6874,10 +6874,11 @@ why, and how to use details. The second try is posted, whatever its length.
   ON true WHERE t.reply_held_at IS NOT NULL GROUP BY 1 ORDER BY 1`.
 
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
-`main_words.go`). A bot's main chat can be only its owner and the bot. The switch is per bot and off
-until the owner turns it on: **Only you and the bot in the main chat** in the bot's settings, `PUT
-/api/bots/{id} {"ownerMain": true}`, `intelligence bot update <bot> --owner-main`, or a proposal
-(`intelligence bot propose update`). A bot that works in a repository checkout on the `paseo` runtime
+`main_words.go`). A bot's main chat can be only its owner and the bot. The switch is per bot. The
+New bot page starts with it on; a bot made any other way has it off until it is turned on: **Only you
+and the bot in the main chat** in the bot's settings, `ownerMain` in `POST /api/bots` or `PUT
+/api/bots/{id}`, `--owner-main` with `intelligence bot create` or `update`, or a proposal
+(`intelligence bot propose create` or `update`). A bot that works in a repository checkout on the `paseo` runtime
 cannot have it (400), as its two sides would share the checkout. With it on:
 
 - *Two sides.* The bot has one background thread (`bot_threads.is_background`, "Background"). Who
@@ -7979,7 +7980,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   mode and white in light, with the phone's status bar (`theme-color`) to match.
   `TestBotsContrast` reads both style sheets and fails when a text falls under its WCAG contrast
   (main text 15:1, secondary and the colours of code 7:1, the faintest 4.5:1) or a control's border, focus ring or status
-  dot under 3:1, in either mode; the `contrast` part of `TestBotsNextBrowser` measures the drawn page.
+  dot under 3:1, or a bot's character under 3:1 on the page or its eyes under 3.5:1 on it, in either
+  mode; the `contrast` part of `TestBotsNextBrowser` measures the drawn page.
 - `/bots-next` and everything under it, where the app was tried before it became `/bots`, redirects
   to the same address at `/bots`, its query kept.
 - `GET /api/bots/stream`: Server-Sent Events of the whole roster: `roster` (every

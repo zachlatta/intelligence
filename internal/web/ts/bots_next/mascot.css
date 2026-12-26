@@ -1,6 +1,6 @@
 /* The bots' characters (mascot.tsx) and the page that makes one (studio.tsx), at the end of
    ../bots_next.css. TestBotsContrast holds each colour, on every surface, to 3:1, and the eyes to
-   3:1 on it. White is too faint for a light page by itself: there an edge goes around it. */
+   3.5:1 on it. White is too faint for a light page by itself: there an edge goes around it. */
 .bots-next-body {
   --mascot-eye: #0d0e10; --mascot-edge: #858180; --mascot-star: #f5a511;
   --mascot-white: #ffffff;
