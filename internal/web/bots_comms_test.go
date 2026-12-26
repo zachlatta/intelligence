@@ -306,7 +306,7 @@ func TestNeedsYouHasATopicThatWaits(t *testing.T) {
 	t.Parallel()
 	h, turn, host := commsDemo(t)
 	for _, text := range []string{"@owner may I restart it?", "@owner still waiting"} {
-		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Restart","text":"`+text+`"}`, host); rec.Code != http.StatusCreated {
+		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Restart","text":"`+text+`","new":true}`, host); rec.Code != http.StatusCreated {
 			t.Fatalf("post = %d %s", rec.Code, rec.Body)
 		}
 	}
@@ -388,6 +388,37 @@ func TestAPostFromATopicLinksToIt(t *testing.T) {
 	if err := ts.d.Owner.QueryRow(t.Context(), `SELECT sender_type || ': ' || body FROM comms_messages WHERE topic_id = $1::uuid ORDER BY id DESC LIMIT 1`, p.Topic.ID).Scan(&last); err != nil || last != "owner: Move it" {
 		t.Errorf("the topic ends with %q (%v)", last, err)
 	}
+}
+
+// Asked again by another bot, a question is joined over the same route, or sent again as a new one.
+func TestABotJoinsAQuestionOverItsRoute(t *testing.T) {
+	t.Parallel()
+	h, turn, host := commsDemo(t)
+	do := func(path, body string, want int) string {
+		t.Helper()
+		rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+path, body, host)
+		if rec.Code != want {
+			t.Fatalf("%s %s = %d %s, want %d", path, body, rec.Code, rec.Body, want)
+		}
+		return rec.Body.String()
+	}
+	if _, err := h.(*testServer).d.Owner.Exec(t.Context(), `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body)
+		SELECT account_id, id, 'decision', 'posted', 'Which park?', 'Maple Park or the boathouse.' FROM bots WHERE slug = 'beta-bot'`); err != nil {
+		t.Fatal(err)
+	}
+	var post string
+	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT id::text FROM bot_owner_posts`).Scan(&post); err != nil {
+		t.Fatal(err)
+	}
+	const ask = `{"channel":"general","topic":"Boats","text":"@owner red or blue?"`
+	if got := do("/comms/post", ask+`}`, http.StatusUnprocessableEntity); !strings.Contains(got, post) || !strings.Contains(got, "--new") {
+		t.Errorf("sent back with %s", got)
+	}
+	do("/comms/post", ask+`,"new":true}`, http.StatusCreated)
+	if got := do("/notify", `{"join":"`+post+`"}`, http.StatusOK); !strings.Contains(got, `"postStatus":"posted"`) {
+		t.Errorf("joined: %s", got)
+	}
+	do("/notify", `{"join":"11111111-1111-4111-8111-111111111111"}`, http.StatusNotFound)
 }
 
 // A question that a chat's turn asks in a topic is a post in the bot's main chat that names the topic's page.

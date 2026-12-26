@@ -18,16 +18,27 @@ import (
 // is no question: the account's primary bot is told (tellTurnsOut), and the owner only where there is none to tell.
 
 // askTx puts message id of from's in front of the owner, beside the questions that wait already. A final answer
-// often says again what its turn asked there, so it is no second question. It answers the question's record.
-func askTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, id int64, text string, now time.Time) (ownerPost, error) {
+// often says again what its turn asked there, so it is no second question. It answers the question's record. The same
+// words from the same bot are refused while they wait (askedAgainTx), and are no second question in a final answer.
+func askTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, id int64, text string, isNew bool, now time.Time) (ownerPost, error) {
 	if from.final {
 		var asked bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comms_messages WHERE id = ANY($1::bigint[]) AND sender_type = 'bot' AND turn_id = $2::uuid)`, t.asking, from.turn.ID).Scan(&asked); err != nil || asked {
 			return ownerPost{}, err
 		}
 	}
+	p := ownerPost{Title: t.title, Body: clipText(text, maxReportRunes)}
+	if from.asks != nil {
+		p = *from.asks
+	}
+	if open, err := askedAgainTx(ctx, tx, from.bot, asking{title: p.Title, body: p.Body, urgency: p.Urgency, isNew: isNew || from.final}, now); err != nil {
+		if from.final && open != "" {
+			return ownerPost{}, nil
+		}
+		return ownerPost{}, err
+	}
 	t.status, t.asking = TopicWaitingOwner, append(t.asking, id)
-	return recordTx(ctx, tx, from, t, id, text, now)
+	return recordTx(ctx, tx, from, t, id, p, now)
 }
 
 // question is one that waits on the owner.

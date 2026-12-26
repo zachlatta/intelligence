@@ -83,7 +83,7 @@ func botCommsCLI(c agentTokenClient, cmd string, args []string, inContainer bool
 	channel, status, topic := fs.String("channel", "", ""), fs.String("status", "", ""), fs.String("topic", "", "")
 	text, owner, decision := fs.String("text", "", ""), fs.String("owner", "", ""), fs.String("decision", "", "")
 	why, question := fs.String("why", "", ""), fs.String("question", "", "")
-	escalate, remove := fs.Bool("escalate", false, ""), fs.Bool("remove", false, "")
+	escalate, remove, isNew := fs.Bool("escalate", false, ""), fs.Bool("remove", false, ""), fs.Bool("new", false, "")
 	var refs refsFlag
 	fs.Var(&refs, "ref", "")
 	pos, err := botFlags(fs, rest)
@@ -147,7 +147,7 @@ func botCommsCLI(c agentTokenClient, cmd string, args []string, inContainer bool
 			list = append(list, ref)
 		}
 		a := c.do(http.MethodPost, base+"/comms/post", "", map[string]any{"channel": strings.TrimPrefix(*channel, "#"), "topic": *topic, "text": body, "refs": list,
-			"escalate": *escalate, "owner": strings.TrimPrefix(*owner, "@")})
+			"escalate": *escalate, "owner": strings.TrimPrefix(*owner, "@"), "new": *isNew})
 		code := c.printJSON(a)
 		var posted struct {
 			Notice string `json:"notice"`

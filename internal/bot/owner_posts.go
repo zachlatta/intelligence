@@ -266,6 +266,9 @@ func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now tim
 			open.Again = true
 			return *open, nil
 		}
+		if _, err := askedAgainTx(ctx, tx, b, asking{title: p.Title, body: p.Body, urgency: p.Urgency, isNew: n.New}, now); err != nil {
+			return p, err
+		}
 	}
 	return newPostTx(ctx, tx, b, p, "", now)
 }
@@ -345,8 +348,16 @@ func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p owne
 			return err
 		}
 		if topic = cmp.Or(p.TopicID, topic); topic != "" {
-			if err := answerInTopicTx(ctx, tx, account, b, topic, p.TopicMessage, list, now); err != nil || b.CommsWakesEnabled && b.Status == StatusActive {
+			said, err := answerInTopicTx(ctx, tx, account, b, topic, p.TopicMessage, list, now)
+			if err != nil {
 				return err
+			}
+			// all of them, where the chat has only the last one's id
+			if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET answer_topic_message_id = coalesce(answer_topic_message_id, $2) WHERE id = $1`, p.ID, said); err != nil {
+				return err
+			}
+			if b.CommsWakesEnabled && b.Status == StatusActive {
+				return nil
 			}
 		}
 		if thread, err = liveThreadTx(ctx, tx, b, p.ThreadID); err != nil {

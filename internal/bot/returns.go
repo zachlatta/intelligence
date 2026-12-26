@@ -572,7 +572,7 @@ var runOpen = fmt.Sprintf(`(r.status NOT IN ('succeeded', 'failed', 'canceled') 
 // or keeps quiet; only when that comes to nothing too are they told by a post. When that bot itself had the
 // last turn and kept quiet on purpose, that is its decision: the main chat's next turn is told of it
 // (backgroundWorkTx), and the owner of nothing. While any of the work is still open (a turn, a goal, a one-time
-// routine, a run, an ask or a topic that waits for them), and where a post told them of it, there is nothing to do,
+// routine, a run, an ask, a topic that waits for them or a question it joined), and where a post told them of it, there is nothing to do,
 // nor for what was over before the bot they asked was last brought back from the archive.
 func (e *Engine) tellSilentEnds(ctx context.Context) error {
 	now := e.Store.now()
@@ -590,6 +590,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND p.topic_message_id IS NULL AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN comms_messages c ON c.turn_id = s.id JOIN comms_topics o ON o.id = c.topic_id WHERE s.asked_message_id = m.id AND o.status = 'waiting_owner')
+		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN bot_owner_post_joins j ON j.turn_id = s.id WHERE s.asked_message_id = m.id AND j.told_at IS NULL)
 		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.asked_message_id = m.id AND r.status IN ('active', 'pending_approval') AND r.next_at IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_tokens k JOIN bot_turns s ON s.id = k.requested_bot_turn_id WHERE s.asked_message_id = m.id AND k.status = 'pending' AND k.request_expires_at > $3)

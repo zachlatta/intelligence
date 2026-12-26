@@ -465,6 +465,8 @@ type Notice struct {
 	WithdrawReason string  `json:"withdrawReason,omitempty"`
 	Withdraw       string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
 	PassOn         string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
+	New            bool    `json:"new"`      // a decision that is none of what the owner is asked already (question_joins.go)
+	Join           string  `json:"join"`     // a question of the account's whose answer the turn waits for as well (JoinQuestion), and nothing else
 }
 
 // Notified is what became of a notice: delivered (a notification_events row, and a Web Push)
@@ -475,6 +477,7 @@ type Notified struct {
 	Reason   string `json:"reason,omitempty"`
 	PostID   string `json:"postId,omitempty"`     // the post in the main chat (bot_owner_posts)
 	Post     string `json:"postStatus,omitempty"` // posted, waiting (a decision behind an open one) or released (asked in its topic alone)
+	Answer   string `json:"answer,omitempty"`     // the owner's, to a question that was joined after it (JoinQuestion)
 }
 
 // passes: emergency always passes; all lets everything through, important drops low,
@@ -554,6 +557,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	}
 	var out Notified
 	var b Bot
+	var refusal error
 	var formattedTitle, formattedBody, noticeURL, cardKey string
 	_, err = s.outwardTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
@@ -592,6 +596,11 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		case !isUrgent && sent >= notifyLimitPerRun:
 			return &Error{Status: 429, Msg: "a turn sends at most 1 ordinary notice (an urgent notice is still allowed)"}
 		}
+		if reason == ReasonDecision {
+			if refusal, err = sentBackTx(ctx, tx, b, *t, asking{title: title, body: body, urgency: urgency, request: n.Request, isNew: n.New}, now); err != nil || refusal != nil {
+				return err
+			}
+		}
 		// Record that this turn asked the owner even if policy or quiet hours hold the push back,
 		// so the bot's reply stays visible in unread_count.
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
@@ -600,7 +609,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		thread, msgID := t.ThreadID, int64(0)
 		var cardKind, cardID string
 		if t.Kind == KindComms && reason == ReasonDecision {
-			p, err := askInTopicTx(ctx, tx, account, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Request: n.Request}, now)
+			p, err := askInTopicTx(ctx, tx, account, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Request: n.Request, New: n.New}, now)
 			if err != nil {
 				return err
 			}
@@ -617,7 +626,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				thread, msgID = b.DefaultThreadID, p.Message
 			}
 		} else if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
-			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked, Request: n.Request}, now)
+			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked, Request: n.Request, New: n.New}, now)
 			if err != nil {
 				return err
 			}
@@ -686,6 +695,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			WHERE id = $1`, t.ID, isUrgent, isEmergency)
 		return err
 	})
+	if err == nil && refusal != nil { // committed: it is sent back once
+		return Notified{}, refusal
+	}
 	if err != nil || !out.Notified || s.Push == nil {
 		return out, err
 	}

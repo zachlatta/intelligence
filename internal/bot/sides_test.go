@@ -126,8 +126,10 @@ func hasNot(t *testing.T, what, text string, not ...string) {
 	}
 }
 
+// notify says of a decision that it is new, which is not what most tests are about (question_joins_test.go).
 func (f *engineFixture) notify(turn string, n Notice) Notified {
 	f.t.Helper()
+	n.New = n.Reason == ReasonDecision
 	out, err := f.s.Notify(f.ctx, f.ann, "host-1", turn, n)
 	if err != nil {
 		f.t.Fatal(err)

@@ -453,7 +453,7 @@ func TestBotsThatAskInTwoTopicsAtOnceDoNotBlockEachOther(t *testing.T) {
 		alpha, beta := f.working("alpha-bot"), f.working("beta-bot")
 		ask := func(turn, topic, text string) func() error {
 			return func() error {
-				_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: topic, Text: text, Escalate: true})
+				_, err := f.s.HostPostTopic(f.ctx, f.ann, "host-1", turn, CommsPost{Channel: "general", Topic: topic, Text: text, Escalate: true, New: true})
 				return err
 			}
 		}

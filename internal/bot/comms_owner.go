@@ -38,15 +38,15 @@ func lockPostTopicTx(ctx context.Context, tx pgx.Tx, account int64, id string) e
 }
 
 // answerInTopicTx posts in topic the owner's words list, which answer a post in b's main chat, and wakes
-// b there: its answer goes to them too, once. They end question there, the post's, and no other bot's; 0 is none.
-func answerInTopicTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, topic string, question int64, list []Message, now time.Time) error {
+// b there: its answer goes to them too, once. They end question there, the post's, and no other bot's; 0 is none. It returns the message's id.
+func answerInTopicTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, topic string, question int64, list []Message, now time.Time) (int64, error) {
 	said := make([]string, len(list))
 	for i, m := range list {
 		said[i] = m.Body
 	}
 	from := commsSender{actor: Actor{Origin: OriginOwner, Name: list[len(list)-1].Author}, carrier: b.ID, asked: list[len(list)-1].ID, answers: question}
-	_, err := postTopicTx(ctx, tx, account, from, CommsPost{Topic: topic, Text: strings.Join(said, "\n\n")}, now)
-	return err
+	out, err := postTopicTx(ctx, tx, account, from, CommsPost{Topic: topic, Text: strings.Join(said, "\n\n")}, now)
+	return out.Message.ID, err
 }
 
 // askInTopicTx asks the owner, in the topic that b's turn t answers in, what only they can decide: the answer is
@@ -59,7 +59,7 @@ func askInTopicTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, 
 		return ownerPost{}, conflict("the topic of this turn is gone")
 	}
 	from := commsSender{actor: turnActor(t), bot: b, turn: &t, asks: &ownerPost{Title: n.Title, Body: n.Body, Urgency: n.Urgency, Named: n.Request}}
-	out, err := postTopicTx(ctx, tx, account, from, CommsPost{Topic: *t.TopicID, Text: postText(n.Title, n.Body), Escalate: true}, now)
+	out, err := postTopicTx(ctx, tx, account, from, CommsPost{Topic: *t.TopicID, Text: postText(n.Title, n.Body), Escalate: true, New: n.New}, now)
 	return out.record, err
 }
 

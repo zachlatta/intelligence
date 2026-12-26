@@ -22,12 +22,8 @@ import (
 // record. What closes a record with no topic held (its request was settled, its bot archived, a server from before
 // records answered it) takes no topic after it: endClosedQuestions then ends the question in the topic.
 
-// recordTx makes the record of question id, which from.bot asked in t with text.
-func recordTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, id int64, text string, now time.Time) (ownerPost, error) {
-	p := ownerPost{Title: t.title, Body: clipText(text, maxReportRunes)}
-	if from.asks != nil {
-		p = *from.asks
-	}
+// recordTx makes p the record of question id, which from.bot asked in t.
+func recordTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, id int64, p ownerPost, now time.Time) (ownerPost, error) {
 	p.Reason, p.TurnID, p.ThreadID = ReasonDecision, from.turn.ID, from.turn.ThreadID
 	p.TopicID, p.TopicMessage = t.id, id
 	p.About = []int64{turnMessageIDTx(ctx, tx, from.turn.ID)}

@@ -166,6 +166,7 @@ type CommsPost struct {
 	Refs     []Ref  `json:"refs,omitempty"`
 	Escalate bool   `json:"escalate,omitempty"` // the topic waits on the owner
 	Owner    string `json:"owner,omitempty"`    // the slug of the bot that carries the topic; else the first a post there wakes
+	New      bool   `json:"new,omitempty"`      // what it asks the owner is none of what they are asked already (question_joins.go)
 }
 
 // CommsPosted is what a post did. Notice is what the topic was told of it, when there is something: a wake that
@@ -179,6 +180,7 @@ type CommsPosted struct {
 	Unknown   []string     `json:"unknown,omitempty"` // @names that are no bot of the account
 	Warning   string       `json:"warning,omitempty"` // to the bot that posted: it woke one that its own words only tell something (comms_loud.go)
 	record    ownerPost    // of the question it asks the owner, if it does (one_question.go)
+	refusal   error        // what it asks the owner was sent back, and nothing was posted (sentBackTx)
 }
 
 // Reader reads for a query of any connection: a pool (the read-only role's too) or a transaction.
@@ -611,6 +613,9 @@ func (s *Store) HostPostTopic(ctx context.Context, account int64, host, turnID s
 		out.Warning = loudWarning(p.Text, out.Message.Mentions)
 		return err
 	})
+	if err == nil && out.refusal != nil { // committed: it is sent back once
+		return CommsPosted{}, out.refusal
+	}
 	return out, err
 }
 
@@ -783,6 +788,11 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			return out, err
 		}
 	}
+	if out.Escalated && !from.final && from.asks == nil { // a decision with a notice was looked at there (Notify)
+		if out.refusal, err = sentBackTx(ctx, tx, from.bot, *from.turn, asking{body: text, isNew: p.New}, now); err != nil || out.refusal != nil {
+			return out, err
+		}
+	}
 	t, err := openTopic(ctx, tx, account, from, p, now)
 	if err != nil {
 		return out, err
@@ -839,7 +849,7 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 		if err := lockAskersTx(ctx, tx, nil, append(targetIDs(wake), from.bot.ID)...); err != nil {
 			return out, err
 		}
-		if out.record, err = askTx(ctx, tx, from, &t, id, text, now); err != nil {
+		if out.record, err = askTx(ctx, tx, from, &t, id, text, p.New, now); err != nil {
 			return out, err
 		}
 	}

@@ -340,7 +340,7 @@ The hierarchy is hosts > workspaces > agents:
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_unsaved_files` (files a turn left that could not be saved, why and where each is kept, and files near the size limit: Bots, Files that were not saved, below),
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
-  `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
+  `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer), `bot_owner_post_joins` (the bots that wait for the same answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
   `bot_run_wakes` (each ask, stall and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
@@ -8880,6 +8880,19 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   the record. What closes a record with no topic held (its request was decided, its bot archived) leaves the topic's side to the
   scheduler (`endClosedQuestions`), and a trigger (`comms_topic_question_ended`) closes the record of a question that
   a server from before records ends in its topic. Topics that waited before this keep their own row until they are answered.
+- *A question is asked once* (`internal/bot/question_joins.go`). A bot that puts a decision to the owner (`bot notify --reason
+  decision`, `@owner`, `--escalate`) while they are asked something already, or within 24 hours of an answer, gets that
+  list back instead (422; the id, bot, words and answer of each, at most 20), once a turn (`bot_turns.decision_sent_back_at`), and nothing was asked. It
+  joins one that asks the same, `bot notify --join <id>`, or sends its own again with `--new`; a second try is asked without it too.
+  Whether two questions are the same is the bot's to say: the server compares no meanings. It refuses only the
+  same words from the same bot (409): while they wait, and for a day after the answer unless `--new` says so. A join
+  (`bot_owner_post_joins`) of an answered question gives the answer at once. One of an open question is told by the scheduler what became of it,
+  each in a transaction of its own, once (`told_at`): in the topic it joined from, with the owner's message as a checked
+  reference, or else in its thread, and that wakes the bot. A dismissed or withdrawn question is told of too. A released record
+  is open while its topic waits for it, whatever its `closed_at`. A bot on `paseo` sees and joins every question of the account. A
+  `container` bot has only its own and, let into Channels, those asked in topics; another bot's chat answers 403. Urgent and emergency
+  decisions are never sent back or refused, a bot with `legacy_prompt` is never sent one back, nor is a decision about
+  a request, and a goal, whose question is its checkpoint's, joins none.
 - *What counts as the owner's word.* Nothing a bot writes does. A message can carry references
   (`owner_message:<id>`, `run:<id>`, `proposal:<id>`, `page:<slug>/pages/<file>.md`), and the server
   checks each one as it is read (the view `comms_message_refs`): an `owner_message` is verified only

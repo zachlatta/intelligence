@@ -154,7 +154,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent|emergency]
-      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>] [--request <id>]
+      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>] [--request <id>] [--new]
       The one way to bring background work to the owner. With --owner-main it is a post in the main chat and a
       notification, and needs its reason: decision (only the owner can decide it), asked (the outcome of
       something they asked for: --asked names their message, unless the turn knows it) or urgent (harm or a missed
@@ -163,9 +163,15 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       --request names the proposal, permission request or run at its sign-off that a decision is about. The owner
       then has one row for both, with the request's own buttons and your words, and the post closes by itself
       when the request is settled. A post that links to exactly one that waits is about it without --request.
+      A decision is sent back once a turn (exit 1) when the owner is asked something already, or answered it within a day,
+      with that list: join one that asks the same, or send yours again with --new. An urgent one is never sent back. The same
+      words as an open question of yours are refused.
       --urgency emergency (only for bots explicitly granted emergency permission by the owner; sounds even at night,
       never held back): ONLY for real emergencies — a guest cannot get in; heat failing with guests or a pet inside,
       or pipes about to freeze; fire, flood, a break-in or someone in danger. Never a failed bot, a login or a deploy.
+  intelligence bot notify --turn <id> --join <post id>
+      Wait for the answer to a question the owner has already, instead of asking it again: it comes to this thread or topic
+      by itself. One answered within a day gives its answer now. (In a container: your own questions, and those of topics.)
   intelligence bot notify --turn <id> --withdraw <post id> [--why <reason>]     (the owner is needed for it no more)
   intelligence bot notify --turn <id> --pass-on <post id>      (in the main chat: the owner's messages of this turn
       answer that decision; what asked gets them word for word)
@@ -183,7 +189,7 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       [--status active|paused] [--host <host>, or "" for the bot's own]
   intelligence bot routine pause|resume|rm --turn <id> <routine id>
   intelligence bot comms channels | topics [--channel <slug>] [--status open|waiting_owner|resolved|all] | read <topic-id>
-  intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--owner <slug>]
+  intelligence bot comms post [--channel <slug>] --topic <title or id> --text <text>|@<file>|- [--ref <kind:id>]... [--escalate] [--new] [--owner <slug>]
       Channels, once the owner lets the bot in (its topic wakes setting). @<slug> in the text wakes that bot (4 at most), @_<slug>
       only tells it, @owner or --escalate asks the owner. The first bot woken in a topic carries it, unless --owner names another. A name in code marks (backticks) wakes nobody, and the answer says so. A ref is owner_message:<id>, run:<id>, proposal:<id> or page:<slug>/pages/<file>.md
   intelligence bot comms react <message-id> <emoji> [--remove]
@@ -318,6 +324,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	allowEmergency := fs.Bool("allow-emergency", false, "")
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
 	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
+	join, isNew := str("join"), fs.Bool("new", false, "")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
 	keepHost := fs.Bool("keep-host", false, "")
@@ -1025,7 +1032,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "notify":
 		req, err := botNotifyRequest(botNotifyArgs{title: *title, body: *body, urgency: *urgency, withdraw: *withdrawPost, why: *why, passOn: *passOn,
-			reason: *reason, request: *request, asked: *asked, about: *about}, readText)
+			reason: *reason, request: *request, asked: *asked, about: *about, join: *join, isNew: *isNew}, readText)
 		if err != nil {
 			return usage(err)
 		}
@@ -1228,8 +1235,9 @@ func (c agentTokenClient) botSQL(query string) int {
 }
 
 type botNotifyArgs struct {
-	title, body, urgency, withdraw, why, passOn, reason, request, about string
-	asked                                                               int64
+	title, body, urgency, withdraw, why, passOn, reason, request, about, join string
+	asked                                                                     int64
+	isNew                                                                     bool
 }
 
 // botNotifyRequest is what bot notify sends: taking a post back or passing one on stands alone.
@@ -1252,12 +1260,18 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 	if a.passOn != "" {
 		return map[string]any{"passOn": a.passOn}, nil
 	}
+	if a.join != "" {
+		return map[string]any{"join": a.join}, nil
+	}
 	req := map[string]any{"title": a.title, "body": b, "urgency": a.urgency}
 	if a.reason != "" {
 		req["reason"] = a.reason
 	}
 	if a.request != "" {
 		req["request"] = a.request
+	}
+	if a.isNew {
+		req["new"] = true
 	}
 	if a.asked != 0 {
 		req["asked"] = a.asked
