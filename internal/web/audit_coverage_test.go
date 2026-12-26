@@ -321,6 +321,8 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/queue/items/{run_id}/prioritize":                    {Trail: "audit_events"},
 	"POST /api/queue/stop":                                         {Trail: "audit_events"},
 	"POST /api/queue/start":                                        {Trail: "audit_events"},
+	"POST /api/bot-turns/{id}/queue/{action}":                      {Trail: "agent_approval_token_uses"},
+	"POST /api/bot-turns/{id}/queue/items/{run}/{action}":          {Trail: "agent_approval_token_uses"},
 	"POST /api/queue/settings":                                     {Trail: "audit_events"},
 	"POST /api/workflow-runs/{id}/change-bundle":                   {ExemptReason: "a run's own host hands over the commits its ask (a workflow_run_events row) shows; repo_change_bundles keeps each"},
 	"POST /api/workflow-runs/{id}/change-bundle/{bundle}/complete": {ExemptReason: "the end of that upload, kept in repo_change_bundles"},

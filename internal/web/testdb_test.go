@@ -2,8 +2,10 @@ package web
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -14,11 +16,17 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/gitcredential"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func TestMain(m *testing.M) {
 	if op := os.Getenv(gitCredentialShimEnv); op != "" { // git in a run container, through installGitCredentialShim
 		os.Exit(gitcredential.Run(context.Background(), []string{op}, os.Getenv, os.Stdin, os.Stdout, os.Stderr, time.Now))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "workflow" { // `intelligence workflow`, which a test runs as a process or the CLI itself starts
+		// The fake object storage's certificate is no one's.
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // tests only
+		os.Exit(workflow.CLI(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, client))
 	}
 	if os.Getenv("INTELLIGENCE_WEB_GROUPS") == "2" {
 		flag.Parse()

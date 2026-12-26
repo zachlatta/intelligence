@@ -32,8 +32,13 @@ const (
 	queueRecheck    = 10 * time.Minute // how often a line that did not change is planned again if main moved
 	queueRetry      = 5 * time.Minute  // before a plan that failed is tried again
 	queueTrainsKept = 14 * 24 * time.Hour
-	maxQueueItems   = 100
+	queueLookAgain  = time.Hour // how often a repository with no queue file is looked at again
+	maxQueueItems   = 100       // a plan takes: the first of the line; the rest wait in it
 )
+
+// queueNoFile is repo_queue_settings.file_mode of a repository with no queue file. The queue looks at it
+// because of a V2 run of its own, and shows nothing of it.
+const queueNoFile = "none"
 
 // States of a change in the queue (repo_queue_items.state), beside the planner's own (runner.Plan…).
 const (
@@ -80,6 +85,7 @@ func (e *Engine) ReconcileMergeQueue(ctx context.Context) error {
 		}
 		errs = append(errs, err)
 	}
+	errs = append(errs, e.findV2Queues(ctx))
 	rows, err = e.p.Query(ctx, `SELECT account_id, repo FROM repo_queue_settings ORDER BY account_id, repo LIMIT 500`)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -94,6 +100,38 @@ func (e *Engine) ReconcileMergeQueue(ctx context.Context) error {
 	}
 	_, err = e.p.Exec(ctx, `DELETE FROM repo_merge_trains WHERE ended_at < $1`, e.Now().Add(-queueTrainsKept))
 	return errors.Join(append(errs, err)...)
+}
+
+// findV2Queues starts looking at the repositories of V2 runs with a sign-off that stands. A V1 run's host
+// reads the queue file before it hands over a change; a V2 run hands over nothing, so here the first
+// plan reads it.
+func (e *Engine) findV2Queues(ctx context.Context) error {
+	rows, err := e.p.Query(ctx, `SELECT DISTINCT r.account_id, r.repo, r.host, coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), '')
+		FROM workflow_runs r JOIN land_approvals a ON a.run_id = r.id
+		WHERE r.runtime = 'container' AND r.finished_at IS NULL
+		  AND coalesce((SELECT c.sha FROM signoff_changes c WHERE c.run_id = r.id ORDER BY c.id DESC LIMIT 1), '') <> ''`)
+	if err != nil {
+		return err
+	}
+	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueRepo, error) {
+		var k queueRepo
+		var repo, host, origin string
+		err := row.Scan(&k.account, &repo, &host, &origin)
+		k.repo, _ = repoIdentity(repo, host, origin)
+		return k, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, k := range found {
+		if !queueRepoRe.MatchString(k.repo) {
+			continue
+		}
+		if _, err := e.p.Exec(ctx, `INSERT INTO repo_queue_settings (account_id, repo, file_mode) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, k.account, k.repo, queueNoFile); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Engine) reconcileQueueBestEffort(ctx context.Context, k queueRepo) {
@@ -115,16 +153,16 @@ func (e *Engine) reconcileQueue(ctx context.Context, k queueRepo) error {
 type queueSettings struct {
 	mode, fileMode        string
 	stopped               bool
-	inputs, base          string
+	inputs, base, failed  string
 	plannedAt, planAfter  *time.Time
 	stopBots, reorderBots []string
 }
 
 func readQueueSettings(ctx context.Context, tx pgx.Tx, k queueRepo) (queueSettings, error) {
 	var s queueSettings
-	err := tx.QueryRow(ctx, `SELECT mode, file_mode, stopped, planned_inputs, planned_base, planned_at, plan_after, stop_bot_slugs, reorder_bot_slugs
+	err := tx.QueryRow(ctx, `SELECT mode, file_mode, stopped, planned_inputs, planned_base, planned_at, plan_after, plan_error, stop_bot_slugs, reorder_bot_slugs
 		FROM repo_queue_settings WHERE account_id = $1 AND repo = $2 FOR UPDATE`, k.account, k.repo).
-		Scan(&s.mode, &s.fileMode, &s.stopped, &s.inputs, &s.base, &s.plannedAt, &s.planAfter, &s.stopBots, &s.reorderBots)
+		Scan(&s.mode, &s.fileMode, &s.stopped, &s.inputs, &s.base, &s.plannedAt, &s.planAfter, &s.failed, &s.stopBots, &s.reorderBots)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}
@@ -144,25 +182,38 @@ func (e *Engine) queuePass(ctx context.Context, tx pgx.Tx, k queueRepo) error {
 	if err != nil {
 		return err
 	}
-	ready := slices.DeleteFunc(slices.Clone(line), func(c queueChange) bool { return c.state != queueReady })
-	if len(ready) > maxQueueItems {
-		ready = ready[:maxQueueItems]
-	}
+	ready := selectReady(line)
 	inputs := queueInputs(ready)
-	if err := e.saveLine(ctx, tx, k, line); err != nil {
-		return err
+	unplaced := false // a change the last plan placed lost its place since: taken out and put back, say
+	recheck := queueLookAgain
+	if s.fileMode != queueNoFile {
+		if err := e.saveLine(ctx, tx, k, line); err != nil {
+			return err
+		}
+		recheck = queueRecheck
+		if s.fileMode == runner.QueueShadow || s.fileMode == runner.QueueLand {
+			runs := make([]string, 0, len(ready))
+			for _, c := range ready {
+				runs = append(runs, c.run)
+			}
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_queue_items WHERE state = 'ready' AND run_id = ANY($1::uuid[]))`, runs).Scan(&unplaced); err != nil {
+				return err
+			}
+		}
 	}
 	now := e.Now()
 	var assembling bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_merge_trains WHERE account_id = $1 AND repo = $2 AND state = 'assembling')`, k.account, k.repo).Scan(&assembling); err != nil {
 		return err
 	}
-	same := inputs == s.inputs && s.plannedAt != nil
+	known := inputs == s.inputs && s.plannedAt != nil
+	// A plan that some commits did not come for (plan_after, with no error) is made again in full.
+	same := known && !unplaced && s.planAfter == nil
 	switch {
-	case assembling, s.stopped, s.planAfter != nil && now.Before(*s.planAfter), same && now.Before(s.plannedAt.Add(queueRecheck)):
+	case assembling, s.stopped, s.planAfter != nil && now.Before(*s.planAfter) && (known || s.failed != ""), same && now.Before(s.plannedAt.Add(recheck)):
 		return nil
 	case len(ready) == 0:
-		if same {
+		if known {
 			return nil
 		}
 		if err := e.endTrains(ctx, tx, k, "superseded", "no signed change is waiting"); err != nil {
@@ -260,6 +311,23 @@ type queueChange struct {
 	item            runner.PlanItem
 }
 
+// selectReady is the changes of line a plan is made of: the first maxQueueItems that are ready. Those
+// after them stay ready, and say what they wait for. Whatever asks what a plan is of asks here.
+func selectReady(line []queueChange) []queueChange {
+	var ready []queueChange
+	for i := range line {
+		if line[i].state != queueReady {
+			continue
+		}
+		if len(ready) == maxQueueItems {
+			line[i].why = fmt.Sprintf("it waits its turn: a plan takes the first %d changes", maxQueueItems)
+			continue
+		}
+		ready = append(ready, line[i])
+	}
+	return ready
+}
+
 // queueInputs is a checksum of the line a plan is made from: the changes, their order and commits.
 func queueInputs(ready []queueChange) string {
 	h := sha256.New()
@@ -271,22 +339,25 @@ func queueInputs(ready []queueChange) string {
 
 // queueLine is k's line now: every live run of the repository that asked for a sign-off and has not
 // landed since, those put first before the others and each kind in the order it was signed. Only the
-// latest sign-off counts, and only while it stands (land_approvals), with no denial after it.
+// latest sign-off counts, and only while it stands (land_approvals), with no denial after it. Where a V2
+// run is now, its newest whole checkpoint says (latestCheckpoint, internal/web), whatever files that has.
 func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queueChange, error) {
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.repo, r.host, coalesce(r.repo_url, ''), r.runtime,
 			coalesce((SELECT max(o.origin_url) FROM host_repositories o WHERE o.host = r.host AND o.directory = r.repo), ''),
 			c.id, c.sha, c.base, c.patch, c.approved_at, c.hold_state, coalesce(c.hold_run_id::text, ''), c.hold_kind,
 			a.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM workflow_run_events d WHERE d.run_id = r.id AND d.kind = 'denied' AND d.step = c.step AND d.id > c.approved_event_id),
 			coalesce(i.solo_why, ''), i.removed_at IS NOT NULL, coalesce(i.removed_by, ''), coalesce(i.removed_why, ''),
-			coalesce(b.id::text, p.id::text, ''), coalesce(b.head, p.head, ''), coalesce(b.size_bytes, p.bytes, 0), coalesce(b.sha256, p.sha256, '')
+			coalesce(b.id::text, p.id::text, ''), coalesce(b.head, n.head, ''), coalesce(b.size_bytes, p.bytes, 0), coalesce(b.sha256, p.sha256, '')
 		FROM workflow_runs r
 		JOIN LATERAL (SELECT * FROM signoff_changes c WHERE c.run_id = r.id ORDER BY c.id DESC LIMIT 1) c ON true
 		LEFT JOIN land_approvals a ON a.run_id = r.id
 		LEFT JOIN repo_queue_items i ON i.run_id = r.id
 		LEFT JOIN LATERAL (SELECT * FROM repo_change_bundles b WHERE b.run_id = r.id AND r.runtime = 'paseo' AND b.uploaded_at IS NOT NULL AND b.deleted_at IS NULL AND b.expires_at > $2
 			ORDER BY b.created_at DESC LIMIT 1) b ON true
-		LEFT JOIN LATERAL (SELECT * FROM run_artifacts p WHERE p.run_id = r.id AND r.runtime = 'container' AND p.kind = 'bundle' AND p.uploaded_at IS NOT NULL AND p.expires_at > $2
-			ORDER BY p.created_at DESC LIMIT 1) p ON true
+		LEFT JOIN LATERAL (SELECT p.checkpoint_id, p.head FROM run_artifacts p WHERE p.run_id = r.id AND r.runtime = 'container' AND p.expires_at > $2
+			GROUP BY p.checkpoint_id, p.head HAVING bool_and(p.uploaded_at IS NOT NULL) ORDER BY max(p.created_at) DESC LIMIT 1) n ON true
+		LEFT JOIN LATERAL (SELECT * FROM run_artifacts p WHERE p.run_id = r.id AND p.head = n.head AND p.kind = 'bundle' AND p.uploaded_at IS NOT NULL AND p.expires_at > $2
+			ORDER BY p.checkpoint_id = n.checkpoint_id DESC, p.created_at DESC LIMIT 1) p ON true
 		WHERE r.account_id = $1 AND r.finished_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM workflow_run_events l WHERE l.run_id = r.id AND l.kind IN ('landed', 'land_landed') AND l.id > coalesce(c.approved_event_id, c.ask_event_id, 0))
 		ORDER BY i.priority_rank NULLS LAST, c.approved_at NULLS LAST, r.id`, k.account, e.Now())
@@ -320,10 +391,12 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 			c.state, c.why = queueUnsigned, "its latest sign-off is not approved"
 		case it.Sha == "":
 			c.state, c.why = runner.PlanNoCommits, "its sign-off recorded no commit: ask again from the run's worktree"
-		case it.Bundle == "":
+		case head == "":
 			c.state, c.why = runner.PlanNoCommits, "its commits were not handed over: they are, as a run asks for its sign-off from its worktree"
 		case head != it.Sha:
 			c.state, c.why = runner.PlanEdited, fmt.Sprintf("the run is at %s now, and %s was signed: a change edited after its sign-off needs a new one", shortSha(head), shortSha(it.Sha))
+		case it.Bundle == "":
+			c.state, c.why = runner.PlanNoCommits, "its checkpoint at the signed commit has no commits"
 		default:
 			c.state = queueReady
 		}
@@ -336,13 +409,13 @@ func (e *Engine) queueLine(ctx context.Context, tx pgx.Tx, k queueRepo) ([]queue
 // plan put it until the next one says otherwise; one that is not ready is out at once.
 func (e *Engine) saveLine(ctx context.Context, tx pgx.Tx, k queueRepo, line []queueChange) error {
 	now := e.Now()
-	var runs []string
+	runs := []string{} // never nil: NOT run_id = ANY(NULL) is no row
 	for _, c := range line {
 		runs = append(runs, c.run)
 		if _, err := tx.Exec(ctx, `INSERT INTO repo_queue_items AS i (run_id, account_id, repo, change_id, sha, signed_at, state, why, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (run_id) DO UPDATE SET repo = $3, change_id = $4, sha = $5, signed_at = $6, state = $7, why = $8, files = '{}', conflicts_with = '{}', alone_why = '', updated_at = $9
-			WHERE CASE WHEN $7 = 'ready' AND i.sha = $5 AND i.repo = $3 THEN i.state IN ('unsigned', 'held', 'taken_out', 'edited', 'left')
+			WHERE CASE WHEN $7 = 'ready' AND $8 = '' AND i.sha = $5 AND i.repo = $3 THEN (i.state = 'ready' AND i.why <> '') OR i.state IN ('unsigned', 'held', 'taken_out', 'edited', 'left')
 				ELSE (i.repo, i.change_id, i.sha, i.signed_at, i.state, i.why) IS DISTINCT FROM ($3, $4::bigint, $5, $6::timestamptz, $7, $8) END`,
 			c.run, k.account, k.repo, c.change, c.item.Sha, c.signedAt, c.state, c.why, now); err != nil {
 			return err
@@ -386,8 +459,19 @@ func (e *Engine) finishPlan(ctx context.Context, c fleet.Command) error {
 			return err
 		}
 		p := res.QueuePlan
-		if c.Status != hostclient.CommandSucceeded || p == nil || !commitRe.MatchString(p.Base) {
-			why := strings.TrimSpace(c.Error)
+		why := strings.TrimSpace(c.Error)
+		ok := c.Status == hostclient.CommandSucceeded && p != nil
+		if ok {
+			var q runner.PlanRequest
+			err := json.Unmarshal(c.Args, &q)
+			if err == nil {
+				err = p.Answers(q)
+			}
+			if err != nil {
+				ok, why = false, "the machine's answer is not a plan of this line: "+err.Error()
+			}
+		}
+		if !ok {
 			if why == "" {
 				why = "the machine did not answer in time"
 			}
@@ -407,8 +491,13 @@ func (e *Engine) finishPlan(ctx context.Context, c fleet.Command) error {
 func (e *Engine) takePlan(ctx context.Context, tx pgx.Tx, k queueRepo, s queueSettings, train, inputs string, p runner.PlanResult) error {
 	now := e.Now()
 	planned := func() error {
-		_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET planned_inputs = $3, planned_base = $4, planned_at = $5, plan_error = '', plan_after = NULL WHERE account_id = $1 AND repo = $2`,
-			k.account, k.repo, inputs, p.Base, now)
+		var again *time.Time // for the commits that did not come this time
+		if slices.ContainsFunc(p.Out, func(o runner.PlanOutcome) bool { return o.State == runner.PlanNoCommits }) {
+			t := now.Add(queueRetry)
+			again = &t
+		}
+		_, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET planned_inputs = $3, planned_base = $4, planned_at = $5, plan_error = '', plan_after = $6 WHERE account_id = $1 AND repo = $2`,
+			k.account, k.repo, inputs, p.Base, now, again)
 		return err
 	}
 	if p.Unchanged {
@@ -417,12 +506,27 @@ func (e *Engine) takePlan(ctx context.Context, tx pgx.Tx, k queueRepo, s queueSe
 		}
 		return planned()
 	}
-	if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET file_mode = $3, file_error = $4 WHERE account_id = $1 AND repo = $2`, k.account, k.repo, p.Mode, p.ConfigError); err != nil {
+	fileMode := p.Mode
+	if p.NoFile {
+		fileMode = queueNoFile
+	}
+	if _, err := tx.Exec(ctx, `UPDATE repo_queue_settings SET file_mode = $3, file_error = $4 WHERE account_id = $1 AND repo = $2`, k.account, k.repo, fileMode, p.ConfigError); err != nil {
 		return err
+	}
+	if p.Mode == runner.QueueOff && (s.fileMode == queueNoFile || s.fileMode == runner.QueueOff) { // as it was: nothing to drop, or to tell
+		if _, err := tx.Exec(ctx, `DELETE FROM repo_merge_trains WHERE id = $1`, train); err != nil {
+			return err
+		}
+		return planned()
 	}
 	if runner.LowerQueueMode(s.mode, p.Mode) == runner.QueueOff {
 		if err := e.dropTrains(ctx, tx, k, runner.QueueFile+" on the base branch does not turn the queue on"); err != nil {
 			return err
+		}
+		if p.NoFile { // it is a queue no more: every change leaves it
+			if err := e.saveLine(ctx, tx, k, nil); err != nil {
+				return err
+			}
 		}
 		return planned()
 	}
@@ -430,9 +534,14 @@ func (e *Engine) takePlan(ctx context.Context, tx pgx.Tx, k queueRepo, s queueSe
 	if err != nil {
 		return err
 	}
-	if queueInputs(slices.DeleteFunc(slices.Clone(line), func(c queueChange) bool { return c.state != queueReady })) != inputs {
+	if queueInputs(selectReady(line)) != inputs { // each change as it stands now: approved, at that commit, of this repository
 		_, err := tx.Exec(ctx, `UPDATE repo_merge_trains SET state = 'superseded', why = 'the line changed while it was put together', ended_at = $2 WHERE id = $1`, train, now)
 		return err // the pass after this plans the line as it is
+	}
+	if s.fileMode == queueNoFile { // the first plan of a queue: its line is not kept yet
+		if err := e.saveLine(ctx, tx, k, line); err != nil {
+			return err
+		}
 	}
 	was, err := trainRuns(ctx, tx, k)
 	if err != nil {
@@ -457,7 +566,7 @@ func (e *Engine) takePlan(ctx context.Context, tx pgx.Tx, k queueRepo, s queueSe
 		}
 	}
 	id := train
-	for i, t := range p.Trains[:min(2, len(p.Trains))] {
+	for i, t := range p.Trains {
 		if i > 0 {
 			if err := tx.QueryRow(ctx, `INSERT INTO repo_merge_trains (account_id, repo, mode, state, position, parent_train_id, host, inputs, created_at)
 				SELECT account_id, repo, mode, 'planned', $2, id, host, inputs, created_at FROM repo_merge_trains WHERE id = $1 RETURNING id::text`, train, i+1).Scan(&id); err != nil {

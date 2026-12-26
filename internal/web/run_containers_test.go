@@ -30,6 +30,11 @@ func newFakeS3(t *testing.T) *fakeS3 {
 	t.Helper()
 	f := &fakeS3{objects: map[string][]byte{}}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := signedRequest(r, "test-secret"); err != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+			http.Error(w, "SignatureDoesNotMatch: "+err.Error(), http.StatusForbidden)
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		switch r.Method {

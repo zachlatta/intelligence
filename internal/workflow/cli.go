@@ -124,13 +124,15 @@ To read runs, their events, steps and agents, use read-only SQL: intelligence sq
 
 // CLI runs `intelligence workflow args...` and returns its exit code.
 func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
+	if len(args) > 0 && args[0] == handOverCommand { // ask starts it (merge_queue_cli.go)
+		return handOverCLI(ctx, args[1:], getenv, stderr, client)
+	}
 	var body []byte
 	var path string
 	var warnings []string
 	var err error
 	rawOut := false
 	var asked *SignoffChange // a V1 run's ask: the change it shows, for the merge queue
-	var askedRun string
 	if len(args) > 0 && args[0] == "suggest" && !hasRunFlag(args[1:]) {
 		path, body, rawOut, err = parseGroupSuggestCLI(args[1:])
 		if err == nil && agentSock(getenv) != "" {
@@ -182,7 +184,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if err == nil && (m.Move == "ask" || m.Move == "review" || m.Move == "skip") {
 			m.Change = repoChange(ctx, getenv("PWD"))
 			if m.Move == "ask" && m.ForStep == "" && agentSock(getenv) == "" {
-				asked, askedRun = m.Change, run
+				asked = m.Change
 			}
 		}
 		if err == nil && m.Test != "" && agentSock(getenv) != "" {
@@ -238,8 +240,9 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var out struct {
-		Message string `json:"message"`
-		Warning string `json:"warning"`
+		Message  string `json:"message"`
+		Warning  string `json:"warning"`
+		HandOver string `json:"handOver"` // the run, when this was its ask for a sign-off
 	}
 	if json.Unmarshal(b, &out) != nil || out.Message == "" {
 		out.Message = strings.TrimSpace(string(b))
@@ -256,9 +259,10 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 0
 	}
 	fmt.Fprintln(stdout, out.Message)
-	if asked != nil {
-		if err := handOverChange(ctx, server, key, askedRun, getenv("PWD"), *asked, HostClient(getenv, client), client); err != nil {
-			fmt.Fprintf(stderr, "The ask is made. The merge queue did not get this change's commits (%v), so it plans no train with it; there is nothing to do about that.\n", err)
+	if asked != nil && uuidRe.MatchString(out.HandOver) {
+		// The ask is made and answered: whatever comes of this, there is nothing for the agent to do.
+		if exe, err := os.Executable(); err == nil {
+			_ = startHandOver(exe, getenv, out.HandOver, *asked)
 		}
 	}
 	return 0

@@ -189,6 +189,12 @@ approval link, and once they approve it every later turn of this bot manages run
       --after lines it up: it starts by itself once each run named has succeeded (on_any_finish: has ended, however),
       and takes no room on a host until then. So launch a whole chain in one turn and end it: never wait, or set a
       wake-up, to start the next. When a run it needs fails, you are told once that it is blocked, and what you can do.
+  intelligence bot queue remove|undo --turn <id> --run <id or prefix> [--why <text>|@<file>|-]
+      Takes the change of a run of this bot's own out of its repository's merge queue, or puts it back (/queue).
+  intelligence bot queue first --turn <id> --run <id or prefix>          put a change first
+  intelligence bot queue stop|start --turn <id> --repo <host/owner/name> [--why <text>|@<file>|-]
+      Only a bot the owner named for it on /queue may do these, one list for stop and start, another for first.
+      All need a session that allows input.
   intelligence bot proposals approve --turn <id> --proposal <id or prefix> [--revision <n>]
   intelligence bot proposals pass --turn <id> --proposal <id or prefix> --revision <n> --why <text>|@<file>|-
   intelligence bot proposals reject --turn <id> --proposal <id or prefix> [--revision <n>] --why <text>|@<file>|-
@@ -245,7 +251,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, delete, propose, reflect, message, profile, file, routine, reply, quiet, notify, done, fail, session or runs"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, reflect, message, profile, file, routine, reply, quiet, notify, done, fail, session, runs or queue"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -255,8 +261,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "proposals", "comms", "page"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, profile, done, fail, session, runs, proposals, comms and page")
+	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "profile", "done", "fail", "session", "runs", "queue", "proposals", "comms", "page"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, profile, done, fail, session, runs, queue, proposals, comms and page")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -264,7 +270,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return botCommsCLI(c, cmd, rest, inContainer, stdin, usage)
 	}
 	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose" || cmd == "profile" || cmd == "owner-rules") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "queue" || cmd == "proposals" || cmd == "propose" || cmd == "profile" || cmd == "owner-rules") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -416,6 +422,14 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(err)
 		}
 		return c.printJSON(c.do(http.MethodPost, p, "", body))
+	}
+	// say is withKey for a command whose answer is words, not JSON.
+	say := func(action string, body any) int {
+		p, err := turnPath(action)
+		if err != nil {
+			return usage(err)
+		}
+		return c.print(c.do(http.MethodPost, p, "", body))
 	}
 
 	buildCreateSpec := func() map[string]any {
@@ -1002,11 +1016,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if sub != AgentTokenApprove && sub != AgentTokenDeny && sub != AgentTokenEscalate && sub != AgentTokenCancel && strings.TrimSpace(msg) == "" {
 				return usage(fmt.Errorf("runs %s needs --text <text>|@<file>|-", sub))
 			}
-			p, err := turnPath("/runs/" + ref + "/" + sub)
-			if err != nil {
-				return usage(err)
-			}
-			return c.print(c.do(http.MethodPost, p, "", runActionBody(msg, *hold)))
+			return say("/runs/"+ref+"/"+sub, runActionBody(msg, *hold))
 		case AgentTokenLaunch:
 			wf := strings.ToLower(strings.TrimSpace(strings.Join(wfs, ",")))
 			if !uuidRe.MatchString(wf) {
@@ -1033,6 +1043,16 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return c.print(c.retrying(p, "", key, AgentTokenLaunchRequest{Input: in, Repo: *repo, DependsOn: after, DependencyCondition: *afterCondition}))
 		}
 		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel or launch", sub))
+	case "queue":
+		reasonText, err := readText("--why", *why)
+		if err != nil {
+			return usage(err)
+		}
+		action, req, err := botQueueRequest(sub, *repo, *runRef, reasonText)
+		if err != nil {
+			return usage(err)
+		}
+		return say(action, req)
 	case "proposals":
 		sub = strings.ToLower(strings.TrimSpace(sub))
 		ref := strings.ToLower(strings.TrimSpace(*proposalID))
@@ -1048,22 +1068,14 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		switch sub {
 		case "approve":
-			p, err := turnPath("/proposals/" + ref + "/approve")
-			if err != nil {
-				return usage(err)
-			}
-			return c.print(c.do(http.MethodPost, p, "", req))
+			return say("/proposals/"+ref+"/approve", req)
 		case "reject", "withdraw", "pass":
 			w, err := readText("--why", *why)
 			if err != nil || strings.TrimSpace(w) == "" {
 				return usage(errors.Join(fmt.Errorf("proposals %s needs --why <text>|@<file>|-", sub), err))
 			}
-			p, err := turnPath("/proposals/" + ref + "/" + sub)
-			if err != nil {
-				return usage(err)
-			}
 			req["reason"] = w
-			return c.print(c.do(http.MethodPost, p, "", req))
+			return say("/proposals/"+ref+"/"+sub, req)
 		case "edit":
 			req := map[string]any{}
 			if visited["summary"] {
@@ -1104,11 +1116,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if len(req) == 0 {
 				return usage(errors.New("proposals edit needs at least one of --summary, --input, --repo, --clear-repo or --proposed-state"))
 			}
-			p, err := turnPath("/proposals/" + ref + "/edit")
-			if err != nil {
-				return usage(err)
-			}
-			return c.print(c.do(http.MethodPost, p, "", req))
+			return say("/proposals/"+ref+"/edit", req)
 		}
 		return usage(fmt.Errorf("proposals %q: want approve, reject, edit or withdraw", sub))
 	}

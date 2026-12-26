@@ -85,6 +85,9 @@ func (g *planRig) plan(tweak func(*PlanOptions)) PlanResult {
 	if err != nil {
 		g.t.Fatalf("PlanQueue: %v", err)
 	}
+	if err := res.Answers(g.request()); err != nil { // the server would drop it
+		g.t.Fatalf("%v: %+v", err, res)
+	}
 	return res
 }
 
@@ -278,28 +281,150 @@ func TestPlanLeavesOutAMigrationTheLiveVersionCannotRunOn(t *testing.T) {
 func TestMigrationProblems(t *testing.T) {
 	t.Parallel()
 	for sql, want := range map[string][2]string{
-		"CREATE TABLE a (id int); ALTER TABLE a DROP COLUMN id;": {}, // its own table
-		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT '';":   {},
-		"ALTER TABLE a ADD COLUMN b text NOT NULL;":              {"NOT NULL", ""},
-		"-- DROP TABLE a;\nSELECT 'DROP TABLE a';":               {},
-		"DROP TABLE IF EXISTS a;":                                {"DROP TABLE", ""},
-		"ALTER TABLE a RENAME COLUMN b TO c;":                    {"RENAME", ""},
-		"ALTER TABLE a RENAME TO c;":                             {"RENAME", ""},
-		"ALTER TABLE ONLY public.a ALTER COLUMN b TYPE bigint;":  {"TYPE", ""},
-		"ALTER TABLE a ALTER COLUMN b SET NOT NULL;":             {"SET NOT NULL", ""},
-		"DROP VIEW v; CREATE VIEW v AS SELECT 1;":                {},
-		"DROP VIEW v;":          {"DROP VIEW", ""},
-		"DROP FUNCTION f(int);": {"DROP FUNCTION", ""},
-		"DELETE FROM a;":        {"", "DELETE"},
-		"TRUNCATE a;":           {"", "TRUNCATE"},
-		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ DELETE FROM a; $$;":                           {},
-		"ALTER TABLE a DROP CONSTRAINT IF EXISTS c; ALTER TABLE a ADD CONSTRAINT c CHECK (b IN ('x','y'))": {},
-		"ALTER TABLE a ADD COLUMN x int, DROP COLUMN y;":                                                   {"DROP COLUMN", ""},
+		// It adds, or changes what it added.
+		"CREATE TABLE a (id int); ALTER TABLE a DROP COLUMN id;":                                                  {},
+		"CREATE TABLE a (id int); CREATE UNIQUE INDEX ON a (id); DELETE FROM a; DROP TABLE public.a":              {},
+		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT '';":                                                    {},
+		"ALTER TABLE a ADD COLUMN b text CHECK (b IN ('x', 'y')), ADD COLUMN c int":                               {},
+		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT 'x' CHECK (b IN ('x', 'y'))":                            {},
+		"ALTER TABLE a ADD COLUMN b int; UPDATE a SET b = 1 WHERE id > 3;":                                        {},
+		"ALTER TABLE a ADD COLUMN b uuid REFERENCES c(id) ON DELETE SET NULL":                                     {},
+		"CREATE INDEX ON a (b DESC, c) INCLUDE (d) WHERE d IS NULL":                                               {},
+		"CREATE VIEW v AS SELECT 1; COMMENT ON VIEW v IS 'DROP TABLE a; it''s fine'; GRANT SELECT ON v TO reader": {},
+		"-- DROP TABLE a;\n/* DROP /* TABLE */ a; */ INSERT INTO a (b) VALUES ('DROP TABLE a', now());":           {},
+		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ DELETE FROM a; $$;":                                  {},
+		// It takes away, or changes what main has.
+		"DROP TABLE IF EXISTS a;":                               {"DROP TABLE", ""},
+		"ALTER TABLE a RENAME COLUMN b TO c;":                   {"RENAME", ""},
+		"ALTER TABLE a RENAME TO c;":                            {"RENAME", ""},
+		"ALTER TABLE ONLY public.a ALTER COLUMN b TYPE bigint;": {"TYPE", ""},
+		"ALTER TABLE a ALTER COLUMN b SET NOT NULL;":            {"SET NOT NULL", ""},
+		"ALTER TABLE a ALTER COLUMN b DROP DEFAULT;":            {"DROP DEFAULT", ""},
+		"ALTER TABLE a ADD COLUMN x int, DROP COLUMN y;":        {"DROP COLUMN", ""},
+		"DROP VIEW v;":                                              {"DROP VIEW", ""},
+		"DROP FUNCTION f(int);":                                     {"DROP FUNCTION", ""},
+		"CREATE OR REPLACE VIEW v AS SELECT 1":                      {"replaced", ""},
+		"CREATE OR REPLACE FUNCTION f() RETURNS void":               {"replaced", ""},
+		"UPDATE a SET b = 1;":                                       {"UPDATE", ""},
+		"ALTER TABLE a ADD COLUMN b int; UPDATE a SET b = 1, c = 2": {"UPDATE", ""},
+		// Rows of the live version may not meet it.
+		"ALTER TABLE a ADD COLUMN b text NOT NULL;":                       {"NOT NULL", ""},
+		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT NULL;":          {"NOT NULL", ""},
+		"ALTER TABLE a ADD COLUMN b text UNIQUE;":                         {"unique", ""},
+		"ALTER TABLE a ADD COLUMN b text CHECK (c IS NULL)":               {"CHECK", ""},
+		"ALTER TABLE a ADD COLUMN b text CHECK (b IS NOT NULL)":           {"CHECK", ""},
+		"ALTER TABLE a ADD COLUMN b text DEFAULT '' CHECK (b IN ('x'))":   {"CHECK", ""},
+		"ALTER TABLE a ADD CONSTRAINT c CHECK (b > 0)":                    {"constraint", ""},
+		"ALTER TABLE a ADD COLUMN b int GENERATED ALWAYS AS (1/c) STORED": {"computed", ""},
+		"CREATE UNIQUE INDEX ON a (b)":                                    {"UNIQUE", ""},
+		"CREATE INDEX ON a ((b::int))":                                    {"index", ""},
+		"CREATE TABLE b (a int REFERENCES a(id))":                         {"foreign key", ""},
+		"CREATE TRIGGER t BEFORE INSERT ON a EXECUTE FUNCTION f()":        {"trigger", ""},
+		// A drop that hides: in code, behind a comment or a quote, or by making the thing again.
+		"DO $$ BEGIN ALTER TABLE a DROP COLUMN b; END $$;":                   {"DO", ""},
+		"DO $x$ BEGIN EXECUTE 'ALTER TABLE a DROP ' || 'COLUMN b'; END $x$;": {"DO", ""},
+		"SELECT f();": {"SELECT", ""},
+		"CALL f();":   {"CALL", ""},
+		"WITH x AS (DELETE FROM a RETURNING *) SELECT 1":                                                   {"WITH", ""},
+		"INSERT INTO b SELECT f() FROM a":                                                                  {"INSERT", ""},
+		"INSERT INTO b (c) SELECT other.count(1)":                                                          {"INSERT", ""},
+		"ALTER TABLE a /*live*/ DROP COLUMN b;":                                                            {"DROP COLUMN", ""},
+		"ALTER/**/TABLE a DROP/* /* */ */COLUMN b;":                                                        {"DROP COLUMN", ""},
+		"ALTER TABLE a -- it's\n DROP -- $$\n COLUMN b; -- $$":                                             {"DROP COLUMN", ""},
+		"COMMENT ON TABLE a IS '/*'; DROP TABLE a; COMMENT ON TABLE b IS '*/';":                            {"DROP TABLE", ""},
+		"COMMENT ON TABLE a IS '--'; DROP TABLE a;":                                                        {"DROP TABLE", ""},
+		"COMMENT ON TABLE a IS E'\\'; DROP TABLE b; --'; DROP TABLE a;":                                    {"DROP TABLE a", ""},
+		"COMMENT ON TABLE a IS '\\'; DROP TABLE a; --';":                                                   {"DROP TABLE a", ""},
+		`COMMENT ON COLUMN a."$$" IS ''; DROP TABLE a; COMMENT ON COLUMN a."$$" IS ''`:                     {"DROP TABLE", ""},
+		"COMMENT ON TABLE a IS ''; /* DROP TABLE a;":                                                       {"does not end", ""},
+		"CREATE FUNCTION f() RETURNS void AS $a$ x $b$":                                                    {"does not end", ""},
+		`DROP TABLE U&"\0061"`:                                                                             {"Unicode", ""},
+		"DROP TABLE a; CREATE TABLE a (id int);":                                                           {"DROP TABLE", ""},
+		"DROP VIEW v; CREATE VIEW v AS SELECT 1;":                                                          {"DROP VIEW", ""},
+		`CREATE TABLE "A" (id int); DROP TABLE a;`:                                                         {"DROP TABLE", ""},
+		"CREATE TABLE b.a (id int); DROP TABLE a;":                                                         {"DROP TABLE", ""},
+		"CREATE TEMP TABLE a (id int); DROP TABLE public.a;":                                               {"DROP TABLE", ""},
+		"CREATE SCHEMA a; ALTER TABLE a DROP COLUMN b;":                                                    {"DROP COLUMN", ""},
+		"CREATE TABLE b (id int); DROP TABLE b, a;":                                                        {"DROP TABLE a", ""},
+		"CREATE TABLE b (id int); DROP TABLE b; DROP TABLE b":                                              {"DROP TABLE b", ""},
+		"CREATE TABLE IF NOT EXISTS a (id int); ALTER TABLE a DROP COLUMN b;":                              {"DROP COLUMN", ""},
+		"CREATE TABLE b (id int); ALTER TABLE b RENAME TO c; ALTER TABLE a RENAME TO b; DROP TABLE b":      {"DROP TABLE b", ""},
+		"ALTER TABLE a DROP CONSTRAINT IF EXISTS c; ALTER TABLE a ADD CONSTRAINT c CHECK (b IN ('x','y'))": {"DROP CONSTRAINT", ""},
+		"SET search_path = b; DROP TABLE a":                                                                {"SET", ""},
+		"CREATE RULE r AS ON INSERT TO a DO INSTEAD NOTHING":                                               {"cannot judge", ""},
+		// Rows it removes do not come back with the code.
+		"DELETE FROM a;": {"", "DELETE"},
+		"TRUNCATE a;":    {"", "TRUNCATE"},
+		"CREATE TABLE b (id int); ALTER TABLE a ADD COLUMN c int REFERENCES b(id) ON DELETE SET NULL; TRUNCATE b CASCADE;": {"", "TRUNCATE"},
 	} {
 		breaks, keeps := MigrationProblems(sql)
 		if (breaks != "") != (want[0] != "") || !strings.Contains(breaks, want[0]) || (keeps != "") != (want[1] != "") || !strings.Contains(keeps, want[1]) {
 			t.Errorf("%s\n\tbreaks %q, cannot be undone %q; want %q", sql, breaks, keeps, want)
 		}
+	}
+}
+
+// The merge queue's own migration only adds, by its own rule.
+func TestThisQueuesMigrationOnlyAdds(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob(filepath.Join("..", "db", "migrations", "*_merge_queue_shadow.sql"))
+	if err != nil || len(files) != 1 {
+		t.Fatal(files, err)
+	}
+	src, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if breaks, keeps := MigrationProblems(string(src)); breaks != "" || keeps != "" {
+		t.Fatalf("breaks %q, keeps %q", breaks, keeps)
+	}
+}
+
+func TestPlanLeavesOutADropThatHides(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{dir + "20260102T0000_do.sql": "DO $$ BEGIN ALTER TABLE first DROP COLUMN id; END $$;\n"})
+	g.signed("two", map[string]string{dir + "20260102T0001_split.sql": "ALTER TABLE first /* an old\ncolumn */ DROP COLUMN id;\n"})
+	g.signed("three", map[string]string{dir + "20260102T0002_drop.sql": "DROP TABLE first;\n", dir + "20260102T0003_again.sql": "CREATE TABLE first (id int);\n"})
+	g.signed("four", map[string]string{dir + "20260102T0004_adds.sql": "CREATE TABLE second (id int);\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 4)
+	for i := range 3 {
+		if out := outcome(t, res, i+1); out.State != PlanSchema {
+			t.Errorf("change %d: %+v", i+1, out)
+		}
+	}
+}
+
+// Two runs with the same signed commit each have an answer of their own.
+func TestPlanAnswersEachRunOfOneCommit(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("zero", line(3, "zero"))
+	one := *g.signed("one", map[string]string{"app.txt": manyLines(map[int]string{3: "one"})})
+	free := *g.signed("two", map[string]string{"two.txt": "2\n"})
+	for i, it := range []PlanItem{one, free} {
+		it.RunID = fmt.Sprintf("%08d-0000-4000-8000-000000000000", 4+i)
+		g.items = append(g.items, it)
+	}
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1, 3)
+	seen := map[int]string{}
+	for _, o := range res.Out {
+		if n := runNumber(o.RunID); seen[n] != "" {
+			t.Errorf("change %d is answered twice", n)
+		}
+		seen[runNumber(o.RunID)] = o.State
+	}
+	if len(res.Out) != 3 || seen[2] != PlanConflict || seen[4] != PlanConflict || seen[5] != PlanOnMain {
+		t.Fatalf("%+v", res)
+	}
+	// The second train tries what the first one tried on the same commit: the answer is still each run's own.
+	p := planner{q: g.request(), tried: map[string]assembled{"main " + one.Sha: {out: PlanOutcome{RunID: one.RunID, Sha: one.Sha, State: PlanConflict, Files: []string{"app.txt"}}}}}
+	_, out, err := p.assemble(t.Context(), "main", []waiting{{PlanItem: one}, {PlanItem: g.items[3]}})
+	if err != nil || len(out) != 2 || out[0].RunID != one.RunID || out[1].RunID != g.items[3].RunID {
+		t.Fatalf("%+v, %v", out, err)
 	}
 }
 

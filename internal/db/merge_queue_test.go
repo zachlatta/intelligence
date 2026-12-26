@@ -123,48 +123,76 @@ func TestMergeQueueKeepsTheReadOnlyContract(t *testing.T) {
 }
 
 // What the planner reads in a migration is what happens: the statements of a live version go on after
-// each one it lets through, and at least one of them fails after each one it does not.
+// each one it takes. It may refuse one they would go on after (runs, not taken), and never takes one that
+// stops them, however that is written.
 func TestTheLiveVersionRunsOnTheMigrationsThePlanTakes(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	live := []string{
 		`INSERT INTO beds (id, name) VALUES (nextval('bed_ids'), 'roses')`,
 		`UPDATE beds SET name = 'tulips' WHERE id = 1 AND name IS NOT NULL`,
+		`INSERT INTO beds (id, name) VALUES (nextval('bed_ids'), 'tulips')`,
 		`INSERT INTO beds (id) VALUES (nextval('bed_ids'))`,
 		`SELECT id, name, size FROM beds ORDER BY id`,
 		`SELECT id FROM big_beds`,
 		`SELECT bed_name(1)`,
 		`UPDATE beds SET size = 3000000000 WHERE id = 1`,
+		`DELETE FROM beds WHERE id = 1`,
 	}
 	for _, tt := range []struct {
-		sql  string
-		runs bool
+		sql         string
+		runs, takes bool
 	}{
-		{`ALTER TABLE beds ADD COLUMN soil text`, true},
-		{`ALTER TABLE beds ADD COLUMN soil text NOT NULL DEFAULT ''`, true},
-		{`CREATE TABLE pots (id int); ALTER TABLE pots ADD COLUMN bed int NOT NULL; ALTER TABLE pots DROP COLUMN id`, true},
-		{`CREATE INDEX ON beds (name)`, true},
-		{`DROP VIEW big_beds; CREATE VIEW big_beds AS SELECT id, name FROM beds WHERE size > 20`, true},
-		{`ALTER TABLE beds DROP CONSTRAINT beds_size_check, ADD CONSTRAINT beds_size_check CHECK (size >= -1)`, true},
-		{`CREATE OR REPLACE FUNCTION bed_name(n int) RETURNS text LANGUAGE sql AS $$ SELECT name || '' FROM beds WHERE id = n $$`, true},
-		{`ALTER TABLE beds ADD COLUMN soil text NOT NULL`, false},
-		{`ALTER TABLE beds DROP COLUMN size CASCADE`, false},
-		{`ALTER TABLE beds DROP size CASCADE`, false},
-		{`ALTER TABLE beds RENAME COLUMN name TO label`, false},
-		{`ALTER TABLE beds RENAME TO plots`, false},
-		{`DROP VIEW big_beds; ALTER TABLE beds ALTER COLUMN size TYPE int; CREATE VIEW big_beds AS SELECT id FROM beds`, false},
-		{`ALTER TABLE beds ALTER COLUMN name SET NOT NULL`, false},
-		{`DROP TABLE beds CASCADE`, false},
-		{`DROP VIEW big_beds`, false},
-		{`DROP FUNCTION bed_name(int)`, false},
-		{`DROP SEQUENCE bed_ids`, false},
-		{`ALTER VIEW big_beds RENAME TO wide_beds`, false},
+		{`ALTER TABLE beds ADD COLUMN soil text`, true, true},
+		{`ALTER TABLE beds ADD COLUMN soil text NOT NULL DEFAULT ''`, true, true},
+		{`ALTER TABLE beds ADD COLUMN soil text NOT NULL DEFAULT 'clay' CHECK (soil IN ('clay', 'sand')); UPDATE beds SET soil = 'sand'`, true, true},
+		{`ALTER TABLE beds ADD COLUMN soil text CHECK (soil IN ('clay', 'sand'))`, true, true},
+		{`CREATE TABLE pots (id int); ALTER TABLE pots ADD COLUMN bed int NOT NULL; ALTER TABLE pots DROP COLUMN id`, true, true},
+		{`CREATE TABLE pots (bed int REFERENCES plots(id) ON DELETE CASCADE)`, true, true},
+		{`CREATE INDEX ON beds (name)`, true, true},
+		{`CREATE VIEW small_beds AS SELECT id FROM beds; /* DROP VIEW big_beds; */ COMMENT ON VIEW small_beds IS 'DROP TABLE beds; --'`, true, true},
+		// They would go on, but only reading what is in it says so.
+		{`DROP VIEW big_beds; CREATE VIEW big_beds AS SELECT id, name FROM beds WHERE size > 20`, true, false},
+		{`ALTER TABLE beds DROP CONSTRAINT beds_size_check, ADD CONSTRAINT beds_size_check CHECK (size >= -1)`, true, false},
+		{`CREATE OR REPLACE FUNCTION bed_name(n int) RETURNS text LANGUAGE sql AS $$ SELECT name || '' FROM beds WHERE id = n $$`, true, false},
+		{`DO $$ BEGIN CREATE TABLE pots (id int); END $$`, true, false},
+		{`ALTER TABLE beds ADD COLUMN soil text NOT NULL`, false, false},
+		{`ALTER TABLE beds ADD COLUMN soil text CHECK (soil IS NOT NULL)`, false, false},
+		{`ALTER TABLE beds ADD COLUMN soil text DEFAULT 'loam' CHECK (soil IN ('clay', 'sand'))`, false, false},
+		{`ALTER TABLE beds ADD COLUMN area bigint GENERATED ALWAYS AS (size * size * size) STORED`, false, false},
+		{`CREATE UNIQUE INDEX ON beds (name)`, false, false},
+		{`CREATE INDEX ON beds ((name::int))`, false, false},
+		{`CREATE OR REPLACE FUNCTION bed_name(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$`, false, false},
+		{`ALTER TABLE beds DROP COLUMN size CASCADE`, false, false},
+		{`ALTER TABLE beds DROP size CASCADE`, false, false},
+		{`ALTER TABLE beds RENAME COLUMN name TO label`, false, false},
+		{`ALTER TABLE beds RENAME TO plots_of_beds`, false, false},
+		{`DROP VIEW big_beds; ALTER TABLE beds ALTER COLUMN size TYPE int; CREATE VIEW big_beds AS SELECT id FROM beds`, false, false},
+		{`ALTER TABLE beds ALTER COLUMN name SET NOT NULL`, false, false},
+		{`DROP TABLE beds CASCADE`, false, false},
+		{`DROP VIEW big_beds`, false, false},
+		{`DROP FUNCTION bed_name(int)`, false, false},
+		{`DROP SEQUENCE bed_ids`, false, false},
+		{`ALTER VIEW big_beds RENAME TO wide_beds`, false, false},
+		// Drops that hide.
+		{`DO $$ BEGIN ALTER TABLE beds DROP COLUMN name CASCADE; END $$`, false, false},
+		{`DO $x$ BEGIN EXECUTE 'ALTER TABLE beds DR' || 'OP COLUMN name CASCADE'; END $x$`, false, false},
+		{`ALTER TABLE beds /*live*/ DROP COLUMN name CASCADE`, false, false},
+		{`ALTER/* /* */ */TABLE beds DROP -- it's $$
+			COLUMN name CASCADE -- $$`, false, false},
+		{`COMMENT ON TABLE beds IS '/*'; DROP TABLE beds CASCADE; COMMENT ON SEQUENCE bed_ids IS '*/'`, false, false},
+		{`COMMENT ON TABLE beds IS E'\\'; DROP SEQUENCE bed_ids; --'; DROP TABLE beds CASCADE;`, false, false},
+		{`DROP TABLE beds CASCADE; CREATE TABLE beds (id int)`, false, false},
+		{`CREATE TABLE IF NOT EXISTS beds (id int); ALTER TABLE beds DROP COLUMN name CASCADE`, false, false},
+		{`CREATE TABLE "Beds" (id int); DROP TABLE beds CASCADE`, false, false},
+		{`CREATE SCHEMA beds; ALTER TABLE beds DROP COLUMN name CASCADE`, false, false},
+		{`CREATE TABLE pots (id int); ALTER TABLE pots RENAME TO old_pots; ALTER TABLE beds RENAME TO pots; DROP TABLE pots CASCADE`, false, false},
 	} {
 		tx, err := d.Owner.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(ctx, `CREATE SEQUENCE bed_ids; CREATE TABLE beds (id int, name text, size bigint CONSTRAINT beds_size_check CHECK (size >= 0));
+		if _, err := tx.Exec(ctx, `CREATE SEQUENCE bed_ids; CREATE TABLE plots (id int PRIMARY KEY); CREATE TABLE beds (id int, name text, size bigint CONSTRAINT beds_size_check CHECK (size >= 0));
 			CREATE VIEW big_beds AS SELECT id FROM beds WHERE size > 10; CREATE FUNCTION bed_name(n int) RETURNS text LANGUAGE sql AS $$ SELECT name FROM beds WHERE id = n $$`); err != nil {
 			t.Fatal(err)
 		}
@@ -180,8 +208,8 @@ func TestTheLiveVersionRunsOnTheMigrationsThePlanTakes(t *testing.T) {
 		}
 		_ = tx.Rollback(ctx)
 		breaks, _ := runner.MigrationProblems(tt.sql)
-		if runs != tt.runs || (breaks == "") != tt.runs {
-			t.Errorf("%s\n\tthe live version goes on: %v; the plan takes it: %v (%s); want %v", tt.sql, runs, breaks == "", breaks, tt.runs)
+		if runs != tt.runs || (breaks == "") != tt.takes {
+			t.Errorf("%s\n\tthe live version goes on: %v, want %v; the plan takes it: %v (%s), want %v", tt.sql, runs, tt.runs, breaks == "", breaks, tt.takes)
 		}
 	}
 }

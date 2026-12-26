@@ -44,9 +44,23 @@ func (s ObjectStore) PresignPut(key string, ttl time.Duration) (string, error) {
 	return s.Presign(http.MethodPut, key, ttl)
 }
 
+// PresignPutSized is PresignPut for an object of exactly size bytes: the length is signed too, so the
+// store refuses a PUT whose Content-Length is another, or that has none.
+func (s ObjectStore) PresignPutSized(key string, size int64, ttl time.Duration) (string, error) {
+	if size <= 0 {
+		return "", errors.New("an upload needs its size")
+	}
+	return s.presign(http.MethodPut, key, ttl, fmt.Sprintf("content-length:%d\n", size), "content-length;")
+}
+
 // Presign returns a URL for method on key valid for ttl (SigV4 query-string authentication,
 // UNSIGNED-PAYLOAD, signed header host only).
 func (s ObjectStore) Presign(method, key string, ttl time.Duration) (string, error) {
+	return s.presign(method, key, ttl, "", "")
+}
+
+// presign signs the headers given too: their canonical lines and names, which come before host.
+func (s ObjectStore) presign(method, key string, ttl time.Duration, headers, names string) (string, error) {
 	if ttl <= 0 || ttl > MaxPresignTTL {
 		return "", fmt.Errorf("presign lifetime %s is outside (0, 7 days]", ttl)
 	}
@@ -84,10 +98,10 @@ func (s ObjectStore) Presign(method, key string, ttl time.Duration) (string, err
 		"X-Amz-Credential=" + s3Escape(s.AccessKeyID+"/"+scope),
 		"X-Amz-Date=" + amzDate,
 		"X-Amz-Expires=" + fmt.Sprint(int64(ttl/time.Second)),
-		"X-Amz-SignedHeaders=host",
+		"X-Amz-SignedHeaders=" + s3Escape(names+"host"),
 	}
 	query := strings.Join(q, "&") // already in byte order
-	canonical := strings.Join([]string{method, path, query, "host:" + host + "\n", "host", "UNSIGNED-PAYLOAD"}, "\n")
+	canonical := strings.Join([]string{method, path, query, headers + "host:" + host + "\n", names + "host", "UNSIGNED-PAYLOAD"}, "\n")
 	sum := sha256.Sum256([]byte(canonical))
 	toSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
 

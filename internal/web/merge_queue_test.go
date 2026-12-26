@@ -132,9 +132,35 @@ func (g *queueRig) plan() {
 // signed is a run whose change is approved, still at its sign-off step.
 func (g *queueRig) signed(files map[string]string) *v1Land {
 	g.t.Helper()
-	r := g.start(files).toSignoff()
-	r.approve("")
+	return g.sign(g.start(files))
+}
+
+// sign takes r to its sign-off and approves it.
+func (g *queueRig) sign(r *v1Land) *v1Land {
+	g.t.Helper()
+	g.askSignoff(r).approve("")
 	return r
+}
+
+// askSignoff is toSignoff, and waits until the change is handed over: that goes on after the ask.
+func (g *queueRig) askSignoff(r *v1Land) *v1Land {
+	g.t.Helper()
+	r.toSignoff()
+	g.handedOver(r)
+	return r
+}
+
+// handedOver waits until r's commit is uploaded, and the request that said so is over: its last act is a
+// pass of the queue, which may ask for a plan of the line as it was before what the test does next.
+func (g *queueRig) handedOver(r *v1Land) {
+	g.t.Helper()
+	head := strings.TrimSpace(e2eGit(g.t, r.work, "rev-parse", "HEAD"))
+	for end := time.Now().Add(time.Minute); g.count(`SELECT count(*) FROM repo_change_bundles WHERE run_id = $1 AND head = $2 AND uploaded_at IS NOT NULL`, r.id, head) == 0 || g.handing.Load() > 0; {
+		if time.Now().After(end) {
+			g.t.Fatalf("the change of run %s was not handed over", r.id)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // train is the runs of planned train n, in order.
@@ -170,7 +196,7 @@ func (g *queueRig) wantTrain(n int, runs ...*v1Land) {
 	g.t.Helper()
 	if got := g.train(n); got != runIDsOf(runs...) {
 		g.t.Fatalf("train %d has %q, want %q\ntrains: %s\nchanges: %s", n, got, runIDsOf(runs...),
-			g.one(`SELECT coalesce(string_agg(state || ' ' || position || ' ' || why, '; '), '') || ' error: ' || (SELECT max(plan_error || file_error) FROM repo_queue_settings) FROM repo_merge_trains`),
+			g.one(`SELECT coalesce(string_agg(state || ' ' || position || ' ' || why, '; '), '') || ' error: ' || coalesce((SELECT max(plan_error || file_error) FROM repo_queue_settings), 'no settings') FROM repo_merge_trains`),
 			g.one(`SELECT coalesce(string_agg(run_id || ' ' || state || ' ' || why, '; '), '') FROM repo_queue_items`))
 	}
 }
@@ -229,8 +255,8 @@ func TestMergeQueueSaysWhatStaysOut(t *testing.T) {
 	three := g.signed(map[string]string{"app.txt": strings.Replace(appLine3, "THREE", "tres", 1), "three.txt": "3\n"})
 	four := g.signed(map[string]string{"four.txt": "4\n"})
 	five := g.signed(map[string]string{"five.txt": "5\n"})
-	waits := g.start(map[string]string{"waits.txt": "w\n"}).toSignoff()
-	held := g.start(map[string]string{"held.txt": "h\n"}).toSignoff()
+	waits := g.askSignoff(g.start(map[string]string{"waits.txt": "w\n"}))
+	held := g.askSignoff(g.start(map[string]string{"held.txt": "h\n"}))
 	held.approve("land after run " + one.id + " lands")
 	g.plan()
 	g.wantTrain(1, one, two, four, five)
@@ -244,6 +270,7 @@ func TestMergeQueueSaysWhatStaysOut(t *testing.T) {
 	// The change is edited after its sign-off and asked again: the old commit is out, the new one not in.
 	two.commit(map[string]string{"two.txt": "2 and more\n"})
 	two.must(two.orch, "ask", "--note", "-")
+	g.handedOver(two)
 	g.plan()
 	g.wantTrain(1, one, four, five)
 	g.wantState(two, "unsigned", "")
@@ -340,6 +367,7 @@ func TestMergeQueueSoloAndOffSwitch(t *testing.T) {
 	}
 	two.must(two.orch, "next", "--summary", "passed")
 	two.must(two.orch, "ask", "--note", "-", "--solo", "moves every bed")
+	g.handedOver(two)
 	two.approve("")
 	g.plan()
 	g.wantTrain(1, one)
@@ -393,7 +421,14 @@ func TestARepositoryWithoutAQueueFileIsAsBefore(t *testing.T) {
 	e2eGit(t, g.seed, "rm", "-q", runner.QueueFile)
 	e2eGit(t, g.seed, "commit", "-q", "-m", "no queue")
 	e2eGit(t, g.seed, "push", "-q", "origin", "HEAD:main")
-	g.signed(map[string]string{"one.txt": "1\n"})
+	r := g.start(map[string]string{"one.txt": "1\n"}).toSignoff()
+	r.approve("")
+	// The ask started the same beside it, and says nothing of it: here it is waited for.
+	base, head := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "origin/main")), strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "HEAD"))
+	var said strings.Builder
+	if code := workflow.CLI(t.Context(), []string{"hand-over", r.id, base, head}, g.getenv(r.orch, r.work), strings.NewReader(""), &said, &said, g.client); code != 0 || said.String() != "" {
+		t.Errorf("handing it over: exit %d, %q", code, said.String())
+	}
 	g.pass(g.engine())
 	if n := g.count(`SELECT (SELECT count(*) FROM repo_queue_settings) + (SELECT count(*) FROM repo_change_bundles) + (SELECT count(*) FROM repo_merge_trains)`); n != 0 || g.s3.count() != 0 {
 		t.Errorf("%d rows and %d objects", n, g.s3.count())
@@ -410,7 +445,7 @@ func TestMergeQueueGoesOnAfterARestartAtEachStep(t *testing.T) {
 	restart := func() *workflow.Engine {
 		return newServer(t, g.d, g.d.Owner, "v2", g.mod).srv.wf
 	}
-	one := g.start(map[string]string{"one.txt": "1\n"}).toSignoff()
+	one := g.askSignoff(g.start(map[string]string{"one.txt": "1\n"}))
 	g.pass(restart()) // handed over, not approved
 	g.wantState(one, "unsigned", "")
 	one.approve("")
@@ -551,56 +586,27 @@ func TestAnAskNeverWaitsForTheHandOver(t *testing.T) {
 			r.must(r.orch, "next", "--summary", "passed")
 			at := time.Now()
 			out := r.must(r.orch, "ask", "--note", "-")
-			if took := time.Since(at); took > 20*time.Second { // 5 for the hand-over; the rest for a machine under load
+			if took := time.Since(at); took > 5*time.Second { // TestAnAskIsOverWhileTheStoreHangs has the strict limit
 				t.Errorf("the ask took %s", took)
 			}
-			if !strings.Contains(out, "Asked Zach") || !strings.Contains(out, "The ask is made") {
+			if !strings.Contains(out, "Asked Zach") || strings.Contains(out, "merge queue") {
 				t.Errorf("the ask says %q", out)
 			}
 			if r.events("ask") != 1 || g.count(`SELECT count(*) FROM signoff_changes WHERE run_id = $1 AND sha <> ''`, r.id) != 1 {
 				t.Error("the ask or its change is not kept")
 			}
 			r.approve("")
+			// It was tried, beside the ask.
+			for until := time.Now().Add(30 * time.Second); g.count(`SELECT count(*) FROM repo_change_bundles`) == 0; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(until) {
+					t.Fatal("the change was never handed over")
+				}
+			}
 			g.pass(g.engine())
 			g.wantState(r, "no_bundle", "not handed over")
 		})
 	}
 }
-
-// The answer is printed before the hand-over starts, so not even its few seconds hold it back.
-func TestAnAskIsAnsweredBeforeTheHandOver(t *testing.T) {
-	t.Parallel()
-	g := newQueueRig(t)
-	r := g.start(map[string]string{"one.txt": "1\n"})
-	r.must(r.orch, "next", "--summary", "built")
-	r.must(r.orch, "next", "--summary", "passed")
-	out := &firstWrite{}
-	var heard bool
-	g.client = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(req.URL.Path, "/change-bundle") {
-			heard = out.wrote()
-			return nil, errors.New("down")
-		}
-		return http.DefaultTransport.RoundTrip(req)
-	})}
-	if code := workflow.CLI(t.Context(), []string{"ask", "--run", r.id, "--note", "-"}, g.getenv(r.orch, r.work), strings.NewReader("Please approve."), out, &strings.Builder{}, g.client); code != 0 || !heard {
-		t.Fatalf("exit %d, answered first: %v", code, heard)
-	}
-}
-
-type firstWrite struct {
-	mu sync.Mutex
-	n  int
-}
-
-func (f *firstWrite) Write(p []byte) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.n += len(p)
-	return len(p), nil
-}
-
-func (f *firstWrite) wrote() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.n > 0 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
 
@@ -702,6 +708,7 @@ func TestChangeBundlesAreDeleted(t *testing.T) {
 	kept, old, over, twice := g.signed(map[string]string{"1.txt": "1\n"}), g.signed(map[string]string{"2.txt": "2\n"}), g.signed(map[string]string{"3.txt": "3\n"}), g.signed(map[string]string{"4.txt": "4\n"})
 	twice.commit(map[string]string{"4.txt": "44\n"})
 	twice.must(twice.orch, "ask", "--note", "-")
+	g.handedOver(twice)
 	if n := g.s3.count(); n != 5 {
 		t.Fatalf("%d objects", n)
 	}
@@ -744,90 +751,64 @@ func (brokenStore) Delete(context.Context, string) error { return errors.New("do
 func TestWhoMayActOnTheMergeQueue(t *testing.T) {
 	t.Parallel()
 	g := newQueueRig(t)
-	bot := func(slug string) (id, token string) {
-		t.Helper()
-		id = g.one(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES ($1, $2, $2, 'example', 'example', 'example', 'example') RETURNING id::text`, g.acct(), slug)
-		tid, token := issueAgentToken(t, g.h, keyOf(t, g.h, "host-1"), `{"scope":"all","actions":["input"],"ttl":"1h","reason":"tests"}`)
-		g.exec(`UPDATE agent_approval_tokens SET bot_id = $2 WHERE id = $1`, tid, id)
-		return id, token
-	}
-	gardener, gardenerToken := bot("gardener")
-	_, stopper := bot("stopper")
-	_, sorter := bot("sorter")
-	_, plain := issueAgentToken(t, g.h, keyOf(t, g.h, "host-1"), `{"scope":"all","actions":["input"],"ttl":"1h","reason":"tests"}`)
 	one, two := g.signed(map[string]string{"one.txt": "1\n"}), g.signed(map[string]string{"two.txt": "2\n"})
-	g.exec(`UPDATE workflow_runs SET owner_bot_id = $2, owner_bot_slug = 'gardener' WHERE id = $1`, one.id, gardener)
 	g.plan()
 	g.wantTrain(1, one, two)
 	if got := g.one(`SELECT mode || stopped::text || cardinality(stop_bot_slugs) || cardinality(reorder_bot_slugs) FROM repo_queue_settings`); got != "shadowfalse00" {
 		t.Fatalf("the settings start as %q", got)
 	}
-	as := func(token, path, body string, want int) {
+	repo := `{"repo":"` + queueRepo + `"}`
+	first, out := "items/"+two.id+"/prioritize", "items/"+one.id+"/remove"
+
+	// These routes are the owner's, in a browser: no token and no host's key opens them.
+	key := keyOf(t, g.h, "host-1")
+	_, token := issueAgentToken(t, g.h, key, `{"scope":"all","actions":["input"],"ttl":"1h","reason":"tests"}`)
+	for path, body := range map[string]string{"stop": repo, "start": repo, first: `{}`, out: `{}`, "settings": `{"repo":"` + queueRepo + `","mode":"off"}`} {
+		for who, hdr := range map[string]map[string]string{"an agent token": {"Authorization": "Bearer " + token}, "a host": {"Authorization": "Bearer " + key}, "no one": sameOriginFetch} {
+			if rec := call(t, anon(g.h), http.MethodPost, "/api/queue/"+path, body, hdr); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+				t.Errorf("%s posts %s: %d %s", who, path, rec.Code, rec.Body)
+			}
+		}
+	}
+	as := func(path, body string, want int) {
 		t.Helper()
-		hdr := map[string]string{"Authorization": "Bearer " + token}
-		if token == "" {
-			hdr = sameOriginFetch
-		}
-		h := g.h
-		if token != "" {
-			h = anon(g.h)
-		}
-		if rec := call(t, h, http.MethodPost, "/api/queue/"+path, body, hdr); rec.Code != want {
+		if rec := call(t, g.h, http.MethodPost, "/api/queue/"+path, body, sameOriginFetch); rec.Code != want {
 			t.Errorf("POST %s: %d %s, want %d", path, rec.Code, rec.Body, want)
 		}
 	}
-	repo := `{"repo":"` + queueRepo + `"}`
-	first, out := "items/"+two.id+"/prioritize", "items/"+one.id+"/remove"
-	for _, token := range []string{gardenerToken, stopper, sorter, plain} {
-		as(token, "stop", repo, http.StatusForbidden)
-		as(token, "start", repo, http.StatusForbidden)
-		as(token, first, `{}`, http.StatusForbidden)
-		as(token, "settings", `{"repo":"`+queueRepo+`","mode":"off"}`, http.StatusForbidden)
-		as(token, "settings", `{"repo":"`+queueRepo+`","stopBotSlugs":["stopper"],"reorderBotSlugs":["stopper"]}`, http.StatusForbidden)
+	for _, slug := range []string{"gardener", "stopper", "sorter"} {
+		g.exec(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES ($1, $2, $2, 'example', 'example', 'example', 'example')`, g.acct(), slug)
 	}
-	as(keyOf(t, g.h, "host-1"), "stop", repo, http.StatusForbidden)
-	if rec := call(t, anon(g.h), http.MethodPost, "/api/queue/stop", repo, sameOriginFetch); rec.Code != http.StatusUnauthorized {
-		t.Errorf("no one stops the queue: %d", rec.Code)
-	}
-	as("", "settings", `{"repo":"`+queueRepo+`","stopBotSlugs":["nobody"]}`, http.StatusBadRequest)
-	as("", "settings", `{"repo":"`+queueRepo+`","stopBotSlugs":["stopper","gardener"]}`, http.StatusOK)
-	as("", "settings", `{"repo":"`+queueRepo+`","reorderBotSlugs":["sorter"]}`, http.StatusOK)
+	as("settings", `{"repo":"`+queueRepo+`","stopBotSlugs":["nobody"]}`, http.StatusBadRequest)
+	as("settings", `{"repo":"`+queueRepo+`","stopBotSlugs":["stopper","gardener"]}`, http.StatusOK)
+	as("settings", `{"repo":"`+queueRepo+`","reorderBotSlugs":["sorter"]}`, http.StatusOK)
 	if got := g.one(`SELECT array_to_string(stop_bot_slugs, ',') || ' ' || array_to_string(reorder_bot_slugs, ',') FROM repo_queue_settings`); got != "gardener,stopper sorter" {
 		t.Errorf("the lists are %q", got)
 	}
-
-	// Who may stop may not reorder, nor the other way round.
-	as(sorter, "stop", repo, http.StatusForbidden)
-	as(stopper, first, `{}`, http.StatusForbidden)
-	as(gardenerToken, "stop", `{"repo":"`+queueRepo+`","why":"a rollback"}`, http.StatusOK)
-	if got := g.one(`SELECT stopped_by || ' ' || stopped_reason FROM repo_queue_settings WHERE stopped`); got != "bot:gardener a rollback" {
-		t.Errorf("stopped by %q", got)
+	as("stop", `{"repo":"`+queueRepo+`","why":"a rollback"}`, http.StatusOK)
+	if got := g.one(`SELECT stopped_reason FROM repo_queue_settings WHERE stopped AND stopped_by LIKE 'account:%'`); got != "a rollback" {
+		t.Errorf("stopped for %q", got)
 	}
 	three := g.signed(map[string]string{"three.txt": "3\n"})
 	g.pass(g.engine())
 	if n := g.count(assembling); n != 0 {
 		t.Error("a stopped queue plans")
 	}
-	as(stopper, "start", repo, http.StatusOK)
-	as(sorter, first, `{}`, http.StatusOK)
+	as("start", repo, http.StatusOK)
+	as(first, `{}`, http.StatusOK)
 	g.plan()
 	g.wantTrain(1, two, one, three)
-
-	// A run's own bot takes its change out; no other bot does.
-	as(stopper, out, `{}`, http.StatusForbidden)
-	as(sorter, out, `{}`, http.StatusForbidden)
-	as(gardenerToken, "items/"+two.id+"/remove", `{}`, http.StatusForbidden)
-	as(gardenerToken, out, `{"why":"not yet"}`, http.StatusOK)
+	as(out, `{"why":"not yet"}`, http.StatusOK)
 	g.plan()
 	g.wantTrain(1, two, three)
-	g.wantState(one, "taken_out", "bot:gardener: not yet")
-	as("", out, `{"undo":true}`, http.StatusOK)
-	as("", "items/"+one.id+"/prioritize", `{}`, http.StatusOK)
+	g.wantState(one, "taken_out", ": not yet")
+	as(out, `{"undo":true}`, http.StatusOK)
+	as("items/"+one.id+"/prioritize", `{}`, http.StatusOK)
 	g.plan()
 	g.wantTrain(1, one, two, three)
 
-	as("", "items/00000000-0000-4000-8000-000000000000/remove", `{}`, http.StatusNotFound)
-	as("", "stop", `{"repo":"github.com/acme/other"}`, http.StatusNotFound)
+	as("items/00000000-0000-4000-8000-000000000000/remove", `{}`, http.StatusNotFound)
+	as("stop", `{"repo":"github.com/acme/other"}`, http.StatusNotFound)
 	if n := g.count(`SELECT count(*) FROM audit_events WHERE object_type = 'merge_queue' AND result = 'done'`); n != 8 {
 		t.Errorf("%d audit records, want 8", n)
 	}

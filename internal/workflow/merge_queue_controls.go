@@ -8,7 +8,8 @@ package workflow
 //   - a bot the owner named in reorder_bot_slugs: put a change first.
 //
 // Both lists are empty until the owner fills them, and only the owner changes them or the mode, so no
-// bot gives itself more. A bot acts with its own agent session, which must allow input.
+// bot gives itself more. A bot acts from its turn (/api/bot-turns/{id}/queue/), with its agent session,
+// which must allow input and cover the run or the repository.
 
 import (
 	"context"
@@ -31,29 +32,86 @@ type QueueActor struct {
 	Username string // the owner's
 	BotID    string // "" for the owner
 	slug     string
+	session  AgentToken // the bot's
 }
 
 func (a QueueActor) name() string {
 	if a.BotID == "" {
 		return "account:" + a.Username
 	}
-	return "bot:" + a.slug
+	return BotSessionAgentID(a.slug)
 }
 
-// QueueBot is the bot whose session t is, if t lets it act on a queue at all.
+// QueueBot is the bot whose session t is.
 func (e *Engine) QueueBot(ctx context.Context, t AgentToken) (QueueActor, error) {
-	a := QueueActor{Account: t.Account, BotID: t.BotID}
+	a := QueueActor{Account: t.Account, BotID: t.BotID, session: t}
 	if t.BotID == "" {
 		return a, forbidden("only the owner, or a bot in its own session, acts on the merge queue")
-	}
-	if !t.HasAction(AgentTokenInput) {
-		return a, forbidden("this session does not allow input, which the merge queue needs")
 	}
 	err := e.p.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL`, t.BotID, t.Account).Scan(&a.slug)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, forbidden("this session's bot is gone")
 	}
 	return a, err
+}
+
+// useQueueSession checks, with the session's row held, that a's bot may still act with it on repo's
+// queue or, when runID is given, on that run's change in it; and records the use. The owner needs none.
+func (e *Engine) useQueueSession(ctx context.Context, tx pgx.Tx, a QueueActor, repo, runID string) error {
+	if a.BotID == "" {
+		return nil
+	}
+	cur, err := e.lockAgentToken(ctx, tx, a.Account, a.session.ID)
+	if err != nil {
+		return err
+	}
+	if !agentTokenLive(cur, e.Now()) || cur.BotID != a.BotID {
+		return ErrAgentTokenInvalid
+	}
+	if !cur.HasAction(AgentTokenInput) {
+		return forbidden("this agent session does not allow input, which the merge queue needs (it allows %s)", strings.Join(cur.Actions, ", "))
+	}
+	var covers bool
+	var run, wf any
+	if runID != "" {
+		var wfID, dir, url string
+		if err := tx.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, a.Account).Scan(&wfID, &dir, &url); err != nil {
+			return err
+		}
+		covers, run, wf = agentTokenScopeMatches(cur, runID, wfID, dir, url), runID, wfID
+	} else {
+		// The whole queue: a session for one run or for another repository does not reach it.
+		covers = cur.Scope == AgentTokenScopeAll || cur.Scope == AgentTokenScopeWorkflow || cur.Scope == AgentTokenScopeWorkflows
+		if cur.Scope == AgentTokenScopeRepo {
+			own, err := canonicalAgentTokenRepo(cur.ScopeValue)
+			covers = err == nil && own == repo
+		}
+	}
+	if !covers {
+		return forbidden("this is outside the agent session's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
+	}
+	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, run, wf, AgentTokenInput, a.name(), e.Now(), botTurnOf(ctx))
+	return err
+}
+
+// queueRefusal records that a's bot was refused with err, if it was, and returns err.
+func (e *Engine) queueRefusal(ctx context.Context, a QueueActor, runID string, err error) error {
+	var no *Refusal
+	if err == nil || a.BotID == "" || !errors.As(err, &no) && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	var run, wf any
+	if uuidRe.MatchString(runID) {
+		var wfID string
+		if e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, a.Account).Scan(&wfID) == nil {
+			run, wf = runID, wfID
+		}
+	}
+	return e.recordAgentTokenRefusal(ctx, a.session, AgentTokenInput, a.name(), run, wf, "", err, "no such change or repository in a merge queue")
 }
 
 var (
@@ -86,6 +144,9 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 		if err != nil {
 			return err
 		}
+		if err := e.useQueueSession(ctx, tx, a, k.repo, runID); err != nil {
+			return err
+		}
 		if err := change(tx, s); err != nil {
 			return err
 		}
@@ -107,6 +168,10 @@ func (e *Engine) changeQueue(ctx context.Context, k queueRepo, a QueueActor, act
 
 // StopQueue stops repo's queue, or starts it again: no new train is planned while it is stopped.
 func (e *Engine) StopQueue(ctx context.Context, a QueueActor, repo string, stop bool, why string) error {
+	return e.queueRefusal(ctx, a, "", e.stopQueue(ctx, a, repo, stop, why))
+}
+
+func (e *Engine) stopQueue(ctx context.Context, a QueueActor, repo string, stop bool, why string) error {
 	if !queueRepoRe.MatchString(repo) {
 		return ErrNotFound
 	}
@@ -149,6 +214,10 @@ func (e *Engine) queueItem(ctx context.Context, account int64, runID string) (k 
 // RemoveFromQueue takes run runID's change out of its queue, or with back puts it in again. The run and
 // its sign-off are as they were.
 func (e *Engine) RemoveFromQueue(ctx context.Context, a QueueActor, runID string, back bool, why string) error {
+	return e.queueRefusal(ctx, a, runID, e.removeFromQueue(ctx, a, runID, back, why))
+}
+
+func (e *Engine) removeFromQueue(ctx context.Context, a QueueActor, runID string, back bool, why string) error {
 	why, err := queueWhy(why)
 	if err != nil {
 		return err
@@ -176,6 +245,10 @@ func (e *Engine) RemoveFromQueue(ctx context.Context, a QueueActor, runID string
 
 // PutFirst puts run runID's change before every other in its queue.
 func (e *Engine) PutFirst(ctx context.Context, a QueueActor, runID string) error {
+	return e.queueRefusal(ctx, a, runID, e.putFirst(ctx, a, runID))
+}
+
+func (e *Engine) putFirst(ctx context.Context, a QueueActor, runID string) error {
 	k, _, err := e.queueItem(ctx, a.Account, runID)
 	if err != nil {
 		return err
@@ -243,12 +316,15 @@ func (e *Engine) SetQueue(ctx context.Context, a QueueActor, c QueueSettingsChan
 }
 
 // recordSolo keeps why r's owner wants its change in a train of its own, from the ask it makes for its
-// sign-off now: with none, an earlier ask's no longer counts.
-func (e *Engine) recordSolo(ctx context.Context, tx pgx.Tx, r run, why string) error {
-	if why != "" && !onSignoffStep(r) {
-		return bad("--solo goes with the ask at a sign-off step")
+// sign-off now: with none, an earlier ask's no longer counts. Any other ask leaves it as it was.
+func (e *Engine) recordSolo(ctx context.Context, tx pgx.Tx, r run, m Move) error {
+	if m.ForStep != "" || !onSignoffStep(r) {
+		if m.Solo != "" {
+			return bad("--solo goes with the ask at a sign-off step")
+		}
+		return nil
 	}
-	why, err := queueWhy(why)
+	why, err := queueWhy(m.Solo)
 	if err != nil {
 		return err
 	}

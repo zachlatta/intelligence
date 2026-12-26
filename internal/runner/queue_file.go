@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -85,10 +86,14 @@ func (c QueueConfig) soloWhy(paths []string) string {
 	return ""
 }
 
-// queueConfigAt is the repository's queue file at commit base; with none, the queue is off.
+// errNoQueueFile: the commit has no queue file.
+var errNoQueueFile = errors.New("no " + QueueFile)
+
+// queueConfigAt is the repository's queue file at commit base; with none, the queue is off and the error
+// errNoQueueFile.
 func queueConfigAt(ctx context.Context, env []string, repo, base string) (QueueConfig, error) {
 	if _, err := git(ctx, env, repo, "cat-file", "-e", base+":"+QueueFile); err != nil {
-		return QueueConfig{Mode: QueueOff}, nil
+		return QueueConfig{Mode: QueueOff}, errNoQueueFile
 	}
 	src, err := gitBytes(ctx, env, repo, "show", base+":"+QueueFile)
 	if err != nil {

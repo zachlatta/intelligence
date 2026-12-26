@@ -567,9 +567,10 @@ func (a *app) background(work func(context.Context)) {
 }
 
 // moveRun: POST /api/workflow-runs/{id}/moves, from a host's agent with the host's key
-// (`intelligence workflow`). It answers {"message"}: what the agent should read next.
+// (`intelligence workflow`). It answers {"message"}: what the agent should read next; and for a V1 run's ask
+// for its sign-off "handOver", the run whose commits the host now hands to the merge queue.
 func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
-	_, host, ok := a.hostCaller(w, r)
+	acct, host, ok := a.hostCaller(w, r)
 	if !ok {
 		return
 	}
@@ -597,6 +598,10 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 	msg, err := a.wf.MoveRun(ctx, host, r.PathValue("id"), m)
 	if err == nil && m.Move != "summarize" { // labeling a run must not start it or another queued run
 		a.kickQueue(r.Context()) // a run that ended may make room for a queued one
+	}
+	if err == nil && a.wf.HandsOver(r.Context(), acct.ID, r.PathValue("id"), m) {
+		writeJSON(w, map[string]string{"message": msg, "handOver": r.PathValue("id")}) // workflow.CLI starts it
+		return
 	}
 	workflowResult(w, msg, err)
 }

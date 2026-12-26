@@ -95,3 +95,35 @@ func TestPresignGetPathStyleRegionFromEndpointAndLimits(t *testing.T) {
 		}
 	}
 }
+
+// The size of an upload is part of what is signed: another size is another signature, and without one
+// there is no URL.
+func TestPresignPutSizedSignsTheLength(t *testing.T) {
+	t.Parallel()
+	s := devbox.ObjectStore{Endpoint: "https://s3.example.com", Bucket: "example", AccessKeyID: "testkeyid", SecretAccessKey: "test-secret-not-real",
+		Now: func() time.Time { return time.Date(2026, 1, 5, 10, 0, 0, 0, time.UTC) }}
+	signed := func(size int64) url.Values {
+		t.Helper()
+		got, err := s.PresignPutSized("a/b", size, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.Query()
+	}
+	ten, eleven := signed(10), signed(11)
+	if got := ten.Get("X-Amz-SignedHeaders"); got != "content-length;host" {
+		t.Errorf("signed headers %q", got)
+	}
+	if ten.Get("X-Amz-Signature") == eleven.Get("X-Amz-Signature") {
+		t.Error("two sizes have one signature")
+	}
+	for _, size := range []int64{0, -1} {
+		if _, err := s.PresignPutSized("a/b", size, time.Minute); err == nil {
+			t.Errorf("a URL for %d bytes", size)
+		}
+	}
+}

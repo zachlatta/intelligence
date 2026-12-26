@@ -19,7 +19,7 @@ import (
 )
 
 // The merge queue (README, Merge queue): /queue shows each repository's trains, what stays out and
-// why; its buttons call the /api/queue/ routes, which bots call too with their own session. A host
+// why; its buttons call the /api/queue/ routes. A bot acts from its turn, with its agent session. A host
 // hands over its V1 runs' signed commits, and the host that plans the trains reads them.
 
 //go:embed merge_queue.html
@@ -42,39 +42,74 @@ func (a *app) mergeQueueRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/queue/stop", a.queueWrite(a.stopQueue(true)))
 	mux.HandleFunc("POST /api/queue/start", a.queueWrite(a.stopQueue(false)))
 	mux.HandleFunc("POST /api/queue/settings", a.queueWrite(a.saveQueueSettings))
+	mux.HandleFunc("POST /api/bot-turns/{id}/queue/{action}", a.hostWrite(a.botTurnBound(a.botQueueAction)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/queue/items/{run}/{action}", a.hostWrite(a.botTurnBound(a.botQueueAction)))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/change-bundle", a.hostWrite(a.startChangeBundle))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/change-bundle/{bundle}/complete", a.hostWrite(a.finishChangeBundle))
 	mux.HandleFunc("POST /api/queue/plans/{command}/bundles/{bundle}", a.hostWrite(a.planBundle))
 }
 
-// queueWrite serves h to the account's owner in a browser of this site, or to a bot in its own agent
-// session (Authorization: Bearer iapt_...). What a bot may do, the engine decides.
+// queueWrite serves h to the account's owner, in a browser of this site.
 func (a *app) queueWrite(h func(workflow.QueueActor) http.HandlerFunc) http.HandlerFunc {
-	owner := a.browserWrite(func(v viewer) http.HandlerFunc {
+	return a.browserWrite(func(v viewer) http.HandlerFunc {
 		return h(workflow.QueueActor{Account: v.acct.ID, Username: v.acct.Username})
 	})
-	bot := a.agentTokenCaller(func(t workflow.AgentToken) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			actor, err := a.wf.QueueBot(r.Context(), t)
-			if err != nil {
-				queueAnswer(w, err)
-				return
-			}
-			h(actor)(w, r)
-		}
-	})
+}
+
+// botQueueAction is POST /api/bot-turns/{id}/queue/{action} (stop, start) and
+// /api/bot-turns/{id}/queue/items/{run}/{action} (remove, prioritize), with the owner's bodies: the
+// turn's bot acts with its agent session (actAsBot). What it may do, the engine decides. The settings
+// say what bots may do, so no turn has a route to them.
+func (a *app) botQueueAction(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if tok, ok := bearerOf(r); ok && strings.HasPrefix(tok, workflow.AgentTokenPrefix) {
-			bot(w, r)
+		actions := map[string]func(workflow.QueueActor) http.HandlerFunc{"stop": a.stopQueue(true), "start": a.stopQueue(false)}
+		if r.PathValue("run") != "" {
+			actions = map[string]func(workflow.QueueActor) http.HandlerFunc{"remove": a.removeFromQueue, "prioritize": a.putFirstInQueue}
+		}
+		h := actions[r.PathValue("action")]
+		if h == nil {
+			workflowMessage(w, http.StatusNotFound, "unknown action: want stop or start, or remove or prioritize for a run's change")
 			return
 		}
-		owner(w, r)
+		a.actAsBot(acct, host, "run", func(t workflow.AgentToken) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				if ref := strings.ToLower(r.PathValue("run")); ref != "" {
+					if !runPrefixRe.MatchString(ref) {
+						queueAnswer(w, workflow.ErrNotFound)
+						return
+					}
+					id, err := a.resolveRunRef(r.Context(), t.Account, ref)
+					if errors.Is(err, errAmbiguousRunRef) {
+						workflowMessage(w, http.StatusBadRequest, err.Error())
+						return
+					}
+					if err != nil {
+						if errors.Is(err, errNoRunMatch) {
+							err = workflow.ErrNotFound
+						}
+						queueAnswer(w, err)
+						return
+					}
+					r.SetPathValue("run_id", id)
+				}
+				by, err := a.wf.QueueBot(r.Context(), t)
+				if err != nil {
+					queueAnswer(w, err)
+					return
+				}
+				h(by)(w, r)
+			}
+		})(w, r)
 	}
 }
 
 func queueAnswer(w http.ResponseWriter, err error) {
 	if errors.Is(err, workflow.ErrNotFound) {
 		workflowMessage(w, http.StatusNotFound, "no such change or repository in a merge queue")
+		return
+	}
+	if errors.Is(err, workflow.ErrAgentTokenInvalid) {
+		workflowMessage(w, http.StatusUnauthorized, err.Error())
 		return
 	}
 	workflowResult(w, "Done.", err)
@@ -252,7 +287,7 @@ func readMergeQueue(ctx context.Context, p *pgxpool.Pool) (queuePage, error) {
 	var page queuePage
 	rows, err := p.Query(ctx, `SELECT repo, mode, file_mode, file_error, stopped, stopped_reason, stopped_by, stopped_at, stop_bot_slugs, reorder_bot_slugs, planned_at, plan_error,
 			EXISTS (SELECT 1 FROM repo_merge_trains t WHERE t.account_id = s.account_id AND t.repo = s.repo AND t.state = 'assembling')
-		FROM repo_queue_settings s ORDER BY repo LIMIT 50`)
+		FROM repo_queue_settings s WHERE file_mode <> 'none' ORDER BY repo LIMIT 50`)
 	if err != nil {
 		return page, err
 	}

@@ -2390,7 +2390,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			// The reply never reached this orchestrator: the ask it is repeating is answered.
 			return answeredAskMessageFor(lost) + redelivery(lost), e.carried(ctx, tx, r, lost, "ask", nil)
 		}
-		if err := e.recordSolo(ctx, tx, r, m.Solo); err != nil {
+		if err := e.recordSolo(ctx, tx, r, m); err != nil {
 			return "", err
 		}
 		if m.ForStep != "" {

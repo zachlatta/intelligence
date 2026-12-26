@@ -99,10 +99,85 @@ type PlanResult struct {
 	Mode        string         `json:"mode"` // the queue file's, on main
 	ConfigError string         `json:"configError,omitempty"`
 	Base        string         `json:"base"`
+	NoFile      bool           `json:"noFile,omitempty"` // main has no queue file, which leaves the mode off
 	Unchanged   bool           `json:"unchanged,omitempty"`
 	Trains      []PlannedTrain `json:"trains,omitempty"`
 	Out         []PlanOutcome  `json:"out,omitempty"`
 	Steps       []PlanStep     `json:"steps,omitempty"`
+}
+
+// Answers says how r is no answer to q, nil when it is one: each change of q placed once, at its signed
+// commit and in a state a plan gives, and each train's commits following from the one before. A server
+// keeps nothing of a plan that is not.
+func (r PlanResult) Answers(q PlanRequest) error {
+	if !shaRE.MatchString(r.Base) {
+		return errors.New("the plan names no commit of the base branch")
+	}
+	if r.Unchanged || r.Mode == QueueOff {
+		switch {
+		case len(r.Trains)+len(r.Out) > 0:
+			return errors.New("a plan with nothing planned places changes")
+		case r.Unchanged && (q.SinceBase == "" || q.SinceBase != r.Base):
+			return errors.New("the plan says that nothing changed since a plan it was not asked about")
+		}
+		return nil
+	}
+	if r.Mode != QueueShadow && r.Mode != QueueLand || r.NoFile {
+		return errors.New("the plan names no mode")
+	}
+	asked := map[string]string{}
+	for _, it := range q.Items {
+		asked[it.RunID] = it.Sha
+	}
+	placed := func(o PlanOutcome) error {
+		sha, ok := asked[o.RunID]
+		switch {
+		case !ok:
+			return errors.New("the plan places a change it was not asked about, or one twice")
+		case o.Sha != sha:
+			return fmt.Errorf("the plan has another commit for change %s than the signed one", short(o.RunID))
+		}
+		delete(asked, o.RunID)
+		return nil
+	}
+	if len(r.Trains) > planTrains {
+		return fmt.Errorf("the plan has %d trains", len(r.Trains))
+	}
+	at := r.Base
+	for i, t := range r.Trains {
+		if t.Base != at || len(t.Items) == 0 {
+			return fmt.Errorf("train %d does not follow from what is before it", i+1)
+		}
+		for _, o := range t.Items {
+			if err := placed(o); err != nil {
+				return err
+			}
+			if o.State != PlanTrain || o.Base != at || !shaRE.MatchString(o.Tip) || o.Tip == at || o.Commits < 1 {
+				return fmt.Errorf("change %s does not follow from the one before it in train %d", short(o.RunID), i+1)
+			}
+			at = o.Tip
+		}
+		if t.Tip != at {
+			return fmt.Errorf("train %d does not end at its last change", i+1)
+		}
+	}
+	for _, o := range r.Out {
+		if err := placed(o); err != nil {
+			return err
+		}
+		if !slices.Contains([]string{PlanLater, PlanConflict, PlanChanged, PlanEdited, PlanNoCommits, PlanSchema, PlanOnMain}, o.State) {
+			return errors.New("the plan leaves a change out in a state no plan has")
+		}
+		for _, w := range o.With {
+			if !slices.ContainsFunc(q.Items, func(it PlanItem) bool { return it.RunID == w }) {
+				return errors.New("the plan names a conflict with a change it was not asked about")
+			}
+		}
+	}
+	if len(asked) > 0 {
+		return fmt.Errorf("the plan leaves %d of the changes unanswered", len(asked))
+	}
+	return nil
 }
 
 // RebaseResult is a change put on top of another commit: its new last commit, or the files it
@@ -184,7 +259,7 @@ func PlanQueue(ctx context.Context, q PlanRequest, o PlanOptions) (PlanResult, e
 		"GIT_COMMITTER_NAME=Intelligence", "GIT_COMMITTER_EMAIL=intelligence@local")
 	cfg, err := queueConfigAt(ctx, env, repo, res.Base)
 	res.Mode = cfg.Mode
-	if err != nil {
+	if res.NoFile = errors.Is(err, errNoQueueFile); err != nil && !res.NoFile {
 		res.ConfigError = err.Error()
 	}
 	if cfg.Mode == QueueOff {
@@ -436,6 +511,7 @@ func (p *planner) assemble(ctx context.Context, onto string, batch []waiting) (c
 			p.tried[key] = a
 		}
 		o := a.out
+		o.RunID = w.RunID // another run's of the same commit may have been tried
 		o.SoloWhy = w.solo
 		if o.State != PlanTrain {
 			if o.State == PlanConflict {

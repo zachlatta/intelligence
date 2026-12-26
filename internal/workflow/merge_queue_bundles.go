@@ -28,7 +28,7 @@ const (
 
 // BundleStore is the object storage bundles are kept in (devbox.ObjectStore).
 type BundleStore interface {
-	PresignPut(key string, ttl time.Duration) (string, error)
+	PresignPutSized(key string, size int64, ttl time.Duration) (string, error)
 	PresignGet(key string, ttl time.Duration) (string, error)
 	Head(ctx context.Context, key string) (int64, bool, error)
 	Delete(ctx context.Context, key string) error
@@ -42,7 +42,8 @@ type ChangeBundleRequest struct {
 	SHA256 string `json:"sha256"`
 }
 
-// ChangeBundleUpload is where to put it: one PUT of one object, until ExpiresAt.
+// ChangeBundleUpload is where to put it: one PUT of one object of the size
+// that was asked for, until ExpiresAt.
 type ChangeBundleUpload struct {
 	ID        string    `json:"id"`
 	URL       string    `json:"url,omitempty"` // empty: it is there already
@@ -121,7 +122,7 @@ func (e *Engine) StartChangeBundle(ctx context.Context, account int64, host, run
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`, out.ID, account, r.ID, repo, host, q.Head, q.Base, key, q.Bytes, q.SHA256, now, out.ExpiresAt, now.Add(changeBundleKeep)); err != nil {
 			return err
 		}
-		out.URL, err = e.Bundles.PresignPut(key, changeBundleURLTTL)
+		out.URL, err = e.Bundles.PresignPutSized(key, q.Bytes, changeBundleURLTTL)
 		return err
 	})
 	if err != nil {

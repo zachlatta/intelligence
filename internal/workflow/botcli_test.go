@@ -89,6 +89,11 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"ls"}, "", "POST", "/api/sql", "Bearer test-host-key", nil},
 		{[]string{"proposals", "approve", "--turn", testTurn, "--proposal", "abcdef12", "--revision", "3"}, "", "POST", "/api/bot-turns/" + testTurn + "/proposals/abcdef12/approve", "Bearer test-host-key", map[string]any{"revision": 3.0}},
 		{[]string{"proposals", "reject", "--turn", testTurn, "--proposal", "abcdef12", "--revision", "3", "--why", "Try again"}, "", "POST", "/api/bot-turns/" + testTurn + "/proposals/abcdef12/reject", "Bearer test-host-key", map[string]any{"revision": 3.0, "reason": "Try again"}},
+		{[]string{"queue", "stop", "--turn", testTurn, "--repo", "github.com/Acme/app", "--why", "-"}, "a rollback", "POST", "/api/bot-turns/" + testTurn + "/queue/stop", "Bearer test-host-key",
+			map[string]any{"repo": "github.com/acme/app", "why": "a rollback"}},
+		{[]string{"queue", "remove", "--turn", testTurn, "--run", "0123abcd"}, "", "POST", "/api/bot-turns/" + testTurn + "/queue/items/0123abcd/remove", "Bearer test-host-key", map[string]any{"undo": false}},
+		{[]string{"queue", "undo", "--turn", testTurn, "--run", "0123abcd"}, "", "POST", "/api/bot-turns/" + testTurn + "/queue/items/0123abcd/remove", "Bearer test-host-key", map[string]any{"undo": true}},
+		{[]string{"queue", "first", "--turn", testTurn, "--run", "0123abcd"}, "", "POST", "/api/bot-turns/" + testTurn + "/queue/items/0123abcd/prioritize", "Bearer test-host-key", map[string]any{}},
 		{[]string{"create", "--slug", "chief", "--name", "Chief", "--provider", "claude", "--model", "claude-opus-5-5", "--bg-provider", "claude", "--bg-model", "claude-haiku-5-5", "--template", "chief-of-staff"},
 			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "chief", "bgModel": "claude-haiku-5-5", "template": "chief-of-staff"}},
 		{[]string{"create", "--slug", "scout", "--name", "Scout", "--model-group", "frontier_models_model", "--bg-model-group", "Claude Opus 5.5"},
@@ -475,7 +480,7 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		{"proposals", "approve", "--proposal", testWorkflow, "--revision", "3"},
 		{"proposals", "reject", "--proposal", testWorkflow, "--revision", "3", "--why", "Already handled"},
 		{"proposals", "pass", "--proposal", testWorkflow, "--revision", "3", "--why", "Needs review"},
-		{"runs", "approve", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"}, {"done"}} {
+		{"runs", "approve", "--run", "0123abcd"}, {"queue", "stop", "--repo", "github.com/acme/app"}, {"queue", "undo", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
@@ -486,7 +491,7 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/approve",
 		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/reject",
 		"POST /v2/bot-turns/" + testTurn + "/proposals/" + testWorkflow + "/pass",
-		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/comms/read", "POST /v2/bot-turns/" + testTurn + "/peer-page",
+		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/queue/stop", "POST /v2/bot-turns/" + testTurn + "/queue/items/0123abcd/remove", "POST /v2/bot-turns/" + testTurn + "/comms/read", "POST /v2/bot-turns/" + testTurn + "/peer-page",
 		"POST /v2/bot-turns/" + testTurn + "/done"}
 	mu.Lock()
 	defer mu.Unlock()

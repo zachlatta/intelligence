@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -31,6 +32,7 @@ type signoffRig struct {
 	srv       *httptest.Server
 	client    *http.Client
 	runsSoFar int
+	handing   *atomic.Int64 // requests under way that hand a change over
 }
 
 func newSignoffRig(t *testing.T, name string) *signoffRig {
@@ -44,14 +46,21 @@ func newSignoffRigOf(t *testing.T, name string, rep hostclient.Report, mod ...fu
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", mod...)
 	sendReport(t, h, rep)
-	srv := httptest.NewServer(anon(h))
+	handing, serve := new(atomic.Int64), anon(h)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/change-bundle") {
+			handing.Add(1)
+			defer handing.Add(-1)
+		}
+		serve.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
 	keyFile := filepath.Join(dir, "host.key")
 	if err := os.WriteFile(keyFile, []byte(keyOf(t, h, "host-1")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	g := &signoffRig{t: t, h: h, d: d, b: openStream(t, h, "host-1"), srv: srv, client: srv.Client(), origin: filepath.Join(dir, name+".git"), seed: filepath.Join(dir, "seed")}
+	g := &signoffRig{t: t, h: h, d: d, b: openStream(t, h, "host-1"), srv: srv, handing: handing, client: srv.Client(), origin: filepath.Join(dir, name+".git"), seed: filepath.Join(dir, "seed")}
 	g.getenv = func(agent, dir string) func(string) string {
 		env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "PASEO_AGENT_ID": agent, "PWD": dir, "HOME": filepath.Dir(keyFile)}
 		return func(k string) string { return env[k] }
@@ -115,9 +124,15 @@ type v1Land struct {
 
 func (g *signoffRig) start(files map[string]string) *v1Land {
 	g.t.Helper()
+	return g.startAs(func() string { return startRun(g.t, g.h, g.wf, "Change the app") }, files)
+}
+
+// startAs is start for a run that launch makes.
+func (g *signoffRig) startAs(launch func() string, files map[string]string) *v1Land {
+	g.t.Helper()
 	g.runsSoFar++
 	r := &v1Land{g: g, orch: fmt.Sprintf("orch-%d", g.runsSoFar), work: filepath.Join(filepath.Dir(g.seed), fmt.Sprintf("work-%d", g.runsSoFar))}
-	r.id = startRun(g.t, g.h, g.wf, "Change the app")
+	r.id = launch()
 	for ws := g.b.command(); ; ws = g.b.command() {
 		if ws.Kind == hostclient.CreateWorkspaceKind { // past what earlier runs were sent
 			succeed(g.t, g.b, ws, `{"workspaceId":"w-`+r.orch+`","agentId":"`+r.orch+`"}`)

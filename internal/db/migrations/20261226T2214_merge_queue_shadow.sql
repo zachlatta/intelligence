@@ -17,7 +17,7 @@ CREATE TABLE repo_queue_settings (
     reorder_bot_slugs text[] NOT NULL DEFAULT '{}',
     updated_by       text NOT NULL DEFAULT '',
     updated_at       timestamptz NOT NULL DEFAULT now(),
-    file_mode        text NOT NULL DEFAULT '' CHECK (file_mode IN ('', 'off', 'shadow', 'land')),
+    file_mode        text NOT NULL DEFAULT '' CHECK (file_mode IN ('', 'none', 'off', 'shadow', 'land')),
     file_error       text NOT NULL DEFAULT '',
     planned_inputs   text NOT NULL DEFAULT '',
     planned_base     text NOT NULL DEFAULT '',
@@ -28,17 +28,17 @@ CREATE TABLE repo_queue_settings (
     PRIMARY KEY (account_id, repo),
     CHECK (stopped = (stopped_at IS NOT NULL))
 );
-COMMENT ON TABLE repo_queue_settings IS 'Each repository with a merge queue: the account''s settings for it, and when its trains were last planned. A row comes with the first signed change handed over from a repository whose .intelligence/queue.txt turns the queue on';
+COMMENT ON TABLE repo_queue_settings IS 'Each repository with a merge queue: the account''s settings for it, and when its trains were last planned. A row comes with the first signed change handed over from a repository whose .intelligence/queue.txt turns the queue on, or with a V2 run''s first sign-off, to read whether that file is there';
 COMMENT ON COLUMN repo_queue_settings.repo IS 'The repository as the land service names it: github.com/<owner>/<repo>, lower case';
 COMMENT ON COLUMN repo_queue_settings.mode IS 'The account''s choice. The lower of it and file_mode is in effect: off, or shadow (trains are planned and shown, nothing is pushed). land plans as shadow does: no version lands trains yet';
 COMMENT ON COLUMN repo_queue_settings.stopped IS 'Whether the queue is stopped: no new train is planned until it is started again';
 COMMENT ON COLUMN repo_queue_settings.stop_bot_slugs IS 'The bots that may stop and start the queue, beside the owner. Only the owner changes it; empty until they do';
 COMMENT ON COLUMN repo_queue_settings.reorder_bot_slugs IS 'The bots that may put a change first, beside the owner. Only the owner changes it; empty until they do. Stopping gives no right to reorder, nor the other way round';
-COMMENT ON COLUMN repo_queue_settings.file_mode IS 'The mode of .intelligence/queue.txt on the base branch, as last read; '''' before that';
+COMMENT ON COLUMN repo_queue_settings.file_mode IS 'The mode of .intelligence/queue.txt on the base branch, as last read; '''' before that, and none when it has no such file: such a repository has no queue';
 COMMENT ON COLUMN repo_queue_settings.file_error IS 'Why that file could not be read as one; the queue is off meanwhile';
 COMMENT ON COLUMN repo_queue_settings.planned_inputs IS 'A checksum of the changes and their order the last plan was made from';
 COMMENT ON COLUMN repo_queue_settings.planned_base IS 'The base branch''s commit the last plan was made on';
-COMMENT ON COLUMN repo_queue_settings.plan_after IS 'No plan is started before this time: the last one failed';
+COMMENT ON COLUMN repo_queue_settings.plan_after IS 'The last plan failed (plan_error), or some of its changes'' commits did not come: it is not made again before this time';
 COMMENT ON COLUMN repo_queue_settings.plan_error IS 'Why the last plan could not be made; '''' when it was';
 
 CREATE TABLE repo_queue_events (

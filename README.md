@@ -6094,21 +6094,27 @@ did before (Approved changes and holds, above; Land service (V2)).
   `mode` is `off`, `shadow` or `land` (`land` plans as `shadow` does: no version lands trains yet). A
   `solo` line names a path (a folder ends in `/`, `*` matches within one name) whose changes go in a
   train of their own, and why. Without the file, or with a line it cannot read, a repository has no
-  queue. The words are not in `gates.yaml` or `landing.txt`, as older clients refuse a file with a word
+  queue. The queue first hears of a repository from a V1 run's host, which reads the file before it hands
+  over a change, or from a V2 run with a sign-off that stands: then the first plan reads the file. A
+  repository without it is looked at again each hour, and `/queue` does not show it (`file_mode` `none`). The words are not in `gates.yaml` or `landing.txt`, as older clients refuse a file with a word
   they do not know.
 - **Off without a deploy.** The mode in effect is the lower of the file's and the account's setting on
   `/queue` (`repo_queue_settings.mode`). Off drops the plans at once, also one that a machine is making.
 - **What is in the line.** Each live run of the repository whose latest sign-off stands
   (`land_approvals`, with no denial since), V1 and V2 alike, in the order they were signed. A run that
   asks again leaves the line until that ask is approved. A run that landed or ended is out.
-- **How the commits come.** A V2 run's are in its checkpoints. A V1 run hands its over as it asks for
+- **How the commits come.** A V2 run's are in its checkpoints: its newest whole one says where the
+  run is, and a change whose run has moved on from the signed commit stays out. A V1 run hands its over as it asks for
   its sign-off: the CLI makes a Git bundle of the change and uploads it to the private object storage
-  that holds checkpoints. It does so after the ask is made and answered, within five seconds, and says
-  so if it fails: an ask never waits for it, nor fails by it. A change whose commits did not come is
-  shown as such.
+  that holds checkpoints. The server says in its answer that the ask was one for a sign-off; the CLI
+  prints the answer, starts a process of its own for this (`intelligence workflow hand-over`, three tries
+  of at most 40 seconds, with none of the ask's files open) and is over. So an ask never waits for it,
+  nor fails by it, and any other ask hands nothing over. A change whose commits did not come is shown as
+  such.
 - **The upload.** `POST /api/workflow-runs/{id}/change-bundle` gives a host one URL, for one object, for
   a live run of its own (403 for any other), for the commit that run last asked its sign-off for. The
-  bundle has at most 50 MiB and the URL lasts five minutes. No route lists bundles. Only the machine
+  bundle has at most 50 MiB and the URL lasts five minutes. The size it said is signed into the URL
+  (`content-length`), so the store takes no upload of another. No route lists bundles. Only the machine
   that is making a plan reads those the plan names, while it makes it. The machine checks each one's
   size, checksum, commit and patch (`signoff_changes`): anything but the signed change stays out.
 - **When a bundle is deleted.** As its run ends; once the run has handed over a newer one; an hour after
@@ -6123,10 +6129,14 @@ did before (Approved changes and holds, above; Land service (V2)).
     run again, the change stays in the train and is marked for a second review, with the reason;
   - migrations it adds are given a new time when the base branch has a newer one, in the train's order,
     and the names they are called by in the change go with them;
-  - a migration that the live version could not run on stays out with its change: one that drops or
-    renames a table, column, view or function, changes a column's type, or adds a column that must be
-    filled. A deploy migrates while the version before it still serves. The plan reads the statements,
-    and does not run them;
+  - a migration that the live version is not sure to run on stays out with its change, since a deploy
+    migrates while the version before it still serves. The plan reads the statements as Postgres would
+    (comments, quotes and dollar-quoted bodies too), and does not run them. It takes only those it knows
+    to add: a new table, view, function, type or plain index, a column that rows may leave out, new rows,
+    and whatever changes only what the same change made. Everything else is refused, harmless or not: a
+    drop, rename, new type or constraint on what the live version has, also when it is made again after;
+    `CREATE OR REPLACE` of a view or function; a unique index or trigger on an old table; code it does
+    not see (`DO`, `SELECT`, `CALL`); and any statement it does not know;
   - it is taken out of the finished train again, as a rollback of it alone would do. Migrations stay in
     that, and the README and release notes do not count.
 - **Alone in a train.** A change goes alone when its owner asked (`intelligence workflow ask --solo
@@ -6134,14 +6144,21 @@ did before (Approved changes and holds, above; Land service (V2)).
   taking it back conflicts. The page says which.
 - **The next train** is planned on top of the current one. What fits in neither waits.
 - **When it plans.** As the line changes, and every ten minutes if the base branch moved. The plan
-  that stands is shown until the next one is made, without the changes that are no longer signed.
+  that stands is shown until the next one is made, without the changes that are no longer signed. A plan
+  takes the first 100 changes of the line; those after them wait in it. When some commits could not be
+  fetched, the plan stands for the others and is made again in full after five minutes. The server takes
+  a plan only when it answers what was asked: each change once, at its signed commit, still approved, and
+  each train following from what is before it. Any other is dropped, and asked for again.
 - **Restarts.** A plan under way is a `repo_merge_trains` row in state `assembling` with its command, at
   most one for a repository. The next server goes on from it. A plan that is lost is asked for again
   after five minutes, and one made of a line that has changed since is dropped.
 - **Who may do what.** The owner, in a browser, may do everything. The bot that owns a run may take its
   change out and put it back. Bots the owner names in `stop_bot_slugs` may stop and start the queue, and
   those in `reorder_bot_slugs` may put a change first: one gives no right to the other. Both lists are
-  empty until the owner fills them, and only the owner changes them or the mode. There are no hours at
+  empty until the owner fills them, and only the owner changes them or the mode. A bot
+  acts from its turn, with its agent session, which must allow `input` and cover the run or the
+  repository: `intelligence bot queue remove|undo|first --run <id>` and `stop|start --repo <repo>`. Each
+  use, a refused one too, is in `agent_approval_token_uses` with the turn. There are no hours at
   which the queue does not run.
 
 SQL: `repo_merge_queue` (each change now: its train and place, or why it stays out),
@@ -9495,9 +9512,12 @@ frame, each with its own signed token (Inline review cards, above), and carry ne
 - `POST /api/queue/items/{run_id}/remove` `{"why"?, "undo"?: true}`: takes a run's change out of the
   merge queue, or puts it back; `POST /api/queue/items/{run_id}/prioritize` `{}`: puts it first;
   `POST /api/queue/stop` and `/start` `{"repo", "why"?}`; `POST /api/queue/settings` `{"repo", "mode"?,
-  "stopBotSlugs"?, "reorderBotSlugs"?}`, the owner's only. From the owner's browser, or with a bot's own
-  agent session that allows `input` (Merge queue, above, says who may do what): 200 `{"message"}`, 403,
-  or 404 for a change or repository in no queue.
+  "stopBotSlugs"?, "reorderBotSlugs"?}`. From the owner's browser only: 200 `{"message"}`, 403, or 404 for a
+  change or repository in no queue.
+- `POST /api/bot-turns/{id}/queue/{stop|start}` and `/api/bot-turns/{id}/queue/items/{run}/{remove|prioritize}`,
+  with the same bodies and answers, from the turn's host: its bot acts with its live agent session (Merge
+  queue, above, says who may do what). 401 without one, 403 for what the session or the owner's lists do
+  not allow. There is no such route for the settings.
 - `POST /api/workflow-runs/{id}/change-bundle` `{"head", "base", "bytes", "sha256"}` with the key of the
   run's host: 200 `{"id", "url", "expiresAt"}`, a URL to PUT that one bundle to; without `url` when it is
   there already. `POST .../change-bundle/{bundle}/complete` `{}` once it is. 400 over 50 MiB, 403 for
