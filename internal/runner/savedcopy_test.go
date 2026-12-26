@@ -1080,6 +1080,107 @@ func TestACheckpointIsRestoredOntoACopy(t *testing.T) {
 	}
 }
 
+// A restore's fetch leaves no git maintenance running behind it: a repack in the background would
+// still write in .git while the run goes on or its directory is removed. Git's own trace says what
+// each fetch started, so nothing here depends on how long the maintenance takes.
+func TestTheFetchesOfARestoreStartNoGitMaintenance(t *testing.T) {
+	t.Parallel()
+	for _, from := range []string{"bundle", "origin"} {
+		t.Run(from, func(t *testing.T) {
+			t.Parallel()
+			url, root := origin(t), t.TempDir()
+			work, repo, dir := filepath.Join(root, "work"), filepath.Join(root, "repo"), filepath.Join(root, "checkpoint")
+			env := testConfig(t, url).gitEnv()
+			gitT(t, root, "clone", "-q", url, work)
+			gitT(t, root, "clone", "-q", url, repo)
+			writeFiles(t, work, map[string]string{"done.txt": "done\n"})
+			gitT(t, work, "add", ".")
+			gitT(t, work, "commit", "-q", "-m", "work")
+			m, err := WriteCheckpoint(t.Context(), env, work, "main", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetch := []string{"fetch", "--no-tags", "--", filepath.Join(dir, BundleName), "HEAD"}
+			if from == "origin" {
+				gitT(t, work, "push", "-q", "origin", "HEAD:refs/heads/work")
+				m.Bundle, fetch = nil, []string{"fetch", "--no-tags", "origin", m.Head}
+			}
+			// Git 2.54's default strategy repacks as soon as there are two packs: the clone's and the
+			// fetch's. In the foreground, so that the trace is whole once the fetch has ended.
+			for _, kv := range [][2]string{{"maintenance.strategy", "geometric"}, {"maintenance.autoDetach", "false"},
+				{"gc.autoDetach", "false"}, {"fetch.unpackLimit", "1"}} {
+				gitT(t, repo, "config", kv[0], kv[1])
+			}
+			// started counts how often git started its own command in a trace.
+			started := func(trace, command string) int {
+				t.Helper()
+				files, err := filepath.Glob(filepath.Join(trace, "*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := 0
+				for _, f := range files {
+					b, err := os.ReadFile(f)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for line := range strings.Lines(string(b)) {
+						var e struct {
+							Event string
+							Argv  []string
+						}
+						if err := json.Unmarshal([]byte(line), &e); err != nil {
+							t.Fatalf("git's trace: %v: %s", err, line)
+						}
+						if e.Event == "child_start" && len(e.Argv) > 1 && e.Argv[1] == command {
+							n++
+						}
+					}
+				}
+				return n
+			}
+			maintenance := func(trace string) int { // git before 2.29 starts gc itself
+				return started(trace, "maintenance") + started(trace, "gc")
+			}
+			traces := t.TempDir()
+			traced := func(name string) (string, []string) {
+				trace := filepath.Join(traces, name)
+				if err := os.Mkdir(trace, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return trace, withEnv(env, "GIT_TRACE2_EVENT="+trace)
+			}
+
+			trace, tenv := traced("restore")
+			if err := restore(t.Context(), tenv, repo, dir, m); err != nil {
+				t.Fatal(err)
+			}
+			if gitT(t, repo, "rev-parse", "HEAD") != m.Head {
+				t.Fatal("the checkpoint's head is not restored")
+			}
+			if started(trace, "index-pack") != 1 {
+				t.Fatal("git's trace does not show the restore's fetch bring its pack")
+			}
+			if n := maintenance(trace); n != 0 {
+				t.Fatalf("the restore started maintenance %d times", n)
+			}
+
+			// The same fetch in the same repository, without the restore's settings, does start it.
+			trace, tenv = traced("plain")
+			if _, err := git(t.Context(), tenv, repo, fetch...); err != nil {
+				t.Fatal(err)
+			}
+			if maintenance(trace) == 0 {
+				t.Fatal("a plain fetch started no maintenance: this test shows nothing")
+			}
+			// An older git refuses the task's name.
+			if _, err := git(t.Context(), env, work, "maintenance", "run", "--task=geometric-repack"); err == nil && started(trace, "repack") == 0 {
+				t.Error("a plain fetch repacked nothing, though this git knows the geometric strategy")
+			}
+		})
+	}
+}
+
 // A start whose container never ran leaves no copy behind it, and its removal reports no work.
 func TestAFailedStartLeavesNoCopy(t *testing.T) {
 	t.Parallel()

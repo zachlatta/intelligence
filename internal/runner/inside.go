@@ -691,11 +691,11 @@ func restore(ctx context.Context, env []string, repo, dir string, m Meta) error 
 		if _, err := git(ctx, env, repo, "bundle", "verify", "--quiet", b); err != nil {
 			return err
 		}
-		if _, err := git(ctx, env, repo, "fetch", "--no-tags", "--", b, "HEAD"); err != nil {
+		if _, err := git(ctx, env, repo, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--no-tags", "--", b, "HEAD"); err != nil {
 			return err
 		}
 	} else if _, err := git(ctx, env, repo, "cat-file", "-e", m.Head+"^{commit}"); err != nil {
-		if _, ferr := git(ctx, env, repo, "fetch", "--no-tags", "origin", m.Head); ferr != nil {
+		if _, ferr := git(ctx, env, repo, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--no-tags", "origin", m.Head); ferr != nil {
 			return fmt.Errorf("the checkpoint's head is not on origin and it has no bundle: %w", ferr)
 		}
 	}

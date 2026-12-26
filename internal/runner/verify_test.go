@@ -115,9 +115,14 @@ func verifyGates(url, policy, smoke string) string {
 
 func (g *landRig) verify(sha, base string, timeout time.Duration) VerifyResult {
 	g.t.Helper()
+	return g.verifyAt(sha, base, timeout, nil)
+}
+
+func (g *landRig) verifyAt(sha, base string, timeout time.Duration, now func() time.Time) VerifyResult {
+	g.t.Helper()
 	env := append(g.env(), "GIT_AUTHOR_NAME=Run", "GIT_AUTHOR_EMAIL=run@example.com")
 	res, err := RunVerify(context.Background(), env, g.clone, VerifyOptions{Sha: sha, Base: base, Branch: "main",
-		Scratch: filepath.Join(g.t.TempDir(), "verify"), Interval: 10 * time.Millisecond, Timeout: timeout})
+		Scratch: filepath.Join(g.t.TempDir(), "verify"), Interval: 10 * time.Millisecond, Timeout: timeout, now: now})
 	if err != nil {
 		g.t.Fatalf("RunVerify: %v", err)
 	}
@@ -125,7 +130,8 @@ func (g *landRig) verify(sha, base string, timeout time.Duration) VerifyResult {
 }
 
 // A deploy endpoint that never reports the landed commit: verification waits its timeout and says
-// so, with what the endpoint did report. The report policy reverts nothing.
+// so, with what the endpoint did report. The report policy reverts nothing. Its clock moves 100 ms
+// with each poll, so 300 ms are over at the third one however slow the machine is.
 func TestRunVerifyTimesOutOnADeployThatNeverReportsTheCommit(t *testing.T) {
 	t.Parallel()
 	dep := newDeployEndpoint(t, strings.Repeat("0", 40))
@@ -136,14 +142,16 @@ func TestRunVerifyTimesOutOnADeployThatNeverReportsTheCommit(t *testing.T) {
 		t.Fatalf("land %+v", l)
 	}
 	start := time.Now()
-	res := g.verify(l.Landed, l.Base, 300*time.Millisecond)
+	res := g.verifyAt(l.Landed, l.Base, 300*time.Millisecond, func() time.Time {
+		return start.Add(time.Duration(dep.polls.Load()) * 100 * time.Millisecond)
+	})
 	if res.Outcome != VerifyTimedOut || res.Policy != DeployReport || res.Revert != "" {
 		t.Fatalf("verify %+v", res)
 	}
-	if time.Since(start) < 300*time.Millisecond || res.Polls < 2 || dep.polls.Load() < 2 {
-		t.Fatalf("gave up after %s and %d polls", time.Since(start), res.Polls)
+	if res.WaitedMS != 300 || res.Polls != 3 || dep.polls.Load() != 3 {
+		t.Fatalf("gave up after %d ms and %d polls (the endpoint had %d), want 300 ms and 3", res.WaitedMS, res.Polls, dep.polls.Load())
 	}
-	if res.Seen != strings.Repeat("0", 40) || !strings.Contains(res.Detail, "never reported "+short(l.Landed)) {
+	if res.Seen != strings.Repeat("0", 40) || !strings.Contains(res.Detail, "never reported "+short(l.Landed)+" in 300ms (3 polls)") {
 		t.Fatalf("seen %q detail %q", res.Seen, res.Detail)
 	}
 	if g.remoteMain() != l.Landed {

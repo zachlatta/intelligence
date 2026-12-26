@@ -218,6 +218,8 @@ type VerifyOptions struct {
 	Client   *http.Client
 	Interval time.Duration // between polls; zero: DefaultDeployPoll
 	Timeout  time.Duration // zero: the repository's deploy_timeout
+
+	now func() time.Time // the clock of the timeout in tests; nil: time.Now
 }
 
 // RunVerify verifies the deploy of o.Sha from the checkout repo. The error is for a verification
@@ -271,7 +273,11 @@ func RunVerify(ctx context.Context, env []string, repo string, o VerifyOptions) 
 	if remote == "" {
 		remote = "origin"
 	}
-	start := time.Now()
+	now := o.now
+	if now == nil {
+		now = time.Now
+	}
+	start := now()
 	deadline := start.Add(timeout)
 	fetched := map[string]bool{}
 	var lastErr string
@@ -299,9 +305,9 @@ func RunVerify(ctx context.Context, env []string, repo string, o VerifyOptions) 
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		left := time.Until(deadline)
+		left := deadline.Sub(now())
 		if left <= 0 {
-			res.WaitedMS = time.Since(start).Milliseconds()
+			res.WaitedMS = now().Sub(start).Milliseconds()
 			res.Outcome = VerifyTimedOut
 			res.Detail = fmt.Sprintf("%s never reported %s in %s (%d %s)", d.VersionURL, short(o.Sha), timeout, res.Polls, plural(res.Polls, "poll", "polls"))
 			switch {
@@ -324,7 +330,7 @@ func RunVerify(ctx context.Context, env []string, repo string, o VerifyOptions) 
 		case <-t.C:
 		}
 	}
-	res.WaitedMS = time.Since(start).Milliseconds()
+	res.WaitedMS = now().Sub(start).Milliseconds()
 	smoke := cfg.smokeChecks()
 	if len(smoke) == 0 {
 		res.Outcome = VerifyVerified
