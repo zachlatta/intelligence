@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -46,6 +47,9 @@ echo "$dir"
 	}
 	return tmp
 }
+
+// onlyRan is all that a command which got its turn and ran once may say.
+var onlyRan = regexp.MustCompile(`\Atest capacity acquired\nran\nwaited [0-9.]+m?s for test capacity, then ran for [0-9.]+m?s\n\z`)
 
 func TestPackageTempDir(t *testing.T) {
 	requireDelegation(t)
@@ -127,7 +131,7 @@ exec "$@"
 				}
 			} else {
 				want += "input\n"
-				if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 17 || stderr.String() != "test capacity acquired\nran\n" {
+				if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 17 || !onlyRan.MatchString(stderr.String()) {
 					t.Errorf("want a single run and exit 17, got %v", err)
 				}
 			}

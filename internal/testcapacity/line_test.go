@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -655,6 +656,33 @@ func TestPackagesShareTheSlotsBesideASuite(t *testing.T) {
 	h.end("p3", 0)
 	h.end("all", 0)
 	all.wantExit(0)
+}
+
+// A command ends by saying how long it waited for its turn, apart from how long it then ran.
+func TestACommandSaysHowLongItWaitedApartFromItsRun(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	h.serverDown()
+	h.pkg("p1")
+	h.wantLog("start p1")
+	h.pkg("p2")
+	h.wantLog("start p1, start p2")
+	p3 := h.pkg("p3")
+	p3.wantSaid("waiting for test capacity")
+	time.Sleep(300 * time.Millisecond) // the wait that is measured
+	h.end("p1", 0)
+	h.wantLog("start p1, start p2, end p1, start p3")
+	h.end("p2", 0)
+	h.end("p3", 3)
+	p3.wantExit(3)
+	m := regexp.MustCompile(`(?m)^waited (\S+) for test capacity, then ran for (\S+)$`).FindStringSubmatch(p3.said())
+	if m == nil {
+		t.Fatalf("no waiting time apart from the run's:\n%s", p3.said())
+	}
+	waited, err := time.ParseDuration(m[1])
+	if _, err2 := time.ParseDuration(m[2]); err != nil || err2 != nil || waited < 300*time.Millisecond {
+		t.Errorf("waited %s, ran %s; want a wait of at least 300ms", m[1], m[2])
+	}
 }
 
 // --status prints the line without joining it.

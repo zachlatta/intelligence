@@ -66,6 +66,7 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 		return 1
 	}
 	hostname, _ := os.Hostname()
+	asked := time.Now()
 	lease, err := Acquire(ctx, Request{Dir: dir, Package: single, Legacy: LegacyLock(getenv, hostname),
 		WorkDir: realPath(wd), Command: commandWords(args), Landing: askServer, Out: stderr})
 	if err != nil {
@@ -73,7 +74,13 @@ func Main(args []string, getenv func(string) string, stderr io.Writer) int {
 		return 1
 	}
 	defer lease.Close()
+	started := time.Now()
 	fmt.Fprintln(stderr, "test capacity acquired")
+	// Last, so it stands under the tests' own result: a slow answer is often the line, not the tests.
+	defer func() {
+		fmt.Fprintf(stderr, "waited %s for test capacity, then ran for %s\n",
+			started.Sub(asked).Round(100*time.Millisecond), time.Since(started).Round(100*time.Millisecond))
+	}()
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = lease.Files

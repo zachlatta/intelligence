@@ -10088,7 +10088,9 @@ The locks are standard-library Go advisory file locks (`flock`) in `/var/lock`, 
 and worktrees: `intelligence-full-suite.lock` and the slots `intelligence-heavy-test-0.lock` and
 `-1.lock`. Existing files open without `O_CREATE`, so Linux `protected_regular` does not reject
 another user's lease in the shared sticky directory. Missing files use exclusive creation and
-readable permissions. The command prints **test capacity acquired** when it starts. The wrapper and
+readable permissions. The command prints **test capacity acquired** when it starts and, when it ends,
+how long it waited apart from how long it ran (`waited 3m20s for test capacity, then ran for 1m5.2s`);
+the run includes starting Postgres and compiling. The wrapper and
 its suite inherit the lock descriptors, so a killed wrapper frees the lock only when its test
 processes are gone. Lock files must not be deleted while suites run. These local process leases are
 independent of workflow admission and application state. They supplement the existing CPU, memory
