@@ -18,10 +18,39 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          # tools/go.mod pins golangci-lint and nilaway (make lint-go builds them with go tool).
-          cache-dependency-path: |
-            go.sum
-            tools/go.sum
+          cache: false
+      # Go's build cache, golangci-lint's and the modules, for this job (the build cache also has
+      # golangci-lint and nilaway, which make lint-go builds). An entry never changes once saved, so
+      # every two days the first green run on main saves a new one, from the newest before it.
+      - name: date the cache
+        id: date
+        run: echo "date=$(($(date +%s) / 172800))" >> "$GITHUB_OUTPUT"
+      - name: Go caches, saved after the job
+        id: cache
+        if: github.ref == 'refs/heads/main' && (matrix.shard || 1) == 1
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: &go_caches
+          path: |
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+            ~/go/pkg/mod
+          key: go-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.date.outputs.date }}
+          restore-keys: go-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+      - name: Go caches, read only
+        if: ${{ !(github.ref == 'refs/heads/main' && (matrix.shard || 1) == 1) }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: *go_caches
+      # Go marks an entry when it uses it: drop those the run that saved this cache did not use, so
+      # it does not grow. An entry can be a directory. Then compile every package's race tests,
+      # whichever of them this job goes on to run.
+      - name: make the next entry
+        if: github.ref == 'refs/heads/main' && (matrix.shard || 1) == 1 && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/go-build ~/.cache/golangci-lint
+          entries() { find ~/.cache/go-build ~/.cache/golangci-lint -mindepth 2 -maxdepth 2 "$@"; }
+          last=$(entries -printf '%Ts\n' | sort -n | tail -1)
+          entries ! -newermt "@$((${last:-7200} - 7200))" -exec rm -rf {} +
+          [ "$GITHUB_JOB" = lint ] || go list -race -trimpath -test -deps -export ./... > /dev/null
       # Third-party action pinned by commit (v2.2.0); Bun and TypeScript by exact version and hash.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:

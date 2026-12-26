@@ -9120,6 +9120,13 @@ is explicit. Bump a tool with `go get -modfile=tools/go.mod -tool <module>@<vers
 wall takes about 2 seconds on a 24-core host; after an exported change in a central package,
 about 15; cold (empty caches, as on a fresh runner), about 35.
 
+CI's `test` and `lint` jobs each keep Go's build cache, golangci-lint's and the modules between runs.
+Every two days the first green run on `main` saves a new entry from the newest before it, without what
+that one's run no longer used; every other run, a pull request's too, only reads. An entry is about
+0.25 GB for `test` and 0.55 GB for `lint`, and GitHub drops one 7 days after its last use, so the at
+most 5 of each take about 4 GB of the repository's 10. Test results never come from the cache
+(`-count=1`). `TestCICachesFollowMainAndStaySmall` keeps the rules.
+
 Every test in database packages starts with `t.Parallel()`, since each has its own database slot;
 `TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`, run by `make lint`) fails on one
 that does not, unless a line of its doc comment starts with "Not parallel:" and says why. Parallel
