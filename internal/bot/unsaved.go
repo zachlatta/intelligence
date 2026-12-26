@@ -52,12 +52,6 @@ type UnsavedFile struct {
 	InPlace                    bool // KeptAt is the file's own place, not a copy
 }
 
-// kib is n bytes in KiB, rounded up to a tenth, so a file over the limit never reads as at it.
-func kib(n int64) string {
-	tenths := (n*10 + 1023) / 1024
-	return fmt.Sprintf("%d.%d KiB", tenths/10, tenths%10)
-}
-
 // recordUnsaved records what turn t's collect could not take, as its host reports it. The same file left
 // for the same reason and kept in the same place is the record there is, told or not, until its content, size
 // or number changes: then that one is settled, and a new one is to be told. So is the record of a file left in
@@ -129,7 +123,7 @@ func warnNearLimit(ctx context.Context, tx pgx.Tx, t Turn, f File) (string, erro
 	if err != nil || tag.RowsAffected() == 0 {
 		return "", err
 	}
-	return f.Path + " was saved, but it is " + kib(int64(f.Size)) + " and a file may be at most 256 KiB: past that it is not saved. Shorten it, or split it into several files.", nil
+	return f.Path + " was saved, but it is " + hostclient.KiB(int64(f.Size)) + " and a file may be at most 256 KiB: past that it is not saved. Shorten it, or split it into several files.", nil
 }
 
 // tellUnsaved is botID's open records no turn was told of yet (as tellConflicts), now told to turn: what was
@@ -158,12 +152,12 @@ func writeUnsaved(b *strings.Builder, files []UnsavedFile) {
 	lost, near := "", ""
 	for _, f := range files {
 		if f.Reason == unsavedNearLimit {
-			near += "- " + name(f.Path) + " is " + kib(f.Size) + "\n"
+			near += "- " + name(f.Path) + " is " + hostclient.KiB(f.Size) + "\n"
 			continue
 		}
 		why := unsavedReasons[f.Reason]
 		if strings.Contains(why, "%s") {
-			why = fmt.Sprintf(why, kib(f.Size))
+			why = fmt.Sprintf(why, hostclient.KiB(f.Size))
 		}
 		if f.More > 0 {
 			why += fmt.Sprintf(", and so are %d more", f.More)

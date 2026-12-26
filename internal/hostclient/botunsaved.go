@@ -52,6 +52,12 @@ type BotUnsavedFile struct {
 	More    int    `json:"more,omitempty"`
 }
 
+// KiB is n bytes in KiB, rounded up to a tenth, so a file over the limit never reads as at it.
+func KiB(n int64) string {
+	tenths := (n*10 + 1023) / 1024
+	return fmt.Sprintf("%d.%d KiB", tenths/10, tenths%10)
+}
+
 // readSavable is the content of the workspace file at full, or why it cannot be saved.
 func readSavable(full string, size int64) ([]byte, string) {
 	if size > BotFileMaxBytes {

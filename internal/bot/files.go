@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/audit"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // File limits.
@@ -88,7 +89,7 @@ func CleanPath(p string) (string, error) {
 
 func checkContent(content string) error {
 	if len(content) > MaxFileBytes {
-		return &Error{Status: 413, Msg: "file content is " + kib(int64(len(content))) + ": a bot file may be at most 256 KiB, so nothing was saved. Shorten it, or split it into several files"}
+		return &Error{Status: 413, Msg: "file content is " + hostclient.KiB(int64(len(content))) + ": a bot file may be at most 256 KiB, so nothing was saved. Shorten it, or split it into several files"}
 	}
 	if !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
 		return bad("file content must be UTF-8 text without NUL characters")

@@ -393,13 +393,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		case errors.As(err, &long):
 			is := "over 1024 KiB" // of standard input it read no more
 			if st, serr := os.Stat(strings.TrimPrefix(*content, "@")); serr == nil && *content != "-" {
-				is = kibOf(st.Size())
+				is = hostclient.KiB(st.Size())
 			}
 			why = "it is " + is + tooLarge
 		case err != nil:
 			return "", usage(err)
 		case size > hostclient.BotFileMaxBytes:
-			why = "it is " + kibOf(size) + tooLarge
+			why = "it is " + hostclient.KiB(size) + tooLarge
 		case !utf8.ValidString(data):
 			why = "it is not UTF-8 text, and a bot file must be"
 		case strings.ContainsRune(data, 0):
@@ -1244,9 +1244,3 @@ func botNotifyRequest(a botNotifyArgs, readText func(name, v string) (string, er
 
 // tooLarge ends why a file past hostclient.BotFileMaxBytes is not saved.
 const tooLarge = ", and a bot file may be at most 256 KiB. Shorten it, or split it into several files"
-
-// kibOf is size bytes in KiB, rounded up to a tenth, so a file over the limit never reads as at it.
-func kibOf(size int64) string {
-	tenths := (size*10 + 1023) / 1024
-	return fmt.Sprintf("%d.%d KiB", tenths/10, tenths%10)
-}

@@ -166,7 +166,7 @@ func TestAFileNearTheLimitIsWarnedOfOnce(t *testing.T) {
 		says(t, "before "+step.when, prompt, false, "near the size limit")
 		f.endLeaving(id, of(step.size))
 		id, prompt = f.next("helper", "")
-		says(t, step.when, prompt, step.told, "near the size limit", "`"+dayNote+"`", "256 KiB", kib(int64(step.size)))
+		says(t, step.when, prompt, step.told, "near the size limit", "`"+dayNote+"`", "256 KiB", hostclient.KiB(int64(step.size)))
 		f.endLeaving(id, nil)
 	}
 	if err := f.s.DeleteFile(f.ctx, f.ann, owner, "helper", dayNote); err != nil {

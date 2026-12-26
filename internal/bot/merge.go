@@ -14,6 +14,8 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // Merging (README, Bots: Settling). Turns of one bot run at once, each on a copy of the bot's files
@@ -783,7 +785,7 @@ func turnWrite(ctx context.Context, tx pgx.Tx, t Turn, p, content, expect string
 			merged, ok = mergeFile(p, base, saved, content)
 			if known && ok && len(merged) > MaxFileBytes {
 				return File{}, &Error{Status: 413, Msg: fmt.Sprintf("%s was changed since this turn last read it, and with both changes it is %s: a bot file may be at most 256 KiB, "+
-					"so nothing was saved. Read it again (intelligence bot file read), then write a shorter one with --expect %s", p, kib(int64(len(merged))), sum)}
+					"so nothing was saved. Read it again (intelligence bot file read), then write a shorter one with --expect %s", p, hostclient.KiB(int64(len(merged))), sum)}
 			}
 			if !known || !ok || checkContent(merged) != nil {
 				return File{}, conflict("%s was changed since this turn last read it, in the same place: read it again (intelligence bot file read), "+
