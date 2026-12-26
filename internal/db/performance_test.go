@@ -474,6 +474,12 @@ func TestRecordedAgentsWorkspaceLookupUsesIndexScan(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	_, ann, _ := twoAccounts(t, d)
+	// An earlier test's rows were deleted from this database, but their pages stay until a vacuum, and
+	// the planner counts pages. Thousands of dead runs made reading every run, as the policy on
+	// workflow_run_agents does, look dearer for each lookup than one pass over all the captures.
+	if _, err := d.Owner.Exec(ctx, "VACUUM workflow_runs, workflow_run_agents"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Owner.Exec(ctx, `
 		INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES
 			('h1', 1, 'k-h1', now()),
