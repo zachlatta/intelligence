@@ -52,6 +52,33 @@ describe("a chat saved ahead", () => {
     expect(cache.saveAhead("1", "b", "t-b", chat([msg(1, "t-b", 5000)]), T)).toBe(false);
     expect(cache.loadThread("1", "a", "t-a")?.messages.length).toBe(1);
   });
+
+  test("a newer thread can replace an older prefetch, never a chat the reader opened", () => {
+    const cache = cacheOf({ maxThreads: 2 });
+    cache.saveThread("1", "a", "main", chat([msg(1, "main")]), T);
+    cache.saveAhead("1", "b", "old", chat([msg(2, "old")]), T);
+    const newer = "2024-01-04T10:00:00Z";
+    expect(cache.lacks("1", "topic", newer)).toBe(true);
+    expect(cache.saveAhead("1", "b", "topic", chat([msg(3, "topic")]), newer)).toBe(true);
+    expect(Object.keys(cache.load()!.threads).sort()).toEqual(["main", "topic"]);
+    expect(cache.lacks("1", "old", T)).toBe(false);
+    cache.saveThread("1", "b", "topic", chat([msg(3, "topic")]), newer);
+    expect(cache.lacks("1", "more", "2024-01-05T10:00:00Z")).toBe(false);
+  });
+
+  test("keeps at most fifteen chats and one and a half megabytes, including multi-byte text", () => {
+    const store = memory();
+    const cache = new OfflineCache(store);
+    for (let i = 0; i < 18; i++) {
+      const id = "t" + i;
+      const messages = Array.from({ length: 20 }, (_, n) => ({ ...msg(n + 1, id), body: "雪".repeat(4000) }));
+      cache.saveAhead("1", "a", id, chat(messages), new Date(Date.parse(T) + i * 1000).toISOString());
+    }
+    const keys = store.keys("cache:thread:");
+    expect(keys.length).toBe(15);
+    const bytes = keys.reduce((sum, k) => sum + new TextEncoder().encode(store.data.get(k)).length, 0);
+    expect(bytes <= 1_500_000).toBe(true);
+  });
 });
 
 describe("saving ahead", () => {
@@ -63,6 +90,8 @@ describe("saving ahead", () => {
   let free: boolean;
   let account: string;
   let ahead: Ahead;
+  let recent: string[][];
+  let requests: string[];
   const asked = (): string[] => FakeEventSource.sources.map((s) => s.url);
   const last = (): FakeEventSource => FakeEventSource.sources.at(-1) as FakeEventSource;
   const wait = (ms = 5): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -73,6 +102,12 @@ describe("saving ahead", () => {
   };
   beforeEach(() => {
     dom = installDom({ url: "https://example.com/bots" });
+    recent = [];
+    requests = [];
+    globalThis.fetch = (async (input: string) => {
+      requests.push(String(input));
+      return Response.json({ rows: recent });
+    }) as typeof fetch;
     FakeEventSource.sources.length = 0;
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
     cache = new OfflineCache(memory());
@@ -84,6 +119,20 @@ describe("saving ahead", () => {
     ahead.close();
     globalThis.EventSource = realES;
     await dom.cleanup();
+  });
+
+  test("saves recent topics and goal threads before quieter main chats, without marking anything read", async () => {
+    recent = [["b", "topic", "2024-01-04T10:00:00Z"], ["a", "goal", "2024-01-03T10:00:00Z"]];
+    ahead.soon(0);
+    await wait();
+    expect(asked()).toEqual(["/api/bots/b/stream?thread=topic"]);
+    await answer("topic", [7]);
+    expect(last().url).toBe("/api/bots/a/stream?thread=goal");
+    await answer("goal", [6]);
+    expect(last().url).toBe("/api/bots/a/stream?thread=t-a");
+    expect(cache.loadThread("1", "b", "topic")?.lastId).toBe(7);
+    expect(cache.loadThread("1", "a", "goal")?.lastId).toBe(6);
+    expect(requests).toEqual(["/api/sql"]);
   });
 
   test("asks for each active bot's main chat that is missing, one at a time, and once", async () => {
@@ -120,12 +169,16 @@ describe("saving ahead", () => {
       ahead.soon(0);
       await wait();
       expect(asked()).toEqual([]);
+      expect(requests).toEqual([]);
     };
     account = "";
     await quiet();
     [account, free] = ["1", false];
     await quiet();
     free = true;
+    Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+    await quiet();
+    Object.defineProperty(navigator, "connection", { value: { saveData: false } });
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
     await quiet();
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });

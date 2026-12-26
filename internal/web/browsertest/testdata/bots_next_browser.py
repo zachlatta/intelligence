@@ -4548,21 +4548,25 @@ def newest_first(browser):
 
 
 def ahead(browser):
-    """The other bots' main chats are saved on the device once the open one is ready, marking nothing read, so each opens from there at once."""
+    """Other chats are saved once the open one is ready, marking nothing read, so each opens from there at once."""
+    _, goal = add_goal("scout", "Plan a walk", "active")
+    control("say", thread=goal, text="The path by the lake is open.")
     control("say", thread=main_thread("scout"), text="Unread in Scout")
+    unread = lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0]
+    initial = int(unread())
     app = App(browser, f"{ROOT}/chief", **PHONE)
     expect(app.row("Answer 40.")).to_have_count(1)
     kept_chat(app, "scout")
-    unread = lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0]
-    check(int(unread()) == 2, f"{unread()} unread in Scout")
     saved = lambda: app.page.evaluate("() => JSON.parse(localStorage.getItem('bots-next:cache:meta')).threads.map(t => t.threadId)")
+    eventually(lambda: goal in saved() and main_thread("scout") in saved(), "both Scout chats saved")
+    check(initial >= 2 and int(unread()) == initial, f"{unread()} unread in Scout")
     check(main_thread("helper") not in saved(), "a paused bot's chat is saved too")
     # it stays up to date
     control("say", thread=main_thread("scout"), text="And another")
     app.page.evaluate("Date.now = (now => () => now() + 61_000)(Date.now)")
     control("say", thread=main_thread("scout"), text="And a third")
     eventually(lambda: "And a third" in app.page.evaluate("() => Object.values(localStorage).join()"), "what was said since is saved", 15)
-    check(int(unread()) == 4, f"{unread()} unread in Scout")
+    check(int(unread()) == initial + 2, f"{unread()} unread in Scout")
     # opened for the first time, it shows at once and with no wait for its stream
     app.page.add_init_script(f"({LOOK})()")
     control("lag", ms=3000)
@@ -4571,6 +4575,10 @@ def ahead(browser):
     expect(app.row("And a third")).to_be_visible()
     eventually(lambda: int(unread()) == 0, "read once it is live")
     eventually(lambda: sql("SELECT opened, source FROM bot_chat_openings ORDER BY id DESC LIMIT 1") == [["load", "saved"]], "recorded as a load from a saved copy")
+    app.chat.get_by_role("button", name="Scout: threads").tap()
+    app.page.locator(f'[data-thread-menu] a[href*="{goal}"]').tap()
+    expect(app.row("The path by the lake is open.")).to_be_visible()
+    eventually(lambda: sql("SELECT opened, source FROM bot_chat_openings ORDER BY id DESC LIMIT 1") == [["switch", "saved"]], "the goal opened from its saved copy")
     check(not app.errors, f"page errors: {app.errors}")
     app.ctx.close()
 
