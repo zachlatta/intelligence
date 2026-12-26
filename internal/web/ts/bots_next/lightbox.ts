@@ -28,6 +28,13 @@ function control(label: string, run: () => void): HTMLButtonElement {
   return b;
 }
 
+let leave: (() => void) | null = null;
+
+/** leaveLightbox takes an open picture away at once, as the app goes elsewhere: its step in the history stays, at the address it was opened on. */
+export function leaveLightbox(): void {
+  leave?.();
+}
+
 /** openLightbox shows the picture of from over the page. from, the button that opened it, has the focus again after. */
 export function openLightbox(from: HTMLElement, of: HTMLImageElement, raw: string | (() => void)): void {
   if (document.querySelector("dialog[data-lightbox]")) return;
@@ -178,6 +185,7 @@ export function openLightbox(from: HTMLElement, of: HTMLImageElement, raw: strin
   // Back closes it: it has a step of its own in the history, at the same address, which the app's router never hears of
   let shutting = false;
   const gone = (): void => {
+    leave = null;
     window.removeEventListener("popstate", popped, true);
     window.removeEventListener("resize", draw);
     view.close();
@@ -193,6 +201,7 @@ export function openLightbox(from: HTMLElement, of: HTMLImageElement, raw: strin
     shutting = true;
     history.back();
   };
+  leave = gone;
   window.addEventListener("popstate", popped, true);
   window.addEventListener("resize", draw);
   view.addEventListener("cancel", (e) => {

@@ -6135,6 +6135,16 @@ def lightbox(browser):
         page.keyboard.press("Escape")
         expect(view).to_have_count(0)
         check(not tabs, f"new tabs opened: {tabs}")
+
+        # a tapped notification goes to its chat, not behind the picture, and Back comes from there
+        press(mine.get_by_role("button", name="Open mine.png"))
+        expect(view).to_be_visible()
+        page.evaluate("() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'open', path: '/bots/scout' } }))")
+        expect(view).to_have_count(0)
+        check(page.url == f"{base}{ROOT}/scout", f"the notification led to {page.url}")
+        page.go_back()
+        expect(app.row("Said behind the picture").last).to_be_visible()
+        check(page.url == f"{base}{ROOT}/chief", f"Back led to {page.url}")
         app.done()
 
 

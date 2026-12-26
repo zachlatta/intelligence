@@ -35,6 +35,7 @@ import { uploadBlob } from "./attachments";
 import { Ahead } from "./ahead";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
+import { leaveLightbox } from "./lightbox";
 import { needKey, type Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue, type ScrollPlace } from "./memory";
 import { fromServer, OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
@@ -385,6 +386,7 @@ export class Engine {
     if (to.bot && !bot) return;
     const here = this.chat;
     if (to.message) this.linkedTo = 0; // tapping a notification always jumps to its message
+    leaveLightbox(); // it would cover what the notification is about
     this.silentNav = true;
     try {
       this.router.go(to);
