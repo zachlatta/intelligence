@@ -267,7 +267,7 @@ approval link, and once they approve it every later turn of this bot manages run
       All need a session that allows input.
   intelligence workflow propose --turn <id> <file.json>|- [--auto-approve]
       Your own proposal, applied at once when the session covers it (launch, or proposal-auto-approve in its scope).
-      No other bot needs to approve it, and none is asked to. What the session does not cover waits for the owner.
+      No other bot needs to approve it, and none is asked to. What the session does not cover waits for a decision.
   intelligence bot proposals approve --turn <id> --proposal <id or prefix> [--revision <n>]
   intelligence bot proposals pass --turn <id> --proposal <id or prefix> --revision <n> --why <text>|@<file>|-
   intelligence bot proposals reject --turn <id> --proposal <id or prefix> [--revision <n>] --why <text>|@<file>|-

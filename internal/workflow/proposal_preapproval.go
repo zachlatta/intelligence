@@ -157,6 +157,9 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 	if err != nil {
 		return Filing{}, err
 	}
+	if !wanted && r.Operation == "run" && strings.TrimSpace(r.OwnerNeed) == "" {
+		reqs[0].OwnerNeed = "other" // the owner reviews it, not a bot
+	}
 	if with.Token.BotID != "" && with.Err == nil {
 		ctx = withOwnerBot(ctx, with.Token.BotID, "")
 	}
@@ -242,6 +245,13 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 			for i := range applied {
 				p, err := lockProposalTx(pctx, sp, account, applied[i].ID, e.Now())
 				if err != nil {
+					return err
+				}
+				// a turn woken to decide a request does only that
+				if err := e.checkDecisionTurnTx(pctx, sp, cur, p.id, p.rev); err != nil {
+					return err
+				}
+				if err := checkOwnerDecidesTx(pctx, sp, p); err != nil {
 					return err
 				}
 				if grant, err = e.preapprovalTx(pctx, sp, cur, p); err != nil {
@@ -616,6 +626,11 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 		    auto_approved_action = $10, asker_told_at = CASE WHEN $10 <> '' THEN $5 ELSE asker_told_at END
 		WHERE id = $1`, p.id, nullableUUID(out.WorkflowID), nullableUUID(out.BotID), after, now, nullableUUID(out.StartedRunID), actor, cur.ID, agentID, granted); err != nil {
 		return AgentTokenProposalResult{}, err
+	}
+	if auto && p.op == "run" { // it has no reviewer
+		if _, err := tx.Exec(ctx, `UPDATE workflow_proposal_routes SET bot_id = NULL, session_id = NULL WHERE proposal_id = $1`, p.id); err != nil {
+			return AgentTokenProposalResult{}, err
+		}
 	}
 	if out.StartedRunID != "" { // the runs that waited for this proposal wait for its run
 		if _, err := tx.Exec(ctx, `UPDATE workflow_run_dependencies SET depends_on_run_id = $2

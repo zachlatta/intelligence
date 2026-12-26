@@ -250,6 +250,20 @@ func (e *Engine) checkDecisionTurnTx(ctx context.Context, tx pgx.Tx, cur AgentTo
 	return nil
 }
 
+// checkOwnerDecidesTx refuses to pre-approve run proposal p when its route has the owner decide it: its filer said
+// so (ownerNeed), or a reviewer passed it on, for this or for one that it replaces.
+func checkOwnerDecidesTx(ctx context.Context, tx pgx.Tx, p proposalRow) error {
+	var owner bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_proposal_routes
+ WHERE proposal_id=$1 AND revision=$2 AND (owner_need<>'' OR pass_reason IS NOT NULL))`, p.id, p.rev).Scan(&owner); err != nil {
+		return err
+	}
+	if owner {
+		return forbidden("this agent's grant does not pre-approve this proposal: it was put to the owner to decide")
+	}
+	return nil
+}
+
 // PassProposal hands a live assignment back to the owner without deciding it.
 func (e *Engine) PassProposal(ctx context.Context, t AgentToken, id string, rev int, reason, agentID string) error {
 	id = strings.ToLower(strings.TrimSpace(id))

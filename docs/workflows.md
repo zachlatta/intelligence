@@ -2213,7 +2213,7 @@ away can update first (Self-update). Any other caller with no name is refused al
 **Pre-approved proposals** (`internal/workflow/proposal_preapproval.go`). Every change an agent
 approval token or a bot's session makes to a workflow or a bot (its settings, files, routines and archive), and every run it
 starts from a workflow, is on one record, `workflow_proposals`. One that a grant of Zach's covers is approved and applied in
-the transaction that files it, on his behalf, so no other bot and no person is asked again; any other waits for him. What
+the transaction that files it, on his behalf, so no other bot and no person is asked again; any other waits for a decision. What
 an agent does in work under way is no such change: *Not proposals*, below.
 
 - *Showing the grant.* An agent sends its token as `X-Intelligence-Agent-Token` beside its own credential, on
@@ -2236,6 +2236,9 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `autoApprovalNote`. `true` claims the approval: without a grant that covers it the request is refused and nothing is
   filed (401 for an expired or revoked token or no live session, 403 out of scope), and the refusal is in
   `agent_approval_token_uses` when the token is known: for a bot whose session has ended, that session's. `false` has Zach review it all the same.
+- *With a reviewer bot.* A covered run is applied and assigned to no reviewer. One that is not covered goes to a reviewer
+  bot first when one may approve it (Needs you), never to the bot whose turn filed it. A run filed with `ownerNeed`, or that
+  replaces one Zach was to decide, is not pre-approved, and a turn woken to decide a request pre-approves nothing of its own.
 - *Retries.* `idempotencyKey`, or an `Idempotency-Key` header, makes the same request from the same agent and bot answer with
   the proposal it filed first (200, `replayed`); for another request it is refused (409).
 - *The answer.* `status` (`applied` or `pending`), `autoApproved`, `onBehalfOf`, `agentTokenId`, `grant`, and

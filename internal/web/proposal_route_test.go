@@ -307,3 +307,94 @@ func TestProposalRouteDeadlineAndPass(t *testing.T) {
 		}
 	}
 }
+
+// What a grant covers is applied as it is filed and goes to no reviewer. What it does not cover, or what the owner
+// is to decide, waits: with a reviewer (out of Needs you), or with the owner.
+func TestPreapprovedRunSkipsReview(t *testing.T) {
+	t.Parallel()
+	r := newPostRig(t)
+	r.reviewer(r.bot, `"scope":"repo","scopeValue":"/w/app"`)
+	_, covers := issueAgentToken(t, r.h, r.key, `{"scope":"repo","scopeValue":"/w/app","actions":["proposal-auto-approve"],"ttl":"1h"}`)
+	_, elsewhere := issueAgentToken(t, r.h, r.key, `{"scope":"repo","scopeValue":"/w/other","actions":["proposal-auto-approve"],"ttl":"1h"}`)
+	file := func(token string, more map[string]any, want int) preapproved {
+		t.Helper()
+		m := map[string]any{"operation": "run", "workflowId": r.wf, "summary": "Check the garden plan", "input": "Check the garden plan"}
+		for k, v := range more {
+			m[k] = v
+		}
+		out, _ := proposeWith(t, r.h, proposalJSON(t, m), with(withPreapproval(r.key, token, ""), workflow.AgentHeader, knownFiler), want)
+		return out
+	}
+
+	asks := requestAgentToken(t, r.h, r.key, `{"scope":"repo","scopeValue":"/w/app","actions":["proposal-auto-approve","proposal-auto-approve-privileged"],"ttl":"1h"}`)
+	if title := needsValue[string](t, r.d, `SELECT title FROM needs_you WHERE id=$1`, asks.ID); !strings.Contains(title, "start the runs I propose, make the workflow changes I propose") {
+		t.Errorf("the request asks %q", title)
+	}
+
+	done := file(covers, nil, http.StatusCreated)
+	if done.Status != "applied" {
+		t.Fatalf("covered run = %+v", done)
+	}
+	r.decisionSweep()
+	if n := needsValue[int](t, r.d, `SELECT (SELECT count(*) FROM workflow_proposal_routes WHERE proposal_id=$1 AND bot_id IS NOT NULL)
+		+ (SELECT count(*) FROM needs_you_candidates WHERE id=$1)
+		+ (SELECT count(*) FROM bot_messages WHERE origin_class='system' AND strpos(body,$1::text)>0)`, done.ID); n != 0 {
+		t.Errorf("an applied run is still put to someone (%d)", n)
+	}
+
+	waits := file(elsewhere, nil, http.StatusCreated)
+	r.routed(waits.ID, r.bot.ID)
+	if n := needsValue[int](t, r.d, `SELECT count(*) FROM needs_you_candidates WHERE id=$1`, waits.ID); n != 1 {
+		t.Errorf("a run at a reviewer has %d candidate rows, want 1", n)
+	}
+
+	r.routed(file(covers, map[string]any{"autoApprove": false}, http.StatusCreated).ID, "")
+	need := file(covers, map[string]any{"ownerNeed": "money"}, http.StatusCreated)
+	r.routed(need.ID, "")
+	r.routed(file(covers, map[string]any{"replacesId": need.ID}, http.StatusCreated).ID, "")
+	before := needsValue[int](t, r.d, `SELECT count(*) FROM workflow_proposals`)
+	file(covers, map[string]any{"ownerNeed": "money", "autoApprove": true}, http.StatusForbidden)
+	if n := needsValue[int](t, r.d, `SELECT count(*) FROM workflow_proposals`); n != before {
+		t.Errorf("a refused claim filed %d proposals", n-before)
+	}
+}
+
+// A turn woken to decide one request reads words that anyone filed: it starts nothing of its own.
+func TestDecisionTurnPreapprovesNothing(t *testing.T) {
+	t.Parallel()
+	r := newPostRig(t)
+	turn := r.turn(r.bot)
+	knownTurn(t, r.d, turn, "agent-"+r.bot.Slug)
+	grantBotSession(t, r.h, r.key, turn, `{"op":"request","scope":"repo","scopeValue":"/w/app","actions":["proposal-approve","proposal-auto-approve"],"ttl":"1d"}`)
+	path := "/api/bot-turns/" + turn + "/proposals"
+	body := func(more string) string {
+		return `{"operation":"run","workflowId":"` + r.wf + `","summary":"Check the paths","input":"Check the paths"` + more + `}`
+	}
+	if out, raw := proposeAt(t, r.h, path, body(""), hostJSON(r.key), http.StatusCreated); out.Status != "applied" {
+		t.Fatalf("an ordinary turn = %s", raw)
+	}
+	id := r.fileRun(nil)
+	r.routed(id, r.bot.ID)
+	needsExec(t, r.d, `UPDATE workflow_proposal_routes SET wake_message_id=(SELECT trigger_message_id FROM bot_turns WHERE id=$1), woken_at=now() WHERE proposal_id=$2`, turn, id)
+	if out, raw := proposeAt(t, r.h, path, body(""), hostJSON(r.key), http.StatusCreated); out.Status != "pending" {
+		t.Errorf("a decision turn = %s", raw)
+	}
+	proposeAt(t, r.h, path, body(`,"autoApprove":true`), hostJSON(r.key), http.StatusConflict)
+	r.proposalAction(turn, id, "approve", `{"revision":1}`, 200)
+}
+
+// A bot is never asked to review what its own turn filed, whatever agent the request names.
+func TestProposalRouteSkipsTheFilingBot(t *testing.T) {
+	t.Parallel()
+	r := newPostRig(t)
+	turn := r.reviewer(r.bot, `"scope":"all"`)
+	body := `{"operation":"run","workflowId":"` + r.wf + `","summary":"Check the paths","input":"Check the paths"}`
+	own := func() string {
+		out, _ := proposeAt(t, r.h, "/api/bot-turns/"+turn+"/proposals", body, with(hostJSON(r.key), workflow.AgentHeader, knownFiler), http.StatusCreated)
+		return out.ID
+	}
+	r.routed(own(), "")
+	other := r.ownerMain("mint", "Mint")
+	r.reviewer(other, `"scope":"all"`)
+	r.routed(own(), other.ID)
+}
