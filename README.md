@@ -6987,8 +6987,8 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   `asked` unless it posted one itself or kept quiet. That post's title is the answer's own first sentence
   (`answerPost`), and beside it is what they asked, or, when that was an answer to a post or a word or three right after
   one, that post's title. For each run the bot started for them, Intelligence
-  says once in the background that it ended (`bot_run_outcomes`; those started in one thread for one message that end
-  together are one message). What else its runs need it for is below, *Runs wake their bot*.
+  says once in the background that it ended (`bot_run_outcomes`; those started in one thread for one message are
+  one message when they end close together: once quiet for 15 seconds, at most a minute after the first). What else its runs need it for is below, *Runs wake their bot*.
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
   handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they
   asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
@@ -8246,7 +8246,7 @@ grants, across turns, with no token to keep:
 - **Runs wake their bot** (`internal/bot/run_wakes.go`). A bot needs no routine that polls its runs:
   Intelligence wakes it when a run it owns (`owner_bot_id`) asks something or is at a sign-off that waits on
   the bot, stalls, or ends (`succeeded`, `failed`, `canceled`). The message names each run, its status and
-  step, and quotes the ask or the error.
+  step, and quotes the ask, the error or the reason it was canceled for.
   - *Once each.* Every such change is a row of `bot_run_wakes`, keyed by the run and the ask or stall event
     (`workflow_run_events.id`) or the time it ended. A new ask or another stall wakes the bot again; the same
     ask parked later, a new `updated_at` or a restart of the server does not. The row and the message are
@@ -8261,7 +8261,8 @@ grants, across turns, with no token to keep:
     own, "Workflow runs". The owner gets no notice of it.
   - *Not twice.* With `owner_main`, the end of a run that the bot started for something the owner asked is told
     as the outcome of that (`bot_run_outcomes`) and not here; its asks and stalls are told here.
-    Each looks at the other's table, so turning the switch on or off tells nothing again.
+    Each looks at the other's table, so turning the switch on or off tells nothing again. An outcome has a turn of its
+    own, whose answer goes to the owner: when it comes at the same time as an ask of another run, that is two turns.
 
   ```sql
   SELECT told_at, run_id, kind, run_status, message_id FROM bot_run_wakes ORDER BY told_at DESC LIMIT 20;

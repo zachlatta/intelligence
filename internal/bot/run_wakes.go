@@ -19,8 +19,8 @@ import (
 // asked is told by tellRunOutcomes instead, as the outcome of that.
 
 const (
-	// runWakeQuiet is how long a bot's runs have to be quiet before it is woken for them, and
-	// runWakeMost the longest that further changes hold the first one up.
+	// runWakeQuiet is how long a bot's runs have to be quiet before it is told of them, here and by
+	// tellRunOutcomes, and runWakeMost the longest that further changes hold the first one up.
 	runWakeQuiet = 15 * time.Second
 	runWakeMost  = time.Minute
 	// runWakeBatch is the most changes one message tells of. The others are in further messages of the same turn.
@@ -46,7 +46,25 @@ type runChange struct {
 	Step, Steps              int
 	StepTitle                string
 	Signoff                  bool
-	Words                    string // the ask, or the error
+	Words                    string // the ask, or why it stalled or ended (runWhy)
+}
+
+// runWhy is why run r (an alias of workflow_runs) stalled or ended as it did, or "". Every cancel says it in its
+// event; most leave workflow_runs.error as it was, with what an earlier stall put there.
+const runWhy = `CASE r.status WHEN 'canceled' THEN coalesce((SELECT v.text FROM workflow_run_events v WHERE v.run_id = r.id AND v.kind = 'cancel' ORDER BY v.id DESC LIMIT 1), '')
+	WHEN 'succeeded' THEN '' ELSE r.error END`
+
+// runWhyLabel heads what runWhy says of an ended run.
+func runWhyLabel(status string) string {
+	if status == "canceled" {
+		return "The reason"
+	}
+	return "Its error"
+}
+
+// untilRunsQuiet is how long to wait yet, as of now, for what changed from first to last to be told of together.
+func untilRunsQuiet(first, last, now time.Time) time.Duration {
+	return min(last.Add(runWakeQuiet).Sub(now), first.Add(runWakeMost).Sub(now))
 }
 
 // runChanges selects what the active bots b were not told of their runs r, as of $1. An ask is there
@@ -115,7 +133,7 @@ func (e *Engine) wakeForRunsTx(ctx context.Context, tx pgx.Tx, account int64, bo
 			last = c.At
 		}
 	}
-	if wait := min(last.Add(runWakeQuiet).Sub(now), first.Add(runWakeMost).Sub(now)); wait > 0 {
+	if wait := untilRunsQuiet(first, last, now); wait > 0 {
 		e.wakeIn(wait)
 		return nil
 	}
@@ -146,7 +164,7 @@ func runChangesTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) ([]runCh
 	rows, err := tx.Query(ctx, `SELECT r.id::text, coalesce(nullif(btrim(r.task_summary), ''), r.title), r.status, c.kind, c.event, c.at, r.step,
 			coalesce(jsonb_array_length(d.steps), 0), coalesce(d.steps->r.step->>'title', ''),
 			r.status = 'parked_signoff' OR coalesce(d.steps->r.step->>'kind', '') = 'signoff' OR coalesce((d.steps->r.step->>'requireHumanSignoff')::boolean, false),
-			CASE c.kind WHEN '`+runAsks+`' THEN r.note ELSE r.error END
+			CASE c.kind WHEN '`+runAsks+`' THEN r.note ELSE `+runWhy+` END
 		FROM (SELECT r.id AS run, c.*`+runChanges+` AND b.id = $2) c JOIN workflow_runs r ON r.id = c.run
 		LEFT JOIN LATERAL (SELECT v.definition->'steps' AS steps FROM workflow_versions v WHERE v.workflow_id = r.workflow_id AND v.version = r.version) d ON true
 		ORDER BY c.at, r.id`, now, b.ID)
@@ -193,7 +211,7 @@ func runsWake(list []runChange) string {
 	var answer bool
 	for _, c := range list {
 		fmt.Fprintf(&s, "\n- Run %s, %q, ", c.Run, oneLiner(c.Title, 200))
-		words := "Its error"
+		words := runWhyLabel(c.Status)
 		switch {
 		case c.Kind == runEnded:
 			s.WriteString(runEnd[c.Status])

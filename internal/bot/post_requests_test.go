@@ -170,6 +170,7 @@ func TestTheEndOfARunComesBackToTheBotWhosePostNamedIt(t *testing.T) {
 	f.says(turn, "Asked.")
 	f.exec(`UPDATE workflow_proposals SET status = 'applied', decided_at = now(), started_run_id = $2 WHERE id = $1`, id, run)
 	f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, run, f.clock.Now())
+	f.clock.Add(runWakeQuiet)
 	f.pass()
 	if n := f.count(`SELECT count(*) FROM bot_run_outcomes WHERE run_id = $1`, run); n != 1 {
 		t.Errorf("the bot heard of the run's end %d times, want once", n)

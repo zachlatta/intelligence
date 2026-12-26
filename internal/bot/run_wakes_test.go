@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // runsFixture is a bot that owns runs of one workflow (a work step, then a sign-off) and may answer them.
@@ -420,4 +422,107 @@ func TestTheUpgradeWakesNoBotForOldEnds(t *testing.T) {
 	f.settled()
 	has(t, "the wake", f.wantWakes("after the upgrade", 1)[0], open)
 	hasNot(t, "the wake", f.woken()[0], old)
+}
+
+// A canceled run is told of with the reason it was canceled for, by the real cancel, and never with the error
+// that a stall before it left.
+func TestACanceledRunIsToldOfWithItsReason(t *testing.T) {
+	t.Parallel()
+	for name, asked := range map[string]bool{"a wake": false, "an outcome": true} {
+		for when, stalled := range map[string]bool{"running": false, "stalled before": true} {
+			t.Run(name+", "+when, func(t *testing.T) {
+				t.Parallel()
+				f := newRunsFixture(t, true)
+				var run string
+				if asked {
+					run = f.startedFor("Paint the door")[0]
+				} else {
+					run = f.owned("Paint the door")
+				}
+				if stalled {
+					f.stalls(run)
+					f.settled()
+				}
+				if err := workflow.NewEngine(f.d.Owner, f.clock.Now).CancelWithReason(f.ctx, f.ann, run, "Superseded by the blue door"); err != nil {
+					t.Fatal(err)
+				}
+				f.settled()
+				table := map[bool]string{false: "bot_run_wakes", true: "bot_run_outcomes"}[asked]
+				body := f.str(`SELECT body FROM bot_messages WHERE id = (SELECT max(message_id) FROM `+table+` WHERE run_id = $1)`, run)
+				has(t, "the message", body, "was canceled", "The reason:", "Superseded by the blue door")
+				hasNot(t, "the message", body, "error", "It is idle.")
+			})
+		}
+	}
+}
+
+// outcomes is how many messages told of the ends of what the owner asked for, and how many turns those have.
+func (f *runsFixture) outcomes() (messages, turns int) {
+	f.t.Helper()
+	const told = ` FROM bot_messages WHERE id IN (SELECT message_id FROM bot_run_outcomes)`
+	return f.count(`SELECT count(*)` + told), f.count(`SELECT count(DISTINCT turn_id)` + told)
+}
+
+// Runs for one message of the owner's that end seconds apart are one message and one turn.
+func TestOutcomesThatComeSecondsApartAreOneTurn(t *testing.T) {
+	t.Parallel()
+	f := newRunsFixture(t, true)
+	for _, run := range f.startedFor("One", "Two", "Three") {
+		f.ends(run, "succeeded", "")
+		f.pass()
+		f.clock.Add(3 * time.Second)
+	}
+	if m, _ := f.outcomes(); m != 0 {
+		t.Errorf("%d messages while they end, want 0", m)
+	}
+	if d, ok := f.e.nextWake(); !ok || d > runWakeQuiet {
+		t.Errorf("the next pass is in %v (%v), want it within %v", d, ok, runWakeQuiet)
+	}
+	f.settled()
+	f.settled()
+	if m, turns := f.outcomes(); m != 1 || turns != 1 {
+		t.Errorf("%d messages and %d turns, want 1 and 1", m, turns)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_run_outcomes`); n != 3 {
+		t.Errorf("told of %d runs, want 3", n)
+	}
+}
+
+// Ends that keep coming hold the first one's outcome up for runWakeMost, not for ever.
+func TestOutcomesThatKeepComingAreToldInTime(t *testing.T) {
+	t.Parallel()
+	f := newRunsFixture(t, true)
+	const step = 10 * time.Second // less than runWakeQuiet: never quiet
+	runs := f.startedFor("1", "2", "3", "4", "5", "6", "7", "8", "9")
+	for i, run := range runs {
+		f.ends(run, "succeeded", "")
+		f.pass()
+		want := 0
+		if time.Duration(i)*step >= runWakeMost {
+			want = 1
+		}
+		if m, _ := f.outcomes(); m != want {
+			t.Fatalf("%v after the first end: %d messages, want %d", time.Duration(i)*step, m, want)
+		}
+		f.clock.Add(step)
+	}
+}
+
+// While an outcome waits for others, what the owner asked for does not count as over without a word.
+func TestAnOutcomeThatWaitsIsNoSilentEnd(t *testing.T) {
+	t.Parallel()
+	f := newRunsFixture(t, true)
+	run := f.startedFor("Paint the door")[0]
+	f.exec(`UPDATE bot_turns SET thread_id = $2, lane_id = $2 WHERE bot_id = $1`, f.b.ID, f.b.BackgroundThreadID) // as work beside the main chat: only that ends silently
+	f.clock.Add(silentAfter + time.Minute)
+	f.pass()
+	f.ends(run, "succeeded", "")
+	f.pass()
+	f.settled()
+	if m, _ := f.outcomes(); m != 1 {
+		t.Errorf("%d outcomes, want 1", m)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE untold`); n != 0 {
+		t.Errorf("%d messages say that the owner was not told", n)
+	}
 }

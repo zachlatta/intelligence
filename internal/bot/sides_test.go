@@ -816,6 +816,7 @@ func TestTheEndOfARunComesBack(t *testing.T) {
 	f.pass()
 	f.wantChat("background", b.BackgroundThreadID)
 	f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $1`, f.clock.Now())
+	f.clock.Add(runWakeQuiet)
 	f.pass()
 	f.pass()
 	if got := f.chat(b.BackgroundThreadID); len(got) != 1 || !strings.Contains(got[0], "Fix the page") {

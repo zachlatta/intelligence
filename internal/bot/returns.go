@@ -451,11 +451,11 @@ var runEnd = map[string]string{"succeeded": "finished", "failed": "failed", "can
 
 // tellRunOutcomes tells each bot with OwnerMain of the end of the runs it started for something the owner
 // asked for, once each, in the thread it started them from: a run ends hours later. Those it started there
-// for one message of the owner's, and that ended by the same pass, are one message. The end of its other runs,
+// for one message of the owner's and that end close together (untilRunsQuiet) are one message, and so one turn. The end of its other runs,
 // and all else that needs it, is told by wakeForRuns.
 // Not of one that ended before the bot was last brought back from the archive: that wakes it no more.
 func (e *Engine) tellRunOutcomes(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.title, r.status, r.error, r.account_id, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
+	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.title, r.status, `+runWhy+`, r.finished_at, r.account_id, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
 		FROM workflow_runs r CROSS JOIN LATERAL (`+askedTurnOfRun+`) t
 		JOIN bots b ON b.id = t.bot_id AND b.owner_main AND b.deleted_at IS NULL
 		WHERE r.status IN ('succeeded', 'failed', 'canceled') AND r.finished_at > $1::timestamptz - interval '`+runTold+`'
@@ -473,12 +473,15 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 		Asked       int64
 		Reports     bool
 	}
-	type ended struct{ Run, Title, Status, Err string }
+	type ended struct {
+		Run, Title, Status, Why string
+		At                      time.Time
+	}
 	var order []from
 	runs := map[from][]ended{}
 	var r ended
 	var k from
-	if _, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Err, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Why, &r.At, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports}, func() error {
 		if runs[k] == nil {
 			order = append(order, k)
 		}
@@ -489,13 +492,21 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 	}
 	var errs []error
 	for _, k := range order {
+		list := runs[k] // in the order they ended
+		if len(list) == 0 {
+			continue
+		}
+		if wait := untilRunsQuiet(list[0].At, list[len(list)-1].At, e.Store.now()); wait > 0 {
+			e.wakeIn(wait)
+			continue
+		}
 		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 			b, err := loadBot(ctx, tx, k.Account, k.Bot, true)
 			if err != nil {
 				return nil, err
 			}
 			var ids, says []string
-			for _, r := range runs[k] {
+			for _, r := range list {
 				tag, err := tx.Exec(ctx, `INSERT INTO bot_run_outcomes (run_id, account_id, bot_id, told_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, r.Run, k.Account, b.ID, now)
 				if err != nil {
 					return nil, err
@@ -504,8 +515,8 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 					continue
 				}
 				say := fmt.Sprintf("The run you started, %q (%s), %s.", clipText(oneLineText(r.Title), 200), r.Run, runEnd[r.Status])
-				if r.Err != "" {
-					say += " Its error: " + clipText(oneLineText(r.Err), 400)
+				if r.Why != "" {
+					say += " " + runWhyLabel(r.Status) + ": " + clipText(oneLineText(r.Why), 400)
 				}
 				ids, says = append(ids, r.Run), append(says, say)
 			}
@@ -548,6 +559,10 @@ const worksForAsked = `t.asked_message_id = m.id AND NOT (t.bot_id = m.bot_id AN
 // askedWithOwnerMain: the bot the owner sent m to had OwnerMain on as it worked on it.
 const askedWithOwnerMain = `EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.bot_id = m.bot_id AND s.main_seen_id IS NOT NULL)`
 
+// runOpen: run r (an alias of workflow_runs) goes on as of $3, or its end may still wait to be told with others (tellRunOutcomes).
+var runOpen = fmt.Sprintf(`(r.status NOT IN ('succeeded', 'failed', 'canceled') OR r.finished_at > $3::timestamptz - interval '%d seconds'
+	AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id))`, int((2 * runWakeMost).Seconds()))
+
 // tellSilentEnds sees to what the owner asked for whose work is over with nothing told: a turn that ended
 // without a word, another bot that answered nothing. First, once, it wakes the bot they asked, which tells them
 // or keeps quiet; only when that comes to nothing too are they told by a post. When that bot itself had the
@@ -575,12 +590,12 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		  AND NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.asked_message_id = m.id AND r.status IN ('active', 'pending_approval') AND r.next_at IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_tokens k JOIN bot_turns s ON s.id = k.requested_bot_turn_id WHERE s.asked_message_id = m.id AND k.status = 'pending' AND k.request_expires_at > $3)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_token_uses u JOIN bot_turns s ON s.account_id = u.account_id AND (s.id = u.bot_turn_id OR u.bot_turn_id IS NULL AND s.agent_id <> '' AND s.agent_id = u.agent_id)
-			JOIN workflow_runs r ON r.id = u.run_id WHERE s.asked_message_id = m.id AND u.action = 'launch' AND u.allowed AND r.status NOT IN ('succeeded', 'failed', 'canceled'))
+			JOIN workflow_runs r ON r.id = u.run_id WHERE s.asked_message_id = m.id AND u.action = 'launch' AND u.allowed AND `+runOpen+`)
 		  AND NOT EXISTS (SELECT 1 FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 				CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at) k
 			JOIN bot_turns s ON s.id = k.turn_id LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 			WHERE p.account_id = m.account_id AND p.created_at >= m.created_at AND s.asked_message_id = m.id
-			  AND (p.status = 'pending' OR r.status NOT IN ('succeeded', 'failed', 'canceled')))
+			  AND (p.status = 'pending' OR `+runOpen+`))
 		LIMIT $4`, now.Add(-silentWithin), now.Add(-silentAfter), now, engineBatch)
 	if err != nil {
 		return err
