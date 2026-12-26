@@ -71,8 +71,8 @@ function useCheer(said: string): boolean {
   useEffect(() => {
     if (said === was.current) return;
     was.current = said;
+    setCheer(said !== ""); // and no longer once the newest message is not the bot's
     if (!said) return;
-    setCheer(true);
     const timer = setTimeout(() => setCheer(false), CHEER_MS);
     return () => clearTimeout(timer);
   }, [said]);

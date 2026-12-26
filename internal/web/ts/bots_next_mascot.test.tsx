@@ -97,6 +97,21 @@ test("an avatar thinks while its bot works, sleeps while it is paused, and is ha
   expect([host.querySelector("svg")?.getAttribute("data-mascot"), host.textContent]).toEqual(["orb", "★"]);
 });
 
+test("an avatar stops being happy when the newest message is no longer its bot's", async () => {
+  const mood = (over: Partial<BotRosterRow>): string | null | undefined => {
+    show(createElement(Avatar, { bot: bot(over) }));
+    return host.querySelector("svg")?.getAttribute("data-mood");
+  };
+  mood({ lastMessageRole: "bot", lastMessageAt: "2026-01-01T00:00:00Z" });
+  await settle();
+  mood({ lastMessageRole: "bot", lastMessageAt: "2026-01-01T00:01:00Z" });
+  await settle();
+  expect(host.querySelector("svg")?.getAttribute("data-mood")).toBe("happy");
+  mood({ lastMessageRole: "user", lastMessageAt: "2026-01-01T00:01:01Z" }); // answered before the moment was over
+  await settle();
+  expect(host.querySelector("svg")?.getAttribute("data-mood")).toBe("idle");
+});
+
 test("New bot: a name is enough; what is picked shows at once and is sent", async () => {
   show(createElement(NewBot, { onClose: () => {} }));
   await settle();
