@@ -199,7 +199,7 @@ const boundaryMove = `b.kind='next' AND b.step+1=b.to_step AND b.to_step=$6
 
 // A new writer cannot infer the outcome of a current-step tool call. The
 // original session retains its context but must still wait for terminal tools.
-func quotaSafety(ctx context.Context, tx pgx.Tx, r run, now time.Time, inPlace, manual bool) (string, error) {
+func quotaSafety(ctx context.Context, tx pgx.Tx, r run, now time.Time, expectedSeq int, inPlace, manual bool) (string, error) {
 	q := r.Recovery
 	var fresh, blocked, pending bool
 	var status, observation string
@@ -239,7 +239,7 @@ func quotaSafety(ctx context.Context, tx pgx.Tx, r run, now time.Time, inPlace, 
  EXISTS(SELECT FROM members m JOIN agents a ON a.host=$2 AND a.id=m.id WHERE a.status NOT IN ('idle','closed') OR a.attention_reason='permission')
  OR EXISTS(SELECT FROM permission_resolutions p JOIN members m ON m.id=p.agent_id WHERE p.host=$2 AND p.status IN ('pending','error','stuck') AND p.cleared_at IS NULL)
  OR EXISTS(SELECT FROM commands c JOIN members m ON m.id=c.args->>'agentId' WHERE c.host=$2 AND c.status IN ('queued','sent','running'))`,
-		r.ID, r.Host, r.WorkspaceID, q.Old, q.Seq, q.Step, q.Epoch, q.Model, q.Phase != "waiting", inPlace, manual && inPlace, q.Turn, q.At).Scan(&ambiguous, &busy)
+		r.ID, r.Host, r.WorkspaceID, q.Old, expectedSeq, q.Step, q.Epoch, q.Model, q.Phase != "waiting", inPlace, manual && inPlace, q.Turn, q.At).Scan(&ambiguous, &busy)
 	if err != nil {
 		return "", err
 	}
@@ -326,7 +326,20 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 			return wait("held", "Unexpected handoff command.")
 		}
 	}
-	empty, returned, err := quotaMeter(ctx, tx, r, now, q.At)
+	// A direct Paseo turn can advance the original session during the wait.
+	// Only manual Resume may follow it. Require readings after that turn and
+	// recheck its position in the same epoch without moving the saved fence.
+	expectedSeq, meterAfter := q.Seq, q.At
+	if manual && q.Phase == "waiting" {
+		err := tx.QueryRow(ctx, `SELECT seq_start,at FROM transcript_entries
+ WHERE host=$1 AND agent_id=$2 AND seq_start>$3 AND at>$4 AND turn_id<>'' AND turn_id<>$5
+ AND provider='antigravity' AND kind IN ('assistant_message','tool_call')
+ ORDER BY seq_start DESC LIMIT 1`, r.Host, q.Old, q.Seq, q.At, q.Turn).Scan(&expectedSeq, &meterAfter)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	empty, returned, err := quotaMeter(ctx, tx, r, now, meterAfter)
 	if err != nil {
 		return err
 	}
@@ -334,7 +347,7 @@ func (e *Engine) recheckQuota(ctx context.Context, tx pgx.Tx, r run, manual bool
 	if manual && q.Phase == "waiting" && !returned {
 		return wait(q.Phase, "The original model needs fresh quota before Resume.")
 	}
-	if why, err := quotaSafety(ctx, tx, r, now, inPlace, manual); err != nil {
+	if why, err := quotaSafety(ctx, tx, r, now, expectedSeq, inPlace, manual); err != nil {
 		return err
 	} else if why != "" {
 		return wait(q.Phase, why)

@@ -196,6 +196,98 @@ func TestOrchestratorQuotaResync(t *testing.T) {
 	f.phase("resumed")
 }
 
+func TestOrchestratorQuotaNewerTurn(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"worked", "exhausted again", "unfinished tool", "failed archive", "restored original"} {
+		t.Run(name, func(t *testing.T) {
+			f := newQuotaRun(t, false)
+			exhausted := name == "exhausted again"
+			if exhausted {
+				f.exec(`UPDATE workflow_runs SET orchestrator_recovery='{"phase":"resumed","old":"first"}'`)
+			}
+			f.pass()
+			archives := 0
+			switch name {
+			case "failed archive", "restored original":
+				f.pass()
+				f.phase("archiving")
+				archives = 1
+				agents := f.rep.Paseo.Agents
+				if name == "failed archive" {
+					failCommand(t, f.b, f.b.command(), "archive failed")
+					f.clock.Add(time.Second)
+				} else {
+					succeed(t, f.b, f.b.command(), "{}")
+					f.rep.Paseo.Agents = agents[1:]
+					f.clock.Add(12 * time.Minute)
+				}
+				f.pass()
+				f.phase("held")
+				f.rep.Paseo.Agents = agents
+				f.report()
+			case "exhausted again":
+				f.phase("held")
+				f.meter(10) // Healthy observations before the next failure no longer suffice.
+			default:
+				f.phase("waiting")
+			}
+			checkCommands := func(messages int) {
+				t.Helper()
+				if f.count("archive_agent") != archives || f.count("create_agent") != 0 || f.count("send_message") != messages {
+					t.Fatalf("expected %d archives, no creation and %d messages", archives, messages)
+				}
+			}
+
+			// A direct session turn has no Intelligence command or continuation.
+			f.clock.Add(time.Minute)
+			f.exec(`INSERT INTO transcript_entries(host,agent_id,provider,seq_start,seq_end,turn_id,at,received_at,item)
+ SELECT host,agent_id,provider,n,n,'later',$1,$1,
+ CASE WHEN n=5 THEN '{"type":"user_message","text":"Check progress"}'::jsonb
+ WHEN $2 THEN item || '{"messageId":"step-7"}'
+ ELSE '{"type":"assistant_message","text":"The receipt is saved."}'::jsonb END
+ FROM transcript_entries CROSS JOIN (VALUES(5),(7)) entries(n) WHERE seq_start=4`, f.clock.Now(), exhausted)
+			f.concurrentPass()
+			checkCommands(1)
+			f.move("first", `{"move":"next"}`, 409)
+			if err := f.operator(); err == nil {
+				t.Fatal("resumed without quota readings after exhaustion")
+			}
+			f.meter(10)
+			f.concurrentPass()
+			checkCommands(1)
+			if name == "unfinished tool" {
+				f.exec(`INSERT INTO transcript_entries(host,agent_id,provider,seq_start,seq_end,turn_id,at,received_at,item)
+ SELECT host,agent_id,provider,6,6,turn_id,at,received_at,'{"type":"tool_call","name":"run_command","status":"running"}'
+ FROM transcript_entries WHERE seq_start=7`)
+				for _, status := range []string{"running", "unknown"} {
+					f.exec(`UPDATE transcript_entries SET item=jsonb_set(item,'{status}',to_jsonb($1::text)) WHERE seq_start=6`, status)
+					if err := f.operator(); err == nil {
+						t.Fatalf("resumed with %s tool", status)
+					}
+					checkCommands(1)
+				}
+				f.exec(`UPDATE transcript_entries SET item=jsonb_set(item,'{status}','"completed"') WHERE seq_start=6`)
+			}
+			if err := f.operator(); err != nil {
+				t.Fatal(err)
+			}
+			f.phase("resumed")
+			c := f.b.command()
+			var a hostclient.AgentArgs
+			if c.Kind != "send_message" || json.Unmarshal(c.Args, &a) != nil || a.AgentID != "first" {
+				t.Fatal("expected a continuation in the original session")
+			}
+			succeed(t, f.b, c, "{}")
+			if err := f.operator(); err == nil {
+				t.Fatal("accepted duplicate Resume")
+			}
+			f.move("first", `{"move":"next","summary":"Verified receipt"}`, 200)
+			f.concurrentPass()
+			checkCommands(2) // The initial continuation and one manual resume.
+		})
+	}
+}
+
 func TestOrchestratorQuotaBoundarySafety(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"compound", "separate", "wrong run", "failed", "wrong result", "duplicate", "late", "substitution"} {

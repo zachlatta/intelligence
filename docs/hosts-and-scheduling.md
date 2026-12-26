@@ -111,6 +111,8 @@ An explicit model stays pinned. Once both quota windows are freshly above reserv
 original eligible session can continue with its own context, including completed and
 failed tools. It must still be live and idle on the connected host, with no active
 workers, outstanding permissions, unfinished tools or pending commands.
+After a newer turn in the same idle session, use **Resume** once fresh readings confirm
+quota is back, tools and workers have finished and no permissions or commands are pending.
 
 For a group, within ten minutes of confirmed exhaustion the watchdog can archive the
 idle original once. Any current-step tool blocks a switch except the one successful,

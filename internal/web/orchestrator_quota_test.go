@@ -276,7 +276,9 @@ func TestOrchestratorQuotaHandoff(t *testing.T) {
 		t.Fatal("stale agent can be reactivated", len(cmds), err)
 	}
 	f.move("second", `{"move":"next","summary":"Verified receipt"}`, 200)
-	f.move("second", `{"move":"next","summary":"Reported"}`, 200)
+	// The replacement must still report the checkout at the finish gate.
+	f.move("second", `{"move":"next","summary":"Reported"}`, 409)
+	f.move("second", `{"move":"next","summary":"Reported","finish":{"noCode":true}}`, 200)
 	if r := readRun(t, f.h, f.id); r["status"] != "succeeded" || r["step"] != float64(2) || f.actions != 1 {
 		t.Fatal(r, f.actions)
 	}
