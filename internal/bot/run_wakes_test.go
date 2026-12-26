@@ -21,7 +21,7 @@ func newRunsFixture(t *testing.T, ownerMain bool) *runsFixture {
 	if ownerMain {
 		f.b = f.onBot("helper", "Helper")
 	} else {
-		f.b = f.bot(f.ann, "helper")
+		f.b = f.botOff(f.ann, "helper")
 	}
 	f.workflow = f.str(`INSERT INTO workflows (account_id, name, description, version, created_at, updated_at)
 		VALUES ($1, 'Example Task', '', 1, now(), now()) RETURNING id::text`, f.ann)
