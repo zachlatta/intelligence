@@ -1,0 +1,31 @@
+# The merge queue (README, Merge queue): signed changes that merge cleanly go live together, as a train.
+#
+#   mode off|shadow|land    shadow: trains are planned and shown on /queue, and nothing is pushed
+#   solo <path> # <why>     a change of this path goes in a train of its own
+#
+# A path ending in / is a folder and all in it; * matches within one name. Read on main: a run's own
+# copy decides nothing. Keep the solo list short: each line makes trains smaller.
+mode shadow
+
+# Login.
+solo internal/accounts/ # who can sign in, and what each account reads
+solo internal/web/auth.go # whose request it is
+
+# Secrets.
+solo internal/secretbroker/ # hands out secrets and GitHub write tokens
+solo internal/secretbox/ # seals every stored secret
+solo internal/runcreds/ # what a run's container may ask for
+
+# Approvals.
+solo internal/workflow/agent_tokens.go # what an agent may approve
+solo internal/workflow/agent_token_proposals.go # approves proposals for an agent
+solo internal/workflow/signoff.go # when a change needs a person's sign-off
+solo internal/workflow/signoff_hold.go # keeps which commit was signed off
+
+# The code that lands and pushes.
+solo internal/workflow/land.go # decides what lands
+solo internal/workflow/land_rule.go # says whether a sign-off still holds
+solo internal/runner/land*.go # rebases, compares and pushes
+solo internal/workflow/merge_queue*.go # keeps the queue
+solo internal/runner/queue_*.go # plans the trains
+solo .intelligence/ # the rules changes land under

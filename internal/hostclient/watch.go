@@ -21,13 +21,15 @@ import (
 // it reads them once per connection, then applies the updates the daemon pushes. When the
 // connection ends it reports why and dials again.
 type Watcher struct {
-	Dial        func(ctx context.Context) (*paseo.Client, error)
-	RetryEvery  time.Duration // between dial attempts; default 5s
-	ConnectWait time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
-	TurnPoll    time.Duration // between checks for a turn to end before archiving or parking; default 1s
-	StopQuiet   time.Duration // how long stop_run_agents looks on after its last interrupt; default 30s
-	StopLimit   time.Duration // the longest it looks in all; default 2m
-	Now         func() time.Time
+	// QueuePlanner plans merge queues' trains (queueplan.go); nil: this host plans none.
+	QueuePlanner *QueuePlanner
+	Dial         func(ctx context.Context) (*paseo.Client, error)
+	RetryEvery   time.Duration // between dial attempts; default 5s
+	ConnectWait  time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
+	TurnPoll     time.Duration // between checks for a turn to end before archiving or parking; default 1s
+	StopQuiet    time.Duration // how long stop_run_agents looks on after its last interrupt; default 30s
+	StopLimit    time.Duration // the longest it looks in all; default 2m
+	Now          func() time.Time
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.
 	Tags func(workspaceID string) ([]string, error)

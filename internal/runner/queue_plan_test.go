@@ -1,0 +1,527 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testQueueFile = "# how this repository's changes land\nmode shadow\nsolo login/ # signs people in\nsolo land.go # lands and pushes\n"
+
+// planRig is a landRig whose main turned the merge queue on, and the runs' signed changes.
+type planRig struct {
+	*landRig
+	dir   string // the host's queue directory
+	runs  int
+	items []PlanItem
+	files map[string]string // bundle id -> file
+}
+
+func newPlanRig(t *testing.T, extra map[string]string) *planRig {
+	t.Helper()
+	g := &planRig{landRig: newLandRig(t, ""), dir: t.TempDir(), files: map[string]string{}}
+	files := map[string]string{QueueFile: testQueueFile, LandListFile: testLandList, "app.txt": manyLines(nil), "README.md": manyLines(nil),
+		"core/a.txt": "a\n", "internal/db/migrations/20260101T0000_first.sql": "CREATE TABLE first (id int);\n"}
+	for p, body := range extra {
+		files[p] = body
+	}
+	g.moveMain("files", files)
+	return g
+}
+
+// signed is a run's change, one commit for each of edits, signed off on main as it is now, handed over in a bundle.
+func (g *planRig) signed(name string, edits ...map[string]string) *PlanItem {
+	g.t.Helper()
+	g.runs++
+	work := filepath.Join(g.t.TempDir(), "work")
+	gitT(g.t, filepath.Dir(work), "clone", "-q", g.remote, work)
+	for i, files := range edits {
+		g.commit(work, fmt.Sprintf("%s %d", name, i+1), files)
+	}
+	return g.handOver(work)
+}
+
+func (g *planRig) handOver(work string) *PlanItem {
+	g.t.Helper()
+	head, base, patch, err := WorktreeChange(context.Background(), g.env(), work)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	b, err := ChangeBundle(context.Background(), g.env(), work, base, head, MaxChangeBundle)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	n := len(g.items) + 1
+	id := fmt.Sprintf("%08d-0000-4000-8000-000000000001", n)
+	g.files[id] = filepath.Join(g.t.TempDir(), "bundle")
+	if err := os.WriteFile(g.files[id], b, 0o600); err != nil {
+		g.t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	g.items = append(g.items, PlanItem{RunID: fmt.Sprintf("%08d-0000-4000-8000-000000000000", n), Sha: head, Base: base, Patch: patch,
+		Bundle: id, Bytes: int64(len(b)), SHA256: hex.EncodeToString(sum[:])})
+	return &g.items[len(g.items)-1]
+}
+
+func (g *planRig) request() PlanRequest {
+	return PlanRequest{Remote: g.remote, Branch: "main", Items: g.items}
+}
+
+func (g *planRig) plan(tweak func(*PlanOptions)) PlanResult {
+	g.t.Helper()
+	o := PlanOptions{Dir: g.dir, Env: g.env(), Now: func() time.Time { return time.Date(2026, 1, 5, 10, 0, 0, 0, time.UTC) },
+		Bundle: func(_ context.Context, id string) (string, error) { return g.files[id], nil }}
+	if tweak != nil {
+		tweak(&o)
+	}
+	res, err := PlanQueue(context.Background(), g.request(), o)
+	if err != nil {
+		g.t.Fatalf("PlanQueue: %v", err)
+	}
+	return res
+}
+
+// cars are the runs of train i by their number.
+func cars(res PlanResult, i int) []int {
+	if i >= len(res.Trains) {
+		return nil
+	}
+	var out []int
+	for _, c := range res.Trains[i].Items {
+		out = append(out, runNumber(c.RunID))
+	}
+	return out
+}
+
+func runNumber(id string) (n int) {
+	_, _ = fmt.Sscanf(id, "%d-", &n)
+	return n
+}
+
+func outcome(t *testing.T, res PlanResult, run int) PlanOutcome {
+	t.Helper()
+	all := slices.Clone(res.Out)
+	for _, tr := range res.Trains {
+		all = append(all, tr.Items...)
+	}
+	for _, o := range all {
+		if runNumber(o.RunID) == run {
+			return o
+		}
+	}
+	t.Fatalf("no outcome of change %d in %+v", run, res)
+	return PlanOutcome{}
+}
+
+func wantCars(t *testing.T, res PlanResult, i int, want ...int) {
+	t.Helper()
+	if got := cars(res, i); !slices.Equal(got, want) {
+		t.Fatalf("train %d has changes %v, want %v\n%+v", i+1, got, want, res)
+	}
+}
+
+func line(i int, s string) map[string]string {
+	return map[string]string{"app.txt": manyLines(map[int]string{i: s})}
+}
+
+func TestPlanPutsFiveChangesInOneTrain(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	for i := range 5 {
+		name := fmt.Sprintf("part-%d.txt", i+1)
+		g.signed(name, map[string]string{name: "one\n"}, map[string]string{name: "one\ntwo\n"})
+	}
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1, 2, 3, 4, 5)
+	if len(res.Trains) != 1 || len(res.Out) != 0 || res.Mode != QueueShadow || res.Base != g.remoteMain() {
+		t.Fatalf("plan %+v", res)
+	}
+	at := res.Base
+	for _, c := range res.Trains[0].Items {
+		if c.Base != at || c.Commits != 2 || c.SecondReview || c.SoloWhy != "" {
+			t.Fatalf("change %+v does not follow %s with its own two commits", c, at)
+		}
+		at = c.Tip
+	}
+	if res.Trains[0].Tip != at {
+		t.Fatalf("the train's tip is %s, its last change's %s", res.Trains[0].Tip, at)
+	}
+}
+
+func TestPlanLeavesOutOnlyTheChangeThatConflicts(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", line(3, "one"))
+	g.signed("two", map[string]string{"two.txt": "2\n"})
+	g.signed("three", map[string]string{"app.txt": manyLines(map[int]string{3: "three"}), "three.txt": "3\n"})
+	g.signed("four", line(20, "four"))
+	g.signed("five", map[string]string{"five.txt": "5\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1, 2, 4, 5)
+	out := outcome(t, res, 3)
+	if out.State != PlanConflict || !slices.Equal(out.Files, []string{"app.txt"}) || !strings.Contains(out.Why, "app.txt") || len(res.Out) != 1 {
+		t.Fatalf("the third change is %+v (out: %d)", out, len(res.Out))
+	}
+	if !slices.Equal(out.With, []string{g.items[0].RunID}) {
+		t.Fatalf("it conflicts with %v, want the first change", out.With)
+	}
+}
+
+func TestPlanNamesAConflictWithMain(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", line(3, "one"))
+	g.signed("two", map[string]string{"two.txt": "2\n"})
+	g.moveMain("someone else", line(3, "main"))
+	res := g.plan(nil)
+	wantCars(t, res, 0, 2)
+	if out := outcome(t, res, 1); out.State != PlanConflict || len(out.With) != 0 || !strings.Contains(out.Why, "main") {
+		t.Fatalf("the first change is %+v", out)
+	}
+}
+
+func TestPlanNeverTakesAnEditAfterTheSignoff(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	signed := *g.signed("one", map[string]string{"one.txt": "1\n"})
+	g.signed("two", map[string]string{"two.txt": "2\n"})
+	// The bundle that came holds another commit than the signed one.
+	edited := g.signed("one", map[string]string{"one.txt": "1\nand more\n"})
+	other := *edited
+	g.items = g.items[:2]
+	g.items[0].Bundle, g.items[0].Bytes, g.items[0].SHA256 = other.Bundle, other.Bytes, other.SHA256
+	res := g.plan(nil)
+	wantCars(t, res, 0, 2)
+	if out := outcome(t, res, 1); out.State != PlanEdited {
+		t.Fatalf("another commit than the signed one: %+v", out)
+	}
+	// The commit is the one named, and its patch is not the one that was signed.
+	g.items[0] = other
+	g.items[0].RunID, g.items[0].Patch = signed.RunID, signed.Patch
+	res = g.plan(nil)
+	wantCars(t, res, 0, 2)
+	if out := outcome(t, res, 1); out.State != PlanEdited || !strings.Contains(out.Why, "one.txt") {
+		t.Fatalf("another patch than the signed one: %+v", out)
+	}
+	// What came is not what was handed over.
+	g.items[0] = signed
+	g.items[0].SHA256 = strings.Repeat("0", 64)
+	if out := outcome(t, g.plan(nil), 1); out.State != PlanNoCommits {
+		t.Fatalf("a bundle with another checksum: %+v", out)
+	}
+}
+
+func TestPlanOrdersMigrationsAfterMainsNewest(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{dir + "20260102T0000_plants.sql": "CREATE TABLE plants (id int);\n",
+		dir + "20260102T0001_pots.sql": "CREATE TABLE pots (id int);\n", "one.go": "// see 20260102T0000_plants\n"})
+	g.signed("two", map[string]string{dir + "20260102T0002_beds.sql": "ALTER TABLE first ADD COLUMN bed text;\n"})
+	g.signed("three", map[string]string{"three.txt": "3\n"})
+	g.moveMain("a newer migration", map[string]string{dir + "20260105T1000_newer.sql": "SELECT 1;\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1, 2, 3)
+	want := [][]MigrationMove{
+		{{From: "20260102T0000_plants.sql", To: "20260105T1001_plants.sql"}, {From: "20260102T0001_pots.sql", To: "20260105T1002_pots.sql"}},
+		{{From: "20260102T0002_beds.sql", To: "20260105T1003_beds.sql"}}, nil}
+	for i, c := range res.Trains[0].Items {
+		if !slices.Equal(c.Migrations, want[i]) {
+			t.Fatalf("change %d moves %v, want %v", i+1, c.Migrations, want[i])
+		}
+	}
+	repo := g.repo()
+	tip := res.Trains[0].Tip
+	if got := gitT(t, repo, "show", tip+":one.go"); !strings.Contains(got, "20260105T1001_plants") {
+		t.Fatalf("a reference keeps the old name: %q", got)
+	}
+	if got := gitT(t, repo, "ls-tree", "--name-only", tip, dir); strings.Contains(got, "20260102T") {
+		t.Fatalf("the old names are still there:\n%s", got)
+	}
+	if n := strings.TrimSpace(gitT(t, repo, "rev-list", "--count", res.Base+".."+tip)); n != "3" {
+		t.Fatalf("the train has %s commits, want each change's own one", n)
+	}
+}
+
+// repo is the host's own copy of the repository.
+func (g *planRig) repo() string { return queueRepoDir(g.dir, g.remote) }
+
+func TestPlanLeavesOutAMigrationTheLiveVersionCannotRunOn(t *testing.T) {
+	t.Parallel()
+	const dir = "internal/db/migrations/"
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{dir + "20260102T0000_drop.sql": "ALTER TABLE first DROP COLUMN id;\n"})
+	g.signed("two", map[string]string{"two.txt": "2\n"})
+	g.signed("three", map[string]string{dir + "20260102T0002_empty.sql": "DELETE FROM first;\n"})
+	g.signed("four", map[string]string{dir + "20260101T0000_first.sql": "CREATE TABLE first (id bigint);\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 2)
+	wantCars(t, res, 1, 3)
+	if out := outcome(t, res, 1); out.State != PlanSchema || !strings.Contains(out.Why, "DROP COLUMN") {
+		t.Fatalf("a dropped column: %+v", out)
+	}
+	if out := outcome(t, res, 3); !strings.Contains(out.SoloWhy, "DELETE") {
+		t.Fatalf("a change that deletes rows is not alone: %+v", out)
+	}
+	if out := outcome(t, res, 4); out.State != PlanSchema {
+		t.Fatalf("an edited migration that already ran: %+v", out)
+	}
+}
+
+func TestMigrationProblems(t *testing.T) {
+	t.Parallel()
+	for sql, want := range map[string][2]string{
+		"CREATE TABLE a (id int); ALTER TABLE a DROP COLUMN id;": {}, // its own table
+		"ALTER TABLE a ADD COLUMN b text NOT NULL DEFAULT '';":   {},
+		"ALTER TABLE a ADD COLUMN b text NOT NULL;":              {"NOT NULL", ""},
+		"-- DROP TABLE a;\nSELECT 'DROP TABLE a';":               {},
+		"DROP TABLE IF EXISTS a;":                                {"DROP TABLE", ""},
+		"ALTER TABLE a RENAME COLUMN b TO c;":                    {"RENAME", ""},
+		"ALTER TABLE a RENAME TO c;":                             {"RENAME", ""},
+		"ALTER TABLE ONLY public.a ALTER COLUMN b TYPE bigint;":  {"TYPE", ""},
+		"ALTER TABLE a ALTER COLUMN b SET NOT NULL;":             {"SET NOT NULL", ""},
+		"DROP VIEW v; CREATE VIEW v AS SELECT 1;":                {},
+		"DROP VIEW v;":          {"DROP VIEW", ""},
+		"DROP FUNCTION f(int);": {"DROP FUNCTION", ""},
+		"DELETE FROM a;":        {"", "DELETE"},
+		"TRUNCATE a;":           {"", "TRUNCATE"},
+		"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS $$ DELETE FROM a; $$;":                           {},
+		"ALTER TABLE a DROP CONSTRAINT IF EXISTS c; ALTER TABLE a ADD CONSTRAINT c CHECK (b IN ('x','y'))": {},
+		"ALTER TABLE a ADD COLUMN x int, DROP COLUMN y;":                                                   {"DROP COLUMN", ""},
+	} {
+		breaks, keeps := MigrationProblems(sql)
+		if (breaks != "") != (want[0] != "") || !strings.Contains(breaks, want[0]) || (keeps != "") != (want[1] != "") || !strings.Contains(keeps, want[1]) {
+			t.Errorf("%s\n\tbreaks %q, cannot be undone %q; want %q", sql, breaks, keeps, want)
+		}
+	}
+}
+
+func TestPlanPutsSoloChangesInTrainsOfTheirOwn(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{"one.txt": "1\n"})
+	g.signed("two", map[string]string{"login/session.go": "package login\n"})
+	g.signed("three", map[string]string{"three.txt": "3\n"})
+	g.signed("four", map[string]string{"four.txt": "4\n"}).SoloWhy = "moves every garden"
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1, 3)
+	wantCars(t, res, 1, 2)
+	if two := res.Trains[1]; !strings.Contains(two.SoloWhy, "signs people in") || !strings.Contains(two.SoloWhy, "login/") || two.Base != res.Trains[0].Tip {
+		t.Fatalf("the next train %+v", two)
+	}
+	if out := outcome(t, res, 4); out.State != PlanLater || !strings.Contains(out.SoloWhy, "moves every garden") {
+		t.Fatalf("the owner's own mark: %+v", out)
+	}
+	// First in line, it is the first train by itself.
+	g.items[0], g.items[1] = g.items[1], g.items[0]
+	res = g.plan(nil)
+	wantCars(t, res, 0, 2)
+	wantCars(t, res, 1, 1, 3)
+}
+
+// Changes that merge cleanly and stay the signed ones come out again cleanly too, as far as Git goes. So
+// the plan is told of a conflict here, and TestRevertConflicts finds one with Git.
+func TestPlanPutsAChangeAloneWhenTakingItBackConflicts(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	for _, n := range []string{"one.txt", "two.txt", "three.txt"} {
+		g.signed(n, map[string]string{n: "x\n"})
+	}
+	res := g.plan(func(o *PlanOptions) {
+		o.takeBack = func(ctx context.Context, env []string, repo, tip, from, to string) ([]string, error) {
+			files, err := revertConflicts(ctx, env, repo, tip, from, to)
+			if changed, _ := changedPaths(ctx, env, repo, from, to); slices.Contains(changed, "two.txt") && to != tip {
+				files = append(files, "two.txt", "README.md", "internal/db/migrations/20260101T0000_first.sql")
+			}
+			return files, err
+		}
+	})
+	wantCars(t, res, 0, 1, 3)
+	wantCars(t, res, 1, 2)
+	if why := res.Trains[1].SoloWhy; !strings.Contains(why, "taking it back") || !strings.Contains(why, "two.txt") || strings.Contains(why, "README") {
+		t.Fatalf("the second change is alone because %q", why)
+	}
+}
+
+func TestRevertConflicts(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	work := filepath.Join(t.TempDir(), "work")
+	gitT(t, filepath.Dir(work), "clone", "-q", g.remote, work)
+	base := gitT(t, work, "rev-parse", "HEAD")
+	one := g.commit(work, "one", line(3, "one"))
+	two := g.commit(work, "two", line(3, "one and two"))
+	three := g.commit(work, "three", map[string]string{"three.txt": "3\n"})
+	for _, tt := range []struct {
+		from, to string
+		want     []string
+	}{{base, one, []string{"app.txt"}}, {one, two, nil}, {base, two, nil}, {two, three, nil}} {
+		got, err := revertConflicts(context.Background(), g.env(), work, three, tt.from, tt.to)
+		if err != nil || !slices.Equal(got, tt.want) {
+			t.Errorf("taking %s..%s back conflicts in %v (%v), want %v", short(tt.from), short(tt.to), got, err, tt.want)
+		}
+	}
+}
+
+// A change signed on top of another run's unlanded commits is not the signed one once those are in the
+// train before it: today's rule for a land, which the plan keeps.
+func TestPlanSendsAStackedChangeBack(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", line(3, "one"))
+	work := filepath.Join(t.TempDir(), "stacked")
+	gitT(t, filepath.Dir(work), "clone", "-q", g.remote, work)
+	g.commit(work, "the same as one", line(3, "one"))
+	g.commit(work, "two 1", line(3, "one and two"))
+	g.handOver(work)
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1)
+	if out := outcome(t, res, 2); out.State != PlanChanged || !strings.Contains(out.Why, "app.txt") {
+		t.Fatalf("the stacked change is %+v", out)
+	}
+}
+
+func TestPlanMarksASecondReview(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", line(3, "one"))
+	g.signed("two", line(20, "two"))
+	g.signed("three", map[string]string{"core/three.txt": "3\n"})
+	g.signed("four", map[string]string{"four.txt": "4\n"})
+	g.moveMain("the risk list", map[string]string{"core/a.txt": "b\n"})
+	res := g.plan(nil)
+	wantCars(t, res, 0, 1, 2, 3, 4) // the risk list on both sides puts no change alone
+	for i, want := range []string{"", "app.txt", "risk list", ""} {
+		c := res.Trains[0].Items[i]
+		if c.SecondReview != (want != "") || !strings.Contains(c.ReviewWhy, want) {
+			t.Errorf("change %d: second review %v because %q, want %q", i+1, c.SecondReview, c.ReviewWhy, want)
+		}
+	}
+}
+
+func TestPlanLeavesOutWhatMainHas(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{"one.txt": "1\n"})
+	g.moveMain("the same from someone else", map[string]string{"one.txt": "1\n"})
+	if out := outcome(t, g.plan(nil), 1); out.State != PlanOnMain {
+		t.Fatalf("a change main has: %+v", out)
+	}
+}
+
+func TestPlanFollowsTheFileOnMain(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ name, file, mode, says string }{
+		{"off", "mode off\n", QueueOff, ""},
+		{"none", "", QueueOff, ""},
+		{"bad", "mode shadow\nlogin alone\n", QueueOff, "line 2"},
+		{"no reason", "mode shadow\nsolo login/\n", QueueOff, "reason"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newPlanRig(t, map[string]string{QueueFile: tt.file})
+			if tt.file == "" {
+				gitT(t, g.clone, "pull", "-q", "--rebase", "origin", "main")
+				gitT(t, g.clone, "rm", "-q", QueueFile)
+				gitT(t, g.clone, "commit", "-q", "-m", "no queue")
+				gitT(t, g.clone, "push", "-q", "origin", "HEAD:main")
+			}
+			g.signed("one", map[string]string{"one.txt": "1\n", QueueFile: "mode shadow\n"}) // a run's own file decides nothing
+			res := g.plan(nil)
+			if res.Mode != tt.mode || len(res.Trains) != 0 || !strings.Contains(res.ConfigError, tt.says) || (tt.says == "") != (res.ConfigError == "") {
+				t.Fatalf("plan %+v", res)
+			}
+		})
+	}
+}
+
+func TestPlanSaysNothingChanged(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{"one.txt": "1\n"})
+	first := g.plan(nil)
+	req := g.request()
+	req.SinceBase = first.Base
+	o := PlanOptions{Dir: g.dir, Env: g.env(), Bundle: func(context.Context, string) (string, error) {
+		t.Error("an unchanged plan reads a bundle")
+		return "", nil
+	}}
+	res, err := PlanQueue(context.Background(), req, o)
+	if err != nil || !res.Unchanged || res.Base != first.Base {
+		t.Fatalf("%+v, %v", res, err)
+	}
+}
+
+// Shadow mode pushes nothing, and its copy of the repository has nowhere to push to.
+func TestPlanNeverPushes(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	g.signed("one", map[string]string{"one.txt": "1\n"})
+	g.signed("two", map[string]string{"login/x.go": "package login\n"})
+	log := filepath.Join(t.TempDir(), "git.log")
+	before := gitT(t, g.remote, "for-each-ref")
+	res := g.plan(func(o *PlanOptions) { o.Env = append(o.Env, "GIT_TRACE="+log) }) // every git command, and those git runs
+	wantCars(t, res, 0, 1)
+	said, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(said), "\n") {
+		if f := strings.Fields(l); slices.Contains(f, "push") || slices.Contains(f, "send-pack") || slices.Contains(f, "receive-pack") {
+			t.Error(l)
+		}
+	}
+	if !strings.Contains(string(said), "fetch") || !strings.Contains(string(said), "rebase") {
+		t.Fatalf("the plan's git commands were not seen:\n%s", said)
+	}
+	if after := gitT(t, g.remote, "for-each-ref"); after != before {
+		t.Errorf("the repository's refs moved:\n%s\n%s", before, after)
+	}
+	if got := strings.TrimSpace(gitT(t, g.repo(), "remote")); got != "" {
+		t.Errorf("the queue's copy has a remote: %q", got)
+	}
+}
+
+func TestChangeBundleIsBounded(t *testing.T) {
+	t.Parallel()
+	g := newPlanRig(t, nil)
+	work := filepath.Join(t.TempDir(), "work")
+	gitT(t, filepath.Dir(work), "clone", "-q", g.remote, work)
+	base := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
+	if _, err := ChangeBundle(context.Background(), g.env(), work, base, base, MaxChangeBundle); err == nil {
+		t.Error("a bundle of no commits")
+	}
+	head := g.commit(work, "one", map[string]string{"one.txt": "1\n"})
+	if _, err := ChangeBundle(context.Background(), g.env(), work, base, head, 10); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("a bundle over the limit: %v", err)
+	}
+}
+
+// This repository's own file parses, and each path it names is one that is here.
+func TestThisRepositorysQueueFile(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile(filepath.Join("..", "..", QueueFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := ParseQueueFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Mode != QueueShadow || len(c.Solo) == 0 {
+		t.Fatalf("%+v", c)
+	}
+	for _, r := range c.Solo {
+		found, err := filepath.Glob(filepath.Join("..", "..", strings.TrimSuffix(r.Path, "/")))
+		if err != nil || len(found) == 0 {
+			t.Errorf("solo %s names nothing here", r.Path)
+		}
+	}
+}

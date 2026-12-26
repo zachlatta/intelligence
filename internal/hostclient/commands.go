@@ -21,6 +21,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/promptcache"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // A Command is something the server asks a host to do to its Paseo daemon. The server queues it
@@ -262,6 +263,8 @@ type CommandResult struct {
 	StopRun              *StopRunResult      `json:"stopRun,omitempty"`         // stop_run_agents: what it stopped and left alone
 
 	SessionUpload *SessionUploadResult `json:"sessionUpload,omitempty"` // devbox_upload_sessions: how the last upload ended
+
+	QueuePlan *runner.PlanResult `json:"queuePlan,omitempty"` // merge_queue_plan: the trains
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -474,6 +477,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		return parseRunContainer(kind, decode) // run_containers.go
 	case BotTurnStartKind, BotWorkspaceCollectKind, BotGateRunKind:
 		return parseBot(kind, decode) // bots.go
+	case MergeQueuePlanKind:
+		return parseQueuePlan(decode) // queueplan.go
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -541,6 +546,10 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return CommandResult{}, errors.New("devbox_push_branch: empty worktree directory")
 		}
 		return CommandResult{WorkspaceID: a.WorkspaceID}, pushWorktreeBranch(ctx, dir, a.Branch)
+	}
+	if a, ok := parsed.(runner.PlanRequest); ok {
+		plan, err := w.QueuePlanner.plan(ctx, cmd.ID, a) // queueplan.go
+		return CommandResult{QueuePlan: plan}, err
 	}
 	if isBotKind(cmd.Kind) {
 		return w.executeBot(ctx, cmd, parsed) // bots.go
@@ -1279,7 +1288,7 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		timeout = 5 * time.Minute
 	}
 	deadline := now().Add(timeout)
-	if (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind) && cmd.ExpiresAt.After(deadline) {
+	if (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind || cmd.Kind == MergeQueuePlanKind) && cmd.ExpiresAt.After(deadline) {
 		deadline = cmd.ExpiresAt
 	}
 	if cmd.Kind == RunContainerCreateKind {

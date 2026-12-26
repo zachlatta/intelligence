@@ -1176,6 +1176,10 @@ func runHost(ctx context.Context) error {
 			log.Printf("sandbox cleanup: removed %d old sandbox container(s)", n)
 		}
 	}()
+	if home != "" { // merge_queue_plan: signed changes put together in trains, in copies of its own
+		b.Watcher.QueuePlanner = &hostclient.QueuePlanner{Dir: filepath.Join(home, ".local", "state", "intelligence-merge-queue"),
+			BundleURL: hostclient.PlanBundleURL(nil, c.Server, b.Link.Keys.Key)}
+	}
 	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)
 	if c.Runner != nil {
 		cfg := c.Runner.managerConfig()
