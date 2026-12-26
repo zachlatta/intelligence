@@ -37,6 +37,7 @@ func (a *app) agentTokenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent-token", a.agentTokenCaller(a.agentTokenWhoami))
 	mux.HandleFunc("POST /api/agent-token/revoke", a.agentTokenCaller(a.agentTokenRevokeSelf))
 	mux.HandleFunc("POST /api/agent-token/runs/{id}/{action}", a.agentTokenCaller(a.agentTokenRunAction))
+	mux.HandleFunc("POST /api/agent-token/proposals", a.agentTokenCaller(a.agentTokenPropose))
 	mux.HandleFunc("POST /api/agent-token/proposals/{id}/{action}", a.agentTokenCaller(a.agentTokenProposalAction))
 	mux.HandleFunc("POST /api/agent-token/workflows", a.agentTokenCaller(a.agentTokenCreateWorkflow))
 	mux.HandleFunc("POST /api/agent-token/workflows/{id}/runs", a.agentTokenCaller(a.agentTokenLaunch))
@@ -284,6 +285,11 @@ func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWork
 	}
 	if t.HasAction(workflow.AgentTokenBotUnarchive) {
 		parts = append(parts, "bring back (unarchive) bots")
+	}
+	for _, act := range t.Actions {
+		if workflow.IsSettingsAction(act) {
+			parts = append(parts, act+" on "+scope)
+		}
 	}
 	var propActs []string
 	for _, act := range t.Actions {
@@ -650,6 +656,25 @@ func (a *app) resolveProposalRef(ctx context.Context, account int64, ref string)
 		return "", errAmbiguousProposalRef
 	}
 	return ids[0], nil
+}
+
+// agentTokenPropose: POST /api/agent-token/proposals, a proposal about a bot's routine, a model group or a
+// provider's plan as POST /api/workflow-proposals takes it: 201, applied at once, when the token allows exactly
+// that change; else 403, and nothing is filed.
+func (a *app) agentTokenPropose(t workflow.AgentToken) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req workflow.ProposalRequest
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		out, err := a.wf.ProposeWithAgentToken(r.Context(), t, req, r.Header.Get(workflow.AgentHeader))
+		if !agentTokenAnswer(w, err, "no such bot, routine or model group in this account") {
+			return
+		}
+		p := out.Proposals[0]
+		botJSON(w, http.StatusCreated, map[string]any{"id": p.ID, "status": p.Status, "autoApproved": true, "grant": out.Grant,
+			"approvalURL": a.proposalURL(r, p.ID), "message": "Applied with agent approval token " + t.ID + ". The owner sees it in Proposals and can undo it."})
+	}
 }
 
 // agentTokenProposalAction: POST /api/agent-token/proposals/{id}/{action} where action is

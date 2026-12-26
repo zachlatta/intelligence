@@ -1087,8 +1087,8 @@ ended. Disabled providers stay supported: their meters and history are retained,
 totals, model-group suggestions and new launches exclude them, and a command that would start or
 resume one is refused. Each step's instructions end with a subscription policy naming the disabled
 providers, which overrides model lists in saved workflows. Active schedules for a disabled provider
-are paused through host commands. Re-enable a paid plan with a new migration setting
-`enabled = true`; this does not resume paused schedules automatically.
+are paused through host commands. Turn a plan on or off with a `plan_update`
+proposal ([Proposed workflow mutations](workflows.md#proposed-workflow-mutations)); turning one on does not resume paused schedules automatically.
 
 Every 5 minutes each host reads every provider's own meter (`internal/usage`) and sends it up its
 stream as a `usage` frame. Paseo's own usage report is not used: it shows only the logged-in Claude

@@ -80,8 +80,10 @@ Postgres booleans are real booleans; JSON columns are `jsonb` (`->>` extracts te
 Call `propose_mutation_help` for the schema and a full workflow example. Read the current
 workflow and definition (or bot) with `query` before preparing a replacement. `propose_mutation`
 files a workflow (`create`, `update`, `delete`, `run`), several workflows (`workflow_update`) or schedules
-(`schedule_update`), or bot (`bot_create`, `bot_update`,
-`bot_delete`, `bot_unarchive`) proposal and returns its id, status and approvalURL. Share that
+(`schedule_update`), bot (`bot_create`, `bot_update`,
+`bot_delete`, `bot_unarchive`), bot routine (`bot_routine_create`, `bot_routine_update`, `bot_routine_delete`),
+model group (`model_group_create`, `model_group_update`, `model_group_delete`) or provider plan (`plan_update`)
+proposal and returns its id, status and approvalURL. Share that
 URL for browser review if pending. Opening it alone applies nothing. Workflow updates/deletes require the
 current workflowId and baseVersion. Bot updates/deletes require `botId` or `botSlug` (and accept an
 optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); an update takes `botIds` instead to
@@ -89,7 +91,10 @@ propose the same change for several bots, all or none; `bot_update` takes a part
 `bot` patch (including model groups, `preferModel` to run the fixed model first and the group only
 as its backup, runtime, primary, and optional `files` / `deleteFiles`), displays a field-by-field diff, and supports Undo;
 `bot_unarchive` brings an archived bot back, and takes `bot: {"slug": ...}` only when a live bot has
-its slug now.
+its slug now. To pause a bot's routine, propose `bot_routine_update` with `botSlug`, `routineId` and
+`"routine": {"status": "paused"}`: no agent token is needed. `workflow_proposals.object_id` is the routine, model
+group or provider, and `pre_approval` says why a change needed no one's yes (a bot's to its own routine).
+`proposal_setting_effects(operation, before_state, proposed_state)` lists each setting before and after.
 One decision about several workflows or schedules is one proposal: `workflow_update` takes
 `workflows: [{workflowId, baseVersion, workflow}]`, and `schedule_update` takes
 `schedules: [{scheduleId, baseRevision?, schedule}]` (a partial patch; `baseRevision` is

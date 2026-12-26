@@ -588,6 +588,9 @@ func (w *Watcher) startBotTurnSteps(ctx context.Context, cmd Command, a BotTurnS
 	if err != nil {
 		return CommandResult{}, err
 	}
+	if err := noteTurnKey(dir, a.TurnID, cmd.BotTurnKey); err != nil {
+		return CommandResult{}, err
+	}
 	if w.BotGateway != nil {
 		w.BotGateway.SetTurn(lane.key(), a.TurnID)
 	}

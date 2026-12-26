@@ -88,6 +88,70 @@ func bad(t *testing.T, kind, args string) {
 	}
 }
 
+// The key that proves a request is from a turn is kept in that turn's folder alone, for its owner only.
+func TestATurnsKeyIsKeptInItsOwnFolder(t *testing.T) {
+	t.Parallel()
+	w := gatewayBotWatcher(t, daemon(t))
+	args := botStartArgs(t, map[string]string{"MEMORY.md": "m\n"}, map[string]any{"laneId": testLane})
+	if _, err := w.Execute(t.Context(), Command{ID: "start-key", Kind: BotTurnStartKind, Args: json.RawMessage(args), BotTurnKey: "k1"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(w.BotsDir, testBotID, "threads", testLane)
+	if got := readBot(t, dir, BotTurnKeys, testTurnID); got != "k1\n" {
+		t.Errorf("its key = %q", got)
+	}
+	if st, err := os.Stat(filepath.Join(dir, BotTurnKeys, testTurnID)); err != nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("its mode = %v (%v)", st, err)
+	}
+}
+
+// The bot's main folder and a lane's each keep only their own turn's key, whichever turn comes first, also where an
+// earlier host linked the main folder's keys into the lane.
+func TestMainAndLaneTurnsKeepTheirOwnKeys(t *testing.T) {
+	t.Parallel()
+	for name, order := range map[string][]string{"main first": {testTurnID, testLaneTurn}, "lane first": {testLaneTurn, testTurnID, testLaneTurn}} {
+		w := gatewayBotWatcher(t, daemon(t))
+		main := filepath.Join(w.BotsDir, testBotID)
+		lane := filepath.Join(main, "threads", testLane)
+		dirs := map[string]string{testTurnID: main, testLaneTurn: lane}
+		start := func(turn string, n int) {
+			t.Helper()
+			more := map[string]any{"turnId": turn}
+			if turn == testLaneTurn {
+				more["laneId"] = testLane
+			}
+			if _, err := w.Execute(t.Context(), Command{ID: fmt.Sprintf("start-%d", n), Kind: BotTurnStartKind,
+				Args: json.RawMessage(botStartArgs(t, map[string]string{"MEMORY.md": "m\n"}, more)), BotTurnKey: "key of " + turn}); err != nil {
+				t.Fatalf("%s: start %d, turn %s: %v", name, n, turn, err)
+			}
+		}
+		check := func() {
+			t.Helper()
+			for turn, dir := range dirs {
+				if st, err := os.Lstat(filepath.Join(dir, BotTurnKeys)); err != nil || !st.IsDir() {
+					t.Fatalf("%s: %s has no key folder of its own: %v (%v)", name, dir, st, err)
+				}
+				es, err := os.ReadDir(filepath.Join(dir, BotTurnKeys))
+				if err != nil || len(es) != 1 || es[0].Name() != turn || readBot(t, dir, BotTurnKeys, turn) != "key of "+turn+"\n" {
+					t.Errorf("%s: %s holds the keys %v (%v), want only that of %s", name, dir, es, err, turn)
+				}
+			}
+		}
+		for n, turn := range order {
+			start(turn, n)
+		}
+		check()
+		if err := os.RemoveAll(filepath.Join(lane, BotTurnKeys)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(main, BotTurnKeys), filepath.Join(lane, BotTurnKeys)); err != nil {
+			t.Fatal(err)
+		}
+		start(testLaneTurn, len(order))
+		check()
+	}
+}
+
 // Two turns of one bot run at once, each in its own folder with its own files, turn, agent and relay
 // route, which the real Paseo client's env check accepts, and each gets its own turn's gateway token.
 func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {

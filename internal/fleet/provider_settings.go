@@ -2,8 +2,11 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/plans"
 )
@@ -66,4 +69,52 @@ func checkCommandProvider(ctx context.Context, tx pgx.Tx, host, kind string, par
 		}
 	}
 	return CheckProvider(disabled, provider)
+}
+
+// launchProviderSQL is the provider a commands row would start or resume an agent with, as
+// checkCommandProvider finds it when the command is queued; NULL for a command that starts none.
+const launchProviderSQL = `(CASE
+	WHEN commands.kind IN ('` + hostclient.CreateAgentKind + `', '` + hostclient.BotTurnStartKind + `', '` + hostclient.CreateWorkspaceKind + `', '` + hostclient.CreateScheduleKind + `', '` + hostclient.UpdateScheduleKind + `')
+		AND coalesce(commands.args->>'provider', commands.args#>>'{agent,provider}', '') <> '' THEN coalesce(commands.args->>'provider', commands.args#>>'{agent,provider}')
+	WHEN commands.kind = '` + hostclient.ContinueEmailKind + `' THEN (SELECT a.provider FROM recorded_agents a WHERE a.host = commands.host AND a.id = commands.args->>'agentId')
+	WHEN commands.kind IN ('` + hostclient.UpdateScheduleKind + `', '` + hostclient.ResumeScheduleKind + `', '` + hostclient.RunScheduleKind + `')
+		THEN (SELECT s.provider FROM schedules s WHERE s.host = commands.host AND s.id = commands.args->>'scheduleId') END)`
+
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// RefuseDisabled fails the commands of host ("" for every host) that no host has yet and that would start or
+// resume an agent of a provider that is off now: it was on when they were queued.
+func RefuseDisabled(ctx context.Context, tx execer, host string, at time.Time) error {
+	_, err := tx.Exec(ctx, `WITH refused AS (UPDATE commands SET status = 'failed', finished_at = $2, error = 'provider ' || lower(`+launchProviderSQL+`) || ' is disabled'
+		WHERE status = 'queued' AND ($1 = '' OR host = $1) AND EXISTS (SELECT 1 FROM provider_plan_settings WHERE NOT enabled)
+			AND lower(`+launchProviderSQL+`) IN (SELECT provider FROM provider_plan_settings WHERE NOT enabled) RETURNING id)
+		SELECT pg_notify('`+channel+`', 'command:' || id) FROM refused`, host, at)
+	return err
+}
+
+// PauseDisabledSchedulesTx has hosts pause the active schedules they keep for provider, as RecordSchedules does
+// for one they report later.
+func PauseDisabledSchedulesTx(ctx context.Context, tx pgx.Tx, provider string, at time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT s.host, s.id FROM schedules s WHERE s.provider = $1 AND s.status = 'active' AND NOT EXISTS (SELECT 1 FROM commands c
+		WHERE c.host = s.host AND c.kind = 'pause_schedule' AND c.args->>'scheduleId' = s.id AND c.status IN ('queued', 'sent', 'running'))`, provider)
+	if err != nil {
+		return err
+	}
+	type kept struct{ Host, ID string }
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[kept])
+	if err != nil {
+		return err
+	}
+	for _, s := range list {
+		args, err := json.Marshal(hostclient.ScheduleIDArgs{ScheduleID: s.ID})
+		if err != nil {
+			return err
+		}
+		if _, err := EnqueueTx(ctx, tx, s.Host, hostclient.PauseScheduleKind, args, 24*time.Hour, at); err != nil {
+			return err
+		}
+	}
+	return nil
 }

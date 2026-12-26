@@ -29,7 +29,7 @@ type command struct {
 var webTests = []string{
 	"TestBrowserNetworkChanged", "TestBulkReplyBrowser", "TestCaptureAdmissionOverridesDemo",
 	"TestCaptureLowDiskQueueDemo", "TestCredentialsPageBrowser", "TestMCPAgentTokenBrowser",
-	"TestMCPAppBrowser", "TestMCPEmbedApprovalBrowser", "TestMCPScheduleApprovalBrowser",
+	"TestMCPAppBrowser", "TestMCPCreationCardsBrowser", "TestMCPEmbedApprovalBrowser", "TestMCPScheduleApprovalBrowser",
 	"TestMCPSignoffBrowser", "TestV2SignoffBrowser", "TestWaitingQueueDemoScreenshot",
 	"TestWhatsNewShot", "TestWorkflowPrefillBrowser",
 }

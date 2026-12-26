@@ -119,6 +119,11 @@ include --reason saying which request of the owner's this belongs to, and make t
       A message for Channels that the owner posts in their name by approving it (only they can; no grant
       pre-approves it, so --auto-approve is refused): @<slug> in it wakes that bot, @_<slug> only tells it. A bot in
       Channels posts there itself: intelligence bot comms post.
+  intelligence bot propose routine create <bot> --summary <text> [the options of routine create, below]
+  intelligence bot propose routine update <bot> <routine id> --summary <text> [the options of routine create]
+  intelligence bot propose routine pause|resume|delete <bot> <routine id> --summary <text>
+      A change to a bot's routine, for an agent without a token. A bot's own to its own routine, proposed from its
+      turn, is applied at once and recorded: the answer has "status": "applied". Any other waits for the owner.
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339> [--too-late-after <RFC 3339>])
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
@@ -563,6 +568,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil {
 			return usage(err)
 		}
+		c.showTurnKey(p)
 		return c.printJSON(c.do(http.MethodPost, p, "", body))
 	}
 	// say is withKey for a command whose answer is words, not JSON.
@@ -630,6 +636,64 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return req
 	}
 
+	// newRoutine is a new routine's fields, from its flags (with a token or in a turn).
+	newRoutine := func() (map[string]any, error) {
+		ins, err := readText("--instructions", *instructions)
+		if err != nil {
+			return nil, err
+		}
+		spec := map[string]any{"name": *name, "instructions": ins}
+		if visited["isolated"] { // unset, the routine runs in a session of its own (the server's default)
+			spec["isolatedSession"] = *isolated
+		}
+		if visited["posts-to-main"] {
+			spec["postsToMain"] = *postsToMain
+		}
+		for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus,
+			"tooLateAfter": *tooLateAfter, "host": *host} {
+			if v != "" {
+				spec[k] = v
+			}
+		}
+		if *maxFailures >= 0 {
+			spec["maxConsecutiveFailures"] = *maxFailures
+		}
+		return spec, nil
+	}
+	// routineChange is what an update's flags change.
+	routineChange := func() (map[string]any, error) {
+		req := map[string]any{}
+		if visited["name"] {
+			req["name"] = *name
+		}
+		if visited["instructions"] {
+			ins, err := readText("--instructions", *instructions)
+			if err != nil {
+				return nil, err
+			}
+			req["instructions"] = ins
+		}
+		if visited["isolated"] {
+			req["isolatedSession"] = *isolated
+		}
+		if visited["posts-to-main"] {
+			req["postsToMain"] = *postsToMain
+		}
+		for flagName, pair := range map[string]struct{ key, val string }{
+			"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
+			"gate": {"gateCommand", *gate}, "overlap": {"overlapPolicy", *overlap},
+			"model-class": {"modelClass", *modelClass}, "status": {"status", *routineStatus},
+			"too-late-after": {"tooLateAfter", *tooLateAfter}, "host": {"host", *host},
+		} {
+			if visited[flagName] {
+				req[pair.key] = pair.val
+			}
+		}
+		if visited["max-failures"] {
+			req["maxConsecutiveFailures"] = *maxFailures
+		}
+		return req, nil
+	}
 	switch cmd {
 	case "ls", "list":
 		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, CASE WHEN prefer_model THEN provider || '/' || model ELSE coalesce(model_group, provider || '/' || model) END AS model,
@@ -724,27 +788,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(errors.Join(errors.New("propose needs --summary <text>|@<file>|-"), err))
 		}
 		req := withCheck[any](map[string]any{"summary": sum}, *check)
-		rsn, err := proposalReason(readText, visited, *reason, *why)
-		if err != nil {
+		if err := c.sayWhoAndWhy(req, readText, visited, *reason, *why, *runRef, *proposedBy); err != nil {
 			return usage(err)
-		}
-		if rsn != "" {
-			req["reason"] = rsn
-		}
-		runVal := strings.TrimSpace(*runRef)
-		if runVal == "" {
-			runVal = strings.TrimSpace(getenv("INTELLIGENCE_RUN_ID"))
-		}
-		if runVal != "" {
-			req["runId"] = runVal
-		}
-		pbVal := strings.TrimSpace(*proposedBy)
-		if pbVal != "" {
-			req["proposedBy"] = pbVal
-		}
-		hasWho := strings.TrimSpace(getenv("PASEO_AGENT_ID")) != "" || runVal != "" || pbVal != "" || currentBotTurn(getenv) != ""
-		if !hasWho && rsn == "" {
-			fmt.Fprintln(stderr, "Note: neither who asked nor why is known (the review card will say the asker did not say who it is). Add --reason \"<which request of the owner's this belongs to>\", and identify the asker with --run <run-id>, --proposed-by <name>, or PASEO_AGENT_ID.")
 		}
 		switch sub {
 		case "create":
@@ -802,8 +847,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				return usage(err)
 			}
 			req["operation"], req["post"] = workflow.ChannelPost, post
+		case "routine":
+			if err := proposeRoutine(req, pos, newRoutine, routineChange); err != nil {
+				return usage(err)
+			}
 		default:
-			return usage(fmt.Errorf("propose %q: want create, update, delete, unarchive or post", sub))
+			return usage(fmt.Errorf("propose %q: want create, update, delete, unarchive, post or routine", sub))
 		}
 		a, err := c.propose(req, proposeFlags{auto: *autoApprove, autoGiven: visited["auto-approve"], tokenFile: *tokenFile, tokenID: *tokenID, idempotencyKey: *idem, turn: *turn})
 		if err != nil {
@@ -836,64 +885,6 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return code
 	case "routine":
-		// newRoutine is a new routine's fields, from its flags (with a token or in a turn).
-		newRoutine := func() (map[string]any, error) {
-			ins, err := readText("--instructions", *instructions)
-			if err != nil {
-				return nil, err
-			}
-			spec := map[string]any{"name": *name, "instructions": ins}
-			if visited["isolated"] { // unset, the routine runs in a session of its own (the server's default)
-				spec["isolatedSession"] = *isolated
-			}
-			if visited["posts-to-main"] {
-				spec["postsToMain"] = *postsToMain
-			}
-			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus,
-				"tooLateAfter": *tooLateAfter, "host": *host} {
-				if v != "" {
-					spec[k] = v
-				}
-			}
-			if *maxFailures >= 0 {
-				spec["maxConsecutiveFailures"] = *maxFailures
-			}
-			return spec, nil
-		}
-		// routineChange is what an update's flags change.
-		routineChange := func() (map[string]any, error) {
-			req := map[string]any{}
-			if visited["name"] {
-				req["name"] = *name
-			}
-			if visited["instructions"] {
-				ins, err := readText("--instructions", *instructions)
-				if err != nil {
-					return nil, err
-				}
-				req["instructions"] = ins
-			}
-			if visited["isolated"] {
-				req["isolatedSession"] = *isolated
-			}
-			if visited["posts-to-main"] {
-				req["postsToMain"] = *postsToMain
-			}
-			for flagName, pair := range map[string]struct{ key, val string }{
-				"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
-				"gate": {"gateCommand", *gate}, "overlap": {"overlapPolicy", *overlap},
-				"model-class": {"modelClass", *modelClass}, "status": {"status", *routineStatus},
-				"too-late-after": {"tooLateAfter", *tooLateAfter}, "host": {"host", *host},
-			} {
-				if visited[flagName] {
-					req[pair.key] = pair.val
-				}
-			}
-			if visited["max-failures"] {
-				req["maxConsecutiveFailures"] = *maxFailures
-			}
-			return req, nil
-		}
 		turnMode := inContainer || *turn != "" ||
 			slices.Contains([]string{"ls", "list", "pause", "resume", "rm", "delete"}, sub) || sub == "update" && len(pos) < 2 ||
 			(sub == "create" && len(pos) == 0 && currentBotTurn(getenv) != "")

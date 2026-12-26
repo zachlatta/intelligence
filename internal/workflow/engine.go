@@ -106,7 +106,7 @@ type Engine struct {
 	// yet; what was let act is followed to its end (fixed_action.go).
 	FixedActionsOff bool
 	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
-	// (bot_create, bot_update, bot_delete, bot_unarchive). Implemented by *bot.Store and wired by the web server.
+	// and those of their routines. Implemented by *bot.Store and wired by the web server.
 	BotProposals BotProposalHandler
 	// ScheduleProposals does the same for each schedule of a schedule_update proposal. Implemented by
 	// *schedule.Service and wired by the web server.

@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,14 +17,12 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// IsBotOperation reports whether op is a bot lifecycle proposal operation.
-func IsBotOperation(op string) bool {
-	return op == "bot_create" || op == "bot_update" || op == "bot_delete" || op == "bot_unarchive"
-}
-
 // BotProposalHandler validates, applies, undoes and checks freshness of bot lifecycle proposals
-// (bot_create, bot_update, bot_delete, bot_unarchive) inside workflow_proposals transactions.
+// (bot_create, bot_update, bot_delete, bot_unarchive) and those of bots' routines (bot_routine_create,
+// bot_routine_update, bot_routine_delete) inside workflow_proposals transactions.
 type BotProposalHandler interface {
+	// PrepareRoutineProposalTx is PrepareProposalTx for the routine routineID ("" for a new one) of the bot botRef names.
+	PrepareRoutineProposalTx(ctx context.Context, tx pgx.Tx, account int64, op, botRef, routineID string, rawRoutine json.RawMessage) (botID string, beforeJSON, proposedJSON []byte, err error)
 	PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64, op, botRef, baseUpdatedAt string, rawBot json.RawMessage) (botID string, beforeJSON, proposedJSON []byte, err error)
 	// StaleUpdateTx is whether a bot_update proposal can no longer be applied because the bot changed. It changes nothing.
 	StaleUpdateTx(ctx context.Context, tx pgx.Tx, account int64, botID string, beforeJSON, proposedJSON []byte) (bool, error)
@@ -59,9 +56,18 @@ type ProposalRequest struct {
 	BaseUpdatedAt string          `json:"baseUpdatedAt,omitempty"`
 	Bot           json.RawMessage `json:"bot,omitempty"`
 	Post          json.RawMessage `json:"post,omitempty"` // of a channel_post: bot.ProposedPost
-	ReplacesID    string          `json:"replacesId,omitempty"`
-	ProposedBy    string          `json:"proposedBy,omitempty"`
-	RunID         string          `json:"runId,omitempty"`
+	// RoutineID and Routine are a bot_routine_* proposal's, beside its bot: the routine it changes, and a new
+	// routine's settings or those that change.
+	RoutineID string          `json:"routineId,omitempty"`
+	Routine   json.RawMessage `json:"routine,omitempty"`
+	// ModelGroupID (an id or token), BaseRevision and ModelGroup are a model_group_* proposal's.
+	ModelGroupID string           `json:"modelGroupId,omitempty"`
+	BaseRevision int              `json:"baseRevision,omitempty"`
+	ModelGroup   *ModelGroupPatch `json:"modelGroup,omitempty"`
+	Plan         *PlanSetting     `json:"plan,omitempty"` // of a plan_update
+	ReplacesID   string           `json:"replacesId,omitempty"`
+	ProposedBy   string           `json:"proposedBy,omitempty"`
+	RunID        string           `json:"runId,omitempty"`
 	// Reason is a short plain note from the filer saying which request of the owner's this belongs to.
 	Reason string `json:"reason,omitempty"`
 	// OwnerNeed flags a run that should go directly to the owner.
@@ -232,8 +238,11 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		return "", "", bad("summary is required (up to 2000 characters)")
 	}
 	isBot := IsBotOperation(r.Operation)
-	isPost, hasPost := r.Operation == ChannelPost, len(bytes.TrimSpace(r.Post)) > 0 && string(bytes.TrimSpace(r.Post)) != "null"
-	hasBot := len(bytes.TrimSpace(r.Bot)) > 0 && string(bytes.TrimSpace(r.Bot)) != "null"
+	isPost, hasPost := r.Operation == ChannelPost, given(r.Post)
+	hasBot := given(r.Bot)
+	if err := r.checkTarget(); err != nil {
+		return "", "", err
+	}
 	switch r.Operation {
 	case "create":
 		if r.WorkflowID != "" || r.BaseVersion != 0 {
@@ -296,7 +305,9 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			return "", "", err
 		}
 	default:
-		return "", "", bad("operation must be create, update, delete, run, workflow_update, schedule_update, bot_create, bot_update, bot_delete, bot_unarchive or channel_post")
+		if !IsRoutineOperation(r.Operation) && !IsSettingsOperation(r.Operation) { // checkTarget has checked those
+			return "", "", bad("operation must be create, update, delete, run, workflow_update, schedule_update, %s or channel_post", strings.Join(targetOperations, ", "))
+		}
 	}
 	if hasPost && !isPost {
 		return "", "", bad("post is only supported for channel_post proposals")
@@ -307,16 +318,17 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 	if !IsGroupOperation(r.Operation) && (r.Workflows != nil || r.Schedules != nil) {
 		return "", "", bad("workflows goes with workflow_update, and schedules with schedule_update")
 	}
-	if isBot {
+	if IsTargetOperation(r.Operation) {
 		if r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil {
 			return "", "", bad("%s takes no workflowId, baseVersion or workflow", r.Operation)
 		}
-		if e.BotProposals == nil {
+		if isBot && e.BotProposals == nil {
 			return "", "", bad("bot proposals are not enabled on this server")
 		}
-	} else {
+	}
+	if !isBot {
 		if r.BotID != "" || r.BotSlug != "" || r.BaseUpdatedAt != "" || hasBot {
-			return "", "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for bot_create, bot_update, bot_delete and bot_unarchive proposals")
+			return "", "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for proposals about a bot")
 		}
 	}
 	if r.Operation != "run" && r.Input != "" {
@@ -359,7 +371,8 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 		}
 	}
 	switch {
-	case isBot, isPost: // PrepareProposalTx and PreparePostTx validate the payload in the transaction.
+	case isPost: // PreparePostTx validates the payload in the transaction.
+	case IsTargetOperation(r.Operation): // prepareTargetTx validates the payload in the transaction.
 	case IsGroupOperation(r.Operation): // prepareGroupTx validates each item in the transaction.
 		r.Workflows = copyWorkflowChanges(r.Workflows) // as below, for each
 	case r.Operation == "delete" || r.Operation == "run":
@@ -395,14 +408,9 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 			}
 			// Not null: a server from before channel_post finds it stale, rather than making a workflow of it.
 			b = []byte("{}")
-		} else if isBot {
-			botRef := strings.TrimSpace(r.BotID)
-			if botRef == "" {
-				botRef = strings.TrimSpace(r.BotSlug)
-			}
+		} else if IsTargetOperation(r.Operation) {
 			var err error
-			botID, b, p, err = e.BotProposals.PrepareProposalTx(ctx, tx, account, r.Operation, botRef, strings.TrimSpace(r.BaseUpdatedAt), r.Bot)
-			if err != nil {
+			if botID, b, p, err = e.prepareTargetTx(ctx, tx, account, r); err != nil {
 				return err
 			}
 		} else if IsGroupOperation(r.Operation) {
@@ -542,8 +550,8 @@ func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, propos
 				return oerr
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug,reason,filed_by_bot_id)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20,NULLIF($21,'')::uuid) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason, filingBotOf(ctx)).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug,reason,filed_by_bot_id,object_id)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19,$20,NULLIF($21,'')::uuid,$22) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug, r.Reason, filingBotOf(ctx), targetObjectID(r.Operation, b)).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -740,10 +748,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 				return conflict("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", rev, wantRev)
 			}
 		}
-		if IsBotOperation(operation) {
-			if e.BotProposals == nil {
-				return bad("bot proposals are not enabled on this server")
-			}
+		if IsTargetOperation(operation) {
 			botID := ""
 			if bid != nil {
 				botID = *bid
@@ -758,7 +763,7 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 			}
 			now := e.Now()
 			if action == "undo" {
-				undoState, err := e.BotProposals.UndoProposalTx(ctx, tx, account, actorName, operation, botID, before, after)
+				undoState, err := e.undoTargetTx(ctx, tx, account, actorName, operation, botID, before, after)
 				if err != nil {
 					return err
 				}
@@ -769,16 +774,16 @@ func (e *Engine) decideOn(ctx context.Context, db decisionDB, account int64, act
 					VALUES ($1, $2, 'undone', $3, false, $4, $5)`, id, account, decidedBy, now, audit.Caller(ctx))
 				return err
 			}
-			appliedBotID, afterState, stale, err := e.BotProposals.ApplyProposalTx(ctx, tx, account, actorName, operation, botID, before, proposed)
+			appliedBotID, afterState, stale, err := e.applyTargetTx(ctx, tx, account, actorName, operation, botID, before, proposed)
 			if err != nil {
 				return err
 			}
 			if stale {
-				refusal = conflict("proposal is stale; bot changed")
+				refusal = conflict("proposal is stale; %s changed", ProposalNoun(operation))
 				return set("stale")
 			}
 			if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='applied',bot_id=NULLIF($2,'')::uuid,after_state=$3,decided_at=$4,
-				approved_at=$4,approved_by=$5,decided_by=$5 WHERE id=$1`, id, appliedBotID, afterState, now, decidedBy); err != nil {
+				approved_at=$4,approved_by=$5,decided_by=$5,object_id=$6 WHERE id=$1`, id, appliedBotID, afterState, now, decidedBy, targetObjectID(operation, afterState)); err != nil {
 				return err
 			}
 			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at, caller)

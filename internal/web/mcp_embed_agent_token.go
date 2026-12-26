@@ -61,7 +61,17 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenBotEdit:                       "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
 	workflow.AgentTokenBotDelete:                     "Archive/delete any bot (requires scope all)",
 	workflow.AgentTokenBotUnarchive:                  "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
+	workflow.AgentTokenRoutineEdit:                   "Add, change, pause, resume and delete routines of the bot in scope at once, and nothing else of it. A routine’s gate command runs on its computer",
+	workflow.AgentTokenModelGroupEdit:                "Change or delete the model group in scope at once (with scope all: any, and make new ones)",
+	workflow.AgentTokenPlanEdit:                      "Turn agents of the provider in scope on or off at once, for the whole server",
 }
+
+var settingsScopeLabels = map[string]string{workflow.AgentTokenScopeBot: "The routines of one bot", workflow.AgentTokenScopeModelGroup: "One model group",
+	workflow.AgentTokenScopeProvider: "The plan of one provider"}
+
+// settingsTargetSQL is the name of the bot, model group or provider that a scope ($1) and its value ($2) name.
+const settingsTargetSQL = `SELECT coalesce(CASE $1::text WHEN 'bot' THEN (SELECT name FROM bots WHERE id::text = $2)
+	WHEN 'model_group' THEN (SELECT name FROM model_groups WHERE id::text = $2) WHEN 'provider' THEN $2 END, '')`
 
 // embedAgentTokenAction is one action; Default says whether the panel checks it as it opens:
 // every action asked for that the panel knows, launch and create included, so approving as it
@@ -170,6 +180,11 @@ func (a *app) embedAgentTokenGrantView(r *http.Request, v viewer, scope, value s
 		g.TargetID = value
 		_ = v.pool.QueryRow(r.Context(), `SELECT coalesce(nullif(r.task_summary, ''), r.title) || coalesce(' · ' || w.name, '')
 			FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id WHERE r.id::text = $1`, value).Scan(&g.TargetName)
+	}
+	if workflow.IsSettingsScope(scope) {
+		g.ScopeLabel = settingsScopeLabels[scope]
+		g.TargetID = value
+		_ = v.pool.QueryRow(r.Context(), settingsTargetSQL, scope, value).Scan(&g.TargetName)
 	}
 	for _, act := range actions {
 		text, ok := agentTokenActionText[act]

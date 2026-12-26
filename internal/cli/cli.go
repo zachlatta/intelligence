@@ -155,6 +155,9 @@ The agents of a workflow run move it with these, on the run's host:
                                       waits for the owner otherwise. --auto-approve refuses it instead of waiting;
                                       --auto-approve=false has the owner review it all the same. A retry with one key
                                       files it once
+                                      Also a model group ({"operation": "model_group_update", "modelGroupId": "<id or
+                                      token>", "modelGroup": {"name"?, "members"?}, "summary"}, _create or _delete) and
+                                      a provider's plan ({"operation": "plan_update", "plan": {"provider", "enabled"}, "summary"})
   withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
   answer-proposal --proposal <id> --question <id> --note <file>|- [--reopen]
                                       post a dispatched question's Markdown answer

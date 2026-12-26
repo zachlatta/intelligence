@@ -23,6 +23,7 @@ const (
 	botSharedLink     = "shared" // in a lane's folder: the bot's main folder
 	botLaneLabel      = "intelligence.bot-lane"
 	botAgentTurns     = ".turns"            // <agent id>: the turn that agent serves, for `intelligence bot`
+	BotTurnKeys       = ".turn-keys"        // <turn id>: the key that proves a request is that turn's (Command.BotTurnKey)
 	botFilesNote      = ".files.json"       // {path: sha256} of the bot files last written there
 	botSkillNote      = ".skill-files.json" // {path: sha256} of the companion skill files the server sent (noteSkillFiles)
 	botAgentTurnsKept = 7 * 24 * time.Hour
@@ -282,6 +283,27 @@ func noteAgentTurn(dir, agent, turn string) error {
 	return nil
 }
 
+// noteTurnKey keeps key, which proves that a request is from turn, where only the bot's own folder has it, for
+// `intelligence bot` to show. A server from before keys sends none.
+func noteTurnKey(dir, turn, key string) error {
+	if key == "" {
+		return nil
+	}
+	if err := writeBotFile(dir, BotTurnKeys+"/"+turn, key+"\n"); err != nil {
+		return err
+	}
+	es, err := os.ReadDir(filepath.Join(dir, BotTurnKeys))
+	if err != nil {
+		return err
+	}
+	for _, e := range es {
+		if st, err := e.Info(); err == nil && e.Name() != turn && time.Since(st.ModTime()) > botAgentTurnsKept {
+			_ = os.Remove(filepath.Join(dir, BotTurnKeys, e.Name()))
+		}
+	}
+	return nil
+}
+
 // sharedLevels are the directories of a bot's folder that mix bot files with others of the bot's
 // own: they are real in every lane, and what else they hold is linked one by one.
 func sharedLevels(main string) []string {
@@ -349,7 +371,7 @@ func notShared(rel string) bool {
 	if _, ok := BotWorkspaceKind(rel); ok {
 		return true
 	}
-	return slices.Contains([]string{"memory", "pages", "state", BotSkillsDir, botLanesDir, botTurnFile, botAgentTurns, botFilesNote, botSkillNote, ".git", ".factory-scratch"}, rel) ||
+	return slices.Contains([]string{"memory", "pages", "state", BotSkillsDir, botLanesDir, botTurnFile, botAgentTurns, BotTurnKeys, botFilesNote, botSkillNote, ".git", ".factory-scratch"}, rel) ||
 		slices.Contains(BotInstructionShadows, rel) || strings.HasPrefix(filepath.Base(rel), ".write-")
 }
 

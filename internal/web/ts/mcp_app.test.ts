@@ -353,6 +353,47 @@ describe("mcp review app", () => {
     expect(shown.slice(weekly)).toContain('+   "cron": "0 7 * * 1"');
   });
 
+  const settingsProposals: Array<[string, string, string, string, Record<string, unknown>]> = [
+    ["bot_routine_update", "Routine change proposal", "change a routine of bot Scout", "routine", { key: "cadence", label: "When it runs", old: "every 1 h", new: "every 2 h" }],
+    ["bot_routine_update", "Routine change proposal", "change a routine of bot Scout", "routine", { key: "tz", label: "Time zone", old: "UTC", new: "America/New_York" }],
+    ["model_group_create", "New model group proposal", "make model group Scout", "model group", { key: "name", label: "Name", old: "(none)", new: "Hard" }],
+    ["bot_routine_create", "New routine proposal", "add a routine to bot Scout", "routine", { key: "name", label: "Name", old: "(none)", new: "Weekly", effect: "Adds this routine to the bot." }],
+    ["bot_routine_delete", "Routine deletion proposal", "delete a routine of bot Scout", "routine", { key: "name", label: "Name", old: "Weekly", new: "(none)" }],
+    ["model_group_update", "Model group change proposal", "change model group Scout", "model group", { key: "members", label: "Models", old: "claude/a on one", new: "claude/b on one" }],
+    ["plan_update", "Provider plan proposal", "change the plan of Scout", "plan", { key: "enabled", label: "Plan of claude", old: "on", new: "off" }],
+  ];
+  test("a new thing's state before is JSON null, which its reads take no key from", () => {
+    const h = readFileSync(new URL("./mcp_reads/proposal-details.sql", import.meta.url), "utf8");
+    expect(h).toContain("jsonb_typeof(p.before_state) IS DISTINCT FROM 'object' THEN NULL");
+    expect(h).toContain("jsonb_typeof(p.proposed_state) IS DISTINCT FROM 'object' THEN NULL");
+  });
+
+  for (const [operation, label, sentence, noun, effect] of settingsProposals) {
+    test(`a ${operation} card of ${String(effect.label)} shows each setting before and after, frames its approval and says when it is out of date`, async () => {
+      let status = "pending";
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=t.1.1.1.1.s`;
+      const row = () => ({ id: PROPOSAL, operation, effective_status: status, summary: "Less often", workflow_name: "Scout", asker_name: "Fern", revision: 1, before_doc: operation.endsWith("_create") ? null : { name: "Hourly" }, proposed_doc: operation.endsWith("_delete") ? { name: "Hourly", deleted: true } : { name: "Hourly" }, bot_effects: [{ effect: "", ownerOnly: false, ...effect }] });
+      for (const hostInfo of [{ name: "fake-host", version: "1" }, { name: "inline-demo", version: "1" }]) {
+        status = "pending";
+        const h = start(() => sqlResult(row()), ORIGIN, {}, hostInfo);
+        await settle();
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+        await settle();
+        for (const want of [String(effect.label), String(effect.old), String(effect.new), "Less often", ...(noun === "routine" ? ["Hourly"] : [])]) expect(text()).toContain(want);
+        expect(document.querySelector("iframe")?.getAttribute("src") ?? "").toContain(`/embed/workflow-proposals/${PROPOSAL}`);
+        expect(text()).toContain(hostInfo.name === "fake-host" ? label : `Fern wants to ${sentence}${noun === "routine" ? ": “Hourly”" : ""}.`);
+        h.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+        await env?.cleanup();
+      }
+      status = "stale";
+      const h = start(() => sqlResult(row()));
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+      await settle();
+      expect(text()).toContain(`Stale: the ${noun} changed`);
+    });
+  }
+
   test("mounts presigned approval frame when embed origin and embedURL are set, refreshes on decision, and falls back when unavailable", async () => {
     let status = "pending";
     const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;

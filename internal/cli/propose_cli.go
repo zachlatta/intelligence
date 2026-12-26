@@ -95,7 +95,7 @@ func (c agentTokenClient) propose(body map[string]any, f proposeFlags) (agentTok
 		}
 		path = "/v2/bot-turns/" + turn + "/proposals"
 	} else {
-		c.botTurn = turn
+		c.botTurn, c.provenTurn, c.turnKey = turn, turn, turnKeyOf(c.getenv, turn)
 		if f.tokenFile != "" || f.tokenID != "" || strings.TrimSpace(c.getenv("INTELLIGENCE_AGENT_TOKEN")) != "" {
 			var err error
 			if c.approval, _, err = c.token(f.tokenFile, f.tokenID); err != nil {

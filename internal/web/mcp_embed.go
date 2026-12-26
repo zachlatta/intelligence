@@ -404,6 +404,7 @@ type embedProposalPageData struct {
 	Revision          int
 	Operation         string
 	OperationLabel    string
+	Noun              string // what it is about
 	WorkflowName      string
 	Summary           string
 	Host              string
@@ -459,6 +460,20 @@ func embedOperationLabel(op string) string {
 		return "Bring back an archived bot"
 	case workflow.ChannelPost:
 		return "Message for Channels"
+	case "bot_routine_create":
+		return "New routine proposal"
+	case "bot_routine_update":
+		return "Routine change proposal"
+	case "bot_routine_delete":
+		return "Routine deletion proposal"
+	case "model_group_create":
+		return "New model group proposal"
+	case "model_group_update":
+		return "Model group change proposal"
+	case "model_group_delete":
+		return "Model group deletion proposal"
+	case "plan_update":
+		return "Provider plan proposal"
 	default:
 		return "Proposal"
 	}
@@ -541,7 +556,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				p.bot_slug, p.bot_name,
 				p.before_state, p.proposed_state, p.secret_slots, p.revision,
 				p.reason, pa.asker_kind, pa.asker_name, pa.asker_host,
-				CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END
+				proposal_setting_effects(p.operation, p.before_state, p.proposed_state)
 			FROM workflow_proposal_status p
 			CROSS JOIN LATERAL proposal_asker(p.account_id, p.proposer, p.filed_by_agent_id, p.proposed_by, p.run_id, p.created_at, p.id) pa
 			LEFT JOIN workflows w ON w.id = p.workflow_id
@@ -617,6 +632,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			if len(slotsJSON) > 0 {
 				_ = json.Unmarshal(slotsJSON, &data.SecretSlots)
 			}
+			data.Noun = workflow.ProposalNoun(data.Operation)
 			if data.Operation == workflow.ChannelPost {
 				data.Post = &bot.PostSnapshot{}
 				if err := json.Unmarshal(proposedJSON, data.Post); err != nil {
@@ -626,11 +642,23 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				data.WorkflowName = "#" + data.Post.Channel
 				break
 			}
+			if workflow.IsSettingsOperation(data.Operation) {
+				break // its changes (BotEffects) say it all
+			}
 			if workflow.IsBotOperation(data.Operation) {
 				if botSlug != "" && data.WorkflowName != "" {
 					data.WorkflowName = data.WorkflowName + " (" + botSlug + ")"
 				} else if botSlug != "" {
 					data.WorkflowName = botSlug
+				}
+				if workflow.IsRoutineOperation(data.Operation) {
+					var was, will map[string]any
+					if err := errors.Join(json.Unmarshal(beforeJSON, &was), json.Unmarshal(proposedJSON, &will)); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					data.WorkflowName += ": " + routineName(was, will)
+					break
 				}
 				var beforeBot, proposedBot *bot.BotSnapshot
 				if len(beforeJSON) > 0 && string(beforeJSON) != "null" {

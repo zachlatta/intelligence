@@ -294,10 +294,29 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	return out
 }
 
+// settingChanges are the settings that a proposal about a routine, a model group or a plan changes.
+func settingChanges(effects []needsYouBotChange) []proposalChange {
+	out := make([]proposalChange, 0, len(effects))
+	for _, e := range effects {
+		out = append(out, proposalChange{e.Label, e.Old, e.New, proposalLineDiff(e.Old, e.New)})
+	}
+	return out
+}
+
+// routineName is what a proposal's routine is called: now, or for a new one, once it is made.
+func routineName(was, will map[string]any) string {
+	if name, ok := was["name"].(string); ok {
+		return name
+	}
+	name, _ := will["name"].(string)
+	return name
+}
+
 type proposalView struct {
 	WaitingBot                                                                                                                         string
 	WaitUntil                                                                                                                          *time.Time
 	PassReason                                                                                                                         string
+	PreApproval                                                                                                                        string
 	HostWarning                                                                                                                        string // a pending run's host is a burst devbox: what to know before approving it
 	ID, WorkflowID, BotID, BotSlug, BotName, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, RejectReason, ReplacesID string
 	Created, Expiry                                                                                                                    time.Time
@@ -439,11 +458,11 @@ func (p proposalView) OperationIcon() string {
 	switch p.Operation {
 	case "run":
 		return "▶"
-	case "create", "bot_create":
+	case "create", "bot_create", "bot_routine_create", "model_group_create":
 		return "+"
-	case "update", "bot_update", workflow.OpWorkflowUpdate, workflow.OpScheduleUpdate:
+	case "update", "bot_update", "bot_routine_update", "model_group_update", "plan_update", workflow.OpWorkflowUpdate, workflow.OpScheduleUpdate:
 		return "✎"
-	case "delete", "bot_delete":
+	case "delete", "bot_delete", "bot_routine_delete", "model_group_delete":
 		return "−"
 	case "bot_unarchive":
 		return "↺"
@@ -481,6 +500,9 @@ func (p proposalView) HostName() string {
 	return p.BeforeState.Definition.Host
 }
 
+// Noun is what the proposal is about, in a word or two.
+func (p proposalView) Noun() string { return workflow.ProposalNoun(p.Operation) }
+
 // proposalDecision is the decision dock's cue: what the proposal waits for, and what acting does.
 type proposalDecision struct{ Title, Detail string }
 
@@ -497,7 +519,7 @@ func (p proposalView) Decision() proposalDecision {
 			return proposalDecision{"Posted", "The message is in Channels in your name."}
 		}
 	}
-	noun := p.ItemNoun()
+	noun := p.Noun()
 	if p.IsSeveral() {
 		// Only what is decided or undone together reads otherwise.
 		switch p.Status {
@@ -533,6 +555,9 @@ func (p proposalView) Decision() proposalDecision {
 		}
 		if p.Operation == "bot_unarchive" {
 			return proposalDecision{"Applied", "The bot is back. Undo archives it again unless it changed since."}
+		}
+		if p.PreApproval != "" {
+			return proposalDecision{"Applied", "Approved in advance. Undo restores the prior " + noun + " state unless the " + noun + " changed since."}
 		}
 		return proposalDecision{"Applied", "Undo restores the prior " + noun + " state unless the " + noun + " changed since."}
 	case "withdrawn":
@@ -589,7 +614,7 @@ const proposalAdviceSQL = `
  p.reason,
  pa.asker_kind, pa.asker_name, pa.asker_verified, coalesce(pa.asker_run_id::text, ''), pa.asker_host,
  CASE WHEN pa.asker_kind = 'claimed' THEN pa.asker_name ELSE '' END,
- CASE WHEN p.operation = 'bot_update' THEN bot_setting_effects(bot_update_diff(p.before_state, p.proposed_state)) ELSE '[]'::jsonb END,
+ proposal_setting_effects(p.operation, p.before_state, p.proposed_state),
  CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_key, '') ELSE '' END,
  CASE WHEN p.operation = 'bot_update' AND p.effective_status = 'pending' THEN coalesce(bg.group_count, 1) ELSE 1 END
 -- the 200 are chosen first, so who asked is looked up only for them
@@ -629,7 +654,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
  p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
  coalesce(reviewer.name,''), review.due_at, coalesce(route.pass_reason,''),
- p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),`+proposalAdviceSQL+`
+ p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),p.pre_approval,`+proposalAdviceSQL+`
  LEFT JOIN workflow_proposal_bot_waits review ON review.proposal_id=p.id
  LEFT JOIN bots reviewer ON reviewer.id=review.bot_id
  LEFT JOIN workflow_proposal_routes route ON route.proposal_id=p.id AND route.revision=p.revision`+proposalOrderSQL, id, wid)
@@ -640,7 +665,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 		var p proposalView
 		var before, after, applied, undo, slotsJSON, effectsJSON []byte
 		var onDevbox bool
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &p.WaitingBot, &p.WaitUntil, &p.PassReason, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot, &p.Why, &p.AskerKind, &p.AskerName, &p.AskerVerified, &p.AskerRunID, &p.AskerHost, &p.AskerClaimed, &effectsJSON, &p.GroupKey, &p.GroupCount)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &p.WaitingBot, &p.WaitUntil, &p.PassReason, &onDevbox, &p.PreApproval, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot, &p.Why, &p.AskerKind, &p.AskerName, &p.AskerVerified, &p.AskerRunID, &p.AskerHost, &p.AskerClaimed, &effectsJSON, &p.GroupKey, &p.GroupCount)
 		if err != nil {
 			return p, err
 		}
@@ -670,6 +695,21 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 					return p, err
 				}
 			}
+			return p, nil
+		}
+		if workflow.IsRoutineOperation(p.Operation) || workflow.IsSettingsOperation(p.Operation) {
+			p.IsBot = workflow.IsRoutineOperation(p.Operation)
+			var was, will map[string]any
+			if err := errors.Join(json.Unmarshal(before, &was), json.Unmarshal(after, &will)); err != nil {
+				return p, err
+			}
+			p.RawBefore, p.RawAfter = prettyProposal(was), prettyProposal(will)
+			if p.Target = p.BotName; p.Target == "" { // a model group's or a provider's: the state's own
+				p.Target, _ = will["name"].(string)
+			} else if p.IsBot {
+				p.Target += ": " + routineName(was, will)
+			}
+			p.Changes = settingChanges(p.BotEffects)
 			return p, nil
 		}
 		if workflow.IsBotOperation(p.Operation) {

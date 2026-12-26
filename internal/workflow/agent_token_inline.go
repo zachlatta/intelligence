@@ -88,7 +88,7 @@ func unfamiliarAgentTokenColumns(row map[string]any) []string {
 // an action outside the known ones.
 func unfamiliarAgentTokenValues(t AgentToken) []string {
 	known := func(s string) bool {
-		return s == AgentTokenScopeAll || s == AgentTokenScopeRepo || s == AgentTokenScopeWorkflow || s == AgentTokenScopeWorkflows || s == AgentTokenScopeRun
+		return s == AgentTokenScopeAll || s == AgentTokenScopeRepo || s == AgentTokenScopeWorkflow || s == AgentTokenScopeWorkflows || s == AgentTokenScopeRun || IsSettingsScope(s)
 	}
 	var out []string
 	if !known(t.RequestedScope) {
@@ -179,7 +179,7 @@ func agentTokenScopeWithin(reqScope, reqValue string, reqWorkflows []string, sco
 	}
 	switch reqScope {
 	case AgentTokenScopeAll:
-		return scope == AgentTokenScopeAll || scope == AgentTokenScopeRepo || scope == AgentTokenScopeWorkflow || scope == AgentTokenScopeWorkflows || scope == AgentTokenScopeRun
+		return scope == AgentTokenScopeAll || scope == AgentTokenScopeRepo || scope == AgentTokenScopeWorkflow || scope == AgentTokenScopeWorkflows || scope == AgentTokenScopeRun || IsSettingsScope(scope)
 	case AgentTokenScopeWorkflows:
 		switch scope {
 		case AgentTokenScopeWorkflows:
@@ -210,6 +210,8 @@ func agentTokenScopeWithin(reqScope, reqValue string, reqWorkflows []string, sco
 		case AgentTokenScopeRun:
 			return runWorkflow != "" && strings.EqualFold(runWorkflow, reqValue)
 		}
+	case AgentTokenScopeBot, AgentTokenScopeModelGroup, AgentTokenScopeProvider:
+		return scope == reqScope && strings.EqualFold(value, reqValue)
 	case AgentTokenScopeRun:
 		return scope == AgentTokenScopeRun && strings.EqualFold(value, reqValue)
 	}

@@ -70,6 +70,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/agent-tokens/{id}/revoke":            {Trail: "audit_events"},
 	"POST /api/agent-token/revoke":                  {Trail: "audit_events"},
 	"POST /api/agent-token/runs/{id}/{action}":      {Trail: "agent_approval_token_uses"},
+	"POST /api/agent-token/proposals":               {Trail: "agent_approval_token_uses"},
 	"POST /api/agent-token/proposals/{id}/{action}": {Trail: "agent_approval_token_uses"},
 	"POST /api/agent-token/workflows":               {Trail: "audit_events"},
 	"POST /api/agent-token/workflows/{id}/runs":     {Trail: "agent_approval_token_uses"},

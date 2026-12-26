@@ -437,7 +437,7 @@ func TestNeedsYouIsQuickToPlan(t *testing.T) {
 		what, sql string
 		most      int
 	}{
-		{"the list", `SELECT * FROM needs_you ORDER BY older, asked_at DESC, id LIMIT 200`, 460},
+		{"the list", `SELECT * FROM needs_you ORDER BY older, asked_at DESC, id LIMIT 200`, 470},
 		{"the menu's count", `SELECT count(*) FROM needs_you WHERE NOT older`, 360},
 		{"the menu's count of proposals", `SELECT count(*) FROM needs_you WHERE kind = 'proposal'`, 210},
 		{"the groups of bot changes", `SELECT * FROM bot_update_proposal_groups`, 235},

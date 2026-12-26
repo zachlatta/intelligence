@@ -22,7 +22,11 @@ import (
 // the live session of the bot whose turn files it. A grant covers:
 //   - what it already lets its holder do directly: launch, create, bot_edit, bot_delete and bot_unarchive;
 //   - with proposal-auto-approve, a run of a workflow, or in a repository, that it names, and with
-//     proposal-auto-approve-privileged also a change to such a workflow.
+//     proposal-auto-approve-privileged also a change to such a workflow;
+//   - with bot_routine_edit, model_group_edit or plan_edit, a change to the routines of the bot, to the model group
+//     or to the plan that it names (agent_token_settings.go).
+//
+// A bot needs no grant for its own routines (applyOwnRoutineTx).
 //
 // proposal-approve does not count: it is for the proposals of others. What preapprovalTx refuses for every
 // grant (secrets, automatic triggers, a wider reach, a weaker sign-off) is the owner's alone to approve. No
@@ -78,6 +82,7 @@ type Filing struct {
 	Proposals []FiledProposal
 	// TokenID and Grant are the token (or session) and its action that pre-approved the proposals; "" for none.
 	TokenID, Grant string
+	OwnRoutine     bool   // applied at once as a bot's change to its own routine, which takes no grant
 	Note           string // why they wait for the owner, when something could have pre-approved them
 	Replayed       bool   // an earlier request with the same idempotency key filed them
 }
@@ -146,6 +151,8 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 		action, ok := BotProposalGrants[r.Operation]
 		switch {
 		case ok:
+		case settingsActions(r.Operation) != nil:
+			action = settingsActions(r.Operation)[0]
 		case r.Operation == "run":
 			action = AgentTokenProposalAutoApprove
 		default:
@@ -212,7 +219,9 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 				return err
 			}
 		}
-		if with.CheckPending && !claimed && (!wanted || cur.ID == "" || notLive != nil) {
+		waits := with.CheckPending && !claimed && (!wanted || cur.ID == "" || notLive != nil)
+		mayBeOwn := wanted && IsRoutineOperation(r.Operation) && provenTurnOf(ctx) != ""
+		if waits && !mayBeOwn {
 			return ErrProposalNeedsCheck
 		}
 		named := map[string]string{} // by the bot's id, how the request names it
@@ -239,6 +248,18 @@ func (e *Engine) File(ctx context.Context, account int64, proposer string, r Pro
 		}
 		if !wanted {
 			return nil
+		}
+		if mayBeOwn {
+			if out.OwnRoutine, err = e.applyOwnRoutineTx(ctx, tx, account, filingHost(proposer), out.Proposals[0].ID); err != nil {
+				return err
+			}
+			if out.OwnRoutine {
+				out.Proposals[0].Status = "applied"
+				return nil
+			}
+			if waits {
+				return ErrProposalNeedsCheck
+			}
 		}
 		if cur.ID == "" || notLive != nil {
 			if notLive == nil {
@@ -357,7 +378,7 @@ func (r ProposalRequest) each() ([]ProposalRequest, error) {
 // filedBefore is what the same agent, of the same bot if it is a bot's, filed with key before (Replayed), or nothing.
 func filedBefore(ctx context.Context, tx pgx.Tx, account int64, proposer, agent, bot, key, hash string) (Filing, error) {
 	rows, err := tx.Query(ctx, `SELECT p.id::text, p.status, coalesce(p.started_run_id::text, ''), coalesce(p.workflow_id::text, ''), coalesce(p.bot_id::text, ''),
-			CASE WHEN p.auto_approved_action <> '' THEN coalesce(p.decided_agent_token_id::text, '') ELSE '' END, p.auto_approved_action, p.request_hash, coalesce(b.slug, '')
+			CASE WHEN p.auto_approved_action <> '' THEN coalesce(p.decided_agent_token_id::text, '') ELSE '' END, p.auto_approved_action, p.pre_approval = 'own_routine', p.request_hash, coalesce(b.slug, '')
 		FROM workflow_proposals p LEFT JOIN bots b ON b.id = p.bot_id
 		WHERE p.account_id = $1 AND p.proposer = $2 AND p.filed_by_agent_id = $3 AND p.idempotency_key = $4
 			AND p.filed_by_bot_id IS NOT DISTINCT FROM $5 ORDER BY p.created_at, p.id`, account, proposer, agent, key, nullableUUID(bot))
@@ -367,7 +388,7 @@ func filedBefore(ctx context.Context, tx pgx.Tx, account int64, proposer, agent,
 	var out Filing
 	var p FiledProposal
 	var have string
-	if _, err := pgx.ForEachRow(rows, []any{&p.ID, &p.Status, &p.StartedRunID, &p.WorkflowID, &p.BotID, &out.TokenID, &out.Grant, &have, &p.Bot}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&p.ID, &p.Status, &p.StartedRunID, &p.WorkflowID, &p.BotID, &out.TokenID, &out.Grant, &out.OwnRoutine, &have, &p.Bot}, func() error {
 		out.Replayed = true
 		if have != hash {
 			return conflict("idempotency key %q was already used for a different proposal", key)
@@ -407,6 +428,9 @@ func (e *Engine) preapprovalTx(ctx context.Context, tx pgx.Tx, t AgentToken, p p
 		return no("it declares secret slots, which only the owner fills")
 	}
 	outside := "it allows " + strings.Join(t.Actions, ", ") + " in its scope (" + AgentTokenScopeLabel(t.Scope, t.ScopeValue) + ")"
+	if settingsActions(p.op) != nil {
+		return preapproveSetting(t, p)
+	}
 	if IsBotOperation(p.op) {
 		grant := BotProposalGrants[p.op]
 		switch {
@@ -630,14 +654,14 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 		return AgentTokenProposalResult{}, err
 	}
 	var after []byte
-	if IsBotOperation(p.op) {
+	if IsTargetOperation(p.op) {
 		var isStale bool
 		var err error
 		if out.BotID, after, isStale, err = e.applyBotProposalWithTokenTx(ctx, tx, cur, actor, auto, p); err != nil {
 			return AgentTokenProposalResult{}, err
 		}
 		if isStale {
-			return stale("bot")
+			return stale(ProposalNoun(p.op))
 		}
 	} else if IsGroupOperation(p.op) {
 		var changed string
@@ -692,8 +716,8 @@ func (e *Engine) applyProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur Ag
 	if _, err := tx.Exec(ctx, `UPDATE workflow_proposals
 		SET status = 'applied', workflow_id = $2, bot_id = $3, after_state = $4, decided_at = $5, started_run_id = $6,
 		    approved_at = $5, approved_by = $7, decided_by = $7, decided_agent_token_id = $8, decided_agent_id = $9,
-		    auto_approved_action = $10, asker_told_at = CASE WHEN $10 <> '' THEN $5 ELSE asker_told_at END
-		WHERE id = $1`, p.id, nullableUUID(out.WorkflowID), nullableUUID(out.BotID), after, now, nullableUUID(out.StartedRunID), actor, cur.ID, agentID, granted); err != nil {
+		    auto_approved_action = $10, asker_told_at = CASE WHEN $10 <> '' THEN $5 ELSE asker_told_at END, object_id = $11
+		WHERE id = $1`, p.id, nullableUUID(out.WorkflowID), nullableUUID(out.BotID), after, now, nullableUUID(out.StartedRunID), actor, cur.ID, agentID, granted, targetObjectID(p.op, after)); err != nil {
 		return AgentTokenProposalResult{}, err
 	}
 	if auto && p.op == "run" { // it has no reviewer
@@ -746,11 +770,8 @@ func (e *Engine) startProposedRunWithTokenTx(ctx context.Context, tx pgx.Tx, cur
 }
 
 // applyBotProposalWithTokenTx leaves old prompt changes and grants of emergency
-// notice permission to the owner. A token may take that permission away.
+// notice permission to the owner. A token may take that permission away. What reaches a bot's main chat takes bot_edit.
 func (e *Engine) applyBotProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, actor string, auto bool, p proposalRow) (string, []byte, bool, error) {
-	if e.BotProposals == nil {
-		return "", nil, false, bad("bot proposals are not enabled on this server")
-	}
 	var was, will struct {
 		LegacyPrompt          bool `json:"legacyPrompt"`
 		AllowEmergencyNotices bool `json:"allowEmergencyNotices"`
@@ -764,6 +785,11 @@ func (e *Engine) applyBotProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur
 	if will.AllowEmergencyNotices && !was.AllowEmergencyNotices && p.op != "bot_delete" {
 		return "", nil, false, forbidden("only the owner can approve a proposal that grants emergency notice permission")
 	}
+	if owners, err := postsToMainChanges(p.op, p.before, p.proposed); err != nil {
+		return "", nil, false, err
+	} else if owners && !cur.HasAction(AgentTokenBotEdit) {
+		return "", nil, false, forbidden("this proposal chooses whether a routine posts to the main chat: only the owner, or a token with %s, approves it", AgentTokenBotEdit)
+	}
 	botID := ""
 	if p.bid != nil {
 		botID = *p.bid
@@ -771,7 +797,7 @@ func (e *Engine) applyBotProposalWithTokenTx(ctx context.Context, tx pgx.Tx, cur
 	if auto { // no one read the agent's words: they are kept as its own
 		ctx, actor = context.WithValue(ctx, preapprovedByKey{}, cur.ID), "agent-token:"+cur.ID
 	}
-	return e.BotProposals.ApplyProposalTx(ctx, tx, cur.Account, actor, p.op, botID, p.before, p.proposed)
+	return e.applyTargetTx(ctx, tx, cur.Account, actor, p.op, botID, p.before, p.proposed)
 }
 
 type preapprovedByKey struct{}
@@ -810,11 +836,12 @@ func RecordDirectWriteTx(ctx context.Context, tx pgx.Tx, now time.Time, w Direct
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, bot_id, summary, input, repo,
 			before_state, proposed_state, after_state, status, created_at, expires_at, decided_at, approved_at, approved_by, decided_by,
-			decided_agent_token_id, decided_agent_id, filed_by_agent_id, proposed_by, started_run_id, auto_approved_action, asker_told_at, owner_bot_id, owner_bot_slug, filed_by_bot_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'applied', $12, $12, $12, $12, $13, $13, $14, $15, $15, $16, $17, $18, $12, $19, $20, $21)
+			decided_agent_token_id, decided_agent_id, filed_by_agent_id, proposed_by, started_run_id, auto_approved_action, asker_told_at, owner_bot_id, owner_bot_slug, filed_by_bot_id, object_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'applied', $12, $12, $12, $12, $13, $13, $14, $15, $15, $16, $17, $18, $12, $19, $20, $21, $22)
 		RETURNING id::text`,
 		w.Account, "agent-token:"+w.TokenID, w.Operation, nullableUUID(w.WorkflowID), nullableUUID(w.BotID), shortSummary(w.Summary), w.Input, w.Repo,
-		w.Before, w.Proposed, w.After, now, actor, w.TokenID, agentID, proposedBy, nullableUUID(w.RunID), w.Grant, nullableUUID(w.OwnerBotID), w.OwnerBotSlug, nullableUUID(w.TokenBotID)).Scan(&id); err != nil {
+		w.Before, w.Proposed, w.After, now, actor, w.TokenID, agentID, proposedBy, nullableUUID(w.RunID), w.Grant, nullableUUID(w.OwnerBotID), w.OwnerBotSlug, nullableUUID(w.TokenBotID),
+		cmp.Or(targetObjectID(w.Operation, w.After), targetObjectID(w.Operation, w.Before))).Scan(&id); err != nil {
 		return err
 	}
 	if err := approvedWithTokenTx(ctx, tx, AgentToken{ID: w.TokenID, Account: w.Account, BotID: w.TokenBotID}, actor, agentID, id, 1, now); err != nil {

@@ -413,7 +413,7 @@ const AGENT_TOKEN_FIELDS = new Set([
   "revoked_at", "revoked_by", "scope", "scope_value", "status", "token_prefix", "ttl_seconds", "use_count",
   "workflow_ids", "bot_id", "bot_name", "bot_slug",
 ]);
-const AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "workflows", "run"]);
+const AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "workflows", "run", "bot", "model_group", "provider"]);
 const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   approve: "Approve a waiting run’s sign-off step",
   deny: "Deny what a waiting run asked (an ask or a sign-off)",
@@ -430,6 +430,9 @@ const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines, and say which computers bots may run on (requires scope all)",
   bot_delete: "Archive/delete any bot (requires scope all)",
   bot_unarchive: "Bring back (unarchive) any archived bot, with its routines (requires scope all)",
+  bot_routine_edit: "Add, change, pause, resume and delete routines of the bot in scope at once, and nothing else of it. A routine’s gate command runs on its computer",
+  model_group_edit: "Change or delete the model group in scope at once (with scope all: any, and make new ones)",
+  plan_edit: "Turn agents of the provider in scope on or off at once, for the whole server",
 };
 const AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
 const AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
@@ -462,7 +465,7 @@ function agentTokenRow(row: Row): [Row, string[]] {
     if (!Object.hasOwn(AGENT_TOKEN_ACTIONS, a) && !unknown.includes("action " + a)) unknown.push("action " + a);
   }
   const out: Row = { ...req };
-  for (const k of ["asker_name", "requested_workflow_name", "requested_run_title", "workflow_name", "run_title",
+  for (const k of ["asker_name", "requested_workflow_name", "requested_run_title", "requested_target_name", "workflow_name", "run_title", "target_name",
     "advice_bot_name", "advice_verdict", "advice_reason", "from_primary_bot"]) out[k] = row[k] ?? null;
   let wfs: Json | undefined = row.workflows;
   if (typeof wfs === "string") {
@@ -564,6 +567,9 @@ function agentTokenScopeText(scope: string, value: string, name: string): string
     case "workflow": return "One workflow: " + (name ? name + " (" + value + ")" : value);
     case "workflows": return "Selected workflows (listed below)";
     case "run": return "One run: " + (name ? name + " (" + value + ")" : value);
+    case "bot": return "The routines of one bot: " + (name ? name + " (" + value + ")" : value);
+    case "model_group": return "One model group: " + (name ? name + " (" + value + ")" : value);
+    case "provider": return "The plan of one provider: " + value;
   }
   return scope + (value ? ": " + value : "");
 }
@@ -1353,7 +1359,7 @@ function statusLabel(): [string, Tone] {
     case "rejected": return ["Rejected", "bad"];
     case "withdrawn": return ["Withdrawn", "muted"];
     case "expired": return ["Expired", "muted"];
-    case "stale": return [str(s.operation).startsWith("bot_") ? "Stale: the bot changed" : str(s.operation) === "channel_post" ? "Stale: its channel or topic changed" : isSeveral(str(s.operation)) ? "Stale: one of them changed" : "Stale: the workflow changed", "muted"];
+    case "stale": return [isSeveral(str(s.operation)) ? "Stale: one of them changed" : (str(s.operation) === "channel_post" ? "Stale: its " : "Stale: the ") + proposalNoun(str(s.operation)) + " changed", "muted"];
     case "undone": return ["Undone", "muted"];
   }
   return [str(s.effective_status) || "Unknown", "muted"];
@@ -1371,7 +1377,36 @@ const OPERATION: Record<string, string> = {
   bot_delete: "Bot deletion proposal",
   bot_unarchive: "Bring back an archived bot",
   channel_post: "Message for Channels",
+  bot_routine_create: "New routine proposal",
+  bot_routine_update: "Routine change proposal",
+  bot_routine_delete: "Routine deletion proposal",
+  model_group_create: "New model group proposal",
+  model_group_update: "Model group change proposal",
+  model_group_delete: "Model group deletion proposal",
+  plan_update: "Provider plan proposal",
 };
+
+// proposalNoun is what a proposal of op is about (ProposalNoun in internal/workflow).
+function proposalNoun(op: string): string {
+  if (op.startsWith("bot_routine_")) return "routine";
+  if (op.startsWith("bot_")) return "bot";
+  if (op.startsWith("model_group_")) return "model group";
+  if (op === "channel_post") return "channel or topic";
+  return op === "plan_update" ? "plan" : "workflow";
+}
+
+// routineName is what the routine that a proposal changes is called: now, or for a new one, once it is made.
+function routineName(op: string, d: Row): string {
+  if (!op.startsWith("bot_routine_")) return "";
+  const was = parseJsonVal(d.before_doc);
+  const will = parseJsonVal(d.proposed_doc);
+  return (isObj(was) && str(was.name)) || (isObj(will) && str(will.name)) || "";
+}
+
+// showsEffects says whether a proposal of op is drawn as its settings, each before and after.
+function showsEffects(op: string): boolean {
+  return op === "bot_update" || op === "plan_update" || op.startsWith("bot_routine_") || op.startsWith("model_group_");
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -1497,6 +1532,9 @@ const SHORT_ACTION: Record<string, string> = {
   bot_edit: "edit any bot",
   bot_delete: "delete any bot",
   bot_unarchive: "bring back any archived bot",
+  bot_routine_edit: "change routines",
+  model_group_edit: "change model groups",
+  plan_edit: "turn a provider’s plan on or off",
 };
 
 function joinList(items: string[]): string {
@@ -1520,6 +1558,9 @@ function compactAgentTokenScope(d: Row): string {
       return names.length ? names.join(", ") : "Selected workflows";
     }
     case "run": return str(d.requested_run_title) || "One run";
+    case "bot": return "Routines of " + (str(d.requested_target_name) || "one bot");
+    case "model_group": return str(d.requested_target_name) || "One model group";
+    case "provider": return "Plan of " + val;
   }
   return scope || "";
 }
@@ -1830,11 +1871,19 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
       bot_update: "update bot",
       bot_delete: "delete bot",
       bot_unarchive: "bring back archived bot",
+      bot_routine_create: "add a routine to bot",
+      bot_routine_update: "change a routine of bot",
+      bot_routine_delete: "delete a routine of bot",
+      model_group_create: "make model group",
+      model_group_update: "change model group",
+      model_group_delete: "delete model group",
+      plan_update: "change the plan of",
     };
     const asker = op === "bot_update" ? truthfulProposalAsker(d) : null;
     const members = op === "bot_update" ? parseGroupMembers(d) : [];
     const isGroup = members.length > 1;
-    let sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + ".";
+    const routine = routineName(op, d);
+    let sentence = who + " wants to " + (verb[op] ?? "change") + " " + wf + (routine ? ": “" + routine + "”" : "") + ".";
     if (op === "bot_update" && asker) {
       const actionText = isGroup ? `change ${members.length} bots` : `update bot ${wf}`;
       if (asker.unknown) {
@@ -2025,7 +2074,7 @@ function buildWholeBox(t: Target, d: Row, s: Row, facts: Fact[]): { box: HTMLEle
 
 let boxObserver: ResizeObserver | null = null;
 
-// A token's change to a bot's routine is on record as a bot_update, and has no Undo (bot.ChangesRoutine).
+// A token's change to a routine from before bot_routine_update is on record as a bot_update, and has no Undo (bot.ChangesRoutine).
 function changesRoutine(d: Row): boolean {
   return [d.before_doc, d.proposed_doc].some((doc) => {
     const v = parseJsonVal(doc);
@@ -2095,7 +2144,7 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
     block(inner, "What it may do", agentTokenActionsText(strings(d.requested_actions)), "prose");
     agentTokenGrantFields(inner, d, str(d.requested_scope), strings(d.requested_actions), strings(d.requested_launch_repos), false);
     if (str(d.status) === "approved") {
-      field(inner, "Granted scope", agentTokenScopeText(str(d.scope), str(d.scope_value), str(d.workflow_name) || str(d.run_title)));
+      field(inner, "Granted scope", agentTokenScopeText(str(d.scope), str(d.scope_value), str(d.workflow_name) || str(d.run_title) || str(d.target_name)));
       field(inner, "Granted actions", strings(d.actions).join(", "));
       if (str(d.expires_at)) field(inner, "Until", when(d.expires_at));
     }
@@ -2106,7 +2155,7 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
     if (str(d.expires_at)) field(meta, "Expires", when(d.expires_at));
     if (meta.childElementCount) inner.append(meta);
     if (op === "run") block(inner, "Prompt", str(d.input) || str(state.args.input));
-    if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
+    if ((op === "update" || showsEffects(op)) && d.before_doc && d.proposed_doc) {
       block(inner, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
     } else if (isSeveral(op)) {
       block(inner, "Changes, all or none", severalDiff(d), "diff");
@@ -2273,7 +2322,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
   const { sentence, facts, subject } = compactSummaryAndFacts(t, d, s);
   const pending = isPendingTarget();
   const op = str(d.operation) || str(state.args.operation);
-  const botEffects = t.kind === "proposal" && op === "bot_update" ? parseBotEffects(d) : [];
+  const botEffects = t.kind === "proposal" && showsEffects(op) ? parseBotEffects(d) : [];
   const groupMembers = t.kind === "proposal" && op === "bot_update" ? parseGroupMembers(d) : [];
   const isBotGroup = t.embedUrl.includes("/bot-groups/");
 
@@ -2365,7 +2414,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: HTMLElement, de
     card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
   }
   let tooLargeDiff = false;
-  if (t.kind === "proposal" && op === "bot_update" && botEffects.length > 0) {
+  if (botEffects.length > 0) {
     const box = el("div", "whole-box");
     box.dataset.whole = "";
     const whys = groupWhys(groupMembers);
@@ -2562,7 +2611,7 @@ function render(): void {
       field(meta, "Asked by", str(d.requested_host) ? (agent ? "agent " + agent + " on " : "") + "host " + str(d.requested_host) : "");
     }
     if (str(d.requested_scope)) {
-      field(meta, "Scope", agentTokenScopeText(str(d.requested_scope), str(d.requested_scope_value), str(d.requested_workflow_name) || str(d.requested_run_title)));
+      field(meta, "Scope", agentTokenScopeText(str(d.requested_scope), str(d.requested_scope_value), str(d.requested_workflow_name) || str(d.requested_run_title) || str(d.requested_target_name)));
     }
     field(meta, "May", strings(d.requested_actions).join(", "));
     const ttl = ttlText(Number(d.requested_ttl_seconds));
@@ -2605,6 +2654,8 @@ function render(): void {
     } else if (op.startsWith("bot_")) {
       field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
     }
+    field(meta, "Routine", routineName(op, d));
+    if (op.startsWith("model_group_") || op === "plan_update") field(meta, op === "plan_update" ? "Provider" : "Model group", str(d.workflow_name));
     field(meta, "Host", str(d.host) || str(args.host) || str(d.workflow_host));
     field(meta, "Repo", str(d.repo) || str(args.repo));
   }
@@ -2657,7 +2708,7 @@ function render(): void {
       const gh = el("div", "prefill-head");
       gh.append(el("span", "label", "Granted"));
       granted.append(gh);
-      field(granted, "Scope", agentTokenScopeText(str(d.scope), str(d.scope_value), str(d.workflow_name) || str(d.run_title)));
+      field(granted, "Scope", agentTokenScopeText(str(d.scope), str(d.scope_value), str(d.workflow_name) || str(d.run_title) || str(d.target_name)));
       field(granted, "May", strings(d.actions).join(", "));
       agentTokenGrantFields(granted, d, str(d.scope), strings(d.actions), strings(d.launch_repos), true);
       field(granted, "For", ttlText(Number(d.ttl_seconds)));
@@ -2679,7 +2730,7 @@ function render(): void {
     block(card, "Input each run gets", str(d.input));
     if (str(s.status) === "ended" && str(s.end_reason)) block(card, "Ended because", str(s.end_reason), "prose");
   } else {
-    const effects = op === "bot_update" ? parseBotEffects(d) : [];
+    const effects = showsEffects(op) ? parseBotEffects(d) : [];
     if (effects.length > 0) {
       card.append(renderBotEffectsEl(effects));
       block(card, "Filer’s words", str(d.summary) || str(args.summary), "prose");

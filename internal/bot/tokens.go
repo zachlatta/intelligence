@@ -46,7 +46,8 @@ const (
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
 // a bot takes create; editing a bot, its files or routines (including the primary bot)
-// takes bot_edit, and so does saying which hosts bots may run on; archiving a bot takes bot_delete and
+// takes bot_edit, or for its routines alone bot_routine_edit, and saying which hosts bots may run on takes bot_edit too;
+// archiving a bot takes bot_delete and
 // bringing one back bot_unarchive, neither of which gives the other; talking to it and running its routines takes
 // launch or input, and having it reflect input or bot_edit.
 var TokenGrants = map[string][]string{
@@ -56,9 +57,9 @@ var TokenGrants = map[string][]string{
 	ActionBotUnarchive:       {"bot_unarchive"},
 	ActionBotFilePut:         {"create", "bot_edit"},
 	ActionBotFileDelete:      {"create", "bot_edit"},
-	ActionBotRoutineCreate:   {"create", "bot_edit"},
-	ActionBotRoutineUpdate:   {"bot_edit"},
-	ActionBotRoutineDelete:   {"bot_edit"},
+	ActionBotRoutineCreate:   {"create", "bot_edit", "bot_routine_edit"},
+	ActionBotRoutineUpdate:   {"bot_edit", "bot_routine_edit"},
+	ActionBotRoutineDelete:   {"bot_edit", "bot_routine_edit"},
 	ActionBotMessage:         {"launch", "input"},
 	ActionBotThread:          {"launch", "input"},
 	ActionBotRoutineRun:      {"launch", "input"},
@@ -90,6 +91,26 @@ func TokenScopeAllows(scope string) error {
 	return nil
 }
 
+// TokenScopeReaches is TokenScopeAllows, but for a scope of one bot, which reaches that bot (value) alone. bot is
+// "" while it is not known which one is meant: such a token is then checked once it is.
+func TokenScopeReaches(scope, value, bot string) error {
+	if scope != "bot" {
+		return TokenScopeAllows(scope)
+	}
+	if bot != "" && bot != value {
+		return forbidden("this agent approval token is for another bot's routines")
+	}
+	return nil
+}
+
+// mayChoosePosts refuses an agent's token the choice of what reaches a bot's main chat, unless it has bot_edit.
+func mayChoosePosts(actor Actor, spec RoutineSpec, actions []string) error {
+	if spec.PostsToMain != nil && actor.TokenID != "" && !slices.Contains(actions, "bot_edit") {
+		return forbidden("only the owner or a token with bot_edit chooses which routines post to the main chat")
+	}
+	return nil
+}
+
 // tokenMayChange refuses an agent's change to b's files or routines when b is the primary bot,
 // unless the owner explicitly granted bot_edit on the agent approval token.
 func tokenMayChange(actor Actor, b Bot, actions []string) error {
@@ -109,11 +130,11 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 	if actor.TokenID == "" {
 		return nil, nil
 	}
-	var status, scope string
+	var status, scope, value string
 	var actions []string
 	var claimed, revoked, expires *time.Time
-	err := tx.QueryRow(ctx, `SELECT status, coalesce(scope, ''), coalesce(actions, '{}'), claimed_at, revoked_at, expires_at FROM agent_approval_tokens
-		WHERE id = $1::uuid AND account_id = $2 FOR NO KEY UPDATE`, actor.TokenID, account).Scan(&status, &scope, &actions, &claimed, &revoked, &expires)
+	err := tx.QueryRow(ctx, `SELECT status, coalesce(scope, ''), coalesce(scope_value, ''), coalesce(actions, '{}'), claimed_at, revoked_at, expires_at FROM agent_approval_tokens
+		WHERE id = $1::uuid AND account_id = $2 FOR NO KEY UPDATE`, actor.TokenID, account).Scan(&status, &scope, &value, &actions, &claimed, &revoked, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrTokenInvalid
 	}
@@ -124,7 +145,7 @@ func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int6
 	if status != "approved" || claimed == nil || revoked != nil || expires == nil || !expires.After(now) {
 		return nil, ErrTokenInvalid
 	}
-	if err := TokenScopeAllows(scope); err != nil {
+	if err := TokenScopeReaches(scope, value, botID); err != nil {
 		return nil, err
 	}
 	if !TokenAllows(actions, action) {

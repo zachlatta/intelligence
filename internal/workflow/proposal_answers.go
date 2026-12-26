@@ -69,7 +69,7 @@ func readQuestionProposal(ctx context.Context, tx pgx.Tx, account int64, id stri
 	if err != nil {
 		return p, err
 	}
-	if IsBotOperation(p.Operation) || p.Operation == ChannelPost { // no workflow: the default one's agent answers
+	if IsTargetOperation(p.Operation) || p.Operation == ChannelPost { // no workflow: the default one's agent answers
 		p.Before, p.After = json.RawMessage(before), json.RawMessage(after)
 		return p, nil
 	}
@@ -179,7 +179,7 @@ func defaultAnswerState(ctx context.Context, tx pgx.Tx, account int64) (*Workflo
 
 func (e *Engine) queueProposalAnswer(ctx context.Context, tx pgx.Tx, account int64, p questionProposal, question int64) error {
 	state := p.Workflow
-	if IsBotOperation(p.Operation) || p.Operation == ChannelPost {
+	if IsTargetOperation(p.Operation) || p.Operation == ChannelPost {
 		var err error
 		if state, err = defaultAnswerState(ctx, tx, account); err != nil {
 			return err

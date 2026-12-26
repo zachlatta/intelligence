@@ -26,6 +26,9 @@ const AgentHeader = caller.Header
 const (
 	HostKeyHeader = "X-Intelligence-Host-Key"
 	BotTurnHeader = "X-Intelligence-Bot-Turn"
+	// BotTurnKeyHeader proves that a request is from the turn BotTurnHeader (or the route) names: the key the
+	// server gave the turn's host with its start, which the host keeps in that bot's folder (README, Bots: Turn keys).
+	BotTurnKeyHeader = "X-Intelligence-Bot-Turn-Key"
 )
 
 // APIActor identifies the scoped workflow API key performing an action.

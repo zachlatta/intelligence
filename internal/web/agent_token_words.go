@@ -19,6 +19,11 @@ import (
 var agentTokenScopes = []string{workflow.AgentTokenScopeAll, workflow.AgentTokenScopeRepo, workflow.AgentTokenScopeWorkflows,
 	workflow.AgentTokenScopeWorkflow, workflow.AgentTokenScopeRun}
 
+// settingsTokenScopes are the scopes of the grants for routines, model groups and plans, which go with no other.
+var settingsTokenScopes = []string{workflow.AgentTokenScopeBot, workflow.AgentTokenScopeModelGroup, workflow.AgentTokenScopeProvider}
+
+func allTokenScopes() []string { return slices.Concat(agentTokenScopes, settingsTokenScopes) }
+
 // The risks a permission is marked with.
 const (
 	tokenRisky    = "Riskier"
@@ -104,11 +109,11 @@ func agentTokenPowerOf(action, scope string, session bool) agentTokenPower {
 	p := agentTokenPower{Action: action, Do: do, Risk: risk}
 	if do == "" {
 		p.Do, p.Title, p.Risk = action, action, tokenHighRisk
-		p.Texts = []agentTokenScopeText{{Scopes: strings.Join(agentTokenScopes, " "), Text: "This page does not know what this allows. Do not approve it unless you do."}}
+		p.Texts = []agentTokenScopeText{{Scopes: strings.Join(allTokenScopes(), " "), Text: "This page does not know what this allows. Do not approve it unless you do."}}
 		return p
 	}
 	p.Title = capitalized(do)
-	for _, s := range agentTokenScopes {
+	for _, s := range allTokenScopes() {
 		text := agentTokenText(action, s, session)
 		if i := slices.IndexFunc(p.Texts, func(t agentTokenScopeText) bool { return t.Text == text }); i >= 0 {
 			p.Texts[i].Scopes += " " + s
@@ -156,6 +161,12 @@ func agentTokenDo(action, scope string, session bool) (do, risk string) {
 		return "archive any bot", tokenHighRisk
 	case workflow.AgentTokenBotUnarchive:
 		return "bring back any archived bot", tokenHighRisk
+	case workflow.AgentTokenRoutineEdit:
+		return pick("change the routines of any bot", "change the routines of a bot"), tokenRisky
+	case workflow.AgentTokenModelGroupEdit:
+		return pick("change any model group", "change a model group"), tokenRisky
+	case workflow.AgentTokenPlanEdit:
+		return pick("turn any provider’s plan on or off", "turn a provider’s plan on or off"), tokenRisky
 	case workflow.AgentTokenProposalApprove:
 		return "approve proposed runs", tokenHighRisk
 	case workflow.AgentTokenProposalApprovePrivileged:
@@ -176,7 +187,7 @@ func agentTokenDo(action, scope string, session bool) (do, risk string) {
 
 // neverForSessions reports whether the server refuses action to a bot's own agent session.
 func neverForSessions(action string) bool {
-	return slices.Contains([]string{workflow.AgentTokenCreate, workflow.AgentTokenBotEdit, workflow.AgentTokenBotDelete, workflow.AgentTokenBotUnarchive}, action)
+	return slices.Contains([]string{workflow.AgentTokenCreate, workflow.AgentTokenBotEdit, workflow.AgentTokenBotDelete, workflow.AgentTokenBotUnarchive}, action) || workflow.IsSettingsAction(action)
 }
 
 // agentTokenText is what a known action allows at scope.
@@ -201,7 +212,20 @@ func agentTokenText(action, scope string, session bool) string {
 	if session && neverForSessions(action) {
 		return "Does nothing here: the server never lets a bot’s own session carry it."
 	}
+	if workflow.IsSettingsAction(action) != workflow.IsSettingsScope(scope) && !all {
+		return "Does not go with this scope: the server refuses it."
+	}
 	switch action {
+	case workflow.AgentTokenRoutineEdit:
+		which := map[bool]string{true: "Reaches every bot, the primary one too, but only its routines.", false: "Reaches that one bot, and only its routines."}[all]
+		return which + " It can " + botPowers(action) + ", without asking you. A routine’s gate command runs on its computer. It cannot choose which routines post to the main chat."
+	case workflow.AgentTokenModelGroupEdit:
+		if all {
+			return "Makes, changes and deletes model groups without asking you, so it chooses which models your runs and bots use."
+		}
+		return "Changes the name and models of that one group, or deletes it, without asking you, so it chooses which models the runs and bots that use it get."
+	case workflow.AgentTokenPlanEdit:
+		return "Turns agents of " + map[bool]string{true: "any provider", false: "that one provider"}[all] + " on or off for this whole server, without asking you. Off, what waits to start with it is refused."
 	case workflow.AgentTokenApprove:
 		return "Approves a sign-off step of " + runs + " in your place, so the run goes on. It can have the run land after another one. It cannot approve one that asks you for secrets or a credential, or about money, something destructive or security."
 	case workflow.AgentTokenDeny:
@@ -313,6 +337,9 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 
 	workflow.AgentTokenProposalAutoApprove:           {"Started what it proposed in", "start what it proposed in", "proposal"},
 	workflow.AgentTokenProposalAutoApprovePrivileged: {"Made the change it proposed in", "make the change it proposed in", "proposal"},
+	workflow.AgentTokenRoutineEdit:                   {"Changed a routine", "change a routine", "proposal"},
+	workflow.AgentTokenModelGroupEdit:                {"Changed a model group", "change a model group", "proposal"},
+	workflow.AgentTokenPlanEdit:                      {"Changed a provider’s plan", "change a provider’s plan", "proposal"},
 
 	bot.ActionBotCreate:          {"Made the bot", "make a bot", "bot"},
 	bot.ActionBotUpdate:          {"Changed the bot", "change the bot", "bot"},

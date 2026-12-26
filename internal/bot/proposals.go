@@ -72,8 +72,8 @@ type BotSnapshot struct {
 	TurnLimitMinutes  *int  `json:"turnLimitMinutes,omitempty"` // 0: the default
 	MaxGoals          *int  `json:"maxGoals,omitempty"`         // 0 for the default
 
-	// Routine is the routine that a token's direct change was to, as it was then (recordRoutine); nil where there was
-	// none, and in every proposal that waits: none proposes a routine.
+	// Routine is of a token's direct change to a routine from before bot_routine_update and the like, which are its
+	// record now: the routine as it was then, nil where there was none.
 	Routine *Routine `json:"routine,omitempty"`
 }
 
@@ -597,6 +597,9 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 	}
 	now := s.now()
 	switch op {
+	case "bot_routine_create", "bot_routine_update", "bot_routine_delete":
+		after, stale, err := applyRoutineProposalTx(ctx, tx, account, actor, op, botID, beforeJSON, proposedJSON, now)
+		return botID, after, stale, toWorkflowErr(err)
 	case "bot_create":
 		var proposed BotSnapshot
 		if err := json.Unmarshal(proposedJSON, &proposed); err != nil {
@@ -767,6 +770,10 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 func (s *Store) UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, afterJSON []byte) ([]byte, error) {
 	actor := Actor{Name: actorName, Origin: OriginOwner}
 	now := s.now()
+	if workflow.IsRoutineOperation(op) {
+		undone, err := undoRoutineProposalTx(ctx, tx, account, actor, op, botID, beforeJSON, afterJSON, now)
+		return undone, toWorkflowErr(err)
+	}
 	var before, after BotSnapshot
 	if err := json.Unmarshal(afterJSON, &after); err != nil {
 		return nil, err
@@ -899,6 +906,9 @@ func (s *Store) CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int
 	if op == "bot_create" {
 		return true, nil
 	}
+	if workflow.IsRoutineOperation(op) {
+		return routineFreshTx(ctx, tx, account, op, botID, beforeJSON)
+	}
 	var before BotSnapshot
 	if err := json.Unmarshal(beforeJSON, &before); err != nil {
 		return false, err
@@ -952,6 +962,17 @@ func (s *Store) changeSettings(ctx context.Context, account int64, actor Actor, 
 	})
 }
 
+// heldGrant is the action of a token with actions that allows what: the last that it holds, for a bot's files bot_edit
+// before create.
+func heldGrant(actions []string, what string) (held string) {
+	for _, grant := range TokenGrants[what] {
+		if slices.Contains(actions, grant) {
+			held = grant
+		}
+	}
+	return held
+}
+
 // recordDirect keeps a change an agent's token made directly (op, allowed by the token action that grants what) as
 // a proposal that grant pre-approved, so every change is on one record; anyone else's leaves none here. before is nil for
 // a new bot.
@@ -960,24 +981,13 @@ func (s *Store) recordDirect(ctx context.Context, tx pgx.Tx, account int64, acto
 		return nil
 	}
 	w := workflow.DirectWrite{Account: account, TokenID: actor.TokenID, AgentID: actor.AgentID, Operation: op, Summary: summary, BotID: after.ID}
-	for _, grant := range TokenGrants[what] { // the last that it holds: for a bot's files bot_edit, before create
-		if slices.Contains(actions, grant) {
-			w.Grant = grant
-		}
-	}
+	w.Grant = heldGrant(actions, what)
 	w.Before, _ = json.Marshal(before)
 	w.After, _ = json.Marshal(after)
 	proposed := after
 	proposed.UpdatedAt = nil
 	w.Proposed, _ = json.Marshal(proposed)
 	return workflow.RecordDirectWriteTx(ctx, tx, s.now(), w)
-}
-
-// recordRoutine is recordDirect for a change to a routine of b, which was and is it before and after (nil: none).
-func (s *Store) recordRoutine(ctx context.Context, tx pgx.Tx, account int64, actor Actor, actions []string, what, summary string, b Bot, was, is *Routine) error {
-	before, after := snapshotFromBot(b, false, nil), snapshotFromBot(b, false, nil)
-	before.Routine, after.Routine = was, is
-	return s.recordDirect(ctx, tx, account, actor, actions, ActionBotUpdate, what, summary+" of the bot "+b.Name, &before, after)
 }
 
 // ChangesRoutine reports whether the proposal with these snapshots (nil: none) records a change to a routine, which

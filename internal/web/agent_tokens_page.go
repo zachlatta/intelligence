@@ -49,6 +49,7 @@ const (
 type agentTokenGrantShown struct {
 	Scope, Value string
 	RunTitle     string // of a run scope, when the run is known
+	Target       string // the name of a settings scope's bot, model group or provider
 	Session      bool
 	Actions      []string
 	Powers       []agentTokenPower
@@ -107,6 +108,13 @@ func (g agentTokenGrantShown) Where() string {
 			return "in the workflow " + short(g.Value)
 		}
 		return "in " + strconv.Itoa(len(g.Workflows)) + " workflows"
+	case workflow.AgentTokenScopeBot, workflow.AgentTokenScopeModelGroup, workflow.AgentTokenScopeProvider:
+		name := g.Target
+		if name == "" {
+			name = short(g.Value)
+		}
+		return map[string]string{workflow.AgentTokenScopeBot: "for just one bot, ", workflow.AgentTokenScopeModelGroup: "for just one model group, ",
+			workflow.AgentTokenScopeProvider: "for just one provider, "}[g.Scope] + name
 	case workflow.AgentTokenScopeRun:
 		return "on just one run, “" + g.RunName() + "”"
 	}
@@ -378,7 +386,8 @@ func (t agentTokenView) Unasked() []agentTokenPower {
 	var out []string
 	for _, a := range workflow.AgentTokenActions {
 		never := t.Asked.Session && neverForSessions(a)
-		if !never && !t.Asked.Has(a) {
+		goes := t.Asked.Scope == workflow.AgentTokenScopeAll || workflow.IsSettingsAction(a) == workflow.IsSettingsScope(t.Asked.Scope) && !workflow.IsSettingsAction(a)
+		if !never && goes && !t.Asked.Has(a) {
 			out = append(out, a)
 		}
 	}
@@ -416,6 +425,9 @@ func (t agentTokenView) ScopeOptions() []agentTokenOption {
 	label := map[string]string{
 		workflow.AgentTokenScopeAll: "Anywhere in your account", workflow.AgentTokenScopeRepo: "One repository", workflow.AgentTokenScopeWorkflows: "Selected workflows",
 		workflow.AgentTokenScopeWorkflow: "One workflow", workflow.AgentTokenScopeRun: "One run",
+	}
+	if workflow.IsSettingsScope(t.Asked.Scope) {
+		return []agentTokenOption{{Value: t.Asked.Scope, Label: settingsScopeLabels[t.Asked.Scope], Selected: true}}
 	}
 	var out []agentTokenOption
 	for _, s := range agentTokenScopes {
@@ -597,6 +609,16 @@ func agentTokenViews(ctx context.Context, pool *pgxpool.Pool, now time.Time, ope
 		return nil, err
 	}
 
+	for i := range all {
+		for _, g := range []*agentTokenGrantShown{&all[i].Asked, all[i].Granted} {
+			if g != nil && workflow.IsSettingsScope(g.Scope) {
+				if err := pool.QueryRow(ctx, settingsTargetSQL, g.Scope, g.Value).Scan(&g.Target); err != nil {
+					return nil, err
+				}
+				g.Target = nameLine(g.Target)
+			}
+		}
+	}
 	ids := make([]string, len(all))
 	at := map[string]*agentTokenView{}
 	for i := range all {

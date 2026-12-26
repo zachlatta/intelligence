@@ -190,7 +190,7 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if err := bot.TokenScopeAllows(t.Scope); err != nil {
+		if err := bot.TokenScopeReaches(t.Scope, t.ScopeValue, ""); err != nil {
 			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
 			return
 		}
@@ -961,6 +961,12 @@ func (a *app) botTurnRoutinesPost(acct accounts.Account, host string) http.Handl
 			return
 		}
 		ctx, turn := r.Context(), r.PathValue("id")
+		if op.Op != "list" && !workflow.FromTurnContainer(ctx) && !a.provenTurn(r, turn) {
+			a.recordRefusal(r, audit.AccountID(acct.ID), "bot_routine."+op.Op, "bot_turn", turn, "unproven_turn")
+			workflowMessage(w, http.StatusForbidden, "only the turn's own agent changes its bot's routines, and this request does not show the turn's key: "+
+				"run intelligence bot routine in the bot's own turn. A turn from before keys, or on a host that has not updated, has none: use the bot's next turn, or propose the change for the owner (intelligence bot propose routine)")
+			return
+		}
 		switch op.Op {
 		case "list":
 			routines, err := a.bots.HostRoutines(ctx, acct.ID, host, turn)

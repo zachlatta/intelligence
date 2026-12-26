@@ -6,6 +6,10 @@ SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request,
        (SELECT w.name FROM workflows w WHERE t.requested_scope = 'workflow' AND w.id::text = t.requested_scope_value) AS requested_workflow_name,
        (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
          WHERE t.requested_scope = 'run' AND r.id::text = t.requested_scope_value) AS requested_run_title,
+       CASE t.requested_scope WHEN 'bot' THEN (SELECT b.name FROM bots b WHERE b.id::text = t.requested_scope_value)
+         WHEN 'model_group' THEN (SELECT g.name FROM model_groups g WHERE g.id::text = t.requested_scope_value) END AS requested_target_name,
+       CASE t.scope WHEN 'bot' THEN (SELECT b.name FROM bots b WHERE b.id::text = t.scope_value)
+         WHEN 'model_group' THEN (SELECT g.name FROM model_groups g WHERE g.id::text = t.scope_value) END AS target_name,
        (SELECT w.name FROM workflows w WHERE t.scope = 'workflow' AND w.id::text = t.scope_value) AS workflow_name,
        (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
          WHERE t.scope = 'run' AND r.id::text = t.scope_value) AS run_title,

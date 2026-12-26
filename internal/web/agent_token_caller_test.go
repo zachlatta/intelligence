@@ -39,6 +39,8 @@ func asCaller(token, name, userAgent string) map[string]string {
 	return hdr
 }
 
+func thrice(name string) string { return name + "|" + name + "|" + name }
+
 // callerState is all a token use in these tests could change.
 func callerState(t *testing.T, d dbtest.DB) string {
 	t.Helper()
@@ -48,6 +50,9 @@ func callerState(t *testing.T, d dbtest.DB) string {
 		(SELECT count(*) FROM bot_owner_rule_revisions),
 		(SELECT string_agg(concat_ws(',', id, status, revision, summary), ';' ORDER BY id) FROM workflow_proposals),
 		(SELECT string_agg(concat_ws(',', slug, name, role, deleted_at), ';' ORDER BY id) FROM bots),
+		(SELECT string_agg(concat_ws(',', id, name, status, every_seconds), ';' ORDER BY id) FROM bot_routines),
+		(SELECT string_agg(concat_ws(',', id, name, revision, deleted_at), ';' ORDER BY id) FROM model_groups),
+		(SELECT string_agg(concat_ws(',', provider, enabled), ';' ORDER BY provider) FROM provider_plan_settings),
 		(SELECT string_agg(concat_ws(',', id, use_count, last_used_at, revoked_at), ';' ORDER BY id) FROM agent_approval_tokens))`)
 }
 
@@ -64,8 +69,16 @@ func TestAgentTokenUseThatNamesNobodyChangesNothing(t *testing.T) {
 	}
 	_, wide := issueAgentToken(t, h, key, everyTokenUse)
 	_, launch := issueAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["launch"],"ttl":"1h"}`)
+	_, settings := issueAgentToken(t, h, key, `{"scope":"all","actions":["bot_routine_edit","model_group_edit","plan_edit"],"ttl":"1h"}`)
+	_, check := botWithRoutine(t, h, "scout")
 
 	uses := []struct{ method, path, body, token, action string }{
+		{"POST", "/api/agent-token/proposals", `{"operation":"bot_routine_update","botSlug":"scout","routineId":"` + check.ID + `","summary":"Pause","routine":{"status":"paused"}}`, settings, "bot_routine_edit"},
+		{"POST", "/api/agent-token/proposals", `{"operation":"model_group_create","summary":"New","modelGroup":{"name":"New"}}`, settings, "model_group_edit"},
+		{"POST", "/api/agent-token/proposals", `{"operation":"plan_update","summary":"On","plan":{"provider":"gemini","enabled":true}}`, settings, "plan_edit"},
+		{"POST", "/api/bots/scout/routines", `{"name":"X","instructions":"X","every":"1h"}`, settings, "bot_routine_create"},
+		{"PUT", "/api/bots/scout/routines/" + check.ID, `{"status":"paused"}`, settings, "bot_routine_update"},
+		{"DELETE", "/api/bots/scout/routines/" + check.ID, ``, settings, "bot_routine_delete"},
 		{"POST", "/api/agent-token/runs/" + run + "/approve", `{}`, wide, "approve"},
 		{"POST", "/api/agent-token/runs/" + run + "/deny", `{"text":"No"}`, wide, "deny"},
 		{"POST", "/api/agent-token/runs/" + run + "/reply", `{"text":"Yes"}`, wide, "reply"},
@@ -135,6 +148,8 @@ func TestAgentTokenUseIsRecordedByName(t *testing.T) {
 	}
 	_, token := issueAgentToken(t, h, key, everyTokenUse)
 	_, launch := issueAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["launch"],"ttl":"1h"}`)
+	_, settings := issueAgentToken(t, h, key, `{"scope":"all","actions":["bot_routine_edit"],"ttl":"1h"}`)
+	_, check := botWithRoutine(t, h, "scout")
 	for _, name := range []string{knownFiler, "claude-session:" + callerSession, "codex-session:" + callerSession} {
 		prop := proposeRunAs(t, h, key, wf, "Print the signs", "Do it", knownFiler, "", "")
 		for _, u := range []struct{ method, path, body, token, action string }{
@@ -142,6 +157,8 @@ func TestAgentTokenUseIsRecordedByName(t *testing.T) {
 			{"POST", "/api/agent-token/workflows/" + wf + "/runs", `{"input":"For ` + name + `"}`, launch, "launch"},
 			{"POST", "/api/agent-token/proposals/" + prop + "/reject", `{"reason":"No"}`, token, "proposal-reject"},
 			{"PUT", "/api/bots/garden-bot", `{"role":"For ` + name + `"}`, token, "bot_update"},
+			{"PUT", "/api/bots/scout/routines/" + check.ID, `{"instructions":"For ` + name + `"}`, settings, "bot_routine_update"},
+			{"POST", "/api/agent-token/proposals", `{"operation":"bot_routine_update","botSlug":"scout","routineId":"` + check.ID + `","summary":"Rename","routine":{"name":"For ` + name + `"}}`, settings, "bot_routine_edit"},
 		} {
 			hdr := asCaller(u.token, name, "")
 			hdr["Idempotency-Key"] = "key-" + name
@@ -152,6 +169,11 @@ func TestAgentTokenUseIsRecordedByName(t *testing.T) {
 				t.Errorf("%s as %s is recorded as %s", u.action, name, got)
 			}
 		}
+	}
+	// a change approved in advance says on its proposal, too, who made it
+	if got := needsValue[string](t, d, `SELECT string_agg(DISTINCT concat_ws('|', p.filed_by_agent_id, p.decided_agent_id, e.actor_agent_id), ' ' ORDER BY concat_ws('|', p.filed_by_agent_id, p.decided_agent_id, e.actor_agent_id))
+		FROM workflow_proposals p JOIN workflow_proposal_events e ON e.proposal_id = p.id WHERE p.auto_approved_action IN ('bot_edit', 'bot_routine_edit') AND p.operation LIKE 'bot\_routine\_%'`); got != thrice(knownFiler)+" "+thrice("claude-session:"+callerSession)+" "+thrice("codex-session:"+callerSession) {
+		t.Errorf("the proposals are by %s", got)
 	}
 	// About you: a named token reads it, and its refused edit says whose it was
 	for _, name := range []string{knownFiler, "claude-session:" + callerSession, "codex-session:" + callerSession} {
@@ -435,6 +457,12 @@ func TestAgentTokenCLINamesItsSession(t *testing.T) {
 		if got := needsValue[string](t, d, `SELECT agent_id FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != name {
 			t.Errorf("used as %q, want %q", got, name)
 		}
+		if code, out := cli("propose", settingsFile(t, home)); code == 0 || strings.Contains(out, "does not say who makes it") != (name == "") {
+			t.Errorf("propose as %q with a token for something else: %d %s", name, code, out)
+		}
+		if got := needsValue[string](t, d, `SELECT concat_ws('|', action, agent_id, allowed) FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1`); got != "plan_edit|"+name+"|f" {
+			t.Errorf("its proposal as %q is recorded as %s", name, got)
+		}
 		if code, out := cli("revoke"); code != 0 {
 			t.Errorf("revoke as %q: %s", name, out)
 		}
@@ -627,4 +655,13 @@ func TestHostsCLINamesItsSession(t *testing.T) {
 			t.Errorf("the CLI calls itself %q", a)
 		}
 	}
+}
+
+func settingsFile(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "plan.json")
+	if err := os.WriteFile(path, []byte(`{"operation":"plan_update","summary":"On","plan":{"provider":"gemini","enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

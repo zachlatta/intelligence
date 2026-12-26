@@ -57,6 +57,24 @@ func WithTurnContainer(ctx context.Context, container string) context.Context {
 	return context.WithValue(ctx, turnCallerKey{}, c)
 }
 
+// FromTurnContainer reports whether ctx is of a request that showed its turn's container's run token.
+func FromTurnContainer(ctx context.Context) bool {
+	c, _ := ctx.Value(turnCallerKey{}).(turnCaller)
+	return c.container != ""
+}
+
+type provenTurnKey struct{}
+
+// WithProvenTurn marks ctx as of a request that showed the key of bot turn id (BotTurnKeyHeader).
+func WithProvenTurn(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, provenTurnKey{}, id)
+}
+
+func provenTurnOf(ctx context.Context) string {
+	id, _ := ctx.Value(provenTurnKey{}).(string)
+	return id
+}
+
 // WithTurnCallerAgent keeps in ctx the agent that a bot turn's request says it is from.
 func WithTurnCallerAgent(ctx context.Context, agent string) context.Context {
 	c, _ := ctx.Value(turnCallerKey{}).(turnCaller)

@@ -59,6 +59,15 @@ func tokenBase(name string) string {
 // SaveModelGroup creates or replaces a group. The account row serializes workflow references;
 // the model lock serializes edits and allocations. An editor's revision protects its draft.
 func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g ModelGroup) (ModelGroup, error) {
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var err error
+		g, err = e.saveModelGroupTx(ctx, tx, account, id, g)
+		return err
+	})
+	return g, err
+}
+
+func (e *Engine) saveModelGroupTx(ctx context.Context, tx pgx.Tx, account int64, id string, g ModelGroup) (ModelGroup, error) {
 	g.Name = strings.TrimSpace(g.Name)
 	if g.Name == "" || len(g.Name) > 100 {
 		return g, bad("a model group needs a name, up to 100 characters")
@@ -69,7 +78,7 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 	if id != "" && !uuidRe.MatchString(id) {
 		return g, ErrNotFound
 	}
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err := func() error {
 		var before ModelGroup
 		if err := LockModelGroups(ctx, tx, account); err != nil {
 			return err
@@ -181,7 +190,7 @@ func (e *Engine) SaveModelGroup(ctx context.Context, account int64, id string, g
 			ObjectID:   g.ID,
 			Summary:    change,
 		})
-	})
+	}()
 	return g, err
 }
 
@@ -252,67 +261,69 @@ func lockModels(ctx context.Context, tx pgx.Tx, account int64) error {
 }
 
 func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string) error {
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.deleteModelGroupTx(ctx, tx, account, id) })
+}
+
+func (e *Engine) deleteModelGroupTx(ctx context.Context, tx pgx.Tx, account int64, id string) error {
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
-			return err
-		}
-		if err := lockModels(ctx, tx, account); err != nil {
-			return err
-		}
-		var tokens []string
-		var name string
-		if err := tx.QueryRow(ctx, "SELECT token || token_aliases, name FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL", id, account).Scan(&tokens, &name); errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		} else if err != nil {
-			return err
-		}
-		var used bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_versions v WHERE v.account_id=$1
+	if err := lockWorkflowAccount(ctx, tx, account); err != nil {
+		return err
+	}
+	if err := lockModels(ctx, tx, account); err != nil {
+		return err
+	}
+	var tokens []string
+	var name string
+	if err := tx.QueryRow(ctx, "SELECT token || token_aliases, name FROM model_groups WHERE id=$1 AND account_id=$2 AND deleted_at IS NULL", id, account).Scan(&tokens, &name); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	var used bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workflow_versions v WHERE v.account_id=$1
     AND EXISTS(SELECT 1 FROM unnest($2::text[]) t WHERE position('{{'||t||'}}' in v.definition::text)>0 OR t=v.definition->'orchestrator'->>'modelGroup'
       OR (v.definition->'project'->>'mode'='match' AND t=v.definition->'project'->>'modelGroup'))
     AND (EXISTS(SELECT 1 FROM workflows w WHERE w.id=v.workflow_id AND w.version=v.version AND w.deleted_at IS NULL)
       OR EXISTS(SELECT 1 FROM workflow_runs r WHERE r.workflow_id=v.workflow_id AND r.version=v.version AND r.finished_at IS NULL)))`, account, tokens).Scan(&used); err != nil {
-			return err
-		}
-		if used {
-			return conflict("group token is used by a workflow or active run; remove those references first")
-		}
-		var schedule string
-		err := tx.QueryRow(ctx, `SELECT name FROM workflow_schedules WHERE account_id=$1 AND status<>'ended' AND (orchestrator_model_group=ANY($2) OR pending_model->>'modelGroup'=ANY($2))
+		return err
+	}
+	if used {
+		return conflict("group token is used by a workflow or active run; remove those references first")
+	}
+	var schedule string
+	err := tx.QueryRow(ctx, `SELECT name FROM workflow_schedules WHERE account_id=$1 AND status<>'ended' AND (orchestrator_model_group=ANY($2) OR pending_model->>'modelGroup'=ANY($2))
     ORDER BY name LIMIT 1`, account, tokens).Scan(&schedule)
-		if err == nil {
-			return conflict("group is the model of schedule “%s”; give that schedule another model first (/schedules)", schedule)
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE account_id=$1 AND orchestrator_model_group=ANY($2) AND finished_at IS NULL)", account, tokens).Scan(&used); err != nil {
-			return err
-		}
-		if used {
-			return conflict("group is the orchestrator's model of an unfinished run; let it finish first")
-		}
-		var bot string
-		err = tx.QueryRow(ctx, `SELECT slug FROM bots WHERE account_id=$1 AND deleted_at IS NULL AND (model_group_id=$2 OR bg_model_group_id=$2)
+	if err == nil {
+		return conflict("group is the model of schedule “%s”; give that schedule another model first (/schedules)", schedule)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE account_id=$1 AND orchestrator_model_group=ANY($2) AND finished_at IS NULL)", account, tokens).Scan(&used); err != nil {
+		return err
+	}
+	if used {
+		return conflict("group is the orchestrator's model of an unfinished run; let it finish first")
+	}
+	var bot string
+	err = tx.QueryRow(ctx, `SELECT slug FROM bots WHERE account_id=$1 AND deleted_at IS NULL AND (model_group_id=$2 OR bg_model_group_id=$2)
     ORDER BY slug LIMIT 1`, account, id).Scan(&bot)
-		if err == nil {
-			return conflict("group is the model of bot %s; give that bot another model first (/bots/%s, Soul & settings)", bot, bot)
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if _, err = tx.Exec(ctx, "UPDATE model_groups SET deleted_at=now() WHERE id=$1", id); err != nil {
-			return err
-		}
-		return audit.RecordTx(ctx, tx, audit.Entry{
-			CreatedAt:  e.Now(),
-			AccountID:  audit.AccountID(account),
-			Action:     "model_group.delete",
-			ObjectType: "model_group",
-			ObjectID:   id,
-			Summary:    map[string]any{"name": name},
-		})
+	if err == nil {
+		return conflict("group is the model of bot %s; give that bot another model first (/bots/%s, Soul & settings)", bot, bot)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if _, err = tx.Exec(ctx, "UPDATE model_groups SET deleted_at=now() WHERE id=$1", id); err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, audit.Entry{
+		CreatedAt:  e.Now(),
+		AccountID:  audit.AccountID(account),
+		Action:     "model_group.delete",
+		ObjectType: "model_group",
+		ObjectID:   id,
+		Summary:    map[string]any{"name": name},
 	})
 }
 

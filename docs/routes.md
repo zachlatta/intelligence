@@ -634,6 +634,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the token
   (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
   `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel|hand|raise-cap` `{"text"?, "hold"?}` (for cancel, see [Dropped runs](hosts-and-scheduling.md#dropped-runs)), `POST
+  /api/agent-token/proposals` (the JSON of `POST /api/workflow-proposals`, for a routine, model group or plan the token covers), `POST
   /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
   /api/agent-token/workflows/{id}/runs` `{"input", "repo"?, "dependsOn"?, "dependencyCondition"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)

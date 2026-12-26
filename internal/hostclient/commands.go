@@ -45,6 +45,9 @@ type Command struct {
 	// what happened before CreatedAt (stop_run_agents). Zero from a server that does not say.
 	ServerTime     time.Time `json:"serverTime,omitzero"`
 	TrainSignature []byte    `json:"trainSignature,omitempty"`
+	// BotTurnKey, with a bot_turn_start, proves to the server that a request is from that turn. It comes only
+	// down the host's stream: commands.args, which any agent can read with SQL, never has it.
+	BotTurnKey string `json:"botTurnKey,omitempty"`
 	// received is when it came here, on this host's clock: before it waited for anything.
 	received time.Time
 }

@@ -363,7 +363,7 @@ func buildNewRoutine(actor Actor, spec RoutineSpec, now time.Time) (Routine, err
 	return r, nil
 }
 
-// insertRoutine saves new routine r of b, which must be locked.
+// insertRoutine saves new routine r of b, which must be locked: under an id of its own unless r has one.
 func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, b Bot, actor Actor, r Routine) (Routine, error) {
 	if err := checkRoutineHost(ctx, tx, b, r.Host); err != nil {
 		return Routine{}, err
@@ -375,10 +375,10 @@ func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, b Bot, actor A
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
 			isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
-			created_at, updated_at, posts_to_main, too_late_after, host)
-		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19, $20, nullif($21, '')) RETURNING id::text`,
+			created_at, updated_at, posts_to_main, too_late_after, host, id)
+		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19, $20, nullif($21, ''), coalesce(nullif($22, '')::uuid, gen_random_uuid())) RETURNING id::text`,
 		account, botID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
-		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain, r.TooLateAfter, r.Host).Scan(&r.ID); err != nil {
+		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain, r.TooLateAfter, r.Host, r.ID).Scan(&r.ID); err != nil {
 		return Routine{}, err
 	}
 	return lockRoutine(ctx, tx, account, botID, r.ID)
@@ -422,11 +422,13 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		if spec.PostsToMain != nil && actor.TokenID != "" && !slices.Contains(actions, "bot_edit") {
-			return forbidden("only the owner or a token with bot_edit chooses which routines post to the main chat")
-		}
-		if err := tokenMayChange(actor, b, actions); err != nil {
+		if err := mayChoosePosts(actor, spec, actions); err != nil {
 			return err
+		}
+		if !slices.Contains(actions, "bot_routine_edit") { // which names the primary bot, or all
+			if err := tokenMayChange(actor, b, actions); err != nil {
+				return err
+			}
 		}
 		if out, err = insertRoutine(ctx, tx, account, b, actor, r); err != nil {
 			return err
@@ -441,7 +443,7 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		}); err != nil {
 			return err
 		}
-		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineCreate, "Add the routine "+out.Name, b, nil, &out); err != nil {
+		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineCreate, b, out.ID, nil); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, b.ID)
@@ -452,7 +454,7 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 // UpdateRoutine changes the account's routine id of the bot ref names (owner or token with
 // bot_edit). Its failures in a row start over; an active one's next slot is counted again from now.
 func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, ref, id string, spec RoutineSpec) (Routine, error) {
-	return s.changeRoutine(ctx, account, actor, ref, id, func(tx pgx.Tx, r *Routine, now time.Time) error {
+	return s.changeRoutine(ctx, account, actor, ref, id, spec, func(tx pgx.Tx, r *Routine, now time.Time) error {
 		return updateRoutineTx(ctx, tx, r, spec, actor, now)
 	})
 }
@@ -460,16 +462,22 @@ func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, r
 // updateRoutineTx applies spec to r. Its run that waits to be tried again goes when spec pauses the
 // routine or gives it other times.
 func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpec, actor Actor, now time.Time) error {
-	was, wasGate := r.Host, r.GateCommand
+	was := *r
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
 	}
-	if r.Host != was {
+	return settleRoutineTx(ctx, tx, r, was, spec.hasCadence(), actor.Name, now)
+}
+
+// settleRoutineTx does what follows from a change from was to r, before r is saved. retimed says whether it
+// was given other times.
+func settleRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, was Routine, retimed bool, by string, now time.Time) error {
+	if r.Host != was.Host {
 		if err := checkNewRoutineHostTx(ctx, tx, *r); err != nil {
 			return err
 		}
 	}
-	if r.Host != was || r.GateCommand != wasGate { // a gate still out was sent for what the routine was, though it be that again by the answer
+	if r.Host != was.Host || r.GateCommand != was.GateCommand { // a gate still out was sent for what the routine was, though it be that again by the answer
 		if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET gate_settles_over = NULL WHERE routine_id = $1 AND status = 'gating'`, r.ID); err != nil {
 			return err
 		}
@@ -483,13 +491,13 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 	if _, err := gateAfreshTx(ctx, tx, r.ID); err != nil {
 		return err
 	}
-	if r.Status == RoutinePaused || spec.hasCadence() {
+	if r.Status == RoutinePaused || retimed {
 		// A host change clears start_delayed_since, which may be the only sign a run is waiting.
-		if err := dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, now); err != nil {
+		if err := dropWaitingRunsTx(ctx, tx, r.ID, by, now); err != nil {
 			return err
 		}
 	}
-	if r.Host != was {
+	if r.Host != was.Host {
 		return retryOnNewHostTx(ctx, tx, r.ID)
 	}
 	return nil
@@ -559,6 +567,9 @@ func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turn
 				return err
 			}
 		}
+		if err := recordOwnRoutineTx(ctx, tx, account, *t, b, "bot_routine_create", out.ID, nil, now); err != nil {
+			return err
+		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
 			CreatedAt:  now,
 			AccountID:  audit.AccountID(account),
@@ -593,6 +604,10 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 			return err
 		}
 		was := r
+		b, before, err := routineBeforeTx(ctx, tx, account, r)
+		if err != nil {
+			return err
+		}
 		if err := updateRoutineTx(ctx, tx, &r, spec, turnActor(*t), now); err != nil {
 			return err
 		}
@@ -601,6 +616,9 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 		}
 		out, err = lockRoutine(ctx, tx, account, t.BotID, r.ID)
 		if err != nil {
+			return err
+		}
+		if err := recordOwnRoutineTx(ctx, tx, account, *t, b, "bot_routine_update", out.ID, before, now); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -648,8 +666,15 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
+		b, before, err := routineBeforeTx(ctx, tx, account, r)
+		if err != nil {
+			return err
+		}
 		firings, err := removeRoutineTx(ctx, tx, r.ID, turnActor(*t).Name, now)
 		if err != nil {
+			return err
+		}
+		if err := recordOwnRoutineTx(ctx, tx, account, *t, b, "bot_routine_delete", r.ID, before, now); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -666,7 +691,7 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 	return err
 }
 
-func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, ref, id string, fn func(tx pgx.Tx, r *Routine, now time.Time) error) (Routine, error) {
+func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, ref, id string, spec RoutineSpec, fn func(tx pgx.Tx, r *Routine, now time.Time) error) (Routine, error) {
 	var out Routine
 	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
 		b, err := loadBotShared(ctx, tx, account, ref) // before its routine
@@ -678,6 +703,10 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 			return err
 		}
 		now, was := s.now(), r
+		_, before, err := routineBeforeTx(ctx, tx, account, r)
+		if err != nil {
+			return err
+		}
 		if err := fn(tx, &r, now); err != nil {
 			return err
 		}
@@ -688,14 +717,17 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
+		if err := mayChoosePosts(actor, spec, actions); err != nil {
+			return err
+		}
+		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineUpdate, b, r.ID, before); err != nil {
+			return err
+		}
 		if err := publish(ctx, tx, account, b.ID); err != nil {
 			return err
 		}
 		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
 		if err != nil {
-			return err
-		}
-		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineUpdate, "Change the routine "+out.Name, b, &was, &out); err != nil {
 			return err
 		}
 		return audit.RecordTx(ctx, tx, audit.Entry{
@@ -726,6 +758,10 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
+		_, before, err := routineBeforeTx(ctx, tx, account, r)
+		if err != nil {
+			return err
+		}
 		now := s.now()
 		firings, err := removeRoutineTx(ctx, tx, r.ID, actor.Name, now)
 		if err != nil {
@@ -735,7 +771,7 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineDelete, "Delete the routine "+r.Name, b, &r, nil); err != nil {
+		if err := s.recordRoutine(ctx, tx, account, actor, actions, ActionBotRoutineDelete, b, r.ID, before); err != nil {
 			return err
 		}
 		if err := audit.RecordTx(ctx, tx, audit.Entry{

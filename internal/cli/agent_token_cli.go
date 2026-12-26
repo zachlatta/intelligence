@@ -27,9 +27,10 @@ approve, reject, edit or withdraw proposals with it on his behalf, and, only if 
 launch runs of the workflows he selects or create new workflows, within the scope, actions and
 time he allows (README, Agent approval tokens).
 
-  request --scope all|repo|workflow|workflows|run [--repo <path>|.|origin|<host/owner/name>]
+  request --scope all|repo|workflow|workflows|run|bot|model_group|provider [--repo <path>|.|origin|<host/owner/name>]
           [--workflow <id>[,<id>...]]... [--run <id>]
-          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,proposal-auto-approve,proposal-auto-approve-privileged,bot_edit,bot_delete,bot_unarchive
+          [--bot <slug or id>] [--model-group <token or id>] [--provider <name>]
+          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged,proposal-auto-approve,proposal-auto-approve-privileged,bot_edit,bot_delete,bot_unarchive,bot_routine_edit,model_group_edit,plan_edit
           [--launch-repo <repo>]...
           [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The
@@ -48,7 +49,11 @@ time he allows (README, Agent approval tokens).
                                 proposals to start runs in scope apply as you file them (intelligence
                                 workflow propose --auto-approve), and proposal-auto-approve-privileged
                                 your workflow changes too; both need a repository or named workflows,
-                                not --scope all. All asked
+                                not --scope all.
+                                bot_routine_edit (with --bot), model_group_edit (with --model-group) and
+                                plan_edit (with --provider) are for the routines of one bot, one model
+                                group and one provider's plan, and nothing else; propose files the
+                                change. With --scope all each covers them all. All asked
                                 actions start checked in Zach's review; he may uncheck any. --repo names
                                 exactly one repository: . is this checkout's path (what a V1 run's selected checkout matches), origin its remote
                                 as host/owner/name (what a V2 run's repository URL matches); a bare
@@ -84,6 +89,9 @@ time he allows (README, Agent approval tokens).
                                 (needs create). It starts no run and cannot have an email, voice
                                 memo or API trigger, secrets or explicit PDW write access. A separate
                                 proposal-auto-approve grant can start it in the granted repository
+  propose <file>|-              change a bot's routine, a model group or a provider's plan, from the same JSON as
+                                intelligence workflow propose: applied at once when the token allows exactly
+                                that (bot_routine_edit, model_group_edit or plan_edit), else refused
   proposal approve  --proposal <id>
                                 approve a pending proposal in scope (needs proposal-approve;
                                 workflow/schedule/secret/token changes also need
@@ -128,7 +136,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want request, claim, status, approve, deny, reply, input, cancel, launch, create, proposal or revoke"))
+		return usage(errors.New("want request, claim, status, approve, deny, reply, input, cancel, launch, create, propose, proposal or revoke"))
 	}
 	if agentSock(getenv) != "" {
 		fmt.Fprintln(stderr, "intelligence agent-token does not work inside a run's container: its agent socket serves only the run's own moves")
@@ -323,10 +331,44 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			return 1
 		}
 		return c.print(c.retrying("/api/agent-token/workflows", token, key, body))
+	case "propose":
+		return c.proposeAlone(rest, stdin, usage)
 	case "proposal":
 		return c.proposal(rest, stdin, usage)
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
+}
+
+// proposeAlone files the change in a JSON file with the token, and no host key.
+func (c agentTokenClient) proposeAlone(args []string, stdin io.Reader, usage func(error) int) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") && args[0] != "-" {
+		return usage(errors.New("propose needs a JSON file, @<file> or - for standard input"))
+	}
+	fs := flag.NewFlagSet("propose", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tokenFile, tokenID := fs.String("token-file", "", ""), fs.String("token", "", "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return usage(err)
+	}
+	var b []byte
+	var err error
+	if src := strings.TrimPrefix(args[0], "@"); src == "-" {
+		b, err = io.ReadAll(io.LimitReader(stdin, 4<<20))
+	} else {
+		b, err = os.ReadFile(src)
+	}
+	if err == nil && !json.Valid(b) {
+		err = errors.New("propose: the change is not JSON")
+	}
+	var token string
+	if err == nil {
+		token, _, err = c.token(*tokenFile, *tokenID)
+	}
+	if err != nil {
+		fmt.Fprintln(c.stderr, err)
+		return 1
+	}
+	return c.print(c.do(http.MethodPost, "/api/agent-token/proposals", token, json.RawMessage(b)))
 }
 
 func (c agentTokenClient) proposal(args []string, stdin io.Reader, usage func(error) int) int {
@@ -435,6 +477,8 @@ type agentTokenClient struct {
 	client         *http.Client
 	sleep          func(time.Duration)
 	approval       string // an agent approval token shown beside the host's key (AgentTokenHeader)
+	provenTurn     string // the bot's turn it runs in, and
+	turnKey        string // the key that proves it (workflow.BotTurnKeyHeader); "" when the host has none
 	botTurn        string // the bot's turn it runs in, shown with this host's key beside a token (HostKeyHeader)
 }
 
@@ -516,6 +560,10 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	if c.approval != "" {
 		req.Header.Set(workflow.AgentTokenHeader, c.approval)
 	}
+	if c.turnKey != "" {
+		req.Header.Set(workflow.BotTurnHeader, c.provenTurn)
+		req.Header.Set(workflow.BotTurnKeyHeader, c.turnKey)
+	}
 	if c.botTurn != "" {
 		req.Header.Set(workflow.HostKeyHeader, key)
 		req.Header.Set(workflow.BotTurnHeader, c.botTurn)
@@ -565,6 +613,7 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 	fs.Var(&wfs, "workflow", "")
 	fs.Var(&launchRepos, "launch-repo", "")
 	run := fs.String("run", "", "")
+	one := map[string]*string{workflow.AgentTokenScopeBot: fs.String("bot", "", ""), workflow.AgentTokenScopeModelGroup: fs.String("model-group", "", ""), workflow.AgentTokenScopeProvider: fs.String("provider", "", "")}
 	actions := fs.String("actions", "", "")
 	ttl := fs.String("ttl", "1h", "")
 	reason := fs.String("reason", "", "")
@@ -575,7 +624,10 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 	if fs.NArg() > 0 {
 		return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
 	}
-	sc, value, workflows, err := agentTokenScopeOf(c.ctx, *scope, *repo, wfs, *run, c.getenv("PWD"))
+	sc, value, workflows, err := settingsScopeOf(*scope, one, *repo != "" || len(wfs) > 0 || *run != "")
+	if err == nil && value == "" {
+		sc, value, workflows, err = agentTokenScopeOf(c.ctx, *scope, *repo, wfs, *run, c.getenv("PWD"))
+	}
 	if err != nil {
 		return usage(err)
 	}
@@ -623,6 +675,22 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 	return c.claim(out.ID, *wait)
 }
 
+// settingsScopeOf is the scope that --bot, --model-group or --provider (one, by its scope) names, with an empty
+// value when none is given. others says that another scope's flag is.
+func settingsScopeOf(scope string, one map[string]*string, others bool) (string, string, []string, error) {
+	sc, value := "", ""
+	for s, v := range one {
+		if *v == "" {
+			continue
+		}
+		if value != "" || others || scope != "" && scope != s {
+			return "", "", nil, errors.New("give one scope: only one of --repo, --workflow, --run, --bot, --model-group and --provider")
+		}
+		sc, value = s, *v
+	}
+	return sc, value, nil, nil
+}
+
 // agentTokenScopeOf is the scope a request's flags name: --scope as given, else inferred from the
 // one of --repo (its repository, repoOf from pwd), --workflow (one: workflow; several: workflows)
 // and --run given; with its value or workflow selection.
@@ -661,7 +729,7 @@ func agentTokenScopeOf(ctx context.Context, scope, repo string, wfs []string, ru
 		}
 	}
 	if scope == "" {
-		return "", "", nil, errors.New("request needs --scope (all for every run) or one of --repo, --workflow and --run")
+		return "", "", nil, errors.New("request needs --scope (all for every run) or one of --repo, --workflow, --run, --bot, --model-group and --provider")
 	}
 	return scope, value, workflows, nil
 }

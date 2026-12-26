@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,7 +29,8 @@ type proposedAnswer struct {
 	EmbedURL     string        `json:"embedURL,omitempty"` // the MCP tool's, for the card in the chat
 	Warning      string        `json:"warning,omitempty"`
 	AutoApproved bool          `json:"autoApproved"`
-	OnBehalfOf   bool          `json:"onBehalfOf,omitempty"` // approved for the owner, with agentTokenId and its action grant
+	OnBehalfOf   bool          `json:"onBehalfOf,omitempty"`  // approved for the owner, with agentTokenId and its action grant
+	PreApproval  string        `json:"preApproval,omitempty"` // own_routine: a bot's change to its own routine, which takes no grant
 	AgentTokenID string        `json:"agentTokenId,omitempty"`
 	Grant        string        `json:"grant,omitempty"`
 	StartedRunID string        `json:"startedRunId,omitempty"`
@@ -61,6 +63,9 @@ func (a *app) propose(ctx context.Context, r *http.Request, account int64, propo
 	out := proposedAnswer{ID: first.ID, Status: first.Status, ApprovalURL: a.proposalURL(r, first.ID),
 		AutoApproved: filing.Grant != "", OnBehalfOf: filing.Grant != "", AgentTokenID: filing.TokenID, Grant: filing.Grant,
 		StartedRunID: first.StartedRunID, WorkflowID: first.WorkflowID, BotID: first.BotID, Replayed: filing.Replayed, Note: filing.Note}
+	if filing.OwnRoutine {
+		out.AutoApproved, out.PreApproval = true, "own_routine"
+	}
 	if req.BotIDs == nil {
 		out.Warning = a.proposalHostWarning(ctx, req)
 		return out, nil
@@ -93,6 +98,9 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 func (a *app) answerProposed(w http.ResponseWriter, r *http.Request, account int64, host string, req workflow.ProposalRequest, with workflow.Preapproval) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
+	if id := cmp.Or(r.PathValue("id"), strings.TrimSpace(r.Header.Get(workflow.BotTurnHeader))); a.provenTurn(r, id) || r.PathValue("id") != "" && workflow.FromTurnContainer(ctx) {
+		ctx = workflow.WithProvenTurn(ctx, id)
+	}
 	turn, b, err := a.proposalTurn(r, account, host)
 	if err != nil {
 		botAnswer(w, err)

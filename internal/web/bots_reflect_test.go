@@ -50,7 +50,7 @@ func TestBotReflectAPI(t *testing.T) {
 		"/agent-session":      `{"op":"request","scope":"all","actions":["launch"]}`,
 		"/workflows/any/runs": `{"input":"Fix the docs"}`,
 	} {
-		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+first.TurnID+path, body, keyed(hostJSON(key), "k")); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "a reflection only tidies") {
+		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+first.TurnID+path, body, withTurnKey(ts, keyed(hostJSON(key), "k"), first.TurnID)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "a reflection only tidies") {
 			t.Errorf("%s from a reflection = %d %s, want 403", path, rec.Code, rec.Body)
 		}
 	}

@@ -72,6 +72,7 @@ var AgentTokenActions = []string{
 	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
 	AgentTokenProposalApprovePrivileged, AgentTokenProposalAutoApprove, AgentTokenProposalAutoApprovePrivileged,
 	AgentTokenBotEdit, AgentTokenBotDelete, AgentTokenBotUnarchive,
+	AgentTokenRoutineEdit, AgentTokenModelGroupEdit, AgentTokenPlanEdit,
 }
 
 // AgentTokenRunActions are the actions that decide on an existing run.
@@ -290,10 +291,13 @@ func normalizeAgentTokenScope(ctx context.Context, q pgx.Tx, account int64, scop
 			return "", "", bad("run %s not found", value)
 		}
 		return scope, value, nil
+	case AgentTokenScopeBot, AgentTokenScopeModelGroup, AgentTokenScopeProvider:
+		value, err := settingsScopeValue(ctx, q, account, scope, value)
+		return scope, value, err
 	case AgentTokenScopeWorkflows:
 		return "", "", bad("a workflows scope names its workflows in workflows, not scopeValue")
 	}
-	return "", "", bad("scope must be all, repo, workflow, workflows or run")
+	return "", "", bad("scope must be all, repo, workflow, workflows, run, bot, model_group or provider")
 }
 
 // agentTokenShape is a request's or grant's normalized scope, selection, actions and launch
@@ -333,6 +337,9 @@ func normalizeAgentTokenShape(ctx context.Context, q pgx.Tx, account int64, scop
 		if out.scope, out.value, err = normalizeAgentTokenScope(ctx, q, account, scope, value); err != nil {
 			return out, err
 		}
+	}
+	if err := checkSettingsShape(out.scope, out.actions); err != nil {
+		return out, err
 	}
 	launch := slices.Contains(out.actions, AgentTokenLaunch)
 	if launch && out.scope != AgentTokenScopeWorkflow && out.scope != AgentTokenScopeWorkflows {
@@ -782,6 +789,12 @@ func AgentTokenScopeLabel(scope, value string) string {
 		return "Selected workflows"
 	case AgentTokenScopeRun:
 		return "Run " + shortRef(value)
+	case AgentTokenScopeBot:
+		return "Routines of bot " + shortRef(value)
+	case AgentTokenScopeModelGroup:
+		return "Model group " + shortRef(value)
+	case AgentTokenScopeProvider:
+		return "Plan of " + value
 	}
 	return scope
 }

@@ -640,6 +640,40 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 	}
 }
 
+// TestMCPCreationCardsBrowser renders the card of a new routine and of a new model group in headless Chromium, each
+// from what propose_mutation and show_proposal answer, against this server's own MCP and database, and approves in it.
+func TestMCPCreationCardsBrowser(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("uv"); err != nil {
+		t.Skip("uv not available")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	h, _ := dbServerWithPublicURL(t, baseURL)
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	ts := h.(*testServer)
+	botWithRoutine(t, h, "scout")
+	_, token := mintMCP(t, h)
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "mcp_creation_cards_browser.py"), baseURL, token)
+	cmd.Env = os.Environ()
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
+			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
+		}
+		t.Fatalf("creation cards: %v\n%s", err, b)
+	}
+	if got := ts.oneText(t, `SELECT string_agg(operation || ':' || status, ' ' ORDER BY operation, status) FROM workflow_proposals`); got != "bot_routine_create:applied bot_routine_create:applied model_group_create:applied model_group_create:applied" {
+		t.Errorf("the proposals are %s", got)
+	}
+}
+
 func TestEmbedTruncationKeepsUTF8Whole(t *testing.T) {
 	t.Parallel()
 	got, truncated := truncateLines(strings.Repeat("ü", 900), 10, 800)

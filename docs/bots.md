@@ -423,6 +423,8 @@ decided where it was before.
   question with no such check, or whose target or the owner's words changed since, is sent back (422) with how it stands now
   and the id to send it again with. One with nothing left to ask is refused (409). Requests that a text links to, and `/queue`, must be in the check.
   A run that is only linked to, and waits for nobody, is background and stops nothing.
+- *Not a question*: a bot's change to its own routine, proposed with its turn's key, is applied at once and needs no check
+  (`applyOwnRoutineTx`). One that the owner decides, such as `postsToMain`, does.
 - *Asked once*: a target that an open question is about already is `pending`, with the post to join. Access is each bot's own: another bot's question about it is another one, and the request for a session goes out
   while its bot's question is open. An account's questions pass
   one at a time, so of two bots that ask at once one does. A goal cannot join: its question waits behind the other, unseen.
@@ -1576,10 +1578,21 @@ unarchive`, a `bot_unarchive` proposal, or Undo of a `bot_delete` proposal: all 
   `bot_gate_test`, `bot_gate_test_command` or, with no `bot_id`, `bot_host_turns`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - Any agent (through MCP `propose_mutation`, whose proposals only Zach approves, or host-key `POST /api/workflow-proposals` /
-  `intelligence bot propose create|update|delete|unarchive`) can propose creating, updating (including model
+  `intelligence bot propose create|update|delete|unarchive|routine`) can propose creating, updating (including model
   group, runtime, primary and files), archiving or bringing back a bot (`bot_create`,
-  `bot_update`, `bot_delete`, `bot_unarchive`) for human review on `/workflow-proposals/{id}` or inline in an MCP App
+  `bot_update`, `bot_delete`, `bot_unarchive`), or creating, changing, pausing or deleting one of its routines
+  (`bot_routine_create`, `bot_routine_update`, `bot_routine_delete`), for human review on `/workflow-proposals/{id}` or inline in an MCP App
   review card, with optimistic concurrency (`baseUpdatedAt`) and Undo.
+- **Turn keys.** All agents of a V1 host share its key and can read every turn's id and agent with SQL, so none of
+  these proves which bot calls. The server therefore gives each turn a key (an HMAC of its id), sent to its host with
+  the start, only down the host's stream (`Command.botTurnKey`): it is in no table, `commands.args` included. The host
+  keeps it, mode 600, in that turn's folder (`.turn-keys/<turn id>`), and `intelligence bot routine` and `intelligence
+  bot propose` show it (`X-Intelligence-Bot-Turn` and `X-Intelligence-Bot-Turn-Key`). Changing routines in a turn
+  needs it (403 without; listing does not), as does a proposal for the bot's own routine to be applied at once
+  (without it, it waits for the owner). It counts while the turn is live, on its host, for its bot. A container turn
+  shows its container's run token instead. A turn that began before its host or the server knew keys has none: its
+  next one does. The bots of a V1 host run as one system user, so this keeps out what a request claims, not an agent that
+  goes and reads another bot's files on the computer, or the host's own key and stream; for that, run the bot in a container.
 - A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
   bot: the server finds the bot from the turn and never takes one from the caller. Another host's
   or account's turn is 404. The files route reads, searches and writes only the turn's own
@@ -1602,8 +1615,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `DELETE /api/bots/{id}/messages/{mid}` | owner | 200 `{"removed": true}`: the message, which still waited, is gone; 409 as above |
 | `POST /api/bots/{id}/messages/{mid}/send-now` `{}` | owner | 200 the message, now in the reply under way; 409 as above, also when that reply cannot take it (`not_now`) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
-| `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `tooLateAfter` with `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above, `host`: Lanes, above) |
-| `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
+| `POST /api/bots/{id}/routines` | owner, token `create`, `bot_edit` or `bot_routine_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `tooLateAfter` with `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above, `host`: Lanes, above) |
+| `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` or `bot_routine_edit` | change, remove |
 | `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
 | `POST /api/bots/{id}/routines/{rid}/test-gate` `{}` | owner, token `launch`/`input` | 200 the gate test (Testing a gate, above) |
 | `POST /api/bots/{id}/test-gate` `{"gateCommand"}` | owner, token `create` or `bot_edit` | 200 the gate test of a command not yet saved |

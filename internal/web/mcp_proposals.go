@@ -15,7 +15,7 @@ func proposalMCPTools() []mcpTool {
 	_ = json.Unmarshal(proposalSchema, &schema)
 	return []mcpTool{
 		{"comment_proposal", "Post an answer or comment in a proposal discussion. Include questionId to complete a dispatched answer job idempotently. Read workflow_proposal_comments and workflow_proposal_question_status with query first. Does not approve or change workflows.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "text"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string", "minLength": 1, "maxLength": 20000}, "questionId": map[string]any{"type": "integer", "minimum": 1, "description": "Optional dispatched reviewer question id; links one answer and completes its job"}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Returns id, status, approvalURL, and (while pending with PUBLIC_URL configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, review pending proposals at approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
+		{"propose_mutation", "Propose creating, replacing or deleting a workflow, changing several workflows or several schedules in one request, starting a workflow run, or creating, updating or deleting a bot or one of its routines (pause and resume included), changing a model group, or turning a provider's plan on or off, after approval, or at once when an agent approval token sent as the X-Intelligence-Agent-Token header covers it. Returns id, status, approvalURL, and (while pending with PUBLIC_URL configured) a 24h presigned embedURL scoped to that proposal for inline MCP App approval without cookies; without PUBLIC_URL, review pending proposals at approvalURL in a signed-in browser. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
 		{"withdraw_mutation", "Withdraw this MCP token's pending proposal with a required reason; cannot withdraw another token's or host's proposal.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "reason"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string", "minLength": 1, "maxLength": 2000}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
 		{"show_proposal", "Show an existing workflow proposal in this account again, by id or unique prefix, for the human to review: when they ask to see a proposal or what still needs their input, call this for each pending proposal instead of proposing it again. Returns id, status (workflow_proposal_status.effective_status), approvalURL and, while the proposal is pending and PUBLIC_URL is configured, a fresh 24h presigned embedURL scoped to that proposal, so the MCP App card frames inline Approve and Reject. It creates no proposal and changes no proposal or suggested edit.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_proposals.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules, SQL discovery guidance and the queries and links for what needs owner input.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
@@ -125,7 +125,7 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 // botShapeNames and botColorNames are what a bot's character is made of, for the help.
 var botShapeNames, botColorNames = strings.Join(bot.AvatarShapes, ", "), strings.Join(bot.AvatarColors, ", ")
 
-var proposalHelp = `One proposal changes one workflow, changes several workflows or several schedules together, starts one run, creates/updates/deletes/brings back one bot, or posts one message in Channels, atomically. ` +
+var proposalHelp = `One proposal changes one workflow, changes several workflows or several schedules together, starts one run, creates/updates/deletes/brings back one bot, posts one message in Channels, or changes one routine, model group or provider plan, atomically. ` +
 	`For bots: operation=bot_create requires bot {slug, ` +
 	`name, ` +
 	`avatarShape?, ` +
@@ -204,6 +204,20 @@ var proposalHelp = `One proposal changes one workflow, changes several workflows
 	`and with no mention in a reply wakes the bots that wait there for the owner to answer, else the bot that carries the topic or wrote there last. ` +
 	`A new topic is refused while one of that title is open in the channel: reply there. ` +
 	`Approval posts once, records after_state {topicId, messageId, link, wakes} and comms_messages.proposal_id, and has no Undo. ` +
+	`For a bot's routines (read bot_routines and bot_routine_status), which need no agent token to propose: operation=bot_routine_create requires botId or botSlug and routine {name, instructions, and one cadence: cron with tz, every (30m, 2h) or at (RFC 3339) with optional tooLateAfter; host?, gateCommand?, isolatedSession?, overlapPolicy? (skip|queue), modelClass? (background|foreground), maxConsecutiveFailures?, postsToMain?, status?}; ` +
+	`operation=bot_routine_update requires botId or botSlug, routineId and routine with only what changes, e.g. {"operation":"bot_routine_update","botSlug":"scout","routineId":"<bot_routines.id>","summary":"Pause the hourly check","routine":{"status":"paused"}} ("active" resumes it); ` +
+	`operation=bot_routine_delete requires botId or botSlug and routineId. ` +
+	`It goes stale when the routine's settings change, not when it runs. ` +
+	`Every bot may change its own routines without the owner: it uses intelligence bot routine in its turn, or files the proposal with the intelligence CLI there, and it is applied at once and recorded (status applied, pre_approval own_routine). ` +
+	`Through MCP, for another bot's routine, or for postsToMain, a proposal waits for the owner. ` +
+	`An agent that the owner gave a token for one bot's routines (bot_routine_edit), one model group (model_group_edit) or one provider's plan (plan_edit) has such a change applied at once: it sends the token with the proposal, or uses intelligence agent-token propose <file>. ` +
+	`For model groups (read model_groups and model_group_members): operation=model_group_create requires modelGroup {name, members}; ` +
+	`operation=model_group_update requires modelGroupId (id or token), modelGroup {name?, members?} (members replaces the whole list, in order) and optional baseRevision (model_groups.revision); ` +
+	`operation=model_group_delete requires modelGroupId. ` +
+	`A member is {provider, model, thinking?, login, longWindow, eligibleUntil?, enabled?}, checked as in the Model groups editor. ` +
+	`operation=plan_update requires plan {provider, enabled} and turns agents of that provider on or off for the whole server (provider_plan_settings; ` +
+	`only the server's first account). ` +
+	`All of these support Undo unless what they changed has changed since. ` +
 	`For workflows: operation=run requires workflowId ` +
 	`and input (the full task); ` +
 	`baseVersion is optional, and the current complete workflow is snapshotted when proposed. ` +
@@ -422,7 +436,14 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"bot_update",` +
 	`"bot_delete",` +
 	`"bot_unarchive",` +
-	`"channel_post"` +
+	`"channel_post",` +
+	`"bot_routine_create",` +
+	`"bot_routine_update",` +
+	`"bot_routine_delete",` +
+	`"model_group_create",` +
+	`"model_group_update",` +
+	`"model_group_delete",` +
+	`"plan_update"` +
 	`]},` +
 	`"summary":{"type":"string","minLength":1,"maxLength":2000},` +
 	`"reason":{"type":"string","maxLength":500,"description":"Optional short plain reason: which request of the owner's this proposal belongs to"},` +
@@ -464,10 +485,9 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"botId":{"type":"string","description":"Bot UUID or slug, required for bot_update/` +
 	`bot_delete/` +
 	`bot_unarchive ` +
+	`and bot_routine_* ` +
 	`(or use botSlug)"},` +
-	`"botSlug":{"type":"string","description":"Bot slug, alternative to botId for bot_update/` +
-	`bot_delete/` +
-	`bot_unarchive"},` +
+	`"botSlug":{"type":"string","description":"Bot slug, alternative to botId"},` +
 	`"botIds":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string"},"description":"bot_update only, in place of botId: several bots (UUIDs or slugs) that get the same change with one summary, one proposal each, for all of them or none. ` +
 	`The answer lists them in proposals; id, ` +
 	`approvalURL ` +
@@ -488,6 +508,12 @@ var proposalSchema = json.RawMessage(`{"type":"object","additionalProperties":fa
 	`"refs":{"type":"array","maxItems":10,"items":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{` +
 	`"kind":{"type":"string","enum":["owner_message","run","proposal","page"]},"id":{"type":"string"},"bot":{"type":"string"},"path":{"type":"string"}}}},` +
 	`"owner":{"type":"string","description":"Slug of the bot that is to carry the topic"}}},` +
+	`"routineId":{"type":"string","description":"bot_routines.id, required for bot_routine_update/bot_routine_delete"},` +
+	`"routine":{"type":"object","additionalProperties":false,"description":"New routine for bot_routine_create, or only what changes for bot_routine_update","properties":{"name":{"type":"string"},"instructions":{"type":"string"},"cron":{"type":"string"},"every":{"type":"string","description":"Duration such as 30m or 2h"},"at":{"type":"string","description":"RFC 3339 time to run once"},"tooLateAfter":{"type":"string"},"tz":{"type":"string"},"host":{"type":"string","description":"Computer it runs on; empty for its bot's"},"gateCommand":{"type":"string"},"isolatedSession":{"type":"boolean"},"overlapPolicy":{"type":"string","enum":["skip","queue"]},"modelClass":{"type":"string","enum":["background","foreground"]},"maxConsecutiveFailures":{"type":"integer","minimum":0,"maximum":100},"postsToMain":{"type":"boolean"},"status":{"type":"string","enum":["active","paused"]}}},` +
+	`"modelGroupId":{"type":"string","description":"model_groups.id or token, required for model_group_update/model_group_delete"},` +
+	`"baseRevision":{"type":"integer","minimum":1,"description":"Optional model_groups.revision guard"},` +
+	`"modelGroup":{"type":"object","additionalProperties":false,"description":"New model group, or what changes: name, or members (the whole list, in order)","properties":{"name":{"type":"string","maxLength":100},"members":{"type":"array","maxItems":100,"items":{"type":"object","additionalProperties":false,"required":["provider","model","login"],"properties":{"provider":{"type":"string"},"model":{"type":"string"},"thinking":{"type":"string"},"login":{"type":"string"},"longWindow":{"type":"string","description":"Longest usage_current.window_id of its quota pool"},"eligibleUntil":{"type":"string"},"enabled":{"type":"boolean"}}}}}},` +
+	`"plan":{"type":"object","additionalProperties":false,"required":["provider","enabled"],"description":"plan_update: whether agents may be started with a provider, for the whole server","properties":{"provider":{"type":"string"},"enabled":{"type":"boolean"}}},` +
 	`"proposedBy":{"type":"string","maxLength":500,"description":"Optional Paseo agent id or proposer label; authenticated credential remains authoritative"},` +
 	`"runId":{"type":"string","maxLength":200,"description":"Optional workflow run id for attribution"},` +
 	`"replacesId":{"type":"string","description":"Your pending proposal UUID to withdraw atomically when this proposal is created"},` +

@@ -197,6 +197,64 @@ Reply in an existing topic with `topicId`.
   A proposed reply goes stale if the topic changes between resolved and open. Archiving the channel
   alone leaves the reply valid. The function `channel_post_fresh` checks these conditions. Posts have no Undo.
 
+**A bot's routines.** An agent without a token proposes a routine's creation, change or deletion with the same
+route, MCP `propose_mutation`, or `intelligence bot propose routine create|update|pause|resume|delete`:
+
+```json
+{"operation":"bot_routine_create","botSlug":"scout","summary":"Sum up the week on Mondays","routine":{"name":"Weekly","instructions":"Sum up the week.","cron":"0 9 * * 1","tz":"America/New_York"}}
+{"operation":"bot_routine_update","botSlug":"scout","routineId":"<bot_routines.id>","summary":"Pause the hourly check","routine":{"status":"paused"}}
+{"operation":"bot_routine_delete","botSlug":"scout","routineId":"<bot_routines.id>","summary":"Drop the hourly check"}
+```
+
+`routine` takes the fields of `POST /api/bots/{id}/routines` ([Bots](bots.md)): name, instructions, cron with tz,
+every or at, tooLateAfter, host, gateCommand, isolatedSession, overlapPolicy, modelClass, maxConsecutiveFailures,
+postsToMain and status (`active` or `paused`); an update has only what changes. `workflow_proposals.object_id` is
+the routine. The proposal goes stale when one of these settings changes, not when the routine runs. Undo puts the
+settings back, removes a routine it made, or brings a deleted one back under its id, without the record of its
+runs. A one-time routine whose time has passed by then is refused (409).
+
+**Every bot may change its own routines without asking**, never another bot's. What it does with `intelligence bot
+routine` in one of its turns, and a proposal for its own routine that it files from there with `intelligence bot
+propose routine`, is applied at once and is on record as a proposal. Both show the turn's key ([Bots](bots.md): Turn keys),
+since the host's key and an agent's name say only which computer asks. The record has `status` `applied`, `pre_approval` `own_routine`,
+an `approved` row in `workflow_proposal_events` with the bot and turn, and the `bot_routine.*` row in `audit_events`.
+The response then has `"status": "applied", "preApproval": "own_routine"`. The owner is not asked, sees it in
+Proposals and can undo it. It takes no grant and no check; `"autoApprove": false` has the owner decide it all the same.
+Everything else waits for the owner unless a token covers it (next): a proposal through MCP (its callers share a token),
+and one from any other agent. `postsToMain` is
+the owner's choice, or that of a token with `bot_edit`: no other token approves a proposal that changes it, and a
+bot's own waits. A one-time routine that a bot makes for something the owner asked reports back to them, also one
+made by a proposal or brought back by Undo, which keeps the token a routine was made with too.
+
+**Approved in advance with a narrow token.** A token for one bot's routines, one model group or one provider's plan
+(Agent approval tokens: Settings) covers these as any grant does ([Pre-approved proposals](#pre-approved-proposals)): shown
+beside the host's key, the change is applied at once, and waits when the token does not cover exactly that. An agent with
+nothing but the token claims it: `intelligence agent-token propose <file>` (`POST /api/agent-token/proposals`, the same
+JSON) is applied at once, or refused (403) with nothing filed.
+
+**Model groups and provider plans** (`intelligence workflow propose <file>`, the route or MCP):
+
+```json
+{"operation":"model_group_create","summary":"A group for hard work","modelGroup":{"name":"Hard work","members":[{"provider":"claude","model":"claude-opus-5-5","thinking":"high","login":"user@example.com","longWindow":"7d"}]}}
+{"operation":"model_group_update","modelGroupId":"hard_work_model","baseRevision":3,"summary":"Rename it","modelGroup":{"name":"Heavy work"}}
+{"operation":"model_group_delete","modelGroupId":"hard_work_model","summary":"Nothing uses it"}
+{"operation":"plan_update","summary":"The plan ended","plan":{"provider":"claude","enabled":false}}
+```
+
+`modelGroupId` is the group's id or token, `baseRevision` an optional guard, and `members` the whole list in order
+(each `enabled` unless it says false). A proposal is refused for whatever the Model groups editor would refuse,
+when it is filed and again when it is approved, and goes stale when the group's `revision` changes. `plan_update`
+turns agents of a provider on or off (`provider_plan_settings`). That is a setting of the whole server, so only the
+account that was made first on it can propose or approve one. Turned off, commands that wait for a host and would
+start or resume an agent of that provider fail (`provider <name> is disabled`), also one queued at that moment, which
+is checked again as it would be delivered; hosts pause the schedules they keep for it; and what already runs goes on.
+Undo restores the group or the setting.
+
+Review pages, the inline cards and their panels show each changed setting before and after, all from
+`proposal_setting_effects(operation, before_state, proposed_state)`, which SQL can call too. An agent token approves
+one of these only with `proposal-approve-privileged` and scope `all`, by the rules of Who filed a proposal; a bot's
+session never does.
+
 A `bot_update` for several bots names them in `botIds` (1 to 100 ids or slugs) in place of `botId` or
 `botSlug`: the same change with one summary, one proposal for each bot, all of them or none (the refusal
 names the bot it is about). It takes no `baseUpdatedAt` or `replacesId`. The response adds
@@ -2235,7 +2293,8 @@ edited itself (what Zach granted for its own is applied as it is filed: Pre-appr
 may fill them, in Intelligence), never approves proposals that create or change a workflow,
 bot, schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
-bot proposal (`bot_create`, `bot_update`, `bot_delete`, `bot_unarchive`) at all. It never issues secrets or approves tokens, never answers a run
+proposal about a bot, a bot's routine, a model group or a provider's plan at all (a bot's own routines need none:
+Proposed workflow mutations, above). It never issues secrets or approves tokens, never answers a run
 waiting on secrets or one whose ask is blocked by credential, money, destructive or security,
 never approves the sign-off of a run its own agent works in (Act, below), never retries or moves a
 run, and never cancels another's or Zach's own runs:
@@ -2309,11 +2368,13 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `check` in the proposal JSON or pass `--check <id>` to `intelligence bot propose`. The check grants no permission.
 - *What covers what.* The direct grants cover the same change as a proposal: `launch` a run of its workflows (in its
   launch repositories), `create` a new workflow or non-primary bot, and, with scope `all`, `bot_edit`, `bot_delete` and
-  `bot_unarchive` theirs. `proposal-auto-approve` covers the agent's own runs in its repository or
+  `bot_unarchive` theirs. `bot_routine_edit` (or `bot_edit`), `model_group_edit` and `plan_edit` cover a change to the
+  routines, model group or plan in their scope, but what posts to the main chat only with `bot_edit`. `proposal-auto-approve` covers the agent's own runs in its repository or
   workflows, and `proposal-auto-approve-privileged` (which needs it) its own changes to workflows there, and a new
   workflow fixed to that repository. Both are asked for and granted by name, only for a `repo`,
   `workflow` or `workflows` scope (400 otherwise), and a bot's session may hold them. `proposal-approve` never
-  covers an agent's own proposal. A session never covers a change to a bot.
+  covers an agent's own proposal. A session never covers a change to a bot, its routines, a model group or a plan; a bot's own
+  routines need no grant (A bot's routines, above).
 - *Never pre-approved, whatever the grant.* Only the owner can approve proposals to run or change
   the built-in repository setup workflow or its variants, a `schedule_update`, and a `channel_post`, which is posted in the owner's name. Secret grants still require the owner's separate review.
   Other exclusions include secret slots, a host the agent picks, an automatic trigger, new or changed `secrets` or
@@ -2336,17 +2397,17 @@ an agent does in work under way is no such change: *Not proposals*, below.
   `startedRunId`, `workflowId` or `botId`.
 - *On record.* `workflow_proposals.auto_approved_action` is the grant, with `decided_agent_token_id`, `decided_agent_id`,
   `filed_by_agent_id`, `filed_by_bot_id`, `before_state` and `after_state`; its `approved` event has `on_behalf_of`, the token, and the bot and turn; the
-  token's use names the proposal. Undo works as for any other, but for a routine's change. A bot's files written so are kept as an agent's words, not the owner's.
+  token's use names the proposal. Undo works as for any other. A bot's files written so are kept as an agent's words, not the owner's.
 - *Direct routes.* A launch, a workflow made with `create`, and a token's change to a bot's settings (also one that a retry
   with `resume` makes), files, routines or archive leave the same record (`proposer` `agent-token:<id>`). A workflow made
   so is held to the same limits: one with a trigger, secrets or PDW write is refused (403) and logged. A routine's change is a
-  `bot_update` with the `routine` as it was and as it is in `before_state` and `after_state` (absent: there was none). It has no
-  Undo (409): change it on the bot's page.
+  `bot_routine_create`, `bot_routine_update` or `bot_routine_delete`, and can be undone. The few from before those operations are a
+  `bot_update` with the `routine` in `before_state` and `after_state`, and have no Undo (409).
 - *Not proposals.* What a token does in work under way changes no workflow, bot or routine, and is in
   `agent_approval_token_uses` only: replies and more input to a run, sign-off decisions, cancels, decisions on others'
   proposals (also in `workflow_proposal_events`), messages, threads and goals of a bot, canceling or retrying its turn, running a
-  routine or testing its gate now, and having it reflect. What a bot changes of its own in its turn uses no
-  token either: its files are in `bot_file_revisions`, its routines in `audit_log`.
+  routine or testing its gate now, and having it reflect. What a bot changes of its files in its turn uses no
+  token either, and is in `bot_file_revisions`.
 
 Direct changes and proposals take their row locks in one order (agent tokens, the account, the bot, what is the bot's:
 `internal/workflow/lock_order.go`), so one waits for the other and neither waits for a lock the other cannot let go of.
@@ -2400,6 +2461,23 @@ agent session refuses `create`, `bot_edit`, `bot_delete` and `bot_unarchive`. Ev
 audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`, `bot_unarchive`,
 `bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, `bot_host_turns`, which has no `bot_id`, etc.).
 
+**Settings (`bot_routine_edit`, `model_group_edit`, `plan_edit`).** Narrow grants for an agent that only looks after
+one of these. Each goes with a scope of its own and that scope takes no other action, so the token reaches no run, no
+workflow and nothing else of the bot:
+
+| Action | Scope (`scopeValue`) | Lets it, at once |
+| --- | --- | --- |
+| `bot_routine_edit` | `bot` (id or slug) | add, change, pause, resume and delete that bot's routines, but not choose what posts to the main chat |
+| `model_group_edit` | `model_group` (id or token) | change or delete that model group |
+| `plan_edit` | `provider` (its name) | turn that provider's plan on or off |
+
+With scope `all` each covers every bot, group or provider, and `model_group_edit` also makes new groups. Ask with
+`intelligence agent-token request --bot scout --actions bot_routine_edit` (or `--model-group`, `--provider`); the
+owner decides, and it ends and is revoked, as any token. `propose` files a change with it (Proposed workflow
+mutations, Approved in advance); `bot_routine_edit` also works on the routine routes of its bot (`/api/bots/{id}/routines`).
+Every use and refusal is a row of `agent_approval_token_uses` with the action and the proposal. A bot's own session
+takes none of them.
+
 **A bot's own.** A bot asks from one of its turns for an agent session: a token of this kind that
 belongs to the bot, is live from Zach's approval with nothing to claim, and only the bot's own
 turns use (Bots, Agent sessions, below).
@@ -2422,7 +2500,8 @@ selected its repository yet is covered by no repo scope.
 
 1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|workflows|run
    [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>[,<id>...]]... [--run <id>]
-   --actions approve,deny,input,launch,create,proposal-auto-approve,bot_edit,bot_delete,bot_unarchive [--launch-repo <repo>]... [--ttl 1h]
+   --actions approve,deny,input,launch,create,proposal-auto-approve,bot_edit,bot_delete,bot_unarchive,bot_routine_edit,model_group_edit,plan_edit
+   [--bot <bot>] [--model-group <group>] [--provider <provider>] [--launch-repo <repo>]... [--ttl 1h]
    [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key, JSON
    `{"scope", "scopeValue", "workflows", "actions", "launchRepos", "ttl", "reason"}`). The
    scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out; several

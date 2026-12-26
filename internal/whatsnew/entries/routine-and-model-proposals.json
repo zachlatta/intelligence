@@ -1,0 +1,8 @@
+{
+  "id": "routine-and-model-proposals",
+  "released": "2026-12-26",
+  "title": "Approve changes to routines, model groups and plans",
+  "summary": "Agents can now ask you to add, change, pause, resume or delete a bot's routine, to change a model group, or to turn a provider's plan on or off, without a broad token. You decide in the chat card or in Proposals, where each setting shows before and after, and you can undo it. A bot still changes its own routines without asking: each such change is now listed in Proposals too, marked as approved in advance, with Undo. An agent can also ask for a token for just one bot's routines, one model group or one provider's plan.",
+  "media": "routine-and-model-proposals.png",
+  "mediaAlt": "The review page of a request on a local instance with throwaway data: an agent asks to run the Build check routine of a bot named Scout every 4 hours instead of every hour, to add a gate command and to use its foreground model. Each setting shows its value before and after, above Approve change and Reject."
+}

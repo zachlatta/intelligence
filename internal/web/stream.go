@@ -305,6 +305,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 	defer ping.Stop()
 	var files hostclient.BotFileStream
 	options := fleet.ClaimOptions{StreamID: id, Replay: true}
+	signKey := deriveEmbedSignKey(cfg)
 	for {
 		cmds, err := reg.Claim(ctx, host, options, cfg.Now())
 		if err != nil {
@@ -321,6 +322,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 				}
 				continue
 			}
+			w.BotTurnKey = botTurnKeyOf(signKey, c)
 			frame := hostclient.Frame{Type: hostclient.CommandFrame, Command: &w}
 			if conn.Subprotocol() == hostclient.BotFilesProtocol && w.Kind == hostclient.BotTurnStartKind {
 				frame, err = files.Pack(w)

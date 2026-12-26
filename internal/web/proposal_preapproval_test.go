@@ -674,8 +674,8 @@ func TestDirectCreateStaysInsidePreapproval(t *testing.T) {
 	}
 }
 
-// A token's change to a bot's routine is on the proposal record with the routine before and after. It is not undone
-// from there, which the page does not offer and the route says.
+// A token's change to a bot's routine is on the proposal record, once, with the routine before and after, and can be
+// undone from there.
 func TestTokenRoutineChangesAreOnTheProposalRecord(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -698,22 +698,23 @@ func TestTokenRoutineChangesAreOnTheProposalRecord(t *testing.T) {
 	id := send(http.MethodPost, "/api/bots/pond-bot/routines", `{"name":"Check the reeds","instructions":"Look","every":"2h"}`, hdr)
 	send(http.MethodPut, "/api/bots/pond-bot/routines/"+id, `{"instructions":"Look twice","status":"paused"}`, hdr)
 	send(http.MethodDelete, "/api/bots/pond-bot/routines/"+id, ``, hdr)
-	code, res := sqlPost(t, h, q(`SELECT p.before_state->'routine'->>'instructions', p.after_state->'routine'->>'instructions', p.after_state->'routine'->>'status', p.status,
+	code, res := sqlPost(t, h, q(`SELECT p.before_state->>'instructions', p.after_state->>'instructions', p.after_state->>'status', p.operation || ' ' || p.status,
 			p.auto_approved_action, e.on_behalf_of AND e.agent_token_id = p.decided_agent_token_id, u.action
 		FROM workflow_proposals p JOIN workflow_proposal_events e ON e.proposal_id = p.id JOIN agent_approval_token_uses u ON u.proposal_id = p.id
-		WHERE p.operation = 'bot_update' ORDER BY u.id`))
+		WHERE p.operation LIKE 'bot%' AND p.operation <> 'bot_create' ORDER BY u.id`))
 	got, _ := json.Marshal(res.Rows)
-	want := `[[null,"Look","active","applied","bot_edit",true,"bot_routine_create"],["Look","Look twice","paused","applied","bot_edit",true,"bot_routine_update"],["Look twice",null,null,"applied","bot_edit",true,"bot_routine_delete"]]`
+	want := `[[null,"Look","active","bot_routine_create applied","bot_edit",true,"bot_routine_create"],["Look","Look twice","paused","bot_routine_update applied","bot_edit",true,"bot_routine_update"],["Look twice","Look twice","paused","bot_routine_delete applied","bot_edit",true,"bot_routine_delete"]]`
 	if code != http.StatusOK || string(got) != want {
 		t.Fatalf("records = %d %s\nwant %s", code, got, want)
 	}
 	last := scalar[string](t, d, `SELECT proposal_id::text FROM agent_approval_token_uses WHERE action = 'bot_routine_delete' AND allowed`)
-	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+last+"/undo", `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "routine") {
-		t.Errorf("undo = %d %s, want 409 that says why", rec.Code, rec.Body)
-	}
 	page := get(t, h, "/workflow-proposals/"+last, nil)
-	if !strings.Contains(page.Body.String(), "Look twice") || strings.Contains(page.Body.String(), `data-action="undo"`) {
-		t.Errorf("the page does not show the routine, or offers Undo")
+	if !strings.Contains(page.Body.String(), "Look twice") || !strings.Contains(page.Body.String(), `data-action="undo"`) {
+		t.Errorf("the page does not show the routine, or offers no Undo")
+	}
+	mustDecide(t, h, last, "undo")
+	if got := scalar[string](t, d, `SELECT instructions || ' ' || status FROM bot_routines WHERE id = $1`, id); got != "Look twice paused" {
+		t.Errorf("brought back it is %q", got)
 	}
 	// The owner's own change, and one that is refused, leave no record.
 	n := scalar[int](t, d, `SELECT count(*)::int FROM workflow_proposals`)

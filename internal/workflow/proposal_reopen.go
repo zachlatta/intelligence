@@ -50,20 +50,17 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if !fresh {
 			return conflict("proposal is stale; its channel or topic changed")
 		}
-	} else if IsBotOperation(operation) {
-		if e.BotProposals == nil {
-			return bad("bot proposals are not enabled on this server")
-		}
+	} else if IsTargetOperation(operation) {
 		botID := ""
 		if bid != nil {
 			botID = *bid
 		}
-		fresh, err := e.BotProposals.CheckProposalFreshTx(ctx, tx, account, operation, botID, before)
+		fresh, err := e.targetFreshTx(ctx, tx, account, operation, botID, before)
 		if err != nil {
 			return err
 		}
 		if !fresh {
-			return conflict("proposal is stale; bot changed")
+			return conflict("proposal is stale; %s changed", ProposalNoun(operation))
 		}
 	} else if IsGroupOperation(operation) {
 		changed, err := e.changedGroupItemTx(ctx, tx, account, operation, before)

@@ -61,7 +61,7 @@ func ReadFiling(ctx context.Context, tx pgx.Tx, account int64, bot string, r Pro
 }
 
 func readFiling(ctx context.Context, tx pgx.Tx, account int64, bot string, r ProposalRequest, bots BotProposalHandler, now time.Time) (LiveState, error) {
-	out := LiveState{Outcome: LiveAsk, Source: "workflow_proposal_status", Scope: strings.TrimSpace(r.Operation + " " + r.WorkflowID + r.BotID + r.BotSlug + " " + r.Repo),
+	out := LiveState{Outcome: LiveAsk, Source: "workflow_proposal_status", Scope: strings.TrimSpace(r.Operation + " " + r.WorkflowID + r.ModelGroupID + r.BotID + r.BotSlug + " " + r.RoutineID + r.Repo),
 		State: "the same is not proposed already, nor turned down by the owner"}
 	var deps []resolvedDep
 	if r.Operation == "run" {
@@ -85,7 +85,7 @@ func readFiling(ctx context.Context, tx pgx.Tx, account int64, bot string, r Pro
 		}
 		out.State = "nothing covers it, and " + out.State
 	}
-	list, err := sameProposalsTx(ctx, tx, account, r, deps, bots)
+	list, err := sameProposalsTx(ctx, tx, account, r, deps, bots, now)
 	if err != nil || len(list) == 0 {
 		return out, err
 	}
@@ -123,17 +123,18 @@ type sameProposal struct {
 
 // sameProposalsTx are the account's proposals that would do what r would, those that wait first and then by when they were
 // decided, newest first. Their words (summary, reason) make no difference.
-func sameProposalsTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRequest, deps []resolvedDep, bots BotProposalHandler) ([]sameProposal, error) {
-	botID, wanted, err := filingChange(ctx, tx, account, r, bots)
+func sameProposalsTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRequest, deps []resolvedDep, bots BotProposalHandler, now time.Time) ([]sameProposal, error) {
+	botID, objectID, wanted, err := filingChange(ctx, tx, account, r, bots, now)
 	if err != nil {
 		return nil, err
 	}
 	rows, err := tx.Query(ctx, `SELECT id::text, effective_status, decided_agent_token_id IS NULL AND coalesce(decided_by, '') NOT LIKE 'bot:%', decided_at, before_state, proposed_state
 		FROM workflow_proposal_status WHERE account_id = $1 AND operation = $2 AND coalesce(workflow_id::text, '') = CASE WHEN $2 = 'create' THEN coalesce(workflow_id::text, '') ELSE $3 END
 		  AND coalesce(bot_id::text, '') = CASE WHEN $2 = 'bot_create' THEN coalesce(bot_id::text, '') ELSE $4 END AND id::text <> $5
+		  AND object_id = CASE WHEN $2 IN ('bot_routine_create', 'model_group_create') THEN object_id ELSE $9 END
 		  AND ($2 <> 'run' OR input = $6 AND coalesce(repo, '') = $7 AND coalesce(host, '') = $8)
 		  AND effective_status IN ('pending', 'rejected', 'applied', 'undone') ORDER BY effective_status = 'pending' DESC, decided_at DESC NULLS LAST, created_at DESC LIMIT 200`,
-		account, r.Operation, strings.ToLower(r.WorkflowID), botID, strings.ToLower(r.ReplacesID), r.Input, strings.TrimSpace(r.Repo), strings.TrimSpace(r.Host))
+		account, r.Operation, strings.ToLower(r.WorkflowID), botID, strings.ToLower(r.ReplacesID), r.Input, strings.TrimSpace(r.Repo), strings.TrimSpace(r.Host), objectID)
 	if err != nil {
 		return nil, err
 	}
@@ -188,8 +189,8 @@ func sameProposalsTx(ctx context.Context, tx pgx.Tx, account int64, r ProposalRe
 
 var errUndo = errors.New("undo")
 
-// filingChange is the bot that r is about, and what r would change (changeOf). Reading that locks its workflow or bot, for no longer than this.
-func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalRequest, bots BotProposalHandler) (botID string, change []byte, err error) {
+// filingChange is the bot that r is about, its routine, model group or plan (targetObjectID), and what r would change (changeOf). Reading that locks its workflow or bot, for no longer than this.
+func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalRequest, bots BotProposalHandler, now time.Time) (botID, objectID string, change []byte, err error) {
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint, taken back: its locks go with it
 		var before, proposed []byte
 		switch {
@@ -210,18 +211,16 @@ func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalReque
 				return err
 			}
 			return errUndo
-		case IsBotOperation(r.Operation):
-			if bots == nil {
-				return bad("bot proposals are not enabled on this server")
-			}
-			ref := strings.TrimSpace(r.BotID)
-			if ref == "" {
-				ref = strings.TrimSpace(r.BotSlug)
-			}
-			var err error
-			if botID, before, proposed, err = bots.PrepareProposalTx(ctx, sp, account, r.Operation, ref, strings.TrimSpace(r.BaseUpdatedAt), r.Bot); err != nil {
+		case IsTargetOperation(r.Operation):
+			if err := r.checkTarget(); err != nil {
 				return err
 			}
+			e := &Engine{BotProposals: bots, Now: func() time.Time { return now }}
+			var err error
+			if botID, before, proposed, err = e.prepareTargetTx(ctx, sp, account, r); err != nil {
+				return err
+			}
+			objectID = targetObjectID(r.Operation, before)
 		case (r.Operation == "create" || r.Operation == "update") && r.Workflow != nil:
 			if r.Operation == "update" && uuidRe.MatchString(r.WorkflowID) {
 				was, err := workflowState(ctx, sp, account, r.WorkflowID)
@@ -240,7 +239,7 @@ func filingChange(ctx context.Context, tx pgx.Tx, account int64, r ProposalReque
 	if errors.Is(err, errUndo) {
 		err = nil
 	}
-	return botID, change, err
+	return botID, objectID, change, err
 }
 
 // changeOf is what a proposal from before to proposed changes, in one form for the same change: each setting with its new
@@ -250,7 +249,7 @@ func changeOf(before, proposed []byte) []byte {
 	_ = json.Unmarshal(before, &was)
 	_ = json.Unmarshal(proposed, &will)
 	out := map[string]any{}
-	for _, key := range []string{"version", "isDefault", "updatedAt"} {
+	for _, key := range []string{"version", "revision", "isDefault", "updatedAt"} {
 		delete(will, key)
 	}
 	for key, value := range will {

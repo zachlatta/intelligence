@@ -112,14 +112,3 @@ func savedCadence(s *schedule.Snapshot) string {
 
 // IsSeveral says whether the proposal is a workflow_update or schedule_update, whose changes are in Items.
 func (p proposalView) IsSeveral() bool { return workflow.IsGroupOperation(p.Operation) }
-
-// ItemNoun is what the proposal changes: a bot, a schedule or a workflow.
-func (p proposalView) ItemNoun() string {
-	switch {
-	case p.IsBot:
-		return "bot"
-	case p.Operation == workflow.OpScheduleUpdate:
-		return "schedule"
-	}
-	return "workflow"
-}
