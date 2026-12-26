@@ -8,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
@@ -85,6 +86,14 @@ class WebViewConfigurator(
         private const val DOWNLOAD_LISTENER = "IntelligenceDownloads"
         private const val CANT_SAVE_RELOAD = "Couldn't save the file. Reload the page and try again."
         private val saveExecutor = Executors.newSingleThreadExecutor()
+
+        /**
+         * Whether the page at [page] may use the cookies of the frames in it: only in the Bots app, and only
+         * on the server it is set to. A review panel there is in a frame that has no origin, so the browser
+         * counts its cookie as another site's.
+         */
+        internal fun acceptsPanelCookies(botsOnly: Boolean, server: String, page: String?): Boolean =
+            botsOnly && UrlNormalizer.isSameOrigin(server, page)
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility") // the touch is only noted
@@ -93,7 +102,7 @@ class WebViewConfigurator(
         webView.setBackgroundColor(ContextCompat.getColor(activity, R.color.intelligence_surface))
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(webView, false)
+        syncPanelCookies(webView, webView.url)
 
         val inputs = PersonInputs(ViewConfiguration.get(activity).scaledTouchSlop).also { this.inputs = it }
         webView.setOnTouchListener { view, event ->
@@ -247,14 +256,21 @@ class WebViewConfigurator(
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
+                syncPanelCookies(view, url)
                 if (!url.isNullOrBlank()) {
                     restart?.arrived(url)
                     onAddress(url)
                 }
             }
 
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                syncPanelCookies(view, url)
+            }
+
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
+                syncPanelCookies(view, url)
                 CookieManager.getInstance().flush()
                 if (!url.isNullOrBlank()) {
                     onUrlChanged(url)
@@ -378,7 +394,17 @@ class WebViewConfigurator(
         syncDownloadListener()
         syncHapticsListener()
         syncSelections()
+        webView?.let { syncPanelCookies(it, url) }
         webView?.loadUrl(url)
+    }
+
+    /**
+     * See [acceptsPanelCookies]. Called for every page the WebView goes to. As it leaves the server for
+     * another site, the switch can come after that page has begun to load. What protects that case is the
+     * panel itself: it checks the pages that frame it (location.ancestorOrigins) before it lets anyone decide.
+     */
+    private fun syncPanelCookies(view: WebView, page: String?) {
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, acceptsPanelCookies(BuildConfig.BOTS_ONLY, serverUrlProvider(), page))
     }
 
     /**
