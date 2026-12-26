@@ -278,8 +278,8 @@ const maxRequestWhy = 500
 
 // requestRepoSecrets asks the secret broker for what the environment.yaml the run pinned lists
 // under secrets (source repo, by proxy only), when it pins one and whenever a later container of it
-// is admitted; a run started without its environment asks for none. A repository's file only asks: it registers and grants nothing, and as in
-// requestRunSecrets, whatever comes of it, the run starts.
+// is admitted; a run started without its environment asks for none. A repository's file only asks:
+// it registers and grants nothing, and as in requestRunSecrets, whatever comes of it, the run starts.
 func (a *app) requestRepoSecrets(ctx context.Context, account int64, run string) {
 	if a.cfg.SecretRequests == nil {
 		return
