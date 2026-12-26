@@ -144,7 +144,7 @@ func (e *Engine) kickOn(ctx context.Context, topic string) (stop func()) {
 
 // Pass is one round of the engine: fire due routines (gating those with a gate command), follow
 // missed or expired commands, promote and schedule autonomous goals, queue the reflections that are due, start queued turns, reconcile
-// running ones, settle finished ones and alert the owner of what has been unable to start for long. With
+// running ones, settle finished ones, wake bots for the runs they own (run_wakes.go) and alert the owner of what has been unable to start for long. With
 // OwnerMain it also carries what one side of a bot is to know of the other (main_words.go, owner_posts.go, returns.go).
 func (e *Engine) Pass(ctx context.Context) error {
 	e.resetWake()
@@ -152,7 +152,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.tellSilentEnds(ctx), e.tellTurnsOut(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
+	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.wakeForRuns(ctx), e.tellSilentEnds(ctx), e.tellTurnsOut(ctx), e.queueReflections(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.postHeld(ctx), e.reconcile(ctx), e.settleFinished(ctx),
 		e.tendPosts(ctx), e.alertDelayed(ctx), e.alertAway(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx),
 		webpush.CloseCards(ctx, e.Store.DB, e.Store.Push), needshistory.Reconcile(ctx, e.Store.DB))
 	return errors.Join(errs...)

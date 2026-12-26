@@ -435,13 +435,8 @@ func stoppedItselfTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, g Go
 // runTold is how far back an ended run's end is still news to the bot that started it.
 const runTold = "6 hours"
 
-// tellRunOutcomes tells each bot with OwnerMain of the end of the runs it started for something the owner
-// asked for, once each, in the thread it started them from: a run ends hours later, and wakes nobody.
-// Not of one that ended before the bot was last brought back from the archive: that wakes it no more.
-func (e *Engine) tellRunOutcomes(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.account_id, r.title, r.status, r.error, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
-		FROM workflow_runs r CROSS JOIN LATERAL (
-			SELECT t.bot_id, t.thread_id, t.asked_message_id, t.goal_id FROM (
+// askedTurnOfRun is the turn, at work on something the owner asked for, that started run r (an alias of workflow_runs).
+const askedTurnOfRun = `SELECT t.bot_id, t.thread_id, t.asked_message_id, t.goal_id FROM (
 				SELECT coalesce(u.bot_turn_id, (SELECT bt.id FROM bot_turns bt WHERE bt.account_id = u.account_id AND bt.agent_id <> '' AND bt.agent_id = u.agent_id
 					AND bt.created_at <= u.at ORDER BY bt.created_at DESC LIMIT 1)) AS id
 				FROM agent_approval_token_uses u WHERE u.run_id = r.id AND u.action = 'launch' AND u.allowed
@@ -449,56 +444,90 @@ func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 				SELECT k.turn_id FROM workflow_proposals p CROSS JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 					CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END, p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k
 				WHERE p.started_run_id = r.id) s
-			JOIN bot_turns t ON t.id = s.id WHERE t.asked_message_id IS NOT NULL LIMIT 1) t
+			JOIN bot_turns t ON t.id = s.id WHERE t.asked_message_id IS NOT NULL LIMIT 1`
+
+// runEnd says how a run ended, by its status.
+var runEnd = map[string]string{"succeeded": "finished", "failed": "failed", "canceled": "was canceled"}
+
+// tellRunOutcomes tells each bot with OwnerMain of the end of the runs it started for something the owner
+// asked for, once each, in the thread it started them from: a run ends hours later. Those it started there
+// for one message of the owner's, and that ended by the same pass, are one message. The end of its other runs,
+// and all else that needs it, is told by wakeForRuns.
+// Not of one that ended before the bot was last brought back from the archive: that wakes it no more.
+func (e *Engine) tellRunOutcomes(ctx context.Context) error {
+	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.title, r.status, r.error, r.account_id, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
+		FROM workflow_runs r CROSS JOIN LATERAL (`+askedTurnOfRun+`) t
 		JOIN bots b ON b.id = t.bot_id AND b.owner_main AND b.deleted_at IS NULL
 		WHERE r.status IN ('succeeded', 'failed', 'canceled') AND r.finished_at > $1::timestamptz - interval '`+runTold+`'
 		  AND EXISTS (SELECT 1 FROM bots WHERE owner_main)
 		  AND NOT EXISTS (SELECT 1 FROM bot_archives v WHERE v.bot_id = b.id AND v.restored_at >= r.finished_at)
 		  AND NOT EXISTS (SELECT 1 FROM bot_run_outcomes o WHERE o.run_id = r.id)
+		  AND NOT EXISTS (SELECT 1 FROM bot_run_wakes w WHERE w.run_id = r.id AND w.kind = 'ended' AND w.bot_id = b.id AND w.message_id IS NOT NULL)
 		ORDER BY r.finished_at LIMIT $2`, e.Store.now(), engineBatch)
 	if err != nil {
 		return err
 	}
-	type ended struct {
-		Run                string
-		Account            int64
-		Title, Status, Err string
-		Bot, Thread        string
-		Asked              int64
-		Reports            bool
+	type from struct {
+		Account     int64
+		Bot, Thread string
+		Asked       int64
+		Reports     bool
 	}
-	runs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ended])
-	if err != nil {
+	type ended struct{ Run, Title, Status, Err string }
+	var order []from
+	runs := map[from][]ended{}
+	var r ended
+	var k from
+	if _, err := pgx.ForEachRow(rows, []any{&r.Run, &r.Title, &r.Status, &r.Err, &k.Account, &k.Bot, &k.Thread, &k.Asked, &k.Reports}, func() error {
+		if runs[k] == nil {
+			order = append(order, k)
+		}
+		runs[k] = append(runs[k], r)
+		return nil
+	}); err != nil {
 		return err
 	}
 	var errs []error
-	for _, r := range runs {
+	for _, k := range order {
 		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-			b, err := loadBot(ctx, tx, r.Account, r.Bot, true)
+			b, err := loadBot(ctx, tx, k.Account, k.Bot, true)
 			if err != nil {
 				return nil, err
 			}
-			tag, err := tx.Exec(ctx, `INSERT INTO bot_run_outcomes (run_id, account_id, bot_id, told_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, r.Run, r.Account, b.ID, now)
-			if err != nil || tag.RowsAffected() == 0 {
+			var ids, says []string
+			for _, r := range runs[k] {
+				tag, err := tx.Exec(ctx, `INSERT INTO bot_run_outcomes (run_id, account_id, bot_id, told_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, r.Run, k.Account, b.ID, now)
+				if err != nil {
+					return nil, err
+				}
+				if tag.RowsAffected() == 0 {
+					continue
+				}
+				say := fmt.Sprintf("The run you started, %q (%s), %s.", clipText(oneLineText(r.Title), 200), r.Run, runEnd[r.Status])
+				if r.Err != "" {
+					say += " Its error: " + clipText(oneLineText(r.Err), 400)
+				}
+				ids, says = append(ids, r.Run), append(says, say)
+			}
+			if len(ids) == 0 {
+				return nil, nil
+			}
+			m := Message{Origin: OriginSystem, Author: decisionAuthor, askedID: k.Asked, reports: k.Reports}
+			if m.ThreadID, err = liveThreadTx(ctx, tx, b, k.Thread); err != nil {
 				return nil, err
 			}
-			m := Message{Origin: OriginSystem, Author: decisionAuthor, askedID: r.Asked, reports: r.Reports}
-			if m.ThreadID, err = liveThreadTx(ctx, tx, b, r.Thread); err != nil {
+			if len(says) == 1 {
+				m.Body = says[0] + " Read what came of it before you say so."
+			} else {
+				m.Body = strings.Join(says, "\n\n") + "\n\nRead what came of each before you say so."
+			}
+			if m, err = postUserMessage(ctx, tx, k.Account, b, m, "", true, nil, now); err != nil {
 				return nil, err
 			}
-			end := map[string]string{"succeeded": "finished", "failed": "failed", "canceled": "was canceled"}[r.Status]
-			m.Body = fmt.Sprintf("The run you started, %q (%s), %s.", clipText(oneLineText(r.Title), 200), r.Run, end)
-			if r.Err != "" {
-				m.Body += " Its error: " + clipText(oneLineText(r.Err), 400)
-			}
-			m.Body += " Read what came of it before you say so."
-			if m, err = postUserMessage(ctx, tx, r.Account, b, m, "", true, nil, now); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_run_outcomes SET message_id = $2 WHERE run_id = ANY($1::uuid[])`, ids, m.ID); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_run_outcomes SET message_id = $2 WHERE run_id = $1`, r.Run, m.ID); err != nil {
-				return nil, err
-			}
-			return nil, publish(ctx, tx, r.Account, b.ID)
+			return nil, publish(ctx, tx, k.Account, b.ID)
 		}))
 	}
 	return errors.Join(errs...)

@@ -1,0 +1,8 @@
+{
+  "id": "bot-runs-wake-their-bot",
+  "released": "2026-12-26",
+  "title": "Bots hear of their workflow runs by themselves",
+  "summary": "A bot no longer needs a routine that keeps checking its workflow runs. When a run that a bot started asks it something, waits for its sign-off, stalls or ends, Intelligence wakes the bot once and says what happened. Several runs that change close together are one message. It stays out of your main chat: on /bots, open the bot and its Background thread, or \"Workflow runs\" for a bot without one.",
+  "media": "bot-runs-wake-their-bot.png",
+  "mediaAlt": "The Background thread of a bot called Garden Helper, on a local instance with throwaway data: one message from Intelligence says that one run waits for its sign-off and another finished, and the bot answers that it approved the first and the second is live."
+}

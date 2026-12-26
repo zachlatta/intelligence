@@ -57,25 +57,26 @@ func promptCases() map[string]PromptInput {
 // a server without Channels, never on this one: main at 6f6c9556 with About you (owner_profile.go) and the rules on
 // replies to the owner (ownerReplyRules, and bot notify's --reason) added. legacy_prompt has none of those, and its
 // hash is still that of main at 5b506024.
+// All were recorded again when the line on a bot's runs came to say that they wake it (run_wakes.go).
 // All but legacy_prompt were recorded again for the routine command (routineLine), which got --too-late-after, and for the answers an
 // owner can tap (ownerReplyRules), with the words cut to make room for them: with main's lines they are as they were.
 var promptsBeforeChannels = map[string]string{
-	"chat":                        "2cb7ad7507405393cec795e5e10a15e57dc98a3f6895f2994eca89012879a970",
-	"container":                   "dd45401e6e0d603634b8af876ce2ff069a8fc6e11a01c29f23729137654ba00a",
-	"heartbeat":                   "86c181c5ce5aaf4c64ad8c8ecb414c8fdaaffe780cfed0075fe4d8809810ac9b",
-	"lanes":                       "5d3939e52398f3d1f70e3b1ce45422bbfbcee274e286b0124828e6e0048b1f42",
-	"primary":                     "a13150b4b2252d946244c10b5cbf79497030fc7bf4f58417e7aed382e82dc312",
-	"routine":                     "b87382ebfec4b48e5709ab3a6c8e2c5dd454c5d063bb0a234091889247d14c27",
-	"legacy_prompt":               "38d82e982dda6706af2e5810bdfce8eaa707e2ff87df8672e4af5c3f10a0111a",
-	"owner_rules":                 "61d76e778fa5f1edded577b9024af3bcabecb925792e0016f707bccbc10f1fcd",
-	"owner_main, container":       "7429758bb37deed426a2cdfdb25d1275cc4b86a52444b4b14444b8bade6e3549",
-	"owner_main, just turned off": "82e84f5805bf1a8fc01bc5f39db3bba050dd5d2deb6281c260321c04785b3da3",
-	"broken lines":                "8deebb2e84bfe1864c15c0d0ce748ce430e610114b7fd09a19f4e88f80b13ad6",
-	"owner_main, background":      "4abb2f731f4c663fb13799f1927cd29fd74b2308b776f48267da059fb56d9a30",
-	"owner_main, goes on":         "2085f3f503f4a0454f7d10cd0af2ba85b29bbde7d8d96687479fce9424f2d07e",
-	"owner_main, for another":     "e16bc56236371a6127d78660b6fca66db027cec1d162292e8f1fcf219dc04420",
-	"owner_main, routine":         "fb13d4037f981955e9b596cbc4a991eed6c6ab4aa3dcf56dbe93b3187f1d2514",
-	"owner_main, main":            "bcbfc816d1591431ee55879d0b7a8cdf1dc6f9d478f46b702134d00bf5634c87",
+	"chat":                        "09357b6e108bf6bfff640ab53245280993a08178644d3c3dd631b4c3e2a7749e",
+	"container":                   "23c9c6fa59415bbc8f03c776852c6642fe107679577139148a1ae93dfdbc0df8",
+	"heartbeat":                   "8a35670dddc59a90e979e678256c4a314dd4c4c95b59fa52a89370876f3275a7",
+	"lanes":                       "94a611e97b2c251052aed744050cebd678b703baba2ec13d87ec2283e8a9c98d",
+	"primary":                     "712d5e2d4bc1d280eb84cfdf3dd4991c292f26f6723d414036a84a8199450f3b",
+	"routine":                     "e1d92f74b011a8c95e6c8c4d02296620da24c44b35e167ae2384b463e95c27bb",
+	"legacy_prompt":               "259db43243171a9a8aa79ad9dda2bc80d0481b3e84f007403994bb26118c797c",
+	"owner_rules":                 "67311e5c6f3ca7e976ee888fc2777ce547dcff09348df01eb8c8a16b21e6bc04",
+	"owner_main, container":       "213026f5cff758e637e6f56aacc855aca7019536ecebeefbd137c84478729842",
+	"owner_main, just turned off": "190c0bf72942391ca2162356f824618a3e19023eef179b6f82c66fcc63b75a86",
+	"broken lines":                "ef5f6daf002faf5e581e0db58b354d3d8038c696438f2ea43f527e04e68aa822",
+	"owner_main, background":      "6e08677b54217789ab9ba91e2cd8669b075b4fe8b2fc9d514a3394c4b7b532c5",
+	"owner_main, goes on":         "5e252b92456149ce3ebae2f0ec4206aad4e5c406832b98b5849ecc192bb4f1dd",
+	"owner_main, for another":     "dd026a7860d017ae75db4a586b3d4bd699fce17ee57546c7899530fef55309d7",
+	"owner_main, routine":         "0e6bbdbb6ce44101422d5dbbb9acb5becbdcd0b069bb020ea4181f28ccf292ea",
+	"owner_main, main":            "51a4fb4d85aad477b58183ac40c667fd2327fa1dc6e1fa0cda2bd42554df8edf",
 }
 
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the

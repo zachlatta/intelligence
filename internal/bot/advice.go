@@ -358,17 +358,8 @@ func (s *Store) WakeAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botI
 		return nil
 	}
 	now := s.now()
-	var threadID string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM bot_threads
-		WHERE account_id = $1 AND bot_id = $2::uuid AND title = $3 AND archived_at IS NULL
-		ORDER BY created_at ASC, id ASC LIMIT 1`, account, b.ID, workflow.AdviceThreadTitle).Scan(&threadID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
-			VALUES ($1, $2::uuid, $3, false, $4, $5) RETURNING id::text`,
-			account, b.ID, workflow.AdviceThreadTitle, decisionAuthor, now).Scan(&threadID); err != nil {
-			return err
-		}
-	} else if err != nil {
+	threadID, err := ownThreadTx(ctx, tx, b, workflow.AdviceThreadTitle, now)
+	if err != nil {
 		return err
 	}
 	m := Message{ThreadID: threadID, Origin: OriginSystem, Author: decisionAuthor, Body: text}
@@ -376,4 +367,17 @@ func (s *Store) WakeAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botI
 		return err
 	}
 	return publish(ctx, tx, account, b.ID)
+}
+
+// ownThreadTx is the thread of b called title that Intelligence keeps for messages of its own, made when there is none.
+func ownThreadTx(ctx context.Context, tx pgx.Tx, b Bot, title string, now time.Time) (string, error) {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_threads
+		WHERE account_id = $1 AND bot_id = $2::uuid AND title = $3 AND created_by = $4 AND archived_at IS NULL
+		ORDER BY created_at ASC, id ASC LIMIT 1`, b.Account, b.ID, title, decisionAuthor).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
+			VALUES ($1, $2::uuid, $3, false, $4, $5) RETURNING id::text`, b.Account, b.ID, title, decisionAuthor, now).Scan(&id)
+	}
+	return id, err
 }

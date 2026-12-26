@@ -329,7 +329,8 @@ The hierarchy is hosts > workspaces > agents:
   invocations captured from bot turns; never holds presigned `embedURL`s; of an Outliner proposal only its id), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_archives` (each time a bot was archived, and what it was then: Bots, Archive and Unarchive, below),
-  `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
+  `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of, that it started for something the owner asked): Bots, The main chat, below;
+  `bot_run_wakes` (each ask, stall and end that the runs a bot owns woke it for, once): Bots, Runs wake their bot, below;
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_alert_keys` (scoped `ibak_` device alert
   keys bound to one bot and one named device, with expiry, SHA-256 hash only, `last_used_at` and
@@ -6986,7 +6987,8 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   `asked` unless it posted one itself or kept quiet. That post's title is the answer's own first sentence
   (`answerPost`), and beside it is what they asked, or, when that was an answer to a post or a word or three right after
   one, that post's title. For each run the bot started for them, Intelligence
-  says once in the background that it ended (`bot_run_outcomes`).
+  says once in the background that it ended (`bot_run_outcomes`; those started in one thread for one message that end
+  together are one message). What else its runs need it for is below, *Runs wake their bot*.
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
   handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they
   asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
@@ -8241,6 +8243,29 @@ grants, across turns, with no token to keep:
   that is Zach (`needs_owner`), and why a bot's run came back to them (`fallback_reason`,
   `fallback_notice`); the stall watchdog's sweep keeps the stored `activity_waiting_on` in step.
   `workflow_runs_in_flight` puts that beside the run's state and the run at the head of its wait.
+- **Runs wake their bot** (`internal/bot/run_wakes.go`). A bot needs no routine that polls its runs:
+  Intelligence wakes it when a run it owns (`owner_bot_id`) asks something or is at a sign-off that waits on
+  the bot, stalls, or ends (`succeeded`, `failed`, `canceled`). The message names each run, its status and
+  step, and quotes the ask or the error.
+  - *Once each.* Every such change is a row of `bot_run_wakes`, keyed by the run and the ask or stall event
+    (`workflow_run_events.id`) or the time it ended. A new ask or another stall wakes the bot again; the same
+    ask parked later, a new `updated_at` or a restart of the server does not. The row and the message are
+    written in one transaction, under the bot's lock.
+  - *Only what is the bot's.* `workflow_run_waits` decides: not an ask that waits on the owner (escalated, for
+    them alone, no session that can answer it, 12 hours old), nor an approved run held for another, nor a queued
+    or running one. An ask that was answered before the wake is left out. An ask that comes to the bot later
+    (it gets a session) wakes it then. A paused or archived bot is not woken; ends count for 6 hours.
+  - *Together.* It waits until the bot's runs were quiet for 15 seconds, at most a minute, and tells of all
+    their changes in one turn. If a turn of that thread is at work, it hears them as a follow-up.
+  - *Never in the main chat.* With `owner_main` they go to the background, otherwise to a thread of their
+    own, "Workflow runs". The owner gets no notice of it.
+  - *Not twice.* With `owner_main`, the end of a run that the bot started for something the owner asked is told
+    as the outcome of that (`bot_run_outcomes`) and not here; its asks and stalls are told here.
+    Each looks at the other's table, so turning the switch on or off tells nothing again.
+
+  ```sql
+  SELECT told_at, run_id, kind, run_status, message_id FROM bot_run_wakes ORDER BY told_at DESC LIMIT 20;
+  ```
 - **An agent's runs.** A run that an agent started with its agent approval token
   (`workflow_runs.agent_token_id`) asks that agent first: while the token is live and lets it answer
   (`input`, or `approve` at a sign-off, in its scope), the run neither alerts Zach nor is in their

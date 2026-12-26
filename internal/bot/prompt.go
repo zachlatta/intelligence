@@ -337,7 +337,7 @@ approved (yours alone, across turns); never ask for create.
 - ` + "`intelligence bot session status|revoke`" + `: see or give up yours
 - ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner the approval link it prints
 - ` + "`intelligence bot runs approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why <text>|@<file>|-]`" + `: decide,
-  send input, or cancel your own run (needs launch). Runs you start or propose wait on you; escalate what only the owner can decide
+  send input, or cancel your own run (needs launch). Your runs wake you: never poll them; escalate what only the owner can decide
 - A sign-off approves the change, not its base: never send a run back only to rebase. To land after another, approve
   with ` + "`--hold 'land after run <id> lands'`" + ` (or ` + "`\"land after run <id>'s watch ends\"`" + `, never a time)
 - ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
