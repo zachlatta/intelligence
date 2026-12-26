@@ -467,7 +467,8 @@ The hierarchy is hosts > workspaces > agents:
   `bot_id`, `bot_slug`, `bot_name`, `bot_turn_id`, `turn_kind`, `routine_id`, `runtime`, `provider`,
   `model`, `requests`, `errors`, `rate_limited`, `input_tokens`, `cache_write_tokens`,
   `cache_read_tokens`, `output_tokens`, `reasoning_tokens`, `bytes_up`, `bytes_down`, `first_at`,
-  `last_at`, `turn_started_at`, `turn_finished_at` and `est_cost_usd`),
+  `last_at`, `turn_started_at`, `turn_finished_at`, `est_cost_usd`, `cache_write_5m_tokens` and
+  `cache_write_1h_tokens`),
   `login_llm_usage_hourly` (per login and hour, with distinct `runs` and `bot_turns`),
   `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling),
   `gateway_token_budgets` (each gateway token's use against its cap: `scope` `run` or
@@ -1501,8 +1502,9 @@ each CLI behaves behind it.
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
 - **Accounting.** A tap reads a copy of each response (gzip or deflate decoded; SSE or JSON) for
-  the model and usage: Anthropic's `message_start` and `message_delta` give input, cache write and
-  read, output and thinking tokens; Codex's `response.completed` gives `input_tokens` (of which
+  the model and usage: Anthropic's `message_start` and `message_delta` give input, cache write (in
+  all, and the parts kept for 5 minutes and an hour: Prompt cache lifetimes, below) and read,
+  output and thinking tokens; Codex's `response.completed` gives `input_tokens` (of which
   `cached_tokens` and `cache_write_tokens`; the row's `input_tokens` is the rest, so the three add
   up to the provider's input and each is priced once), `output_tokens` and `reasoning_tokens`. It
   never holds the stream: past 4 MiB behind, it gives up on the parse. Each request becomes a
@@ -1614,7 +1616,8 @@ each CLI behaves behind it.
     an env file holds it.
   - `intelligence client exec -- <claude|codex|agy> [args]` runs the CLI in place of itself.
     - Claude Code gets `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
-      `ANTHROPIC_AUTH_TOKEN=<token>`.
+      `ANTHROPIC_AUTH_TOKEN=<token>`, and an hour's prompt cache unless its env names a lifetime
+      (Prompt cache lifetimes, below).
     - Codex gets `-c model_providers.intelligence={…base_url="<gateway>/openai/backend-api/codex",
       wire_api="responses",env_key="INTELLIGENCE_CLIENT_GATEWAY_TOKEN"}` and
       `-c model_provider="intelligence"` ahead of its own arguments, with the token in that
@@ -1724,6 +1727,50 @@ each CLI behaves behind it.
   added to `gateway_egress` every second. While the database is unreachable the sums stay in memory
   (up to 100,000 rows; past it new rows are dropped and logged), and what is left at exit is
   written to a file in the spool directory, which the next flush of a gateway sharing it adds back.
+- **Prompt cache lifetimes (`internal/promptcache`).** Claude Code keeps its prompt cache for an hour
+  on a subscription and for 5 minutes with an API key, and the bearer (`ANTHROPIC_AUTH_TOKEN`) that
+  routes it here counts as a key. An hour's cache write costs 1.6 times a 5-minute one, so it pays only for a
+  session that goes quiet for longer than 5 minutes and then goes on. Each launch says which it is
+  with `CLAUDE_CODE_PROMPT_CACHE_TTL` (the main conversation); `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`
+  (its own subagents) is always `5m`:
+
+  | Claude session | Lifetime | Set by |
+  | --- | --- | --- |
+  | A bot's warm session (chat, goal, a routine that shares it) | `1h` | the host's launch (`hostclient.botAgentEnv`) |
+  | A bot's isolated turn (`isolated_session`) | `5m` | the same |
+  | A run's orchestrator | `1h` | the host's launch (`hostclient.createAgent`) |
+  | A run's project finder, an answer to a proposal question | `5m` | the same |
+  | A worker that waits (a builder, a lander) | `1h` | the orchestrator's `paseo run --env`, as its prompt says |
+  | A checker or reviewer, or any worker launched without a lifetime | `5m` | the same, else the provider wrapper (V1) or the container's daemon (V2) |
+  | A Paseo schedule's agent | `5m` | the provider wrapper, which finds its workspace in Paseo's schedule files |
+  | A person's own session (`intelligence client`, T3 Code, a Paseo agent) | `1h` | `clientgw` |
+
+  A lifetime already in the env wins over the wrapper's and `clientgw`'s. A session keeps the env it
+  started with: the first turn after a host takes a change to it starts a warm bot's session afresh
+  (`env_changed`), and a run's agent keeps its old lifetime until it ends. The gateway and the
+  host's relay pass `anthropic-beta` and the body's `cache_control` on as sent (the gateway only adds
+  its OAuth beta when missing).
+
+  `gateway_requests` says what each request got: `cache_write_5m_tokens` and `cache_write_1h_tokens`,
+  Anthropic's `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`, are the
+  parts of `cache_write_tokens`. Both are 0 beside a cache write from before the columns, or from a
+  gateway that predates them. `run_llm_usage`, `workflow_llm_usage`, `bot_llm_usage`,
+  `login_llm_usage_hourly` and `gateway_request_agents` have them too, and `est_cost_usd` prices an
+  hour's write at 1.6 times `model_prices`' cache write rate, which is the 5-minute one. To check
+  bots' sessions against the table above:
+
+  ```sql
+  SELECT t.isolated_session, count(*) AS requests,
+         sum(g.cache_write_5m_tokens) AS written_5m, sum(g.cache_write_1h_tokens) AS written_1h
+  FROM gateway_requests g JOIN bot_turns t ON t.id = g.bot_turn_id
+  WHERE g.provider = 'claude' AND g.cache_write_tokens > 0 AND g.started_at > now() - interval '1 hour'
+  GROUP BY 1;
+  ```
+
+  A warm session (`isolated_session` false) writes for an hour, with some 5-minute writes from its
+  subagents; an isolated one writes only for 5 minutes. **Rollout:** the server's migration adds the
+  columns and the hosts update themselves, but the gateway fills the columns only once it is released
+  itself (a new `gateway-v<N>` tag, `deploy/gateway/README.md`). Until then new rows read 0 in both.
 - **Which agent made a call.** The gateway verifies a request's token, so each `gateway_requests`
   row's run, token and host are trusted. It cannot tell a V2 run's agents apart: they share the
   container, its relay and its token, and anything a request carries that names an agent (a header,

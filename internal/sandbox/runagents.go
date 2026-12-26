@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/promptcache"
 )
 
 // Routing a workflow run's agents through the gateway on a V1 host (gateway mode, HOST_GATEWAY_URL).
@@ -115,7 +117,8 @@ func DialRelay(addr string) error {
 // RouteRunAgent is env and args for a provider CLI (args[0]) started in a workflow run's workspace
 // in gateway mode: ra's env over env, with no other credential (OverrideEnv) left to override it,
 // and for Codex, when the host token allows codex, the gateway's /openai route as its model
-// provider. Anything else, an agent bound to a leased broker login (INTELLIGENCE_CREDENTIALS_DIR)
+// provider. Claude gets the short prompt cache unless its launch named one, as an orchestrator's and
+// a builder's do (promptcache). Anything else, an agent bound to a leased broker login (INTELLIGENCE_CREDENTIALS_DIR)
 // included, is returned unchanged. When the agent would be routed but the note is stale or the relay
 // does not answer, it is also unchanged, so it runs on the host's own login, and note says why.
 func RouteRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string) {
@@ -183,6 +186,7 @@ func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(ad
 		how = relayProvider
 	case p == "claude" && relayAllows(ra, p):
 		how = relayProvider
+		env = promptcache.Default(env, promptcache.Short)
 	}
 	return GatewayEnv(env, add), outArgs, "", how
 }
@@ -200,6 +204,45 @@ func CodexGatewayArgs(args []string, base, envKey string) []string {
 	return append([]string{args[0],
 		"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="` + base + `",wire_api="responses",env_key="` + envKey + `"}`,
 		"-c", `model_provider="intelligence"`}, args[1:]...)
+}
+
+// burstAgent says whether the Paseo agent env starts works in one burst unless its launch says
+// otherwise, so that its prompt cache is the short one: an agent in a run's or a bot's workspace
+// (a checker, say; a builder's launch names the hour itself), or a Paseo schedule's.
+func burstAgent(env []string, ra RunAgents) bool {
+	ws := envValue(env, "PASEO_WORKSPACE_ID")
+	return ws != "" && (slices.Contains(ra.Workspaces, ws) || ra.BotWorkspaces[ws] != "" || scheduleWorkspace(env, ws))
+}
+
+// scheduleWorkspace says whether ws is the workspace of a Paseo schedule's run. Nothing in the
+// agent's env says so, but Paseo records the workspace in the schedule's file
+// ($PASEO_HOME/schedules/<id>.json) before it starts the agent. A file it cannot read counts as no.
+func scheduleWorkspace(env []string, ws string) bool {
+	home := envValue(env, "PASEO_HOME")
+	if home == "" {
+		home = filepath.Join(envValue(env, "HOME"), ".paseo")
+	}
+	files, _ := filepath.Glob(filepath.Join(home, "schedules", "*.json"))
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil || !bytes.Contains(data, []byte(ws)) {
+			continue
+		}
+		var s struct {
+			Runs []struct {
+				WorkspaceID string `json:"workspaceId"`
+			} `json:"runs"`
+		}
+		if json.Unmarshal(data, &s) != nil {
+			continue
+		}
+		for _, run := range s.Runs {
+			if run.WorkspaceID == ws {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GatewayEnv is env with add laid over it (add's keys sorted, after env's) and every other

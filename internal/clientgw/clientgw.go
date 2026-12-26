@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/promptcache"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
@@ -232,7 +233,8 @@ var presets = map[string]struct{ key, route string }{
 
 // RouteWithOverlay is env and args for the client CLI args[0] pointed at the gateway with tok,
 // and, for agy, the overlay to build (BuildOverlay) before it starts. Claude Code gets
-// ANTHROPIC_BASE_URL (the gateway's /anthropic route) and ANTHROPIC_AUTH_TOKEN; Codex gets the
+// ANTHROPIC_BASE_URL (the gateway's /anthropic route) and ANTHROPIC_AUTH_TOKEN, and, where env names
+// none, an hour's prompt cache (promptcache), which the token would otherwise cost it; Codex gets the
 // gateway's /openai route as a custom model provider whose env_key (TokenEnv) holds the token; agy
 // gets CLOUD_CODE_URL (the /google route), the CONNECT proxy and the gateway CA, and an overlay of
 // its directory whose token file is a placeholder holding the token (routeAgy). Every other
@@ -308,10 +310,10 @@ func RouteWithOverlay(env, args []string, cfg Config, tok string, probe func(gat
 		}
 		return outEnv, outArgs, "", o
 	}
-	return gatewayEnv(env, map[string]string{
+	return promptcache.Default(gatewayEnv(env, map[string]string{
 		"ANTHROPIC_BASE_URL":   cfg.GatewayURL + "/anthropic",
 		"ANTHROPIC_AUTH_TOKEN": tok,
-	}), args, "", nil
+	}), promptcache.Long), args, "", nil
 }
 
 // gatewayEnv is env with add laid over it and every other credential variable dropped.

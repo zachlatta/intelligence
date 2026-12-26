@@ -117,7 +117,7 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
 	maps.Copy(labels, a.Labels)
 	// The container's own env has the bot's ids and the agent socket; no host env or login goes in.
-	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: runner.BotWorkDir}
+	env := botAgentEnv(a, runner.BotWorkDir)
 	ag := CreateAgentArgs{WorkspaceID: ws.ID, Cwd: runner.BotWorkDir, Provider: a.Provider, Model: a.Model, Thinking: a.Thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	res, err := createBotAgent(ctx, c, nil, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)

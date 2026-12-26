@@ -302,9 +302,7 @@ type DBStore struct {
 	DB   *pgxpool.Pool
 	Logf func(format string, args ...any)
 
-	legacyLogged  atomic.Bool
-	sessionLogged atomic.Bool
-	botLogged     atomic.Bool
+	fallbackLogged [len(fallbacks)]atomic.Bool
 }
 
 // legacyRequestColumns are gateway_requests' columns before client sessions were kept: what a
@@ -322,15 +320,21 @@ const sessionRequestColumns = legacyRequestColumns + `, client_session, client_s
 // genRequestColumns are gateway_requests' columns with generation_kind and before bot attribution.
 const genRequestColumns = sessionRequestColumns + `, generation_kind`
 
-const requestColumns = genRequestColumns + `, bot_id, bot_turn_id, routine_id`
+// botRequestColumns are gateway_requests' columns with bot attribution and before cache writes were
+// split by TTL.
+const botRequestColumns = genRequestColumns + `, bot_id, bot_turn_id, routine_id`
 
-// legacyArgCount, sessionArgCount, genArgCount and requestArgCount are how many of requestArgs'
-// values each column list takes; insertFailover numbers the second row's placeholders after them.
+const requestColumns = botRequestColumns + `, cache_write_5m_tokens, cache_write_1h_tokens`
+
+// legacyArgCount, sessionArgCount, genArgCount, botArgCount and requestArgCount are how many of
+// requestArgs' values each column list takes; insertFailover numbers the second row's placeholders
+// after them.
 const (
 	legacyArgCount  = 20
 	sessionArgCount = 22
 	genArgCount     = 23
-	requestArgCount = 26
+	botArgCount     = 26
+	requestArgCount = 28
 )
 
 // requestValues lists placeholders for the first n of requestArgs' values, numbered from from+1,
@@ -366,6 +370,7 @@ func newInserts(cols string, n int) inserts {
 
 var (
 	currentInserts = newInserts(requestColumns, requestArgCount)
+	botInserts     = newInserts(botRequestColumns, botArgCount)
 	genInserts     = newInserts(genRequestColumns, genArgCount)
 	sessionInserts = newInserts(sessionRequestColumns, sessionArgCount)
 	legacyInserts  = newInserts(legacyRequestColumns, legacyArgCount)
@@ -456,7 +461,8 @@ func requestArgs(rec Record) []any {
 		nonNeg(rec.OutputTokens), nonNeg(rec.ReasoningTokens), nonNeg(rec.BytesUp), nonNeg(rec.BytesDown), rec.StartedAt,
 		rec.TTFB, rec.Duration}
 	session, state, kind := evidence(rec)
-	return append(args, session, state, kind, rec.BotID, rec.BotTurnID, rec.RoutineID)
+	return append(args, session, state, kind, rec.BotID, rec.BotTurnID, rec.RoutineID,
+		nonNeg(rec.CacheWrite5mTokens), nonNeg(rec.CacheWrite1hTokens))
 }
 
 // evidence is rec's client_session, client_session_state and generation_kind, consistent with
@@ -556,38 +562,35 @@ func refused(err error) bool {
 	return errors.As(err, &pg) && strings.HasPrefix(pg.Code, "23")
 }
 
+// fallbacks are what Write falls back to when the schema lacks a column (its name's start), newest
+// first: the insert without it and every newer one, and what to log. A schema lacks the columns of
+// every migration after its last, so the earliest one it reports missing decides.
+var fallbacks = [...]struct {
+	column string
+	in     inserts
+	log    string
+}{
+	{"cache_write_5m_tokens", botInserts, "no cache_write_5m_tokens column yet; writing requests without cache writes by TTL until it does"},
+	{"bot_id", genInserts, "no bot_id column yet; writing requests without bot attribution until it does"},
+	{"generation_kind", sessionInserts, "no generation_kind column yet; writing requests without it until it does"},
+	{"client_session", legacyInserts, "no client session columns yet; writing requests without them until it does"},
+}
+
 // Write writes recs with every column the schema has. The server and the gateway deploy
-// separately, so against a schema without generation_kind (the previous one) it writes the
-// sessions without the kinds, and against one without the session columns too it writes the
-// accounting alone, each logged once, rather than holding every record back. It tries the full
-// columns again with every batch, so it uses them as soon as the server adds them.
+// separately, so against a schema without the newest columns it writes the accounting without them
+// (fallbacks), each logged once, rather than holding every record back. It tries the full columns
+// again with every batch, so it uses them as soon as the server adds them.
 func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 	dropped, err := s.write(ctx, recs, currentInserts)
-	if !missingColumn(err, "bot_id") && !missingColumn(err, "generation_kind") && !missingColumn(err, "client_session") {
-		return dropped, err
-	}
-	if missingColumn(err, "bot_id") {
-		if s.botLogged.CompareAndSwap(false, true) {
-			s.logf("gateway: gateway_requests has no bot_id column yet; writing requests without bot attribution until it does")
-		}
-		dropped, err = s.write(ctx, recs, genInserts)
-		if !missingColumn(err, "generation_kind") && !missingColumn(err, "client_session") {
-			return dropped, err
+	for i := range fallbacks {
+		if f := &fallbacks[i]; missingColumn(err, f.column) {
+			if s.fallbackLogged[i].CompareAndSwap(false, true) {
+				s.logf("gateway: gateway_requests has %s", f.log)
+			}
+			dropped, err = s.write(ctx, recs, f.in)
 		}
 	}
-	if missingColumn(err, "generation_kind") {
-		if s.sessionLogged.CompareAndSwap(false, true) {
-			s.logf("gateway: gateway_requests has no generation_kind column yet; writing requests without it until it does")
-		}
-		dropped, err = s.write(ctx, recs, sessionInserts)
-		if !missingColumn(err, "client_session") {
-			return dropped, err
-		}
-	}
-	if s.legacyLogged.CompareAndSwap(false, true) {
-		s.logf("gateway: gateway_requests has no client session columns yet; writing requests without them until it does")
-	}
-	return s.write(ctx, recs, legacyInserts)
+	return dropped, err
 }
 
 // missingColumn says whether err is the database not knowing a column whose name starts with col.

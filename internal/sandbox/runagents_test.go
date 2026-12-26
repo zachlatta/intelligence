@@ -323,3 +323,74 @@ func TestRouteRunAgentRoutesBotWorkspaceThroughBotPrefix(t *testing.T) {
 		t.Fatalf("codex bot workspace: args=%v note=%q", outArgs, note)
 	}
 }
+
+const mainTTL, subagentTTL = "CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+
+// A Claude sub-agent an orchestrator starts gets the short prompt cache unless its launch names a
+// TTL (`paseo run --env`, as a builder's does), on the relay and on the client gateway alike.
+func TestARunsClaudeAgentGetsTheShortPromptCacheUnlessItsLaunchNamesOne(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	now := time.Now()
+	note := routed(now, "claude", "codex")
+	note.BotWorkspaces = map[string]string{"wks_bot": "00000000-0000-4000-8000-000000000001"}
+	if err := WriteRunAgents(RunAgentsPath(home), note); err != nil {
+		t.Fatal(err)
+	}
+	relayDown := func(string) error { return errors.New("refused") }
+	client := (&clientStub{routes: []string{"claude"}}).route
+	for name, dial := range map[string]func(string) error{"relay": relayUp, "client gateway": relayDown} {
+		for _, ws := range []string{"wks_run", "wks_bot"} {
+			env := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=" + ws}
+			got, _, _, err := execPlan(env, []string{"claude"}, now, dial, 0, client)
+			if err != nil || !has(got, mainTTL+"=5m") || !has(got, subagentTTL+"=5m") {
+				t.Errorf("%s, %s: checker env %v (%v)", name, ws, got, err)
+			}
+			got, _, _, err = execPlan(append(env, mainTTL+"=1h"), []string{"claude"}, now, dial, 0, client)
+			if err != nil || !has(got, mainTTL+"=1h") || has(got, mainTTL+"=5m") || !has(got, subagentTTL+"=5m") {
+				t.Errorf("%s, %s: builder env %v (%v)", name, ws, got, err)
+			}
+		}
+	}
+	got, _, _, _ := execPlan([]string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_run"}, []string{"codex"}, now, relayUp, 0, nil)
+	if hasKey(got, mainTTL) {
+		t.Errorf("codex got a Claude cache TTL: %v", got)
+	}
+}
+
+// A Paseo schedule's agent works in one burst. Paseo records the run's workspace in the schedule's
+// file before it starts the agent. Any other agent is left to the client gateway's own default.
+func TestAPaseoSchedulesClaudeAgentGetsTheShortPromptCache(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	dir := filepath.Join(home, ".paseo", "schedules")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"broken.json": `{"runs": "wks_mine"`,
+		"a1.json":     `{"id":"a1","prompt":"see \"wks_mine\"","runs":[{"id":"r1","workspaceId":"wks_old"},{"id":"r2","workspaceId":"wks_sched","agentId":null}]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := (&clientStub{routes: []string{"claude"}}).route
+	plan := func(env ...string) []string {
+		t.Helper()
+		got, _, _, err := execPlan(env, []string{"claude"}, time.Now(), relayUp, 0, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := plan("HOME="+home, "PASEO_WORKSPACE_ID=wks_sched"); !has(got, mainTTL+"=5m") || !has(got, subagentTTL+"=5m") {
+		t.Errorf("schedule's agent: %v", got)
+	}
+	if got := plan("HOME="+t.TempDir(), "PASEO_HOME="+filepath.Join(home, ".paseo"), "PASEO_WORKSPACE_ID=wks_sched"); !has(got, mainTTL+"=5m") {
+		t.Errorf("schedule's agent under PASEO_HOME: %v", got)
+	}
+	if got := plan("HOME="+home, "PASEO_WORKSPACE_ID=wks_mine"); hasKey(got, mainTTL) {
+		t.Errorf("an interactive agent got a schedule's TTL: %v", got)
+	}
+}

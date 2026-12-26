@@ -10,8 +10,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/promptcache"
 )
 
 // CLI implements `intelligence sandbox <subcommand>`.
@@ -115,7 +118,11 @@ func execPlan(env, args []string, now time.Time, dial func(string) error, leaseW
 		return relayEnv, relayArgs, notes, nil
 	}
 	if client != nil && len(args) > 0 {
-		cEnv, cArgs, cNote, routed := client(env, args)
+		cEnv := env
+		if filepath.Base(args[0]) == "claude" && burstAgent(env, ra) {
+			cEnv = promptcache.Default(env, promptcache.Short) // else the client gateway's own default
+		}
+		cEnv, cArgs, cNote, routed := client(cEnv, args)
 		if routed {
 			return cEnv, cArgs, nil, nil
 		}

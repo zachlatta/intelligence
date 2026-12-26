@@ -512,6 +512,23 @@ func TestTheOrchestratorStartsSubAgentsInTheModeThatNeverAsks(t *testing.T) {
 	}
 }
 
+// Sub-agents started with paseo run take their prompt cache TTL from its --env, so the prompt, not
+// only the editable instructions, says which kind of Claude worker gets which.
+func TestTheOrchestratorPicksEachClaudeWorkersPromptCacheTTL(t *testing.T) {
+	t.Parallel()
+	d := clone(Starting)
+	d.Orchestrator.Instructions = "You run a workflow. Start sub-agents with paseo run."
+	p := mustOrchestratorPrompt(t, "Task", d, Vars{Run: "run-1", Input: "x"})
+	for _, want := range []string{
+		"--env CLAUDE_CODE_PROMPT_CACHE_TTL=1h --env CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m for a builder",
+		"--env CLAUDE_CODE_PROMPT_CACHE_TTL=5m --env CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m for a fresh checker or reviewer",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("orchestrator prompt misses %q", want)
+		}
+	}
+}
+
 // Saved workflows can have older standing instructions. The generated prompt must still
 // tell the orchestrator to pass the current step's limits to workers.
 func TestSavedWorkflowsKeepWorkersInsideTheirAssignedStep(t *testing.T) {

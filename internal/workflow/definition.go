@@ -19,6 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/promptcache"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
@@ -568,8 +569,20 @@ func subAgentModes() string {
 		strings.Join(modes, ", ") + " (paseo run --mode <mode>). Without it, a permission prompt stalls the run."
 }
 
-// OrchestratorPrompt is the orchestrator's first message: its standing instructions, the mode its
-// sub-agents start in, the run, the steps, the commands that move it, the workflow contract, and
+// subAgentPromptCache tells the orchestrator how long each Claude sub-agent keeps its prompt cache,
+// which only the launch can say: Intelligence cannot tell a builder from a checker by its process.
+// One launched without it gets the short one (sandbox.RouteRunAgent, runner's paseoEnv).
+func subAgentPromptCache() string {
+	flags := func(ttl string) string {
+		return "--env " + promptcache.MainEnv + "=" + ttl + " --env " + promptcache.SubagentEnv + "=" + promptcache.Short
+	}
+	return "Start each Claude sub-agent (--provider claude/...) with the prompt cache that fits its work: " +
+		flags(promptcache.Long) + " for a builder, a lander or any other worker that waits on tests, reviews or sign-offs or gets more work later; " +
+		flags(promptcache.Short) + " for a fresh checker or reviewer, or any task done in one short burst. Other providers take neither."
+}
+
+// OrchestratorPrompt is the orchestrator's first message: its standing instructions, the mode and
+// prompt cache its sub-agents start with, the run, the steps, the commands that move it, the workflow contract, and
 // the first step.
 func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	var b strings.Builder
@@ -579,7 +592,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
 		b.WriteString(ProposalEmailRule + "\n\n")
 	}
-	fmt.Fprintf(&b, "%s\n\n%s\n\nThis is run %s of the workflow “%s”. You are its orchestrator", strings.TrimSpace(d.Orchestrator.Instructions), subAgentModes(), v.Run, name)
+	fmt.Fprintf(&b, "%s\n\n%s\n\n%s\n\nThis is run %s of the workflow “%s”. You are its orchestrator", strings.TrimSpace(d.Orchestrator.Instructions), subAgentModes(), subAgentPromptCache(), v.Run, name)
 	if v.Repo != "" {
 		fmt.Fprintf(&b, ", in a worktree of %s on branch %s", v.Repo, v.Branch)
 	}

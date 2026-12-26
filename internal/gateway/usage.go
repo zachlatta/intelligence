@@ -18,9 +18,13 @@ type Usage struct {
 	Model            string `json:"model,omitempty"`
 	InputTokens      int64  `json:"input_tokens,omitempty"`
 	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
-	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
-	OutputTokens     int64  `json:"output_tokens,omitempty"`
-	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
+	// CacheWrite5mTokens and CacheWrite1hTokens are the parts of CacheWriteTokens kept for 5
+	// minutes and for an hour, where the provider says (Anthropic), not extra.
+	CacheWrite5mTokens int64 `json:"cache_write_5m_tokens,omitempty"`
+	CacheWrite1hTokens int64 `json:"cache_write_1h_tokens,omitempty"`
+	CacheReadTokens    int64 `json:"cache_read_tokens,omitempty"`
+	OutputTokens       int64 `json:"output_tokens,omitempty"`
+	ReasoningTokens    int64 `json:"reasoning_tokens,omitempty"`
 	// StreamError is the type (or code) of an error event the provider sent inside a stream that
 	// had begun, such as overloaded_error: the routing treats a rate-limit one as a 429 that came
 	// after bytes reached the client. Not stored.

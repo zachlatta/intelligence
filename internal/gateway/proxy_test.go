@@ -243,7 +243,7 @@ func TestForwardsTheRequestByteForByteAndSwapsOnlyAuth(t *testing.T) {
 	req.Header.Set("Forwarded", "for=192.0.2.9")
 	req.Header.Set("X-Real-Ip", "192.0.2.9")
 	req.Header.Set("Tailscale-User-Login", "someone")
-	req.Header.Set("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14")
+	req.Header.Set("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14,extended-cache-ttl-2025-04-11")
 	req.Header.Set("Anthropic-Version", "2023-06-01")
 	req.Header.Set("User-Agent", "claude-cli/2.1.332 (external, sdk-cli)")
 	req.Header.Set("X-Claude-Code-Session-Id", "00000000-0000-4000-8000-000000000004")
@@ -272,7 +272,7 @@ func TestForwardsTheRequestByteForByteAndSwapsOnlyAuth(t *testing.T) {
 			t.Errorf("upstream got %s %q: the gateway must strip it", k, v)
 		}
 	}
-	if b := s.header.Get("Anthropic-Beta"); b != "claude-code-20250219,interleaved-thinking-2025-05-14,oauth-2025-04-20" {
+	if b := s.header.Get("Anthropic-Beta"); b != "claude-code-20250219,interleaved-thinking-2025-05-14,extended-cache-ttl-2025-04-11,oauth-2025-04-20" {
 		t.Errorf("anthropic-beta %q: want the client's betas plus oauth-2025-04-20", b)
 	}
 	for k, want := range map[string]string{"Anthropic-Version": "2023-06-01", "User-Agent": "claude-cli/2.1.332 (external, sdk-cli)",

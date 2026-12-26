@@ -52,7 +52,7 @@ func spoolLines(t *testing.T, dir string) int {
 func rec(login string, out int64) Record {
 	ttfb, dur := 12, 340
 	return Record{AccountID: 1, Host: "host-a", Provider: "claude", LoginID: login, Path: "/v1/messages", Status: 200,
-		Usage:   Usage{Model: "claude-opus-5-5", InputTokens: 2, CacheWriteTokens: 7156, CacheReadTokens: 11837, OutputTokens: out, ReasoningTokens: 1},
+		Usage:   Usage{Model: "claude-opus-5-5", InputTokens: 2, CacheWriteTokens: 7156, CacheWrite5mTokens: 156, CacheWrite1hTokens: 7000, CacheReadTokens: 11837, OutputTokens: out, ReasoningTokens: 1},
 		BytesUp: 100, BytesDown: 2000, StartedAt: time.Now().UTC().Truncate(time.Millisecond), TTFB: &ttfb, Duration: &dur,
 		Quota: map[string]string{"anthropic-ratelimit-unified-7d-utilization": "0.79"}}
 }
@@ -82,6 +82,11 @@ func TestRecorderWritesBatches(t *testing.T) {
 	if in != 2 || cw != 7156 || cr != 11837 || out != 244 || reason != 1 || up != 100 || down != 2000 || model != "claude-opus-5-5" ||
 		path != "/v1/messages" || host != "host-a" || provider != "claude" || ttfb != 12 || dur != 340 || !credNull || !runNull {
 		t.Errorf("row: %d %d %d %d %d %d %d %s %s %s %s %d %d %v %v", in, cw, cr, out, reason, up, down, model, path, host, provider, ttfb, dur, credNull, runNull)
+	}
+	var cw5m, cw1h int64
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT cache_write_5m_tokens, cache_write_1h_tokens FROM gateway_requests
+		WHERE output_tokens = 244`).Scan(&cw5m, &cw1h); err != nil || cw5m != 156 || cw1h != 7000 {
+		t.Errorf("cache writes by TTL: 5m %d 1h %d (%v), want 156 and 7000", cw5m, cw1h, err)
 	}
 	// The newest quota headers become the login's state.
 	var util string

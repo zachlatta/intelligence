@@ -143,6 +143,10 @@ func headersWithPrefix(prefix string) func(http.Header) map[string]string {
 type anthropicUsage struct {
 	InputTokens         *int64 `json:"input_tokens"`
 	CacheCreationTokens *int64 `json:"cache_creation_input_tokens"`
+	CacheCreation       *struct {
+		Ephemeral5mTokens *int64 `json:"ephemeral_5m_input_tokens"`
+		Ephemeral1hTokens *int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
 	CacheReadTokens     *int64 `json:"cache_read_input_tokens"`
 	OutputTokens        *int64 `json:"output_tokens"`
 	OutputTokensDetails *struct {
@@ -165,6 +169,10 @@ func (p *anthropicParser) add(u *anthropicUsage) {
 	}
 	set(&p.u.InputTokens, u.InputTokens)
 	set(&p.u.CacheWriteTokens, u.CacheCreationTokens)
+	if u.CacheCreation != nil {
+		set(&p.u.CacheWrite5mTokens, u.CacheCreation.Ephemeral5mTokens)
+		set(&p.u.CacheWrite1hTokens, u.CacheCreation.Ephemeral1hTokens)
+	}
 	set(&p.u.CacheReadTokens, u.CacheReadTokens)
 	set(&p.u.OutputTokens, u.OutputTokens)
 	if u.OutputTokensDetails != nil {

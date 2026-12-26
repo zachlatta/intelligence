@@ -96,6 +96,10 @@ func TestAnthropicUsageMatchesFixtures(t *testing.T) {
 					u.CacheReadTokens != want.Usage.CacheReadTokens || u.OutputTokens != want.Usage.OutputTokens {
 					t.Errorf("%s %q chunk %d: usage %+v, want %+v", name, enc, chunk, u, want)
 				}
+				// Both captures cached for an hour (cache_creation.ephemeral_1h_input_tokens).
+				if u.CacheWrite1hTokens != want.Usage.CacheCreationTokens || u.CacheWrite5mTokens != 0 {
+					t.Errorf("%s %q chunk %d: cache writes 1h %d 5m %d, want %d and 0", name, enc, chunk, u.CacheWrite1hTokens, u.CacheWrite5mTokens, want.Usage.CacheCreationTokens)
+				}
 			}
 		}
 	}
@@ -112,6 +116,24 @@ func TestAnthropicUsageFromAJSONResponse(t *testing.T) {
 	u, ok := tapAll(Anthropic(nil), "application/json", "", body, 5)
 	if !ok || u != (Usage{Model: "claude-opus-5-5", InputTokens: 12, CacheWriteTokens: 3, CacheReadTokens: 40, OutputTokens: 9}) {
 		t.Fatalf("usage %+v ok %v", u, ok)
+	}
+}
+
+// Cache writes are split by TTL (cache_creation), streamed or not; a message_delta that leaves the
+// split out keeps message_start's.
+func TestAnthropicUsageSplitsCacheWritesByTTL(t *testing.T) {
+	t.Parallel()
+	const usage = `"usage":{"input_tokens":2,"cache_creation_input_tokens":30,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"output_tokens":1}`
+	want := Usage{Model: "claude-test", InputTokens: 2, CacheWriteTokens: 30, CacheWrite5mTokens: 10, CacheWrite1hTokens: 20, CacheReadTokens: 4, OutputTokens: 1}
+	u, ok := tapAll(Anthropic(nil), "application/json", "", []byte(`{"model":"claude-test",`+usage+`}`), 5)
+	if !ok || u != want {
+		t.Errorf("JSON: usage %+v ok %v, want %+v", u, ok, want)
+	}
+	stream := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\"," + usage + "}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_creation_input_tokens\":30,\"output_tokens\":9}}\n\n"
+	want.OutputTokens = 9
+	if u, ok = tapAll(Anthropic(nil), "text/event-stream", "", []byte(stream), 7); !ok || u != want {
+		t.Errorf("stream: usage %+v ok %v, want %+v", u, ok, want)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/promptcache"
 )
 
 // A Command is something the server asks a host to do to its Paseo daemon. The server queues it
@@ -1137,6 +1138,9 @@ func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir,
 		return CommandResult{}, err
 	}
 	env = withAgentEnv(base, env)
+	if a.Provider == "claude" {
+		env = withAgentEnv(promptcache.Env(promptCacheTTL(a.Labels)), env)
+	}
 	if err := materializeImages(a.Cwd, a.Attachments); err != nil {
 		return CommandResult{}, err
 	}
@@ -1166,6 +1170,16 @@ func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir,
 		}
 	}
 	return CommandResult{AgentID: ag.ID, WorkspaceID: ag.WorkspaceID}, err
+}
+
+// promptCacheTTL is how long a Claude agent created with labels keeps its prompt cache, unless its
+// env says (a bot's turn does): a run's orchestrator waits on its workers, while a project finder
+// or an agent answering a question works in one burst.
+func promptCacheTTL(labels map[string]string) string {
+	if labels["intelligence.run"] != "" && labels["intelligence.role"] == "orchestrator" {
+		return promptcache.Long
+	}
+	return promptcache.Short
 }
 
 // keyConflict is Paseo's refusal of a creation key reused with a different request.

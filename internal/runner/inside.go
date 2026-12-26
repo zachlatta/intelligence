@@ -36,6 +36,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/promptcache"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/sshaccess"
 )
@@ -1061,7 +1062,9 @@ func (c *Config) paseoEnv() []string {
 		"NO_PROXY="+noProxy, "no_proxy="+noProxy,
 		// intelligence ssh (the gateway's /ssh/ route) and the workflow's proxy secrets
 		// ($INTELLIGENCE_SECRETS_URL/<name>/<path>), through the relay like every gateway call.
-		EnvSSHURL+"="+relay+"/ssh", EnvSecretsURL+"="+relay+"/secrets")
+		EnvSSHURL+"="+relay+"/ssh", EnvSecretsURL+"="+relay+"/secrets",
+		// Claude agents whose launch names no prompt cache lifetime (a checker): the short one.
+		promptcache.MainEnv+"="+promptcache.Short, promptcache.SubagentEnv+"="+promptcache.Short)
 	if c.PDW {
 		set = append(set, "PDW_API_URL="+relay+"/pdw", "PDW_SECRET_TOKEN="+RelayPlaceholder, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -122,5 +123,44 @@ func TestRelayConnectBotRetryDialFailureAnswersBadGateway(t *testing.T) {
 	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadGateway || dials != 2 || rejected != botID+" igt_bot" {
 		t.Fatalf("code=%d dials=%d rejected=%q", rec.Code, dials, rejected)
+	}
+}
+
+// What asks a provider for an hour's prompt cache, the client's Anthropic-Beta and the body's
+// cache_control, reaches the gateway as sent, on the host's route and on a bot's.
+func TestRelayPassesThePromptCacheRequestOnUnchanged(t *testing.T) {
+	t.Parallel()
+	const beta = "claude-code-20250219,extended-cache-ttl-2025-04-11"
+	const body = `{"system":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`
+	got := make(chan [3]string, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- [3]string{r.URL.Path, strings.Join(r.Header.Values("Anthropic-Beta"), "|"), string(b)}
+	}))
+	t.Cleanup(up.Close)
+	gw, err := url.Parse(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := httptest.NewServer(&Relay{Gateway: gw, Token: func(context.Context) (string, error) { return "igt_host", nil },
+		BotToken: func(context.Context, string) (string, error) { return "igt_bot", nil }, Logf: func(string, ...any) {}})
+	t.Cleanup(relay.Close)
+	for _, route := range []string{"/anthropic", "/bot/00000000-0000-4000-8000-000000000001/anthropic"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, relay.URL+route+"/v1/messages", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Anthropic-Beta", beta)
+		res, err := relay.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", route, res.StatusCode)
+		}
+		if g, want := <-got, [3]string{"/anthropic/v1/messages", beta, body}; g != want {
+			t.Errorf("%s: the gateway got %q, want %q", route, g, want)
+		}
 	}
 }

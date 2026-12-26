@@ -61,6 +61,32 @@ func TestRouteClaude(t *testing.T) {
 	}
 }
 
+// With a bearer token Claude Code caches as an API-key user, for 5 minutes. A person's own session
+// pauses longer, so it is routed with the hour a subscription gets, its subagents with 5 minutes,
+// unless the environment names a TTL. Nothing is set on the host's own login, or for Codex.
+func TestRouteClaudeKeepsThePromptCacheAnHour(t *testing.T) {
+	t.Parallel()
+	const mainTTL, subagentTTL = "CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+	for _, c := range []struct {
+		name, cli, main, sub string
+		env                  []string
+		cfg                  Config
+	}{
+		{"default", "claude", "1h", "5m", []string{"HOME=/h"}, on},
+		{"T3 Code's preset URL", "claude", "1h", "5m", []string{"ANTHROPIC_BASE_URL=https://gw.example:8443/anthropic"}, on},
+		{"named by the environment", "claude", "5m", "1h", []string{mainTTL + "=5m", subagentTTL + "=1h"}, on},
+		{"own login", "claude", "", "", []string{"HOME=/h"}, Config{}},
+		{"codex", "codex", "", "", []string{"HOME=/h"}, on},
+	} {
+		out, _, _ := Route(c.env, []string{c.cli}, c.cfg, testToken, ok)
+		m, _ := envOf(out, mainTTL)
+		s, _ := envOf(out, subagentTTL)
+		if m != c.main || s != c.sub {
+			t.Errorf("%s: TTLs %q and %q, want %q and %q", c.name, m, s, c.main, c.sub)
+		}
+	}
+}
+
 // A client that sets ANTHROPIC_BASE_URL to the gateway's own /anthropic route itself (T3 Code's
 // instance environment, so T3 Code knows the instance's endpoint and puts the hub's limits on it)
 // is still routed: the wrapper adds the token and drops the other credentials.

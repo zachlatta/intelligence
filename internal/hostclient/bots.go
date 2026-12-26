@@ -27,6 +27,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/promptcache"
 )
 
 // Bots (README, Bots): each bot's turns run in a directory of its own on the host,
@@ -491,6 +492,30 @@ func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.D
 	return res, &mayHaveStartedError{err}
 }
 
+// botTurnEnv is the launch environment of the agent that runs a's turn in dir.
+func (w *Watcher) botTurnEnv(a BotTurnStartArgs, lane botLane, dir string) map[string]string {
+	env := botAgentEnv(a, dir)
+	maps.Copy(env, w.AgentEnv)
+	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
+		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
+	}
+	return env
+}
+
+// botAgentEnv is what the agent of a's turn is told of its bot, in a container too, and for Claude
+// how long to keep its prompt cache: a warm session goes on after the turn, an isolated one does not.
+func botAgentEnv(a BotTurnStartArgs, dir string) map[string]string {
+	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
+	if a.Provider == "claude" {
+		ttl := promptcache.Long
+		if a.IsolatedSession {
+			ttl = promptcache.Short
+		}
+		maps.Copy(env, promptcache.Env(ttl))
+	}
+	return env
+}
+
 // startBotTurn writes the bot's files into the turn's folder (its lane's, else the bot's), then continues its warm agent or starts one.
 func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartArgs) (CommandResult, error) {
 	lane := botLane{a.BotID, a.LaneID}
@@ -514,11 +539,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if turnPrompt == "" {
 		turnPrompt = a.Prompt
 	}
-	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
-	maps.Copy(env, w.AgentEnv)
-	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
-		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
-	}
+	env := w.botTurnEnv(a, lane, dir)
 	envHash := botEnvFingerprint(env)
 	var skipReason string
 	if a.ReuseAgentID != "" && !a.IsolatedSession {

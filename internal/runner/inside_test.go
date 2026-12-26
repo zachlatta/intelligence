@@ -534,6 +534,8 @@ func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
 	for _, kv := range []string{"PDW_API_URL=http://127.0.0.1:41234/pdw", "PDW_SECRET_TOKEN=" + RelayPlaceholder,
 		"PDW_CLIENT_NAME=intelligence-run", "PDW_NO_AUTO_UPDATE=1", "INTELLIGENCE_GATEWAY_URL=http://127.0.0.1:41234",
 		"INTELLIGENCE_GATEWAY_PROXY=127.0.0.1:41234", "INTELLIGENCE_RUN_TOKEN=" + RelayPlaceholder,
+		// a sub-agent whose launch names no prompt cache TTL gets the short one
+		"CLAUDE_CODE_PROMPT_CACHE_TTL=5m", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m",
 		"NO_PROXY=localhost,gateway.example.com,127.0.0.1,::1"} {
 		if !envHas(env, kv) {
 			t.Errorf("with the pdw route the agents lack %s", kv)

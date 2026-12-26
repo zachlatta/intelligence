@@ -192,6 +192,7 @@ func TestConflictingSessionsAreServedAndRecordedWithoutASession(t *testing.T) {
 func TestRequestArgCountsMatchRequestArgs(t *testing.T) {
 	t.Parallel()
 	if n := len(requestArgs(Record{})); n != requestArgCount || strings.Count(currentInserts.request, "$") != n ||
+		strings.Count(botInserts.request, "$") != botArgCount || strings.Count(genInserts.request, "$") != genArgCount ||
 		strings.Count(sessionInserts.request, "$") != sessionArgCount || strings.Count(legacyInserts.request, "$") != legacyArgCount {
 		t.Fatalf("requestArgs gives %d values, requestArgCount is %d", n, requestArgCount)
 	}
@@ -265,6 +266,35 @@ func TestANewerGatewayKeepsAccountingOnAnOlderSchema(t *testing.T) {
 		t.Fatalf("rows %d linked %d tokens %d (%v)", n, linked, tokens, err)
 	}
 	if c := strings.Count(logs.String(), "no client session columns"); c != 1 {
+		t.Fatalf("logged the fallback %d times:\n%s", c, logs.String())
+	}
+}
+
+// The same against the schema just before the cache-write split: all but the split is kept, the
+// bot attribution included.
+func TestANewerGatewayKeepsAccountingWithoutTheCacheWriteSplit(t *testing.T) {
+	t.Parallel()
+	f := newDBFixture(t)
+	ctx := context.Background()
+	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE gateway_requests DROP COLUMN cache_write_5m_tokens CASCADE, DROP COLUMN cache_write_1h_tokens CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	const sess = "0b6f6c52-6a35-4b9e-9d0c-2f1e7c3a5d11"
+	logs := &lockedBuffer{}
+	store := &DBStore{DB: f.pool(t), Logf: logs.logf}
+	for range 2 {
+		if dropped, err := store.Write(ctx, []Record{{AccountID: 1, Host: "host-a", Provider: "claude", Path: "/v1/messages", Status: 200,
+			StartedAt: time.Now().UTC(), ClientSession: sess, ClientSessionState: SessionUUID,
+			Usage: Usage{CacheWriteTokens: 30, CacheWrite1hTokens: 30}}}); err != nil || dropped != 0 {
+			t.Fatalf("write: dropped %d, %v", dropped, err)
+		}
+	}
+	var n, written int64
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*), sum(cache_write_tokens) FROM gateway_requests WHERE client_session = $1`, sess).Scan(&n, &written); err != nil ||
+		n != 2 || written != 60 {
+		t.Fatalf("rows %d, cache writes %d (%v)", n, written, err)
+	}
+	if c := strings.Count(logs.String(), "cache_write_5m_tokens"); c != 1 {
 		t.Fatalf("logged the fallback %d times:\n%s", c, logs.String())
 	}
 }
