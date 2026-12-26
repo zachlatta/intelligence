@@ -219,6 +219,12 @@ func (l *leftovers) running(agents []string) []process {
 	return out
 }
 
+// working reports whether a command of agents' shell tools still runs, as far as can be proved.
+func (l *leftovers) working(daemon int, agents []string) bool {
+	l.note(daemon, agents)
+	return len(l.running(agents)) > 0
+}
+
 // end ends the noted commands of agents, which no longer work: SIGTERM, then SIGKILL for what is
 // still there after the grace. What they start meanwhile is noted and ended too. still, if any, is
 // asked before each round of signals which agents may still have theirs ended: one that works again,

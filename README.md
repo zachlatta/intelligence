@@ -3732,7 +3732,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   `waitForAgent`, it first waits for every one of them to end its turn, up to the command expiry.
   The result lists the agents it archived (`parkedAgents`) and counts them (`archivedAgents`). A
   run waiting on Zach sends it; a `send_message` to a parked agent refreshes it first, along with
-  the sub-agents named in its optional `unparkAgents`.
+  the sub-agents named in its optional `unparkAgents`. With `agentId` alone and `doneAt` (`epoch`, `seq`: where the
+  server's copy of its transcript ends), it archives that one agent, or leaves it and says why (`notArchived`): it
+  or a child of it is in use, or its transcript goes on (Bots, Execution).
 - `stop_run_agents`: `runId`, `agentIds` (the run's orchestrator and project finder), and optionally
   `keepAgent`, `workspaceId` and `knownAgents`. Stops an ended V1 run's agents and the commands they
   left running (Stopping an ended run's agents, below). Only the workflow engine queues it: the
@@ -7922,6 +7924,16 @@ turn settling asks for the next as soon as it is due:
   last; in a topic, so do the bots it mentions. An answer held back, or taken for a quiet one, is then posted, kept quiet or fails the turn, as it would
   have been. What a bot sent with `intelligence bot reply`, what the owner wrote and a text that is not the beginning of the whole one are never changed.
   A container bot's answer cannot be cut: its host sends it in one piece, read from the agent's own timeline once the agent has been idle twice in a row.
+- **An isolated turn's session is archived** (`internal/bot/onetime_sessions.go`) once the turn is over (succeeded,
+  failed or canceled), its files are back and nothing new came of it for 15 seconds: no turn goes on with it, and
+  Paseo would keep it in memory for an hour. Its transcript stays (`bot_turn_agents`). The server sends
+  `park_agents` with `doneAt` only for a session that is idle, that no other turn that waits, works or is not
+  isolated has, and that nobody wrote to since; the host leaves it alone if it or a child of it works, waits for a permission or has
+  background work, or if its transcript has more than the server's copy. It is asked five times at most, 1, 2, 4 and 8 minutes apart; then
+  Paseo's hour ends it. The turn never changes for it, and no turn waits for it. The sessions of chats, goals, topics
+  and routines that are not isolated stay, as their next turn goes on with them. What became of each:
+  `SELECT created_at, status, error, result->>'notArchived' AS why FROM commands WHERE kind = 'park_agents' AND args ? 'doneAt'
+  ORDER BY created_at DESC`.
 - **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
   last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;
   `DetectProviderError`, which leaves alone a reply that only talks about one), it is never posted as

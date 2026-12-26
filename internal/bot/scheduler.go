@@ -148,7 +148,8 @@ func (e *Engine) kickOn(ctx context.Context, topic string) (stop func()) {
 // ones, put right the answers that were posted cut off (cut_answer.go), wake bots for
 // the runs they own (run_wakes.go) and alert the owner of what has been unable to start
 // for long. With OwnerMain it also carries what one side of a bot is to know of the
-// other (main_words.go, owner_posts.go, returns.go).
+// other (main_words.go, owner_posts.go, returns.go). Last, it has the sessions that only
+// ended turns used archived (onetime_sessions.go).
 func (e *Engine) Pass(ctx context.Context) error {
 	e.resetWake()
 	var errs []error
@@ -177,6 +178,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.alertPendingFailures(ctx),
 		webpush.CloseCards(ctx, e.Store.DB, e.Store.Push),
 		needshistory.Reconcile(ctx, e.Store.DB),
+		e.archiveOneTimeSessions(ctx),
 	)
 	return errors.Join(errs...)
 }

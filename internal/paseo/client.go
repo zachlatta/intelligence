@@ -103,6 +103,8 @@ type Agent struct {
 	ArchivedAt         time.Time              `json:"archivedAt"`
 	RequiresAttention  bool                   `json:"requiresAttention"`
 	AttentionReason    string                 `json:"attentionReason"`
+	BackgroundWork     struct{ Count int }    `json:"backgroundWork"` // what it started that outlives its turn, heartbeats too; an older daemon sends neither
+	WaitingOn          int                    `json:"waitingOn"`      // that, but for what only wakes it later, and the agents it waits to hear from
 	Labels             map[string]string      `json:"labels"`
 	Persistence        Persistence            `json:"persistence"`
 }

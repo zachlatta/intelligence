@@ -192,6 +192,9 @@ type ParkAgentsArgs struct {
 	AgentID      string   `json:"agentId,omitempty"`
 	AgentIDs     []string `json:"agentIds,omitempty"`
 	WaitForAgent string   `json:"waitForAgent,omitempty"`
+	// DoneAt, with AgentID alone, archives that agent only if nothing would be cut off (archivedone.go): it
+	// is where the server's copy of its transcript ends. A host too old to look refuses the field.
+	DoneAt *paseo.Cursor `json:"doneAt,omitempty"`
 }
 
 // AgentArgs name an agent: archive_agent, cancel_agent, rename_agent with Title, send_message with
@@ -241,6 +244,7 @@ type CommandResult struct {
 	RunID                string              `json:"runId,omitempty"`          // run_schedule: the run it started
 	ArchivedAgents       int                 `json:"archivedAgents,omitempty"` // archive_workspace / park_agents: how many agents went with it
 	ParkedAgents         *[]string           `json:"parkedAgents,omitempty"`   // park_agents: IDs of agents actually archived
+	NotArchived          string              `json:"notArchived,omitempty"`    // park_agents with doneAt: why it left the agent alone
 	WorktreeDiff         *WorktreeDiffResult `json:"worktreeDiff,omitempty"`   // worktree_diff: uncommitted changes snapshot
 	WorktreeBaseFallback bool                `json:"worktreeBaseFallback,omitempty"`
 	Login                string              `json:"login,omitempty"`           // switch_login: the login now active
@@ -357,6 +361,9 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		}
 		if a.WorkspaceID == "" && a.AgentID == "" && len(a.AgentIDs) == 0 {
 			return nil, errors.New("park_agents needs workspaceId, agentId or agentIds")
+		}
+		if a.DoneAt != nil && (a.DoneAt.Epoch == "" || a.AgentID == "" || a.WorkspaceID != "" || len(a.AgentIDs) > 0 || a.WaitForAgent != "") {
+			return nil, errors.New("park_agents: doneAt needs an epoch, and agentId alone")
 		}
 		return a, nil
 	case ArchiveAgentKind, CancelAgentKind, RefreshAgentKind, RenameAgentKind, SendMessageKind, WatchAgentKind:
@@ -742,6 +749,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	case StopRunAgentsArgs:
 		return w.stopRunAgents(ctx, cmd, a)
 	case ParkAgentsArgs:
+		if a.DoneAt != nil {
+			return w.archiveDone(ctx, c, a)
+		}
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
 		if cmd.Kind == WorktreeDiffKind {
