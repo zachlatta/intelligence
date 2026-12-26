@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -48,7 +49,18 @@ func TestBotsShellIsStaticAndNamesItsFiles(t *testing.T) {
 		return out, versioned
 	}
 	want, _ := names(get(t, h, "/bots", nil).Body.String())
+	// The static shell alone paints saved messages while the full app starts.
+	if !strings.Contains(page, `<script src="/bots_saved.js?shell=`) {
+		t.Error("no script to show the saved messages before the app starts")
+	}
+	want = append(want, "/bots_saved.js")
 	got, versioned := names(page)
+	first, rest, ok := strings.Cut(page, "</script>")
+	if !ok || !strings.Contains(first, "/bots_saved.js?") || !strings.Contains(rest, "/bots_next.js?") {
+		t.Error("the static page should be able to show the saved rows before requesting the app")
+	}
+	sort.Strings(want)
+	sort.Strings(got)
 	if strings.Join(got, " ") != strings.Join(want, " ") || versioned != len(got) || len(got) < 10 {
 		t.Errorf("the static page has the files %v (%d by content), the page of today %v", got, versioned, want)
 	}

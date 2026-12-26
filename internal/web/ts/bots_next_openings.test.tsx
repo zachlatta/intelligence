@@ -97,6 +97,26 @@ describe("a chat's opening", () => {
   const save = (slug: string, ids: number[]): void =>
     new OfflineCache(local).saveThread("1", slug, `th-${slug}`, { ...emptyThread(), ready: true, messages: ids.map((id) => msg(slug, id)) });
 
+  test("only the initial saved chat uses the first paint from the static page", async () => {
+    save("chief", [1]);
+    save("helper", [2]);
+    performance.mark("bots-saved-painted");
+    const first = performance.getEntriesByName("bots-saved-painted")[0]!.startTime;
+    try {
+      begin("/bots/chief");
+      come("chief", [1]);
+      await painted();
+      expect(ms(sent[0], "shownMs")).toBe(Math.round(first * 100) / 100);
+      go("helper");
+      come("helper", [2]);
+      await painted();
+      expect(words()).toEqual(["load saved ready shown ready", "switch saved ready shown ready"]);
+      expect(ms(sent[1], "shownMs") === ms(sent[0], "shownMs")).toBe(false);
+    } finally {
+      performance.clearMarks("bots-saved-painted");
+    }
+  });
+
   test("a page loaded at a chat, and switches shown from the stream, memory and the saved copy, are each reported once", async () => {
     save("helper", [7, 8]);
     begin("/bots/chief");

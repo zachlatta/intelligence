@@ -97,7 +97,7 @@ test("card close targets an exact notice and survives duplicate delivery and wor
 
 // the static Bots page and its files, of version v, as the server has them and as a device keeps them
 const V1 = "1111111111111111", V2 = "2222222222222222";
-const shell = (v: string): string => `<link href="/bots_next.css?shell=${v}"><script src="/bots_next.js?shell=${v}"></script><div id="bots-next" data-offline-shell="1"></div>`;
+const shell = (v: string): string => `<html><link href="/bots_next.css?shell=${v}"><script src="/bots_next.js?shell=${v}"></script><div id="bots-next" data-offline-shell="1"></div></html>`;
 const kept = (v: string, chats?: unknown[]): Map<string, unknown> => new Map<string, unknown>([
   ["/bots-shell", new Response(shell(v))], [`/bots_next.css?shell=${v}`, new Response(`css ${v}`)], [`/bots_next.js?shell=${v}`, new Response(`js ${v}`)],
   ...(chats ? [[SAVED_CHATS, new Response(JSON.stringify({ chats }))] as [string, unknown]] : []),
@@ -374,6 +374,48 @@ describe("a saved chat", () => {
     expect(caches.size).toBe(0);
   });
 
+  test("the saved rows get a frame before the app scripts, even if another tab opens", async () => {
+    const caches = kept(V1, [CHIEF]);
+    const html = shell(V1).replace("<script", '<script src="/bots_saved.js?shell=abc"></script><script');
+    caches.set("/bots_saved.js?shell=abc", new Response("saved"));
+    caches.set("/bots-shell", new Response(html));
+    const w = loadWorker({ caches, fetch: () => new Promise(() => {}) });
+    let answer!: Promise<Response>;
+    w.on("fetch")({
+      request: { mode: "navigate", method: "GET", url: at("/bots/chief") },
+      resultingClientId: "one", preloadResponse: Promise.resolve(new Response("network")),
+      respondWith: (p: Promise<Response>) => { answer = p; }, waitUntil: () => {},
+    });
+    const reader = (await answer).body!.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    expect(first).toContain("bots_next.css");
+    expect(first).not.toContain("bots_next.js");
+    w.on("message")({ source: { id: "two" }, data: { type: "start-app" } });
+    w.on("message")({ source: { id: "one" }, data: { type: "start-app" } });
+    const rest = new TextDecoder().decode((await reader.read()).value);
+    expect(first + rest).toBe(html.replace('shell="1"', 'shell="saved"'));
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  test("a missing file after a deploy falls back to the last complete version without waiting for the new script", async () => {
+    const caches = kept(V1, [CHIEF]);
+    await navigate(loadWorker({ fetch: serves(() => V2), caches }), undefined, at("/bots/chief"));
+    for (const file of ["bots_next.js", "bots_next.css"]) {
+      const key = `/${file}?shell=${V2}`;
+      const missing = caches.get(key);
+      caches.delete(key);
+      const w = loadWorker({ caches, fetch: () => new Promise(() => {}) });
+      let answer!: Promise<Response>;
+      w.on("fetch")({
+        request: { mode: "navigate", method: "GET", url: at("/bots/chief") },
+        preloadResponse: Promise.resolve(new Response("network")),
+        respondWith: (p: Promise<Response>) => { answer = p; }, waitUntil: () => {},
+      });
+      expect(await (await answer).text()).toBe(shell(V1).replace('shell="1"', 'shell="saved"'));
+      caches.set(key, missing);
+    }
+  });
+
   test("the page is fetched once more when that was cut off, as when a phone changes networks, and no more than that", async () => {
     const now = ((fn: () => void) => setTimeout(fn)) as unknown as typeof setTimeout;
     const keep = async (cut: number): Promise<[boolean, number]> => {
@@ -401,6 +443,15 @@ describe("a saved chat", () => {
     await navigate(w, undefined, at("/bots/chief"));
     expect(await (caches.get("/bots-shell") as Response).clone().text()).toBe(shell(V1));
     expect(await ((await navigate(loadWorker({ fetch: serves(() => V1), caches }), undefined, at("/bots/chief"))) as Response).text()).toContain(V1);
+  });
+
+  test("a partial page cannot replace the complete shell on a device", async () => {
+    const caches = kept(V1, [CHIEF]);
+    const server = serves(() => V2);
+    const w = loadWorker({ caches, fetch: async (req) =>
+      req === "/bots-shell" ? new Response(shell(V2).split("</html>")[0]) : server(req) });
+    await navigate(w, undefined, at("/bots/chief"));
+    expect(await (caches.get("/bots-shell") as Response).clone().text()).toBe(shell(V1));
   });
 
   test("the page asks for the static page to be kept, and a new worker sees to it where chats are saved", async () => {

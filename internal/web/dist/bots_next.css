@@ -104,6 +104,46 @@ body.bots-next-body {
   color: var(--fg);
   font-family: var(--font);
 }
+.bots-next-body > .topbar {
+  order: -1;
+}
+.saved-chat {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.saved-chat > header {
+  padding: 18px 64px;
+  text-align: center;
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+}
+.saved-chat > header span {
+  margin-left: 12px;
+  color: var(--muted);
+  font-size: .875rem;
+  font-weight: 400;
+}
+.saved-chat > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 16px;
+  overflow: hidden;
+  flex: 1;
+  width: min(46rem, 100%);
+  margin: 0 auto 96px;
+  padding: 0 16px;
+}
+.saved-chat article {
+  flex: none;
+}
+.saved-chat article.on-raised {
+  align-self: flex-end;
+  background: var(--bg-muted);
+  border-radius: 18px;
+  padding: 10px 14px;
+}
 @media not (display-mode: window-controls-overlay) {
   .bots-next-body > .topbar {
     position: absolute;

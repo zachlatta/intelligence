@@ -5,6 +5,7 @@
 
 const SHELL_CACHE = "intelligence-shell-v1";
 const SHELL_PAGE = "/bots-shell";
+const PREVIOUS_PAGE = "/__previous_bots_shell";
 // What the app says is saved on this device (ts/bots_next/offline_cache.ts): {"chats": [{"bots": [the
 // names an address has for its bot], "thread", "main", "messages": [ids]}]}. An older version wrote "1".
 const SAVED_CHATS = "/__offline_has_copy";
@@ -25,7 +26,11 @@ function isBotsPath(pathname) {
 // shellFiles are the addresses of the files that the static page html is made with, each with the hash of
 // what is in it: the server answers one with that very content or not at all.
 function shellFiles(html) {
-  return [...html.matchAll(/(?:src|href)="(\/[\w.-]+\?shell=[0-9a-f]+)"/g)].map((m) => m[1]);
+  const files = [...html.matchAll(/(?:src|href)="(\/[\w.-]+\?shell=[0-9a-f]+)"/g)].map((m) => m[1]);
+  // A truncated response or a proxy's error page must never displace a working app.
+  if (!html.trimEnd().endsWith("</html>") || !html.includes('data-offline-shell="1"') || !files.some((f) => f.startsWith("/bots_next.js?")) ||
+      !files.some((f) => f.startsWith("/bots_next.css?"))) return [];
+  return files;
 }
 
 function isShellFile(url) {
@@ -33,14 +38,19 @@ function isShellFile(url) {
   return u.origin === self.location.origin && /^\/[\w.-]+$/.test(u.pathname) && u.searchParams.has("shell");
 }
 
-// keptShell is the static page this device has, with all of its files; "" without one.
+// Use the newest complete page. If an asset disappeared since the update,
+// the previous page can still open immediately with its own files.
 async function keptShell() {
   const cache = await caches.open(SHELL_CACHE);
   const [page, keys] = await Promise.all([cache.match(SHELL_PAGE), cache.keys()]);
-  if (!page) return "";
-  const html = await page.text();
   const have = new Set(keys.map((r) => { const u = new URL(r.url, self.location.origin); return u.pathname + u.search; }));
-  return shellFiles(html).every((f) => have.has(f)) ? html : "";
+  const complete = async (res) => {
+    if (!res) return "";
+    const html = await res.text();
+    const files = shellFiles(html);
+    return files.length && files.every((f) => have.has(f)) ? html : "";
+  };
+  return (await complete(page)) || complete(await cache.match(PREVIOUS_PAGE));
 }
 
 /** @type {Promise<void> | undefined} */
@@ -59,20 +69,20 @@ function refreshShell() {
 
 async function fetchShell() {
   const res = await fetch(SHELL_PAGE, { cache: "no-store", credentials: "omit" });
-  const html = res.ok ? await res.text() : "";
+  const html = res.status === 200 && !res.redirected ? await res.text() : "";
   const files = shellFiles(html);
   if (!files.length) return;
   const cache = await caches.open(SHELL_CACHE);
-  const old = await cache.match(SHELL_PAGE);
-  const before = old ? await old.text() : "";
+  const before = await keptShell();
+  if (before === html) return;
   const missing = [];
   for (const f of files) if (!(await cache.match(f))) missing.push(f);
-  if (before === html && !missing.length) return;
   const got = await Promise.all(missing.map((f) => fetch(f, { credentials: "omit" })));
-  if (got.some((r) => !r.ok)) return; // another version was deployed meanwhile: the next time
+  if (got.some((r) => r.status !== 200 || r.redirected)) return; // another deploy meanwhile: try next time
   await Promise.all(got.map((r, i) => cache.put(missing[i], r)));
+  if (before) await cache.put(PREVIOUS_PAGE, new Response(before));
   await cache.put(SHELL_PAGE, new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } }));
-  const keep = new Set([...files, ...shellFiles(before), SHELL_PAGE, SAVED_CHATS]);
+  const keep = new Set([...files, ...shellFiles(before), SHELL_PAGE, PREVIOUS_PAGE, SAVED_CHATS]);
   for (const r of await cache.keys()) {
     const u = new URL(r.url, self.location.origin);
     if (!keep.has(u.pathname + u.search)) await cache.delete(r);
@@ -129,9 +139,38 @@ function isBotsURL(url) {
   }
 }
 
+// Give the saved messages a frame before the browser parses the app scripts.
+// Stream the same HTML in two pieces. Older pages, unsupported browsers and
+// offline fallbacks get it all together. Never depend on the page answering.
+const starting = new Map();
+function savedPage(html, client) {
+  const page = html.replace('data-offline-shell="1"', 'data-offline-shell="saved"');
+  const first = page.match(/<script src="\/bots_saved\.js\?shell=[0-9a-f]+"><\/script>/);
+  if (!first || !client || typeof ReadableStream === "undefined") return page;
+  const at = first.index + first[0].length;
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      const resume = () => {
+        clearTimeout(timer);
+        starting.delete(client);
+        controller.enqueue(encoder.encode(page.slice(at)));
+        controller.close();
+      };
+      const timer = setTimeout(resume, 500);
+      starting.set(client, { resume, timer });
+      controller.enqueue(encoder.encode(page.slice(0, at)));
+    },
+    cancel() {
+      clearTimeout(starting.get(client)?.timer);
+      starting.delete(client);
+    },
+  });
+}
+
 // shellResponse is the static page, framed only by this site, as the server's pages are. saved: the server may well be there, and the app says nothing of being offline.
-function shellResponse(html, saved) {
-  return new Response(saved ? html.replace('data-offline-shell="1"', 'data-offline-shell="saved"') : html, {
+function shellResponse(html, saved, client = "") {
+  return new Response(saved ? savedPage(html, client) : html, {
     status: 200,
     headers: {
       "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
@@ -162,7 +201,7 @@ function navigateBots(event, ev) {
         // the app asks for what is new itself, so this answer is not read; the next time it opens with the version of now
         ev.waitUntil(network.then((res) => res.body?.cancel()).catch(() => {}));
         ev.waitUntil(refreshShell());
-        finish(shellResponse(shell, true));
+        finish(shellResponse(shell, true, ev.resultingClientId));
         return;
       }
       // Only race against the 4 s timeout when a saved offline copy actually exists on device;
@@ -221,6 +260,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("message", (event) => {
   const ev = /** @type {any} */ (event);
   if (ev.data?.type === "confirm-card-close") ev.waitUntil(confirmCardClose());
+  if (ev.data?.type === "start-app") starting.get(ev.source?.id)?.resume();
   if (ev.data?.type === "shell" && typeof caches !== "undefined") ev.waitUntil(refreshShell());
 });
 

@@ -3,12 +3,18 @@ package web
 import (
 	"bytes"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"net/http"
 	"regexp"
 	"sync"
 )
+
+//go:embed dist/bots_saved.js
+var botsSavedJS []byte
+
+var botsSavedScript = zippedAsset("bots_saved.js", "text/javascript; charset=utf-8", botsSavedJS)
 
 // The static Bots page (README, Bots: Pages), which the service worker (sw.js) keeps on the device: the page
 // GET /bots sends without anything of an account, or of a sign-in, in it. The worker answers with it for a

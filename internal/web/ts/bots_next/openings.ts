@@ -84,7 +84,9 @@ export class Openings {
     if (o?.threadId !== threadId) return;
     painted((at) => {
       if (this.now !== o) return;
-      o.shown ??= at - o.start;
+      // The static page may already have painted the saved messages before React started.
+      const first = o.opened === "load" && o.source === "saved" ? performance.getEntriesByName?.("bots-saved-painted")[0] : undefined;
+      o.shown ??= (first?.startTime ?? at) - o.start;
       if (live) this.end("ready", at);
       else this.send();
     });

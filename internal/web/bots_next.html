@@ -1,20 +1,23 @@
 {{define "themecolor"}}<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#070809" media="(prefers-color-scheme: dark)">{{end}}
+{{define "botscripts"}}{{if .Dictation}}<script src="/dictation.js" defer></script>
+{{end}}<script src="/bots_next.js" defer></script>{{end}}
 {{define "botsnext"}}<!doctype html>
 <html lang="en" class="bots-next">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>{{.Title}} · Intelligence</title>
-{{template "css"}}
+{{if .Shell}}{{template "styles"}}{{else}}{{template "css"}}{{end}}
 <link rel="stylesheet" href="/bots_next.css">
-{{if .Dictation}}<script src="/dictation.js" defer></script>
-{{end}}<script src="/bots_next.js" defer></script>
+{{if not .Shell}}{{template "botscripts" .}}{{end}}
 </head>
 <body class="bots-next-body" data-quiet-whatsnew>
-{{template "top" "/bots"}}
 {{if .Shell}}<div id="bots-next" data-offline-shell="1"></div>
-{{else}}<div id="bots-next"></div>
+<script src="/bots_saved.js"></script>
+{{template "commonjs"}}{{template "botscripts" .}}
+{{end}}{{template "top" "/bots"}}
+{{if not .Shell}}<div id="bots-next"></div>
 <script type="application/json" id="bots-next-data">{{.Boot}}</script>
 {{end}}{{with .File}}<template id="bots-next-page" data-bot="{{$.BotID}}" data-name="{{$.Name}}" data-path="{{.Path}}" data-revision="{{.Revision}}" data-updated-at="{{$.UpdatedAt}}" data-updated-by="{{.UpdatedBy}}" data-origin="{{.OriginLabel}}" data-untrusted="{{eq .Origin "external_untrusted"}}">{{.HTML}}</template>
 {{end}}{{with .About}}<template id="bots-next-about">{{.HTML}}</template>

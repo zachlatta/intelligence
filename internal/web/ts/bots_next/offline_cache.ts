@@ -182,11 +182,11 @@ const isTurn = (v: unknown): v is BotStreamTurn => {
  * be shown, so that none is missing between them. It is updating: nothing in it is live until its
  * stream is ready.
  */
-function completeThread(raw: unknown): ThreadState | null {
+function completeThread(raw: unknown, latest?: number): ThreadState | null {
   const t = record(raw);
   if (!t || !Array.isArray(t.messages)) return null;
   let messages: BotStreamMessage[] = [];
-  for (const saved of t.messages) {
+  for (const saved of latest ? t.messages.slice(-latest) : t.messages) {
     const m = completeMessage(saved);
     if (!m) messages = [];
     else if (m.id > (messages[messages.length - 1]?.id ?? 0)) messages.push(m);
@@ -196,15 +196,19 @@ function completeThread(raw: unknown): ThreadState | null {
   return { ...sanitizeThread({ ...emptyThread(), messages, bot, turns: Array.isArray(t.turns) ? t.turns.filter(isTurn) : [], stops: Array.isArray(t.stops) ? t.stops.filter(isStop) : [] }), ready: false, updating: true };
 }
 
-const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const dateTimeFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+// Starting a saved chat online needs neither of the offline banner's formatters.
+let timeFmt: Intl.DateTimeFormat | undefined;
+let dateTimeFmt: Intl.DateTimeFormat | undefined;
 
 /** formatOfflineUpdated renders "Offline. Last updated 10:12 AM" (with date if another day). */
 export function formatOfflineUpdated(iso: string, now = new Date()): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "Offline.";
   const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  return `Offline. Last updated ${sameDay ? timeFmt.format(d) : dateTimeFmt.format(d)}`;
+  const format = sameDay
+    ? timeFmt ??= new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
+    : dateTimeFmt ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return `Offline. Last updated ${format.format(d)}`;
 }
 
 export class OfflineCache {
@@ -417,7 +421,7 @@ export class OfflineCache {
   }
 
   /** load is all that is saved; at, the chat an address names, has it only with that chat, and is null without it. */
-  load(at?: { bot: string; thread: string }): OfflineSnapshot | null {
+  load(at?: { bot: string; thread: string }, latest?: number): OfflineSnapshot | null {
     const meta = this.readMeta();
     if (!meta) return null;
     const threads: Record<string, ThreadState> = {};
@@ -425,7 +429,7 @@ export class OfflineCache {
     const only = at && (at.thread || bot?.defaultThreadId);
     for (const entry of meta.threads) {
       if (at && (entry.threadId !== only || entry.botId !== bot?.id)) continue;
-      const t = completeThread(this.store.read(THREAD_PREFIX + entry.threadId));
+      const t = completeThread(this.store.read(THREAD_PREFIX + entry.threadId), latest);
       if (t && (!at || t.messages.length)) threads[entry.threadId] = t;
     }
     if (at && !Object.keys(threads).length) return null;
