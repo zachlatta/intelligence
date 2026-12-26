@@ -7495,7 +7495,7 @@ it with **Only you and the bot in the main chat** in the bot's settings, `PUT /a
   without a reason means). It links to the messages it is about (`--about`, else the turn's own). A
   bot has one open `decision` at a time (an emergency one goes past it, below); the next is `waiting`, and is posted once the owner answers or
   dismisses that one, or the bot takes it back (`--withdraw <post id>` with an optional `--why <reason>`), or the request it is about is settled. A
-  goal that needs input asks in the same way.
+  goal that needs input asks in the same way, and so does a topic in Channels (*A question is one record*, below).
 - *A decision about a request that waits by itself* (`internal/bot/post_requests.go`): a proposal, a permission
   request or a run at its sign-off. The bot names it with `--request <id>` (400 for what is no whole id or goes with
   another reason, 404 for one that is not the account's, 409 for one that does not wait for the owner now), and
@@ -8867,6 +8867,19 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   message that answered it (`comms settle <topic-id> --ref owner_message:<id>`): the server checks that the owner of this account wrote
   it, later than the question, and the topic shows it. With none left the topic is open again. Where several wait,
   `--question <message-id>` says which. A trigger (`comms_topics_asking`) keeps the columns true under a server that does not know them.
+- *A question is one record* (`internal/bot/one_question.go`). What a bot asks the owner in a topic, with `@owner`, `--escalate`
+  or `bot notify --reason decision`, is a decision in the main chat of that bot too (`bot_owner_posts.topic_id`,
+  `topic_message_id`): one row of Needs you, one notice, and an answer in either place ends it in both. In the main chat
+  it goes to the topic in the owner's words, wakes the bot that asked, and ends that question alone; what they write in the
+  topic ends all that wait there. Dismissed, taken back, settled or resolved in one place, it is over in the other.
+  It waits its turn behind the bot's open decision like any other (`more_waiting` counts it), and the phone is told as it is
+  posted; one put with `@owner` that need not wait tells no phone, as before. An urgent one that waits is told of at once,
+  its topic has its row until it is posted, and its one notice then stands for the post. A bot with one chat for all
+  (`owner_main` off) has nowhere to post it: its record is `released`, and the topic has the row. The note that a
+  topic is out of turns is no bot's question and has no record. Whatever ends a question locks the topic, then the bot, then
+  the record. What closes a record with no topic held (its request was decided, its bot archived) leaves the topic's side to the
+  scheduler (`endClosedQuestions`), and a trigger (`comms_topic_question_ended`) closes the record of a question that
+  a server from before records ends in its topic. Topics that waited before this keep their own row until they are answered.
 - *What counts as the owner's word.* Nothing a bot writes does. A message can carry references
   (`owner_message:<id>`, `run:<id>`, `proposal:<id>`, `page:<slug>/pages/<file>.md`), and the server
   checks each one as it is read (the view `comms_message_refs`): an `owner_message` is verified only
@@ -8889,13 +8902,13 @@ decision as summed up) and how many more turns bots may start in it. It lands do
   host whose client is older than lanes cannot give it a folder, so its bots' topic turns wait there.
 - *Beside the main chat* (`internal/bot/comms_owner.go`; The main chat, above). A topic's turn is background work. It never has the
   main chat's place and is ranked after everything else (`hasPlace`, `turnRank`), and it waits while either
-  side of the bot has work due. One question is asked in one place, as one row of Needs you and at most
-  one notice: a topic's turn that runs `bot notify --reason decision` asks in its topic, not with a post;
+  side of the bot has work due. One question is one row of Needs you and at most
+  one notice: a topic's turn that runs `bot notify --reason decision` asks in its topic, and that question's record is the post;
   a turn that has put a topic in front of the owner cannot post the same decision, nor one with a decision
   open escalate (409, naming the other); and a goal asks with its checkpoint. `asked` and `urgent` from a topic
   are posts in the main chat, with a link to the topic, and the owner's reply to one goes to the topic in
   their own words and wakes the bot that posted it. A plain message in the main chat
-  answers no topic. What the owner asked for travels along: a turn woken by a bot's post carries that
+  answers no topic by itself. What the owner asked for travels along: a turn woken by a bot's post carries that
   bot's `asked_message_id`, and so does the turn that their answer to a waiting topic wakes, so the
   outcome comes back to the main chat of the bot they asked, once (a topic's second `asked` post for it is 409).
   While such a topic waits on the owner the work counts as open, and nobody is told that it ended in silence.
@@ -8917,8 +8930,9 @@ decision as summed up) and how many more turns bots may start in it. It lands do
 
 `/bots/channels` is its page (`/bots/channels/<channel>/<topic id>` for one topic), beside **Bots** and
 **Needs you** at the top of the list; `GET /api/comms/stream` keeps it live. A topic that waits on the
-owner is a row of Needs you (`needs_you.kind` `topic`, `link` its page) and leaves it when the owner
-writes there, it is resolved, or its questions are withdrawn or settled; a message in a bot's chat never answers it. With SQL: `comms_topic_status`
+owner is a row of Needs you (`needs_you.kind` `topic`, `link` its page) only for the questions that no post has the row of
+(*A question is one record*, above), and leaves it when the owner
+writes there, it is resolved, or its questions are withdrawn or settled. With SQL: `comms_topic_status`
 (each topic with its newest message, unread count, and the bots waiting or at work in it),
 `comms_channel_status`, `comms_messages`, `comms_message_refs`, `comms_reactions`, `comms_reads`. From a
 turn, `intelligence bot comms channels|topics|read|post|react|resolve|withdraw|settle|turns` (Who may change what, above, has

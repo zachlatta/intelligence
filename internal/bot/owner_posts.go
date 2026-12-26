@@ -55,6 +55,8 @@ type ownerPost struct {
 	Outcome                                  string      // what became of Request, when that closed the post
 	Again                                    bool        // it was there already, about the same group of bot changes
 	Joined                                   bool        // GoalID asked about its group while it was open for another (joinedPost)
+	TopicID                                  string      // the topic that asks it too, and the message that does (one_question.go)
+	TopicMessage                             int64
 }
 
 // joinedPost picks the posts with a goal that did not ask in them, but whose notice about the same group of bot
@@ -63,12 +65,12 @@ const joinedPost = `(goal_turn_id IS NOT NULL AND goal_id IS NOT NULL AND goal_i
 
 const postColumns = `id::text, reason, status, title, body, urgency, coalesce(turn_id::text, ''), coalesce(thread_id::text, ''),
 	coalesce(goal_id::text, ''), about_message_ids, coalesce(asked_message_id, 0), coalesce(message_id, 0), created_at,
-	request_kind, coalesce(request_id::text, ''), request_ask_id, request_outcome, ` + joinedPost
+	request_kind, coalesce(request_id::text, ''), request_ask_id, request_outcome, ` + joinedPost + `, coalesce(topic_id::text, ''), coalesce(topic_message_id, 0)`
 
 func scanPost(row pgx.Row) (ownerPost, error) {
 	var p ownerPost
 	err := row.Scan(&p.ID, &p.Reason, &p.Status, &p.Title, &p.Body, &p.Urgency, &p.TurnID, &p.ThreadID, &p.GoalID, &p.About, &p.Asked, &p.Message, &p.CreatedAt,
-		&p.Request.Kind, &p.Request.ID, &p.Request.Ask, &p.Outcome, &p.Joined)
+		&p.Request.Kind, &p.Request.ID, &p.Request.Ask, &p.Outcome, &p.Joined, &p.TopicID, &p.TopicMessage)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -100,13 +102,17 @@ func postText(title, body string) string {
 
 // newPostTx records p for bot b and posts it in the main chat as text (postText when empty), or, a
 // decision while another is open, has it wait: its text then stands in the thread that asked. A decision
-// is about the request that p.Named names, or that its words link to (postRequestTx).
+// is about the request that p.Named names, or that its words link to (postRequestTx). A topic's question of a bot
+// with one chat for all is posted nowhere else: its record is released from the start.
 func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, now time.Time) (ownerPost, error) {
 	if err := lockBot(ctx, tx, b.ID); err != nil {
 		return p, err
 	}
 	p.Status = PostPosted
-	if p.Reason == ReasonDecision && p.Urgency != UrgencyEmergency {
+	released := p.TopicMessage != 0 && !b.OwnerMain
+	if released {
+		p.Status = PostReleased
+	} else if p.Reason == ReasonDecision && p.Urgency != UrgencyEmergency {
 		var open bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision' AND status IN ('waiting', 'posted'))`,
 			b.ID).Scan(&open); err != nil {
@@ -128,17 +134,17 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 	}
 	p.About = slices.DeleteFunc(p.About, func(id int64) bool { return id == 0 })
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, urgency, turn_id, thread_id, goal_id,
-			about_message_ids, asked_message_id, created_at, request_kind, request_id, request_ask_id)
-		VALUES ($1, $2, $3, 'waiting', $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, nullif($9, '')::uuid, $10, nullif($11, 0), $12,
-			$13, nullif($14, '')::uuid, $15) RETURNING id::text`,
+			about_message_ids, asked_message_id, created_at, request_kind, request_id, request_ask_id, topic_id, topic_message_id)
+		VALUES ($1, $2, $3, CASE WHEN $18 THEN 'released' ELSE 'waiting' END, $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, nullif($9, '')::uuid, $10, nullif($11, 0), $12,
+			$13, nullif($14, '')::uuid, $15, nullif($16, '')::uuid, nullif($17, 0)) RETURNING id::text`,
 		b.Account, b.ID, p.Reason, p.Title, p.Body, p.Urgency, p.TurnID, p.ThreadID, p.GoalID, p.About, p.Asked, now,
-		p.Request.Kind, p.Request.ID, p.Request.Ask).Scan(&p.ID); err != nil {
+		p.Request.Kind, p.Request.ID, p.Request.Ask, p.TopicID, p.TopicMessage, released).Scan(&p.ID); err != nil {
 		return p, err
 	}
 	if p.Status == PostPosted {
 		return postItTx(ctx, tx, b, p, text, now)
 	}
-	if p.GoalID == "" && p.ThreadID != "" { // a goal's question is in its thread already
+	if p.GoalID == "" && p.ThreadID != "" && p.TopicMessage == 0 { // a goal's question is in its thread already, a topic's there
 		return p, postNoticeMessageTx(ctx, tx, b, p.ThreadID, "Waits to be asked, behind an earlier question to you: "+postText(p.Title, p.Body), now)
 	}
 	return p, nil
@@ -189,7 +195,7 @@ func postNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread, body str
 func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now time.Time) (ownerPost, error) {
 	p := ownerPost{Reason: n.Reason, Title: n.Title, Body: n.Body, Urgency: n.Urgency, TurnID: t.ID, ThreadID: t.ThreadID, About: n.About, Named: n.Request}
 	var emergency, urgent, ordinary int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE urgency = 'emergency'), count(*) FILTER (WHERE urgency = 'urgent'), count(*) FILTER (WHERE urgency NOT IN ('urgent', 'emergency')) FROM bot_owner_posts WHERE turn_id = $1`,
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE urgency = 'emergency'), count(*) FILTER (WHERE urgency = 'urgent'), count(*) FILTER (WHERE urgency NOT IN ('urgent', 'emergency')) FROM bot_owner_posts WHERE turn_id = $1 AND topic_message_id IS NULL`,
 		t.ID).Scan(&emergency, &urgent, &ordinary); err != nil {
 		return p, err
 	}
@@ -294,7 +300,7 @@ func closeAnsweredTx(ctx context.Context, tx pgx.Tx, p ownerPost, message int64,
 // to what asked, as an answer to a goal goes to the goal: the main chat has no turn for it, and its next one is
 // told. With OwnerMain off the main chat is what asked, but for a goal that waits.
 func answerPostTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p ownerPost, m Message, ids []string, now time.Time) (Message, error) {
-	if !b.OwnerMain {
+	if !b.OwnerMain && p.TopicMessage == 0 {
 		var waits bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE id::text = $1 AND status = 'needs_input')`, p.GoalID).Scan(&waits); err != nil {
 			return m, err
@@ -332,12 +338,16 @@ func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p owne
 		}
 	}
 	if goal == nil {
+		// a topic's question is answered there, whatever thread asked it: also when the bot is not to be woken
+		// there now, and then has the words beside its main chat as well
 		topic, err := askingTopicTx(ctx, tx, b, p.ThreadID)
 		if err != nil {
 			return err
 		}
-		if topic != "" {
-			return answerInTopicTx(ctx, tx, account, b, topic, list, now)
+		if topic = cmp.Or(p.TopicID, topic); topic != "" {
+			if err := answerInTopicTx(ctx, tx, account, b, topic, p.TopicMessage, list, now); err != nil || b.CommsWakesEnabled && b.Status == StatusActive {
+				return err
+			}
 		}
 		if thread, err = liveThreadTx(ctx, tx, b, p.ThreadID); err != nil {
 			return err
@@ -474,7 +484,12 @@ func goalAnsweredTx(ctx context.Context, tx pgx.Tx, goal string, m Message, now 
 // DismissPost closes post id of the account's bot ref names, which the owner will not answer: the next
 // decision need not wait for it. What asked is told in its next turn's prompt; a goal that waited for it is paused.
 func (s *Store) DismissPost(ctx context.Context, account int64, actor Actor, ref, id string) error {
-	return s.closePost(ctx, account, id, PostDismissed, "", func(tx pgx.Tx) (Bot, error) { return loadBot(ctx, tx, account, ref, true) })
+	return s.closePost(ctx, account, id, PostDismissed, "", func(tx pgx.Tx) (Bot, error) {
+		if err := lockPostTopicTx(ctx, tx, account, id); err != nil {
+			return Bot{}, err
+		}
+		return loadBot(ctx, tx, account, ref, true)
+	})
 }
 
 // WithdrawPost closes post id of the bot whose turn host is running: it needs the owner no more.
@@ -485,8 +500,8 @@ func (s *Store) WithdrawPost(ctx context.Context, account int64, host, turnID, i
 // WithdrawPostWithReason keeps the bot's optional explanation on the post it took back.
 func (s *Store) WithdrawPostWithReason(ctx context.Context, account int64, host, turnID, id, reason string) error {
 	reason = strings.TrimSpace(reason)
-	if len(reason) > 500 || strings.ContainsRune(reason, 0) {
-		return bad("withdrawal reason must be at most 500 bytes")
+	if len(reason) > maxWithdrawReason || strings.ContainsRune(reason, 0) {
+		return bad("withdrawal reason must be at most %d bytes", maxWithdrawReason)
 	}
 	return s.closePost(ctx, account, id, PostWithdrawn, reason, func(tx pgx.Tx) (Bot, error) {
 		t, err := lockTurn(ctx, tx, account, turnID)
@@ -499,10 +514,15 @@ func (s *Store) WithdrawPostWithReason(ctx context.Context, account int64, host,
 		if t.Status != TurnStarting && t.Status != TurnRunning {
 			return Bot{}, conflict("turn %s is %s: a host acts only for a turn it is running", t.ID, t.Status)
 		}
+		if err := lockPostTopicTx(ctx, tx, account, id); err != nil {
+			return Bot{}, err
+		}
 		return loadBot(ctx, tx, account, t.BotID, true)
 	})
 }
 
+// closePost closes post id of the bot that bot loads, locked, after the post's topic (lockPostTopicTx). The question
+// of a topic ends there too.
 func (s *Store) closePost(ctx context.Context, account int64, id, status, reason string, bot func(tx pgx.Tx) (Bot, error)) error {
 	id = strings.TrimSpace(id)
 	if !uuidRe.MatchString(id) {
@@ -521,9 +541,21 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status, reason
 			return nil
 		}
 		if p.Status != PostPosted && p.Status != PostWaiting {
-			return conflict("this post was %s already", p.Status)
+			if waits, err := waitsInTopicTx(ctx, tx, p); err != nil {
+				return err
+			} else if p.Status != PostReleased || !waits {
+				return conflict("this post was %s already", p.Status)
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = $2, closed_at = $3,withdraw_reason=nullif($4,'') WHERE id = $1`, p.ID, status, s.now(), reason); err != nil {
+			return err
+		}
+		p.Status = status
+		note := p.closedNote(b.Slug)
+		if status == PostWithdrawn {
+			note = decisionNote("@"+b.Slug+" took back its question to the owner", reason)
+		}
+		if _, err := endInTopicTx(ctx, tx, account, p, note, s.now()); err != nil {
 			return err
 		}
 		if status == PostDismissed && p.GoalID != "" { // it would wait for ever, with nothing to show for it
@@ -544,8 +576,10 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status, reason
 // tendPosts closes the decisions whose request was settled (settlePostsTx) and those of goals that wait for
 // the owner no more, and posts the oldest that waits of each bot with none open, telling the owner.
 func (e *Engine) tendPosts(ctx context.Context) error {
-	// Catch posts left open by an older writer, including waiting decisions.
-	if _, err := e.Store.DB.Exec(ctx, `UPDATE bot_owner_posts p SET status='withdrawn',closed_at=now() FROM bots b
+	// Catch posts left open by an older writer, including waiting decisions. A topic's question goes back to its
+	// topic, which has its row, unless its bot is gone.
+	if _, err := e.Store.DB.Exec(ctx, `UPDATE bot_owner_posts p SET closed_at=now(),
+ status=CASE WHEN p.topic_message_id IS NOT NULL AND b.deleted_at IS NULL THEN 'released' ELSE 'withdrawn' END FROM bots b
  WHERE p.bot_id=b.id AND p.reason='decision' AND p.status IN ('waiting','posted')
  AND (b.deleted_at IS NOT NULL OR NOT b.owner_main)`); err != nil {
 		return err
@@ -609,6 +643,11 @@ func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id st
 	}
 	if p, err = postItTx(ctx, tx, b, p, "", now); err != nil || p.Status != PostPosted {
 		return nil, err
+	}
+	if told, err := noticeOfTx(ctx, tx, account, p); err != nil {
+		return nil, err
+	} else if told { // while it waited: an urgent question of a topic's
+		return nil, publish(ctx, tx, account, b.ID)
 	}
 	noticeTitle := p.Title
 	if opensBody(p.Title, p.Body) {

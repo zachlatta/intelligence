@@ -45,15 +45,19 @@ func (f *engineFixture) told() string {
 	return f.count1(`SELECT coalesce(string_agg(title || ' -> ' || url, '; ' ORDER BY id), '') FROM notification_events WHERE kind <> 'bot_reply'`)
 }
 
-// A topic's question is asked in the topic: one row of Needs you, one notice that leads there, and no
-// post in the main chat, with OwnerMain on or off.
+// A topic's question is one row of Needs you and one notice: of its post in the main chat with OwnerMain on, of the
+// topic, with nothing in the chat, with it off.
 func TestATopicsDecisionIsOneRowAndOneNotice(t *testing.T) {
 	t.Parallel()
-	for name, on := range map[string]bool{"owner's main chat": true, "one chat": false} {
+	for name, c := range map[string]struct {
+		on        bool
+		row, post string
+		messages  int
+	}{"owner's main chat": {true, "decision Spend 20?", PostPosted, 1}, "one chat": {false, "topic Budget", PostReleased, 0}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := commsFixture(t)
-			b := f.ownerMain("alpha-bot", on)
+			b := f.ownerMain("alpha-bot", c.on)
 			p := f.asks("Budget", "@alpha-bot plan the feed")
 			id := p.Wakes[0].TurnID
 			f.atWork(id, "agent-1")
@@ -61,17 +65,20 @@ func TestATopicsDecisionIsOneRowAndOneNotice(t *testing.T) {
 				t.Error("a decision with nothing to decide on was taken")
 			}
 			n := f.notify(id, Notice{Title: "Spend 20?", Body: "I would.", Reason: ReasonDecision})
-			if !n.Notified || n.PostID != "" {
+			if !n.Notified || n.PostID == "" || n.Post != c.post {
 				t.Errorf("notified = %+v", n)
 			}
 			f.says(id, "I asked @owner whether to spend 20.")
-			f.wantOwed("asked", "topic Budget")
+			f.wantOwed("asked", c.row)
 			link := "/bots/channels/general/" + p.Topic.ID
+			if c.on {
+				link = f.count1(`SELECT '/bots/alpha-bot?message=' || message_id FROM bot_owner_posts`)
+			}
 			if got := f.told(); !strings.HasSuffix(got, "Spend 20? -> "+link) || strings.Contains(got, ";") {
 				t.Errorf("notices = %q, want one to %s", got, link)
 			}
-			if n := f.count(`SELECT count(*) FROM bot_owner_posts`) + f.count(`SELECT count(*) FROM bot_messages`); n != 0 {
-				t.Errorf("%d posts and messages beside the topic", n)
+			if posts, messages := f.count(`SELECT count(*) FROM bot_owner_posts`), f.count(`SELECT count(*) FROM bot_messages`); posts != 1 || messages != c.messages {
+				t.Errorf("%d posts and %d messages beside the topic, want 1 and %d", posts, messages, c.messages)
 			}
 			v := f.topic(p.Topic.ID)
 			if m := v.Messages[1]; m.Bot != "alpha-bot" || m.Body != "**Spend 20?**\n\nI would." {
@@ -79,7 +86,7 @@ func TestATopicsDecisionIsOneRowAndOneNotice(t *testing.T) {
 			}
 			// a plain message in the chat answers nothing
 			f.does(f.post1("alpha-bot", owner, NewMessage{Text: "Yes"}).TurnID, "agent-main", "Yes to what?")
-			f.wantOwed("after a plain message in the chat", "topic Budget")
+			f.wantOwed("after a plain message in the chat", c.row)
 			if got := f.topic(p.Topic.ID); got.Topic.Status != TopicWaitingOwner || len(got.Messages) != len(v.Messages) {
 				t.Errorf("the topic took a message of the chat's for its answer: %+v", got.Topic)
 			}
@@ -125,7 +132,7 @@ func TestOneQuestionIsAskedInOnePlace(t *testing.T) {
 	if err != nil && !strings.Contains(err.Error(), `"Budget"`) {
 		t.Errorf("%v does not name the topic", err)
 	}
-	f.wantOwed("escalated, then posted", "decision Spend 20?; topic Budget")
+	f.wantOwed("escalated, then posted", "decision Budget; decision Spend 20?")
 	f.says(second, "")
 
 	_, round := f.goalRound("gamma-bot", "Sort the shed", "agent-3")
@@ -215,10 +222,10 @@ func TestATopicThatWaitsOnTheOwnerIsNotTakenForASilentEnd(t *testing.T) {
 		f.clock.Add(silentAfter + time.Minute)
 		f.pass()
 	}
-	if woken() != 0 || f.count(`SELECT count(*) FROM bot_owner_posts`) != 0 {
-		t.Error("the question that waits in the topic was brought to the main chat as well")
+	if woken() != 0 || f.count(`SELECT count(*) FROM bot_owner_posts`) != 1 {
+		t.Error("the question that waits was brought to them in more than its one post")
 	}
-	f.wantOwed("waiting", "topic Ferry")
+	f.wantOwed("waiting", "decision Ferry")
 
 	q := f.asks("Ferry", "The 9:00.")
 	next := q.Wakes[0].TurnID
@@ -281,9 +288,9 @@ func TestAReplyToATopicsPostGoesToTheTopic(t *testing.T) {
 	next = reply("And tomorrow?", outcome)
 	f.atWork(next, "agent-1")
 	f.says(next, "@owner on from 6:00 or 7:00?")
-	f.wantOwed("asked in the topic", "topic Heating")
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts`); n != 2 {
-		t.Errorf("%d posts, want 2: the question is in the topic alone", n)
+	f.wantOwed("asked in the topic", "decision Heating")
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts`); n != 3 {
+		t.Errorf("%d posts, want 3: the question is the topic's and the chat's in one", n)
 	}
 }
 

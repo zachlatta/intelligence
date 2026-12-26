@@ -634,8 +634,8 @@ func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]b
 			coalesce(a.id, 0), coalesce(a.thread_id::text, ''), CASE WHEN a.id IS NULL THEN '' ELSE left(`+bot.PostAskedWords+`, 1000) END,
 			coalesce((SELECT jsonb_agg(jsonb_build_object('id', m.id, 'threadId', m.thread_id, 'text', left(m.body, 1000)) ORDER BY m.id)
 				FROM bot_messages m WHERE m.id = ANY(p.about_message_ids)), '[]'),
-			coalesce((SELECT '/bots/channels/' || c.slug || '/' || o.id FROM bot_threads h JOIN comms_topics o ON o.id = h.topic_id
-				JOIN comms_channels c ON c.id = o.channel_id WHERE h.id = p.thread_id), ''),
+			coalesce((SELECT '/bots/channels/' || c.slug || '/' || o.id FROM comms_topics o JOIN comms_channels c ON c.id = o.channel_id
+				WHERE o.id = coalesce(p.topic_id, (SELECT h.topic_id FROM bot_threads h WHERE h.id = p.thread_id))), ''),
 			p.request_kind, coalesce(p.request_id::text, ''), p.request_outcome
 		FROM bot_owner_posts p LEFT JOIN bot_messages a ON a.id = p.asked_message_id AND a.bot_id = p.bot_id
 		WHERE `+where, args...)

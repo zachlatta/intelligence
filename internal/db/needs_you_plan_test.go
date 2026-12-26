@@ -416,6 +416,20 @@ func asNew(t *testing.T, d dbtest.DB) {
 func TestNeedsYouIsQuickToPlan(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
+	// A database that another test has used keeps the pages of the rows it deleted, and Postgres plans for tables of
+	// that size, with more nodes. VACUUM cannot take them while a transaction is open in any database of the server
+	if _, err := d.Owner.Exec(ctx, `DO $$
+		DECLARE t regclass; is_empty boolean; empty text[] := '{}';
+		BEGIN
+			FOR t IN SELECT oid::regclass FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace LOOP
+				EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM %s)', t) INTO is_empty;
+				IF is_empty THEN empty := empty || t::text; END IF;
+			END LOOP;
+			PERFORM set_config('session_replication_role', 'replica', true); -- past the triggers of append-only tables, for this statement
+			EXECUTE 'TRUNCATE ' || array_to_string(empty, ', ');
+		END $$`); err != nil {
+		t.Fatal(err)
+	}
 	_, ann, _ := twoAccounts(t, d)
 	seedNeedsYou(t, d, 1, "ann-host")
 	asNew(t, d)

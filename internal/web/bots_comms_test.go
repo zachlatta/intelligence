@@ -389,3 +389,26 @@ func TestAPostFromATopicLinksToIt(t *testing.T) {
 		t.Errorf("the topic ends with %q (%v)", last, err)
 	}
 }
+
+// A question that a chat's turn asks in a topic is a post in the bot's main chat that names the topic's page.
+func TestAQuestionAskedInATopicIsAPostThatLinksToIt(t *testing.T) {
+	t.Parallel()
+	h, turn, host := commsDemo(t)
+	ts := h.(*testServer)
+	if rec := call(t, h, http.MethodPut, "/api/bots/alpha-bot", `{"ownerMain":true}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("switch = %d %s", rec.Code, rec.Body)
+	}
+	var p bot.CommsPosted
+	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/comms/post", `{"channel":"general","topic":"Feed","text":"@owner may I restart it?"}`, host)
+	decodeBotBody(t, rec.Body.Bytes(), &p)
+	_, r := openBotStream(t, serve(t, h), ts.cookie, "/api/bots/alpha-bot/stream", "")
+	var log runStreamLog
+	st := decodeFrame[botStreamState](t, log.read(t, r, func(f sseFrame) bool { return f.Event == "bot" }))
+	if want := "/bots/channels/general/" + p.Topic.ID; len(st.Posts) != 1 || st.Posts[0].Topic != want || st.Posts[0].Status != "posted" {
+		t.Fatalf("posts = %+v, want one from %s", st.Posts, want)
+	}
+	needs, err := readNeedsYou(t.Context(), ts.d.Owner)
+	if err != nil || len(needs.Items) != 1 || needs.Items[0].Kind != "decision" {
+		t.Fatalf("needs you = %+v (%v)", needs, err)
+	}
+}

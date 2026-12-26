@@ -113,10 +113,12 @@ const liveNeedsSQL = `SELECT n.kind, n.id::text, n.asker, left(n.title, 1000), c
 	n.asker_verified OR n.kind = 'topic', n.older, n.asked_at, n.group_ids::text[] || coalesce(n.post_id::text, '')
 	FROM needs_you n WHERE n.account_id = $1 ORDER BY n.older, n.asked_at DESC, n.id`
 
-// needs_you shows a bot's first open decision and counts those behind it, and has no urgent post.
+// needs_you shows a bot's first open decision and counts those behind it, and has no urgent post. A topic's question
+// is a post too, known by the message that asks it; an urgent one that waits has the topic's row.
 const livePostsSQL = `SELECT CASE WHEN o.reason = 'urgent' THEN '` + liveUrgent + `' ELSE 'decision' END, o.id::text, b.name, left(o.title, 1000),
 		'/bots/' || b.slug || coalesce('?message=' || o.message_id, ''), true, false, coalesce(o.posted_at, o.created_at),
-		ARRAY[coalesce(o.request_id::text, ''), coalesce(o.goal_id::text, '')]
+		ARRAY[coalesce(o.request_id::text, ''), coalesce(o.goal_id::text, ''), coalesce(o.topic_message_id::text, ''),
+			CASE WHEN o.status = 'waiting' AND o.urgency = 'urgent' AND o.request_id IS NULL THEN coalesce(o.topic_id::text, '') ELSE '' END]
 	FROM bot_owner_posts o JOIN bots b ON b.id = o.bot_id AND b.deleted_at IS NULL
 	WHERE o.account_id = $1 AND (o.reason = 'decision' AND o.status IN ('waiting', 'posted')
 			AND (o.request_id IS NULL OR owner_request_outcome(o.request_kind, o.request_id, o.request_ask_id) = '')
@@ -124,7 +126,7 @@ const livePostsSQL = `SELECT CASE WHEN o.reason = 'urgent' THEN '` + liveUrgent 
 	ORDER BY coalesce(o.posted_at, o.created_at) DESC, o.id`
 
 const liveTopicsSQL = `SELECT 'topic', t.id::text, 'Channels', left(t.title, 1000), '/bots/channels/' || c.slug || '/' || t.id, true, false,
-		coalesce(t.waiting_since, t.last_message_at), ARRAY[]::text[]
+		coalesce(t.waiting_since, t.last_message_at), t.asking_message_ids::text[]
 	FROM comms_topics t JOIN comms_channels c ON c.id = t.channel_id
 	WHERE t.account_id = $1 AND t.status = 'waiting_owner' ORDER BY 8 DESC, t.id`
 
@@ -293,8 +295,17 @@ func (f liveFacts) merged() (needs, owed []liveItem) {
 		return to
 	}
 	needs = add(needs, f.needs.rows)
-	needs = add(needs, f.topics.rows)
 	needs = add(needs, f.posts.rows)
+	for _, p := range f.posts.rows { // each is there now, as itself or as what it is about: so is the topic that asks it
+		for _, id := range p.Same {
+			seen[id] = true
+		}
+	}
+	// needs_you has every topic but those whose question a post has. With no posts read there is no telling which post,
+	// and which of them it has: that some are not checked is said (needsCount)
+	if f.needs.why != "" || f.posts.why == "" {
+		needs = add(needs, f.topics.rows)
+	}
 	last := func(i liveItem) int {
 		if i.Kind == liveUrgent && f.at.Sub(i.At) <= liveUrgentFirst { // the first ones are listed
 			return 0

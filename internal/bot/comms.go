@@ -178,6 +178,7 @@ type CommsPosted struct {
 	Notice    string       `json:"notice,omitempty"`
 	Unknown   []string     `json:"unknown,omitempty"` // @names that are no bot of the account
 	Warning   string       `json:"warning,omitempty"` // to the bot that posted: it woke one that its own words only tell something (comms_loud.go)
+	record    ownerPost    // of the question it asks the owner, if it does (one_question.go)
 }
 
 // Reader reads for a query of any connection: a pool (the read-only role's too) or a transaction.
@@ -568,6 +569,10 @@ type commsSender struct {
 	carrier string
 	asked   int64
 	text    string // what the post says, once it is checked
+	// answers is the one question, that bot's, which the owner answers so; the topic's others wait on.
+	answers int64
+	// asks is the decision a bot puts to the owner with its post, when it says more than the post's text.
+	asks *ownerPost
 }
 
 func (f commsSender) isBot() bool { return f.turn != nil }
@@ -812,10 +817,29 @@ func postTopicTx(ctx context.Context, tx pgx.Tx, account int64, from commsSender
 			}
 		}
 		t.limit = max(t.limit, t.used+topicHeadroom)
-		t.status, t.asking = TopicOpen, nil
+		ended := slices.Clone(t.asking) // the owner's own words in the topic answer all that waits there
+		if from.carrier != "" {         // these answer one post, and so its question alone; the topic has turns again
+			note, err := turnsOutNoteTx(ctx, tx, t)
+			if err != nil {
+				return out, err
+			}
+			ended = []int64{from.answers, note}
+		}
+		if err := lockAskersTx(ctx, tx, ended, targetIDs(wake)...); err != nil {
+			return out, err
+		}
+		if err := endRecordsTx(ctx, tx, ended, recordEnd{status: PostAnswered, topic: id}, now); err != nil {
+			return out, err
+		}
+		if t.asking = withoutQuestions(t.asking, ended...); len(t.asking) == 0 {
+			t.status = TopicOpen
+		}
 	} else if out.Escalated && t.status != TopicResolved {
 		// the one way a topic asks the owner: needs_you lists its questions while they wait
-		if err := askTx(ctx, tx, from, &t, id); err != nil {
+		if err := lockAskersTx(ctx, tx, nil, append(targetIDs(wake), from.bot.ID)...); err != nil {
+			return out, err
+		}
+		if out.record, err = askTx(ctx, tx, from, &t, id, text, now); err != nil {
 			return out, err
 		}
 	}
@@ -1188,6 +1212,15 @@ func resolveTopicTx(ctx context.Context, tx pgx.Tx, account int64, id, decision,
 	}
 	if t.status != TopicResolved || decision != "" && decision != was {
 		if err := topicNoteTx(ctx, tx, account, t.id, turn, decisionNote(what, decision), now); err != nil {
+			return Topic{}, err
+		}
+		end := recordEnd{status: PostWithdrawn, why: "The topic was resolved"}
+		if turn == "" {
+			if end = (recordEnd{status: PostDismissed}); decision != "" {
+				end.status = PostAnswered
+			}
+		}
+		if err := endRecordsTx(ctx, tx, t.asking, end, now); err != nil {
 			return Topic{}, err
 		}
 		t.status = TopicResolved

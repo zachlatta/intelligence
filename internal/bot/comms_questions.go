@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,16 +18,16 @@ import (
 // is no question: the account's primary bot is told (tellTurnsOut), and the owner only where there is none to tell.
 
 // askTx puts message id of from's in front of the owner, beside the questions that wait already. A final answer
-// often says again what its turn asked there, so it is no second question.
-func askTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, id int64) error {
+// often says again what its turn asked there, so it is no second question. It answers the question's record.
+func askTx(ctx context.Context, tx pgx.Tx, from commsSender, t *lockedTopic, id int64, text string, now time.Time) (ownerPost, error) {
 	if from.final {
 		var asked bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM comms_messages WHERE id = ANY($1::bigint[]) AND sender_type = 'bot' AND turn_id = $2::uuid)`, t.asking, from.turn.ID).Scan(&asked); err != nil || asked {
-			return err
+			return ownerPost{}, err
 		}
 	}
 	t.status, t.asking = TopicWaitingOwner, append(t.asking, id)
-	return nil
+	return recordTx(ctx, tx, from, t, id, text, now)
 }
 
 // question is one that waits on the owner.
@@ -129,6 +130,9 @@ func (s *Store) HostWithdrawQuestion(ctx context.Context, account int64, host, t
 		if err := topicNoteTx(ctx, tx, account, t.id, turnID, decisionNote("@"+b.Slug+" took back its question to the owner", why), now); err != nil {
 			return Topic{}, err
 		}
+		if err := endRecordsTx(ctx, tx, []int64{q.ID}, recordEnd{status: PostWithdrawn, why: why}, now); err != nil {
+			return Topic{}, err
+		}
 		return endQuestionTx(ctx, tx, account, t, q.ID, now)
 	})
 }
@@ -169,8 +173,22 @@ func (s *Store) HostSettleQuestion(ctx context.Context, account int64, host, tur
 		if _, err := insertTopicMessageTx(ctx, tx, account, t.id, msg, now); err != nil {
 			return Topic{}, err
 		}
+		if err := endRecordsTx(ctx, tx, []int64{q.ID}, settledWith(refs[0].ID, turnID), now); err != nil {
+			return Topic{}, err
+		}
 		return endQuestionTx(ctx, tx, account, t, q.ID, now)
 	})
+}
+
+// settledWith is the end of a question that turn settled with the owner's message ref (as an owner_message's id).
+func settledWith(ref, turn string) recordEnd {
+	e := recordEnd{status: PostAnswered, turn: turn}
+	of := &e.message
+	if m, ok := strings.CutPrefix(ref, "m"); ok {
+		ref, of = m, &e.topic
+	}
+	*of, _ = strconv.ParseInt(ref, 10, 64) // checkRefs has read it as a number
+	return e
 }
 
 // ownerSaidAtTx is when the account's owner wrote message ref (as an owner_message's id), by the rules of

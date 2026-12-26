@@ -1,0 +1,8 @@
+{
+  "id": "one-question",
+  "released": "2026-12-26",
+  "title": "A bot's question from Channels is asked once, in its chat too",
+  "summary": "When a bot asks you something in a topic in Channels, the question now also stands in that bot's own chat on /bots, with Answer, Dismiss and See the topic. It is one item in Needs you and at most one notification. Answer in the chat or in the topic: either closes it in both, and the bot gets your words.",
+  "media": "one-question.png",
+  "mediaAlt": "Garden Bot's chat on a phone-sized local instance with throwaway data. Under Needs your decision it asks whether to buy cedar for an example fence for $240, with an Answer button, Dismiss and a See the topic link."
+}

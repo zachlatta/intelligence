@@ -174,6 +174,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 		e.settleFinished(ctx),
 		e.mendCut(ctx),
 		e.tendPosts(ctx),
+		e.endClosedQuestions(ctx),
 		e.alertDelayed(ctx),
 		e.alertAway(ctx),
 		e.tellStalled(ctx),

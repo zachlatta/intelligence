@@ -474,7 +474,7 @@ type Notified struct {
 	EventID  int64  `json:"eventId,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	PostID   string `json:"postId,omitempty"`     // the post in the main chat (bot_owner_posts)
-	Post     string `json:"postStatus,omitempty"` // posted, or waiting: a decision behind an open one
+	Post     string `json:"postStatus,omitempty"` // posted, waiting (a decision behind an open one) or released (asked in its topic alone)
 }
 
 // passes: emergency always passes; all lets everything through, important drops low,
@@ -518,7 +518,8 @@ func noticeHeldBackReason(policy string, quietRaw json.RawMessage, urgency strin
 // one urgent notice (never refusing urgent because an ordinary notice was already sent). From a turn
 // beside the main chat of a bot with OwnerMain it is a post there too, which says why it needs the owner
 // (Notice.Reason), and the notice links to the post. A decision that waits behind an open one is told of when posted.
-// A decision that a topic's turn needs is asked in the topic, which then waits on the owner, and nowhere else.
+// A decision that a topic's turn needs is asked in the topic, which then waits on the owner, and its record is the post
+// (one_question.go). An urgent one that waits behind an open decision is told of at once, and not again when posted.
 func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, n Notice) (Notified, error) {
 	title, err := oneLine("title", n.Title, maxNoticeTitle, true)
 	if err != nil {
@@ -599,8 +600,21 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		thread, msgID := t.ThreadID, int64(0)
 		var cardKind, cardID string
 		if t.Kind == KindComms && reason == ReasonDecision {
-			if err := askInTopicTx(ctx, tx, account, b, *t, title, body, now); err != nil {
+			p, err := askInTopicTx(ctx, tx, account, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Request: n.Request}, now)
+			if err != nil {
 				return err
+			}
+			out.PostID, out.Post = p.ID, p.Status
+			if p.Status == PostWaiting && urgency != UrgencyUrgent {
+				out.Reason = "asked in the topic. An earlier decision is still open in your main chat: this one is posted there, and told, once that is answered"
+				_, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID) // its one notice comes later
+				return err
+			}
+			if kind, topic, is := p.topicCard(); is {
+				cardKind, cardID = kind, topic
+			} else {
+				cardKind, cardID = p.card()
+				thread, msgID = b.DefaultThreadID, p.Message
 			}
 		} else if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
 			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked, Request: n.Request}, now)

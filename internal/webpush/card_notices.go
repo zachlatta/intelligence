@@ -33,11 +33,17 @@ func LinkCard(ctx context.Context, tx pgx.Tx, account, event int64, kind, id, po
 
 // A post can follow a still-pending member when its group changes lead. In
 // that case the post itself remains authoritative. A read cursor never decides
-// whether a question was answered.
+// whether a question was answered. A topic's question whose row is its topic's
+// (urgent behind an open decision, or of a bot with one chat) has a notice of
+// kind topic with its post: it closes as the question leaves the topic.
 const closeEventsSQL = `WITH settled AS (
  SELECT e.id FROM notification_events e
- WHERE e.card_id IS NOT NULL AND e.card_closed_at IS NULL AND e.card_kind <> 'topic'
+ WHERE e.card_id IS NOT NULL AND e.card_closed_at IS NULL AND (e.card_kind <> 'topic' OR e.card_post_id IS NOT NULL)
  AND NOT CASE
+ WHEN e.card_kind='topic' THEN EXISTS (
+   SELECT 1 FROM bot_owner_posts p JOIN bots b ON b.id=p.bot_id JOIN comms_topics t ON t.id=p.topic_id
+   WHERE p.id=e.card_post_id AND p.account_id=e.account_id AND p.status IN ('waiting','released')
+     AND b.deleted_at IS NULL AND t.status='waiting_owner' AND p.topic_message_id=ANY(t.asking_message_ids))
  WHEN e.card_post_id IS NOT NULL THEN EXISTS (
    SELECT 1 FROM bot_owner_posts p JOIN bots b ON b.id=p.bot_id
    WHERE p.id=e.card_post_id AND p.account_id=e.account_id AND p.status='posted'

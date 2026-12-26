@@ -187,9 +187,9 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 		return nil, false, nil
 	}
 	var posted bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id IN ($1::uuid, $2::uuid))
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id IN ($1::uuid, $2::uuid) AND topic_message_id IS NULL)
 		OR EXISTS (SELECT 1 FROM comms_topics WHERE id = $3::uuid AND status = 'waiting_owner')`, t.ID, t.RetryOfTurnID, t.TopicID).Scan(&posted); err != nil || posted {
-		return nil, false, err // a topic that waits on them is where they are asked
+		return nil, false, err // a topic that waits on them is where they are asked; what one asked before is no outcome
 	}
 	if t.Status == TurnSucceeded && b.OwnerMain {
 		if on, err := handedOnTx(ctx, tx, t); err != nil || on {
@@ -587,7 +587,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		  AND NOT (last.bot_id = m.bot_id AND last.status = 'succeeded' AND last.outcome = 'no_change')
 		  AND NOT EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.turn_id = last.id AND f.status = 'expired') -- its bot was woken for that (too_late.go)
 		  AND `+askedWithOwnerMain+`
-		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
+		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND p.topic_message_id IS NULL AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN comms_messages c ON c.turn_id = s.id JOIN comms_topics o ON o.id = c.topic_id WHERE s.asked_message_id = m.id AND o.status = 'waiting_owner')
 		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input'))

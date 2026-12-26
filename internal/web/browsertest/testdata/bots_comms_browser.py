@@ -332,7 +332,7 @@ def needs(browser):
 
 
 def posts(browser):
-    """What a topic's turn brings to the main chat links to the topic, and the owner's reply goes there; what it asks them to decide stands in the topic alone."""
+    """What a topic's turn brings to the main chat links to the topic, and the owner's reply goes there; what it asks them to decide there is one row of Needs you."""
     ids = seed()
     api("PUT", "/api/bots/scout", {"ownerMain": True})
     hidden = sql(f"SELECT th.id::text FROM bot_threads th JOIN bots b ON b.id = th.bot_id WHERE b.slug = 'scout' AND th.topic_id = '{ids['late']}'")
@@ -366,7 +366,7 @@ def posts(browser):
     app.done()
     app = App(browser, "/bots?needs=1", wait=False, calm=True)
     expect(app.page.locator("[data-need]").filter(has_text="Keep the old copy?")).to_have_count(1)
-    expect(app.page.locator("[data-need=decision]")).to_have_count(0)
+    expect(app.page.locator("[data-need=decision]").filter(has_text="Keep the old copy?")).to_have_count(1)  # its record's row, not the topic's too
     app.done()
 
 
