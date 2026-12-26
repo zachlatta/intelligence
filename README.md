@@ -7671,6 +7671,20 @@ turn settling asks for the next as soon as it is due:
   `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID`, else
   `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`, so an agent never acts as another's turn.
+- **How long a start took.** A `bot_turn_start`'s `commands.result` has `botStart`: the milliseconds
+  each step took (`filesMs`, `connectMs`, `lockMs`, `inspectMs`, `reloadMs`, `sendMs`, `workspaceMs`,
+  `createMs`, `totalMs`), `reloadReason` (why the warm agent was reloaded first: `closed`, `archived`
+  or `stale`, an Antigravity login that rotated since it was loaded; `error`: it had failed, so a new
+  agent was started instead; else `none`) and `idleMs`, how long the agent had been idle, counted from
+  `idleFrom`: `turn_end`, or `last_message` when the host client started after that turn ended (the
+  real time is then shorter). It has no text of the turn. The host logs a start past 5 seconds. A host
+  client from before it, and a container turn, report none:
+
+  ```sql
+  SELECT result->'botStart'->>'reloadReason' AS reason, count(*),
+    percentile_cont(0.9) WITHIN GROUP (ORDER BY (result->'botStart'->>'totalMs')::int) AS p90_ms
+  FROM commands WHERE kind = 'bot_turn_start' AND result ? 'botStart' GROUP BY 1;
+  ```
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
   turn ids), `SOUL.md`, `AGENTS.md` and `USER.md` (4,000 characters each) and `MEMORY.md`
   (12,000) (but not `AGENTS.md` when the turn's provider, a model group's choice included, loads it

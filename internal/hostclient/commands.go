@@ -258,6 +258,7 @@ type CommandResult struct {
 	Reused               bool                `json:"reused,omitempty"`          // bot_turn_start: it continued the bot's warm agent
 	ReuseSkipReason      string              `json:"reuseSkipReason,omitempty"` // bot_turn_start: why it did not continue ReuseAgentID
 	NotStarted           bool                `json:"notStarted,omitempty"`      // bot_turn_start failed, and certainly no agent got the turn
+	BotStart             *BotStartTimes      `json:"botStart,omitempty"`        // bot_turn_start: how long each step took (botstarttimes.go)
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
 	Gate                 *BotGateResult      `json:"gate,omitempty"`            // bot_gate_run: the gate's verdict (bots.go)
 	StopRun              *StopRunResult      `json:"stopRun,omitempty"`         // stop_run_agents: what it stopped and left alone

@@ -517,10 +517,21 @@ func botAgentEnv(a BotTurnStartArgs, dir string) map[string]string {
 	return env
 }
 
-// startBotTurn writes the bot's files into the turn's folder (its lane's, else the bot's), then continues its warm agent or starts one.
+// startBotTurn runs startBotTurnSteps, records in the result how long each step took, also of one
+// that failed, and logs a slow one.
 func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartArgs) (CommandResult, error) {
+	clock := newBotStartClock()
+	res, err := w.startBotTurnSteps(ctx, cmd, a, clock)
+	res.BotStart = clock.done()
+	w.logSlowBotStart(a, res.BotStart)
+	return res, err
+}
+
+// startBotTurnSteps writes the bot's files into the turn's folder (its lane's, else the bot's), then continues its warm agent or starts one.
+func (w *Watcher) startBotTurnSteps(ctx context.Context, cmd Command, a BotTurnStartArgs, clock *botStartClock) (CommandResult, error) {
 	lane := botLane{a.BotID, a.LaneID}
 	dir, err := w.prepareBotDir(lane, a)
+	clock.lap(&clock.times.FilesMs)
 	if err != nil {
 		return CommandResult{}, err
 	}
@@ -528,6 +539,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		w.BotGateway.SetTurn(lane.key(), a.TurnID)
 	}
 	c := w.waitClient(ctx, cmd)
+	clock.lap(&clock.times.ConnectMs)
 	if c == nil {
 		return CommandResult{}, errors.New("not connected to the Paseo daemon")
 	}
@@ -544,7 +556,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	envHash := botEnvFingerprint(env)
 	var skipReason string
 	if a.ReuseAgentID != "" && !a.IsolatedSession {
-		r, why, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt, envHash)
+		r, why, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt, envHash, clock)
 		if ok || err != nil {
 			return r, err
 		}
@@ -566,7 +578,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		}
 		wsID = ws.ID
 	}
-	if err := w.ensureProviderReady(ctx, a.Provider); err != nil {
+	err = w.ensureProviderReady(ctx, a.Provider)
+	clock.lap(&clock.times.WorkspaceMs)
+	if err != nil {
 		return CommandResult{WorkspaceID: wsID}, err
 	}
 	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID, botEnvHashLabel: envHash}
@@ -578,6 +592,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	gen := w.antigravityLeaseGen()
 	res, err := createBotAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+	clock.lap(&clock.times.CreateMs)
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
 	res.ReuseSkipReason = skipReason
 	if err != nil {
@@ -630,15 +645,21 @@ func botEnvFingerprint(env map[string]string) string {
 // if idle-closed, archived or holding an Antigravity token from before a lease rotation. It returns
 // why it fell back when ok is false and err is nil, and errors only when the agent may have got the
 // turn: a new agent would then run it a second time.
-func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, envHash string) (CommandResult, string, bool, error) {
+func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, envHash string, clock *botStartClock) (CommandResult, string, bool, error) {
 	unlock, err := w.lockAgent(ctx, a.ReuseAgentID)
+	clock.lap(&clock.times.LockMs)
 	if err != nil {
 		return CommandResult{}, "", false, err
 	}
 	defer unlock()
 	ag, err := c.InspectAgent(ctx, a.ReuseAgentID)
+	clock.lap(&clock.times.InspectMs)
 	if err != nil || ag == nil {
 		return CommandResult{}, "agent_missing", false, nil
+	}
+	if end, from := w.lastTurnEnd(ag); !end.IsZero() {
+		idle := max(0, clock.start.Sub(end).Milliseconds())
+		clock.times.IdleMs, clock.times.IdleFrom = &idle, from
 	}
 	switch {
 	case ag.Cwd != "" && filepath.Clean(ag.Cwd) != dir:
@@ -648,6 +669,7 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	case a.Model != "" && ag.Model != a.Model && ag.Model != model && ag.ModelName() != a.Model && ag.ModelName() != model:
 		return CommandResult{}, "model_changed", false, nil
 	case ag.Status == "error":
+		clock.times.ReloadReason = ReloadError
 		return CommandResult{}, "agent_errored", false, nil
 	case ag.Status == "closed" && !reopenClosedForTurn(a.Labels[BotTurnKindLabel]):
 		return CommandResult{}, "agent_closed", false, nil
@@ -657,8 +679,11 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 		return CommandResult{}, "env_changed", false, nil
 	}
 	reload := w.turnReload(ag)
+	clock.times.ReloadReason = reload
 	if reload != ReloadNone {
-		if err := w.reloadForTurn(ctx, c, ag); err != nil {
+		err := w.reloadForTurn(ctx, c, ag)
+		clock.lap(&clock.times.ReloadMs)
+		if err != nil {
 			return CommandResult{}, "refresh_failed", false, nil
 		}
 		if refreshed, ierr := c.InspectAgent(ctx, ag.ID); ierr == nil && refreshed != nil {
@@ -669,6 +694,7 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 				ag.Status = "idle"
 			}
 		}
+		clock.lap(&clock.times.InspectMs)
 		if ag.Status == "error" || ag.Status == "closed" {
 			return CommandResult{}, "refresh_failed", false, nil
 		}
@@ -683,7 +709,9 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	if err := noteAgentTurn(dir, ag.ID, a.TurnID); err != nil {
 		return CommandResult{}, "note_turn_failed", false, nil
 	}
-	if err := c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer); err != nil {
+	err = c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer)
+	clock.lap(&clock.times.SendMs)
+	if err != nil {
 		if paseo.NotSent(err) || paseo.Refused(err) {
 			return CommandResult{}, "send_refused", false, nil
 		}
