@@ -26,6 +26,7 @@ const (
 
 // oneTimeSessionsSQL are the sessions to archive as of $1. The host looks again, at what only it knows
 // (background work, a pending permission, children), and at whether the transcript ends where $seq says.
+// Every pass runs it, so what it asks of commands and bot_turns is put as their indexes take it: by t's own columns.
 var oneTimeSessionsSQL = fmt.Sprintf(`SELECT t.id::text, t.host, t.agent_id, s.epoch, x.seq
 	FROM agents a JOIN bot_turns t ON t.host = a.host AND t.agent_id = a.id JOIN hosts h ON h.name = a.host
 	JOIN transcripts s ON s.host = a.host AND s.agent_id = a.id
@@ -40,12 +41,12 @@ var oneTimeSessionsSQL = fmt.Sprintf(`SELECT t.id::text, t.host, t.agent_id, s.e
 		AND (t.status = 'canceled' OR t.settled_at IS NOT NULL
 			AND (t.collected_at IS NOT NULL OR NOT t.own_folder AND t.collect_command_id IS NULL))
 		AND x.seq IS NOT NULL AND greatest(t.finished_at, t.collected_at, x.received_at) <= $1::timestamptz - make_interval(secs => $3)
-		AND NOT EXISTS (SELECT 1 FROM bot_turns o WHERE o.host = a.host AND o.agent_id = a.id AND o.id <> t.id
+		AND NOT EXISTS (SELECT 1 FROM bot_turns o WHERE o.host = t.host AND o.agent_id = t.agent_id AND o.agent_id <> '' AND o.id <> t.id
 			AND (NOT o.isolated_session OR o.status IN ('queued', 'starting', 'running')))
 		-- no command is on its way to it (a stop, a start that goes on with it, the last try), nor did anyone write to it since
-		AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.host = a.host AND a.id IN (c.args->>'agentId', c.args->>'reuseAgentId')
+		AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.host = t.host AND t.agent_id IN (c.args->>'agentId', c.args->>'reuseAgentId')
 			AND (c.status IN ('queued', 'sent', 'running') AND c.expires_at > $1 OR c.kind = 'send_message' AND c.created_at >= t.finished_at)
-			AND c.created_at >= coalesce(t.started_at, t.created_at))
+			AND c.created_at >= t.created_at)
 		AND NOT tried.too_old AND tried.n < $4 AND (tried.n = 0 OR tried.last <= $1::timestamptz - make_interval(secs => $5 * 2 ^ (tried.n - 1)))
 	ORDER BY t.finished_at LIMIT $6`, hostclient.ParkAgentsKind, RuntimePaseo, KindComms)
 
