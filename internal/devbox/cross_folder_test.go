@@ -147,6 +147,27 @@ func TestARunSentHomeWorksInItsOwnComputersFolder(t *testing.T) {
 	}
 }
 
+// A run sent home during orchestrator quota recovery starts there with a fresh orchestrator, which
+// the old host's recovery must not fence. What arrived during the recovery goes with it.
+func TestARunSentHomeLeavesItsQuotaRecoveryBehind(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.exec(`UPDATE hosts SET projects = $2::jsonb WHERE name = $1`, loginsBox, boxFolders)
+	run := f.insertRun(loginsBox, workflow.Stalled, f.now)
+	f.exec(`UPDATE workflow_runs SET repo = '/box/app', requested_repo = '/box/app', project_selected = true, step = 1, orchestrator_id = 'first',
+		orchestrator_recovery = '{"phase":"held","old":"first","step":1,"pending":{"10":"Then check B","9":"Check A"}}' WHERE id = $1`, run)
+	if err := f.eng.EvacuateFromDevbox(t.Context(), f.accountID, run, "its box expired"); err != nil {
+		t.Fatal(err)
+	}
+	f.on(run, "seed-host", "sent home")
+	if got := f.text(`SELECT coalesce(orchestrator_recovery::text, 'none') FROM workflow_runs WHERE id = $1`, run); got != "none" {
+		t.Errorf("orchestrator_recovery = %s, want none", got)
+	}
+	if got := f.text(`SELECT resume_prompt FROM workflow_runs WHERE id = $1`, run); got != "\n\nCheck A\n\nThen check B" {
+		t.Errorf("resume_prompt = %q", got)
+	}
+}
+
 // A run that will never leave the host someone named is no reason to buy a box.
 func TestARunOnANamedHostIsNoReasonForABox(t *testing.T) {
 	t.Parallel()

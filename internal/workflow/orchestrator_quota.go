@@ -17,13 +17,19 @@ import (
 // One durable handoff per run. The watchdog and explicit Resume share the
 // same safety checks. Competing wakes leave input under the same run lock.
 type quotaRecovery struct {
-	Phase                   string `json:"phase"`
-	Old                     string
-	Step, Seq               int
-	At, StageAt             time.Time
-	Command, Reason, Member string
-	Model, Epoch, Turn      string
-	Pending                 map[int64]string `json:"pending,omitempty"`
+	Phase   string           `json:"phase"` // waiting, archiving, creating, held, replaced or resumed
+	Old     string           `json:"old"`   // the orchestrator that ran out of quota
+	Step    int              `json:"step"`
+	Seq     int              `json:"seq"` // its last transcript entry, with Epoch, Turn and At
+	At      time.Time        `json:"at"`
+	StageAt time.Time        `json:"stageAt"`
+	Command string           `json:"command"`
+	Reason  string           `json:"reason"`
+	Member  string           `json:"member"` // the model group member chosen for the replacement
+	Model   string           `json:"model"`
+	Epoch   string           `json:"epoch"`
+	Turn    string           `json:"turn"`
+	Pending map[int64]string `json:"pending,omitempty"` // prompts not yet sent, by event
 }
 
 func (r run) quotaHeld() bool {

@@ -345,13 +345,13 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 				SELECT 1 FROM commands stop WHERE stop.host=commands.host AND stop.status IN ('queued','sent','running') AND stop.expires_at > $2
 				AND ((stop.kind='stop_run_agents' AND stop.args->'agentIds' ? (commands.args->>'agentId'))
 					OR (stop.kind='cancel_agent' AND stop.args->>'agentId'=commands.args->>'agentId'))))
-            -- A reconnect or a separate login recovery must not reload an
-            -- orchestrator fenced by a Paseo quota handoff.
-            AND (kind NOT IN ('send_message','refresh_agent','continue_email') OR args ? 'runContainer'
-              OR NOT EXISTS (SELECT FROM workflow_runs r WHERE r.host=commands.host
-                AND r.runtime='paseo' AND r.orchestrator_recovery IS NOT NULL
-                AND r.orchestrator_recovery->>'Old'=commands.args->>'agentId'
-                AND r.orchestrator_recovery->>'phase'<>'resumed'))
+			-- A reconnect or a separate login recovery must not reload an
+			-- orchestrator fenced by a Paseo quota handoff.
+			AND (kind NOT IN ('send_message','refresh_agent','continue_email') OR args ? 'runContainer'
+			  OR NOT EXISTS (SELECT FROM workflow_runs r WHERE r.host=commands.host
+			    AND r.runtime='paseo' AND r.orchestrator_recovery IS NOT NULL
+			    AND r.orchestrator_recovery->>'old'=commands.args->>'agentId'
+			    AND r.orchestrator_recovery->>'phase'<>'resumed'))
             AND NOT EXISTS (SELECT 1 FROM workflow_run_continuations k JOIN workflow_runs r ON r.id=k.run_id
               WHERE k.command_id=commands.id AND (r.status<>'running'
                 OR k.event_id<>(SELECT event_id FROM workflow_run_latest_transition WHERE run_id=r.id)))

@@ -136,6 +136,10 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			    start_retry_at = NULL,
 			    start_retry_queued = false,
 			    resume_queued_at = NULL,
+			    -- The recovery fences the old host's agents. The fresh orchestrator gets what it held back.
+			    resume_prompt = resume_prompt || coalesce((SELECT string_agg(E'\n\n' || value, '' ORDER BY key::bigint)
+			        FROM jsonb_each_text(orchestrator_recovery->'pending')), ''),
+			    orchestrator_recovery = NULL,
 			    reconnect_wait_due_at = NULL,
 			    queue_reason = '',
 			    estimated_memory_bytes = $5,

@@ -46,13 +46,50 @@ func (f *quotaRun) operator() error {
 	return f.e.Resume(f.t.Context(), 1, f.id)
 }
 
+func TestOrchestratorQuotaBeforeStoppedRecovery(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{"closed", "error"} {
+		t.Run(status, func(t *testing.T) {
+			f := newQuotaRun(t, false)
+			f.rep.Paseo.Agents[0].Status = status
+			if status == "closed" {
+				f.exec("UPDATE workflow_runs SET status='stalled'")
+				if err := f.operator(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.pass()
+			}
+			f.phase("waiting")
+			f.pass()
+			f.meter(10)
+			f.pass()
+			if err := f.operator(); err == nil {
+				t.Fatal("quota recovery resumed a stopped session")
+			}
+			f.phase("waiting")
+			f.noWake()
+			if f.count("send_message") != 1 {
+				t.Fatal("ordinary continuation bypassed quota recovery")
+			}
+			f.rep.Paseo.Agents[0].Status = "idle"
+			f.pass()
+			f.phase("resumed")
+			succeed(t, f.b, f.b.command(), "{}")
+			if f.count("send_message") != 2 {
+				t.Fatal("expected one in-place recovery")
+			}
+		})
+	}
+}
+
 func TestOrchestratorQuotaOriginal(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"completed tool", "failed tool", "expired", "second exhaustion", "failed archive", "changed evidence"} {
 		t.Run(name, func(t *testing.T) {
 			f := newQuotaRun(t, false)
 			if name == "second exhaustion" {
-				f.exec(`UPDATE workflow_runs SET orchestrator_recovery='{"phase":"resumed","Old":"first"}'`)
+				f.exec(`UPDATE workflow_runs SET orchestrator_recovery='{"phase":"resumed","old":"first"}'`)
 			}
 			inPlace := strings.HasSuffix(name, " tool")
 			if inPlace {
@@ -61,7 +98,7 @@ func TestOrchestratorQuotaOriginal(t *testing.T) {
 			f.pass()
 			switch name {
 			case "expired":
-				f.exec(`UPDATE workflow_runs SET orchestrator_recovery=jsonb_set(orchestrator_recovery,'{At}',to_jsonb(now()-interval '25 hours'))`)
+				f.exec(`UPDATE workflow_runs SET orchestrator_recovery=jsonb_set(orchestrator_recovery,'{at}',to_jsonb(now()-interval '25 hours'))`)
 			case "failed archive":
 				f.pass()
 				failCommand(t, f.b, f.b.command(), "archive failed")
@@ -258,6 +295,8 @@ func TestOrchestratorQuotaHistoryAndSecret(t *testing.T) {
 	}
 	f.rep.Paseo.Agents = append(f.rep.Paseo.Agents, hostclient.Agent{ID: "reader", ParentID: "second", WorkspaceID: "work", Status: "idle"})
 	f.report()
+	// A host's report holds its unfinished runs like this while it is stored: a fetch must not wait.
+	defer holdRun(t, f.h.d.Owner, f.id, "KEY SHARE")()
 	for _, agent := range []string{"first", "", "builder", "second", "reader"} {
 		h := hostJSON(keyOf(t, f.h, "host-1"))
 		h[workflow.AgentHeader] = agent

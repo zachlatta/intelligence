@@ -650,7 +650,9 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 	var out FetchedSecret
 	var refusal error
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		r, err := e.lockRun(ctx, tx, account, runID)
+		// The run stays unfinished, so this passes a host's report (sweep.go), and
+		// PurgeExpiredSecrets, which locks a secret before it records it on the run.
+		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2 FOR NO KEY UPDATE OF r", runID, account))
 		if err != nil {
 			return err
 		}

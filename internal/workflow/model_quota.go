@@ -252,7 +252,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 		FROM workflow_model_waits w
 		JOIN workflow_runs r ON r.id = w.run_id
 		WHERE w.resolved_at IS NULL AND w.role = ''
-          AND (r.orchestrator_recovery IS NULL OR r.orchestrator_recovery->>'phase' IN ('resumed','replaced'))
+		  AND (r.orchestrator_recovery IS NULL OR r.orchestrator_recovery->>'phase' IN ('resumed','replaced'))
 		  AND `+modelWaitResumable+`
 		  AND EXISTS (
 		      SELECT 1 FROM model_group_candidates c

@@ -130,7 +130,9 @@ replacement and restore the original session in Paseo without prompting it. Wait
 a fresh idle report before Resume. If a sent command expired, first verify its late
 result or wait for a Paseo daemon restart and a new report. After a transcript resync,
 Resume can recognize the same final turn and timestamp. If the session or outcomes
-cannot be verified, keep the run held and investigate before continuing.
+cannot be verified, keep the run held and investigate before continuing. A run moved off
+its devbox leaves its recovery behind: it starts at the same step on its home host with
+a fresh orchestrator and the replies and messages that were waiting.
 
 `workflow_runs.idle_since`, `idle_observation`, `stall_checked_at`, status and error, and
 `workflow_run_continuations` (event, attempt, command and creation time) expose recovery through SQL.

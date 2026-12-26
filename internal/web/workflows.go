@@ -594,7 +594,7 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := req.Move
-	ctx := workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader))
+	ctx := r.Context()
 	if m.Move == "cancel" {
 		ctx = workflow.WithCancelFields(ctx, req.CancelFields)
 	} else if req.CancelFields != (workflow.CancelFields{}) {
