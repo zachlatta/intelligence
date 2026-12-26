@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,5 +197,41 @@ func TestScratchIsolationMainGateConcurrent(t *testing.T) {
 		if err != nil || !res.Passed() {
 			t.Fatalf("mainGate %d result: %+v %v", i, res, err)
 		}
+	}
+}
+
+// Two gates of one commit at once each run the environment's setup in a checkout of its own: neither
+// removes the other's, nor a directory that was there before.
+func TestScratchIsolationSetupConcurrent(t *testing.T) {
+	t.Parallel()
+	dir, head := gateRepo(t, map[string]string{"marker.txt": "present\n"})
+	scratch := filepath.Join(t.TempDir(), "gates", head[:12])
+	sibling := filepath.Join(scratch+"-setup", "sibling.keep")
+	writeFiles(t, filepath.Dir(sibling), map[string]string{filepath.Base(sibling): "keep\n"})
+	started := t.TempDir()
+	// Each waits until both have started, then needs its own checkout still.
+	setup := `touch "` + started + `/$$"; i=0; while [ "$(ls "` + started + `" | wc -l)" -lt 2 ] && [ "$i" -lt 200 ]; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; test -f marker.txt`
+	b, err := json.Marshal(checkEnvironment{Setup: &EnvSetup{Run: []string{setup}, TimeoutSeconds: 60}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := append(gateEnv(t), EnvCheckEnvironment+"="+string(b))
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if o := setUpChecks(t.Context(), env, dir, head, scratch+"-setup"); o != nil {
+				t.Errorf("the setup: %+v", *o)
+			}
+		})
+	}
+	wg.Wait()
+	if n, err := os.ReadDir(started); err != nil || len(n) != 2 {
+		t.Errorf("%d setups ran (%v)", len(n), err)
+	}
+	if !exists(sibling) {
+		t.Error("a directory that was there before is gone")
+	}
+	if wt := gitT(t, dir, "worktree", "list", "--porcelain"); strings.Count(wt, "worktree ") != 1 {
+		t.Errorf("worktrees left:\n%s", wt)
 	}
 }

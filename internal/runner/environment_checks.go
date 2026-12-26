@@ -121,28 +121,20 @@ func (m *Manager) dropCheckServices(ctx context.Context, r *run) {
 // setUpCheck names the outcome of a setup that failed before the checks.
 const setUpCheck = "environment-setup"
 
-// setUpChecks runs the setup EnvCheckEnvironment in env asks for, if it does, on a checkout of sha at
-// dir, apart from the one the checks get, as a run's setup is. nil when the checks can go on.
-func setUpChecks(ctx context.Context, env []string, repo, sha, dir string) *GateOutcome {
+// setUpChecks runs the setup EnvCheckEnvironment in env asks for, if it does, on a checkout of sha beside
+// scratch, apart from the one the checks get, as a run's setup is. nil when the checks can go on.
+func setUpChecks(ctx context.Context, env []string, repo, sha, scratch string) *GateOutcome {
 	var e checkEnvironment
 	if v := envOf(env, EnvCheckEnvironment); v == "" || json.Unmarshal([]byte(v), &e) != nil || e.Setup == nil {
 		return nil // runCheck says what is wrong with one that does not parse
 	}
 	start := time.Now()
 	err := func() error {
-		if err := os.RemoveAll(dir); err != nil {
+		dir, cleanup, err := addScratchWorktree(ctx, env, repo, scratch, sha)
+		if err != nil {
 			return err
 		}
-		if _, err := git(ctx, env, repo, "worktree", "add", "--detach", "--force", dir, sha); err != nil {
-			return err
-		}
-		defer func() {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			defer cancel()
-			_, _ = git(cctx, env, repo, "worktree", "remove", "--force", dir)
-			_ = os.RemoveAll(dir)
-			_, _ = git(cctx, env, repo, "worktree", "prune")
-		}()
+		defer cleanup()
 		run := e.Setup.Run
 		if len(run) == 0 && isScript(filepath.Join(dir, AgentsSetup)) {
 			run = []string{"./" + AgentsSetup}
