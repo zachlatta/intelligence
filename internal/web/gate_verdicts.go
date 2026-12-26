@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"net/http"
@@ -25,14 +26,7 @@ type gateVerdict struct {
 	PassedAt                      *time.Time // when the run last left the gate on it
 }
 
-func (g gateVerdict) Who() string { return orText(g.Title, g.Agent) }
-
-func orText(s, other string) string {
-	if s == "" {
-		return other
-	}
-	return s
-}
+func (g gateVerdict) Who() string { return cmp.Or(g.Title, g.Agent) }
 
 // readGateVerdicts are run runID's, a V1 run's, in the order they were given.
 func readGateVerdicts(ctx context.Context, p *pgxpool.Pool, runID string, steps []workflow.Step) ([]gateVerdict, error) {

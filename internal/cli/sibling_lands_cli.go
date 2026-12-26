@@ -60,6 +60,16 @@ func repoLandReport(ctx context.Context, dir string, rng *workflow.LandReport) (
 	return &workflow.LandReport{Base: base, Landed: landed, Files: files, Renamed: renamed}, nil
 }
 
+// originDefault is origin's default branch as the checkout at top knows it, "" when it does not.
+func originDefault(ctx context.Context, top string) string {
+	if ref, err := exec.CommandContext(ctx, "git", "-C", top, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output(); err == nil {
+		if b := strings.TrimPrefix(strings.TrimSpace(string(ref)), "refs/remotes/origin/"); runner.ValidBranch(b) {
+			return b
+		}
+	}
+	return ""
+}
+
 func gitTop(ctx context.Context, dir string) string {
 	if dir == "" {
 		return ""

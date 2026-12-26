@@ -114,17 +114,16 @@ func checkoutTop(ctx context.Context, dir string) (top string, found bool, err e
 // fetchOrigin updates origin's default branch in top and returns its name, as the checkout or else
 // origin has it (main when neither says). A fetch that fails leaves the last one: what follows reads what it can.
 func fetchOrigin(ctx context.Context, top string) string {
-	branch := "main"
 	fctx, cancel := context.WithTimeout(ctx, baseFetchTimeout)
 	defer cancel()
-	if ref, err := exec.CommandContext(ctx, "git", "-C", top, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output(); err == nil {
-		if b := strings.TrimPrefix(strings.TrimSpace(string(ref)), "refs/remotes/origin/"); runner.ValidBranch(b) {
-			branch = b
-		}
-	} else if out, err := exec.CommandContext(fctx, "git", "-C", top, "ls-remote", "--symref", "origin", "HEAD").Output(); err == nil {
-		ref, _, _ := strings.Cut(string(out), "\t")
-		if b, ok := strings.CutPrefix(ref, "ref: refs/heads/"); ok && runner.ValidBranch(b) {
-			branch = b
+	branch := originDefault(ctx, top)
+	if branch == "" {
+		branch = "main"
+		if out, err := exec.CommandContext(fctx, "git", "-C", top, "ls-remote", "--symref", "origin", "HEAD").Output(); err == nil {
+			ref, _, _ := strings.Cut(string(out), "\t")
+			if b, ok := strings.CutPrefix(ref, "ref: refs/heads/"); ok && runner.ValidBranch(b) {
+				branch = b
+			}
 		}
 	}
 	_ = exec.CommandContext(fctx, "git", "-C", top, "fetch", "--quiet", "--no-tags", "origin",

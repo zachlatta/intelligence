@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -61,7 +62,7 @@ func readGateWork(ctx context.Context, dir, report string) (*workflow.GateWork, 
 		w.Changes = reflogChanges(log)
 	}
 	w.Head, w.Uncommitted = sha, countChanges(status, w.Dir, reportPath)
-	if n, err := git("rev-list", "--count", "refs/remotes/origin/"+originDefault(git)+"..HEAD"); err == nil {
+	if n, err := git("rev-list", "--count", "refs/remotes/origin/"+cmp.Or(originDefault(ctx, w.Dir), "main")+"..HEAD"); err == nil {
 		if ahead, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
 			w.Ahead = &ahead
 		}
@@ -85,16 +86,6 @@ func reflogChanges(log string) []int64 {
 		}
 	}
 	return out
-}
-
-// originDefault is origin's default branch as the checkout knows it, else main.
-func originDefault(git func(...string) (string, error)) string {
-	if ref, err := git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
-		if b := strings.TrimPrefix(strings.TrimSpace(ref), "refs/remotes/origin/"); b != "" {
-			return b
-		}
-	}
-	return "main"
 }
 
 // countChanges counts the entries of git status --porcelain -z output for the checkout at top, but

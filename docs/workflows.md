@@ -1181,26 +1181,28 @@ runner. `internal/workflow/gate_reviews.go` drives it; `internal/cli/gate_work_c
   refused, as no verdict covers them. A verdict from another folder of the repository counts when that
   folder is at the same commit; `next` itself must run in the run's own worktree.
 - **The reviewer** is the calling agent, judged by what the host reports about the run's agents and
-  never by a name in a summary. Refused (403): the orchestrator; an agent that worked at a step that is
-  no gate, sign-off steps included (started during one, or active again in one:
-  `workflow_run_step_agents`); any agent such an agent started, at any depth; an archived agent, one from before the run, and one whose parents do not lead
-  to the orchestrator. An agent from before the step whose turn
-  ended within two minutes of the step's start may only have been finishing an earlier turn (a checker's
-  fail sends the run back while it still runs): it worked on the step if the work had changed in it by
-  then, by the checkout's reflog, which keeps commits a later amend replaced, else it may review. A report shows only when it
-  last changed, so there any such turn counts once the report changed. An agent started after the reviewed commit was made (or the report last written)
-  did none of it, whichever step the run was on: that is how a review begun before its gate is told from
-  a builder's. A review recorded while the run is at such a step counts the agents active in it so
-  far too, the caller among them. As the run leaves the gate, the verdict's reviewer and those that
-  started it are judged once more: a verdict from one that turns out to have worked does not count.
-  An agent that fixed something during a gate is not refused, as in a V2 run. The agent's
-  id is `PASEO_AGENT_ID`, as for every V1 command: a V1 agent has the host's own login, so this stops
-  mistakes and shortcuts, not an agent set on forging another's id.
+  never by a name in a summary. Refused (403): the orchestrator; an agent that worked at a step that
+  is no gate, sign-off steps included (started during one, or active again in one:
+  `workflow_run_step_agents`); any agent such an agent started, at any depth; an archived agent, one
+  from before the run, and one whose parents do not lead to the orchestrator. An agent from before
+  the step whose turn ended within two minutes of the step's start may only have been finishing an
+  earlier turn (a checker's fail sends the run back while it still runs): it worked on the step if
+  the work had changed in it by then, by the checkout's reflog, which keeps commits a later amend
+  replaced, else it may review. A report shows only when it last changed, so there any such turn
+  counts once the report changed. An agent started after the reviewed commit was made (or the report
+  last written) did none of it, whichever step the run was on: that is how a review begun before its
+  gate is told from a builder's. A review recorded while the run is at such a step counts the agents
+  active in it so far too, the caller among them. As the run leaves the gate, the verdict's reviewer
+  and those that started it are judged once more: a verdict from one that turns out to have worked
+  does not count. An agent that fixed something during a gate is not refused, as in a V2 run. The
+  agent's id is `PASEO_AGENT_ID`, as for every V1 command: a V1 agent has the host's own login, so
+  this stops mistakes and shortcuts, not an agent set on forging another's id.
 - **A fail** sends the run back to its build step at once, with the finding, and tells the
-  orchestrator. It stands on that work: another checker's pass on the same commit is refused until the
-  work has changed and has a new verdict. No reply, denial or approval lifts it, whoever gives it: when the
-  owner accepts a finding as a follow-up, a commit (or a line in the report) that records so is the change. A fail for a gate the run has not
-  reached moves nothing and blocks that gate the same way.
+  orchestrator. It stands on that work: another checker's pass on the same commit is refused until
+  the work has changed and has a new verdict. No reply, denial or approval lifts it, whoever gives
+  it: when the owner accepts a finding as a follow-up, a commit (or a line in the report) that
+  records so is the change. A fail for a gate the run has not reached moves nothing and blocks that
+  gate the same way.
 - **What a gate was left on** is a `gate_passes` row: the verdict (`attestation_id`), or why none was
   asked for (`unchecked`). A run's page lists both under **Gate verdicts**: who gave each verdict, on
   which commit or report, and when the run left the gate on it.

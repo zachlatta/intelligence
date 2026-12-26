@@ -133,9 +133,9 @@ type reviewCase struct {
 	Changes      []time.Time            // each time it is known to have changed, for a commit
 }
 
-// worked is the step a worked on, if any; checking at a gate is not working. An agent started after the work was last changed did
-// none of it, whichever step the run was on: that is a review begun before its gate. Work has whole
-// seconds only, so one started in the same second counts as there before.
+// worked is the step a worked on, if any; checking at a gate is not working. An agent started after
+// the work was last changed did none of it, whichever step the run was on: that is a review begun
+// before its gate. Work has whole seconds only, so one started in the same second counts as there before.
 func (c reviewCase) worked(a hostAgent) (step int, ok bool) {
 	if !c.WorkDone.IsZero() && !a.Created.Before(c.WorkDone.Add(time.Second)) {
 		return 0, false
@@ -314,9 +314,9 @@ const visitWorkers = `SELECT h.agent_id, coalesce(h.agent->>'parent_id', '') AS 
 	WHERE h.run_id = $1 AND h.host = $2 AND (h.agent_id = $3 OR (h.agent->>'created_at')::timestamptz >= visit.since
 		OR h.agent->>'status' = 'running' OR (h.agent->>'updated_at')::timestamptz >= visit.since)`
 
-// recordWorkers keeps which of a V1 run's agents worked on the step it leaves, unless that is a gate: those started
-// during this visit, those from before that were active in it (a checker given a fix to make), and
-// the orchestrator. An agent the host reports later is judged by when it was started (reviewCase).
+// recordWorkers keeps which of a V1 run's agents worked on the step it leaves, unless that is a gate:
+// those started during this visit, those from before that were active in it (a checker given a fix to
+// make), and the orchestrator. An agent the host reports later is judged by when it was started (reviewCase).
 func (e *Engine) recordWorkers(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind == KindGate {
 		return nil
