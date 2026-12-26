@@ -223,7 +223,9 @@ class App:
         self.until(rests, "the page has all its answers")
 
     def live(self):
-        """Waits until the live chat is here, not its saved copy, with all of its rows drawn (rows.ts), and stands still."""
+        """Waits until the live chat is here, not its saved copy, with all of its rows drawn (rows.ts), and stands still. Before its stream
+        has answered there is only "Loading…": what is scrolled then is an empty box, and the chat opens at its own place after that."""
+        expect(self.chat.locator("[data-chat] > [role=log]").filter(has_not_text=re.compile(r"^Loading…$"))).to_have_count(1)
         expect(self.chat.locator("[data-updating], [data-saved-card], [role=log][aria-live=off]")).to_have_count(0)
         self.still()
 
