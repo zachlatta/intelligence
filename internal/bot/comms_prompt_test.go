@@ -55,9 +55,9 @@ func promptCases() map[string]PromptInput {
 
 // promptsBeforeChannels are the SHA-256 of each case's system and turn prompts, recorded by this test on
 // a server without Channels, never on this one: main at 6f6c9556 with About you (owner_profile.go) and the rules on
-// replies to the owner (ownerReplyRules, and bot notify's --reason) added. legacy_prompt has none of those, and its
-// hash is still that of main at 5b506024.
-// All were recorded again when the line on a bot's runs came to say that they wake it (run_wakes.go).
+// replies to the owner (ownerReplyRules, and bot notify's --reason) added. legacy_prompt has none of those: its
+// hash was that of main at 5b506024 until all were recorded again, when the line on a bot's runs came to say that
+// they wake it (run_wakes.go).
 // All but legacy_prompt were recorded again for the routine command (routineLine), which got --too-late-after, and for the answers an
 // owner can tap (ownerReplyRules), with the words cut to make room for them: with main's lines they are as they were.
 var promptsBeforeChannels = map[string]string{

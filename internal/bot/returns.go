@@ -450,10 +450,10 @@ const askedTurnOfRun = `SELECT t.bot_id, t.thread_id, t.asked_message_id, t.goal
 var runEnd = map[string]string{"succeeded": "finished", "failed": "failed", "canceled": "was canceled"}
 
 // tellRunOutcomes tells each bot with OwnerMain of the end of the runs it started for something the owner
-// asked for, once each, in the thread it started them from: a run ends hours later. Those it started there
-// for one message of the owner's and that end close together (untilRunsQuiet) are one message, and so one turn. The end of its other runs,
-// and all else that needs it, is told by wakeForRuns.
-// Not of one that ended before the bot was last brought back from the archive: that wakes it no more.
+// asked for, once each, in the thread it started them from: a run ends hours later. Not of one that ended
+// before the bot was last brought back from the archive: that wakes it no more. Those it started there for
+// one message of the owner's and that end close together (untilRunsQuiet) are one message, and so one turn.
+// The end of its other runs, and all else that needs it, is told by wakeForRuns.
 func (e *Engine) tellRunOutcomes(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.title, r.status, `+runWhy+`, r.finished_at, r.account_id, t.bot_id::text, t.thread_id::text, t.asked_message_id, t.goal_id IS NULL
 		FROM workflow_runs r CROSS JOIN LATERAL (`+askedTurnOfRun+`) t
