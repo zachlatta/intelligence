@@ -364,3 +364,34 @@ func TestTheLimitOnlyRecordsUntilItIsSwitchedOn(t *testing.T) {
 		t.Errorf("switched on: the second's record = %q", got)
 	}
 }
+
+// Start anyway is the owner's: a run whose blocked dependency they overrode is neither held nor recorded.
+func TestARunStartedAnywayNeverWaitsForItsRepository(t *testing.T) {
+	t.Parallel()
+	for name, on := range map[string]bool{"switched on": true, "only recording": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newLimited(t, on)
+			upstream := l.begun("/w/elsewhere")
+			body, _ := json.Marshal(map[string]any{"input": "Add a dark theme", "dependsOn": []string{upstream}})
+			rec := call(t, anon(l.h), http.MethodPost, "/api/agent-token/workflows/"+l.wf+"/runs", string(body), launchJSON(l.token, "launch-after-000000000001"))
+			var out struct {
+				RunID string `json:"runId"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.RunID == "" {
+				t.Fatalf("launch = %d %s", rec.Code, rec.Body)
+			}
+			l.exec(`UPDATE workflow_runs SET status = 'failed', finished_at = $2 WHERE id = $1`, upstream, l.clock.Now())
+			l.pass()
+			l.want("what it waits for failed", out.RunID, workflow.DependencyBlocked)
+			if rec := call(t, l.h, http.MethodPost, "/api/workflow-runs/"+out.RunID+"/start-anyway", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+				t.Fatalf("start anyway = %d %s", rec.Code, rec.Body)
+			}
+			l.want("started anyway", out.RunID, "starting")
+			l.pass()
+			if got := l.holds(out.RunID); got != "" {
+				t.Errorf("started anyway, yet recorded: %q", got)
+			}
+		})
+	}
+}

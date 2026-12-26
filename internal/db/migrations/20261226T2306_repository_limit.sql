@@ -37,7 +37,8 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 $$;
 COMMENT ON FUNCTION workflow_land_step(jsonb) IS 'The first land step (id land, or land-...) of a workflow definition, counted from 0 as workflow_runs.step is; NULL for a workflow with none, whose runs land nothing';
 
--- Whether nothing of a run has begun but, at most, finding its project.
+-- Whether nothing of a run has begun but, at most, finding its project. A V2 run begins when it is
+-- placed: its finder already has a container on a host, which stays the run's.
 CREATE FUNCTION workflow_run_unbegun(r workflow_runs) RETURNS boolean
 LANGUAGE sql STABLE AS $$
     SELECT r.status IN ('queued', 'finding_project', 'waiting_dependency', 'dependency_blocked')
@@ -46,7 +47,7 @@ LANGUAGE sql STABLE AS $$
         AND NOT EXISTS (SELECT 1 FROM workflow_run_host_moves m WHERE m.run_id = r.id AND m.kind = 'reschedule')
         AND NOT EXISTS (SELECT 1 FROM run_placements p WHERE p.run_id = r.id AND p.placed_at IS NOT NULL)
 $$;
-COMMENT ON FUNCTION workflow_run_unbegun(workflow_runs) IS 'Whether nothing of the run has begun but, at most, finding its project';
+COMMENT ON FUNCTION workflow_run_unbegun(workflow_runs) IS 'Whether nothing of the run has begun but, at most, finding its project; a V2 run has begun once it was placed on a host';
 
 -- What a run carries that must not wait: '' for ordinary work. Its brief says so on a line of its own
 -- ("Carries: release train", "Carries: rollback" or "Carries: live fix"), or its title or summary does
@@ -66,17 +67,20 @@ COMMENT ON FUNCTION workflow_run_carries(text, text, text) IS 'What the run carr
 
 -- Whether a repository's limit may delay the run at all: only work an agent launched. A run the
 -- account's owner started or whose proposal they approved has no agent token; one they started by hand
--- or that has immediate priority never waits either, nor a scheduled one, nor one that carries a train,
--- a rollback or a live fix, nor one that a live run waits on, which could then never go on.
+-- or that has immediate priority never waits either, nor one whose blocked dependency they overrode
+-- (Start anyway, which keeps its place in the queue: it is not started_by_hand), nor a scheduled one, nor
+-- one that carries a train, a rollback or a live fix, nor one that a live run waits on, which could then
+-- never go on.
 CREATE FUNCTION workflow_run_may_be_held(r workflow_runs) RETURNS boolean
 LANGUAGE sql STABLE AS $$
     SELECT r.agent_token_id IS NOT NULL AND NOT r.started_by_hand AND r.priority <> 'immediate' AND r.schedule_id IS NULL
         AND workflow_run_carries(r.title, r.task_summary, r.input) = ''
+        AND NOT EXISTS (SELECT 1 FROM workflow_run_dependencies d WHERE d.run_id = r.id AND d.overridden_at IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.finished_at IS NULL
             AND lower(btrim(w.activity_waiting_on)) = r.id::text)
         AND NOT EXISTS (SELECT 1 FROM signoff_changes c WHERE c.hold_run_id = r.id AND c.hold_state = 'waiting')
 $$;
-COMMENT ON FUNCTION workflow_run_may_be_held(workflow_runs) IS 'Whether a repository''s limit may delay the run before it begins: work an agent launched, not started by hand, immediate, scheduled, carrying a train, a rollback or a live fix, or waited on by a live run';
+COMMENT ON FUNCTION workflow_run_may_be_held(workflow_runs) IS 'Whether a repository''s limit may delay the run before it begins: work an agent launched, not started by hand or anyway, immediate, scheduled, carrying a train, a rollback or a live fix, or waited on by a live run';
 
 -- Whether a live run waits for another run (its approval is held for one, or it says it waits on a live
 -- one): it does nothing until that run is done, so it must not take the place that run needs to start.

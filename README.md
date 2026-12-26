@@ -6704,17 +6704,20 @@ server starts. While it is off, the default, every run starts as before.
 - **Only the start of new work waits.** What began goes on: answered, signed, landing or tried again.
   With the queue's order above, what is closest to landing so still goes first.
 - **Never held:** a run the owner started, or whose proposal they approved themselves; one started by
-  hand or of immediate priority; a scheduled one; one that a live run waits for; and one that carries a
+  hand or of immediate priority; one whose blocked dependency they overrode (**Start anyway**); a
+  scheduled one; one that a live run waits for; and one that carries a
   release train, a rollback or a fix of something broken live. Such a run says so in its brief, on a
   line of its own: `Carries: release train`, `Carries: rollback` or `Carries: live fix`. Its title or
   summary saying so in words does too (`workflow_run_carries`).
 - **Why it waits** is its queue reason: “example-org/app already has 9 open runs still to land, and
   takes 8 at a time because it landed 23 in the last 3 days: this new run waits until enough of them
   land or end”. It holds no one behind it, no other host takes it, and no burst devbox is rented for
-  it. **Start now** starts it. A run whose finder is still to choose the repository waits once it has.
+  it. **Start now** starts it. A V1 run whose finder is still to choose the repository waits once it has.
   Two hosts that start runs at the same moment may each start one, so a repository may briefly have one
   more than its limit.
-- **V2 runs** wait in their pool in the same way.
+- **V2 runs** whose repository is known when they are launched wait in their pool in the same way. One
+  whose finder chooses it has begun by then, in its container: it is neither held nor recorded, and
+  counts as open from its choice on.
 
 `repository_open_runs` shows each repository now: its open runs, how many landed, its limit and whether
 it is `full`. `repository_limit_holds` has a row for each time a run was held (`enforced`), or with the
