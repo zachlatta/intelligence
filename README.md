@@ -386,7 +386,9 @@ The hierarchy is hosts > workspaces > agents:
 - `bot_chat_openings`: how long each opening of a bot's chat took in the browser, from the reader's
   tap until its messages were on screen (`shown_ms`) and until the live chat was (`ready_ms`), which
   `page_loads` cannot say of a switch inside the app. The view `bot_chat_opening_times` has the
-  count, median and p95 of both, by how the chat was opened and what it showed first. Rows are read,
+  count, median and p95 of both by client, how the chat was opened and what it showed first.
+  Both `bot_chat_openings` and `page_loads` record `client` as `app` for the Android app and
+  `browser` otherwise. Older rows have NULL. Neither table stores the user agent. Rows are read,
   and pruned after 30 days, as page loads are. What is timed, and what is left out: Bots, How long
   chats take to open, below.
 - `push_subscriptions`: the account's devices that turned on Web Push notifications (`/account`),
@@ -7888,9 +7890,14 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.
-  - *A chat saved on the device opens from the device*, without waiting for the server. The service
-    worker (`sw.js`) answers its address at once with the static Bots page, the app shows the saved
-    chat, and the live bots, settings (`Engine.hydrateBoot`) and chat are fetched behind it. The worker
+  - *A chat saved on the device opens from the device*, without waiting for the server. This works
+    in a browser and in the Android app on a secure connection with service worker support. The app
+    still receives notices through its native stream and skips Web Push on Account. The service
+    worker (`sw.js`) answers its address at once with the static Bots page. It can show the last few
+    saved messages while the app starts (`ts/bots_saved.ts`). Where supported the worker sends the
+    page in two parts, letting those rows paint before the browser starts the app scripts. It waits
+    at most half a second for the page to answer. The app takes over, including the composer, and
+    fetches the live bots, settings (`Engine.hydrateBoot`) and chat behind it. The worker
     does so only for `/bots/{slug}` (`?thread=`, and `?message=` when that message is saved too), by the
     list of saved chats that the app keeps beside the static page (`tellSavedChats`: ids and short names,
     gone with the copy). Every other address goes to the server. The app says nothing of being offline
@@ -7904,18 +7911,20 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
       (`/bots_next.js?shell=<hash>`), and the server answers such an address with that content or a 404,
       so a page kept on a device never runs with files of another version. The worker brings it up to date
       each time a chat opens from the device, so a deploy shows the next time, and stores the page only
-      after all its files. No signed-in page and no API answer is ever kept.
+      after all its files. It keeps the previous page and files too, in case a file of the new one
+      goes missing. No signed-in page and no API answer is ever kept.
     - An opening from the device counts in `page_loads` too, with next to no wait for the server; and
       since the browser asks the server for the page all the same (navigation preload), it costs the
       server one page that nobody reads.
-  - *Every active bot's main chat is saved ahead* (`ts/bots_next/ahead.ts`), so that one not opened on this
-    device yet opens from it too. Once the open chat is ready and the page idle, the app reads the chats that
-    are missing, or whose bot has a newer message than when they were saved, one at a time and of each only
-    what is not here (`?have=`). It stops while a chat opens, and does nothing on a hidden page, for a
+  - *Active bots' main chats and recent threads are saved ahead* (`ts/bots_next/ahead.ts`), including
+    topics and goals. Once the open chat is ready and the page idle, the app looks up the most recent
+    threads through `/api/sql` at most once a minute. It reads missing or changed chats, newest first,
+    one at a time and of each only what is not here (`?have=`). It stops while a chat opens, and
+    does nothing on a hidden page, for a
     reader who saves data, or before the server has said whose page it is; the same chat is read again after a
     minute at the soonest. Reading a stream marks nothing as read. The limits are those of the copy (1.5 MB and
     15 chats): a chat saved ahead has at most a fifteenth of the room, with its newest messages if it has more,
-    takes no other's place, and is the first to go when a chat the reader opens needs it.
+    can replace an older one saved ahead, and is the first to go when a chat the reader opens needs it.
   - `/bots` opens without a connection: `sw.js` serves the static page, and the app shows the bot
     list and the last chats read from the browser's storage (`ts/bots_next/offline_cache.ts`),
     marked Offline with when they were saved and with nothing shown as live. `sw.js` does so when
@@ -7962,7 +7971,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     one, or when the connection is back. What a page has to report as it closes stays on the device
     until the next Bots page (`cache:openings:`, cleared by a sign-out), as a request made then can be
     lost, so `at`, when the report came, may be much later than the opening. The median and p95 for each
-    kind and source over 30 days: `SELECT * FROM bot_chat_opening_times ORDER BY opened, source`
+    client, kind and source over 30 days: `SELECT * FROM bot_chat_opening_times ORDER BY client, opened, source`
     (`never_shown` and `never_ready` are how many ended first; they count with the time they had
     waited, so slow ones do not vanish, and their real time was longer). Over the last day:
     `SELECT opened, source, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY coalesce(shown_ms,

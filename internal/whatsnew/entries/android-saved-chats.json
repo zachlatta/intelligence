@@ -1,0 +1,8 @@
+{
+  "id": "android-saved-chats",
+  "released": "2026-12-26",
+  "title": "Read saved chats sooner in the Android app",
+  "summary": "Open a saved chat in Bots and you can read the latest messages on your device while the app checks for replies. While you’re reading, Bots also saves recent topics and goal threads for faster switching. They stay unread until you open them.",
+  "media": "android-saved-chats.png",
+  "mediaAlt": "A saved conversation about a picnic is already visible while the chat header says Updating."
+}
