@@ -48,7 +48,6 @@ type TryPhase struct {
 	Seconds float64 `json:"seconds"`
 }
 
-// TryResult is how a try ended.
 type TryResult struct {
 	Result string     `json:"result"`
 	Commit string     `json:"commit,omitempty"`
@@ -615,7 +614,6 @@ func (a api) startTry(ctx context.Context, r *run, commit, source string) (tryBo
 	return out, err
 }
 
-// finishTry records how r's try id ended.
 func (a api) finishTry(ctx context.Context, r *run, id string, res TryResult) error {
 	// Within what the server takes: one it refused would stay running there.
 	if len(res.Phases) > maxTryPhases {

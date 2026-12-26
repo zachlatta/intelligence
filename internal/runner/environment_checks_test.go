@@ -146,7 +146,6 @@ printf '{"outcome":"verified","sha":"%%s"}\n' "$sha" > "$out/verify.json"
 	return h
 }
 
-// resume is a host client that starts.
 func (h *repairHost) resume() {
 	h.t.Helper()
 	h.restart()

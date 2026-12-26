@@ -288,7 +288,6 @@ func (t environmentTry) Badge() string {
 	return ""
 }
 
-// readEnvironmentTries is run's newest tries, newest first.
 func readEnvironmentTries(ctx context.Context, p *pgxpool.Pool, run string) ([]environmentTry, error) {
 	rows, err := p.Query(ctx, `SELECT commit_sha, fingerprint, result, error, phases, started_at,
 			coalesce(extract(epoch FROM finished_at - started_at), 0)::float8
