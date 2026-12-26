@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -140,6 +141,17 @@ func notSentBy(status int) http.HandlerFunc {
 
 const proposePath = "/api/tools/propose_mutation"
 
+// approvalCalls ask for an approval token, claim it and take it back.
+var approvalCalls = []string{"/api/approval-token-requests", "/api/approval-token-requests/req-1/claim", "/api/approval-token-requests/req-1/withdraw"}
+
+// loseTurn is a restart that leaves the lane's folder, so whose it is, but not its turn.
+func (g *botPDWRig) loseTurn() {
+	g.turns = nil
+	if err := os.MkdirAll(filepath.Join(g.BotsDir, testBotID), 0o700); err != nil {
+		panic(err)
+	}
+}
+
 // unattributed is each way a call of a bot turned on has no name to go by: how many times it reached
 // the gateway, and how a proposal is answered.
 var unattributed = map[string]struct {
@@ -157,7 +169,8 @@ var unattributed = map[string]struct {
 	"the token refused anew":  {notSentBy(401), nil, false, 2, 503, notSentTryAgain},
 	"the agent not known yet": {nil, func(g *botPDWRig) { g.Mint = failingMint(errAgentNotKnown); g.AgentWait = time.Millisecond }, false, 0, 503, notSentTryAgain},
 	"no Paseo daemon found":   {nil, func(g *botPDWRig) { g.agent, g.why = "", whyNoDaemon }, false, 0, 503, notSentTryAgain},
-	"a turn not known":        {nil, func(g *botPDWRig) { g.turns = nil }, false, 0, 503, notSentTryAgain},
+	"a lane not known":        {nil, func(g *botPDWRig) { g.turns = nil }, false, 0, 503, notSentTryAgain},
+	"a turn not known":        {nil, (*botPDWRig).loseTurn, false, 0, 503, notSentTryAgain},
 	// for good
 	"a process of no agent":   {nil, func(g *botPDWRig) { g.agent = "" }, false, 0, 403, "run pdw directly from the bot's own turn"},
 	"over 1 MiB":              {nil, nil, true, 0, 413, "split it"},
@@ -198,33 +211,105 @@ func callBody(big bool) string {
 }
 
 // A proposal of a bot turned on goes out with the bot's name or not at all: PDW could match one
-// without a name to an approval token granted to the host's login. The bot is told what to do.
+// without a name to an approval token granted to the host's login. So does asking for, claiming or
+// taking back an approval token, or the host would be granted it. The bot is told what to do.
 func TestBotPDWNeverProposesNameless(t *testing.T) {
 	t.Parallel()
 	for name, c := range unattributed {
+		for _, path := range append([]string{proposePath}, approvalCalls...) {
+			t.Run(name+path, func(t *testing.T) {
+				t.Parallel()
+				g := newBotPDWRig(t, c.gateway)
+				if c.set != nil {
+					c.set(g)
+				}
+				code, body := g.call(t, testBotID, "POST", path, placeholderBearer, callBody(c.big))
+				if code != c.status || !strings.Contains(body, c.says) || !strings.Contains(body, "not sent") {
+					t.Errorf("answered %d %s, want %d saying %q", code, body, c.status, c.says)
+				}
+				if c.status != 503 && strings.Contains(body, "try again shortly") {
+					t.Errorf("told to try again what can never go: %s", body)
+				}
+				got := g.saw()
+				if len(got) != c.sent {
+					t.Errorf("sent %d calls, want %d", len(got), c.sent)
+				}
+				for _, s := range got {
+					if !strings.HasPrefix(s, "gateway ") {
+						t.Errorf("sent with the host's login: %.200q", s)
+					}
+				}
+			})
+		}
+	}
+}
+
+// After a restart that lost the turn, or the whole lane, no spelling of an approval token call gets
+// to PDW, whatever login it carries. Reads go on with the host's login, and a command with a grant
+// of its own with that, each once.
+func TestBotPDWApprovalTokensAfterARestart(t *testing.T) {
+	t.Parallel()
+	for name, lose := range map[string]func(*botPDWRig){
+		"the turn lost": (*botPDWRig).loseTurn,
+		"the lane lost": func(g *botPDWRig) { g.turns = nil },
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			g := newBotPDWRig(t, c.gateway)
-			if c.set != nil {
-				c.set(g)
-			}
-			code, body := g.call(t, testBotID, "POST", proposePath, placeholderBearer, callBody(c.big))
-			if code != c.status || !strings.Contains(body, c.says) || !strings.Contains(body, "not sent") {
-				t.Errorf("answered %d %s, want %d saying %q", code, body, c.status, c.says)
-			}
-			if c.status != 503 && strings.Contains(body, "try again shortly") {
-				t.Errorf("told to try again what can never go: %s", body)
-			}
-			got := g.saw()
-			if len(got) != c.sent {
-				t.Errorf("sent %d calls, want %d", len(got), c.sent)
-			}
-			for _, s := range got {
-				if !strings.HasPrefix(s, "gateway ") {
-					t.Errorf("sent with the host's login: %.200q", s)
+			g := newBotPDWRig(t, nil)
+			lose(g)
+			for _, path := range slices.Concat(approvalCalls, approvalSpellings) {
+				for _, bearer := range []string{placeholderBearer, "host-1:host-login", "host-1:an-earlier-host-login"} {
+					if code, body := g.call(t, testBotID, "POST", path, bearer, `{}`); code != 503 || !strings.Contains(body, notSentTryAgain) {
+						t.Errorf("%s as %s: %d %s", path, bearer, code, body)
+					}
 				}
 			}
+			if got := g.saw(); len(got) != 0 {
+				t.Errorf("sent %d: %q", len(got), got)
+			}
+			var want []string
+			for _, c := range []struct{ method, path, bearer, as string }{
+				{"GET", "/api/tools", placeholderBearer, "host-1:host-login"},
+				{"POST", "/api/tools/sql", placeholderBearer, "host-1:host-login"},
+				{"GET", "/api/approval-token-requests/req-1", placeholderBearer, "host-1:host-login"},
+				{"GET", "/api/approval-token", "intelligence-bot:made-up-grant", "intelligence-bot:made-up-grant"},
+				{"POST", "/api/approval-token/requests/mut-1/approve", "intelligence-bot:made-up-grant", "intelligence-bot:made-up-grant"},
+			} {
+				if code, body := g.call(t, testBotID, c.method, c.path, c.bearer, ""); code != 200 || body != "from pdw" {
+					t.Errorf("%s %s: %d %s", c.method, c.path, code, body)
+				}
+				want = append(want, "pdw "+c.method+" /base"+c.path+" Bearer "+c.as+" ")
+			}
+			if got := g.saw(); !slices.Equal(got, want) {
+				t.Errorf("sent %q, want %q", got, want)
+			}
 		})
+	}
+}
+
+// approvalSpellings all reach PDW as asking for an approval token.
+var approvalSpellings = []string{
+	"/api/approval-token-requests/", "/api//approval-token-requests", "/api/./approval-token-requests",
+	"/api/x/%2e%2e/approval-token-requests", "/api/x/%252e%252e/approval-token-requests",
+	"/api/%61pproval-token-requests", "/api/%2561pproval-token-requests", "/api/approval%2dtoken-requests",
+}
+
+// With its turn known, the same spellings go as the bot. What PDW has no such call for goes nowhere.
+func TestBotPDWApprovalTokensByAnyOtherSpelling(t *testing.T) {
+	t.Parallel()
+	g := newBotPDWRig(t, nil)
+	var want []string
+	for _, path := range approvalSpellings {
+		if code, body := g.call(t, testBotID, "POST", path, placeholderBearer, `{}`); code != 200 || body != "from the gateway" {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+		want = append(want, "gateway POST /pdw/api/approval-token-requests Bearer igt_agent-a {}")
+	}
+	if code, body := g.call(t, testBotID, "POST", "/api/approval-token-requests/req-1/approve", placeholderBearer, `{}`); code != http.StatusForbidden || !strings.Contains(body, "not sent") {
+		t.Errorf("no call of PDW's: %d %s", code, body)
+	}
+	if got := g.saw(); !slices.Equal(got, want) {
+		t.Errorf("sent %q, want %q", got, want)
 	}
 }
 
@@ -258,16 +343,11 @@ func TestBotPDWOffIsAsBefore(t *testing.T) {
 		big    bool
 		want   string
 	}{
-		"off":                   {nil, placeholderBearer, false, "host-1:host-login"},
-		"over 1 MiB":            {nil, placeholderBearer, true, "host-1:host-login"},
-		"a process of no agent": {func(g *botPDWRig) { g.agent = "" }, placeholderBearer, false, "host-1:host-login"},
-		"a login of its own":    {nil, "other:made-up-login", false, "other:made-up-login"},
-		"its folder has no turn": {func(g *botPDWRig) {
-			g.turns = nil
-			if err := os.MkdirAll(filepath.Join(g.BotsDir, testBotID), 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}, placeholderBearer, false, "host-1:host-login"},
+		"off":                    {nil, placeholderBearer, false, "host-1:host-login"},
+		"over 1 MiB":             {nil, placeholderBearer, true, "host-1:host-login"},
+		"a process of no agent":  {func(g *botPDWRig) { g.agent = "" }, placeholderBearer, false, "host-1:host-login"},
+		"a login of its own":     {nil, "other:made-up-login", false, "other:made-up-login"},
+		"its folder has no turn": {(*botPDWRig).loseTurn, placeholderBearer, false, "host-1:host-login"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -277,9 +357,11 @@ func TestBotPDWOffIsAsBefore(t *testing.T) {
 				c.set(g)
 			}
 			sent := callBody(c.big)
-			code, body := g.call(t, testBotID, "POST", proposePath, c.bearer, sent)
-			if got := g.saw(); code != 200 || body != "from pdw" || len(got) != 1 || got[0] != "pdw POST /base"+proposePath+" Bearer "+c.want+" "+sent {
-				t.Errorf("%d %s, sent %.300q", code, body, got)
+			for i, path := range append([]string{proposePath}, approvalCalls...) {
+				code, body := g.call(t, testBotID, "POST", path, c.bearer, sent)
+				if got := g.saw(); code != 200 || body != "from pdw" || len(got) != i+1 || got[i] != "pdw POST /base"+path+" Bearer "+c.want+" "+sent {
+					t.Errorf("%s: %d %s, sent %.300q", path, code, body, got)
+				}
 			}
 			if len(g.mints) != 0 {
 				t.Errorf("asked for tokens: %q", g.mints)
@@ -329,15 +411,17 @@ func failingMint(err error) func(context.Context, string, string) (string, time.
 // An answer that is not a gateway's refusal is the answer, whatever it says: the call reached PDW.
 func TestBotPDWNeverSendsACallTwice(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{400, 401, 403, 500, 502, 504} {
-		g := newBotPDWRig(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
-		if code, _ := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{}`); code != status || len(g.saw()) != 1 {
-			t.Errorf("%d: answered %d, sent %q", status, code, g.saw())
+	for _, path := range append([]string{proposePath}, approvalCalls...) {
+		for _, status := range []int{400, 401, 403, 500, 502, 504} {
+			g := newBotPDWRig(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+			if code, _ := g.call(t, testBotID, "POST", path, placeholderBearer, `{}`); code != status || len(g.saw()) != 1 {
+				t.Errorf("%s, %d: answered %d, sent %q", path, status, code, g.saw())
+			}
 		}
-	}
-	g := newBotPDWRig(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
-	if code, _ := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{}`); code != http.StatusBadGateway || len(g.saw()) != 1 {
-		t.Errorf("cut off: answered %d, sent %q", code, g.saw())
+		g := newBotPDWRig(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+		if code, _ := g.call(t, testBotID, "POST", path, placeholderBearer, `{}`); code != http.StatusBadGateway || len(g.saw()) != 1 {
+			t.Errorf("%s, cut off: answered %d, sent %q", path, code, g.saw())
+		}
 	}
 }
 
@@ -363,7 +447,7 @@ func TestBotPDWOtherCommands(t *testing.T) {
 		t.Errorf("with no credential: %d", code)
 	}
 	g.agent = ""
-	if code, body := g.call(t, testBotID, "POST", "/api/approval-token-requests", placeholderBearer, "{}"); code != 503 || !strings.Contains(body, "not sent") {
+	if code, body := g.call(t, testBotID, "POST", "/api/approval-token-requests", placeholderBearer, "{}"); code != http.StatusForbidden || !strings.Contains(body, "not sent") {
 		t.Errorf("an approval token for nobody: %d %s", code, body)
 	}
 	g.Agent = func(*http.Request) (string, string, error) { return "", "", ErrForeignPeer }

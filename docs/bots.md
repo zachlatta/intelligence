@@ -1256,8 +1256,8 @@ turn settling asks for the next as soon as it is due:
       owner to allow it or to update PDW. The bot's reads go on in that last case, through the
       gateway with a child that has no principal. This is so whatever
       credential or spelling of the path the proposal comes with.
-    - *A request for an approval token* is refused too (503, or that 403): granted to the host it
-      would not cover the bot.
+    - *Asking for, claiming or withdrawing an approval token* is refused in the same way, also when
+      a restart lost the turn or the whole lane: the grant would be made out to the host.
     - *Any other call*, reads above all, goes to PDW with the host's own pdw login, as every bot's
       did before, and so with no principal. So do commands beside the tools API. A command that
       carries a credential of its own (an approval token) keeps it.

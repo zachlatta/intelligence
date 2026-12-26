@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -79,8 +80,9 @@ func HostPDWLogin(home string) func() (PDWLogin, error) {
 // on another's path is refused.
 //
 // A proposal (secretbroker.PDWProposals) goes out as the bot or not at all: an approval token granted to the
-// host's login, and bound to no bot, would approve a nameless one with no person looking. The
-// refusal says what to do (refuseProposal).
+// host's login, and bound to no bot, would approve a nameless one with no person looking. So does
+// asking for, claiming or taking back such a token, or the host would be granted it. The refusal
+// says what to do (refuseProposal).
 type BotPDW struct {
 	Gateway *url.URL
 	// Enabled is whether a bot's calls are attributed. A bot turned off keeps the relay's path in
@@ -315,7 +317,11 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		return
 	}
 	if proposal && !known {
-		b.refuseProposal(w, turn, errors.New("this host does not know the turn"))
+		b.refuseProposal(w, turn, path, errors.New("this host does not know the turn"))
+		return
+	}
+	if proposal && secretbroker.PDWBotAllows(r.Method, path) != nil {
+		botPDWError(w, http.StatusForbidden, "forbidden", "this call was not sent: a bot may only ask for, claim or withdraw an approval token here")
 		return
 	}
 	if !known || !b.Enabled(turn.bot) || secretbroker.PDWBotAllows(r.Method, path) != nil {
@@ -346,47 +352,47 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		}
 	}
 	if proposal {
-		b.refuseProposal(w, turn, err)
+		b.refuseProposal(w, turn, path, err)
 		return
 	}
 	b.logf("bot pdw: bot %s turn %s: %s %s has no principal: %v", turn.bot, turn.turn, r.Method, path, err)
-	if strings.HasPrefix(path, "/api/approval-token-requests") {
-		if errors.Is(err, errNoBotName) {
-			botPDWError(w, http.StatusForbidden, "no_bot_name", "this approval token request was not sent, since a bot asks only in its own name: "+err.Error())
-			return
-		}
-		// what PDW granted the host's login would be no use to the bot, whose proposals are its own
-		botPDWError(w, http.StatusServiceUnavailable, "no_identity", "this approval token request was not sent, since PDW could not be told which bot asks ("+err.Error()+"): try again shortly")
-		return
-	}
 	b.direct(w, r, path, body)
 }
 
-// proposes is the one of secretbroker.PDWProposals that a call on path would reach PDW as, "" for none: direct's
-// JoinPath decodes and cleans the path once more, so it is what that makes of it that counts.
+const approvalTokenRequests = "/api/approval-token-requests"
+
+// proposes is the path, of secretbroker.PDWProposals or an approval token request's, that a call on
+// path would reach PDW as, "" for none: direct's JoinPath decodes the path once more, so it is what
+// that makes of it, cleaned, that counts.
 func proposes(path string) string {
-	to := strings.TrimRight((&url.URL{Path: "/"}).JoinPath(path).Path, "/")
-	if slices.Contains(secretbroker.PDWProposals, to) {
+	to := pathpkg.Clean((&url.URL{Path: "/"}).JoinPath(path).Path)
+	if slices.Contains(secretbroker.PDWProposals, to) || to == approvalTokenRequests || strings.HasPrefix(to, approvalTokenRequests+"/") {
 		return to
 	}
 	return ""
 }
 
-// refuseProposal answers a proposal that has no name to go by, of which nothing was sent: what
-// passes is to be tried again, and what never will says what to do instead.
-func (b *BotPDW) refuseProposal(w http.ResponseWriter, turn botTurnRef, err error) {
-	b.logf("bot pdw: bot %s turn %s: a proposal was not sent: %v", turn.bot, turn.turn, err)
+// refuseProposal answers a proposal or approval token request, on path, that has no name to go by,
+// of which nothing was sent: what passes is to be tried again, and what never will says what to do
+// instead.
+func (b *BotPDW) refuseProposal(w http.ResponseWriter, turn botTurnRef, path string, err error) {
+	what := "proposal"
+	if strings.HasPrefix(path, approvalTokenRequests) {
+		what = "approval token request"
+	}
+	b.logf("bot pdw: bot %s turn %s: %s was not sent: %v", turn.bot, turn.turn, path, err)
+	what = "this " + what + " was not sent"
 	switch {
 	case errors.Is(err, errTooLarge):
-		botPDWError(w, http.StatusRequestEntityTooLarge, "too_large", "this proposal was not sent: "+err.Error()+", the most a bot's proposal may be. Trim it, or split it into proposals under 1 MiB each")
+		botPDWError(w, http.StatusRequestEntityTooLarge, "too_large", what+": "+err.Error()+", the most a bot may send. Trim it, or split it into parts under 1 MiB each")
 	case errors.Is(err, errNoAgent):
-		botPDWError(w, http.StatusForbidden, "no_agent", "this proposal was not sent, since PDW could not be told which bot proposes ("+err.Error()+"): run pdw directly from the bot's own turn, not from a sub-agent, a detached or background process, or a terminal")
+		botPDWError(w, http.StatusForbidden, "no_agent", what+", since PDW could not be told which bot makes it ("+err.Error()+"): run pdw directly from the bot's own turn, not from a sub-agent, a detached or background process, or a terminal")
 	case errors.Is(err, errNoBotName):
-		botPDWError(w, http.StatusForbidden, "no_bot_name", "this proposal was not sent, since a bot proposes only in its own name: "+err.Error())
+		botPDWError(w, http.StatusForbidden, "no_bot_name", what+", since a bot makes it only in its own name: "+err.Error())
 	case errors.Is(err, errTurnOver):
-		botPDWError(w, http.StatusConflict, "turn_over", "this proposal was not sent, since a bot proposes only while its turn runs ("+err.Error()+"): propose it in the bot's next turn, before `intelligence bot done`")
+		botPDWError(w, http.StatusConflict, "turn_over", what+", since a bot makes it only while its turn runs ("+err.Error()+"): make it in the bot's next turn, before `intelligence bot done`")
 	default:
-		botPDWError(w, http.StatusServiceUnavailable, "no_identity", notSentTryAgain+": PDW could not be told which bot proposes ("+err.Error()+")")
+		botPDWError(w, http.StatusServiceUnavailable, "no_identity", notSentTryAgain+": PDW could not be told which bot makes this call ("+err.Error()+")")
 	}
 }
 
