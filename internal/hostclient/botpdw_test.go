@@ -27,6 +27,7 @@ type botPDWRig struct {
 	*BotPDW
 	relay *httptest.Server
 	agent string // who the kernel says is calling
+	why   string // and why it is none, for ""
 
 	mu    sync.Mutex
 	seen  []string // "<gateway|pdw> <method> <path> <authorization> <body>"
@@ -35,7 +36,7 @@ type botPDWRig struct {
 
 func newBotPDWRig(t *testing.T, gateway http.HandlerFunc) *botPDWRig {
 	t.Helper()
-	g := &botPDWRig{agent: "agent-a"}
+	g := &botPDWRig{agent: "agent-a", why: "it is no agent's process"}
 	record := func(name string, next http.HandlerFunc) *httptest.Server {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
@@ -55,7 +56,7 @@ func newBotPDWRig(t *testing.T, gateway http.HandlerFunc) *botPDWRig {
 	u, _ := url.Parse(gw.URL)
 	owners := map[string]string{testTurnID: "agent-a", testLaneTurn: "agent-b"}
 	g.BotPDW = &BotPDW{Gateway: u, Enabled: func(string) bool { return true }, BotsDir: t.TempDir(), Logf: t.Logf,
-		Agent: func(*http.Request) (string, string, error) { return g.agent, "it is no agent's process", nil },
+		Agent: func(*http.Request) (string, string, error) { return g.agent, g.why, nil },
 		Login: func() (PDWLogin, error) {
 			return PDWLogin{BaseURL: pdw.URL + "/base", Token: "host-login", Client: "host-1"}, nil
 		},
@@ -128,45 +129,172 @@ func TestBotPDWIsTheTurnsAgentsAlone(t *testing.T) {
 	}
 }
 
-// What cannot be attributed goes with the host's login, so with no principal, and only once.
-func TestBotPDWFallsBackToTheHostsLoginUnattributed(t *testing.T) {
-	t.Parallel()
-	notSent := func(status int) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set(gatewayrelay.NotSentHeader, "1")
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, `{"error":{"message":"no"}}`)
-		}
-	}
-	const hosts = `pdw POST /base/api/tools/propose_mutation Bearer host-1:host-login {"m":1}`
-	for name, c := range map[string]struct {
-		gateway http.HandlerFunc
-		set     func(*botPDWRig)
-		sent    int // to the gateway first
-	}{
-		"the bot is not turned on":     {nil, func(g *botPDWRig) { g.Enabled = func(string) bool { return false } }, 0},
-		"a process of no agent":        {nil, func(g *botPDWRig) { g.agent = "" }, 0},
-		"no token to be had":           {nil, func(g *botPDWRig) { g.Mint = failingMint }, 0},
-		"no gateway":                   {nil, func(g *botPDWRig) { g.Gateway = &url.URL{Scheme: "http", Host: "127.0.0.1:1"} }, 0},
-		"the broker is down":           {notSent(503), nil, 1},
-		"the turn has ended":           {notSent(403), nil, 1},
-		"the token is refused anew":    {notSent(401), nil, 2},
-		"a turn the host has not seen": {nil, func(g *botPDWRig) { g.turns = nil }, 0},
-	} {
-		g := newBotPDWRig(t, c.gateway)
-		if c.set != nil {
-			c.set(g)
-		}
-		code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, `{"m":1}`)
-		got := g.saw()
-		if code != 200 || body != "from pdw" || len(got) != c.sent+1 || got[c.sent] != hosts {
-			t.Errorf("%s: %d %s, sent %q", name, code, body, got)
-		}
+// notSentBy is a gateway that refuses with status before anything is sent, as its own does.
+func notSentBy(status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(gatewayrelay.NotSentHeader, "1")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"error":{"message":"no"}}`)
 	}
 }
 
-func failingMint(context.Context, string, string) (string, time.Time, error) {
-	return "", time.Time{}, errors.New("the server is away")
+const proposePath = "/api/tools/propose_mutation"
+
+// unattributed is each way a call of a bot turned on has no name to go by: how many times it reached
+// the gateway, and how a proposal is answered.
+var unattributed = map[string]struct {
+	gateway http.HandlerFunc
+	set     func(*botPDWRig)
+	big     bool
+	sent    int // to the gateway, which refused it
+	status  int
+	says    string
+}{
+	// passing
+	"no token to be had":      {nil, func(g *botPDWRig) { g.Mint = failingMint(errors.New("the server is away")) }, false, 0, 503, notSentTryAgain},
+	"no gateway":              {nil, func(g *botPDWRig) { g.Gateway = &url.URL{Scheme: "http", Host: "127.0.0.1:1"} }, false, 0, 503, notSentTryAgain},
+	"the broker is down":      {notSentBy(503), nil, false, 1, 503, notSentTryAgain},
+	"the token refused anew":  {notSentBy(401), nil, false, 2, 503, notSentTryAgain},
+	"the agent not known yet": {nil, func(g *botPDWRig) { g.Mint = failingMint(errAgentNotKnown); g.AgentWait = time.Millisecond }, false, 0, 503, notSentTryAgain},
+	"no Paseo daemon found":   {nil, func(g *botPDWRig) { g.agent, g.why = "", whyNoDaemon }, false, 0, 503, notSentTryAgain},
+	"a turn not known":        {nil, func(g *botPDWRig) { g.turns = nil }, false, 0, 503, notSentTryAgain},
+	// for good
+	"a process of no agent":   {nil, func(g *botPDWRig) { g.agent = "" }, false, 0, 403, "run pdw directly from the bot's own turn"},
+	"over 1 MiB":              {nil, nil, true, 0, 413, "split it"},
+	"the turn over, no token": {nil, func(g *botPDWRig) { g.Mint = failingMint(errTurnOver) }, false, 0, 409, "next turn"},
+	"the turn over, one held": {notSentBy(403), nil, false, 1, 409, "next turn"},
+}
+
+func callBody(big bool) string {
+	if big {
+		return strings.Repeat("x", botPDWMaxBody+10)
+	}
+	return `{"m":1}`
+}
+
+// A proposal of a bot turned on goes out with the bot's name or not at all: PDW could match one
+// without a name to an approval token granted to the host's login. The bot is told what to do.
+func TestBotPDWNeverProposesNameless(t *testing.T) {
+	t.Parallel()
+	for name, c := range unattributed {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newBotPDWRig(t, c.gateway)
+			if c.set != nil {
+				c.set(g)
+			}
+			code, body := g.call(t, testBotID, "POST", proposePath, placeholderBearer, callBody(c.big))
+			if code != c.status || !strings.Contains(body, c.says) || !strings.Contains(body, "not sent") {
+				t.Errorf("answered %d %s, want %d saying %q", code, body, c.status, c.says)
+			}
+			if c.status != 503 && strings.Contains(body, "try again shortly") {
+				t.Errorf("told to try again what can never go: %s", body)
+			}
+			got := g.saw()
+			if len(got) != c.sent {
+				t.Errorf("sent %d calls, want %d", len(got), c.sent)
+			}
+			for _, s := range got {
+				if !strings.HasPrefix(s, "gateway ") {
+					t.Errorf("sent with the host's login: %.200q", s)
+				}
+			}
+		})
+	}
+}
+
+// Whatever else such a bot calls (reads, above all) goes with the host's login, and only once.
+func TestBotPDWReadsFallBackToTheHostsLogin(t *testing.T) {
+	t.Parallel()
+	for name, c := range unattributed {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newBotPDWRig(t, c.gateway)
+			if c.set != nil {
+				c.set(g)
+			}
+			sent := callBody(c.big)
+			code, body := g.call(t, testBotID, "POST", "/api/tools/sql", placeholderBearer, sent)
+			got := g.saw()
+			if code != 200 || body != "from pdw" || len(got) != c.sent+1 || got[c.sent] != "pdw POST /base/api/tools/sql Bearer host-1:host-login "+sent {
+				t.Errorf("%d %s, sent %d: %.300q", code, body, len(got), got)
+			}
+		})
+	}
+}
+
+// A bot turned off, whose agent still has the relay's path, proposes with the host's login or the
+// credential it carries as ever, whatever its size or process, and the gateway is never asked.
+func TestBotPDWOffIsAsBefore(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		set    func(*botPDWRig)
+		bearer string
+		big    bool
+		want   string
+	}{
+		"off":                   {nil, placeholderBearer, false, "host-1:host-login"},
+		"over 1 MiB":            {nil, placeholderBearer, true, "host-1:host-login"},
+		"a process of no agent": {func(g *botPDWRig) { g.agent = "" }, placeholderBearer, false, "host-1:host-login"},
+		"a login of its own":    {nil, "other:made-up-login", false, "other:made-up-login"},
+		"its folder has no turn": {func(g *botPDWRig) {
+			g.turns = nil
+			if err := os.MkdirAll(filepath.Join(g.BotsDir, testBotID), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, placeholderBearer, false, "host-1:host-login"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newBotPDWRig(t, nil)
+			g.Enabled = func(id string) bool { return id == testOtherBotID }
+			if c.set != nil {
+				c.set(g)
+			}
+			sent := callBody(c.big)
+			code, body := g.call(t, testBotID, "POST", proposePath, c.bearer, sent)
+			if got := g.saw(); code != 200 || body != "from pdw" || len(got) != 1 || got[0] != "pdw POST /base"+proposePath+" Bearer "+c.want+" "+sent {
+				t.Errorf("%d %s, sent %.300q", code, body, got)
+			}
+			if len(g.mints) != 0 {
+				t.Errorf("asked for tokens: %q", g.mints)
+			}
+		})
+	}
+}
+
+// A proposal is one by the path it would reach PDW on, and whatever credential it carries.
+func TestBotPDWProposalsByAnyOtherSpelling(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ path, bearer string }{
+		{proposePath, "host-1:an-earlier-host-login"},
+		{proposePath + "/", placeholderBearer},
+		{"/api/tools//propose_mutation", placeholderBearer},
+		{"/api/x/%2e%2e/tools/propose_mutation", placeholderBearer},
+		{"/api/tools/%70ropose_mutation", placeholderBearer},
+		{"/api/tools/%2570ropose_mutation", placeholderBearer},
+	} {
+		g := newBotPDWRig(t, nil)
+		if code, body := g.call(t, testBotID, "POST", c.path, c.bearer, `{}`); code != 200 || body != "from the gateway" {
+			t.Errorf("%v: %d %s", c, code, body)
+		}
+		if got := g.saw(); len(got) != 1 || got[0] != "gateway POST /pdw"+proposePath+" Bearer igt_agent-a {}" {
+			t.Errorf("%v: sent %q", c, got)
+		}
+		g.agent = ""
+		if code, _ := g.call(t, testBotID, "POST", c.path, c.bearer, `{}`); code != http.StatusForbidden || len(g.saw()) != 1 {
+			t.Errorf("%v, of no agent: %d, sent %q", c, code, g.saw())
+		}
+	}
+	g := newBotPDWRig(t, nil)
+	g.agent = ""
+	if code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation_help", placeholderBearer, `{}`); code != 200 || body != "from pdw" {
+		t.Errorf("the help, a read: %d %s", code, body)
+	}
+}
+
+func failingMint(err error) func(context.Context, string, string) (string, time.Time, error) {
+	return func(context.Context, string, string) (string, time.Time, error) { return "", time.Time{}, err }
 }
 
 // An answer that is not a gateway's refusal is the answer, whatever it says: the call reached PDW.
@@ -218,7 +346,7 @@ func TestBotPDWOtherCommands(t *testing.T) {
 	}
 }
 
-// A call that comes before the server has the turn's agent waits for it; a large one is the host's.
+// A call that comes before the server has the turn's agent waits for it.
 func TestBotPDWWaitsForTheTurnsAgent(t *testing.T) {
 	t.Parallel()
 	g := newBotPDWRig(t, nil)
@@ -236,13 +364,6 @@ func TestBotPDWWaitsForTheTurnsAgent(t *testing.T) {
 	}
 	if tries != 3 {
 		t.Errorf("%d mints for two calls", tries)
-	}
-	big := strings.Repeat("x", botPDWMaxBody+10)
-	if code, body := g.call(t, testBotID, "POST", "/api/tools/propose_mutation", placeholderBearer, big); code != 200 || body != "from pdw" {
-		t.Fatalf("%d %s", code, body)
-	}
-	if got := g.saw(); !strings.HasSuffix(got[len(got)-1], " "+big) {
-		t.Error("the large call was cut")
 	}
 }
 
@@ -341,7 +462,8 @@ func TestHostPDWLogin(t *testing.T) {
 	}
 }
 
-// The server's answers to a mint: 403 is another agent's turn, 425 one whose agent it has yet to hear of.
+// The server's answers to a mint: 403 is another agent's turn, 409 one that has ended, 425 one
+// whose agent it has yet to hear of.
 func TestMintBotTurnPDWToken(t *testing.T) {
 	t.Parallel()
 	status := http.StatusCreated
@@ -363,7 +485,7 @@ func TestMintBotTurnPDWToken(t *testing.T) {
 	if body["agent_id"] != "agent-a" || len(body["routes"].([]any)) != 1 || body["providers"] != nil {
 		t.Errorf("asked for %v", body)
 	}
-	for code, want := range map[int]error{403: errNotTurnsAgent, 425: errAgentNotKnown} {
+	for code, want := range map[int]error{403: errNotTurnsAgent, 409: errTurnOver, 425: errAgentNotKnown} {
 		status = code
 		if _, _, err := mint(t.Context(), testTurnID, "agent-a"); !errors.Is(err, want) {
 			t.Errorf("%d: %v", code, err)

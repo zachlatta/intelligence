@@ -1242,18 +1242,32 @@ turn settling asks for the next as soon as it is due:
     the turn's own agent (`bot_turns.agent_id`): 403 for another's, which the relay passes on, and
     425 until the host has reported the turn's agent, for which the relay waits up to 8 seconds. The
     call then goes through the gateway's `/pdw/` and the secret broker as any other.
-  - *What cannot be attributed* goes to PDW with the host's own pdw login, as every bot's calls did
-    before, and so with no principal: a person reviews what it proposes. That is a bot not named, a
-    process that is no agent's, a turn that has ended, a body over 1 MiB, commands beside the tools
-    API, or a server, gateway or broker that cannot be reached. It happens only before anything was
-    sent (the gateway marks such refusals `X-Intelligence-Not-Sent`), so no call is made twice, and
-    the host logs `has no principal` with the reason. A request for an approval token is refused
-    (503) instead: granted to the host it would not cover the bot. A command that carries a
-    credential of its own (an approval token) keeps it.
+  - *What cannot be attributed.* A call has no name to go by when its process is no agent's, its turn
+    has ended, its body is over 1 MiB, the host does not know its turn, or the server, gateway,
+    broker or Paseo daemon cannot be reached. What happens then depends on the call:
+    - *A proposal* (`propose_mutation`) is refused and never sent. It would otherwise go with the
+      host's login, where an approval token granted to that login and bound to no bot could approve
+      it with no person looking. What passes is a 503, `not sent, try again shortly`. What does not
+      says what to do instead: over 1 MiB (413), trim or split it; a process that is no agent's
+      (403), run `pdw` directly from the bot's own turn, not from a sub-agent, a detached process or
+      a terminal; a turn that has ended (409), propose it in the next turn, before `done`. This is
+      so whatever credential or spelling of the path the proposal comes with.
+    - *A request for an approval token* is refused too (503): granted to the host it would not cover
+      the bot.
+    - *Any other call*, reads above all, goes to PDW with the host's own pdw login, as every bot's
+      did before, and so with no principal. So do commands beside the tools API. A command that
+      carries a credential of its own (an approval token) keeps it.
+
+    A call goes another way only before anything was sent (the gateway marks such refusals
+    `X-Intelligence-Not-Sent`), so none is made twice, and the host logs `has no principal` or `was
+    not sent` with the reason. A bot that is not named has all its calls, proposals too, go with the
+    host's login.
   - *Its limits.* Agents on a Paseo host run as one user, who can read the host key and the host's
     own pdw login. This keeps bots acting as themselves apart; it does not stop code that sets out
     to use the host key. A container bot has no such key. Sub-agents a bot starts with `paseo run`,
-    routine gates and PDW reached as an MCP connector use the host's login, with no principal.
+    routine gates and PDW reached as an MCP connector do not come through the relay: they use a login
+    of the host's, with no principal, for proposals too. Until PDW has no approval token that is
+    bound to no bot, one granted to that login can approve those.
   - *Turning a bot on* starts its next turn in a new session (its env changed). First let PDW's
     issuer assert `bot:<slug>`, and bind to it what PDW already granted the bot through the host's
     login: grants with no principal do not cover a proposal that has one. Turning it off takes

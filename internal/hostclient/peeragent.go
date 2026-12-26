@@ -38,6 +38,9 @@ var ErrForeignPeer = errors.New("not a process of this host's user")
 
 const agentIDEnv = "PASEO_AGENT_ID"
 
+// whyNoDaemon is Agent's one reason for no agent that passes: the daemon is starting again.
+const whyNoDaemon = "the Paseo daemon was not found"
+
 func (p *PeerAgent) proc() string {
 	if p.Proc != "" {
 		return p.Proc
@@ -61,7 +64,7 @@ func (p *PeerAgent) Agent(r *http.Request) (agent, why string, err error) {
 	}
 	daemon, err := p.Daemon()
 	if err != nil {
-		return "", "the Paseo daemon was not found", nil //nolint:nilerr // no daemon, so no agent
+		return "", whyNoDaemon, nil //nolint:nilerr // no daemon, so no agent
 	}
 	holders := p.holders(inode)
 	if len(holders) == 0 {

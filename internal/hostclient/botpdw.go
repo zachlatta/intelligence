@@ -33,14 +33,24 @@ const (
 	botPDWMintWait  = 10 * time.Second // the server's answer to one mint
 	botPDWAgentWait = 8 * time.Second  // until the server knows a turn's agent, just after its start
 	botPDWAgentPoll = 250 * time.Millisecond
-	// botPDWMaxBody is what the gateway takes on /pdw/. A larger call, a proposal with attachments,
-	// goes with the host's login.
+	// botPDWMaxBody is what the gateway takes on /pdw/. A larger proposal is refused; any other
+	// larger call goes with the host's login.
 	botPDWMaxBody = 1 << 20
 )
 
 var (
 	errNotTurnsAgent = errors.New("the turn is another agent's")
 	errAgentNotKnown = errors.New("the server does not know the turn's agent yet")
+	errTurnOver      = errors.New("the turn has ended")
+	errNoAgent       = errors.New("the caller is not the bot's agent")
+	errTooLarge      = errors.New("it is over 1 MiB")
+)
+
+const (
+	notSentTryAgain = "not sent, try again shortly"
+	// pdwProposePath is the one call by which an agent proposes a mutation: pdw has no other command
+	// for it, and PDW takes neither this login on its MCP endpoint nor another name for the tool.
+	pdwProposePath = "/api/tools/propose_mutation"
 )
 
 // PDWLogin is a pdw CLI login: its config.json.
@@ -68,8 +78,12 @@ func HostPDWLogin(home string) func() (PDWLogin, error) {
 // BotPDW serves the relay's /bot/<id>/pdw/ (gatewayrelay.Relay.BotPDW).
 //
 // A call it cannot attribute, before anything was sent, goes to PDW with the host's own login, as
-// every bot's did before, and so with no principal: PDW then has a person review what it proposes.
-// It never goes as another bot. An agent asking on another's path is refused.
+// every bot's did before, and so with no principal. It never goes as another bot. An agent asking
+// on another's path is refused.
+//
+// A proposal (propose_mutation) goes out as the bot or not at all: an approval token granted to the
+// host's login, and bound to no bot, would approve a nameless one with no person looking. The
+// refusal says what to do (refuseProposal).
 type BotPDW struct {
 	Gateway *url.URL
 	// Enabled is whether a bot's calls are attributed. A bot turned off keeps the relay's path in
@@ -81,6 +95,8 @@ type BotPDW struct {
 	BotsDir string
 	Now     func() time.Time
 	Logf    func(format string, args ...any)
+	// AgentWait is how long a call waits for the server to know a new turn's agent; 0 is botPDWAgentWait.
+	AgentWait time.Duration
 
 	once      sync.Once
 	transport *http.Transport
@@ -175,27 +191,31 @@ func (b *BotPDW) turnOf(key string) (botTurnRef, bool) {
 	return botTurnRef{bot, turn}, turn != ""
 }
 
-// laneTurn reads the turn a lane's folder names, and the bot it is under; "" for none.
+// laneTurn reads the turn a lane's folder names, and the bot it is under, which a folder that names
+// no turn has too; "" for none.
 func laneTurn(botsDir, key string) (bot, turn string) {
 	if botsDir == "" || !botUUIDRe.MatchString(key) {
 		return "", ""
 	}
-	files := []string{filepath.Join(botsDir, key, botTurnFile)}
+	dirs := []string{filepath.Join(botsDir, key)}
 	lanes, _ := filepath.Glob(filepath.Join(botsDir, "*", botLanesDir, "*"))
 	for _, dir := range lanes {
 		if (botLane{filepath.Base(filepath.Dir(filepath.Dir(dir))), filepath.Base(dir)}).key() == key {
-			files = append(files, filepath.Join(dir, botTurnFile))
+			dirs = append(dirs, dir)
 		}
 	}
-	for _, f := range files {
-		raw, err := os.ReadFile(f)
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); err != nil {
+			continue
+		}
+		rel, _ := filepath.Rel(botsDir, dir)
+		bot, _, _ = strings.Cut(filepath.ToSlash(rel), "/")
+		raw, err := os.ReadFile(filepath.Join(dir, botTurnFile))
 		if t := strings.TrimSpace(string(raw)); err == nil && botUUIDRe.MatchString(t) {
-			rel, _ := filepath.Rel(botsDir, f)
-			bot, _, _ = strings.Cut(filepath.ToSlash(rel), "/")
 			return bot, t
 		}
 	}
-	return "", ""
+	return bot, ""
 }
 
 func (b *BotPDW) mintOf(key string) *botPDWMint {
@@ -228,7 +248,11 @@ func (b *BotPDW) token(ctx context.Context, key, turn, agent, refused string) (s
 	if !m.failed.IsZero() && now.Before(m.failed.Add(gatewayTokenRetry)) {
 		return "", errors.New("the last mint failed; not asked again yet")
 	}
-	for give := time.Now().Add(botPDWAgentWait); ; {
+	wait := b.AgentWait
+	if wait <= 0 {
+		wait = botPDWAgentWait
+	}
+	for give := time.Now().Add(wait); ; {
 		mctx, cancel := context.WithTimeout(ctx, botPDWMintWait)
 		tok, exp, err := b.Mint(mctx, turn, agent)
 		cancel()
@@ -247,7 +271,7 @@ func (b *BotPDW) token(ctx context.Context, key, turn, agent, refused string) (s
 			continue
 		}
 		m.token = ""
-		if !errors.Is(err, errNotTurnsAgent) && !errors.Is(err, errAgentNotKnown) && ctx.Err() == nil {
+		if !errors.Is(err, errNotTurnsAgent) && !errors.Is(err, errAgentNotKnown) && !errors.Is(err, errTurnOver) && ctx.Err() == nil {
 			m.failed = now
 		}
 		return "", err
@@ -283,11 +307,19 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		botPDWError(w, http.StatusUnauthorized, "unauthorized", "a pdw call needs its Authorization header")
 		return
 	}
-	if !b.noneOfItsOwn(bearer) {
+	turn, known := b.turnOf(key)
+	// Only a bot turned on was ever given this path: one whose bot is not known is taken for one.
+	proposal := r.Method == http.MethodPost && proposes(path) && (turn.bot == "" || b.Enabled(turn.bot))
+	if proposal {
+		path = pdwProposePath
+	} else if !b.noneOfItsOwn(bearer) {
 		b.direct(w, r, path, nil) // a credential of its own, such as an approval token
 		return
 	}
-	turn, known := b.turnOf(key)
+	if proposal && !known {
+		b.refuseProposal(w, turn, errors.New("this host does not know the turn"))
+		return
+	}
 	if !known || !b.Enabled(turn.bot) || secretbroker.PDWBotAllows(r.Method, path) != nil {
 		b.direct(w, r, path, nil)
 		return
@@ -298,9 +330,12 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 		return
 	}
 	switch {
+	case agent == "" && why == whyNoDaemon:
+		err = errors.New(why)
 	case agent == "":
+		err = fmt.Errorf("%w: %s", errNoAgent, why)
 	case len(body) > botPDWMaxBody:
-		why = "it is over 1 MiB"
+		err = errTooLarge
 	default:
 		var sent bool
 		if sent, err = b.attributed(w, r, key, turn.turn, agent, path, body); sent {
@@ -311,15 +346,40 @@ func (b *BotPDW) Serve(w http.ResponseWriter, r *http.Request, key, path string)
 			botPDWError(w, http.StatusForbidden, "not_your_turn", "this PDW path is another agent's turn: a bot reaches PDW only as itself, from its turn's own agent")
 			return
 		}
-		why = err.Error()
 	}
-	b.logf("bot pdw: bot %s turn %s: %s %s has no principal: %s", turn.bot, turn.turn, r.Method, path, why)
+	if proposal {
+		b.refuseProposal(w, turn, err)
+		return
+	}
+	b.logf("bot pdw: bot %s turn %s: %s %s has no principal: %v", turn.bot, turn.turn, r.Method, path, err)
 	if strings.HasPrefix(path, "/api/approval-token-requests") {
 		// what PDW granted the host's login would be no use to the bot, whose proposals are its own
-		botPDWError(w, http.StatusServiceUnavailable, "no_identity", "this approval token request was not sent, since PDW could not be told which bot asks ("+why+"): try again shortly")
+		botPDWError(w, http.StatusServiceUnavailable, "no_identity", "this approval token request was not sent, since PDW could not be told which bot asks ("+err.Error()+"): try again shortly")
 		return
 	}
 	b.direct(w, r, path, body)
+}
+
+// proposes is whether a call on path reaches PDW as a proposal: direct's JoinPath decodes and cleans
+// the path once more, so it is asked of what that makes of it.
+func proposes(path string) bool {
+	return strings.TrimRight((&url.URL{Path: "/"}).JoinPath(path).Path, "/") == pdwProposePath
+}
+
+// refuseProposal answers a proposal that has no name to go by, of which nothing was sent: what
+// passes is to be tried again, and what never will says what to do instead.
+func (b *BotPDW) refuseProposal(w http.ResponseWriter, turn botTurnRef, err error) {
+	b.logf("bot pdw: bot %s turn %s: a proposal was not sent: %v", turn.bot, turn.turn, err)
+	switch {
+	case errors.Is(err, errTooLarge):
+		botPDWError(w, http.StatusRequestEntityTooLarge, "too_large", "this proposal was not sent: "+err.Error()+", the most a bot's proposal may be. Trim it, or split it into proposals under 1 MiB each")
+	case errors.Is(err, errNoAgent):
+		botPDWError(w, http.StatusForbidden, "no_agent", "this proposal was not sent, since PDW could not be told which bot proposes ("+err.Error()+"): run pdw directly from the bot's own turn, not from a sub-agent, a detached or background process, or a terminal")
+	case errors.Is(err, errTurnOver):
+		botPDWError(w, http.StatusConflict, "turn_over", "this proposal was not sent, since a bot proposes only while its turn runs ("+err.Error()+"): propose it in the bot's next turn, before `intelligence bot done`")
+	default:
+		botPDWError(w, http.StatusServiceUnavailable, "no_identity", notSentTryAgain+": PDW could not be told which bot proposes ("+err.Error()+")")
+	}
 }
 
 // noneOfItsOwn is whether a call carries the placeholder, or the host's own login: some agents'
@@ -368,7 +428,11 @@ func (b *BotPDW) attributed(w http.ResponseWriter, r *http.Request, key, turn, a
 				refused = tok
 				continue
 			}
-			return false, fmt.Errorf("the gateway refused it: %s %s", res.Status, gatewayMessage(msg))
+			err := fmt.Errorf("the gateway refused it: %s %s", res.Status, gatewayMessage(msg))
+			if res.StatusCode == http.StatusForbidden { // the broker's word on a turn that is over
+				err = fmt.Errorf("%w, or may not reach PDW: %w", errTurnOver, err)
+			}
+			return false, err
 		}
 		defer func() { _ = res.Body.Close() }()
 		if ct := res.Header.Get("Content-Type"); ct != "" {
@@ -463,6 +527,8 @@ func MintBotTurnPDWToken(client *http.Client, server string, keys *Keys) func(co
 		switch status {
 		case http.StatusForbidden:
 			return "", time.Time{}, errNotTurnsAgent
+		case http.StatusConflict:
+			return "", time.Time{}, errTurnOver
 		case http.StatusTooEarly:
 			return "", time.Time{}, errAgentNotKnown
 		}

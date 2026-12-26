@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,8 +47,8 @@ func pdwCaller() int {
 // Two bots on one Paseo host: what each one's agent proposes reaches PDW with that bot's own
 // principal, through every real part between them (the relay asking the kernel who calls, the
 // server's token for the turn's agent, the gateway, the secret broker as its own database role). An
-// agent that takes the other's address, turn or agent id gets no answer as the other: it is
-// refused, or its call has no principal.
+// agent that takes the other's address, turn or agent id is refused, and so is one whose turn is
+// over: nothing goes to PDW with the host's login, so with no principal.
 func TestTwoPaseoBotsOnOneHostHavePDWPrincipalsOfTheirOwn(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" {
@@ -105,7 +106,11 @@ func TestTwoPaseoBotsOnOneHostHavePDWPrincipalsOfTheirOwn(t *testing.T) {
 	}
 	daemon := os.Getpid() // every agent below is this process's child, as Paseo's are its daemon's
 	peers := &hostclient.PeerAgent{Daemon: func() (int, error) { return daemon, nil }}
-	hostPDW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "with the host's login") }))
+	var nameless atomic.Int32
+	hostPDW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nameless.Add(1)
+		_, _ = io.WriteString(w, "with the host's login")
+	}))
 	t.Cleanup(hostPDW.Close)
 	pdw := &hostclient.BotPDW{Gateway: gw, Enabled: func(string) bool { return true }, Agent: peers.Agent, BotsDir: bots, Logf: t.Logf,
 		Mint: hostclient.MintBotTurnPDWToken(nil, server.URL, &hostclient.Keys{File: keyFile}),
@@ -153,7 +158,7 @@ func TestTwoPaseoBotsOnOneHostHavePDWPrincipalsOfTheirOwn(t *testing.T) {
 	if out := propose("agent-b", alpha, ""); !strings.HasPrefix(out, "403 ") {
 		t.Errorf("beta's agent on alpha's address: %s", out)
 	}
-	if out := propose("agent-b", alpha, "PASEO_AGENT_ID=agent-a"); !strings.Contains(out, "with the host's login") {
+	if out := propose("agent-b", alpha, "PASEO_AGENT_ID=agent-a"); !strings.HasPrefix(out, "403 ") || !strings.Contains(out, "no_agent") {
 		t.Errorf("beta's agent as alpha's: %s", out)
 	}
 	if out := propose("agent-b", alpha, "PDW_CLIENT_NAME=intelligence-bot-"+alphaTurn+" PDW_SECRET_TOKEN="+hostclient.GatewayRelayPlaceholder); !strings.HasPrefix(out, "403 ") {
@@ -176,7 +181,10 @@ func TestTwoPaseoBotsOnOneHostHavePDWPrincipalsOfTheirOwn(t *testing.T) {
 	if _, err := g.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, alphaTurn); err != nil {
 		t.Fatal(err)
 	}
-	if out := propose("agent-a", alpha, ""); !strings.Contains(out, "with the host's login") || !slices.Equal(principals(), want) {
+	if out := propose("agent-a", alpha, ""); !strings.HasPrefix(out, "409 ") || !strings.Contains(out, "turn_over") || !slices.Equal(principals(), want) {
 		t.Errorf("after the turn: %s, PDW has %q", out, principals())
+	}
+	if n := nameless.Load(); n != 0 {
+		t.Errorf("%d proposals went with the host's login", n)
 	}
 }
