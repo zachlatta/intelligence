@@ -15,7 +15,7 @@ import (
 //  4. what is the bot's: its files, routines, turns and goals.
 //
 // A foreign key counts too: a record that names a token or bot takes a share of its row. So a direct change locks its
-// token first, though it checks it later, and a change to a routine first takes a share of its bot.
+// token first, though it checks it later, and a change to a routine or a turn first takes a share of its bot.
 
 // LockForBotChange takes the first two for a direct change to a bot: the token tokenID ("" for none), the sessions of
 // bot archived (its id or slug, "" for none), and the account.

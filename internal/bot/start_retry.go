@@ -861,13 +861,20 @@ func (s *Store) DismissTurn(ctx context.Context, account int64, actor Actor, ref
 }
 
 // changeBotTurn runs fn on the account's turn turnID of the bot ref names, under the turn's row
-// lock, as actor (whose token, if any, must allow action), and returns the turn as fn left it. When fn changesBot,
-// the bot is locked, before the turn.
+// lock, as actor (whose token, if any, must allow action), and returns the turn as fn left it. The bot
+// comes before the turn (workflow.LockForBotChange): locked when fn changesBot, else by the share that the record of a
+// token's use, or a retry, takes of it too.
 func (s *Store) changeBotTurn(ctx context.Context, account int64, actor Actor, action, ref, turnID string, changesBot bool,
 	fn func(tx pgx.Tx, b Bot, t Turn, now time.Time) error) (Turn, error) {
 	var out Turn
 	err := s.change(ctx, account, actor, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, changesBot)
+		var b Bot
+		var err error
+		if changesBot {
+			b, err = loadBot(ctx, tx, account, ref, true)
+		} else {
+			b, err = loadBotShared(ctx, tx, account, ref)
+		}
 		if err != nil {
 			return err
 		}

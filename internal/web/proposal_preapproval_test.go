@@ -887,6 +887,8 @@ func TestBotChangesTakeLocksInOneOrder(t *testing.T) {
 		{"goal", "POST", bots + "/goals", `{"objective":"Weed the beds"}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}}},
 		{"retry with resume, token", "POST", bots + "/turns/" + failed + "/retry", `{"resume":true}`, row{lockToken, tokenID}, []row{{lockBot, b.ID}, {lockTurn, failed}}},
 		{"retry with resume, bot", "POST", bots + "/turns/" + failed + "/retry", `{"resume":true}`, row{lockBot, b.ID}, []row{{lockTurn, failed}}},
+		{"retry, bot", "POST", bots + "/turns/" + failed + "/retry", `{}`, row{lockBot, b.ID}, []row{{lockTurn, failed}}},
+		{"turn canceled, bot", "POST", bots + "/turns/" + turn + "/cancel", `{}`, row{lockBot, b.ID}, []row{{lockTurn, turn}}},
 		{"proposal, token", "POST", "/api/workflow-proposals", propose("bot_update", `,"bot":{"role":"Rakes"}`), row{lockToken, tokenID}, []row{{lockAccount, account}, {lockBot, b.ID}}},
 		{"proposed archive, session", "POST", "/api/workflow-proposals", propose("bot_delete", ``), row{lockToken, session}, []row{{lockAccount, account}, {lockBot, b.ID}}},
 		{"unarchive, account", "POST", "/api/bots/" + b.ID + "/unarchive", `{}`, row{lockAccount, account}, []row{{lockBot, b.ID}}},
