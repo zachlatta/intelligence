@@ -83,6 +83,23 @@ func approvalToLand(ctx context.Context, tx pgx.Tx, runID string) (*landApproval
 	return &a, err
 }
 
+// checkSignoffStands refuses a land of a run that asked for a sign-off unless its latest one stands: a
+// land_approvals row, with no denial of that step recorded since. A run that never asked has none to
+// check, and an approval that recorded no commit stands like any other.
+func checkSignoffStands(ctx context.Context, tx pgx.Tx, runID string) error {
+	var refused bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signoff_changes WHERE run_id = $1)
+		AND NOT EXISTS (SELECT 1 FROM land_approvals a JOIN signoff_changes c ON c.id = a.change_id
+			WHERE a.run_id = $1 AND NOT EXISTS (SELECT 1 FROM workflow_run_events e
+				WHERE e.run_id = a.run_id AND e.kind = 'denied' AND e.step = a.step AND e.id > c.approved_event_id))`, runID).Scan(&refused); err != nil {
+		return err
+	}
+	if refused {
+		return conflict("The latest sign-off is not approved. Do not push. Go back to the sign-off step and ask.")
+	}
+	return nil
+}
+
 // recordLandCheck keeps c, decided outcome because of why, against r's approval a.
 func (e *Engine) recordLandCheck(ctx context.Context, tx pgx.Tx, r run, a landApproval, c runner.LandCheck, outcome, why string) error {
 	detail, err := json.Marshal(c)
@@ -110,6 +127,9 @@ func (e *Engine) recordLandCheck(ctx context.Context, tx pgx.Tx, r run, a landAp
 func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	if !onLandStep(r) {
 		return "", conflict("land runs at a step with id %q; this run is at step %d.", LandStepID, r.Step+1)
+	}
+	if err := checkSignoffStands(ctx, tx, r.ID); err != nil {
+		return "", err
 	}
 	k, err := e.workerRepo(ctx, tx, r)
 	if err != nil {

@@ -557,6 +557,96 @@ func TestChecksThatFailRecordNothing(t *testing.T) {
 	}
 }
 
+// A run that asked for a sign-off lands only on one that stands: anything else is refused before the
+// commit is compared, and nothing is recorded as a land check.
+func TestLandNeedsTheLatestSignoffApproved(t *testing.T) {
+	t.Parallel()
+	change := map[string]string{"app.txt": appLine3}
+	toLand := func(r *v1Land) *v1Land {
+		r.g.t.Helper()
+		r.must(r.orch, "next", "--summary", "went on")
+		r.at("land")
+		return r
+	}
+	for name, run := range map[string]func(t *testing.T, g *signoffRig) *v1Land{ // a run at its land step
+		"a plain reply": func(t *testing.T, g *signoffRig) *v1Land {
+			r := g.start(change).toSignoff()
+			if code, out := r.answer(map[string]any{"text": "Rename the button first."}); code != http.StatusNoContent {
+				t.Fatalf("plain reply: %d %s", code, out)
+			}
+			return toLand(r)
+		},
+		"a denial": func(t *testing.T, g *signoffRig) *v1Land {
+			r := g.start(change).toSignoff()
+			_, token := issueAgentToken(t, g.h, keyOf(t, g.h, "host-1"), `{"scope":"all","actions":["approve","deny"],"ttl":"1h","reason":"review"}`)
+			if rec := call(t, anon(g.h), http.MethodPost, "/api/agent-token/runs/"+r.id+"/deny", mustJSON(t, map[string]string{"text": "No."}), tokenJSON(token)); rec.Code != http.StatusOK {
+				t.Fatalf("deny: %d %s", rec.Code, rec.Body)
+			}
+			return toLand(r)
+		},
+		"a denial after the approval": func(t *testing.T, g *signoffRig) *v1Land {
+			r := g.start(change).approved().tested() // with no pass recorded, the command stops before it asks
+			if _, err := g.d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text)
+				SELECT run_id, account_id, now(), 'denied', step, 'No longer.' FROM land_approvals WHERE run_id = $1`, r.id); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		},
+		"back and forward with no new ask": func(_ *testing.T, g *signoffRig) *v1Land {
+			r := g.start(change).approved()
+			r.must(r.orch, "back", "signoff", "--why", "look again")
+			return toLand(r)
+		},
+		"a hold that a later reply withdrew": func(t *testing.T, g *signoffRig) *v1Land {
+			other := g.start(map[string]string{"other.txt": "other\n"})
+			r := g.start(change).toSignoff()
+			r.approve("land after run " + other.id + " lands")
+			if code, out := r.answer(map[string]any{"text": "Wait, not yet."}); code != http.StatusNoContent {
+				t.Fatalf("reply to a held run: %d %s", code, out)
+			}
+			return toLand(r)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newSignoffRig(t, "app")
+			r := run(t, g)
+			head, base := e2eGit(t, r.work, "rev-parse", "HEAD"), e2eGit(t, r.work, "rev-parse", "origin/main")
+			const want = "The latest sign-off is not approved. Do not push. Go back to the sign-off step and ask."
+			for _, body := range []map[string]any{ // with no check of the commit, and with one that would land
+				{"move": "land"},
+				{"move": "land", "check": runner.LandCheck{Approved: head, Head: head, Base: base, From: base, Tested: true}},
+			} {
+				rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+r.id+"/moves", mustJSON(t, body), map[string]string{"Authorization": "Bearer " + keyOf(t, g.h, "host-1")})
+				if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), want) {
+					t.Errorf("land: %d %s, want 409 saying %q", rec.Code, rec.Body, want)
+				}
+			}
+			if code, out := r.cli("worker", "land"); code == 0 || !strings.Contains(out, want) || strings.Contains(out, "git push origin") {
+				t.Errorf("the land command: exit %d\n%s", code, out)
+			}
+			if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1`, r.id); n != 0 {
+				t.Errorf("%d land checks recorded, want none", n)
+			}
+			r.at("land")
+		})
+	}
+}
+
+// A run that skipped its sign-off step and never asked has no approval to compare with.
+func TestALandWithNoSignoffEverAskedHasNothingToCompare(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	r := g.start(map[string]string{"app.txt": appLine3})
+	r.must(r.orch, "next", "--summary", "built")
+	r.must(r.orch, "next", "--summary", "passed")
+	r.must(r.orch, "skip", "--why", "trivial change")
+	if out := r.must("worker", "land"); !strings.Contains(out, "nothing to compare") {
+		t.Errorf("land says:\n%s", out)
+	}
+	r.at("land")
+}
+
 // undeclared is a rig whose repository declares no checks: neither gates.yaml nor make test in AGENTS.md.
 func undeclared(t *testing.T, name string) *signoffRig {
 	t.Helper()

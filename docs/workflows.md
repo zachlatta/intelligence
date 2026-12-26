@@ -2783,11 +2783,17 @@ new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` de
 - **Skipping a sign-off step** needs no approval the first time. Once the run has asked for a sign-off,
   `skip` sends the checkout's HEAD and is refused (409) unless the latest approval stands, was given
   since the run last entered the step and is for that commit; the refusal says to ask again.
+- **Landing needs the latest sign-off approved.** Once a V1 run has asked for a sign-off, `land` is
+  refused (409) and records no `land_checks` row unless the latest one stands: approved since the run
+  last entered the step, with no hold that still waits or was taken back, and not denied since. A
+  plain reply is not an approval. The refusal says not to push, and to go back and ask.
 - **A push with no check.** When a run with a sign-off reports a push (`landed`) of a commit that has no
   `land_checks` row with outcome `land`, the push is still recorded and the other runs are told, and
   a `land_unchecked` event names the commit.
 - **No recorded commit** (an approval from before this, or an ask made outside the checkout) leaves
-  nothing to compare: `land` says so and the land step goes on as its text says.
+  nothing to compare, and so does a sign-off step skipped with no ask ever made. While releases are
+  off (Merge queue, Releases, below), `land` says so and the land step goes on as its text says. While
+  they are on, or one that was sent is being finished, `land` is refused (409).
 - **A hold.** An approver can make a run wait for another one: `land after run <id> lands` or `land
   after run <id>'s watch ends` (that run succeeds, so its deploy was watched to the end). Those are
   the only two. The run page has the choice beside Approve sign-off; agents use `--hold '<sentence>'`
