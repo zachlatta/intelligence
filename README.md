@@ -7994,7 +7994,7 @@ turn settling asks for the next as soon as it is due:
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
   workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,
-  symlinked or binary file: Files that were not saved, below) that differ from the checksums it started with (`base_files`); they
+  symlinked or binary file: Files that were not saved, above) that differ from the checksums it started with (`base_files`); they
   are written to `bot_files` as the turn (`origin_class` `bot`, `routine` or `reflect`, with revisions), and a
   file deleted there is deleted. A file another turn or the owner saved meanwhile is merged
   against the turn's starting copy (`internal/bot/merge.go`): a daily note keeps the lines of both,
