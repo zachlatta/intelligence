@@ -8367,7 +8367,9 @@ These estimates exclude human sign-off time and appear as “about HH:MM (estima
 table and run page. `workflow_runs.activity_eta_estimated` distinguishes them from agent ETAs.
 
 Use `status --now 'Waiting for review' --waiting-on reviewer` for an external wait.
-`activity_waiting_on` records who holds it up, and replaces the ETA on both pages. Sign-off
+`activity_waiting_on` records who holds it up, and replaces the ETA on both pages. When it is a run's id,
+the pages show that run's title, linked, or "another run" when the account has no such run; the stored id stays, for the watchdog,
+the landing place and `workflow_runs_in_flight` to follow. Sign-off
 steps and runs waiting for a reply show “waiting on Zach”, or the bot that owns the run (Bot-owned runs). Step changes and replies recompute server estimates; agent-provided ETAs survive transitions.
 The `workflow_run_activity` view is the display projection used by the pages and SQL clients:
 it hides completion times during waits, invalidates expired server estimates, and says whether the

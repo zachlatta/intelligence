@@ -690,6 +690,7 @@ type runAnswerRow struct {
 type runRow struct {
 	ActivityETAEstimated                                                 bool
 	ActivityWaitingOn                                                    string
+	WaitedRunID, WaitedRunTitle                                          string // the run that it waits on, if it is one (WaitsOn)
 	ActivitySupersededBy                                                 string // workflow_run_activity: queued, held, waiting, stalled, ended or resumed; "" at work
 	CurrentActivity                                                      string
 	ActivityUpdatedAt, ActivityETA                                       *time.Time
@@ -836,13 +837,13 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
  coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
  activity.needs_owner, activity.activity_waiting_on, EXISTS (SELECT 1 FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting'),
- coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, ''), r.paused_at, activity.activity_superseded_by
+ coalesce(q.queue_priority_reason, ''), r.queue_priority_reason, coalesce(sched.queue_priority, ''), r.paused_at, activity.activity_superseded_by, coalesce(waited.id, ''), coalesce(waited.title, '')
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  CROSS JOIN LATERAL (SELECT * FROM workflow_run_activity a WHERE a.run_id = r.id OFFSET 0) activity
 	LEFT JOIN workflow_run_queue_priority q ON q.run_id = r.id
 	LEFT JOIN LATERAL (SELECT * FROM workflow_run_answer_status s WHERE s.id = r.id OFFSET 0) st ON true
 	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id
-	LEFT JOIN workflow_schedules sched ON sched.id = r.schedule_id `
+	LEFT JOIN workflow_schedules sched ON sched.id = r.schedule_id ` + waitedRunJoin
 
 // newestRunRows is runRowSelect for one page of the runs matching where (over r, workflow_runs, and w,
 // its workflow), newest first; limit is its LIMIT (and OFFSET). It chooses the page's runs before it
@@ -859,8 +860,11 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.Woken, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt, &r.ActivitySupersededBy)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.Woken, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName, &r.WaitHeld, &r.LiveQueuePriorityReason, &r.QueuePriorityReason, &r.ScheduleQueuePriority, &r.PausedAt, &r.ActivitySupersededBy, &r.WaitedRunID, &r.WaitedRunTitle)
 	if err == nil {
+		if r.WaitHeld {
+			r.WaitTargetName = r.WaitsOn().String()
+		}
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
 		if err == nil {
@@ -1635,7 +1639,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (runEvent, error) {
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (runEvent, error) {
 		var e runEvent
 		var selected []byte
 		var token *string
@@ -1646,6 +1650,10 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 		}
 		return e, err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return events, nameWaitedRuns(ctx, p, runID, events)
 }
 
 // runPage: GET /workflow-runs/{id}: a run's steps, agents and what happened, and the note it waits on.
@@ -1839,7 +1847,9 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 				return
 			}
 			run.WaitNeedsOwner = waitTarget.NeedsOwner
-			run.WaitTargetName = waitTarget.WaitingOn
+			if waitTarget.HeldFor == "" {
+				run.WaitTargetName = waitTarget.WaitingOn
+			}
 		} else {
 			waitTarget = workflow.RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}
 		}

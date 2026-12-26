@@ -75,6 +75,15 @@ func plainRunTitle(title string) string {
 	return webpush.PlainTitle(title)
 }
 
+// ShownRunTitle is what people are shown for a run that another one names: its title in plain words, or
+// "another run" when it has none.
+func ShownRunTitle(title string) string {
+	if title = plainRunTitle(title); title != "" {
+		return clipRunes(title, 80)
+	}
+	return "another run"
+}
+
 // withoutRunIDs is a text about the run self with each other run it names called by its title, or
 // "another run" when it is not in named, and the run it says took over from self, if any. That one
 // stays "another run" in the text: the reader shows it on its own.

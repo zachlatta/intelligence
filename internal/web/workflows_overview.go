@@ -427,3 +427,86 @@ func waitedFor(d time.Duration) string {
 	}
 	return fmt.Sprintf("%dd %dh", int(d/(24*time.Hour)), int(d%(24*time.Hour)/time.Hour))
 }
+
+// What a run waits on (workflow_runs.activity_waiting_on) may be another run's id, which the stall
+// watchdog and the landing place follow. People are shown that run's title instead, linked.
+
+const runIDPattern = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+
+var (
+	waitsOnRunID = regexp.MustCompile(`(?i)^ *` + runIDPattern + ` *$`)
+	// heldForRun is what workflow_run_waits calls the run that an approval is held for.
+	heldForRun = regexp.MustCompile(`^run ([0-9a-f]{8}) \(.*\)( to (?:land|end its watch))$`)
+	// eventWait ends the event of a status that said what the run waits on.
+	eventWait = regexp.MustCompile(`(?i) · waiting on (` + runIDPattern + `)( · paused)?$`)
+)
+
+// waitedRunJoin joins to runRowSelect the run of the same account that r waits on, if it is one.
+const waitedRunJoin = `
+	LEFT JOIN LATERAL (SELECT o.id::text AS id, coalesce(nullif(btrim(o.task_summary), ''), o.title) AS title FROM workflow_runs o
+		WHERE o.account_id = r.account_id AND o.id = CASE WHEN activity.activity_waiting_on ~* '^ *` + runIDPattern + ` *$' THEN btrim(activity.activity_waiting_on)::uuid
+			ELSE (SELECT h.hold_run_id FROM signoff_changes h WHERE h.run_id = r.id AND h.hold_state = 'waiting') END) waited ON true `
+
+// runWait is what a run waits on, as people read it: a run by its title, anything else as it is said.
+type runWait struct {
+	RunID string // the run's, to link it; "" for anything else and for a run that is not the account's
+	Name  string
+	After string // " to land" and " to end its watch", of an approval held for the run
+}
+
+// readRunWait reads what a run waits on; id and title are those of the run it is, if it was found.
+func readRunWait(on, id, title string) runWait {
+	if waitsOnRunID.MatchString(on) {
+		return runWait{RunID: id, Name: workflow.ShownRunTitle(title)}
+	}
+	if m := heldForRun.FindStringSubmatch(on); m != nil && strings.HasPrefix(id, m[1]) {
+		return runWait{RunID: id, Name: workflow.ShownRunTitle(title), After: m[2]}
+	}
+	return runWait{Name: on}
+}
+
+func (w runWait) String() string {
+	if w.RunID == "" || w.Name == workflow.ShownRunTitle("") {
+		return w.Name + w.After
+	}
+	return "“" + w.Name + "”" + w.After
+}
+
+// WaitsOn is what r waits on; its Name is "" when it waits on nothing.
+func (r runRow) WaitsOn() runWait {
+	return readRunWait(r.ActivityWaitingOn, r.WaitedRunID, r.WaitedRunTitle)
+}
+
+// nameWaitedRuns has the events of run runID that say it waited on another run name that run by its
+// title.
+func nameWaitedRuns(ctx context.Context, p *pgxpool.Pool, runID string, events []runEvent) error {
+	var ids []string
+	for _, e := range events {
+		if m := eventWait.FindStringSubmatch(e.Text); m != nil && e.Kind == "status" {
+			ids = append(ids, strings.ToLower(m[1]))
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := p.Query(ctx, `SELECT o.id::text, coalesce(nullif(btrim(o.task_summary), ''), o.title) FROM workflow_runs o
+		WHERE o.id = ANY($1::uuid[]) AND o.account_id = (SELECT r.account_id FROM workflow_runs r WHERE r.id = $2)`, ids, runID)
+	if err != nil {
+		return err
+	}
+	titles := map[string]string{}
+	var id, title string
+	if _, err := pgx.ForEachRow(rows, []any{&id, &title}, func() error { titles[id] = title; return nil }); err != nil {
+		return err
+	}
+	for i, e := range events {
+		if m := eventWait.FindStringSubmatchIndex(e.Text); m != nil && e.Kind == "status" {
+			on, found := strings.ToLower(e.Text[m[2]:m[3]]), ""
+			if _, ok := titles[on]; ok {
+				found = on
+			}
+			events[i].Text = e.Text[:m[2]] + readRunWait(on, found, titles[on]).String() + e.Text[m[3]:]
+		}
+	}
+	return nil
+}
