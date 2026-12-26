@@ -2,7 +2,7 @@
   "id": "v1-gate-verdicts",
   "released": "2026-12-26",
   "title": "Every gate needs a fresh agent's verdict, and the run's page shows it",
-  "summary": "A V1 run started from now on leaves a gate only when an agent that did none of the work has recorded a pass on exactly that work: its commit, or its report's text. A fail sends the run back, and any later change needs a new verdict. A run's page (/workflow-runs) lists them under Gate verdicts: who gave each one, on which work, and when the run went on. Runs already under way finish as they started. Gate verdicts in Settings turns the rule off at once.",
+  "summary": "A V1 run started from now on leaves a gate only on a reviewing agent's pass for exactly its work: its commit, or its report's text. An agent that worked on it outside a gate cannot give it; one that only made a small fix during a gate can. A fail sends the run back, and any later change needs a new verdict. A run's page (/workflow-runs) lists them under Gate verdicts: who gave each one, on which work, and when the run went on. Runs already under way finish as they started. Gate verdicts in Settings turns the rule off at once.",
   "media": "v1-gate-verdicts.png",
   "mediaAlt": "The Gate verdicts card of a run on a local instance with throwaway data: a fail on one commit because code samples stay white, then a pass by another agent on a newer commit, and a pass for the next gate on that commit, each with who gave it."
 }
